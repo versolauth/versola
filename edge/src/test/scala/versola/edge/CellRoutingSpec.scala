@@ -23,7 +23,8 @@ object CellRoutingSpec extends ZIOSpecDefault:
   private val three = cell("kz-3", "astana")
   private val topology = CellTopology(Vector(one, two, three), region = Some("almaty"))
 
-  private def route(routing: CellRouting, roll: Double = 0.0, topology: CellTopology = topology) = CellRouting.route(topology, routing, roll)
+  private def route(routing: CellRouting, roll: Double = 0.0, topology: CellTopology = topology, aside: Set[String] = Set.empty) =
+    CellRouting.route(topology, routing, roll, aside)
 
   private val keyPair =
     val gen = KeyPairGenerator.getInstance("RSA").nn
@@ -54,6 +55,10 @@ object CellRoutingSpec extends ZIOSpecDefault:
   private def table(value: CellTopology): CellTable = new CellTable:
     override def current = ZIO.succeed(value)
     override def refreshNow = ZIO.unit
+    private val health = CellHealthBook()
+    override def aside = health.aside
+    override def didNotServe(cell: String) = health.didNotServe(cell)
+    override def placementMoved(from: String) = health.placementMoved(from)
 
   private val tokenJson =
     """{"access_token":"at-1","token_type":"Bearer","expires_in":3600,"refresh_token":"rt-1","refresh_token_expires_in":7200,"scope":"openid","id_token":"id-1"}"""
@@ -133,6 +138,10 @@ object CellRoutingSpec extends ZIOSpecDefault:
 
   private def form(fields: (String, String)*) = Form(fields.map(FormField.simpleField(_, _))*)
 
+  /** What `auth` answers for a user who is leaving its cell (versolauth/versola#1051): a cell serving. */
+  private val leaving =
+    Response.json("""{"error":"temporarily_unavailable"}""").status(Status.ServiceUnavailable).addHeader(Header.RetryAfter.ByDuration(5.seconds))
+
   private val moved = Response.json("""{"error":"moved","cell":"kz-3"}""").status(Status.fromInt(421))
 
   def spec = suite("cell routing")(
@@ -193,6 +202,54 @@ object CellRoutingSpec extends ZIOSpecDefault:
           route(CellRouting.Placement, 0.5, CellTopology.empty) == Right(None),
         )
       },
+      test("a cell set aside takes no new request while another that answers has room, and weights hold among the rest") {
+        val weighted = topology.copy(cells = Vector(one.copy(weight = 30), two.copy(weight = 70), three.copy(weight = 100)))
+        def picks(aside: Set[String], rolls: List[Double]) =
+          rolls.map(roll => route(CellRouting.Placement, roll, weighted, aside).toOption.flatten.map(_.id))
+        assertTrue(
+          picks(Set("kz-1"), List(0.0, 0.5, 0.99)) == List(Some("kz-2"), Some("kz-2"), Some("kz-2")),
+          picks(Set("kz-2"), List(0.0, 0.99)) == List(Some("kz-1"), Some("kz-1")),
+          // the same weights as without an aside set when it names a cell that is not in the pool
+          picks(Set("kz-3"), List(0.0, 0.29, 0.31, 0.99)) == List(Some("kz-1"), Some("kz-1"), Some("kz-2"), Some("kz-2")),
+          // a cell set aside is still reached by what names it
+          route(CellRouting.ByValue("v1.kz-1.abc"), aside = Set("kz-1")) == Right(Some(one)),
+          route(CellRouting.ByHeader(Some("kz-1")), aside = Set("kz-1")) == Right(Some(one)),
+        )
+      },
+      test("the region is preferred among the cells that answer, and a cell of another region that answers beats a local one that does not") {
+        assertTrue(
+          route(CellRouting.Placement, 0.0, aside = Set("kz-1")).toOption.flatten.map(_.id) == Some("kz-2"),
+          route(CellRouting.Placement, 0.0, aside = Set("kz-1", "kz-2")).toOption.flatten.map(_.id) == Some("kz-3"),
+          route(CellRouting.Placement, 0.0, aside = Set("kz-3")).toOption.flatten.map(_.id) == Some("kz-1"),
+        )
+      },
+      test("when every cell that takes users is set aside, all of them are used again, with the region preference and the weights") {
+        val all = Set("kz-1", "kz-2", "kz-3")
+        val weighted = topology.copy(cells = Vector(one.copy(weight = 30), two.copy(weight = 70), three))
+        assertTrue(
+          List(0.0, 0.29, 0.31, 0.99).map(roll => route(CellRouting.Placement, roll, weighted, all).toOption.flatten.map(_.id)) ==
+            List(Some("kz-1"), Some("kz-1"), Some("kz-2"), Some("kz-2")),
+          // a cell that does not take users is not brought back by being the only one left
+          route(
+            CellRouting.Placement,
+            0.0,
+            topology.copy(cells = Vector(one.copy(state = EdgeCellState.Closed), two.copy(state = EdgeCellState.Draining))),
+            Set("kz-1", "kz-2"),
+          ) == Left(CellRoutingError.NoOpenCell),
+        )
+      },
+      test("a request not served at a cell is placed again at another cell that takes users, never the same one") {
+        val two = CellTopology(Vector(one, this.two), Some("almaty"))
+        assertTrue(
+          CellRouting.placeElsewhere(topology, "kz-1", 0.0, Set.empty).map(_.id) == Some("kz-2"),
+          CellRouting.placeElsewhere(topology, "kz-2", 0.0, Set.empty).map(_.id) == Some("kz-1"),
+          // the others set aside: still tried, but not the one that failed
+          CellRouting.placeElsewhere(two, "kz-1", 0.0, Set("kz-2")).map(_.id) == Some("kz-2"),
+          // no other cell takes users
+          CellRouting.placeElsewhere(CellTopology(Vector(one), None), "kz-1", 0.0, Set.empty) == None,
+          CellRouting.placeElsewhere(two.copy(cells = Vector(one, this.two.copy(state = EdgeCellState.Closed))), "kz-1", 0.0, Set.empty) == None,
+        )
+      },
       test("an edge in no region places among every open cell") {
         val anywhere = topology.copy(region = None, cells = Vector(three))
         assertTrue(route(CellRouting.Placement, 0.0, anywhere).toOption.flatten.map(_.id) == Some("kz-3"))
@@ -229,6 +286,45 @@ object CellRoutingSpec extends ZIOSpecDefault:
           refreshed.status == Status.Created,
           revoked.status == Status.Created,
         )
+      },
+      test(
+        "a native pushed request placed at a cell that did not serve is placed once at another; one for a value is not, and a 503 with Retry-After is the cell's own",
+      ) {
+        val two = CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"))
+        val cells = table(two)
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <-
+            serve(host => if host == "kz-1-mtls" then Response.status(Status.GatewayTimeout) else Response.json(pushedJson).status(Status.Created))
+          client <- ZIO.service[Client]
+          auth = NativeAuthClient.Impl(client, nativeConfig, okFiles, cells)
+          pushed <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          afterFirst <- hosts.get
+          _ <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          afterSecond <- hosts.get
+          byValue <- auth.token("app", certificateMaterial, form("refresh_token" -> "v1.kz-1.abc"), Headers.empty)
+          afterValue <- hosts.get
+          aside <- cells.aside
+        yield assertTrue(
+          pushed.status == Status.Created,
+          afterFirst.reverse == List("kz-1-mtls", "kz-2-mtls"),
+          afterSecond.reverse == List("kz-1-mtls", "kz-2-mtls", "kz-2-mtls"),
+          byValue.status == Status.GatewayTimeout,
+          afterValue.length == 4,
+          aside == Set("kz-1"),
+        )
+      },
+      test("a native cell answering 503 with Retry-After is serving: not set aside, not placed again") {
+        val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty")))
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <- serve(_ => leaving)
+          client <- ZIO.service[Client]
+          auth = NativeAuthClient.Impl(client, nativeConfig, okFiles, cells)
+          answer <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          seen <- hosts.get
+          aside <- cells.aside
+        yield assertTrue(answer.status == Status.ServiceUnavailable, seen == List("kz-1-mtls"), aside.isEmpty)
       },
       test("a native revocation answered moved is asked once at the cell named, with the same form, and that answer is returned") {
         val cells = topology.copy(cells = Vector(secured("kz-1"), secured("kz-3")))
@@ -478,6 +574,62 @@ object CellRoutingSpec extends ZIOSpecDefault:
           url <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
           seen <- hosts.get
         yield assertTrue(seen.reverse == List("kz-1", "kz-3"), url.queryParams.map.get("request_uri").exists(_.nonEmpty))
+      },
+      test("a pushed request placed at a cell that did not serve is placed once at another, and that cell is left out for the window") {
+        val placed = topology.copy(cells = Vector(one, two, three.copy(state = EdgeCellState.Closed)))
+        val cells = table(placed)
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <-
+            serve(host => if host == "kz-1" then Response.status(Status.ServiceUnavailable) else Response.json(pushedJson).status(Status.Created))
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, cells)
+          first <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
+          afterFirst <- hosts.get
+          _ <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
+          afterSecond <- hosts.get
+          aside <- cells.aside
+          _ <- TestClock.adjust(CellHealth.SetAsideFor + 1.second)
+          lapsed <- cells.aside
+          _ <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
+          afterWindow <- hosts.get
+        yield assertTrue(
+          first.queryParams.map.get("request_uri").exists(_.nonEmpty),
+          afterFirst.reverse == List("kz-1", "kz-2"),
+          // the second request is placed at the cell that answers, without trying the other
+          afterSecond.reverse == List("kz-1", "kz-2", "kz-2"),
+          aside == Set("kz-1"),
+          lapsed.isEmpty,
+          // after the window the cell is placed at again (and, answering 503 still, left out again)
+          afterWindow.reverse == List("kz-1", "kz-2", "kz-2", "kz-1", "kz-2"),
+        )
+      },
+      test("a pushed request is not placed again for an answer that is the cell's own: a 503 with Retry-After is a leaving user") {
+        val placed = topology.copy(cells = Vector(one, two, three.copy(state = EdgeCellState.Closed)))
+        val cells = table(placed)
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <- serve(_ => leaving)
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, cells)
+          error <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty).flip
+          seen <- hosts.get
+          aside <- cells.aside
+        yield assertTrue(error.getMessage.contains("503"), seen == List("kz-1"), aside.isEmpty)
+      },
+      test("a value routed to a cell that does not answer is not sent elsewhere, and the cell is left out of placement") {
+        val cells = table(topology)
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <- serve(host =>
+            if host == "kz-1" then Response.json("""{"error":"server_error"}""").status(Status.BadGateway) else Response.json(tokenJson),
+          )
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, cells)
+          error <- exchange(sso, "v1.kz-1.abc").flip
+          seen <- hosts.get
+          aside <- cells.aside
+        yield assertTrue(error.getMessage.contains("502"), seen == List("kz-1"), aside == Set("kz-1"))
       },
       test("a pushed request with no cell open is refused and not sent to the configured auth") {
         val shut = topology.copy(cells = Vector(one.copy(state = EdgeCellState.Draining), two.copy(state = EdgeCellState.Closed)))

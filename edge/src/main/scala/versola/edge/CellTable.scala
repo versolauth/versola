@@ -1,10 +1,11 @@
 package versola.edge
 
 import versola.util.{CacheSource, ReloadingCache, RoutingKey}
-import zio.http.{Client, ClientSSLConfig, Header, Request, URL}
+import zio.http.{Client, ClientSSLConfig, Header, Headers, Request, Status, URL}
 import zio.json.{JsonCodec, JsonDecoder}
+import zio.metrics.{Metric, MetricLabel}
 import zio.schema.codec.JsonCodec.zioJsonBinaryCodec
-import zio.{Scope, Task, UIO, ZIO, ZLayer}
+import zio.{Clock, Duration, Ref, Scope, Task, UIO, Unsafe, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -50,7 +51,8 @@ enum CellRouting:
     * legacy case. */
   case ByHeader(cell: Option[String])
 
-  /** Nothing yet says where the user is (a new authorization request): an open cell of this edge's region, by weight. */
+  /** Nothing yet says where the user is (a new authorization request): an open cell of this edge's region, by weight,
+    * among those that are not set aside ([[CellHealth]]). */
   case Placement
 
 /** Why the edge refuses a call before sending it. */
@@ -75,26 +77,38 @@ object CellRouting:
   /** The cell a call goes to; `None` is the deployment the edge is configured for.
     *
     * @param roll a number in `[0, 1)` that picks among the open cells by weight, so the choice is a function
+    * @param aside the ids of the cells this edge could not reach lately ([[CellTable.aside]]); only a placement looks at them
     */
-  def route(topology: CellTopology, routing: CellRouting, roll: Double): Either[CellRoutingError, Option[EdgeCell]] =
+  def route(topology: CellTopology, routing: CellRouting, roll: Double, aside: Set[String]): Either[CellRoutingError, Option[EdgeCell]] =
     if topology.cells.isEmpty then Right(None)
     else
       routing match
         case CellRouting.ByValue(presented) =>
           RoutingKey.decode(presented).left.map(CellRoutingError.Malformed(_)).flatMap(decoded => named(topology, decoded.cell.map(identity[String])))
         case CellRouting.ByHeader(cell) => named(topology, cell)
-        case CellRouting.Placement => place(topology, roll).map(Some(_)).toRight(CellRoutingError.NoOpenCell)
+        case CellRouting.Placement => place(topology, roll, aside).map(Some(_)).toRight(CellRoutingError.NoOpenCell)
 
   private def named(topology: CellTopology, id: Option[String]): Either[CellRoutingError, Option[EdgeCell]] =
     id match
       case None => Right(None)
       case Some(id) => topology.cells.find(_.id == id).map(Some(_)).toRight(CellRoutingError.Unknown(id))
 
-  /** An open cell with a weight, of this edge's region when it has one, by weight; `None` when no cell takes users. */
-  private def place(topology: CellTopology, roll: Double): Option[EdgeCell] =
+  /** Another cell for a request that was placed at `failed` and was not served there: placed again as a new request,
+    * the cell that failed left out. `None` when no other cell takes users, in which case the answer stays the one the
+    * first cell gave. A cell that is itself set aside is still tried when it is the only one left: trying beats refusing. */
+  def placeElsewhere(topology: CellTopology, failed: String, roll: Double, aside: Set[String]): Option[EdgeCell] =
+    place(topology.copy(cells = topology.cells.filterNot(_.id == failed)), roll, aside)
+
+  /** An open cell with a weight that is not set aside, of this edge's region when it has one, by weight; `None` when no
+    * cell takes users. When every cell that takes users is set aside, all of them are used again: a cell that is
+    * perhaps back is better than a refusal. The aside set is applied before the region, so a cell of another region
+    * that answers is preferred to one of this region that does not. */
+  private def place(topology: CellTopology, roll: Double, aside: Set[String]): Option[EdgeCell] =
     val takers = topology.cells.filter(cell => cell.state == EdgeCellState.Open && cell.weight > 0)
-    val local = takers.filter(cell => topology.region.contains(cell.regionId))
-    val pool = if local.nonEmpty then local else takers
+    val answering = takers.filterNot(cell => aside.contains(cell.id))
+    val candidates = if answering.nonEmpty then answering else takers
+    val local = candidates.filter(cell => topology.region.contains(cell.regionId))
+    val pool = if local.nonEmpty then local else candidates
     val total = pool.map(_.weight.toLong).sum
     if total == 0 then None
     else
@@ -102,6 +116,45 @@ object CellRouting:
       pool
         .scanLeft((None: Option[EdgeCell], 0L)) { case ((_, upTo), cell) => (Some(cell), upTo + cell.weight) }
         .collectFirst { case (Some(cell), upTo) if target < upTo => cell }
+
+/** What "a cell did not serve a request edge sent to it" means, and how long a cell that did not is left out of placement.
+  *
+  * Two things say it, both about the cell's reachability and neither about what the cell answered to the request itself:
+  *
+  *   - the request failed before any answer: a refused or timed-out connection, a connection closed, a TLS failure, a
+  *     rejection by edge's own guard of the calls to that cell (its open circuit, [[versola.util.http.OutboundGuard]]);
+  *   - the answer is `502`, `503` or `504` without `Retry-After`: what an ingress or mesh in front of the cell says when it
+  *     has no cell process to hand the request to. `auth` itself answers a user who is leaving its cell `503` with `Retry-After`
+  *     (versolauth/versola#1051): that is a cell serving, so a `Retry-After` makes the answer the cell's own, whatever the status.
+  *     An ingress that adds `Retry-After` to its own overload answer is read as the cell's too: the cost is a cell not set aside
+  *     that could have been, never one set aside that was serving.
+  *
+  * The existing per-peer circuit breaker is not the health view. It is off by default, needs a share of failures over many calls
+  * (`minCalls`), keys on `host:port` and lives inside the client, where placement cannot ask it; this view is what placement reads
+  * and has to be true with a handful of requests. Where the breaker is enabled and refuses a call to a cell, that refusal is
+  * a failure here too (the first bullet), so the two agree.
+  *
+  * What is learned is this edge's alone: several edge instances each learn, from the requests they themselves sent, and a
+  * cell that came back is found out by each of them separately after [[SetAsideFor]]. Nothing is shared between them.
+  */
+object CellHealth:
+  /** How long a cell is left out of placement after the last time it did not serve. */
+  val SetAsideFor: Duration = 30.seconds
+
+  /** Whether an answer is the proxy layer of a cell saying it has nothing to serve with, rather than the cell's own. */
+  def refused(status: Status, headers: Headers): Boolean =
+    (status == Status.BadGateway || status == Status.ServiceUnavailable || status == Status.GatewayTimeout) &&
+      headers.get("Retry-After").isEmpty
+
+  private val setAside = Metric.gauge("edge_cell_set_aside")
+  private val movedAway = Metric.counter("edge_cell_placements_moved_total")
+
+  /** `cell` is an id the operator gave a registered cell, never a value of a request. */
+  private[edge] def publish(cell: String, isAside: Boolean): UIO[Unit] =
+    setAside.tagged(Set(MetricLabel("cell", cell))).set(if isAside then 1.0 else 0.0)
+
+  private[edge] def placementMoved(from: String): UIO[Unit] =
+    movedAway.tagged(Set(MetricLabel("cell", from))).increment
 
 /** The cells this edge syncs from central (`/edge/sync/cells`). */
 trait CellsSyncClient extends CacheSource[CellTopology]
@@ -172,17 +225,53 @@ object CellsSyncClient:
 
   private case class CellsResponse(cells: List[CellResponse], region: Option[String]) derives JsonCodec
 
-/** The cells as the edge last synced them. */
+/** The cells this edge could not reach lately and until when ([[CellHealth]]). Only cells that failed are in it, so it is as small as
+  * the set of cells; one instance is the memory of one edge process. */
+final class CellHealthBook:
+  private val asideUntil: Ref[Map[String, Long]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Map.empty[String, Long])(using u))
+
+  def aside: UIO[Set[String]] =
+    for
+      now <- Clock.nanoTime
+      (kept, expired) <- asideUntil.modify: all =>
+        val (stillAside, over) = all.partition((_, until) => until > now)
+        ((stillAside.keySet, over.keySet), stillAside)
+      // a cell that left the set is published as such here, the one place that notices it
+      _ <- ZIO.foreachDiscard(expired)(CellHealth.publish(_, isAside = false))
+    yield kept
+
+  def didNotServe(cell: String): UIO[Unit] =
+    for
+      now <- Clock.nanoTime
+      _ <- asideUntil.update(_.updated(cell, now + CellHealth.SetAsideFor.toNanos))
+      _ <- CellHealth.publish(cell, isAside = true)
+    yield ()
+
+  def placementMoved(from: String): UIO[Unit] = CellHealth.placementMoved(from)
+
+/** The cells as the edge last synced them, and which of them this edge could not reach lately ([[CellHealth]]). */
 trait CellTable:
   def current: UIO[CellTopology]
 
   def refreshNow: Task[Unit]
+
+  /** The ids of the cells set aside for placement now. */
+  def aside: UIO[Set[String]]
+
+  /** A request this edge sent to `cell` was not served by it: it is left out of placement for [[CellHealth.SetAsideFor]]. */
+  def didNotServe(cell: String): UIO[Unit]
+
+  /** A request placed at `from`, which did not serve it, was placed at another cell. */
+  def placementMoved(from: String): UIO[Unit]
 
 object CellTable:
   /** No cell: every call goes to the configured `auth`. */
   val empty: CellTable = new CellTable:
     override def current: UIO[CellTopology] = ZIO.succeed(CellTopology.empty)
     override def refreshNow: Task[Unit] = ZIO.unit
+    override def aside: UIO[Set[String]] = ZIO.succeed(Set.empty)
+    override def didNotServe(cell: String): UIO[Unit] = ZIO.unit
+    override def placementMoved(from: String): UIO[Unit] = ZIO.unit
 
   def live: ZLayer[CellsSyncClient & Scope & EdgeConfig, Throwable, CellTable] =
     (
@@ -196,3 +285,8 @@ object CellTable:
   class Impl(cache: ReloadingCache[CellTopology], source: CellsSyncClient) extends CellTable:
     override def current: UIO[CellTopology] = cache.get
     override def refreshNow: Task[Unit] = source.getAll.flatMap(cache.set)
+
+    private val health = CellHealthBook()
+    override def aside: UIO[Set[String]] = health.aside
+    override def didNotServe(cell: String): UIO[Unit] = health.didNotServe(cell)
+    override def placementMoved(from: String): UIO[Unit] = health.placementMoved(from)

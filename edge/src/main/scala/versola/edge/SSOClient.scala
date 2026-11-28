@@ -174,6 +174,10 @@ object SSOClient:
     * honoured and revoked at the new cell, so what was asked is asked there unchanged. */
   final case class CellMoved(cell: String) extends RuntimeException(s"the user moved to cell '$cell'")
 
+  /** A cell a request was placed at did not serve it ([[CellHealth]]): the connection failed, or its proxy layer answered `502`,
+    * `503` or `504`. Placed again once, at another cell, for `/par`: a new sign-in has no state in the cell it was placed at. */
+  final case class CellDidNotServe(cell: String, reason: String) extends RuntimeException(s"cell '$cell' did not serve the request: $reason")
+
   private case class MovedResponse(error: String, cell: Option[String]) derives JsonCodec
 
   /** The routing information of an access token's JOSE header (`cell`, versolauth/versola#558). */
@@ -281,7 +285,8 @@ object SSOClient:
       for
         topology <- cells.current
         roll <- Random.nextDouble
-        cell <- ZIO.fromEither(CellRouting.route(topology, routing, roll))
+        aside <- cells.aside
+        cell <- ZIO.fromEither(CellRouting.route(topology, routing, roll, aside))
           .tapError(error => Observability.setError(CellRoutingError.code(error), Some(error.getMessage)))
       yield cell
 
@@ -409,28 +414,56 @@ object SSOClient:
     private def push(params: List[(String, String)], client: OAuthClient): Task[URL] =
       for
         initial <- pick(CellRouting.Placement)
-        pushed <- routed(initial): cell =>
-          submit(cell, client.id, client.credential, "par", Form(params.map(FormField.simpleField(_, _))*)): response =>
-            if response.status.isSuccess then response.bodyAs[SSOClient.PushedAuthorizationResponse]
-            else
-              response.bodyAs[ErrorResponse].flatMap: error =>
-                ZIO.fail(new RuntimeException(
-                  s"Pushed authorization request failed: ${response.status.code} ${error.error}" +
-                    error.errorDescription.fold("")(d => s" - $d"),
-                ))
+        pushed <- pushedAt(initial, params, client).catchSome:
+          // placed at a cell that did not serve: once more, at another one, as a new request is placed
+          case SSOClient.CellDidNotServe(failed, _) if initial.exists(_.id == failed) =>
+            for
+              topology <- cells.current
+              roll <- Random.nextDouble
+              aside <- cells.aside
+              other = CellRouting.placeElsewhere(topology, failed, roll, aside)
+              pushed <-
+                other.fold(pushedAt(initial, params, client))(target => cells.placementMoved(failed) *> pushedAt(Some(target), params, client))
+            yield pushed
       yield authorizeUrl.addQueryParams(List(
         "client_id" -> client.id,
         "request_uri" -> pushed.requestUri,
       ))
 
+    private def pushedAt(cell: Option[EdgeCell], params: List[(String, String)], client: OAuthClient): Task[SSOClient.PushedAuthorizationResponse] =
+      routed(cell): target =>
+        submit(
+          cell = target,
+          clientId = client.id,
+          credential = client.credential,
+          path = "par",
+          form = Form(params.map(FormField.simpleField(_, _))*),
+          onNoAnswer = failure => target.fold(failure)(c => SSOClient.CellDidNotServe(c.id, failure.getClass.getSimpleName)),
+        ): response =>
+          if response.status.isSuccess then response.bodyAs[SSOClient.PushedAuthorizationResponse]
+          else if target.isDefined && CellHealth.refused(response.status, response.headers) then
+            ZIO.fail(SSOClient.CellDidNotServe(target.fold("")(_.id), s"status ${response.status.code}"))
+          else
+            response.bodyAs[ErrorResponse].flatMap: error =>
+              ZIO.fail(new RuntimeException(
+                s"Pushed authorization request failed: ${response.status.code} ${error.error}" +
+                  error.errorDescription.fold("")(d => s" - $d"),
+              ))
+
+    /** A request to `cell` that was not served is set aside for placement ([[CellHealth]]). */
+    private def noteUnserved(cell: Option[EdgeCell]): UIO[Unit] = ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id))
+
     /** One authenticated form POST to `path` of `cell`, whose answer `handle` reads. A `421 moved` answer is raised as
-      * [[SSOClient.CellMoved]] before `handle` sees it. */
+      * [[SSOClient.CellMoved]] before `handle` sees it.
+      *
+      * @param onNoAnswer what a failure of the request itself (no answer at all) is raised as; the cell is set aside either way */
     private def submit[E, A](
         cell: Option[EdgeCell],
         clientId: ClientId,
         credential: ClientCredential,
         path: String,
         form: Form,
+        onNoAnswer: Throwable => Throwable,
     )(handle: Response => IO[E | Throwable, A]): IO[E | Throwable, A] =
       for
         target <- credential match
@@ -443,6 +476,8 @@ object SSOClient:
           .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
           .addHeaders(authenticated.headers)
         response <- ZIO.scoped(authenticated.over(httpClient, clientOf(cell)).request(request))
+          .tapBoth(_ => noteUnserved(cell), answer => noteUnserved(cell).when(CellHealth.refused(answer.status, answer.headers)))
+          .mapError(onNoAnswer)
         _ <- refuseMoved(response)
         result <- handle(response)
       yield result
@@ -585,7 +620,7 @@ object SSOClient:
       for
         initial <- pick(CellRouting.ByValue(code))
         tokenResponse <- routed(initial): cell =>
-          submit(cell, clientId, credential, "token", form): response =>
+          submit(cell, clientId, credential, "token", form, onNoAnswer = failure => failure): response =>
             if response.status.isSuccess then response.bodyAs[TokenResponse]
             else
               response.bodyAs[ErrorResponse].flatMap: error =>
@@ -608,7 +643,7 @@ object SSOClient:
         // A refresh token naming a cell this deployment does not have is one it never issued.
         initial <- pick(CellRouting.ByValue(refreshToken)).catchSome { case _: CellRoutingError => ZIO.fail(InvalidGrant) }
         result <- routed(initial): cell =>
-          submit(cell, clientId, credential, "token", form): response =>
+          submit(cell, clientId, credential, "token", form, onNoAnswer = failure => failure): response =>
             if response.status.isSuccess then response.bodyAs[TokenResponse]
             else
               response.bodyAs[ErrorResponse].flatMap: error =>
@@ -666,6 +701,7 @@ object SSOClient:
           .addHeader(Header.Authorization.Bearer(accessToken.toString))
 
         response <- ZIO.scoped(connection.fold(clientOf(cell))(httpClient.ssl).request(request))
+          .tapBoth(_ => noteUnserved(cell), answer => noteUnserved(cell).when(CellHealth.refused(answer.status, answer.headers)))
         _ <- refuseMoved(response)
 
         result <-

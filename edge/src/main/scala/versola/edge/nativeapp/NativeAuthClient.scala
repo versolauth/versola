@@ -1,6 +1,6 @@
 package versola.edge.nativeapp
 
-import versola.edge.{CellRouting, CellRoutingError, CellTable, ClientCertificateFiles, EdgeCell, EdgeConfig}
+import versola.edge.{CellHealth, CellRouting, CellRoutingError, CellTable, CellTopology, ClientCertificateFiles, EdgeCell, EdgeConfig}
 import versola.util.http.Observability
 import versola.util.{JWT, PrivateClientCertificate, RoutingKey}
 import zio.http.*
@@ -153,18 +153,53 @@ object NativeAuthClient:
       (for
         topology <- cells.current
         roll <- Random.nextDouble
-        initial <- ZIO.foreach(routing)(routing => ZIO.fromEither(CellRouting.route(topology, routing, roll))).map(_.flatten)
-        first <- call(initial)
-        moved = Option.when(first.status.code == 421)(first.bodyAsString.fromJson[Moved].toOption).flatten
-          .collect { case Moved("moved", Some(cell)) => cell }
-          .flatMap(to => topology.cells.find(_.id == to))
-          .filterNot(target => initial.exists(_.id == target.id))
-        answer <- moved.fold(ZIO.succeed(first))(target => call(Some(target)))
-      yield answer).catchSome:
+        aside <- cells.aside
+        initial <- ZIO.foreach(routing)(routing => ZIO.fromEither(CellRouting.route(topology, routing, roll, aside))).map(_.flatten)
+        first <- noted(initial)(call).either
+        // A new request (`/par`) that the cell it was placed at did not serve is placed once more, at another cell: it has no state in the
+        // cell yet, and the form is held whole.
+        placed = routing.contains(CellRouting.Placement)
+        answer <- initial match
+          case Some(failed) if placed && unserved(first) =>
+            Random.nextDouble.flatMap: secondRoll =>
+              CellRouting.placeElsewhere(topology, failed.id, secondRoll, aside) match
+                case Some(other) => cells.placementMoved(failed.id) *> noted(Some(other))(call).flatMap(afterMoved(topology, Some(other), call))
+                case None => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))
+          case _ => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))
+      yield answer).mapError(unwrapped).catchSome:
         case error @ (_: CellRoutingError.Unknown | _: CellRoutingError.Malformed) =>
           Observability.setError(CellRoutingError.code(error), Some(error.getMessage)).as(InvalidGrant)
         case error: CellRoutingError =>
           Observability.setError(CellRoutingError.code(error), Some(error.getMessage)) *> ZIO.fail(error)
+
+    /** The one replay on `421 moved`, as it always was: at the cell the answer names, never the one just asked. */
+    private def afterMoved(topology: CellTopology, asked: Option[EdgeCell], call: Option[EdgeCell] => Task[Relayed])(first: Relayed): Task[Relayed] =
+      val moved = Option.when(first.status.code == 421)(first.bodyAsString.fromJson[Moved].toOption).flatten
+        .collect { case Moved("moved", Some(cell)) => cell }
+        .flatMap(to => topology.cells.find(_.id == to))
+        .filterNot(target => asked.exists(_.id == target.id))
+      moved.fold(ZIO.succeed(first))(target => call(Some(target)))
+
+    /** `call` at `cell`, with a cell that did not serve set aside for placement ([[CellHealth]]): a request of [[post]] that got no
+      * answer (told apart from a failure before it was sent, which says nothing of the cell) or an answer of its proxy layer. */
+    private def noted(cell: Option[EdgeCell])(call: Option[EdgeCell] => Task[Relayed]): Task[Relayed] =
+      call(cell).tapBoth(
+        {
+          case NoAnswer(_) => ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id))
+          case _ => ZIO.unit
+        },
+        relayed => ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(CellHealth.refused(relayed.status, relayed.headers)),
+      )
+
+    private def unserved(result: Either[Throwable, Relayed]): Boolean =
+      result.fold(_.isInstanceOf[NoAnswer], relayed => CellHealth.refused(relayed.status, relayed.headers))
+
+    /** The request of [[post]] failed without an answer; the failure itself is what the caller sees ([[unwrapped]]). */
+    private final case class NoAnswer(cause: Throwable) extends RuntimeException(cause)
+
+    private def unwrapped(failure: Throwable): Throwable = failure match
+      case NoAnswer(cause) => cause
+      case other => other
 
     private def post(
         cell: Option[EdgeCell],
@@ -194,7 +229,7 @@ object NativeAuthClient:
           .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
           .addHeaders(forwardedHeaders)
         relayed <- ZIO.scoped(
-          httpClient.ssl(ssl).request(request).flatMap(response =>
+          httpClient.ssl(ssl).request(request).mapError(NoAnswer(_)).flatMap(response =>
             response.body.asChunk.map(Relayed(response.status, response.headers, _)),
           ),
         )

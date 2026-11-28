@@ -84,10 +84,41 @@ object IssuerFront extends Controller:
 
   /** The cell a request goes to; `None` is the configured `auth`. A key that names no cell, or does not spell one, is
     * placed like a request with none. Fails only when cells are registered and none takes a new request. */
-  private[edge] def cellOf(topology: CellTopology, routing: CellRouting, roll: Double): Either[CellRoutingError, Option[EdgeCell]] =
-    CellRouting.route(topology, routing, roll) match
-      case Left(_: CellRoutingError.Unknown | _: CellRoutingError.Malformed) => CellRouting.route(topology, CellRouting.Placement, roll)
-      case other => other
+  private[edge] def cellOf(
+      topology: CellTopology,
+      routing: CellRouting,
+      roll: Double,
+      aside: Set[String],
+  ): Either[CellRoutingError, Option[EdgeCell]] =
+    decide(topology, routing, roll, aside).map(_.cell)
+
+  /** Where a request goes and whether it was placed: nothing of it says where it belongs (no key, or one that names no cell
+    * of the deployment), so any cell that takes users may serve it and no cell holds state for it.
+    *
+    * @param cell the cell, `None` for the configured `auth`
+    * @param placed whether `cell` was chosen by [[CellRouting.Placement]] and not named by what the request carries
+    */
+  private[edge] final case class Decision(cell: Option[EdgeCell], placed: Boolean)
+
+  private[edge] def decide(
+      topology: CellTopology,
+      routing: CellRouting,
+      roll: Double,
+      aside: Set[String],
+  ): Either[CellRoutingError, Decision] =
+    CellRouting.route(topology, routing, roll, aside) match
+      case Left(_: CellRoutingError.Unknown | _: CellRoutingError.Malformed) =>
+        CellRouting.route(topology, CellRouting.Placement, roll, aside).map(Decision(_, placed = true))
+      case other => other.map(Decision(_, placed = routing == CellRouting.Placement && topology.cells.nonEmpty))
+
+  /** Whether a request that did not reach a serving cell may be sent to another one. Only what has no state in the cell
+    * yet is ever asked (see [[Decision.placed]]); of those, a `GET`, which changes nothing, and the `POST` that starts a
+    * sign-in (`/authorize`, the form-post of an authorization request), whose body is buffered whole and within
+    * [[BodyLimit]] (checked before any cell is asked) and which writes only a conversation that expires. The steps under
+    * `/challenge` and `/logout` are posted to the cell that holds them and nowhere else. Fixed paths, as the one replay of
+    * [[SSOClient]] on `421 moved` is for `/token`, `/par`, `/userinfo` and `/revoke` only. */
+  private[edge] def replayable(method: Method, path: List[String]): Boolean =
+    method == Method.GET || (method == Method.POST && path == List("authorize"))
 
   /** The `sid` claim of an ID token given as a hint, which carries the routing key of the session's cell (#606).
     * Unverified: it only chooses an address, the hint is verified by `auth`. */
@@ -126,13 +157,39 @@ object IssuerFront extends Controller:
           query = name => request.url.queryParams.getAll(name).headOption,
         )
         for
-          topology <- ZIO.serviceWithZIO[CellTable](_.current)
+          cells <- ZIO.service[CellTable]
+          topology <- cells.current
           roll <- Random.nextDouble
-          answer <- cellOf(topology, routing, roll) match
+          aside <- cells.aside
+          answer <- decide(topology, routing, roll, aside) match
             case Left(error) =>
               Observability.setError(CellRoutingError.code(error), Some(error.getMessage)).as(Response.status(Status.ServiceUnavailable))
-            case Right(cell) => send(config, cell, request, body)
+            case Right(Decision(cell, placed)) =>
+              attempt(config, cells, cell, request, body).flatMap: first =>
+                cell match
+                  case Some(failed) if placed && unserved(first) && replayable(request.method, request.url.path.segments.toList) =>
+                    Random.nextDouble.flatMap: secondRoll =>
+                      CellRouting.placeElsewhere(topology, failed.id, secondRoll, aside) match
+                        case Some(other) =>
+                          cells.placementMoved(failed.id) *> attempt(config, cells, Some(other), request, body).flatMap(ZIO.fromEither(_))
+                        case None => ZIO.fromEither(first)
+                  case _ => ZIO.fromEither(first)
         yield answer
+
+  /** One send to `cell`, its failure kept as a value so that it can be sent elsewhere; a cell that did not serve is set aside
+    * ([[CellHealth]]), whether the request was placed at it or routed to it by what it carries. */
+  private def attempt(
+      config: EdgeConfig,
+      cells: CellTable,
+      cell: Option[EdgeCell],
+      request: Request,
+      body: Chunk[Byte],
+  ): ZIO[Upstream, Nothing, Either[Throwable, Response]] =
+    send(config, cell, request, body).either.tap: result =>
+      ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(unserved(result))
+
+  private def unserved(result: Either[Throwable, Response]): Boolean =
+    result.fold(_ => true, response => CellHealth.refused(response.status, response.headers))
 
   private def send(config: EdgeConfig, cell: Option[EdgeCell], request: Request, body: Chunk[Byte]): ZIO[Upstream, Throwable, Response] =
     ZIO.serviceWithZIO[Upstream]: upstream =>

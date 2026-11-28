@@ -353,6 +353,9 @@ object RevocationFeedPullerSpec extends UnitSpecBase:
           cells = new CellTable:
             override def current = topology.get
             override def refreshNow = ZIO.unit
+            override def aside = ZIO.succeed(Set.empty[String])
+            override def didNotServe(cell: String) = ZIO.unit
+            override def placementMoved(from: String) = ZIO.unit
           _ <- start(env, configWith(feed, native = Some(native)), cells)
           _ <- ZIO.foreachDiscard(1 to 3)(_ => TestClock.adjust(1.second) *> ZIO.yieldNow)
           before = env.cursors.seed.calls
@@ -407,6 +410,9 @@ object RevocationFeedPullerSpec extends UnitSpecBase:
   private def table(cells: Vector[EdgeCell]): CellTable = new CellTable:
     override def current = ZIO.succeed(CellTopology(cells, None))
     override def refreshNow = ZIO.unit
+    override def aside = ZIO.succeed(Set.empty[String])
+    override def didNotServe(cell: String) = ZIO.unit
+    override def placementMoved(from: String) = ZIO.unit
 
   private def configWith(feed: EdgeConfig.RevocationFeed, native: Option[EdgeConfig.Native]): EdgeConfig =
     EdgeConfig(
