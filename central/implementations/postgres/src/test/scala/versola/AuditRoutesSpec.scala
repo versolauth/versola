@@ -174,8 +174,11 @@ object AuditRoutesSpec extends ZIOSpecDefault:
         "approve",
         "reject",
         "move",
+        "rebalance",
       )
-    if actions.contains(last) then s"action:$last"
+    // stopping a rebalance is the DELETE of the rebalances: an action of the cell, named so that it is not read as deleting the cell
+    if method == Method.DELETE && path == "/configuration/cells/rebalances" then "action:stop-rebalance"
+    else if actions.contains(last) then s"action:$last"
     else
       method match
         case Method.POST => "create"

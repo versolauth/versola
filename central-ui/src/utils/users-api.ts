@@ -13,6 +13,7 @@ import type {
 } from '../types';
 import { centralResourcePath, resolveBaseUrl } from './central-api';
 import { parseUserAuditReport, type UserAuditReport } from './user-audit';
+import { rebalanceRefusalText } from './rebalance';
 
 type UserSearchRecordDto = {
   id: string;
@@ -498,9 +499,13 @@ export async function moveUser(userId: string, cell: string): Promise<void> {
   });
   if (response.ok) return;
   const text = (await response.text()).trim();
+  // 409 `cell_settings_differ` and 503 `cell_unavailable` are JSON; the other 409 (`move_in_progress`) is text
+  let details: unknown;
+  try { details = JSON.parse(text); } catch { /* a text refusal */ }
+  const known = rebalanceRefusalText(details);
   const message = response.status === 404 ? (text || 'No user has this ID.')
-    : response.status === 409 ? 'A move of this user is already in progress. Wait until it is done or has failed.'
-    : (text || `Move failed (${response.status})`);
+    : response.status === 409 ? (known ?? 'A move of this user is already in progress. Wait until it is done or has failed.')
+    : (known ?? (text || `Move failed (${response.status})`));
   throw new UserMoveRefusal(message, response.status);
 }
 

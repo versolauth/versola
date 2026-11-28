@@ -2,8 +2,8 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
-import type { Cell, CellState, CellStatus, Edge, Partition, Region } from '../types';
-import { createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchEdges, fetchTopology, setEdgeRegion, updateCell } from '../utils/central-api';
+import type { Cell, CellRebalance, CellState, CellStatus, Edge, Partition, Region } from '../types';
+import { createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { formatDateTime, localZone } from '../utils/date-format';
 import { copyToClipboard } from '../utils/helpers';
@@ -23,6 +23,7 @@ import './record-header';
 import './side-panel';
 import { ID_RULE, PUBLIC_KEYS_HINT, addressError, certificatesOf, parsePublicKeys, publicKeysText, validId } from '../utils/topology-input';
 import type { ApiError } from '../utils/central-api';
+import { rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText } from '../utils/rebalance';
 import './user-moves-list';
 
 type CellFilter = 'all' | CellState;
@@ -36,6 +37,9 @@ const STATES: Array<{ id: CellState; label: string; text: string }> = [
 ];
 
 const NEW_PARTITION = '__new__';
+
+/** How often the progress of a running rebalance is read again. */
+const REBALANCE_POLL_MS = 5000;
 
 type DeleteRefusal = { kind: 'users' | 'move' | 'tokens' | 'other'; message: string; tokens: number | null };
 
@@ -93,6 +97,15 @@ export class VersolaCellsList extends LitElement {
   @state() private draftPartitionId = '';
   @state() private draftNewPartitionId = '';
   @state() private draftSites: string[] = [];
+  @state() private rebalances: CellRebalance[] = [];
+  /** The cell the "Move users out" dialog is open for. */
+  @state() private rebalanceFrom: CellStatus | null = null;
+  @state() private rebalanceCount = '';
+  @state() private rebalanceTarget = '';
+  @state() private rebalanceError = '';
+  @state() private rebalanceSubmitted = false;
+  @state() private isRebalancing = false;
+  private pollTimer: ReturnType<typeof setInterval> | undefined;
   @query('versola-data-table') private table?: VersolaDataTable<CellStatus>;
   private draftKey = '';
   private draftBaseline = '';
@@ -174,6 +187,45 @@ export class VersolaCellsList extends LitElement {
         color: var(--text-primary);
       }
 
+      dialog.modal {
+        width: min(100% - 2rem, 28rem);
+        box-sizing: border-box;
+        padding: var(--spacing-xl);
+        border: 1px solid var(--border-default);
+        border-radius: var(--radius-lg);
+        background: var(--surface);
+        color: var(--text-primary);
+        box-shadow: var(--shadow-card);
+      }
+
+      dialog.modal::backdrop {
+        background: var(--backdrop);
+      }
+
+      dialog.modal h2 {
+        margin: 0 0 var(--spacing-md);
+        font-size: var(--text-lg);
+      }
+
+      dialog.modal .lead {
+        margin: 0 0 var(--spacing-lg);
+        font-size: var(--text-base);
+        color: var(--text-secondary);
+      }
+
+      dialog.modal .modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: var(--spacing-sm);
+        margin-top: var(--spacing-lg);
+      }
+
+      .progress-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--spacing-sm);
+      }
+
       textarea.compact-input {
         min-height: 9rem;
         font-family: var(--font-mono);
@@ -185,9 +237,26 @@ export class VersolaCellsList extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     void this.loadData();
+    // Moving users out takes a while: the progress of a running one is read again every few seconds.
+    this.pollTimer = setInterval(() => void this.refreshRebalances(), REBALANCE_POLL_MS);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this.pollTimer);
+    super.disconnectedCallback();
+  }
+
+  /** A dialog is modal (Esc, focus trap, backdrop): the native element does that once it is shown. */
+  protected firstUpdated() {
+    this.showDialogs();
+  }
+
+  private showDialogs() {
+    for (const dialog of this.renderRoot.querySelectorAll<HTMLDialogElement>('dialog.modal:not([open])')) dialog.showModal();
   }
 
   updated(changed: Map<string, unknown>) {
+    this.showDialogs();
     const dataChanged = changed.has('cells') || changed.has('regions') || changed.has('partitions') || changed.has('edges');
     if (changed.has('route') || dataChanged) {
       const mode = this.editorMode;
@@ -208,27 +277,100 @@ export class VersolaCellsList extends LitElement {
     this.errorMessage = '';
     try {
       let edgesFailed = false;
-      const [topology, edges] = await Promise.all([
+      const [topology, edges, rebalances] = await Promise.all([
         fetchTopology(),
         fetchEdges().catch(() => {
           edgesFailed = true;
           return [] as Edge[];
         }),
+        // Not needed to read the cells: a failure only hides the progress of moving users out.
+        fetchCellRebalances().catch(() => [] as CellRebalance[]),
       ]);
       if (edgesFailed) this.actionError = 'The edge sites could not be loaded, so they cannot be edited until the page is reloaded.';
       this.cells = topology.cells;
       this.regions = topology.regions;
       this.partitions = topology.partitions;
       this.edges = edges;
+      this.rebalances = rebalances;
     } catch (error) {
       this.errorMessage = error instanceof Error ? error.message : 'Failed to load cells';
       this.cells = [];
       this.regions = [];
       this.partitions = [];
       this.edges = [];
+      this.rebalances = [];
     } finally {
       this.isLoading = false;
     }
+  }
+
+  /** The progress of the rebalances, while one is running; when one has ended the users it moved are counted again. */
+  private async refreshRebalances() {
+    if (!this.rebalances.some(rebalance => rebalance.state === 'running')) return;
+    try {
+      const next = await fetchCellRebalances();
+      const ended = this.rebalances.some(before => before.state === 'running' && next.find(rebalance => rebalance.id === before.id)?.state !== 'running');
+      this.rebalances = next;
+      if (ended) this.cells = (await fetchTopology()).cells;
+    } catch { /* the next read tries again; what is shown stays */ }
+  }
+
+  // ── moving users out ──
+
+  private runningRebalance(cell: CellStatus): CellRebalance | undefined {
+    return this.rebalances.find(rebalance => rebalance.from === cell.id && rebalance.state === 'running');
+  }
+
+  /** Why users cannot be moved out of the cell now; empty when they can. */
+  private rebalanceBlock(cell: CellStatus): string {
+    if (cell.state === 'draining') return 'This cell is being drained, which moves all its users.';
+    if (this.runningRebalance(cell)) return 'Users are already being moved out of this cell.';
+    if (cell.users === 0) return 'The cell holds no users.';
+    return '';
+  }
+
+  private openRebalance(cell: CellStatus) {
+    this.rebalanceFrom = cell;
+    this.rebalanceCount = '';
+    this.rebalanceTarget = '';
+    this.rebalanceError = '';
+    this.rebalanceSubmitted = false;
+    this.isRebalancing = false;
+  }
+
+  private closeRebalance() {
+    this.rebalanceFrom = null;
+  }
+
+  private async submitRebalance(event: Event) {
+    event.preventDefault();
+    const from = this.rebalanceFrom;
+    if (!from || this.isRebalancing) return;
+    this.rebalanceSubmitted = true;
+    if (rebalanceCountError(this.rebalanceCount, from.users)) return;
+    this.isRebalancing = true;
+    this.rebalanceError = '';
+    try {
+      await startCellRebalance({ from: from.id, to: this.rebalanceTarget || undefined, count: Number(this.rebalanceCount.trim()) });
+      this.rebalanceFrom = null;
+      this.rebalances = await fetchCellRebalances();
+    } catch (error) {
+      this.rebalanceError = rebalanceRefusalText((error as ApiError).details) ?? (error instanceof Error ? error.message : 'Failed to start moving the users');
+    } finally {
+      this.isRebalancing = false;
+    }
+  }
+
+  private async handleStopRebalance(rebalance: CellRebalance) {
+    this.actionError = '';
+    try {
+      await stopCellRebalance(rebalance.id);
+    } catch (error) {
+      this.actionError = rebalanceRefusalText((error as ApiError).details) ?? (error instanceof Error ? error.message : 'Failed to stop');
+    }
+    try {
+      this.rebalances = await fetchCellRebalances();
+    } catch { /* the progress is read again by the next poll */ }
   }
 
   // ── routing ──
@@ -393,7 +535,8 @@ export class VersolaCellsList extends LitElement {
         dispatchRecordRoute(this, { edit: null, create: false });
       }
     } catch (error) {
-      this.formError = error instanceof Error ? error.message : 'Failed to save the cell';
+      // The cell is put into the open state and does not agree with the others of its partition, or did not answer: central names the settings.
+      this.formError = rebalanceRefusalText((error as ApiError).details) ?? (error instanceof Error ? error.message : 'Failed to save the cell');
     } finally {
       this.isSaving = false;
     }
@@ -531,10 +674,11 @@ export class VersolaCellsList extends LitElement {
   }
 
   private stateChip(cell: CellStatus) {
+    const differs = cell.settingsDiffer?.length ? html`<span class="chip warn">${statusIcon('alert', 'icon', 14)}Settings differ</span>` : '';
     switch (cell.state) {
-      case 'open': return html`<span class="chip ok">${statusIcon('check', 'icon', 14)}Open</span>`;
-      case 'draining': return html`<span class="chip warn">Draining</span>${cell.drainBlocked ? html`<span class="chip warn">Blocked</span>` : ''}`;
-      default: return html`<span class="chip">Closed</span>`;
+      case 'open': return html`<span class="chip ok">${statusIcon('check', 'icon', 14)}Open</span>${differs}`;
+      case 'draining': return html`<span class="chip warn">Draining</span>${cell.drainBlocked ? html`<span class="chip warn">Blocked</span>` : ''}${differs}`;
+      default: return html`<span class="chip">Closed</span>${differs}`;
     }
   }
 
@@ -572,6 +716,9 @@ export class VersolaCellsList extends LitElement {
     const menuItems = (cell: CellStatus): RowMenuItem[] => [
       { label: 'Open', onSelect: () => this.openView(cell) },
       { label: 'Copy cell ID', onSelect: () => void copyToClipboard(cell.id) },
+      ...(this.canManage && cell.state !== 'draining' ? [{
+        label: 'Move users out…', ariaLabel: `Move users out of ${cell.id}`, disabledReason: this.rebalanceBlock(cell) || undefined, onSelect: () => this.openRebalance(cell),
+      }] : []),
       ...(this.canManage && cell.state === 'closed' ? [{ label: 'Delete cell', danger: true, ariaLabel: `Delete cell ${cell.id}`, onSelect: () => void this.handleDeleteCell(cell) }] : []),
     ];
     return html`
@@ -631,22 +778,103 @@ export class VersolaCellsList extends LitElement {
     return html`${cell.tokens}${cell.tokensUntil ? html`<span class="muted"> · the last expires ${formatDateTime(cell.tokensUntil, localZone())}</span>` : ''}`;
   }
 
+  /** Why a draining cell is waiting, by the closed code central gives. */
+  private drainWaiting(cell: CellStatus) {
+    const text = cell.drainBlocked === 'settings_differ'
+      ? `The open cells of the partition are not configured as this cell is${cell.drainBlockedSettings?.length ? `: they differ in ${settingsText(cell.drainBlockedSettings)}` : ''}. Users are not moved to a cell that differs: make the settings agree, or open a cell that agrees.`
+      : cell.drainBlocked === 'cell_unavailable'
+        ? 'The open cells of the partition did not say what they are configured with, so no user is moved to them. Nothing is moved until one answers.'
+        : 'No open cell of the partition with a weight above 0 can take these users. Nothing is moved until there is one: open a cell or give an open cell a weight.';
+    return html`<div class="banner warn drain-warning" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}The drain is waiting</div>
+      <div>${text}</div></div></div>`;
+  }
+
   private renderUsersCard(cell: CellStatus) {
     const draining = cell.state === 'draining';
+    const block = this.rebalanceBlock(cell);
     return html`
       <versola-record-card heading=${draining ? 'Drain progress' : 'Users and moves'}
         subheading=${draining ? 'The users of this cell are being moved to the other cells of its partition.' : 'The users the directory places in this cell, and the moves that leave it.'} .body=${html`
-        ${draining && cell.drainBlocked ? html`<div class="banner warn drain-warning" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}The drain is waiting</div>
-          <div>No open cell of the partition with a weight above 0 can take these users. Nothing is moved until there is one: open a cell or give an open cell a weight.</div></div></div>` : ''}
+        ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
         ${this.row(draining ? 'Users left' : 'Users', html`${cell.users}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. While there are any, deleting the cell needs force and makes them invalid.</div>`)}
+        ${this.canManage && !draining ? html`<versola-record-row .value=${html`<div class="progress-actions">
+          <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Move users out of ${cell.id}`} ?disabled=${block !== ''} title=${block}
+            @click=${() => this.openRebalance(cell)}>Move users out…</button></div>
+          <div class="hint">Moves some of this cell's users to other cells of its partition. The cell keeps its state and keeps serving the rest.</div>`}></versola-record-row>` : ''}
+      `}></versola-record-card>
+      ${this.renderRebalanceCard(cell)}`;
+  }
+
+  /** The latest rebalance of the cell: how far it has got, and a way to stop it while it runs. */
+  private renderRebalanceCard(cell: CellStatus) {
+    const rebalance = this.rebalances.find(candidate => candidate.from === cell.id);
+    if (!rebalance) return '';
+    const running = rebalance.state === 'running';
+    const stateChip = running ? html`<span class="chip warn">Running</span>` : rebalance.state === 'done' ? html`<span class="chip ok">${statusIcon('check', 'icon', 14)}Done</span>` : html`<span class="chip">Stopped</span>`;
+    return html`
+      <versola-record-card heading="Moving users out" subheading=${running ? 'Some of this cell\'s users are being moved to other cells.' : 'The latest time some of this cell\'s users were moved to other cells.'} .body=${html`
+        ${this.row('State', html`<div class="chips">${stateChip}</div>`)}
+        ${this.row('Target', rebalance.to ? html`<span class="mono">${rebalance.to}</span>` : html`<span class="muted">The open cells of the partition, by weight</span>`)}
+        ${this.row('Asked for', html`${rebalance.count}`)}
+        ${this.row('Moved', html`${rebalance.moved}`)}
+        ${this.row('Failed', html`${rebalance.failed}${rebalance.failed > 0 ? html`<div class="hint">A user whose move failed is not tried again by this rebalance. See User moves below.</div>` : ''}`)}
+        ${this.row('Remaining', html`${rebalance.remaining}`)}
+        ${this.row('Started', html`${formatDateTime(rebalance.startedAt, localZone())}`)}
+        ${running && this.canManage ? html`<versola-record-row .value=${html`<div class="progress-actions">
+          <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Stop moving users out of ${cell.id}`} @click=${() => this.handleStopRebalance(rebalance)}>Stop</button></div>
+          <div class="hint">The moves that have started finish; no more are started.</div>`}></versola-record-row>` : ''}
       `}></versola-record-card>`;
+  }
+
+  /** What central says of the cell's settings: the names it differs in from the others of its partition. */
+  private renderSettingsBanner(cell: CellStatus) {
+    if (!cell.settingsDiffer?.length) return '';
+    return html`<div class="banner warn drain-warning" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}Settings differ from the other cells</div>
+      <div>This cell is configured differently from another cell of its partition in ${settingsText(cell.settingsDiffer)}. No user is moved to or from it, and it is not opened, until they agree. The values are never shown: compare the configuration of the cells.</div></div></div>`;
+  }
+
+  private renderRebalanceDialog() {
+    const from = this.rebalanceFrom;
+    if (!from) return '';
+    const targets = rebalanceTargets(from, this.cells, this.regions);
+    const countError = this.rebalanceSubmitted ? rebalanceCountError(this.rebalanceCount, from.users) : '';
+    return html`
+      <dialog class="modal" aria-labelledby="rebalance-title" @close=${() => this.closeRebalance()}>
+        <form @submit=${this.submitRebalance} novalidate>
+          <h2 id="rebalance-title">Move users out of ${from.id}</h2>
+          <p class="lead">A part of the users of the cell is moved to other cells in the background; the cell keeps its state and serves the rest. The users are picked at random, not the oldest first. Each is signed out of the browser and signs in again; an app holding a refresh token keeps working.</p>
+          <div class="form-group">
+            <label for="rebalance-count">Number of users</label>
+            <input id="rebalance-count" type="text" inputmode="numeric" autocomplete="off" class="compact-input ${countError ? 'input-error' : ''}" .value=${this.rebalanceCount}
+              aria-invalid=${countError ? 'true' : nothing} aria-describedby=${countError ? 'rebalance-count-error' : 'rebalance-count-hint'}
+              @input=${(e: Event) => { this.rebalanceCount = (e.target as HTMLInputElement).value; }} />
+            ${countError ? html`<div class="error-message" id="rebalance-count-error" role="alert">${countError}</div>`
+              : html`<div class="hint" id="rebalance-count-hint">The cell holds ${from.users} user${from.users === 1 ? '' : 's'}.</div>`}
+          </div>
+          <div class="form-group">
+            <label for="rebalance-target">Target cell (Optional)</label>
+            <select id="rebalance-target" class="compact-input" .value=${this.rebalanceTarget} aria-describedby="rebalance-target-hint"
+              @change=${(e: Event) => { this.rebalanceTarget = (e.target as HTMLSelectElement).value; }}>
+              <option value="" ?selected=${this.rebalanceTarget === ''}>The open cells of the partition, by weight</option>
+              ${targets.map(target => html`<option value=${target.id} ?selected=${target.id === this.rebalanceTarget}>${target.id} (${target.regionId})</option>`)}
+            </select>
+            <div class="hint" id="rebalance-target-hint">Open cells of the same partition. A cell that is not configured as ${from.id} is, or does not answer, is not used.</div>
+          </div>
+          ${this.rebalanceError ? html`<div class="editor-error" role="alert">${this.rebalanceError}</div>` : ''}
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" @click=${() => this.closeRebalance()}>Cancel</button>
+            <button type="submit" class="btn btn-primary" ?disabled=${this.isRebalancing}>${this.isRebalancing ? 'Starting…' : 'Move users'}</button>
+          </div>
+        </form>
+      </dialog>`;
   }
 
   private renderGroups(cell: CellStatus) {
     const state = STATES.find(option => option.id === cell.state)!;
     return html`
+      ${this.renderSettingsBanner(cell)}
       <versola-record-card heading="Placement" subheading="Whether new users are placed in this cell, and its share of them." ?editable=${this.canManage} .body=${html`
         ${this.row('State', html`<div class="chips">${this.stateChip(cell)}</div><div class="hint">${state.text}</div>`)}
         ${this.row('Weight', html`${cell.weight}<div class="hint">Its share of new users among the open cells of ${cell.regionId}.</div>`)}
@@ -903,7 +1131,7 @@ export class VersolaCellsList extends LitElement {
     const cell = this.openCell;
     const panel = this.renderPanel(cell);
     if (cell && this.route.layout === 'page') {
-      return html`${this.renderRecordPage(cell)}${this.editorMode === 'view' ? '' : panel}`;
+      return html`${this.renderRecordPage(cell)}${this.editorMode === 'view' ? '' : panel}${this.renderRebalanceDialog()}`;
     }
 
     const canRegister = this.canManage && this.regions.length > 0;
@@ -933,6 +1161,7 @@ export class VersolaCellsList extends LitElement {
         ${this.renderRegions()}
       `}
       ${panel}
+      ${this.renderRebalanceDialog()}
     `;
   }
 }

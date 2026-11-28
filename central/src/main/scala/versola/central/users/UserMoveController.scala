@@ -8,6 +8,7 @@ import versola.util.PageLimit
 import versola.util.http.Observability
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
+import zio.json.ast.Json
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.{UIO, ZIO}
 
@@ -47,6 +48,13 @@ object UserMoveController extends AuditedController:
   private def refused(refusal: MoveRefusal): UIO[Response] =
     val status = refusal match
       case MoveRefusal.NoSuchUser => Status.NotFound
-      case MoveRefusal.InProgress => Status.Conflict
+      case MoveRefusal.InProgress | _: MoveRefusal.SettingsDiffer => Status.Conflict
+      case _: MoveRefusal.CellUnavailable => Status.ServiceUnavailable
       case _ => Status.BadRequest
-    Observability.setError(refusal.code, Some(refusal.message)).as(Response.text(refusal.message).status(status))
+    val body = refusal match
+      // the settings are names of fingerprints, never values
+      case MoveRefusal.SettingsDiffer(settings) =>
+        Response.json(Json.Obj("error" -> Json.Str(refusal.code), "settings" -> Json.Arr(settings.map(Json.Str(_))*)).toJson)
+      case _: MoveRefusal.CellUnavailable => Response.json(Json.Obj("error" -> Json.Str(refusal.code)).toJson)
+      case _ => Response.text(refusal.message)
+    Observability.setError(refusal.code, Some(refusal.message)).as(body.status(status))

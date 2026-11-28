@@ -4,7 +4,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.CellId
 import versola.util.{DatabaseSpecBase, Email, Secret}
 import zio.test.*
-import zio.{Duration, ZIO}
+import zio.{Duration, Task, ZIO}
 
 import java.time.Instant
 import java.util.UUID
@@ -72,6 +72,25 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   private def reach(env: UserMoveRepositorySpec.Env, id: UserId, phases: MovePhase*) =
     env.moves.start(move(id)) *> ZIO.foldLeft(phases)(MovePhase.Leaving): (from, to) =>
       (if to == MovePhase.Arrived then env.moves.arrived(id, "digest-1", t0, t0, t0) else env.moves.advance(id, from, to, t0, t0)).as(to)
+
+  /** The crash of a registration: the address is claimed and no user was created, so there is no event for the cell either. */
+  private def claimed(env: UserMoveRepositorySpec.Env, id: UserId, cell: CellId, at: Instant) =
+    env.users.claim(List(key.email(Email(s"$id@example.com"))), UserDirectoryRecord(id, Some(cell))).unit *>
+      env.fixtures.claimWrittenAt(id, at)
+
+  private def rebalance(id: Int, from: CellId = kz1, to: Option[CellId] = Some(kz2), requested: Int = 2) =
+    CellRebalance(
+      id = UUID.fromString(f"00000000-0000-7000-8000-$id%012d"),
+      fromCell = from,
+      toCell = to,
+      requested = requested,
+      started = 0,
+      state = RebalanceState.Running,
+      createdAt = later(id.toLong),
+      updatedAt = later(id.toLong),
+    )
+
+  private def users5(env: UserMoveRepositorySpec.Env) = ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
 
   override def testCases(env: UserMoveRepositorySpec.Env) =
     List(
@@ -504,7 +523,222 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           yield assertTrue(taken.isEmpty, found.map(m => (m.toCell, m.reason)).contains((kz3, MoveReason.Admin)))
         },
       ),
+      test("when more are due than the limit, the longest overdue are claimed (by their due time, then their start)") {
+        for
+          _ <- env.moves.start(move(u1, startedAt = t0, notBefore = later(5)))
+          _ <- env.moves.start(move(u2, startedAt = later(1), notBefore = t0))
+          _ <- env.moves.start(move(u3, startedAt = later(2), notBefore = t0))
+          claimed <- env.moves.claimDue(later(10), limit = 2, lease = Duration.fromSeconds(60))
+        yield assertTrue(claimed.map(_.userId).toSet == Set(u2, u3))
+      },
+      suite("a claim with no user behind it")(
+        test(
+          "older than the given time, with the move abandoning: the user's identifiers and row are deleted and the move is failed as claim_released",
+        ) {
+          for
+            _ <- claimed(env, u1, kz1, t0)
+            _ <- env.moves.start(move(u1))
+            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
+            user <- env.users.find(u1)
+            owner <- env.users.findByIdentifier(key.email(Email(s"$u1@example.com")))
+            found <- env.moves.find(u1)
+          yield assertTrue(
+            released,
+            user.isEmpty,
+            owner.isEmpty,
+            found.map(m => (m.phase, m.error, m.updatedAt)).contains((MovePhase.Failed, Some(MoveError.ClaimReleased), later(11))),
+          )
+        },
+        test("a young claim is left as it is") {
+          for
+            _ <- claimed(env, u1, kz1, later(20))
+            _ <- env.moves.start(move(u1))
+            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
+            user <- env.users.find(u1)
+            owner <- env.users.findByIdentifier(key.email(Email(s"$u1@example.com")))
+            found <- env.moves.find(u1)
+          yield assertTrue(!released, user.nonEmpty, owner.nonEmpty, found.map(_.phase).contains(MovePhase.Abandoning))
+        },
+        test("a user the directory places in another cell, or whose move is not abandoning, is left as it is") {
+          for
+            _ <- claimed(env, u1, kz2, t0)
+            _ <- env.moves.start(move(u1))
+            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            elsewhere <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
+            _ <- claimed(env, u2, kz1, t0)
+            _ <- env.moves.start(move(u2))
+            leaving <- env.moves.releaseClaim(u2, kz1, createdBefore = later(10), now = later(11))
+            nobody <- env.moves.releaseClaim(u3, kz1, createdBefore = later(10), now = later(11))
+            user1 <- env.users.find(u1)
+            user2 <- env.users.find(u2)
+          yield assertTrue(!elsewhere, !leaving, !nobody, user1.nonEmpty, user2.nonEmpty)
+        },
+        test("a user with an event still waiting for the cell is left as it is: the cell may not have been given it yet") {
+          for
+            _ <- placed(env, u1, kz1)
+            _ <- env.fixtures.claimWrittenAt(u1, t0)
+            _ <- env.moves.start(move(u1))
+            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
+            user <- env.users.find(u1)
+          yield assertTrue(!released, user.nonEmpty)
+        },
+      ),
+      suite("the rebalance of a cell")(
+        test("the smallest and the largest id of the users of a cell are found, and none for a cell with nobody") {
+          for
+            _ <- users5(env)
+            _ <- placed(env, user(9), kz2)
+            range <- env.moves.userIdRange(kz1)
+            none <- env.moves.userIdRange(kz3)
+          yield assertTrue(range.contains((user(1), user(5))), none.isEmpty)
+        },
+        test(
+          "a move is started from the point given on, in the order of the id, with the reason rebalance, and the count of the rebalance is raised",
+        ) {
+          val r = rebalance(1)
+          for
+            _ <- users5(env)
+            created <- env.rebalances.create(r)
+            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(3))
+            second <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(3))
+            third <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(3), retryBefore = t0, point = user(3))
+            found <- env.moves.find(user(3))
+            listed <- env.rebalances.list(10)
+          yield assertTrue(
+            created,
+            first.contains(user(3)),
+            second.contains(user(4)),
+            // asked for two: no third
+            third.isEmpty,
+            found.map(m => (m.fromCell, m.toCell, m.reason, m.phase)).contains((kz1, kz2, MoveReason.Rebalance, MovePhase.Leaving)),
+            listed.map(l => (l.rebalance.started, l.moved, l.failed)) == Vector((2, 0L, 0L)),
+          )
+        },
+        test("with nobody from the point on, the search wraps to the start of the cell's ids") {
+          val r = rebalance(1, requested = 2)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(5))
+            second <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(5))
+          yield assertTrue(first.contains(user(5)), second.contains(user(1)))
+        },
+        test("users with an unfinished move, and users whose last move failed less than retryAfter ago, are skipped") {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.start(move(user(1), to = kz3))
+            _ <- env.moves.start(move(user(2), to = kz3))
+            _ <- giveUp(env, user(2), MovePhase.Leaving, MoveError.DepartFailed, later(100))
+            taken <- ZIO.foreach(1 to 5)(n =>
+              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(200 + n), retryBefore = later(100 - 1), point = user(1)),
+            )
+          yield assertTrue(taken.flatten == Vector(user(3), user(4), user(5)))
+        },
+        test("a failed move is offered again once retryAfter has passed") {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- placed(env, user(1), kz1)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.start(move(user(1), to = kz3))
+            _ <- giveUp(env, user(1), MovePhase.Leaving, MoveError.DepartFailed, later(100))
+            taken <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(800), retryBefore = later(200), point = user(1))
+          yield assertTrue(taken.contains(user(1)))
+        },
+        test("at most cap moves of the rebalance leave the cell at a time") {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            started <- ZIO.foreach(1 to 5)(_ =>
+              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = user(1)),
+            )
+          yield assertTrue(started.flatten.size == 2)
+        },
+        test("instances that start moves together do not start more than the cap, or than were asked for") {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            started <- ZIO.foreachPar(1 to 8)(_ =>
+              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1)),
+            )
+            listed <- env.rebalances.list(10)
+          yield assertTrue(started.flatten.size == 3, started.flatten.distinct.size == 3, listed.map(_.rebalance.started) == Vector(3))
+        },
+        test("a rebalance that is stopped, done, or unknown starts nothing") {
+          val r = rebalance(1)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            stopped <- env.rebalances.stop(r.id, later(1))
+            afterStop <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
+            unknown <-
+              env.moves.startRebalanceMove(UUID.randomUUID(), kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
+            stoppedAgain <- env.rebalances.stop(r.id, later(3))
+          yield assertTrue(stopped, afterStop.isEmpty, unknown.isEmpty, !stoppedAgain)
+        },
+        test("a cell has one running rebalance at a time, and another once it is stopped") {
+          for
+            first <- env.rebalances.create(rebalance(1))
+            second <- env.rebalances.create(rebalance(2))
+            otherCell <- env.rebalances.create(rebalance(3, from = kz2, to = None))
+            running <- env.rebalances.running
+            _ <- env.rebalances.stop(rebalance(1).id, later(5))
+            afterStop <- env.rebalances.create(rebalance(4))
+          yield assertTrue(first, !second, otherCell, running.map(_.fromCell).toSet == Set(kz1, kz2), afterStop)
+        },
+        test("it is done when it has started what it was asked for and none of its moves is unfinished, and the moved and failed ones are counted") {
+          val r = rebalance(1, requested = 2)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            whileMoving <- env.rebalances.finishIfComplete(r.id, later(2))
+            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(3), later(3))
+            _ <- giveUp(env, user(2), MovePhase.Leaving, MoveError.DepartFailed, later(3))
+            finished <- env.rebalances.finishIfComplete(r.id, later(4))
+            again <- env.rebalances.finishIfComplete(r.id, later(5))
+            listed <- env.rebalances.list(10)
+          yield assertTrue(
+            !whileMoving,
+            finished,
+            !again,
+            listed.map(l => (l.rebalance.state, l.moved, l.failed, l.remaining)) == Vector((RebalanceState.Done, 1L, 1L, 0L)),
+          )
+        },
+        test("it is not done while it has started fewer than it was asked for") {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(3), later(3))
+            finished <- env.rebalances.finishIfComplete(r.id, later(4))
+          yield assertTrue(!finished)
+        },
+        test("the next move of a user takes it out of the rebalance's count") {
+          val r = rebalance(1, requested = 1)
+          for
+            _ <- placed(env, user(1), kz1)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(2), later(2))
+            _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(3)))
+            listed <- env.rebalances.list(10)
+          yield assertTrue(listed.map(l => (l.moved, l.failed)) == Vector((0L, 0L)))
+        },
+      ),
     )
 
 object UserMoveRepositorySpec:
-  case class Env(moves: UserMoveRepository, users: UserRepository)
+  /** What the cases need of the store that its own methods cannot produce: a directory row written at a given time. */
+  trait Fixtures:
+    def claimWrittenAt(user: UserId, at: Instant): Task[Unit]
+
+  case class Env(moves: UserMoveRepository, users: UserRepository, rebalances: CellRebalanceRepository, fixtures: Fixtures)

@@ -181,6 +181,10 @@ trait AuthClient:
   /** How many departures `cell` is part of and how many refresh tokens of moved users it still answers `moved` for. */
   def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary]
 
+  /** What `cell` is configured with that every cell of a partition has to agree on, as opaque fingerprints by name
+    * (`GET /cell/fingerprints`): central compares them by name and never reads them. A cell that does not answer fails the call. */
+  def fingerprints(cell: CellId): Task[Map[String, String]]
+
   /** The catalogue of rule names, and what one auth instance says of its antifraud. */
   def antifraudRules: IO[AntifraudListError | Throwable, AntifraudRulesResponse]
 
@@ -247,6 +251,8 @@ object AuthClient:
 
   /** `GET /users/departures/summary` of a cell: departures under way (`leaving`), finished (`moved`), and the refresh tokens that
     * are answered `moved` still (`tokens`), the latest of which expires at `tokensUntil`. */
+  private case class FingerprintsResponse(fingerprints: Map[String, String]) derives JsonCodec
+
   case class DeparturesSummary(leaving: Long, moved: Long, tokens: Long, tokensUntil: Option[Instant]) derives JsonCodec
 
   private case class DepartPayload(userId: UserId, to: CellId, moveId: UUID) derives JsonCodec
@@ -668,6 +674,14 @@ object AuthClient:
       moveCall(Request.get(departuresUrl / "summary")): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DeparturesSummary]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
+
+    override def fingerprints(cell: CellId): Task[Map[String, String]] =
+      moveCall(Request.get(base / "cell" / "fingerprints")): response =>
+        response.body.asString.flatMap: body =>
+          ZIO.fromEither(body.fromJson[FingerprintsResponse]).mapBoth(
+            msg => new RuntimeException(s"Auth response decode failed: $msg"),
+            _.fingerprints,
+          )
 
     /** A call of a move: a status that is not a success fails with [[AuthClient.CellRefused]], which carries the status and the
       * `error` code of the body, nothing else of it, and is not logged here (the processor of the move reports it once). */

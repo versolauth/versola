@@ -23,6 +23,12 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   def place(user: UserId, cell: Option[CellId]): UIO[Unit] = state.update(s => s.copy(directory = s.directory.updated(user, cell)))
 
+  /** The directory row of the user was written at `at`: what [[releaseClaim]] compares with its age. A user placed without this was written at the start of time. */
+  def placedAt(user: UserId, at: Instant): UIO[Unit] = state.update(s => s.copy(written = s.written.updated(user, at)))
+
+  /** The user has an event waiting for `auth`. */
+  def hasPendingEvent(user: UserId): UIO[Unit] = state.update(s => s.copy(pending = s.pending + user))
+
   def unplace(user: UserId): UIO[Unit] = state.update(s => s.copy(directory = s.directory - user))
 
   def cellOf(user: UserId): UIO[Option[CellId]] = state.get.map(_.directory.get(user).flatten)
@@ -56,7 +62,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
     faults.get.flatMap(f => ZIO.fail(Crashed).when(f.dead)) *>
       state.modify: s =>
         val due = s.moves.values.filter(m => m.phase.unfinished && !m.notBefore.isAfter(now)).toVector
-          .sortBy(m => (m.startedAt, m.userId.toString)).take(limit).map(_.copy(notBefore = now.plus(lease)))
+          .sortBy(m => (m.notBefore, m.startedAt, m.userId.toString)).take(limit).map(_.copy(notBefore = now.plus(lease)))
         (due, due.foldLeft(s)(put))
 
   private def change(userId: UserId, phase: MovePhase)(update: UserMove => UserMove): Task[Boolean] =
@@ -126,8 +132,40 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
   override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
     ZIO.dieMessage("the drain is not under test with this repository")
 
+  override def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]] =
+    ZIO.dieMessage("the rebalance is not under test with this repository")
+
+  override def startRebalanceMove(
+      rebalanceId: UUID,
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: UserId,
+  ): Task[Option[UserId]] =
+    ZIO.dieMessage("the rebalance is not under test with this repository")
+
+  override def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean] =
+    write: s =>
+      val named = s.directory.get(userId).flatten.contains(from)
+      val old = !s.written.getOrElse(userId, Instant.EPOCH).isAfter(createdBefore)
+      s.moves.get(userId).filter(_.phase == MovePhase.Abandoning) match
+        case Some(m) if named && old && !s.pending.contains(userId) =>
+          (
+            true,
+            put(s, m.copy(phase = MovePhase.Failed, error = Some(MoveError.ClaimReleased), updatedAt = now)).copy(directory = s.directory - userId),
+          )
+        case _ => (false, s)
+
 object InMemoryUserMoves:
-  private case class State(moves: Map[UserId, UserMove], directory: Map[UserId, Option[CellId]])
+  private case class State(
+      moves: Map[UserId, UserMove],
+      directory: Map[UserId, Option[CellId]],
+      written: Map[UserId, Instant],
+      pending: Set[UserId],
+  )
   private case class Crash(at: Int, applied: Boolean)
   private case class Faults(writes: Int, crash: Option[Crash], dead: Boolean)
 
@@ -139,6 +177,6 @@ object InMemoryUserMoves:
 
   def make: UIO[InMemoryUserMoves] =
     for
-      state <- Ref.make(State(Map.empty, Map.empty))
+      state <- Ref.make(State(Map.empty, Map.empty, Map.empty, Set.empty))
       faults <- Ref.make(Faults(writes = 0, crash = None, dead = false))
     yield InMemoryUserMoves(state, faults)

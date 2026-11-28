@@ -120,6 +120,9 @@ final class CellAuthClient(
   override def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary] =
     registered(cell).flatMap(_.departuresSummary(cell))
 
+  override def fingerprints(cell: CellId): Task[Map[String, String]] =
+    registered(cell).flatMap(_.fingerprints(cell))
+
   override def getUser(id: UserId): Task[Option[AuthClient.UserDto]] =
     of(id).flatMap(_.getUser(id))
 

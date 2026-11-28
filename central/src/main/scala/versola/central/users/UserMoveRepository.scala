@@ -20,7 +20,8 @@ trait UserMoveRepository:
     * user is unfinished. One row per user. */
   def start(move: UserMove): Task[Boolean]
 
-  /** The moves the processor is to work on, oldest first: unfinished, with `notBefore` not after `now`. Each is leased for
+  /** The moves the processor is to work on, the longest overdue first (by `notBefore`, then `startedAt`): unfinished, with `notBefore`
+    * not after `now`. Each is leased for
     * `lease` (its `notBefore` is moved to `now + lease`), so that another instance skips it and takes it over if this one dies.
     * The rows are returned with the lease applied. */
   def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[UserMove]]
@@ -78,6 +79,32 @@ trait UserMoveRepository:
     * directory places in `from` that has no move, a `done` one, or one that failed at or before `retryBefore`. `None` when no
     * move was started: `cap` is reached, or there is nobody left to take. */
   def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]]
+
+  /** The smallest and the largest id of the users the directory places in `cell`; none when it places nobody there. */
+  def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]]
+
+  /** Like [[startDrain]] for the rebalance `rebalanceId`, with reason `Rebalance`: at most `cap` moves with that reason that leave `from`
+    * are unfinished at a time, and nothing is started once the rebalance has started what it was asked for or is no longer running.
+    * The user is the first one the directory places in `from`, in the order of the id, from `point` on, and from the start of the
+    * cell's ids when there is none from there on; one that has no move, a `done` one, or one that failed at or before `retryBefore`.
+    * The count of the rebalance is raised in the same transaction as the move is recorded. */
+  def startRebalanceMove(
+      rebalanceId: UUID,
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: UserId,
+  ): Task[Option[UserId]]
+
+  /** The directory has no user behind the claim of `userId` at `from`: a registration crashed after it claimed the address and before it
+    * created the user. In one transaction, when the directory row names `from`, was written at or before `createdBefore` and the
+    * user has no event waiting for `auth`: its identifiers and its row are deleted, and its move, which must be `abandoning`, is
+    * `failed` with error [[MoveError.ClaimReleased]]. `false`, and nothing changed, otherwise (a young claim, a user that went
+    * elsewhere, one with an event in the outbox, a move that is not `abandoning`). */
+  def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean]
 
 /** What [[UserMoveRepository.flip]] did. */
 enum FlipResult:

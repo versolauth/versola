@@ -41,6 +41,10 @@ object CentralAudit:
   val AdminAuditQueried: AuditKind = AuditKind("admin.audit.queried")
   val SystemBootstrap: AuditKind = AuditKind("system.bootstrap")
 
+  /** The directory held a claim for a user that no cell has (a registration crashed between the claim and the creation of the user),
+    * and central released it: the user and its identifiers are free again. The actor is the system; the target is the user. */
+  val UserClaimReleased: AuditKind = AuditKind("user.claim_released")
+
   // certificates central issues or tracks, recorded where the record of the issuance or the enrolment is written; auth records
   // the refused EST attempts
   val CertEnrolled: AuditKind = AuditKind("cert.enrolled")
@@ -230,7 +234,8 @@ object CentralAudit:
   private val highResources =
     Set("jwks", "client-secret", "resource-secret", "role", "permission", "edge-key", "user-password", "user-roles")
 
-  private val explicit = Set(AdminUserViewed, AdminSecretRevealed, AdminAuditQueried, SystemBootstrap, CertEnrolled, CertRenewed, CertRevoked)
+  private val explicit =
+    Set(AdminUserViewed, AdminSecretRevealed, AdminAuditQueried, SystemBootstrap, UserClaimReleased, CertEnrolled, CertRenewed, CertRevoked)
 
   val catalog: AuditCatalog = new AuditCatalog:
     override def isKnown(kind: AuditKind): Boolean = explicit.contains(kind) || adminResource(kind).isDefined

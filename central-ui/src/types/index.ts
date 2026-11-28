@@ -514,15 +514,21 @@ export interface CellStatus extends Cell {
   tokens?: number;
   /** When the last of those tokens expires. */
   tokensUntil?: string;
-  /** A draining cell that cannot be emptied now: no open cell of its partition (weight above 0) can take its users. */
-  drainBlocked?: 'no_open_cell';
+  /** A draining cell that cannot be emptied now: no open cell of its partition (weight above 0) can take its users (`no_open_cell`), the
+   *  open cells are not configured as it is (`settings_differ`, the names in `drainBlockedSettings`), or they did not answer. */
+  drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
+  /** With `settings_differ`: the names of the settings the draining cell differs in from the open cells. */
+  drainBlockedSettings?: string[];
+  /** The names of the settings (fingerprints) in which the cell differs from another cell of its partition that answered; empty or
+   *  absent when it agrees with them or did not answer. */
+  settingsDiffer?: string[];
 }
 
 export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed';
-export type UserMoveReason = 'admin' | 'drain';
+export type UserMoveReason = 'admin' | 'drain' | 'rebalance';
 export type UserMoveError = 'depart_failed' | 'depart_busy' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
   | 'user_gone' | 'flip_failed' | 'complete_failed' | 'cell_unavailable' | 'source_changed' | 'departure_exists' | 'arrive_rejected'
-  | 'invalid_document' | 'keep_failed';
+  | 'invalid_document' | 'keep_failed' | 'claim_released';
 
 /** One move of a user between cells; there is one per user, the latest. */
 export interface UserMove {
@@ -535,6 +541,27 @@ export interface UserMove {
   updatedAt: string;
   attempts: number;
   error?: UserMoveError;
+}
+
+export type CellRebalanceState = 'running' | 'done' | 'stopped';
+
+/** Part of a cell moved to other cells (`GET /configuration/cells/rebalances`): `count` users of `from`, to `to` or, with none, to the
+ *  open cells of the partition by weight. `from` keeps its state and keeps serving. */
+export interface CellRebalance {
+  id: string;
+  from: string;
+  to?: string;
+  /** How many users were asked for. */
+  count: number;
+  /** Moves it started that are done. */
+  moved: number;
+  /** Moves it started that were abandoned; not tried again by the rebalance. */
+  failed: number;
+  /** What is not moved yet: `count` less `moved` and `failed`. */
+  remaining: number;
+  state: CellRebalanceState;
+  startedAt: string;
+  updatedAt: string;
 }
 
 /** What `GET /configuration/topology` answers. */

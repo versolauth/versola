@@ -14,6 +14,7 @@ export const MOVE_PHASES: Array<{ id: UserMovePhase; label: string; text: string
 export const MOVE_REASONS: Record<UserMoveReason, string> = {
   admin: 'Requested by an administrator',
   drain: 'Draining the cell',
+  rebalance: 'Moving part of the cell',
 };
 
 /** The closed set of codes a move records as its `error`: what central says went wrong, never what a cell answered. */
@@ -33,6 +34,7 @@ export const MOVE_ERRORS: Record<UserMoveError, string> = {
   invalid_document: 'The new cell does not know a tenant, role or client the user\'s data names.',
   keep_failed: 'The new cell could not be told the move is final. Central retries until it succeeds.',
   cell_unavailable: 'A cell of the move is not registered or its address is not usable.',
+  claim_released: 'The old cell has no such user: the directory held the address of a registration that never finished, and it was released.',
 };
 
 export const phaseLabel = (phase: UserMovePhase): string => MOVE_PHASES.find(entry => entry.id === phase)?.label ?? phase;

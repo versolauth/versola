@@ -83,6 +83,10 @@ import versola.central.configuration.topology.{CellId, CellRegistry, TopologyCon
 import versola.central.users.{
   AuthClient,
   CellDrain,
+  CellFingerprints,
+  CellRebalanceController,
+  CellRebalanceRepository,
+  CellRebalanceService,
   DirectoryKey,
   ServiceController,
   UserController,
@@ -126,7 +130,7 @@ import versola.configuration.system.PostgresSystemSettingsRepository
 import versola.configuration.tenants.PostgresTenantRepository
 import versola.configuration.themes.PostgresThemeRepository
 import versola.configuration.topology.PostgresTopologyRepository
-import versola.users.{PostgresUserMoveRepository, PostgresUserRepository}
+import versola.users.{PostgresCellRebalanceRepository, PostgresUserMoveRepository, PostgresUserRepository}
 import versola.util.*
 import versola.util.SequentialLayers.*
 import versola.util.audit.{AuditEventRepository, AuditEvents, AuditTenants}
@@ -204,8 +208,11 @@ object PostgresCentralApp extends VersolaApp("central"):
       SecurityService &
       UserRepository &
       UserMoveRepository &
+      CellRebalanceRepository &
+      CellFingerprints &
       UserService &
       UserMoveService &
+      CellRebalanceService &
       UserMoveSettings &
       AntifraudListRepository &
       AntifraudSettingsRepository &
@@ -266,6 +273,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       DeliverySettingsController.endpoints,
       UserController.endpoints,
       UserMoveController.endpoints,
+      CellRebalanceController.endpoints,
       AntifraudListController.endpoints,
       AntifraudSettingsController.endpoints,
       AntifraudPolicyController.endpoints,
@@ -348,7 +356,8 @@ object PostgresCentralApp extends VersolaApp("central"):
           PostgresServerMetadataRepository.live >++>
           PostgresAuditEventRepository.live >++>
           PostgresUserRepository.live >++>
-          PostgresUserMoveRepository.live
+          PostgresUserMoveRepository.live >++>
+          PostgresCellRebalanceRepository.live
       )
 
   /** This process in the audit log: its host, which is what tells the instances of a deployment apart, and a part that is its own
@@ -407,6 +416,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       // before the topology: it asks the cells what they report of their departures
       AuthClient.routed >++>
       UserMoveSettings.live >++>
+      CellFingerprints.live >++>
       TopologyService.live >++>
       EdgeIdentityService.live >++>
       LocaleCompletenessValidator.live >++> LocaleService.live >++>
@@ -423,6 +433,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       DirectoryKey.live >++>
       UserService.live >++>
       UserMoveService.live >++>
+      CellRebalanceService.live >++>
       AntifraudListDigests.live >++>
       AntifraudListService.live >++>
       AntifraudSettingsService.live >++>

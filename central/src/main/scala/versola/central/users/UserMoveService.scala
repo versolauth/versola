@@ -15,6 +15,20 @@ enum MoveRefusal(val code: String, val message: String):
   case TargetDraining extends MoveRefusal("target_cell_draining", "the target cell is being drained")
   case InProgress extends MoveRefusal("move_in_progress", "a move of the user is in progress")
 
+  /** The two cells are not configured alike in the named settings (`cell_settings_differ`): the user would arrive in a cell that cannot
+    * use what it was given. */
+  case SettingsDiffer(settings: List[String])
+    extends MoveRefusal("cell_settings_differ", s"the cells differ in: ${settings.mkString(", ")}")
+
+  /** A cell of the move did not say what it is configured with, so the move is not started. */
+  case CellUnavailable(cell: CellId) extends MoveRefusal("cell_unavailable", s"cell '$cell' did not answer")
+
+object MoveRefusal:
+  /** What a refusal of the cells' settings is, for a caller that only has [[FingerprintRefusal]]. */
+  def of(refusal: FingerprintRefusal): MoveRefusal = refusal match
+    case FingerprintRefusal.Differ(settings) => MoveRefusal.SettingsDiffer(settings)
+    case FingerprintRefusal.Unavailable(cell) => MoveRefusal.CellUnavailable(cell)
+
 /** Moving a user from the cell that holds it to another cell of the same partition, started by an administrator
   * (versolauth/versola#1051). The move itself is done by [[UserMoveProcessor]]; this only decides whether it may begin.
   */
@@ -26,11 +40,16 @@ trait UserMoveService:
   def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]]
 
 object UserMoveService:
-  val live: ZLayer[UserRepository & UserMoveRepository & TopologyRepository & SecureRandom, Nothing, UserMoveService] =
-    ZLayer.fromFunction(Impl(_, _, _, _))
+  val live: ZLayer[UserRepository & UserMoveRepository & TopologyRepository & SecureRandom & CellFingerprints, Nothing, UserMoveService] =
+    ZLayer.fromFunction(Impl(_, _, _, _, _))
 
-  class Impl(users: UserRepository, moves: UserMoveRepository, topology: TopologyRepository, secureRandom: SecureRandom)
-    extends UserMoveService:
+  class Impl(
+      users: UserRepository,
+      moves: UserMoveRepository,
+      topology: TopologyRepository,
+      secureRandom: SecureRandom,
+      fingerprints: CellFingerprints,
+  ) extends UserMoveService:
     override def start(userId: UserId, to: CellId): IO[MoveRefusal | Throwable, Unit] =
       for
         user <- users.find(userId).someOrFail(MoveRefusal.NoSuchUser)
@@ -45,6 +64,8 @@ object UserMoveService:
         _ <- ZIO.fail(MoveRefusal.OtherPartition)
           .unless(partitionOf.get(source.regionId).exists(partitionOf.get(target.regionId).contains))
         _ <- ZIO.fail(MoveRefusal.TargetDraining).when(target.state == CellState.Draining)
+        // last, so that the cheaper refusals are not answered by a call to two cells; a cell that does not answer is a refusal too
+        _ <- fingerprints.check(Vector(from, to)).mapError(MoveRefusal.of)
         now <- Clock.instant
         // new at every start: it binds what the target is given to this move and to no earlier one
         moveId <- secureRandom.nextUUIDv7

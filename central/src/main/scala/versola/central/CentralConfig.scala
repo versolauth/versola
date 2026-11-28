@@ -4,6 +4,7 @@ import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.{EdgeId, EdgeSigningKey}
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellId
+import versola.central.users.UserMoveSettings
 import versola.util.Secret
 import zio.http.URL
 import zio.json.ast.Json
@@ -49,6 +50,9 @@ case class CentralConfig(
       * `mtls` is told to the edge when it enrols; absent, no partner (or partner edge) can be created, because a token has to
       * say where to enrol. */
     publicUrls: Option[CentralConfig.PublicUrlsConfig] = None,
+    /** How the moves of users between cells are driven (`user-moves { parallel, batch-size, poll-interval, max-attempts, retry-after,
+      * parked-for, max-redeliveries, lease, max-backoff }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
+    userMoves: UserMoveSettings = UserMoveSettings(),
 ):
   /** `client-certificates` only where it names a CA. A config with no such block still decodes to
     * `Some(defaults)` -- every field has a default, so an absent block parses -- and must read as

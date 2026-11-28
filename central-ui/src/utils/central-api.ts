@@ -22,6 +22,7 @@ import type {
   CreatePartnerRequest,
   CreatedPartner,
   Cell,
+  CellRebalance,
   EdgeGroup,
   EdgeGroupKind,
   Partner,
@@ -1552,6 +1553,27 @@ export async function deleteCell(cellId: string, options: { lost?: boolean; forc
     method: 'DELETE',
     query: { cellId, ...(options.lost ? { lost: 'true' } : {}), ...(options.force ? { force: 'true' } : {}) },
   });
+}
+
+/** Moves `count` users out of `from` to `to`, or to the open cells of the partition by weight when there is none; answers the id of the
+ *  rebalance. The refusals are `{"error": code}` (the cells' settings in `settings`) and are in the error's `bodyText`. */
+export async function startCellRebalance(rebalance: { from: string; to?: string; count: number }): Promise<string> {
+  const answer = await request<{ id: string }>('/configuration/cells/rebalance', {
+    method: 'POST',
+    body: { from: rebalance.from, ...(rebalance.to ? { to: rebalance.to } : {}), count: rebalance.count },
+  });
+  return answer.id;
+}
+
+/** The rebalances, newest first. Read fresh: the progress is what is asked for. */
+export async function fetchCellRebalances(): Promise<CellRebalance[]> {
+  const response = await request<{ rebalances: CellRebalance[] }>('/configuration/cells/rebalances', { query: { limit: 100 }, fresh: true });
+  return response.rebalances;
+}
+
+/** Stops a running rebalance; the moves it has started finish. */
+export async function stopCellRebalance(id: string): Promise<void> {
+  await requestVoid('/configuration/cells/rebalances', { method: 'DELETE', query: { id } });
 }
 
 /** The region of one of the operator's own edges; `null` takes it out of any region. */

@@ -1,13 +1,16 @@
 package versola.central.users
 
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.audit.CentralAudit
 import versola.central.configuration.topology.CellId
+import versola.util.audit.{ActorType, AuditDraft, AuditEvents, AuditUnavailable}
 import zio.*
 import zio.metrics.Metric
 import zio.test.*
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.TimeoutException
 
 /** The driver of a move between cells (versolauth/versola#1051): each phase in turn against stubbed cells, a crash between any two
   * writes, the retries before and after the flip, and the settle time kept by the clock and not by a sleep. */
@@ -23,7 +26,11 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
   private val liveAt = Instant.parse("2026-11-28T10:00:00Z")
   private val sealedRows = AuthClient.DepartureExport(envelope, digest, liveAt)
 
-  private case class Fixture(moves: InMemoryUserMoves, client: Stub[AuthClient], processor: UserMoveProcessor.Live)
+  private final class RecordingAudit(drafts: Ref[Vector[AuditDraft]]) extends AuditEvents:
+    override def record(draft: AuditDraft): IO[AuditUnavailable.type, Unit] = drafts.update(_ :+ draft)
+    override def recordBestEffort(draft: AuditDraft): UIO[Unit] = drafts.update(_ :+ draft)
+
+  private case class Fixture(moves: InMemoryUserMoves, client: Stub[AuthClient], processor: UserMoveProcessor.Live, audit: Ref[Vector[AuditDraft]])
 
   private def fixture: UIO[Fixture] = InMemoryUserMoves.make.flatMap(fixtureOver)
 
@@ -32,7 +39,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
     for
       client = stub[AuthClient]
       fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-    yield Fixture(moves, client, UserMoveProcessor.Live(settings, moves, client, fiber))
+      drafts <- Ref.make(Vector.empty[AuditDraft])
+    yield Fixture(moves, client, UserMoveProcessor.Live(settings, moves, client, RecordingAudit(drafts), fiber), drafts)
 
   private def newMove(phase: MovePhase, now: Instant) =
     UserMove(
@@ -70,6 +78,9 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       f.client.cancelDeparture.succeedsWith(()) *>
       f.client.discardArrival.succeedsWith(())
 
+  /** One phase of the stored move, as a pass used to take it before a claimed move was carried on: what each phase does by itself. */
+  private def stepOnce(f: Fixture): Task[Unit] = f.moves.find(userId).someOrFailException.flatMap(f.processor.step)
+
   private def phaseOf(f: Fixture) = f.moves.find(userId).map(_.map(_.phase))
 
   /** Passes over the moves until none is due, with the clock moving past every lease and backoff in between. */
@@ -79,6 +90,21 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
   private def failedAt(attempts: Int, f: Fixture) =
     ZIO.foreachDiscard(1 to attempts)(_ => f.processor.processOnce *> TestClock.adjust(settings.maxBackoff + 1.second))
 
+  /** The source answers that it has no such user on every attempt, `ageHours` after the claim was written. */
+  private def lacking(ageHours: Long, answer: Throwable = AuthClient.CellRefused(404, Some("user_not_found")), pending: Boolean = false) =
+    for
+      f <- fixture
+      _ <- cellsAnswer(f)
+      _ <- f.client.depart.failsWith(answer)
+      _ <- TestClock.adjust(ageHours.hours)
+      _ <- begun(f)
+      _ <- ZIO.when(pending)(f.moves.hasPendingEvent(userId))
+      _ <- failedAt(settings.maxAttempts, f)
+      move <- f.moves.find(userId)
+      directory <- f.moves.cellOf(userId)
+      audit <- f.audit.get
+    yield (move, directory, audit)
+
   def spec = suite("UserMoveProcessor")(
     suite("the phases in turn")(
       test("the source is told first and the rows are read at once: its answer means no write is in flight, so nothing is waited for") {
@@ -86,15 +112,13 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- begun(f)
-          told <- f.processor.processOnce
+          _ <- stepOnce(f)
           afterTold <- f.moves.find(userId)
           // no time has passed
-          read <- f.processor.processOnce
+          _ <- stepOnce(f)
         yield assertTrue(
-          told,
           f.client.depart.calls == List((source, userId, target, moveId)),
           afterTold.map(m => (m.phase, m.departedAt.isDefined)).contains((MovePhase.Leaving, true)),
-          read,
           // the first export of the move asks for no instant: it fixes it
           f.client.exportDeparture.calls == List((source, userId, None)),
         )
@@ -136,8 +160,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- begun(f)
-          _ <- f.processor.processOnce
-          _ <- f.processor.processOnce
+          _ <- stepOnce(f)
+          _ <- stepOnce(f)
           phase <- phaseOf(f)
           directory <- f.moves.cellOf(userId)
         yield assertTrue(
@@ -153,11 +177,11 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- begun(f, MovePhase.Arrived)
-          _ <- f.processor.processOnce
+          _ <- stepOnce(f)
           flipped <- phaseOf(f)
           directory <- f.moves.cellOf(userId)
           completedBefore = f.client.completeDeparture.calls
-          _ <- f.processor.processOnce
+          _ <- stepOnce(f)
           done <- phaseOf(f)
         yield assertTrue(
           flipped.contains(MovePhase.Flipped),
@@ -169,6 +193,52 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
         )
+      },
+      test("a claimed move is carried through all its phases in one pass, with the clock standing still") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          claimed <- f.processor.processOnce
+          move <- f.moves.find(userId)
+        yield assertTrue(
+          claimed,
+          move.map(_.phase).contains(MovePhase.Done),
+          f.client.depart.calls.size == 1,
+          f.client.arrive.calls.size == 1,
+        )
+      },
+      test("a claimed move stops in its pass at the step that fails, with the backoff of the failure, and goes on after it") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          waiting <- f.moves.find(userId)
+          _ <- f.client.arrive.succeedsWith(())
+          // before the backoff has passed nothing is due
+          early <- f.processor.processOnce
+          _ <- TestClock.adjust(settings.maxBackoff + 1.second)
+          _ <- f.processor.processOnce
+          done <- f.moves.find(userId)
+        yield assertTrue(
+          waiting.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.ArriveFailed))),
+          waiting.exists(_.notBefore.isAfter(Instant.EPOCH)),
+          !early,
+          done.map(_.phase).contains(MovePhase.Done),
+        )
+      },
+      test("a move that another instance holds the lease of is not carried on by a pass that did not claim it") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          // another instance claimed it: its lease runs
+          _ <- f.moves.claimDue(Instant.EPOCH, 16, settings.lease)
+          claimed <- f.processor.processOnce
+          move <- f.moves.find(userId)
+        yield assertTrue(!claimed, move.map(_.phase).contains(MovePhase.Leaving), f.client.depart.calls.isEmpty)
       },
       test("a move that runs to the end ends done with each cell told exactly once") {
         for
@@ -357,7 +427,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           conflict <- f.moves.find(userId)
           g <- fixture
           _ <- cellsAnswer(g)
-          _ <- g.client.depart.failsWith(AuthClient.CellRefused(404))
+          _ <- g.client.depart.failsWith(AuthClient.CellRefused(404, Some("user_not_found")))
           _ <- begun(g)
           _ <- g.processor.processOnce
           missing <- g.moves.find(userId)
@@ -391,8 +461,64 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           stuck.map(m => (m.phase, m.error)).contains((MovePhase.Abandoning, Some("depart_failed"))),
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("depart_failed"))),
           f.client.discardArrival.calls.size == 2,
-          f.client.cancelDeparture.calls == List((source, userId)),
+          // the source is told again with every repeat of the clean-up: the call is idempotent
+          f.client.cancelDeparture.calls == List((source, userId), (source, userId)),
           f.client.depart.calls.size == settings.maxAttempts,
+        )
+      },
+      test(
+        "the source serves the user again after one pass even when the target fails every call, and the move stays abandoning until the discard succeeds",
+      ) {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.discardArrival.failsWith(AuthClient.CellRefused(503))
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.moves.beginAbandon(userId, MovePhase.Arrived, MoveError.ArriveRejected, Instant.EPOCH, Instant.EPOCH)
+          _ <- f.processor.processOnce
+          afterOne <- f.moves.find(userId)
+          // not finished, so another move of the user to the same target is refused by the unfinished-move rule
+          now <- Clock.instant
+          second <- f.moves.start(newMove(MovePhase.Leaving, now).copy(moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a2")))
+          unfinished <- f.moves.unfinished(userId)
+          _ <- failedAt(3, f)
+          stillStuck <- f.moves.find(userId)
+          _ <- f.client.discardArrival.succeedsWith(())
+          _ <- TestClock.adjust(settings.maxBackoff + 1.second)
+          _ <- f.processor.processOnce
+          over <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          f.client.cancelDeparture.calls.nonEmpty,
+          // after the one pass: the source was told before the target was asked, and the target failed
+          afterOne.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Abandoning, 1, Some(MoveError.ArriveRejected))),
+          !second,
+          unfinished,
+          stillStuck.map(_.phase).contains(MovePhase.Abandoning),
+          over.map(_.phase).contains(MovePhase.Failed),
+          directory.contains(source),
+        )
+      },
+      test("a second instance that takes over an abandoning move whose target is down serves the user again and finishes the discard") {
+        for
+          f <- fixture
+          other <- fixtureOver(f.moves)
+          _ <- cellsAnswer(f)
+          _ <- cellsAnswer(other)
+          _ <- f.client.discardArrival.failsWith(AuthClient.CellRefused(503))
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.moves.beginAbandon(userId, MovePhase.Arrived, MoveError.ArriveFailed, Instant.EPOCH, Instant.EPOCH)
+          _ <- f.processor.processOnce
+          stuck <- f.moves.find(userId)
+          _ <- TestClock.adjust(settings.maxBackoff + 1.second)
+          _ <- other.processor.processOnce
+          over <- f.moves.find(userId)
+        yield assertTrue(
+          stuck.map(_.phase).contains(MovePhase.Abandoning),
+          over.map(_.phase).contains(MovePhase.Failed),
+          f.client.cancelDeparture.calls.size == 1,
+          other.client.cancelDeparture.calls.size == 1,
+          other.client.discardArrival.calls == List((target, userId, moveId)),
         )
       },
       test("an abandoning move is cleaned up without limit, backing off, and does not lose the reason it was given up for") {
@@ -703,10 +829,85 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("invalid_document"))))
       },
     ),
+    suite("a claim of the directory with no user behind it")(
+      test("older than the safety age: released after the attempts, the move ends failed as claim_released, with an audit event of the system") {
+        for
+          (move, directory, audit) <- lacking(ageHours = 2)
+        yield assertTrue(
+          move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.ClaimReleased))),
+          directory.isEmpty,
+          audit.map(d => (d.kind, d.actor.map(_._1), d.target, d.userId.map(_.toString))) ==
+            Vector((CentralAudit.UserClaimReleased, Some(ActorType.system), Some(("user", userId.toString)), Some(userId.toString))),
+        )
+      },
+      test("the claim is not released before the attempts are used up") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.depart.failsWith(AuthClient.CellRefused(404, Some("user_not_found")))
+          _ <- TestClock.adjust(2.hours)
+          _ <- begun(f)
+          _ <- failedAt(settings.maxAttempts - 1, f)
+          move <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(move.map(_.phase).contains(MovePhase.Leaving), directory.contains(source))
+      },
+      test("a young claim is never released: the move fails as source_lacks_user and the claim stays") {
+        for
+          (move, directory, audit) <- lacking(ageHours = 0)
+        yield assertTrue(
+          move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.SourceLacksUser))),
+          directory.contains(source),
+          audit.isEmpty,
+        )
+      },
+      test("a cell that did not answer, or answered something that is not that it has no such user, is not 'lacks user'") {
+        ZIO.foreach(
+          List(
+            AuthClient.CellRefused(503, None),
+            AuthClient.CellRefused(500, Some("internal")),
+            AuthClient.CellRefused(404, None),
+            AuthClient.CellRefused(404, Some("not_found")),
+            TimeoutException("the cell did not answer"),
+            AuthClient.CellNotRegistered(source),
+          ),
+        )(answer => lacking(ageHours = 2, answer = answer)).map: outcomes =>
+          assertTrue(
+            outcomes.forall((_, directory, audit) => directory.contains(source) && audit.isEmpty),
+            outcomes.forall((move, _, _) => !move.flatMap(_.error).contains(MoveError.ClaimReleased)),
+            outcomes.forall((move, _, _) => !move.flatMap(_.error).contains(MoveError.SourceLacksUser)),
+          )
+      },
+      test("a user the source has is never released: the move goes through and the directory names the target") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- TestClock.adjust(2.hours)
+          _ <- begun(f)
+          _ <- untilDone(f)
+          move <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+          audit <- f.audit.get
+        yield assertTrue(move.map(_.phase).contains(MovePhase.Done), directory.contains(target), audit.isEmpty)
+      },
+      test("a user with an event still waiting for the cell is not released: it may be that the cell has not been given it yet") {
+        for
+          (move, directory, audit) <- lacking(ageHours = 2, pending = true)
+        yield assertTrue(
+          move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.SourceLacksUser))),
+          directory.contains(source),
+          audit.isEmpty,
+        )
+      },
+    ),
     suite("the answer of a cell is recorded under a code of the processor's own")(
       test("every refusal of the target and of the source maps to a code of the closed set, and none carries what the cell said") {
         val cases = List(
-          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(404, None), MoveError.SourceLacksUser),
+          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(404, Some("user_not_found")), MoveError.SourceLacksUser),
+          // a 404 that is not the cell saying it has no such user (a proxy, a route the cell lacks) says nothing of the user
+          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(404, None), MoveError.DepartFailed),
+          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(404, Some("not_found")), MoveError.DepartFailed),
+          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(503, Some("user_not_found")), MoveError.DepartFailed),
           (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(409, Some("departure_exists")), MoveError.DepartureExists),
           (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(409, Some("something_else")), MoveError.DepartFailed),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(409, Some("user_exists")), MoveError.TargetHasUser),

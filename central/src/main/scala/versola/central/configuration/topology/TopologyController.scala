@@ -148,7 +148,15 @@ object TopologyController extends AuditedController:
       case _: TopologyError.Invalid => ("topology_invalid", Status.BadRequest)
       case _: TopologyError.Missing => ("topology_missing", Status.NotFound)
       case _: TopologyError.Conflict => ("topology_conflict", Status.Conflict)
-    Observability.setError(code, Some(error.message)).as(Response.text(error.message).status(status))
+      case _: TopologyError.SettingsDiffer => ("cell_settings_differ", Status.Conflict)
+      case _: TopologyError.CellUnavailable => ("cell_unavailable", Status.ServiceUnavailable)
+    val body = error match
+      // the names of the settings, never their values
+      case TopologyError.SettingsDiffer(settings) =>
+        Response.json(Json.Obj("error" -> Json.Str(code), "settings" -> Json.Arr(settings.map(Json.Str(_))*)).toJson)
+      case _: TopologyError.CellUnavailable => Response.json(Json.Obj("error" -> Json.Str(code)).toJson)
+      case _ => Response.text(error.message)
+    Observability.setError(code, Some(error.message)).as(body.status(status))
 
 case class TopologyResponse(
     partitions: Vector[PartitionRecord],
@@ -163,7 +171,11 @@ case class TopologyResponse(
   * @param tokens refresh tokens of moved users the cell still answers `moved` for, from the cell's own report; absent when the
   *   cell did not answer
   * @param tokensUntil when the last of those tokens expires; absent with `tokens`, or when there are none
-  * @param drainBlocked set on a draining cell that no open cell of its partition can take users from (`no_open_cell`)
+  * @param drainBlocked set on a draining cell that no open cell of its partition can take users from: `no_open_cell`, `settings_differ`
+  *   (the open cells are not configured as the cell is; the names are in `drainBlockedSettings`) or `cell_unavailable` (they did not answer)
+  * @param drainBlockedSettings the names of the settings the draining cell differs in from the open cells, with `settings_differ`
+  * @param settingsDiffer the names of the settings in which the cell differs from another cell of its partition that answered; empty
+  *   when it agrees with them
   */
 case class CellResponse(
     id: CellId,
@@ -179,6 +191,8 @@ case class CellResponse(
     tokens: Option[Long],
     tokensUntil: Option[Instant],
     drainBlocked: Option[String],
+    drainBlockedSettings: List[String],
+    settingsDiffer: List[String],
 ) derives Schema, JsonCodec
 
 object CellResponse:
@@ -197,6 +211,8 @@ object CellResponse:
       tokens = status.flatMap(_.departures).map(_.tokens),
       tokensUntil = status.flatMap(_.departures).flatMap(_.tokensUntil),
       drainBlocked = status.flatMap(_.drainBlocked),
+      drainBlockedSettings = status.fold(Nil)(_.drainBlockedSettings),
+      settingsDiffer = status.fold(Nil)(_.settingsDiffer),
     )
 
 case class SetEdgeRegionRequest(

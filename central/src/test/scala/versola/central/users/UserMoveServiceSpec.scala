@@ -57,7 +57,8 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val moves = stub[UserMoveRepository]
     val topology = stub[TopologyRepository]
     val random = stub[SecureRandom]
-    val service = UserMoveService.Impl(users, moves, topology, random)
+    val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
+    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints)
     val ready: UIO[Unit] =
       users.find.succeedsWith(held) *> topology.getCells.succeedsWith(registered) *> topology.getRegions.succeedsWith(regions) *>
         moves.start.succeedsWith(true) *>
@@ -156,6 +157,36 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.moves.start.succeedsWith(false)
         result <- env.service.start(userId, CellId("kz-2")).either
       yield assertTrue(result == Left(MoveRefusal.InProgress))
+    },
+    test("cells that differ in a setting are refused with the names, and nothing is recorded") {
+      val env = Env()
+      for
+        _ <- env.fingerprints.set(CellId("kz-1"), Some(FakeCellFingerprints.of(Map.empty)))
+        _ <- env.fingerprints.set(CellId("kz-2"), Some(FakeCellFingerprints.of(Map("issuer" -> "zz", "passwords-secret" -> "yy"))))
+        result <- refused(env, "kz-2")
+      yield assertTrue(result == Left(MoveRefusal.SettingsDiffer(List("issuer", "passwords-secret"))), env.moves.start.calls.isEmpty)
+    },
+    test("a cell that does not say what it is configured with is refused as unavailable, whichever of the two it is") {
+      val env = Env()
+      for
+        _ <- env.fingerprints.set(CellId("kz-2"), None)
+        target <- refused(env, "kz-2")
+        _ <- env.fingerprints.set(CellId("kz-2"), Some(FakeCellFingerprints.of(Map.empty)))
+        _ <- env.fingerprints.set(CellId("kz-1"), None)
+        source <- env.service.start(userId, CellId("kz-2")).either
+      yield assertTrue(
+        target == Left(MoveRefusal.CellUnavailable(CellId("kz-2"))),
+        source == Left(MoveRefusal.CellUnavailable(CellId("kz-1"))),
+        env.moves.start.calls.isEmpty,
+      )
+    },
+    test("the refusals of the request itself come before the cells are asked what they are configured with") {
+      val env = Env()
+      for
+        _ <- env.fingerprints.set(CellId("kz-1"), None)
+        sameCell <- refused(env, "kz-1")
+        otherPartition <- env.service.start(userId, CellId("uz-1")).either
+      yield assertTrue(sameCell == Left(MoveRefusal.SameCell), otherPartition == Left(MoveRefusal.OtherPartition))
     },
     test("the moves are listed as asked") {
       val env = Env()

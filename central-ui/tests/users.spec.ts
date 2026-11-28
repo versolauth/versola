@@ -936,6 +936,26 @@ test.describe('move to another cell', () => {
     await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert')).toContainText('already in progress');
   });
 
+  test('a refusal of 409, cell_settings_differ, names the settings the cells differ in', async ({ page }) => {
+    await openRecord(page, { state: cellsState });
+    await page.route('**/users/move', route => route.fulfill({
+      status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_settings_differ', settings: ['password-hashing', 'issuer'] }),
+    }));
+    await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
+    await page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('button', { name: 'Move user' }).click();
+    const alert = page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert');
+    await expect(alert).toContainText('they differ in the password hashing parameters, the issuer');
+    await expect(alert).not.toContainText('already in progress');
+  });
+
+  test('a refusal of 503, cell_unavailable, says that a cell did not answer', async ({ page }) => {
+    await openRecord(page, { state: cellsState });
+    await page.route('**/users/move', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'cell_unavailable' }) }));
+    await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
+    await page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('button', { name: 'Move user' }).click();
+    await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert')).toContainText('did not say what it is configured with');
+  });
+
   test('a refusal of 404 is shown in the dialog', async ({ page }) => {
     await openRecord(page, { state: cellsState });
     await page.route('**/users/move', route => route.fulfill({ status: 404, contentType: 'text/plain', body: 'there is no such user' }));

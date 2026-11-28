@@ -119,7 +119,14 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Ok,
       setup = stubs =>
         stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map(EdgeId("edge-1") -> almaty.id))) *>
-          stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(users = 0, moving = 0, departures = None, drainBlocked = None))),
+          stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
+            users = 0,
+            moving = 0,
+            departures = None,
+            drainBlocked = None,
+            drainBlockedSettings = Nil,
+            settingsDiffer = Nil,
+          ))),
       verify = (response, _) =>
         for body <- response.body.asString
         yield assertTrue(
@@ -140,6 +147,8 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 departures =
                   Some(AuthClient.DeparturesSummary(leaving = 1, moved = 9, tokens = 4, tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z")))),
                 drainBlocked = Some("no_open_cell"),
+                drainBlockedSettings = Nil,
+                settingsDiffer = Nil,
               ),
             ),
           ),
@@ -154,6 +163,8 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             field("tokens").contains(Json.Num(4)),
             field("tokensUntil").contains(Json.Str("2027-01-01T00:00:00Z")),
             field("drainBlocked").contains(Json.Str("no_open_cell")),
+            field("drainBlockedSettings").contains(Json.Arr()),
+            field("settingsDiffer").contains(Json.Arr()),
             // the record's own fields are where they were
             field("id").contains(Json.Str("kz-1")),
             field("state").contains(Json.Str("open")),
@@ -165,7 +176,14 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Ok,
       setup = stubs =>
         stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty)) *>
-          stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(users = 5, moving = 0, departures = None, drainBlocked = None))),
+          stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
+            users = 5,
+            moving = 0,
+            departures = None,
+            drainBlocked = None,
+            drainBlockedSettings = Nil,
+            settingsDiffer = Nil,
+          ))),
       verify = (response, _) =>
         for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
         yield
@@ -192,6 +210,57 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = json(Method.POST, cells, cell.toJson),
       expectedStatus = Status.Conflict,
       setup = _.topology.createCell.failsWith(TopologyError.Conflict("cell 'kz-1' already exists")),
+    ),
+    testCase(
+      description = "a cell put into the open state that differs from the others is 409 cell_settings_differ, with the names and no value",
+      request = json(Method.PUT, cells, cell.toJson),
+      expectedStatus = Status.Conflict,
+      setup = _.topology.updateCell.failsWith(TopologyError.SettingsDiffer(List("issuer", "password-hashing"))),
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(
+            body.fromJson[Json.Obj] == Right(
+              Json.Obj("error" -> Json.Str("cell_settings_differ"), "settings" -> Json.Arr(Json.Str("issuer"), Json.Str("password-hashing"))),
+            ),
+          ),
+        ),
+    ),
+    testCase(
+      description = "a cell that did not answer what it is configured with is not opened: 503 cell_unavailable",
+      request = json(Method.PUT, cells, cell.toJson),
+      expectedStatus = Status.ServiceUnavailable,
+      setup = _.topology.updateCell.failsWith(TopologyError.CellUnavailable(CellId("kz-1"))),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str("cell_unavailable"))))),
+    ),
+    testCase(
+      description = "a cell that differs from the others says in which settings, in the answer the console reads",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty)) *>
+          stubs.topology.cellStatuses.succeedsWith(
+            Map(
+              cell.id -> CellStatus(
+                users = 1,
+                moving = 0,
+                departures = None,
+                drainBlocked = Some("settings_differ"),
+                drainBlockedSettings = List("issuer"),
+                settingsDiffer = List("issuer", "password-hashing"),
+              ),
+            ),
+          ),
+      verify = (response, _) =>
+        for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
+        yield
+          val kz1 = body.fields.collectFirst { case ("cells", Json.Arr(cells)) => cells.head.asInstanceOf[Json.Obj] }.get
+          def field(name: String) = kz1.fields.collectFirst { case (`name`, value) => value }
+          assertTrue(
+            field("settingsDiffer").contains(Json.Arr(Json.Str("issuer"), Json.Str("password-hashing"))),
+            field("drainBlocked").contains(Json.Str("settings_differ")),
+            field("drainBlockedSettings").contains(Json.Arr(Json.Str("issuer"))),
+          ),
     ),
     testCase(
       description = "an update of a cell that does not exist is 404",

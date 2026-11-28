@@ -2,10 +2,10 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, chipStyles, formStyles } from '../styles/components';
-import type { Cell, UserMove, UserMovePhase } from '../types';
+import type { Cell, UserMove, UserMovePhase, UserMoveReason } from '../types';
 import { fetchUserMoves } from '../utils/users-api';
 import { formatDateTime, localZone } from '../utils/date-format';
-import { MOVE_PHASES, errorLabel, phaseLabel, reasonLabel } from '../utils/user-moves';
+import { MOVE_PHASES, MOVE_REASONS, errorLabel, phaseLabel, reasonLabel } from '../utils/user-moves';
 import { statusIcon } from './status-icon';
 import type { DataTableColumn } from './data-table';
 import './data-table';
@@ -29,6 +29,8 @@ export class VersolaUserMoves extends LitElement {
   @state() private moves: UserMove[] = [];
   @state() private phase: PhaseFilter = 'all';
   @state() private cell = '';
+  /** Who started the move: asked for by an administrator, a drain, or moving part of a cell. Central has no such filter, so it is applied here. */
+  @state() private reason: '' | UserMoveReason = '';
   @state() private isLoading = false;
   @state() private errorMessage = '';
   private loadSeq = 0;
@@ -117,6 +119,10 @@ export class VersolaUserMoves extends LitElement {
     }
   }
 
+  private get shown(): UserMove[] {
+    return this.reason ? this.moves.filter(move => move.reason === this.reason) : this.moves;
+  }
+
   private renderTable() {
     const zone = localZone();
     const columns: DataTableColumn<UserMove>[] = [
@@ -132,7 +138,7 @@ export class VersolaUserMoves extends LitElement {
     return html`
       <versola-data-table
         .columns=${columns}
-        .rows=${this.moves}
+        .rows=${this.shown}
         .rowKey=${(move: UserMove) => move.userId}
       ></versola-data-table>`;
   }
@@ -152,13 +158,18 @@ export class VersolaUserMoves extends LitElement {
             <option value="" ?selected=${this.cell === ''}>Any cell</option>
             ${this.cells.map(cell => html`<option value=${cell.id} ?selected=${cell.id === this.cell}>${cell.id}</option>`)}
           </select>
+          <select aria-label="Filter moves by reason" .value=${this.reason}
+            @change=${(e: Event) => { this.reason = (e.target as HTMLSelectElement).value as '' | UserMoveReason; }}>
+            <option value="" ?selected=${this.reason === ''}>Any reason</option>
+            ${(Object.keys(MOVE_REASONS) as UserMoveReason[]).map(reason => html`<option value=${reason} ?selected=${reason === this.reason}>${MOVE_REASONS[reason]}</option>`)}
+          </select>
           <button type="button" class="btn btn-secondary" ?disabled=${this.isLoading} @click=${() => this.load()}>Refresh</button>
         </div>
         ${flipped.length ? html`<div class="banner warn" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${flipped.length} move${flipped.length === 1 ? ' is' : 's are'} flipped but not complete</div>
           <div>The directory names the new cell, so the move is never rolled back, but the old cell does not serve these users until it completes. Central retries; one that stays here needs attention.</div></div></div>` : nothing}
         ${this.isLoading ? html`<versola-loading-cards .count=${1}></versola-loading-cards>`
           : this.errorMessage ? html`<versola-error-card heading="Could not load moves" .message=${this.errorMessage} @retry=${() => this.load()}></versola-error-card>`
-          : this.moves.length === 0 ? html`<versola-empty-state heading="No moves" text="No user has been moved between cells${this.phase === 'all' && !this.cell ? '' : ' with this filter'}."></versola-empty-state>`
+          : this.shown.length === 0 ? html`<versola-empty-state heading="No moves" text="No user has been moved between cells${this.phase === 'all' && !this.cell && !this.reason ? '' : ' with this filter'}."></versola-empty-state>`
           : this.renderTable()}
       </section>
     `;

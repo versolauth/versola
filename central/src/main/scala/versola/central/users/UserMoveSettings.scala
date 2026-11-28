@@ -1,9 +1,10 @@
 package versola.central.users
 
+import versola.central.CentralConfig
 import zio.{Duration, ZLayer}
 
-/** How moves of users between cells are driven (versolauth/versola#1051). The values are the spec's; they are not keys of the
-  * configuration file, and a test sets its own.
+/** How moves of users between cells are driven (versolauth/versola#1051). The optional block `user-moves` of central's configuration
+  * (`CentralConfig.userMoves`): every key is optional and has the value below as its default.
   *
   * @param maxAttempts consecutive failures of one step before the flip after which the move is abandoned
   * @param maxRedeliveries how many times, before the flip, the rows are delivered to the target again because the source changed
@@ -30,4 +31,4 @@ case class UserMoveSettings(
 )
 
 object UserMoveSettings:
-  val live: ZLayer[Any, Nothing, UserMoveSettings] = ZLayer.succeed(UserMoveSettings())
+  val live: ZLayer[CentralConfig, Nothing, UserMoveSettings] = ZLayer.fromFunction((config: CentralConfig) => config.userMoves)

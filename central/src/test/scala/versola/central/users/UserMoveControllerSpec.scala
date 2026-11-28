@@ -9,6 +9,7 @@ import versola.util.http.Observability
 import zio.*
 import zio.http.*
 import zio.json.*
+import zio.json.ast.Json
 import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
@@ -108,6 +109,27 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
     refusal("a draining cell is 400", MoveRefusal.TargetDraining, Status.BadRequest),
     refusal("a source cell that is not registered is 400", MoveRefusal.SourceNotRegistered, Status.BadRequest),
     refusal("a move in progress is 409", MoveRefusal.InProgress, Status.Conflict),
+    testCase(
+      description = "cells that differ in settings are 409 cell_settings_differ with the names of the settings",
+      request = post(startBody),
+      expectedStatus = Status.Conflict,
+      setup = _.moves.start.failsWith(MoveRefusal.SettingsDiffer(List("issuer", "passwords-secret"))),
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj(
+            "error" -> Json.Str("cell_settings_differ"),
+            "settings" -> Json.Arr(Json.Str("issuer"), Json.Str("passwords-secret")),
+          ))),
+        ),
+    ),
+    testCase(
+      description = "a cell that did not answer is 503 cell_unavailable",
+      request = post(startBody),
+      expectedStatus = Status.ServiceUnavailable,
+      setup = _.moves.start.failsWith(MoveRefusal.CellUnavailable(CellId("kz-2"))),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str("cell_unavailable"))))),
+    ),
     testCase(
       description = "a body that is not a user and a cell is refused before the service is asked",
       request = post("""{"userId":"not-a-uuid","cell":"kz-2"}"""),

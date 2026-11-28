@@ -4,7 +4,7 @@ import com.nimbusds.jose.jwk.gen.{ECKeyGenerator, RSAKeyGenerator}
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
-import versola.central.users.{AuthClient, UserMoveRepository, UserRepository}
+import versola.central.users.{AuthClient, FakeCellFingerprints, UserMoveRepository, UserRepository}
 import versola.central.{CentralConfig, TestCentralConfig}
 import versola.util.TestCertificates
 import zio.*
@@ -70,7 +70,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val registry: CellRegistry = new CellRegistry:
       override def all: UIO[Vector[CellRecord]] = ZIO.succeed(Vector.empty)
       override def refreshNow: Task[Unit] = refreshed.update(_ + 1)
-    val service = TopologyService.Impl(repository, edges, users, config, registry, moves, auth)
+    val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
+    val service = TopologyService.Impl(repository, edges, users, config, registry, moves, auth, fingerprints)
 
     def stored(
         regions: Vector[RegionRecord] = Vector(almaty, astana),
@@ -95,6 +96,13 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private def invalid(result: Either[Throwable | TopologyError, Unit]) = result.left.exists(_.isInstanceOf[TopologyError.Invalid])
   private def missing(result: Either[Throwable | TopologyError, Unit]) = result.left.exists(_.isInstanceOf[TopologyError.Missing])
   private def conflict(result: Either[Throwable | TopologyError, Unit]) = result.left.exists(_.isInstanceOf[TopologyError.Conflict])
+
+  def differing(result: Either[Throwable | TopologyError, Unit]) = result.left.exists:
+    case TopologyError.SettingsDiffer(_) => true
+    case _ => false
+  def unavailable(result: Either[Throwable | TopologyError, Unit]) = result.left.exists:
+    case TopologyError.CellUnavailable(_) => true
+    case _ => false
 
   def spec = suite("TopologyService")(
     suite("partitions and regions")(
@@ -332,9 +340,23 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             env.auth.departuresSummary.returnsZIO(id => if id == draining.id then ZIO.succeed(summary(5)) else ZIO.fail(new RuntimeException("down")))
           statuses <- env.service.cellStatuses
         yield assertTrue(
-          statuses(draining.id) == CellStatus(users = 7, moving = 3, departures = Some(summary(5)), drainBlocked = None),
+          statuses(draining.id) == CellStatus(
+            users = 7,
+            moving = 3,
+            departures = Some(summary(5)),
+            drainBlocked = None,
+            drainBlockedSettings = Nil,
+            settingsDiffer = Nil,
+          ),
           // the cell that does not answer is not an error of the request, and a cell that is not draining is never "blocked"
-          statuses(silent.id) == CellStatus(users = 2, moving = 0, departures = None, drainBlocked = None),
+          statuses(silent.id) == CellStatus(
+            users = 2,
+            moving = 0,
+            departures = None,
+            drainBlocked = None,
+            drainBlockedSettings = Nil,
+            settingsDiffer = Nil,
+          ),
         )
       },
       test("a draining cell is blocked when no open cell of its partition can take its users") {
@@ -349,6 +371,133 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses
         yield assertTrue(statuses(draining.id).drainBlocked.contains("no_open_cell"))
+      },
+      test(
+        "a draining cell whose open cells differ in settings is blocked as settings_differ, with the names, and as cell_unavailable when they do not answer",
+      ) {
+        val env = new Env
+        val draining = cell.copy(id = CellId("kz-3"), state = CellState.Draining)
+        val open = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
+        for
+          _ <- env.stored(cells = Vector(draining, open))
+          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          _ <- env.fingerprints.set(open.id, Some(FakeCellFingerprints.of(Map("passwords-secret" -> "zz"))))
+          differ <- env.service.cellStatuses
+          _ <- env.fingerprints.set(open.id, None)
+          silent <- env.service.cellStatuses
+          _ <- env.fingerprints.set(open.id, Some(FakeCellFingerprints.of(Map.empty)))
+          agree <- env.service.cellStatuses
+        yield assertTrue(
+          differ(draining.id).drainBlocked.contains("settings_differ"),
+          differ(draining.id).drainBlockedSettings == List("passwords-secret"),
+          silent(draining.id).drainBlocked.contains("cell_unavailable"),
+          silent(draining.id).drainBlockedSettings.isEmpty,
+          agree(draining.id).drainBlocked.isEmpty,
+          agree(draining.id).drainBlockedSettings.isEmpty,
+        )
+      },
+      test("each cell says in which settings it differs from the others of its partition, and a cell that agrees or does not answer says none") {
+        val env = new Env
+        val kz2 = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
+        val kz3 = cell.copy(id = CellId("kz-3"), publicKeys = List(otherCellKey))
+        for
+          _ <- env.stored(cells = Vector(cell, kz2, kz3))
+          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          _ <- env.fingerprints.set(kz2.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
+          _ <- env.fingerprints.set(kz3.id, None)
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(cell.id).settingsDiffer == List("issuer"),
+          statuses(kz2.id).settingsDiffer == List("issuer"),
+          statuses(kz3.id).settingsDiffer.isEmpty,
+        )
+      },
+      test("cells of different partitions are not compared with each other") {
+        val env = new Env
+        val other = RegionRecord(RegionId("tashkent"), PartitionId("uz"))
+        val uz1 = cell.copy(id = CellId("uz-1"), regionId = other.id, publicKeys = List(key2))
+        for
+          _ <- env.stored(regions = Vector(almaty, other), cells = Vector(cell, uz1))
+          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          _ <- env.fingerprints.set(uz1.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(statuses(cell.id).settingsDiffer.isEmpty, statuses(uz1.id).settingsDiffer.isEmpty)
+      },
+    ),
+    suite("a cell that is to take new users")(
+      test("a cell put into the open state that differs from another cell of its partition is refused with the names, and nothing is written") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        for
+          _ <- env.stored(cells = Vector(cell, closed))
+          _ <- env.fingerprints.set(closed.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
+          result <- env.service.updateCell(closed.copy(state = CellState.Open)).either
+        yield assertTrue(
+          result == Left(TopologyError.SettingsDiffer(List("issuer"))),
+          env.repository.updateCell.calls.isEmpty,
+        )
+      },
+      test("a cell that does not answer is not opened") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        for
+          _ <- env.stored(cells = Vector(cell, closed))
+          _ <- env.fingerprints.set(closed.id, None)
+          result <- env.service.updateCell(closed.copy(state = CellState.Open)).either
+        yield assertTrue(unavailable(result), env.repository.updateCell.calls.isEmpty)
+      },
+      test("a cell that agrees is opened, and a peer that does not answer says nothing") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        val silent = cell.copy(id = CellId("kz-3"), publicKeys = List(otherCellKey))
+        for
+          _ <- env.stored(cells = Vector(cell, closed, silent))
+          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.fingerprints.set(silent.id, None)
+          _ <- env.service.updateCell(closed.copy(state = CellState.Open))
+        yield assertTrue(env.repository.updateCell.calls == List(closed.copy(state = CellState.Open)))
+      },
+      test("a cell of another partition is not compared with") {
+        val env = new Env
+        val other = RegionRecord(RegionId("tashkent"), PartitionId("uz"))
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        val uz1 = cell.copy(id = CellId("uz-1"), regionId = other.id, publicKeys = List(otherCellKey))
+        for
+          _ <- env.stored(regions = Vector(almaty, astana, other), cells = Vector(closed, uz1))
+          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.fingerprints.set(uz1.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
+          _ <- env.service.updateCell(closed.copy(state = CellState.Open))
+        yield assertTrue(env.repository.updateCell.calls.size == 1)
+      },
+      test("a change of a cell that is open already, or that is not put into the open state, does not ask the cells") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        for
+          _ <- env.stored(cells = Vector(cell, closed))
+          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.fingerprints.set(cell.id, None)
+          _ <- env.fingerprints.set(closed.id, None)
+          stillOpen <- env.service.updateCell(cell.copy(weight = 5)).either
+          draining <- env.service.updateCell(closed.copy(state = CellState.Draining)).either
+        yield assertTrue(stillOpen.isRight, draining.isRight, env.repository.updateCell.calls.size == 2)
+      },
+      test("a cell that does not answer, or differs, can be created open: it is registered before its auth is started") {
+        val env = new Env
+        val kz2 = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
+        for
+          _ <- env.stored(cells = Vector(cell))
+          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.fingerprints.set(kz2.id, None)
+          silent <- env.service.createCell(kz2).either
+          _ <- env.fingerprints.set(kz2.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
+          differs <- env.service.createCell(kz2).either
+        yield assertTrue(silent.isRight, differs.isRight, env.repository.createCell.calls.size == 2)
       },
     ),
     suite("the keys of a cell")(

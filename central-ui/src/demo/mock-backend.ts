@@ -51,7 +51,17 @@ type CellDto = {
   id: string; regionId: string; internalUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
   publicKeys?: Array<Record<string, unknown>>;
   /** What the topology adds to a cell: the users the directory places in it, the carried refresh tokens it reports (0 when absent; `null`: it did not answer), a blocked drain. */
-  users?: number; tokens?: number | null; tokensUntil?: string; drainBlocked?: 'no_open_cell';
+  users?: number; tokens?: number | null; tokensUntil?: string; drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
+  /** With `settings_differ`: the names the draining cell differs in. */
+  drainBlockedSettings?: string[];
+  /** The names of the settings the cell differs in from another cell of its partition; it is not opened, and no user is moved to or from it, while there are any. */
+  settingsDiffer?: string[];
+  /** The cell does not say what it is configured with: it is not opened, and no user is moved to or from it. */
+  silent?: boolean;
+};
+type CellRebalanceDto = {
+  id: string; from: string; to?: string; count: number; moved: number; failed: number; remaining: number; state: 'running' | 'done' | 'stopped';
+  startedAt: string; updatedAt: string;
 };
 type UserMoveDto = {
   userId: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
@@ -465,6 +475,8 @@ export type MockConfigState = {
   /** The latest move of each user (`GET /users/moves`), and which cell the directory places each user in (what `POST /users/move` checks the target against). */
   moves: UserMoveDto[];
   userCells: Record<string, string>;
+  /** The rebalances of cells (`GET /configuration/cells/rebalances`), newest first. */
+  rebalances: CellRebalanceDto[];
   /** Users whose per-user writes answer `409 user_moving`. */
   movingUsers: string[];
   /** The partners of every tenant (#549) and their approval requests. */
@@ -605,6 +617,7 @@ const defaultState: MockConfigState = {
   regions: [],
   cells: [],
   moves: [],
+  rebalances: [],
   userCells: {},
   movingUsers: [],
   partners: [],
@@ -652,6 +665,7 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     regions: clone(overrides.regions ?? defaultState.regions),
     cells: clone(overrides.cells ?? defaultState.cells),
     moves: clone(overrides.moves ?? defaultState.moves),
+    rebalances: clone(overrides.rebalances ?? defaultState.rebalances),
     userCells: clone(overrides.userCells ?? defaultState.userCells),
     movingUsers: clone(overrides.movingUsers ?? defaultState.movingUsers),
     partners: clone(overrides.partners ?? defaultState.partners),
@@ -1579,6 +1593,8 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         ...(tokens === null ? {} : { tokens: tokens ?? 0 }),
         users: cell.users ?? 0,
         moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
+        settingsDiffer: cell.settingsDiffer ?? [],
+        drainBlockedSettings: cell.drainBlockedSettings ?? [],
       }));
       await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells }));
       return;
@@ -1649,6 +1665,13 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         if (method === 'PUT' && !existing) {
           await route.fulfill({ status: 404, contentType: 'text/plain', body: `cell '${payload.id}' does not exist` });
           return;
+        }
+        // A cell put into the open state has to answer what it is configured with and agree with the others of its partition.
+        if (payload.state === 'open' && existing?.state !== 'open') {
+          const candidate = existing ?? payload;
+          const refuseOpen = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+          if (candidate.silent) return refuseOpen(503, { error: 'cell_unavailable' });
+          if (candidate.settingsDiffer?.length) return refuseOpen(409, { error: 'cell_settings_differ', settings: candidate.settingsDiffer });
         }
         state.cells = method === 'POST' ? [...state.cells, payload] : state.cells.map(cell => cell.id === payload.id ? { ...cell, ...payload, regionId: cell.regionId } : cell);
         await route.fulfill({ status: method === 'POST' ? 201 : 204, body: '' });
@@ -2356,6 +2379,53 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       }
     }
 
+    // Moving part of a cell: the refusals of central in the order it applies them, as `{"error": code}`.
+    if (pathname === '/configuration/cells/rebalance' && method === 'POST') {
+      const payload = body as { from: string; to?: string; count: number };
+      const refuse = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+      if (!Number.isInteger(payload.count) || payload.count < 1) return refuse(400, { error: 'invalid_count' });
+      const from = state.cells.find(cell => cell.id === payload.from);
+      const to = payload.to ? state.cells.find(cell => cell.id === payload.to) : undefined;
+      if (!from || (payload.to && !to)) return refuse(404, { error: 'cell_unknown' });
+      if (payload.to === payload.from) return refuse(400, { error: 'same_cell' });
+      const partitionOf = (cell: CellDto) => state.regions.find(region => region.id === cell.regionId)?.partitionId;
+      if (to && partitionOf(to) !== partitionOf(from)) return refuse(400, { error: 'other_partition' });
+      if (from.state === 'draining') return refuse(409, { error: 'drain_running' });
+      const takers = state.cells.filter(cell => cell.id !== from.id && cell.state === 'open' && cell.weight > 0 && partitionOf(cell) === partitionOf(from));
+      if (to ? to.state !== 'open' : takers.length === 0) return refuse(409, { error: 'target_not_open' });
+      if (state.rebalances.some(rebalance => rebalance.from === from.id && rebalance.state === 'running')) return refuse(409, { error: 'rebalance_running' });
+      const targets = to ? [to] : takers;
+      if (from.silent || targets.every(target => target.silent)) return refuse(503, { error: 'cell_unavailable' });
+      const differing = [...new Set(targets.flatMap(target => [...(from.settingsDiffer ?? []), ...(target.settingsDiffer ?? [])]))].sort();
+      if (differing.length && targets.every(target => (target.settingsDiffer?.length ?? 0) > 0 || (from.settingsDiffer?.length ?? 0) > 0)) {
+        return refuse(409, { error: 'cell_settings_differ', settings: differing });
+      }
+      const now = new Date().toISOString();
+      const id = `00000000-0000-7000-8000-${String(state.rebalances.length + 1).padStart(12, '0')}`;
+      state.rebalances = [{ id, from: from.id, ...(to ? { to: to.id } : {}), count: payload.count, moved: 0, failed: 0, remaining: payload.count, state: 'running', startedAt: now, updatedAt: now },
+        ...state.rebalances];
+      await route.fulfill(json({ id }, 202));
+      return;
+    }
+
+    if (pathname === '/configuration/cells/rebalances' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      await route.fulfill(json({ rebalances: state.rebalances.slice(0, limit) }));
+      return;
+    }
+
+    if (pathname === '/configuration/cells/rebalances' && method === 'DELETE') {
+      const found = state.rebalances.find(rebalance => rebalance.id === url.searchParams.get('id'));
+      if (!found || found.state !== 'running') {
+        await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'rebalance_not_running' }) });
+        return;
+      }
+      found.state = 'stopped';
+      found.updatedAt = new Date().toISOString();
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
     await route.fulfill(json({ message: `No mock handler for ${method} ${pathname}` }, 404));
   });
 
@@ -2536,6 +2606,11 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       const regionOf = (cellId: string) => state.regions.find(region => region.id === state.cells.find(cell => cell.id === cellId)?.regionId);
       if (regionOf(from)?.partitionId !== regionOf(target.id)?.partitionId) return refuse(400, 'the target cell is in another partition');
       if (target.state === 'draining') return refuse(400, 'the target cell is being drained');
+      const source = state.cells.find(cell => cell.id === from);
+      const refuseJson = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+      if (source?.silent || target.silent) return refuseJson(503, { error: 'cell_unavailable' });
+      const differing = [...new Set([...(source?.settingsDiffer ?? []), ...(target.settingsDiffer ?? [])])].sort();
+      if (differing.length) return refuseJson(409, { error: 'cell_settings_differ', settings: differing });
       const now = new Date().toISOString();
       state.moves = [{ userId: payload.userId, from, to: target.id, phase: 'leaving', reason: 'admin', startedAt: now, updatedAt: now, attempts: 0 },
         ...state.moves.filter(move => move.userId !== payload.userId)];

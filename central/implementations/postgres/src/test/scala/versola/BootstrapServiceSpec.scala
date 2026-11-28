@@ -564,6 +564,29 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("GET", "/users/moves") == BootstrapService.actorInjects,
       )
     },
+    test(
+      "moving part of a cell is registered for the console: the write and the stop with edges:manage, the list with edges:read, and with no other permission",
+    ) {
+      def endpoints(permission: String) =
+        BootstrapService.permissionCatalog.find(
+          _._1 == versola.central.configuration.permissions.Permission(permission),
+        ).map(_._3).getOrElse(Set.empty)
+      val prod = BootstrapService.centralEndpoints(EnvName.Prod)
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        prod.contains("POST" -> "/configuration/cells/rebalance"),
+        prod.contains("GET" -> "/configuration/cells/rebalances"),
+        prod.contains("DELETE" -> "/configuration/cells/rebalances"),
+        grantedBy("POST", "/configuration/cells/rebalance") == List("edges:manage"),
+        grantedBy("DELETE", "/configuration/cells/rebalances") == List("edges:manage"),
+        grantedBy("GET", "/configuration/cells/rebalances") == List("edges:read"),
+        !endpoints("edges:read").contains(endpointId("POST", "/configuration/cells/rebalance")),
+        !endpoints("edges:read").contains(endpointId("DELETE", "/configuration/cells/rebalances")),
+        BootstrapService.centralInjects("POST", "/configuration/cells/rebalance") == BootstrapService.actorInjects,
+        BootstrapService.centralInjects("DELETE", "/configuration/cells/rebalances") == BootstrapService.actorInjects,
+      )
+    },
     test("a deployment that registered the endpoints with older inject rules gets the current ones, and nothing but the inject rules is rewritten") {
       def record(method: String, path: String, inject: Vector[InjectRule], allow: Option[String] = None) =
         versola.central.configuration.resources.ResourceEndpointRecord(

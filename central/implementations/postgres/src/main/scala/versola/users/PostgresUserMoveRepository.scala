@@ -3,7 +3,7 @@ package versola.users
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.CellId
-import versola.central.users.{FlipResult, MovePhase, MoveReason, UserId, UserMove, UserMoveRepository}
+import versola.central.users.{FlipResult, MoveError, MovePhase, MoveReason, UserId, UserMove, UserMoveRepository}
 import versola.util.postgres.BasicCodecs
 import zio.{Duration, Task, ZLayer}
 
@@ -24,6 +24,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private case class Ends(fromCell: CellId, toCell: CellId) derives DbCodec
   private case class PhaseCount(phase: MovePhase, total: Long) derives DbCodec
   private case class CellCount(cell: CellId, total: Long) derives DbCodec
+  private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
@@ -44,7 +45,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           ON CONFLICT (user_id) DO UPDATE SET
             from_cell = EXCLUDED.from_cell, to_cell = EXCLUDED.to_cell, phase = EXCLUDED.phase, started_at = EXCLUDED.started_at,
             updated_at = EXCLUDED.updated_at, attempts = EXCLUDED.attempts, error = EXCLUDED.error, reason = EXCLUDED.reason,
-            not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest, live_at = EXCLUDED.live_at
+            not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest, live_at = EXCLUDED.live_at,
+            rebalance_id = NULL
           WHERE user_moves.phase IN ('done', 'failed')""".update.run() > 0
 
   override def start(move: UserMove): Task[Boolean] =
@@ -58,7 +60,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             WHERE user_id IN (
               SELECT user_id FROM user_moves
               WHERE phase NOT IN ('done', 'failed') AND not_before <= $now
-              ORDER BY started_at, user_id
+              ORDER BY not_before, started_at, user_id
               LIMIT $limit
               FOR UPDATE SKIP LOCKED
             )
@@ -154,36 +156,101 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
     xa.transactMeasured("start-drain-move"):
-      // One drain of a cell at a time across the instances of central, so that the count below is the count the insert adds to.
-      val lockKey = s"drain:$from"
-      sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($lockKey))) AS locked".query[Int].run()
-      val active = sql"""SELECT COUNT(*) FROM user_moves
-                         WHERE from_cell = $from AND reason = 'drain' AND phase NOT IN ('done', 'failed')"""
-        .query[Long].run().head
-      if active >= cap then None
+      startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point = None)
+
+  override def startRebalanceMove(
+      rebalanceId: UUID,
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: UserId,
+  ): Task[Option[UserId]] =
+    xa.transactMeasured("start-rebalance-move"):
+      startMove(MoveReason.Rebalance, Some(rebalanceId), from, to, moveId, cap, now, retryBefore, Some(point))
+
+  override def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]] =
+    xa.connectMeasured("user-id-range-of-cell"):
+      // both served by user_directory (cell_id, user_id): the first and the last entry of the cell
+      val smallest = sql"SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id LIMIT 1".query[UserId].run().headOption
+      val largest = sql"SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id DESC LIMIT 1".query[UserId].run().headOption
+      smallest.zip(largest)
+
+  /** The one place a move that is paced by cell is started, for the drain and for a rebalance: one at a time per cell across the
+    * instances of central (so that the count below is the count the insert adds to), at most `cap` of this `reason` leaving the cell
+    * unfinished, and the user taken in the order of the id (a drain) or from `point` on, wrapping to the start (a rebalance). */
+  private def startMove(
+      reason: MoveReason,
+      rebalance: Option[UUID],
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: Option[UserId],
+  )(using DbTx): Option[UserId] =
+    val lockKey = s"drain:$from"
+    sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($lockKey))) AS locked".query[Int].run()
+    val wanted = rebalance.forall: id =>
+      sql"SELECT requested, started, state FROM cell_rebalances WHERE id = $id FOR UPDATE".query[RebalanceProgress].run().headOption
+        .exists(row => row.state == "running" && row.started < row.requested)
+    val active = sql"""SELECT COUNT(*) FROM user_moves
+                       WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')"""
+      .query[Long].run().head
+    if !wanted || active >= cap then None
+    else
+      def candidate(startAt: Option[UserId]): Option[UserId] =
+        startAt match
+          case None =>
+            sql"""SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
+                  WHERE d.cell_id = $from
+                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore))
+                  ORDER BY d.user_id LIMIT 1""".query[UserId].run().headOption
+          case Some(point) =>
+            sql"""SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
+                  -- the row comparison is what the (cell_id, user_id) index is searched by, from the point on and in its own order
+                  WHERE d.cell_id = $from AND (d.cell_id, d.user_id) >= ($from, $point)
+                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore))
+                  ORDER BY d.user_id LIMIT 1""".query[UserId].run().headOption
+      candidate(point).orElse(point.flatMap(_ => candidate(None))).flatMap: userId =>
+        val move = UserMove(
+          userId = userId,
+          fromCell = from,
+          toCell = to,
+          phase = MovePhase.Leaving,
+          startedAt = now,
+          updatedAt = now,
+          attempts = 0,
+          error = None,
+          reason = reason,
+          notBefore = now,
+          departedAt = None,
+          moveId = moveId,
+          digest = None,
+          liveAt = None,
+        )
+        Option.when(upsert(move)):
+          rebalance.foreach: id =>
+            sql"UPDATE user_moves SET rebalance_id = $id WHERE user_id = $userId".update.run()
+            sql"UPDATE cell_rebalances SET started = started + 1, updated_at = $now WHERE id = $id".update.run()
+          userId
+
+  override def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean] =
+    xa.transactMeasured("release-user-claim"):
+      val named = sql"""SELECT user_id FROM user_directory
+                        WHERE user_id = $userId AND cell_id = $from AND created_at <= $createdBefore FOR UPDATE""".query[UserId].run()
+      val waiting = sql"SELECT COUNT(*) FROM user_outbox WHERE user_id = $userId".query[Long].run().head
+      val abandoning = sql"SELECT COUNT(*) FROM user_moves WHERE user_id = $userId AND phase = 'abandoning'".query[Long].run().head
+      if named.isEmpty || waiting > 0 || abandoning == 0 then false
       else
-        val candidate = sql"""SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
-                              WHERE d.cell_id = $from
-                                AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore))
-                              ORDER BY d.user_id LIMIT 1""".query[UserId].run().headOption
-        candidate.flatMap: userId =>
-          val move = UserMove(
-            userId = userId,
-            fromCell = from,
-            toCell = to,
-            phase = MovePhase.Leaving,
-            startedAt = now,
-            updatedAt = now,
-            attempts = 0,
-            error = None,
-            reason = MoveReason.Drain,
-            notBefore = now,
-            departedAt = None,
-            moveId = moveId,
-            digest = None,
-            liveAt = None,
-          )
-          Option.when(upsert(move))(userId)
+        sql"DELETE FROM identifier_directory WHERE user_id = $userId".update.run()
+        sql"DELETE FROM user_directory WHERE user_id = $userId".update.run()
+        sql"""UPDATE user_moves SET phase = 'failed', error = ${MoveError.ClaimReleased}, updated_at = $now
+              WHERE user_id = $userId AND phase = 'abandoning'""".update.run()
+        true
 
 object PostgresUserMoveRepository:
   val live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =

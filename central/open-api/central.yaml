@@ -1629,7 +1629,9 @@ paths:
         clean-up is done, which is retried without limit). A failure after it
         is retried without limit and is never rolled back. While a move is unfinished the user's changes through this
         API answer `409` (`user_moving`) and the events queued for the user wait. Requires every cell of the partition to
-        share `PASSWORDS_SECRET`, the Argon2 parameters and `REFRESH_TOKENS_SECRET`; this is not checked here.
+        share `PASSWORDS_SECRET`, the Argon2 parameters and `REFRESH_TOKENS_SECRET`, and the rest of what a user's rows
+        depend on: before the move is recorded the two cells are asked for their fingerprints (`GET /cell/fingerprints`,
+        compared by name, never by value, and kept for a minute), and a move between cells that differ is refused.
       operationId: moveUser
       requestBody:
         required: true
@@ -1651,7 +1653,20 @@ paths:
         '404':
           description: No user with this id (`user_not_found`).
         '409':
-          description: A move of the user is in progress (`move_in_progress`); a finished or failed one is replaced.
+          description: >-
+            A move of the user is in progress (`move_in_progress`; a finished or failed one is replaced), or the two cells are not
+            configured alike (`cell_settings_differ`, with `settings`: the names of the fingerprints that differ).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellSettingsDiffer'
+        '503':
+          description: >-
+            One of the two cells did not say what it is configured with (`cell_unavailable`), so the move is not started.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellUnavailable'
 
   /users/moves:
     get:
@@ -1659,7 +1674,7 @@ paths:
       summary: List the moves of users between cells
       description: >-
         The moves, newest first, of which there is one per user: a finished or failed move is replaced by the next one of the user.
-        A move of the drain of a cell has `reason` `drain`.
+        A move of the drain of a cell has `reason` `drain`, one of a rebalance (`POST /configuration/cells/rebalance`) `rebalance`.
       operationId: getUserMoves
       parameters:
         - name: cell
@@ -3068,6 +3083,9 @@ paths:
     post:
       tags: [Topology]
       summary: Register a cell
+      description: >-
+        A cell is registered before its auth is started, so creating it is never checked against the other cells' settings,
+        whatever its state. The check applies when an existing cell is put into the state `open` (see `PUT`).
       operationId: createCell
       requestBody:
         required: true
@@ -3089,7 +3107,8 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: A cell with this id already exists.
+          description: >-
+            A cell with this id already exists.
     put:
       tags: [Topology]
       summary: Update a cell
@@ -3097,6 +3116,11 @@ paths:
         Replaces the addresses, the pins, the state, the weight and the keys. The id and the region are
         not changed: a cell is where its database is. `publicKeys` is the whole set the cell has from
         now on, not an addition: a cell's key is replaced by sending both for a while, then only the new one.
+
+        A cell put into the state `open` (from `closed` or `draining`) has to say what it is configured with
+        (`GET /cell/fingerprints` of the cell), and agree, name by name, with every other cell of its partition that answers:
+        the secrets that sign and key a user's rows, the password hashing, the issuer. One that does not answer is refused,
+        and so is one that differs. A change of a cell that is open already is not checked.
       operationId: updateCell
       requestBody:
         required: true
@@ -3113,6 +3137,20 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: There is no such cell.
+        '409':
+          description: >-
+            The cell is put into the state `open` and differs from another cell of its partition (`cell_settings_differ`, with
+            `settings`: the names of the fingerprints that differ).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellSettingsDiffer'
+        '503':
+          description: The cell is put into the state `open` and did not say what it is configured with (`cell_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellUnavailable'
     delete:
       tags: [Topology]
       summary: Delete a cell
@@ -3157,6 +3195,107 @@ paths:
             is not finished, or it still answers `moved` for refresh tokens of moved users (or did not answer in
             time) and `force` is not `true`. `lost=true` skips the last three, not the state rule. Only a `closed`
             cell that holds no user and has no move under way is deleted.
+
+  /configuration/cells/rebalance:
+    post:
+      tags: [Topology]
+      summary: Move part of a cell to other cells
+      description: |
+        Records a rebalance: `count` users of `from` are moved to `to`, or, when `to` is absent, to the open cells of the
+        partition by weight as a drain does. `from` stays in its state and keeps serving. Done in the background by the loop
+        that drains cells, with the same pacing (`user-moves.parallel` moves leave a cell at a time) and the same moves
+        (`GET /users/moves`, `reason` `rebalance`).
+
+        Which users: not the oldest. A point is chosen at random, uniformly in time between the first and the last user
+        id of the cell (the ids begin with the time they were made at), and the users from there on are taken in the order of
+        their ids, wrapping to the start; users with a move that is not finished, and users whose last move failed less than
+        `user-moves.retry-after` ago, are skipped. A target that differs from `from` in settings (`GET /cell/fingerprints`)
+        or does not answer is not used.
+      operationId: rebalanceCell
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/StartCellRebalanceRequest'
+      responses:
+        '202':
+          description: The rebalance is recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                required: [id]
+        '400':
+          description: >-
+            `invalid_count` (`count` below 1), `same_cell` (`to` is `from`), `other_partition`, or a body that is not a cell id and a
+            count. The body is `{"error": code}`, except for a malformed body.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: A cell of the request is not registered (`cell_unknown`).
+        '409':
+          description: >-
+            `target_not_open` (`to` is not `open`, or no open cell of the partition takes users), `rebalance_running` (a
+            rebalance of `from` is running), `drain_running` (`from` is `draining`), or `cell_settings_differ` (with `settings`).
+        '503':
+          description: A cell did not say what it is configured with (`cell_unavailable`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellUnavailable'
+
+  /configuration/cells/rebalances:
+    get:
+      tags: [Topology]
+      summary: List the rebalances of cells
+      description: The rebalances, newest first, with what became of the moves each started.
+      operationId: listCellRebalances
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        '200':
+          description: The rebalances.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CellRebalancesResponse'
+        '400':
+          description: A `limit` outside 1 to 500.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Topology]
+      summary: Stop a rebalance
+      description: Stops a running rebalance; the moves it has started finish.
+      operationId: stopCellRebalance
+      parameters:
+        - name: id
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: The rebalance is stopped.
+        '400':
+          description: The id is not a UUID.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: There is no such rebalance, or it is not running (`rebalance_not_running`).
 
   /configuration/edges/region:
     put:
@@ -8047,11 +8186,26 @@ components:
               description: When the last of those tokens expires. Absent with `tokens`, or when there are none.
             drainBlocked:
               type: string
-              enum: [no_open_cell]
+              enum: [no_open_cell, settings_differ, cell_unavailable]
               description: >-
-                Set on a `draining` cell that cannot be emptied now, because no open cell of its partition (with a weight above
-                0) can take its users. Nothing is started until there is one.
-          required: [users, moving]
+                Set on a `draining` cell that cannot be emptied now: `no_open_cell` (no open cell of its partition with a weight above
+                0), `settings_differ` (the open cells are not configured as the cell is; the names are in `drainBlockedSettings`) or
+                `cell_unavailable` (they did not say what they are configured with). Nothing is started until one can take its users.
+            drainBlockedSettings:
+              type: array
+              items:
+                type: string
+              description: With `settings_differ`, the names of the fingerprints in which the draining cell differs from the open cells.
+            settingsDiffer:
+              type: array
+              items:
+                type: string
+              description: >-
+                The names of the fingerprints (`passwords-secret`, `password-hashing`, `refresh-tokens-secret`,
+                `antifraud-subject-secret`, `issuer`, `mutual-tls-external-url`) in which the cell differs from another cell of its
+                partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
+                compared.
+          required: [users, moving, drainBlockedSettings, settingsDiffer]
     UserMovePhase:
       type: string
       enum: [leaving, exported, arrived, flipped, done, failed, abandoning]
@@ -8087,7 +8241,7 @@ components:
           $ref: '#/components/schemas/UserMovePhase'
         reason:
           type: string
-          enum: [admin, drain]
+          enum: [admin, drain, rebalance]
         startedAt:
           type: string
           format: date-time
@@ -8115,8 +8269,12 @@ components:
             - invalid_document
             - source_changed
             - keep_failed
+            - claim_released
           description: >-
-            The code of the last failure, or why the move was abandoned (`user_gone`: the directory no longer named the
+            The code of the last failure, or why the move was abandoned (`claim_released`: the old cell answered, on every attempt,
+            that it has no such user, and the directory's claim for it, written more than an hour ago and with no event waiting for
+            the cell, was released: the user and its identifiers are deleted from the directory, with the audit event
+            `user.claim_released`; `user_gone`: the directory no longer named the
             old cell for the user, which was deleted; `source_changed`: the user's rows at the old cell kept changing while they
             were handed over). `departure_exists`: another move of the user is leaving the old cell. `depart_busy`: a change of the user's rows at the old cell did not finish in
             time for the move to begin; tried again like `depart_failed`. `arrive_rejected`: the new
@@ -8135,6 +8293,85 @@ components:
           items:
             $ref: '#/components/schemas/UserMove'
       required: [moves]
+    CellSettingsDiffer:
+      type: object
+      properties:
+        error:
+          type: string
+          enum: [cell_settings_differ]
+        settings:
+          type: array
+          items:
+            type: string
+          description: The names of the fingerprints that differ, never their values.
+      required: [error, settings]
+    CellUnavailable:
+      type: object
+      properties:
+        error:
+          type: string
+          enum: [cell_unavailable]
+      required: [error]
+    StartCellRebalanceRequest:
+      type: object
+      properties:
+        from:
+          $ref: '#/components/schemas/TopologyId'
+        to:
+          $ref: '#/components/schemas/TopologyId'
+        count:
+          type: integer
+          minimum: 1
+          description: How many users to move.
+      required: [from, count]
+    CellRebalance:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        from:
+          $ref: '#/components/schemas/TopologyId'
+        to:
+          $ref: '#/components/schemas/TopologyId'
+        count:
+          type: integer
+          description: How many users were asked for.
+        moved:
+          type: integer
+          format: int64
+          description: Moves it started that are `done`.
+        failed:
+          type: integer
+          format: int64
+          description: >-
+            Moves it started that were abandoned (`failed`); the rebalance does not try those users again.
+        remaining:
+          type: integer
+          format: int64
+          description: >-
+            What is not moved yet (not started, or on its way), which is `count` less `moved` and `failed`.
+        state:
+          type: string
+          enum: [running, done, stopped]
+          description: >-
+            `done` once it has started `count` moves and none is unfinished; `stopped` by `DELETE /configuration/cells/rebalances`,
+            or because its cell is gone or is being drained.
+        startedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required: [id, from, count, moved, failed, remaining, state, startedAt, updatedAt]
+    CellRebalancesResponse:
+      type: object
+      properties:
+        rebalances:
+          type: array
+          items:
+            $ref: '#/components/schemas/CellRebalance'
+      required: [rebalances]
     SetEdgeRegionRequest:
       type: object
       properties:

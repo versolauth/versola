@@ -493,6 +493,21 @@ object CellAuthClientSpec extends UnitSpecBase:
         env.configured.keepArrival.calls.isEmpty,
       )
     },
+    test("the fingerprints of a cell are asked of that cell and no other, and of a cell that is not registered they fail") {
+      val env = Env()
+      for
+        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.ofCells.values.foldLeft(ZIO.unit: UIO[Unit])((done, c) => done *> c.fingerprints.succeedsWith(Map("issuer" -> "aa")))
+        answered <- env.client.fingerprints(CellId("kz-2"))
+        missing <- env.client.fingerprints(CellId("kz-9")).either
+      yield assertTrue(
+        answered == Map("issuer" -> "aa"),
+        env.ofCells(kz2).fingerprints.calls == List(CellId("kz-2")),
+        env.ofCells(kz1).fingerprints.calls.isEmpty,
+        missing == Left(AuthClient.CellNotRegistered(CellId("kz-9"))),
+        env.configured.fingerprints.calls.isEmpty,
+      )
+    },
     test("a call of a move to a cell that is not registered fails and does not fall back to the configured auth") {
       val env = Env()
       for

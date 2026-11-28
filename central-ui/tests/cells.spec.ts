@@ -537,3 +537,226 @@ test('the moves list and the cell record pass the accessibility checks', async (
   await expect(panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toBeVisible();
   expect(await axe(page)).toEqual([]);
 });
+
+/**
+ * Cells that must agree (central compares what a user's rows depend on, by name) and moving part of a cell. The topology says in
+ * which settings a cell differs from the others of its partition; the console names them and never shows a value.
+ */
+const withRoom = {
+  ...topology,
+  cells: [
+    { ...cell('kz-1', 'almaty', 'open', 100), users: 1200 },
+    { ...cell('kz-2', 'astana', 'open', 100), users: 40 },
+    { ...cell('kz-3', 'astana', 'closed', 0), users: 0 },
+  ],
+};
+const differing = {
+  ...withRoom,
+  cells: withRoom.cells.map(item => item.id === 'kz-2' ? { ...item, settingsDiffer: ['issuer', 'passwords-secret'] } : item),
+};
+const rebalanceDialog = (page: import('@playwright/test').Page) => page.getByRole('dialog', { name: 'Move users out of kz-1' });
+
+test('a cell that differs from the others in its settings is marked, with the settings named and no value', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: differing });
+
+  const table = page.locator('versola-data-table').first();
+  await expect(table.getByRole('row').filter({ hasText: 'kz-2' })).toContainText('Settings differ');
+  await expect(table.getByRole('row').filter({ hasText: 'kz-1' })).not.toContainText('Settings differ');
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const warning = panel(page, 'kz-2').getByRole('status').filter({ hasText: 'Settings differ from the other cells' });
+  await expect(warning).toContainText('the issuer, the password secret');
+  await expect(warning).toContainText('No user is moved to or from it, and it is not opened, until they agree');
+  expect(await axe(page)).toEqual([]);
+});
+
+test('a cell that agrees shows no warning', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: withRoom });
+
+  await expect(page.locator('versola-data-table').first()).not.toContainText('Settings differ');
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByText('Settings differ from the other cells')).toHaveCount(0);
+});
+
+test('opening a cell that differs is refused with the settings named, and the cell stays closed', async ({ page }) => {
+  const state = { ...withRoom, cells: withRoom.cells.map(item => item.id === 'kz-3' ? { ...item, settingsDiffer: ['password-hashing'] } : item) };
+  const api = await loadAdminApp(page, { path: cellsPath, state });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Edit Placement' }).click();
+  const editor = panel(page, 'Edit placement');
+  await editor.getByLabel('State').selectOption('open');
+  await editor.getByRole('button', { name: 'Save placement' }).click();
+  expect((await findRequest(api.requests, 'PUT', '/configuration/cells')).body).toMatchObject({ id: 'kz-3', state: 'open' });
+  await expect(editor.getByRole('alert')).toContainText('they differ in the password hashing parameters');
+  await expect(editor.getByRole('alert')).not.toContainText('cell_settings_differ');
+});
+
+test('opening a cell that does not answer what it is configured with is refused', async ({ page }) => {
+  const state = { ...withRoom, cells: withRoom.cells.map(item => item.id === 'kz-3' ? { ...item, silent: true } : item) };
+  await loadAdminApp(page, { path: cellsPath, state });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Edit Placement' }).click();
+  const editor = panel(page, 'Edit placement');
+  await editor.getByLabel('State').selectOption('open');
+  await editor.getByRole('button', { name: 'Save placement' }).click();
+  await expect(editor.getByRole('alert')).toContainText('did not say what it is configured with');
+});
+
+test('a drain that waits for the settings of the open cells says which, or that they did not answer', async ({ page }) => {
+  const draining = (extra: Record<string, unknown>) => ({
+    ...withRoom, cells: withRoom.cells.map(item => item.id === 'kz-1' ? { ...cell('kz-1', 'almaty', 'draining', 0), users: 1200, ...extra } : item),
+  });
+  await loadAdminApp(page, { path: cellsPath, state: draining({ drainBlocked: 'settings_differ', drainBlockedSettings: ['issuer'] }) });
+  await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-1' })).toContainText('Blocked');
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  const progress = panel(page, 'kz-1').getByRole('region', { name: 'Drain progress' });
+  await expect(progress).toContainText('they differ in the issuer');
+  await expect(progress).not.toContainText('weight above 0');
+
+  await loadAdminApp(page, { path: cellsPath, state: draining({ drainBlocked: 'cell_unavailable' }) });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Drain progress' })).toContainText('did not say what they are configured with');
+});
+
+test('moves some users out of a cell: the count and the target are sent, and the progress is shown with a way to stop', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withRoom });
+
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  const dialog = rebalanceDialog(page);
+  await expect(dialog).toContainText('The cell holds 1200 users.');
+  // the target is optional: the open cells of the partition but the cell itself are offered
+  await expect(dialog.getByLabel('Target cell (Optional)').locator('option')).toHaveText(['The open cells of the partition, by weight', 'kz-2 (astana)']);
+  expect(await axe(page)).toEqual([]);
+
+  await dialog.getByLabel('Number of users').fill('250');
+  await dialog.getByLabel('Target cell (Optional)').selectOption('kz-2');
+  await dialog.getByRole('button', { name: 'Move users' }).click();
+  expect((await findRequest(api.requests, 'POST', '/configuration/cells/rebalance')).body).toEqual({ from: 'kz-1', to: 'kz-2', count: 250 });
+  await expect(rebalanceDialog(page)).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  const progress = panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' });
+  await expect(progress).toContainText('Running');
+  await expect(progress).toContainText('kz-2');
+  await expect(progress).toContainText('250');
+  await expect(progress.getByText('Moved', { exact: true })).toBeVisible();
+  expect(await axe(page)).toEqual([]);
+
+  // moving users out is not offered again while it runs
+  await expect(panel(page, 'kz-1').getByRole('button', { name: 'Move users out of kz-1' })).toBeDisabled();
+  await progress.getByRole('button', { name: 'Stop moving users out of kz-1' }).click();
+  expect((await findRequest(api.requests, 'DELETE', '/configuration/cells/rebalances')).searchParams).toMatchObject({ id: expect.any(String) });
+  await expect(progress).toContainText('Stopped');
+  await expect(progress.getByRole('button', { name: /^Stop moving/ })).toHaveCount(0);
+  await expect(panel(page, 'kz-1').getByRole('button', { name: 'Move users out of kz-1' })).toBeEnabled();
+});
+
+test('with no target named the request carries none, and the open cells take the users by weight', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withRoom });
+
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await panel(page, 'kz-1').getByRole('button', { name: 'Move users out of kz-1' }).click();
+  await rebalanceDialog(page).getByLabel('Number of users').fill('5');
+  await rebalanceDialog(page).getByRole('button', { name: 'Move users' }).click();
+  expect((await findRequest(api.requests, 'POST', '/configuration/cells/rebalance')).body).toEqual({ from: 'kz-1', count: 5 });
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).toContainText('The open cells of the partition, by weight');
+});
+
+test('a count that is not a whole number from 1 to what the cell holds is refused before anything is sent', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withRoom });
+
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  const dialog = rebalanceDialog(page);
+  const count = dialog.getByLabel('Number of users');
+  for (const [text, message] of [['', 'A whole number, 1 or more.'], ['0', 'A whole number, 1 or more.'], ['2.5', 'A whole number, 1 or more.'], ['ten', 'A whole number, 1 or more.'], ['1201', 'The cell holds 1200 users.']]) {
+    await count.fill(text);
+    await dialog.getByRole('button', { name: 'Move users' }).click();
+    await expect(dialog.getByRole('alert')).toHaveText(message);
+    await expect(count).toHaveAttribute('aria-invalid', 'true');
+  }
+  expect(api.requests.some(request => request.pathname === '/configuration/cells/rebalance')).toBe(false);
+  expect(await axe(page)).toEqual([]);
+  await count.fill('1200');
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+});
+
+test('a refusal of central is shown in the dialog, the settings named, and the dialog stays open', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: differing });
+
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  const dialog = rebalanceDialog(page);
+  await dialog.getByLabel('Number of users').fill('10');
+  await dialog.getByLabel('Target cell (Optional)').selectOption('kz-2');
+  await dialog.getByRole('button', { name: 'Move users' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('they differ in the issuer, the password secret');
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(rebalanceDialog(page)).toHaveCount(0);
+});
+
+test('moving users out is not offered for a draining cell, an empty cell or a running rebalance, and not to a read-only console', async ({ page }) => {
+  const running = { id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', count: 10, moved: 3, failed: 1, remaining: 6, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:05:00Z' };
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, rebalances: [running] } });
+
+  const table = page.locator('versola-data-table').first();
+  // a rebalance of kz-1 is running; kz-3 holds nobody; kz-2 is being drained
+  await table.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Move users out of kz-1' })).toHaveAttribute('aria-disabled', 'true');
+  await page.keyboard.press('Escape');
+  await table.getByRole('button', { name: 'Actions for kz-3' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Move users out of kz-3' })).toHaveAttribute('aria-disabled', 'true');
+  await page.keyboard.press('Escape');
+  await table.getByRole('button', { name: 'Actions for kz-2' }).click();
+  await expect(page.getByRole('menuitem', { name: /Move users out/ })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  const progress = panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' });
+  await expect(progress).toContainText('Running');
+  await expect(progress).toContainText('The open cells of the partition, by weight');
+  await expect(progress.getByText('Remaining', { exact: true })).toBeVisible();
+  await expect(progress).toContainText('A user whose move failed is not tried again');
+});
+
+test('a read-only console does not offer moving users out, and does not offer to stop', async ({ page }) => {
+  const running = { id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', count: 10, moved: 3, failed: 0, remaining: 7, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:05:00Z' };
+  await loadAdminApp(page, { path: cellsPath, state: { ...withRoom, rebalances: [running], myPermissions: readOnly } });
+
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).toContainText('Running');
+  await expect(panel(page, 'kz-1').getByRole('button', { name: /Move users out of kz-1/ })).toHaveCount(0);
+  await expect(panel(page, 'kz-1').getByRole('button', { name: /^Stop/ })).toHaveCount(0);
+});
+
+test('the user moves can be filtered by who started them, and a rebalance is told as that', async ({ page }) => {
+  const moves = [
+    { userId: '11111111-1111-1111-1111-111111111111', from: 'kz-1', to: 'kz-2', phase: 'done', reason: 'rebalance', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:00:05Z', attempts: 0 },
+    { userId: '22222222-2222-2222-2222-222222222222', from: 'kz-1', to: 'kz-2', phase: 'failed', reason: 'rebalance', startedAt: '2026-11-20T09:00:00Z', updatedAt: '2026-11-20T09:30:00Z', attempts: 5, error: 'claim_released' },
+    { userId: '33333333-3333-3333-3333-333333333333', from: 'kz-1', to: 'kz-3', phase: 'done', reason: 'admin', startedAt: '2026-11-19T09:00:00Z', updatedAt: '2026-11-19T09:10:00Z', attempts: 0 },
+  ];
+  await loadAdminApp(page, { path: cellsPath, state: { ...withRoom, moves } });
+
+  const list = page.getByRole('region', { name: 'User moves' });
+  await expect(list.getByRole('row')).toHaveCount(4);
+  await expect(list).toContainText('Moving part of the cell');
+  await expect(list).toContainText('the directory held the address of a registration that never finished');
+  await list.getByLabel('Filter moves by reason').selectOption('rebalance');
+  await expect(list.getByRole('row')).toHaveCount(3);
+  await expect(list.locator('versola-data-table')).not.toContainText('Requested by an administrator');
+  await list.getByLabel('Filter moves by reason').selectOption('admin');
+  await expect(list.getByRole('row')).toHaveCount(2);
+  await list.getByLabel('Filter moves by reason').selectOption('drain');
+  await expect(list).toContainText('No moves');
+});
+
+test('the dialog and the progress card pass the accessibility checks in the dark theme too', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await loadAdminApp(page, { path: cellsPath, state: { ...withRoom, rebalances: [{ id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', to: 'kz-2', count: 10, moved: 3, failed: 1, remaining: 6, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:05:00Z' }] } });
+
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).toBeVisible();
+  expect(await axe(page)).toEqual([]);
+});

@@ -2,7 +2,7 @@ package versola.central.configuration.topology
 
 import versola.central.CentralConfig
 import versola.central.configuration.edges.{EdgeGroupKind, EdgeId, EdgeRecord, EdgeService, EdgeSigningKey}
-import versola.central.users.{AuthClient, CellDrain, UserMoveRepository, UserRepository}
+import versola.central.users.{AuthClient, CellDrain, CellFingerprints, FingerprintRefusal, UserMoveRepository, UserRepository}
 import zio.http.{Scheme, URL}
 import zio.json.ast.Json
 import zio.{IO, Task, URLayer, ZIO, ZLayer, durationInt}
@@ -23,6 +23,12 @@ enum TopologyError(val message: String):
   /** The request is well formed and what is stored does not allow it: `409`. */
   case Conflict(reason: String) extends TopologyError(reason)
 
+  /** The cell is to take users and differs from another cell of its partition in the named settings: `409 cell_settings_differ`. */
+  case SettingsDiffer(settings: List[String]) extends TopologyError(s"the cell differs from others of its partition in: ${settings.mkString(", ")}")
+
+  /** The cell is to take users and did not say what it is configured with: `503 cell_unavailable`. */
+  case CellUnavailable(cell: CellId) extends TopologyError(s"cell '$cell' did not answer what it is configured with")
+
 /** Everything central knows of the topology, as the console and the sync read it in one piece. */
 case class Topology(
     partitions: Vector[PartitionRecord],
@@ -37,9 +43,20 @@ case class Topology(
   * @param moving the moves leaving the cell that are not finished
   * @param departures what the cell says of its departures and of the refresh tokens it still answers `moved` for; `None` when it
   *   did not answer in time, which is not an error of the request
-  * @param drainBlocked why a draining cell cannot be emptied now ([[CellDrain.NoOpenCell]])
+  * @param drainBlocked why a draining cell cannot be emptied now ([[CellDrain.NoOpenCell]], [[CellDrain.SettingsDiffer]],
+  *   [[CellDrain.CellUnavailable]])
+  * @param drainBlockedSettings with [[CellDrain.SettingsDiffer]], the names of the settings the draining cell differs in from the open cells
+  * @param settingsDiffer the names of the settings in which the cell differs from another cell of its partition that answered; empty
+  *   when it agrees with them, and for a cell that did not answer
   */
-case class CellStatus(users: Long, moving: Long, departures: Option[AuthClient.DeparturesSummary], drainBlocked: Option[String])
+case class CellStatus(
+    users: Long,
+    moving: Long,
+    departures: Option[AuthClient.DeparturesSummary],
+    drainBlocked: Option[String],
+    drainBlockedSettings: List[String],
+    settingsDiffer: List[String],
+)
 
 /** Partitions, regions and cells, and the region of an edge site (#557). The rules of what may be stored live here:
   * the tables hold whatever they are given.
@@ -86,10 +103,10 @@ trait TopologyService:
 
 object TopologyService:
   val live: URLayer[
-    TopologyRepository & EdgeService & UserRepository & CentralConfig & CellRegistry & UserMoveRepository & AuthClient,
+    TopologyRepository & EdgeService & UserRepository & CentralConfig & CellRegistry & UserMoveRepository & AuthClient & CellFingerprints,
     TopologyService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _))
+    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _))
 
   /** How long a cell is given to report its departures before the topology answer goes without them. */
   val SummaryTimeout = 3.seconds
@@ -183,6 +200,7 @@ object TopologyService:
       registry: CellRegistry,
       moves: UserMoveRepository,
       auth: AuthClient,
+      fingerprints: CellFingerprints,
   ) extends TopologyService:
     override def get: Task[Topology] =
       for
@@ -238,9 +256,31 @@ object TopologyService:
           ZIO.fail(TopologyError.Invalid(s"cell '${record.id}' is in region '${current.regionId}' and stays there: a cell is where its database is"))
             .when(current.regionId != record.regionId)
         _ <- checkKeys(record)
+        regions <- repository.getRegions
+        // put into the state that takes new users: it has to be configured as the others are
+        _ <- ZIO.when(record.state == CellState.Open && current.state != CellState.Open)(
+          checkOpening(record.id, record.regionId, regions, others = Some(cells)),
+        )
         updated <- repository.updateCell(record)
         _ <- ZIO.fail(TopologyError.Missing(s"cell '${record.id}' does not exist")).unless(updated)
         _ <- registry.refreshNow
+      yield ()
+
+    /** A cell put into the open state by a change of an existing cell (never at creation: a cell is registered before its auth is started, so it cannot answer yet) answers what it is configured with, and agrees with every other cell of its partition that
+      * answers. @param others the registered cells; when none is given they are read. */
+    private def checkOpening(
+        cell: CellId,
+        region: RegionId,
+        regions: Vector[RegionRecord],
+        others: Option[Vector[CellRecord]],
+    ): IO[Throwable | TopologyError, Unit] =
+      for
+        registered <- others.fold(repository.getCells)(ZIO.succeed(_))
+        partitionOf = regions.map(known => known.id -> known.partitionId).toMap
+        peers = registered.filter(other => other.id != cell && partitionOf.get(other.regionId).exists(partitionOf.get(region).contains))
+        _ <- fingerprints.checkOpening(cell, peers.map(_.id)).mapError:
+          case FingerprintRefusal.Differ(settings) => TopologyError.SettingsDiffer(settings)
+          case FingerprintRefusal.Unavailable(unavailable) => TopologyError.CellUnavailable(unavailable)
       yield ()
 
     /** Against the stored cells, as they are now rather than as a cache last saw them (a key registered a moment ago is not to be
@@ -300,15 +340,26 @@ object TopologyService:
         cells <- repository.getCells
         regions <- repository.getRegions
         moving <- moves.unfinishedFromCounts
+        partitionOf = regions.map(region => region.id -> region.partitionId).toMap
+        // the cells of each partition, compared with one another; a cell in no partition is compared with none
+        differing <- ZIO.foreach(cells.groupBy(cell => partitionOf.get(cell.regionId)).collect { case (Some(_), group) => group }.toVector)(group =>
+          fingerprints.differences(group.map(_.id)),
+        ).map(_.flatten.toMap)
         statuses <- ZIO.foreachPar(cells): cell =>
           for
             held <- users.countInCell(cell.id)
             summary <- summaryOf(cell.id)
+            noOpen = CellDrain.blocked(cell, cells, regions)
+            bySettings <-
+              if noOpen.isDefined then ZIO.none
+              else CellDrain.blockedBySettings(cell, CellDrain.takers(CellDrain.candidates(cell, cells, regions)), fingerprints)
           yield cell.id -> CellStatus(
             users = held,
             moving = moving.getOrElse(cell.id, 0L),
             departures = summary,
-            drainBlocked = CellDrain.blocked(cell, cells, regions),
+            drainBlocked = noOpen.orElse(bySettings.map(_._1)),
+            drainBlockedSettings = bySettings.fold(Nil)(_._2),
+            settingsDiffer = differing.getOrElse(cell.id, Nil),
           )
       yield statuses.toMap
 

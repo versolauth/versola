@@ -38,10 +38,11 @@ object MovePhase:
   given JsonDecoder[MovePhase] = JsonDecoder.string.mapOrFail(from)
   given JsonEncoder[MovePhase] = JsonEncoder.string.contramap(_.code)
 
-/** Who started a move: an administrator, or the drain of the cell the user was in. */
+/** Who started a move: an administrator, the drain of the cell the user was in, or the rebalance of part of it. */
 enum MoveReason(val code: String):
   case Admin extends MoveReason("admin")
   case Drain extends MoveReason("drain")
+  case Rebalance extends MoveReason("rebalance")
 
 object MoveReason:
   def from(code: String): Either[String, MoveReason] =
@@ -119,8 +120,13 @@ object MoveError:
   /** After the flip: the target did not confirm that it keeps the arrival. */
   val KeepFailed = "keep_failed"
 
+  /** The source cell does not have the user, and central released the claim the directory held for it (a registration that crashed
+    * between the claim and the creation of the user): the user and its identifiers are free again. */
+  val ClaimReleased = "claim_released"
+
   val all: Set[String] =
     Set(
+      ClaimReleased,
       DepartFailed,
       DepartBusy,
       SourceLacksUser,
