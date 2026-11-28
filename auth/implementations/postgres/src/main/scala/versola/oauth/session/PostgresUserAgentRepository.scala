@@ -5,8 +5,9 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.model.UserAgentData
 import versola.oauth.session.model.{UserAgentDetails, UserAgentId, UserAgentRecord}
 import versola.user.model.UserId
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
-import zio.{Clock, Duration, Task, ZIO, ZLayer}
+import zio.{Clock, Duration, IO, Task, ZIO, ZLayer}
 
 import java.util.UUID
 
@@ -72,9 +73,9 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
           ORDER BY expires_at DESC
         """.query[UserAgentRecord].run().toList
 
-  override def forget(id: UserAgentId, userId: UserId): Task[Boolean] =
+  override def forget(id: UserAgentId, userId: UserId): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("forget-user-agent"):
+      UserWriteFence.transactMeasured(xa, "forget-user-agent")(userId):
         sql"""
           UPDATE refresh_tokens SET expires_at = $now
           WHERE expires_at > $now

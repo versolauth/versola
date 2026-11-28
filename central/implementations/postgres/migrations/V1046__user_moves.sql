@@ -31,7 +31,10 @@ CREATE TABLE user_moves (
     move_id     UUID        NOT NULL,
     -- The digest of the rows the target was last given, as the source computed it when it exported them; null until the first
     -- delivery. Before the flip the source is asked again and a different digest is delivered again.
-    digest      TEXT
+    digest      TEXT,
+    -- The instant the source judged the rows live at, fixed by the first export of the move and given back to it on every later export and
+    -- on the completion: a token or a revocation that expires meanwhile is then no change of the rows. Stored with the digest it belongs to.
+    live_at     TIMESTAMPTZ
 );
 
 -- What the processor looks the unfinished moves up by.

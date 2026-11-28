@@ -4,6 +4,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.{DbCodec, sql}
 import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.user.model.UserId
+import versola.user.move.PostgresDepartureFixtures
 import versola.util.MAC
 import versola.util.postgres.PostgresSpec
 import zio.{ZIO, ZLayer}
@@ -26,10 +27,11 @@ object PostgresRefreshTokenRepositorySpec extends PostgresSpec, RefreshTokenRepo
           xa.connect(
             sql"SELECT user_id FROM auth_revocations WHERE revoked_key = ${key.encoded}".query[Option[UUID]].run().headOption.flatten.map(UserId(_)),
           ),
+        PostgresDepartureFixtures(xa),
       )
 
   override def beforeEach(env: RefreshTokenRepositorySpec.Env) =
     for
       xa <- ZIO.service[TransactorZIO]
-      _ <- xa.connect(sql"TRUNCATE TABLE refresh_tokens, auth_revocations".update.run())
+      _ <- xa.connect(sql"TRUNCATE TABLE refresh_tokens, auth_revocations, user_departures".update.run())
     yield ()

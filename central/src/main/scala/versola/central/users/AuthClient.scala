@@ -154,8 +154,10 @@ trait AuthClient:
   def depart(cell: CellId, userId: UserId, to: CellId, moveId: UUID): Task[Unit]
 
   /** The user's rows, sealed by `cell` for the cell the departure names: the envelope, which central cannot read, and the digest of
-    * the rows in it, which is the same for two exports of rows that did not change and differs when one did. */
-  def exportDeparture(cell: CellId, userId: UserId): Task[AuthClient.DepartureExport]
+    * the rows in it, which is the same for two exports of rows that did not change and differs when one did. `liveAt` is the instant the
+    * cell judges the tokens and revocations live at: none for the first export of a move, which fixes it and answers it, and that one
+    * for every later export, so that a row that expires meanwhile is no change. */
+  def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[AuthClient.DepartureExport]
 
   /** `cell` opens `envelope` (sealed by `from`, for it) and takes the user in, as the arrival of the move `moveId`. A repeat of the
     * same move while the arrival is pending replaces what it holds: that is how the rows are delivered again after the source
@@ -166,8 +168,9 @@ trait AuthClient:
   def keepArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
 
   /** `cell` drops what it holds of the user, the departure being over. `digest` is the digest of what the target was given: the
-    * cell says (audit, counter) when what it drops is not that. */
-  def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String): Task[Unit]
+    * cell says (audit, counter) when what it drops is not that; `liveAt` is the instant the export that digest was made at judged the rows
+    * live at. */
+  def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit]
 
   /** `cell` serves the user again: the move was abandoned. Nothing to cancel is not a failure. */
   def cancelDeparture(cell: CellId, userId: UserId): Task[Unit]
@@ -237,7 +240,7 @@ object AuthClient:
     def apply(status: Int): CellRefused = CellRefused(status, None)
 
   /** `GET /users/departures/export`: the sealed rows and their digest. */
-  case class DepartureExport(envelope: String, digest: String) derives JsonCodec
+  case class DepartureExport(envelope: String, digest: String, liveAt: Instant) derives JsonCodec
 
   /** The cell a call of a move is addressed to is not registered, or its address is not one. */
   final case class CellNotRegistered(cell: CellId) extends Exception(s"cell '$cell' is not registered or has no valid address")
@@ -248,7 +251,7 @@ object AuthClient:
 
   private case class DepartPayload(userId: UserId, to: CellId, moveId: UUID) derives JsonCodec
 
-  private case class CompletePayload(userId: UserId, moveId: UUID, digest: String) derives JsonCodec
+  private case class CompletePayload(userId: UserId, moveId: UUID, digest: String, liveAt: Instant) derives JsonCodec
 
   private case class ArrivalPayload(envelope: String, userId: UserId, from: CellId, moveId: UUID) derives JsonCodec
 
@@ -626,8 +629,9 @@ object AuthClient:
     override def depart(cell: CellId, userId: UserId, to: CellId, moveId: UUID): Task[Unit] =
       moveCall(Request(method = Method.POST, url = departuresUrl, body = Body.from(DepartPayload(userId, to, moveId))))(_ => ZIO.unit)
 
-    override def exportDeparture(cell: CellId, userId: UserId): Task[DepartureExport] =
-      moveCall(Request.get((departuresUrl / "export").addQueryParam("userId", userId.toString))): response =>
+    override def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[DepartureExport] =
+      val url = (departuresUrl / "export").addQueryParam("userId", userId.toString)
+      moveCall(Request.get(liveAt.fold(url)(at => url.addQueryParam("liveAt", at.toString)))): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DepartureExport]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
 
@@ -639,9 +643,9 @@ object AuthClient:
     override def keepArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
       moveCall(Request(method = Method.POST, url = arrivalsUrl / "keep", body = Body.from(KeepPayload(userId, moveId))))(_ => ZIO.unit)
 
-    override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String): Task[Unit] =
+    override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit] =
       moveCall(
-        Request(method = Method.POST, url = departuresUrl / "complete", body = Body.from(CompletePayload(userId, moveId, digest))),
+        Request(method = Method.POST, url = departuresUrl / "complete", body = Body.from(CompletePayload(userId, moveId, digest, liveAt))),
       )(_ => ZIO.unit)
 
     override def cancelDeparture(cell: CellId, userId: UserId): Task[Unit] =

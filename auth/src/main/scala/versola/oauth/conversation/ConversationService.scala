@@ -45,6 +45,7 @@ import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.{Login, UserId, UserRecord}
+import versola.user.move.DepartureRefusal
 import versola.user.{UserDirectory, UserRepository, UserService}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.Observability
@@ -317,6 +318,17 @@ object ConversationService:
       audit: AuditEvents,
   ) extends ConversationService:
     export conversationRepository.find
+
+    /** A write of the user's rows that the repository refused because the user's move began after the router's check (versolauth/versola#1051):
+      * the step is the one that check renders, "service unavailable", and the user, leaving or gone, is the one nothing is written for.
+      * (A step that has taken the conversation off the shelf before it writes, as the sign-in's last one does, leaves it gone: the
+      * person starts the sign-in again.) */
+    private def renderAway[A <: ConversationResult](
+        effect: IO[Throwable | DepartureRefusal, A],
+    ): Task[A | ConversationResult.ServiceUnavailable.type] =
+      effect.catchAll:
+        case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+        case failure: Throwable => ZIO.fail(failure)
 
     /** Step-up conversations (an existing session re-verified toward a target ACR) throttle under
       * their own challenge types, so their attempts stay out of the regular sign-in budget.
@@ -887,7 +899,7 @@ object ConversationService:
 
             case SubmitOtpResult.Success =>
               // A right code spends none of the budget.
-              submissionLimiter.refund(charges) *> Clock.instant.flatMap: now =>
+              submissionLimiter.refund(charges) *> renderAway(Clock.instant.flatMap: now =>
                 val otpType = conversation.authFlow.otpType
                 val otpMethods = Set(AuthMethodRef.otp) ++ Option.when(otpType == OtpType.sms)(AuthMethodRef.sms)
                 for
@@ -907,7 +919,7 @@ object ConversationService:
                       otpChecked(authId, conversation, AntifraudOutcome.verified)
                         .as(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
                     else Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
-                yield result
+                yield result)
 
     override def preparePasswordStep(
         authId: AuthId,
@@ -1150,8 +1162,10 @@ object ConversationService:
                 Observability.setError("invalid_consent", Some(reason)) *>
                   renderStep(authId, conversation, consentStep.copy(invalidGrant = true))
               case Right(grantedScope) =>
-                consentService.grant(userId, client, grantedScope) *>
-                  issueCode(authId, conversation.copy(grantedScope = Some(grantedScope)), userId)
+                renderAway(
+                  consentService.grant(userId, client, grantedScope) *>
+                    issueCode(authId, conversation.copy(grantedScope = Some(grantedScope)), userId),
+                )
 
     private def issueCode(
         authId: AuthId,
@@ -1230,7 +1244,7 @@ object ConversationService:
         codeMac <- securityService.mac(Secret(code), config.security.authCodesSecret)
         claimed <- conversationRepository.delete(authId, conversation.version)
         result <- if claimed then
-          for
+          renderAway(for
             _ <- Observability.setSessionId(publicSessionId)
             _ <- Observability.setUserAgentId(userAgentId.toString)
             _ <- authorizationCodeRepository.create(codeMac, record, 1.minute)
@@ -1282,7 +1296,7 @@ object ConversationService:
             idTokenData = idTokenData,
             userAgentId = userAgentId,
             userAgentData = userAgentData,
-          ): ConversationResult.Render
+          ): ConversationResult.Render)
         else
           Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
       yield result
@@ -1472,10 +1486,15 @@ object ConversationService:
                     accessDenied(authId, conversation)
                 case Some(settings) =>
                   webAuthnService.finishAssertion(settings, request, response).foldZIO(
-                    { _ =>
-                      auditStep(authId, conversation, "passkey", AuditOutcome.failure, Some("invalid_assertion")) *>
-                        (recordIp.zipPar(submissionLimiter.recordLimit(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))) *>
-                        failed
+                    {
+                      // The passkey's user is leaving this cell or has left it, and the usage was not written: not a failed assertion, so no
+                      // failure is counted against the credential.
+                      case WebAuthnError.UserAway(_) =>
+                        Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+                      case _ =>
+                        auditStep(authId, conversation, "passkey", AuditOutcome.failure, Some("invalid_assertion")) *>
+                          (recordIp.zipPar(submissionLimiter.recordLimit(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))) *>
+                          failed
                     },
                     outcome =>
                       Observability.setUserId(outcome.userId.toString) *>
@@ -1586,9 +1605,13 @@ object ConversationService:
           Observability.setError("illegal_state", Some("missing user id")) *> accessDenied(authId, conversation)
         case Some(userId) =>
           webAuthnService.finishRegistration(conversation.clientId, userId, enrollStep.request, response, Some(name)).foldZIO(
-            error =>
-              ZIO.logWarning(s"Passkey enrollment failed for user $userId: ${error.getMessage}") *>
-                renderStep(authId, conversation, enrollStep.copy(enrollFailed = true)),
+            {
+              // The user's move began after the router's check: not a failed enrollment, and nothing was written.
+              case WebAuthnError.UserAway(_) => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+              case error =>
+                ZIO.logWarning(s"Passkey enrollment failed for user $userId: ${error.getMessage}") *>
+                  renderStep(authId, conversation, enrollStep.copy(enrollFailed = true))
+            },
             record =>
               audit.log(
                 AuditDraft(
@@ -1699,6 +1722,8 @@ object ConversationService:
                             passwordReused = true,
                           ),
                         )
+                  // The user's move began after the router's check: nothing was stored.
+                  case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
                   case ex: Throwable => ZIO.fail(ex)
                 },
                 _ =>

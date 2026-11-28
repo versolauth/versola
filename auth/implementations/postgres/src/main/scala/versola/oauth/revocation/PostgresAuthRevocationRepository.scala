@@ -4,6 +4,8 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.user.model.UserId
+import versola.user.move.UserWriteFence.Held
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.TableName
 import versola.util.revocation.{
   PostgresRevocationRepository,
@@ -14,7 +16,7 @@ import versola.util.revocation.{
   RevocationRepository,
   RevocationTable,
 }
-import zio.{Clock, Task, ZEnvironment, ZIO, ZLayer}
+import zio.{Clock, IO, Task, ZEnvironment, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -23,10 +25,23 @@ class PostgresAuthRevocationRepository(xa: TransactorZIO)
   extends PostgresRevocationRepository(xa, PostgresAuthRevocationRepository.Table),
     AuthRevocationRepository:
 
-  override def revoke(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId]): Task[Unit] =
-    xa.transactMeasured("revoke-token"):
-      PostgresAuthRevocationRepository.upsert(revocation, cause, tenantId, userId)
-    .unit
+  override def revoke(
+      revocation: Revocation,
+      cause: RevocationCause,
+      tenantId: Option[TenantId],
+      userId: Option[UserId],
+  ): IO[Throwable | DepartureRefusal, Unit] =
+    userId match
+      case Some(user) =>
+        UserWriteFence.transactMeasured(
+          xa,
+          "revoke-token",
+        )(user)(PostgresAuthRevocationRepository.upsertForUser(revocation, cause, tenantId, user)).unit
+      // A revocation that names no user (a client's own token) is no row of a user: nothing can be moving it.
+      case None =>
+        xa.transactMeasured("revoke-token"):
+          PostgresAuthRevocationRepository.upsert(revocation, cause, tenantId)
+        .unit
 
   private given DbCodec[FeedRow] = DbCodec.derived
 
@@ -81,12 +96,12 @@ object PostgresAuthRevocationRepository:
     * and one issued after it, which the user obtained by signing in or refreshing again, is not. Written by
     * whatever changes the user in a way their old tokens no longer reflect, in the same transaction as the
     * change. */
-  def upsertUser(userId: UserId, now: Instant, terms: RevocationTerms)(using DbCon): Int =
-    upsert(
+  def upsertUser(userId: UserId, now: Instant, terms: RevocationTerms)(using DbCon, Held): Int =
+    upsertForUser(
       Revocation(key = RevocationKey.Sub(userId.toString), expiresAt = now.plus(terms.ttl), issuedBefore = Some(now)),
       terms.cause,
       terms.tenantId,
-      Some(userId),
+      userId,
     )
 
   /** Writes a revocation on the caller's connection, so that a repository method which ends a
@@ -116,10 +131,16 @@ object PostgresAuthRevocationRepository:
     * database has one clock; every row taking its `revoked_at` from it is what makes the cursor
     * comparable across replicas at all.
     */
-  def upsert(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId])(using DbCon): Int =
-    upsertStatement(revocation, cause.code, tenantId, userId).run()
+  def upsert(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId])(using DbCon): Int =
+    upsertStatement(revocation, cause.code, tenantId, None).run()
 
-  /** A revocation as a move document carries it: the cause is the text the old cell stored, which this build may not have a case for.
+  /** [[upsert]] for a revocation that names a user, which travels with the user: a write of the user's rows, so it needs the fence of that
+    * user (see [[UserWriteFence]]). */
+  def upsertForUser(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: UserId)(using DbCon, Held): Int =
+    UserWriteFence.requireFor(userId)
+    upsertStatement(revocation, cause.code, tenantId, Some(userId)).run()
+
+  /** A revocation as a move document carries it (written by the arrival of the user, which is not behind the fence): the cause is the text the old cell stored, which this build may not have a case for.
     * Widens an entry already there, like [[upsert]]. */
   def upsertCarried(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: UserId)(using DbCon): Int =
     upsertStatement(revocation, cause, tenantId, Some(userId)).run()
@@ -127,11 +148,13 @@ object PostgresAuthRevocationRepository:
   /** [[upsert]] for several keys of one cause at once, as one batch on the caller's connection: a method that ends
     * several families or sessions in one transaction writes their records in one round trip rather than one each.
     */
-  def upsertAll(revocations: List[Revocation], cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId])(using
+  def upsertAll(revocations: List[Revocation], cause: RevocationCause, tenantId: Option[TenantId], userId: UserId)(using
       DbCon,
+      Held,
   ): Unit =
+    UserWriteFence.requireFor(userId)
     if revocations.nonEmpty then
-      batchUpdate(revocations)(upsertStatement(_, cause.code, tenantId, userId))
+      batchUpdate(revocations)(upsertStatement(_, cause.code, tenantId, Some(userId)))
       ()
 
   /** `user_id` is the user the revocation concerns, so that a move of the user can carry it (`V0038`); a row that is not widened

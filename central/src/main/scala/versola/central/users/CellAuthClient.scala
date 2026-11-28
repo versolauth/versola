@@ -99,8 +99,8 @@ final class CellAuthClient(
   override def depart(cell: CellId, userId: UserId, to: CellId, moveId: UUID): Task[Unit] =
     registered(cell).flatMap(_.depart(cell, userId, to, moveId))
 
-  override def exportDeparture(cell: CellId, userId: UserId): Task[AuthClient.DepartureExport] =
-    registered(cell).flatMap(_.exportDeparture(cell, userId))
+  override def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[AuthClient.DepartureExport] =
+    registered(cell).flatMap(_.exportDeparture(cell, userId, liveAt))
 
   override def arrive(cell: CellId, userId: UserId, from: CellId, moveId: UUID, envelope: String): Task[Unit] =
     registered(cell).flatMap(_.arrive(cell, userId, from, moveId, envelope))
@@ -108,8 +108,8 @@ final class CellAuthClient(
   override def keepArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
     registered(cell).flatMap(_.keepArrival(cell, userId, moveId))
 
-  override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String): Task[Unit] =
-    registered(cell).flatMap(_.completeDeparture(cell, userId, moveId, digest))
+  override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit] =
+    registered(cell).flatMap(_.completeDeparture(cell, userId, moveId, digest, liveAt))
 
   override def cancelDeparture(cell: CellId, userId: UserId): Task[Unit] =
     registered(cell).flatMap(_.cancelDeparture(cell, userId))

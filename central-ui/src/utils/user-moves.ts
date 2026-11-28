@@ -19,6 +19,7 @@ export const MOVE_REASONS: Record<UserMoveReason, string> = {
 /** The closed set of codes a move records as its `error`: what central says went wrong, never what a cell answered. */
 export const MOVE_ERRORS: Record<UserMoveError, string> = {
   depart_failed: 'The old cell could not be told the user is leaving.',
+  depart_busy: 'The old cell was still finishing a change of the user, so the move could not begin. Central tries again.',
   source_lacks_user: 'The old cell does not hold this user.',
   export_failed: 'The user\'s data could not be read from the old cell.',
   arrive_failed: 'The new cell did not accept the user\'s data.',

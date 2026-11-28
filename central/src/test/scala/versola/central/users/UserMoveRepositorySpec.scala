@@ -49,6 +49,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       departedAt = None,
       moveId = moveIdOf(id),
       digest = None,
+      liveAt = None,
     )
 
   /** The id a move of `id` is given in these cases: the user's, so that each case can name it. */
@@ -70,7 +71,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   /** The move of `id`, taken through the given phases from `Leaving`. */
   private def reach(env: UserMoveRepositorySpec.Env, id: UserId, phases: MovePhase*) =
     env.moves.start(move(id)) *> ZIO.foldLeft(phases)(MovePhase.Leaving): (from, to) =>
-      (if to == MovePhase.Arrived then env.moves.arrived(id, "digest-1", t0, t0) else env.moves.advance(id, from, to, t0, t0)).as(to)
+      (if to == MovePhase.Arrived then env.moves.arrived(id, "digest-1", t0, t0, t0) else env.moves.advance(id, from, to, t0, t0)).as(to)
 
   override def testCases(env: UserMoveRepositorySpec.Env) =
     List(
@@ -206,20 +207,23 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("arriving stores the digest of what was delivered and moves on from exported only; delivering again replaces it at arrived only") {
         for
           _ <- env.moves.start(move(u1))
-          early <- env.moves.arrived(u1, "digest-1", later(1), later(1))
+          early <- env.moves.arrived(u1, "digest-1", later(1), later(1), later(1))
           earlyRedelivery <- env.moves.redelivered(u1, "digest-x", later(1))
           _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(2), later(2))
           _ <- env.moves.retry(u1, MovePhase.Exported, attempts = 3, error = MoveError.ArriveFailed, now = later(3), notBefore = later(3))
-          arrived <- env.moves.arrived(u1, "digest-1", later(4), later(5))
+          arrived <- env.moves.arrived(u1, "digest-1", later(0), later(4), later(5))
           found <- env.moves.find(u1)
           redelivered <- env.moves.redelivered(u1, "digest-2", later(6))
           afterRedelivery <- env.moves.find(u1)
-          again <- env.moves.arrived(u1, "digest-3", later(7), later(7))
+          again <- env.moves.arrived(u1, "digest-3", later(7), later(7), later(7))
         yield assertTrue(
           !early,
           !earlyRedelivery,
           arrived,
           found.map(m => (m.phase, m.digest, m.attempts, m.error, m.notBefore)).contains((MovePhase.Arrived, Some("digest-1"), 0, None, later(5))),
+          // the instant the source judged the rows live at is stored with the digest it belongs to, and a redelivery keeps it
+          found.flatMap(_.liveAt).contains(later(0)),
+          afterRedelivery.flatMap(_.liveAt).contains(later(0)),
           redelivered,
           afterRedelivery.map(m => (m.phase, m.digest, m.updatedAt)).contains((MovePhase.Arrived, Some("digest-2"), later(6))),
           !again,

@@ -105,11 +105,12 @@ object RevocationService:
               // being named. The revocation is recorded in the same transaction as the expiry; the
               // push to the client's back channel follows.
               Clock.instant.flatMap: revokedAt =>
+                // The check above is an early answer; this one is inside the transaction, where a move that began in between is refused.
                 sessionRepository.deleteByFamily(
                   record.familyId,
                   record.userId,
                   RevocationTerms.forFamily(client, RevocationCause.Revoke),
-                ) *>
+                ).mapError(toRevocationError) *>
                   accessTokenRevocationService.announceFamily(
                     client = client,
                     family = record.familyId,
@@ -144,7 +145,7 @@ object RevocationService:
 
         // The token was presented and parsed, so its own `exp` is exact: recorded for exactly that
         // long, and pushed to the client's back channel.
-        _ <- accessTokenRevocationService.revoke(client, token)
+        _ <- accessTokenRevocationService.revoke(client, token).mapError(toRevocationError)
         _ <- audited(
           client,
           Try(UUID.fromString(token.subject)).toOption,

@@ -84,6 +84,7 @@ object UserServiceSpec extends UnitSpecBase:
         departedAt = None,
         moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1"),
         digest = None,
+        liveAt = None,
       )
       for
         _ <- env.userRepository.find.succeedsWith(Some(UserDirectoryRecord(userId, Some(CellId("kz-1")))))

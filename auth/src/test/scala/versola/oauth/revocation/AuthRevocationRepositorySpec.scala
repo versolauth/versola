@@ -3,6 +3,7 @@ package versola.oauth.revocation
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, FencedWrites}
 import versola.util.DatabaseSpecBase
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationKey}
 import zio.*
@@ -114,10 +115,32 @@ trait AuthRevocationRepositorySpec extends DatabaseSpecBase[AuthRevocationReposi
           page <- repository.feedSince(RevocationCursor.Beginning, 10, Set.empty)
         yield assertTrue(page.revocations.isEmpty)
       } @@ TestAspect.withLiveClock,
+    ) ++ FencedWrites.cases("a revocation that names a user", env.departures, user)(
+      ZIO.unit,
+      repository.revoke(
+        Revocation(RevocationKey.Jti("mine"), Instant.parse("2100-01-01T00:00:00Z"), None),
+        RevocationCause.Revoke,
+        None,
+        Some(user),
+      ),
+      repository.feedSince(RevocationCursor.Beginning, 10, Set.empty).map(_.revocations),
+    ) ++ List(
+      test("a revocation that names no user is written whatever state any user is in") {
+        for
+          _ <- env.departures.leaving(user)
+          result <- repository.revoke(
+            Revocation(RevocationKey.Jti("nobody's"), Instant.parse("2100-01-01T00:00:00Z"), None),
+            RevocationCause.Revoke,
+            None,
+            None,
+          ).either
+          page <- repository.feedSince(RevocationCursor.Beginning, 10, Set.empty)
+        yield assertTrue(result.isRight, page.revocations.map(_.key) == List(RevocationKey.Jti("nobody's")))
+      },
     )
 
 object AuthRevocationRepositorySpec:
-  case class Env(repository: AuthRevocationRepository, fixtures: Fixtures)
+  case class Env(repository: AuthRevocationRepository, fixtures: Fixtures, departures: DepartureFixtures)
 
   /** What a case reads of what the repository wrote and no method of the trait returns: the storage's runner supplies it. */
   trait Fixtures:

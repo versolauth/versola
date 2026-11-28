@@ -435,11 +435,13 @@ object ConversationRouterSpec extends UnitSpecBase:
         val noRequest = passkeyRecord.copy(step = passkeyCard.copy(passkeyRequest = None))
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(noRequest))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(None)
           _ <- env.otpConversationService.finishPasskeyAssertion.succeedsWith(ConversationResult.BadRequest)
           (result, _) <- env.router.submit(authId, assertion, None, None)
         yield assertTrue(
           result == ConversationResult.BadRequest,
-          env.webAuthnService.userFromResponse.calls.isEmpty,
+          // the user the response names is read once, for the departure check before the assertion is finished (and asked of nobody else)
+          env.webAuthnService.userFromResponse.calls.size == 1,
           env.directory.homeOfUser.calls.isEmpty,
           env.otpConversationService.finishPasskeyAssertion.calls.size == 1,
         )
@@ -763,14 +765,37 @@ object ConversationRouterSpec extends UnitSpecBase:
           env.userRepository.find.calls.isEmpty,
         )
     },
-    test("a passkey assertion that signs a leaving user in is not carried to the client: no code goes with the redirect") {
+    test(
+      "a passkey assertion that signs a leaving user in is not carried to the client: no code goes with the redirect (the response names nobody, so the verified user is checked after)",
+    ) {
       RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Leaving), None).flatMap: departures =>
         val env = Env(departures = departures)
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord.copy(authFlow = passkeyFlow, step = passkeyCard)))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(None)
           _ <- env.otpConversationService.finishPasskeyAssertion.succeedsWith(finished)
           (result, _) <- env.router.submit(authId, assertion, None, None)
         yield assertTrue(result == ConversationResult.ServiceUnavailable)
+    },
+    test(
+      "a passkey with no address typed and no request pending, of a leaving user the response names, is refused before the assertion is finished: nothing is written",
+    ) {
+      RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Leaving), None).flatMap: departures =>
+        val env = Env(departures = departures)
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord.copy(authFlow = passkeyFlow, step = passkeyCard)))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(Some(testUserId))
+          (result, _) <- env.router.submit(authId, assertion, None, None)
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.otpConversationService.finishPasskeyAssertion.calls.isEmpty)
+    },
+    test("the same for a user who has moved: the ordinary refusal, with no assertion finished") {
+      RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Moved("kz-2")), None).flatMap: departures =>
+        val env = Env(departures = departures)
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord.copy(authFlow = passkeyFlow, step = passkeyCard)))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(Some(testUserId))
+          (result, _) <- env.router.submit(authId, assertion, None, None)
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.otpConversationService.finishPasskeyAssertion.calls.isEmpty)
     },
     test("a departure read that fails is the step's service unavailable too: nothing is served on a guess") {
       val unreadable = new UserDepartures:
@@ -2096,6 +2121,7 @@ object ConversationRouterSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(initialRecord))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(None)
           _ <- env.otpConversationService.finishPasskeyAssertion.succeedsWith(ConversationResult.BadRequest)
           (result, _) <- env.router.submit(authId, PasskeyAssertionSubmission("{}", "test-csrf"), None, None)
         yield assertTrue(result == ConversationResult.BadRequest, env.otpConversationService.checkPasskeyOnCode.calls.isEmpty)
@@ -2607,6 +2633,7 @@ object ConversationRouterSpec extends UnitSpecBase:
         )
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(initialRecord))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(None)
           _ <- env.otpConversationService.finishPasskeyAssertion.succeedsWith(completeResult)
           (result, _) <- env.router.submit(authId, PasskeyAssertionSubmission("resp", "test-csrf"), None, None)
         yield assertTrue(result == completeResult)
@@ -2617,6 +2644,7 @@ object ConversationRouterSpec extends UnitSpecBase:
         val renderResult = ConversationResult.RenderStep(credStep)
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(initialRecord))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(None)
           _ <- env.otpConversationService.finishPasskeyAssertion.succeedsWith(renderResult)
           (result, _) <- env.router.submit(authId, PasskeyAssertionSubmission("resp", "test-csrf"), None, None)
         yield assertTrue(result == renderResult)

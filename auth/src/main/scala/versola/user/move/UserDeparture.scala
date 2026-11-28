@@ -41,6 +41,10 @@ object DepartureRefusal:
   /** How long a caller is asked to wait when the user is leaving: the move is a matter of seconds. */
   val RetryAfterSeconds = 2
 
+/** The start of a move could not take the lock of the user within its timeout: a write of the user's rows did not finish in time. Nothing was
+  * written; central tries the step again. */
+case object DepartureBusy
+
 /** Where an arrival from another cell stands (a row of `user_arrivals`). */
 enum ArrivalState(val value: String):
   /** The rows are here, and the directory still names the cell the user came from. */

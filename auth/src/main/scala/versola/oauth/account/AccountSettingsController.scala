@@ -4,7 +4,7 @@ import versola.audit.AuditSupport.*
 import versola.audit.AuthAuditDetails
 import versola.audit.AuthAuditKinds
 import versola.auth.model.{CredentialId, PasskeyName}
-import versola.oauth.challenge.passkey.{PasskeyRepository, WebAuthnService}
+import versola.oauth.challenge.passkey.{PasskeyRepository, WebAuthnError, WebAuthnService}
 import versola.oauth.challenge.password.PasswordService
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.ClientId
@@ -61,7 +61,11 @@ object AccountSettingsController extends Controller:
 
   /** One read by user id, before the user's rows are read or changed. */
   private def present(userId: UserId): ZIO[UserDepartures, Throwable, Unit] =
-    ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)).mapError:
+    away(ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)))
+
+  /** A write the repository refused because the user's move began after [[present]] was asked: the answer is the same. */
+  private def away[R, A](effect: ZIO[R, Throwable | DepartureRefusal, A]): ZIO[R, Throwable, A] =
+    effect.mapError:
       case refusal: DepartureRefusal => Away(refusal)
       case failure: Throwable => failure
 
@@ -91,23 +95,24 @@ object AccountSettingsController extends Controller:
         _ <- authorizeResource(request)
         body <- request.bodyAs[RevokeSessionRequest]
         _ <- present(body.userId)
-        response <- ZIO.serviceWithZIO[SessionService](_.invalidateForUser(body.targetSessionId, body.userId, RevocationCause.UserRevoked)).flatMap:
-          case true =>
-            // The session's own record is gone with it, so the number of relying parties is not known here: 0 says "not known".
-            ZIO.serviceWithZIO[AuditEvents](
-              _.log(
-                AuditDraft(
-                  kind = AuthAuditKinds.SessionEnded,
-                  outcome = AuditOutcome.success,
-                  reason = None,
-                  actor = None,
-                  userId = Some(body.userId),
-                  target = None,
-                  details = AuthAuditDetails.SessionEnded(cause = "user_revoked", clients = 0),
+        response <-
+          away(ZIO.serviceWithZIO[SessionService](_.invalidateForUser(body.targetSessionId, body.userId, RevocationCause.UserRevoked))).flatMap:
+            case true =>
+              // The session's own record is gone with it, so the number of relying parties is not known here: 0 says "not known".
+              ZIO.serviceWithZIO[AuditEvents](
+                _.log(
+                  AuditDraft(
+                    kind = AuthAuditKinds.SessionEnded,
+                    outcome = AuditOutcome.success,
+                    reason = None,
+                    actor = None,
+                    userId = Some(body.userId),
+                    target = None,
+                    details = AuthAuditDetails.SessionEnded(cause = "user_revoked", clients = 0),
+                  ),
                 ),
-              ),
-            ).as(Response.status(Status.NoContent))
-          case false => Observability.setError("session_not_found").as(Response.status(Status.NoContent))
+              ).as(Response.status(Status.NoContent))
+            case false => Observability.setError("session_not_found").as(Response.status(Status.NoContent))
       yield response
     }
 
@@ -133,6 +138,7 @@ object AccountSettingsController extends Controller:
         response <- result match
           case Right(_) => ZIO.succeed(Response.status(Status.NoContent))
           case Left(error: ChangePasswordError) => Observability.setError(error.code).as(changePasswordRefusal(error))
+          case Left(refusal: DepartureRefusal) => ZIO.fail(Away(refusal))
           case Left(error: Throwable) => ZIO.fail(error)
       yield response
     }
@@ -143,7 +149,7 @@ object AccountSettingsController extends Controller:
         _ <- authorizeResource(request)
         body <- request.bodyAs[RenamePasskeyRequest]
         _ <- present(body.userId)
-        _ <- ZIO.serviceWithZIO[PasskeyRepository](_.rename(body.credentialId, body.userId, body.name))
+        _ <- away(ZIO.serviceWithZIO[PasskeyRepository](_.rename(body.credentialId, body.userId, body.name)))
       yield Response.status(Status.NoContent)
     }
 
@@ -153,7 +159,7 @@ object AccountSettingsController extends Controller:
         _ <- authorizeResource(request)
         body <- request.bodyAs[DeletePasskeyRequest]
         _ <- present(body.userId)
-        _ <- ZIO.serviceWithZIO[PasskeyRepository](_.deleteByUser(body.credentialId, body.userId))
+        _ <- away(ZIO.serviceWithZIO[PasskeyRepository](_.deleteByUser(body.credentialId, body.userId)))
         _ <- ZIO.serviceWithZIO[AuditEvents](
           _.log(
             AuditDraft(
@@ -202,8 +208,14 @@ object AccountSettingsController extends Controller:
         ticket <- parseAndValidatePasskeyTicket(body)
         record <- ZIO.serviceWithZIO[WebAuthnService](
           _.finishRegistration(body.clientId, body.userId, ticket.request, body.response.toJson, Some(body.name)),
-        ).tapError(error => Observability.setError("enroll_failed", Some(error.getMessage)))
-          .mapError(error => BadRequest(error.getMessage))
+        ).tapError {
+          // The move began after the check above: answered as that check answers it (see `routes`), not as a failed ceremony.
+          case WebAuthnError.UserAway(_) => ZIO.unit
+          case error => Observability.setError("enroll_failed", Some(error.getMessage))
+        }.mapError {
+          case WebAuthnError.UserAway(refusal) => Away(refusal)
+          case error => BadRequest(error.getMessage)
+        }
         _ <- ZIO.serviceWithZIO[AuditEvents](
           _.log(
             AuditDraft(

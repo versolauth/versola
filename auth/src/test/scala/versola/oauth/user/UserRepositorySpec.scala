@@ -6,6 +6,7 @@ import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.role.model.RoleId
 import versola.user.UserRepository
 import versola.user.model.*
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.revocation.{RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, Email, Patch, Phone}
 import zio.*
@@ -61,6 +62,7 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       claimsTests(env),
       deleteTests(env),
       markVerifiedTests(env),
+      fenceTests(env),
     )
 
   private def seed(
@@ -490,7 +492,36 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       },
     )
 
+  /** Every write of the user's rows is behind the departure of the user (versolauth/versola#1051); the account's creation is not. */
+  private def fenceTests(env: UserRepositorySpec.Env) =
+    val repo = env.userRepository
+    val first = UUID.fromString("00000000-0000-7000-8000-000000000001")
+    val later = UUID.fromString("ffffffff-ffff-7fff-bfff-ffffffffffff")
+    val seeded = repo.upsert(userId1, first, Some(email1), None, None)
+    def cases(label: String)(
+        write: IO[Throwable | DepartureRefusal, Any],
+        snapshot: Task[Any] = repo.find(userId1),
+        arrange: IO[Throwable | DepartureRefusal, Any] = seeded,
+    ) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
+    suite("a user's departure")(
+      cases("upsert")(repo.upsert(userId1, later, Some(email2), None, None)),
+      cases("patch")(repo.patch(userId1, later, Some(Patch.Modified(email2)), None, None)),
+      cases("patchClaims")(repo.patchClaims(userId1, Json.Obj("note" -> Json.Str("x")))),
+      cases("delete")(repo.delete(userId1)),
+      cases("markVerified")(repo.markVerified(userId1, Left(email1))),
+      cases("updateRoles")(
+        repo.updateRoles(userId1, TenantId("t"), Set(RoleId("admin")), Set.empty, terms),
+        snapshot = repo.findRolesByUser(userId1),
+      ),
+      cases("updateRoles that takes a role away, which records a revocation")(
+        repo.updateRoles(userId1, TenantId("t"), Set.empty, Set(RoleId("admin")), terms),
+        snapshot = recorded(env).zip(repo.findRolesByUser(userId1)),
+        arrange = seeded *> repo.updateRoles(userId1, TenantId("t"), Set(RoleId("admin")), Set.empty, terms),
+      ),
+    )
+
 end UserRepositorySpec
 
 object UserRepositorySpec:
-  case class Env(userRepository: UserRepository, revocations: RevocationRepository)
+  case class Env(userRepository: UserRepository, revocations: RevocationRepository, departures: DepartureFixtures)

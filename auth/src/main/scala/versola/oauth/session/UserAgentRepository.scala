@@ -3,7 +3,8 @@ package versola.oauth.session
 import versola.oauth.model.UserAgentData
 import versola.oauth.session.model.{UserAgentDetails, UserAgentId, UserAgentRecord}
 import versola.user.model.UserId
-import zio.{Duration, Task}
+import versola.user.move.DepartureRefusal
+import zio.{Duration, IO, Task}
 
 trait UserAgentRepository:
   /** Looks up a previously stored user agent by id. Returns [[None]] if the id is
@@ -41,5 +42,9 @@ trait UserAgentRepository:
    *  that ran under it and the refresh tokens bound to those sessions. Refresh tokens name only
    *  their session, so a token whose session row has already been swept cannot be reached from
    *  here. Returns `false` when the id is not this user's.
+   *
+   *  Fails with [[DepartureRefusal]], and writes nothing, when the user is leaving this cell or has left it (the refresh tokens
+   *  are rows that travel with the user; see [[versola.user.UserRepository]]). `create` and `touch` write only the remembered device,
+   *  which does not travel.
    */
-  def forget(id: UserAgentId, userId: UserId): Task[Boolean]
+  def forget(id: UserAgentId, userId: UserId): IO[Throwable | DepartureRefusal, Boolean]

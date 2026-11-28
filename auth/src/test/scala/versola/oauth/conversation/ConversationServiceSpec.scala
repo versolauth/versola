@@ -22,6 +22,7 @@ import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.*
+import versola.user.move.DepartureRefusal
 import versola.user.{UserDirectory, UserRepository, UserService}
 import versola.util.*
 import versola.util.audit.AuditOutcome
@@ -706,6 +707,19 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(s == sessionId)
           case _ => assertTrue(false)
       },
+      test(
+        "finish answers service unavailable, for a user leaving or gone, when the session is refused because the move began after the router's check",
+      ) {
+        val env = Env()
+        val record = consentedRecord.copy(userId = Some(userId))
+        for
+          _ <- issueCodeStubs(env)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.finish(authId, record)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.finish(authId, record)
+        yield assertTrue(leaving == ConversationResult.ServiceUnavailable, moved == ConversationResult.ServiceUnavailable)
+      },
       test("the ID token of a hybrid flow reports the claims the conversation carries, verified ones included") {
         val env = Env()
         val now = Instant.parse("2026-07-13T10:00:00Z")
@@ -995,6 +1009,19 @@ object ConversationServiceSpec extends UnitSpecBase:
           result <- env.service.finish(authId, record)
           decideTimes = env.consentService.decide.times
         yield assertTrue(result.isInstanceOf[ConversationResult.Complete], decideTimes == 0)
+      },
+      test(
+        "allowConsent answers service unavailable, and issues no code, when the grant is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        val record = conversationRecord.copy(userId = Some(userId))
+        val step = ConversationStep.Consent(requestedScope = requestedScope, allowPartial = false)
+        for
+          _ <- env.configService.get.succeedsWith(consentingClient)
+          _ = env.consentService.validateSubmission.returnsWith(Right(requestedScope))
+          _ <- env.consentService.grant.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.allowConsent(authId, record, step, requestedScope)
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.authorizationCodeRepository.create.calls.isEmpty)
       },
       test("allowConsent stores the grant and issues a code for the granted scope") {
         val env = Env()

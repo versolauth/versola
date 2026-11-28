@@ -5,6 +5,7 @@ import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, Credent
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PasskeySettings}
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.UnitSpecBase
 import zio.*
 import zio.json.*
@@ -722,6 +723,41 @@ object WebAuthnServiceSpec extends UnitSpecBase:
         _ <- repository.updateUsage.failsWith(new RuntimeException("db unavailable"))
         result <- service.finishAssertion(settings, ceremony.request, response).exit
       yield assert(result)(fails(isSubtype[WebAuthnError.CeremonyFailed](anything)))
+    },
+
+    // The usage of a passkey is a write of the user's rows: refused because their move began after the check, it is the typed refusal and
+    // not a failed ceremony, so that nothing is counted against the credential (versolauth/versola#1051).
+    test("finishAssertion fails with UserAway, not CeremonyFailed, when updateUsage is refused for a user who is leaving or has moved") {
+      val repository = stub[PasskeyRepository]
+      val configService = stub[OAuthConfigurationService]
+      val keyPair = VirtualAuthenticator.keyPair()
+      val pub = keyPair.getPublic.asInstanceOf[java.security.interfaces.ECPublicKey]
+      val priv = keyPair.getPrivate.asInstanceOf[java.security.interfaces.ECPrivateKey]
+      val credId = CredentialId("test-credential-7".getBytes("UTF-8"))
+      val record = passkeyRecord(credId, userId).copy(publicKey = VirtualAuthenticator.publicKeyCose(pub))
+
+      for
+        service <- ZIO.service[WebAuthnService].provide(
+          ZLayer.succeed(repository),
+          ZLayer.succeed(configService),
+          WebAuthnService.live,
+        )
+        ceremony <- service.startAssertion(settings)
+        challenge = VirtualAuthenticator.extractChallenge(ceremony.publicKeyOptions)
+        response = VirtualAuthenticator.assertionResponse(
+          rpId = settings.rpId,
+          origin = settings.origins.head,
+          challenge = challenge,
+          credentialId = credId,
+          userHandle = VirtualAuthenticator.userHandle(userId),
+          pub = pub,
+          priv = priv,
+        )
+        _ <- repository.findByCredentialId.succeedsWith(Vector(record))
+        _ <- repository.findByCredentialIdAndUser.succeedsWith(Some(record))
+        _ <- repository.updateUsage.failsWith(DepartureRefusal.Moved("kz-2"))
+        result <- service.finishAssertion(settings, ceremony.request, response).exit
+      yield assert(result)(fails(equalTo(WebAuthnError.UserAway(DepartureRefusal.Moved("kz-2")))))
     },
 
     // repository.findByCredentialIdAndUser also backs the RP's own signature-verification lookup

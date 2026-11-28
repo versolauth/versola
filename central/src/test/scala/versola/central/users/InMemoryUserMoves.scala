@@ -74,9 +74,17 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
   override def retry(userId: UserId, phase: MovePhase, attempts: Int, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
     change(userId, phase)(_.copy(attempts = attempts, error = Some(error), updatedAt = now, notBefore = notBefore))
 
-  override def arrived(userId: UserId, digest: String, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
     change(userId, MovePhase.Exported)(
-      _.copy(phase = MovePhase.Arrived, digest = Some(digest), updatedAt = now, attempts = 0, error = None, notBefore = notBefore),
+      _.copy(
+        phase = MovePhase.Arrived,
+        digest = Some(digest),
+        liveAt = Some(liveAt),
+        updatedAt = now,
+        attempts = 0,
+        error = None,
+        notBefore = notBefore,
+      ),
     )
 
   override def redelivered(userId: UserId, digest: String, now: Instant): Task[Boolean] =

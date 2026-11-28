@@ -3,6 +3,7 @@ package versola.central.users
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.topology.CellId
 import zio.*
+import zio.metrics.Metric
 import zio.test.*
 
 import java.time.Instant
@@ -19,7 +20,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
   private val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
   private val envelope = "envelope-1"
   private val digest = "digest-1"
-  private val sealedRows = AuthClient.DepartureExport(envelope, digest)
+  private val liveAt = Instant.parse("2026-11-28T10:00:00Z")
+  private val sealedRows = AuthClient.DepartureExport(envelope, digest, liveAt)
 
   private case class Fixture(moves: InMemoryUserMoves, client: Stub[AuthClient], processor: UserMoveProcessor.Live)
 
@@ -48,6 +50,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       moveId = moveId,
       // a move that is at or past `arrived` has been given the rows, and has their digest
       digest = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Done)(digest),
+      liveAt = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Done)(liveAt),
     )
 
   /** The user is in the source cell and a move of it to the target is recorded at `phase`. */
@@ -78,27 +81,54 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
 
   def spec = suite("UserMoveProcessor")(
     suite("the phases in turn")(
-      test("the source is told first and the rows are read only after the settle time, which the clock waits and no sleep does") {
+      test("the source is told first and the rows are read at once: its answer means no write is in flight, so nothing is waited for") {
         for
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- begun(f)
           told <- f.processor.processOnce
           afterTold <- f.moves.find(userId)
-          nothingDue <- f.processor.processOnce
-          _ <- TestClock.adjust(1.second)
-          stillSettling <- f.processor.processOnce
-          _ <- TestClock.adjust(1.second)
+          // no time has passed
           read <- f.processor.processOnce
         yield assertTrue(
           told,
           f.client.depart.calls == List((source, userId, target, moveId)),
           afterTold.map(m => (m.phase, m.departedAt.isDefined)).contains((MovePhase.Leaving, true)),
-          // nothing is read, handed over or flipped while the settle time runs
-          !nothingDue,
-          !stillSettling,
           read,
-          f.client.exportDeparture.calls == List((source, userId)),
+          // the first export of the move asks for no instant: it fixes it
+          f.client.exportDeparture.calls == List((source, userId, None)),
+        )
+      },
+      test("the instant the first export fixed is stored with its digest, asked for again by every later export, and handed to the completion") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          _ <- untilDone(f, passes = 3)
+          move <- f.moves.find(userId)
+        yield assertTrue(
+          f.client.exportDeparture.calls == List((source, userId, None), (source, userId, Some(liveAt))),
+          f.client.completeDeparture.calls == List((source, userId, moveId, digest, liveAt)),
+          move.map(m => (m.phase, m.liveAt)).contains((MovePhase.Done, Some(liveAt))),
+        )
+      },
+      test(
+        "a source that is still finishing a write answers depart_busy: recorded as that, the departure is repeated, and the move goes on once it answers",
+      ) {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.depart.failsWith(AuthClient.CellRefused(503, Some("depart_busy")))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          busy <- f.moves.find(userId)
+          _ <- f.client.depart.succeedsWith(())
+          _ <- TestClock.adjust(settings.maxBackoff + 1.second)
+          _ <- untilDone(f, passes = 4)
+          done <- f.moves.find(userId)
+        yield assertTrue(
+          busy.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Leaving, 1, Some(MoveError.DepartBusy))),
+          done.map(_.phase).contains(MovePhase.Done),
         )
       },
       test("the envelope the source sealed is handed to the target as it is, and the move is then arrived") {
@@ -107,7 +137,6 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- cellsAnswer(f)
           _ <- begun(f)
           _ <- f.processor.processOnce
-          _ <- TestClock.adjust(settings.settleFor)
           _ <- f.processor.processOnce
           phase <- phaseOf(f)
           directory <- f.moves.cellOf(userId)
@@ -135,7 +164,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory.contains(target),
           completedBefore.isEmpty,
           done.contains(MovePhase.Done),
-          f.client.completeDeparture.calls == List((source, userId, moveId, digest)),
+          f.client.completeDeparture.calls == List((source, userId, moveId, digest, liveAt)),
           // nothing is undone on the way
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
@@ -154,10 +183,10 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory.contains(target),
           f.client.depart.calls == List((source, userId, target, moveId)),
           // read once, and once more before the flip to see that the rows are the ones that were delivered
-          f.client.exportDeparture.calls == List((source, userId), (source, userId)),
+          f.client.exportDeparture.calls == List((source, userId, None), (source, userId, Some(liveAt))),
           f.client.arrive.calls == List((target, userId, source, moveId, envelope)),
           f.client.keepArrival.calls == List((target, userId, moveId)),
-          f.client.completeDeparture.calls == List((source, userId, moveId, digest)),
+          f.client.completeDeparture.calls == List((source, userId, moveId, digest, liveAt)),
         )
       },
       test("a finished or abandoned move is left alone") {
@@ -181,7 +210,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- begun(f)
           _ <- f.moves.crashAt(write, applied)
           // the first run: it stops where it was killed, and a settle time passes
-          _ <- ZIO.foreachDiscard(1 to 3)(_ => f.processor.tick *> TestClock.adjust(settings.settleFor))
+          _ <- ZIO.foreachDiscard(1 to 3)(_ => f.processor.tick *> TestClock.adjust(1.second))
           _ <- f.moves.revive
           _ <- TestClock.adjust(settings.lease + 1.second)
           _ <- untilDone(f)
@@ -192,9 +221,9 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory.contains(target),
           // what each cell received is what an idempotent repeat of it would be: the same call, possibly again, and never an undo
           f.client.depart.calls.nonEmpty && f.client.depart.calls.distinct == List((source, userId, target, moveId)),
-          f.client.exportDeparture.calls.nonEmpty && f.client.exportDeparture.calls.distinct == List((source, userId)),
+          f.client.exportDeparture.calls.nonEmpty && f.client.exportDeparture.calls.map(c => (c._1, c._2)).distinct == List((source, userId)),
           f.client.arrive.calls.nonEmpty && f.client.arrive.calls.distinct == List((target, userId, source, moveId, envelope)),
-          f.client.completeDeparture.calls.nonEmpty && f.client.completeDeparture.calls.distinct == List((source, userId, moveId, digest)),
+          f.client.completeDeparture.calls.nonEmpty && f.client.completeDeparture.calls.distinct == List((source, userId, moveId, digest, liveAt)),
           f.client.keepArrival.calls.nonEmpty && f.client.keepArrival.calls.distinct == List((target, userId, moveId)),
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
@@ -210,11 +239,11 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- f.client.exportDeparture.returnsZIOOnCall:
-            case 1 => ZIO.succeed(AuthClient.DepartureExport("envelope-1", "digest-1"))
-            case _ => ZIO.succeed(AuthClient.DepartureExport("envelope-2", "digest-2"))
+            case 1 => ZIO.succeed(AuthClient.DepartureExport("envelope-1", "digest-1", liveAt))
+            case _ => ZIO.succeed(AuthClient.DepartureExport("envelope-2", "digest-2", liveAt))
           _ <- begun(f)
           _ <- f.moves.crashAt(write, applied)
-          _ <- ZIO.foreachDiscard(1 to 4)(_ => f.processor.tick *> TestClock.adjust(settings.settleFor))
+          _ <- ZIO.foreachDiscard(1 to 4)(_ => f.processor.tick *> TestClock.adjust(1.second))
           _ <- f.moves.revive
           _ <- TestClock.adjust(settings.lease + 1.second)
           _ <- untilDone(f)
@@ -225,7 +254,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory.contains(target),
           // what the target holds in the end is the later delivery, and the source is told the digest of that one
           f.client.arrive.calls.lastOption.contains((target, userId, source, moveId, "envelope-2")),
-          f.client.completeDeparture.calls.nonEmpty && f.client.completeDeparture.calls.forall(_ == ((source, userId, moveId, "digest-2"))),
+          f.client.completeDeparture.calls.nonEmpty && f.client.completeDeparture.calls.forall(_ == ((source, userId, moveId, "digest-2", liveAt))),
           f.client.keepArrival.calls.nonEmpty && f.client.keepArrival.calls.distinct == List((target, userId, moveId)),
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
@@ -237,7 +266,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- begun(f)
           // writes: 1 departure marked, 2 exported, 3 arrived
           _ <- f.moves.crashAt(3, applied = false)
-          _ <- ZIO.foreachDiscard(1 to 3)(_ => f.processor.tick *> TestClock.adjust(settings.settleFor))
+          _ <- ZIO.foreachDiscard(1 to 3)(_ => f.processor.tick *> TestClock.adjust(1.second))
           stored <- phaseOf(f)
           _ <- f.moves.revive
           _ <- TestClock.adjust(settings.lease + 1.second)
@@ -313,7 +342,6 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- f.client.arrive.failsWith(AuthClient.CellRefused(500))
           _ <- begun(f)
           _ <- f.processor.processOnce
-          _ <- TestClock.adjust(settings.settleFor)
           _ <- f.processor.processOnce
           move <- f.moves.find(userId)
         yield assertTrue(move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some("arrive_failed"))))
@@ -325,7 +353,6 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- f.client.arrive.failsWith(AuthClient.CellRefused(409))
           _ <- begun(f)
           _ <- f.processor.processOnce
-          _ <- TestClock.adjust(settings.settleFor)
           _ <- f.processor.processOnce
           conflict <- f.moves.find(userId)
           g <- fixture
@@ -473,7 +500,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           move.map(_.phase).contains(MovePhase.Done),
           directory.contains(target),
           f.client.keepArrival.calls.distinct == List((target, userId, moveId)),
-          f.client.completeDeparture.calls == List((source, userId, moveId, digest)),
+          f.client.completeDeparture.calls == List((source, userId, moveId, digest, liveAt)),
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
         )
@@ -602,13 +629,17 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- f.client.exportDeparture.returnsZIOOnCall:
-            case 1 => ZIO.succeed(AuthClient.DepartureExport("envelope-1", "digest-1"))
-            case _ => ZIO.succeed(AuthClient.DepartureExport("envelope-2", "digest-2"))
+            case 1 => ZIO.succeed(AuthClient.DepartureExport("envelope-1", "digest-1", liveAt))
+            case _ => ZIO.succeed(AuthClient.DepartureExport("envelope-2", "digest-2", liveAt))
           _ <- begun(f)
+          alarmBefore <- Metric.counter("central_user_move_redelivered_total").value.map(_.count)
           _ <- untilDone(f, passes = 4)
+          alarmAfter <- Metric.counter("central_user_move_redelivered_total").value.map(_.count)
           move <- f.moves.find(userId)
           directory <- f.moves.cellOf(userId)
         yield assertTrue(
+          // with the source's fence a difference cannot happen: it is counted, to be alerted on
+          alarmAfter == alarmBefore + 1.0,
           f.client.arrive.calls == List(
             (target, userId, source, moveId, "envelope-1"),
             (target, userId, source, moveId, "envelope-2"),
@@ -616,7 +647,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // asked once to read, once to check, once to check what was delivered again
           f.client.exportDeparture.calls.size == 3,
           move.map(m => (m.phase, m.digest)).contains((MovePhase.Done, Some("digest-2"))),
-          f.client.completeDeparture.calls == List((source, userId, moveId, "digest-2")),
+          f.client.completeDeparture.calls == List((source, userId, moveId, "digest-2", liveAt)),
           directory.contains(target),
           f.client.discardArrival.calls.isEmpty,
         )
@@ -625,7 +656,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         for
           f <- fixture
           _ <- cellsAnswer(f)
-          _ <- f.client.exportDeparture.returnsZIOOnCall(n => ZIO.succeed(AuthClient.DepartureExport(s"envelope-$n", s"digest-$n")))
+          _ <- f.client.exportDeparture.returnsZIOOnCall(n => ZIO.succeed(AuthClient.DepartureExport(s"envelope-$n", s"digest-$n", liveAt)))
           _ <- begun(f)
           _ <- untilDone(f, passes = 4)
           move <- f.moves.find(userId)
@@ -664,7 +695,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           // the move holds digest-1 already: what the source says now is another
-          _ <- f.client.exportDeparture.returnsZIOOnCall(n => ZIO.succeed(AuthClient.DepartureExport(s"envelope-$n", s"digest-${n + 1}")))
+          _ <- f.client.exportDeparture.returnsZIOOnCall(n => ZIO.succeed(AuthClient.DepartureExport(s"envelope-$n", s"digest-${n + 1}", liveAt)))
           _ <- f.client.arrive.failsWith(AuthClient.CellRefused(400, Some("invalid_document")))
           _ <- begun(f, MovePhase.Arrived)
           _ <- failedAt(settings.maxAttempts, f)
@@ -749,7 +780,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- cellsAnswer(f)
           _ <- cellsAnswer(other)
           // the source changed the rows since the delivery, so the instance that redelivers has something to deliver
-          _ <- other.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2"))
+          _ <- other.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2", liveAt))
           _ <- begun(f, MovePhase.Arrived)
           seen <- f.moves.find(userId).someOrFailException
           _ <- f.processor.step(seen.copy(attempts = settings.maxAttempts))
@@ -769,7 +800,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         for
           f <- fixture
           _ <- cellsAnswer(f)
-          _ <- f.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2"))
+          _ <- f.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2", liveAt))
           _ <- f.client.arrive.failsWith(AuthClient.CellRefused(409, Some("arrival_discarded")))
           _ <- begun(f, MovePhase.Arrived)
           seen <- f.moves.find(userId).someOrFailException
@@ -824,4 +855,6 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         second <- f.moves.claimDue(Instant.EPOCH, 10, settings.lease)
       yield assertTrue(first.size == 1, second.isEmpty)
     },
-  ) @@ TestAspect.silentLogging
+  ) @@ TestAspect.silentLogging @@
+    // `central_user_move_redelivered_total` is one counter of the process: the case that reads it must be the only one that moves it meanwhile
+    TestAspect.sequential

@@ -6,9 +6,10 @@ import versola.oauth.model.AccessTokenPayload
 import versola.oauth.revocation.{AuthRevocationKeys, AuthRevocationRepository, RevocationCause}
 import versola.oauth.session.model.RefreshTokenFamilyId
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.revocation.{Revocation, RevocationCache, RevocationKey}
 import zio.json.ast.Json
-import zio.{NonEmptyChunk, Task, UIO, ZIO, ZLayer}
+import zio.{IO, NonEmptyChunk, Task, UIO, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -31,7 +32,7 @@ trait AccessTokenRevocationService:
     * client registered a back channel; the notification is for the components that check JWTs on
     * their own signature (`edge`, resource servers).
     */
-  def revoke(client: OAuthClientRecord, token: AccessTokenPayload): Task[Unit]
+  def revoke(client: OAuthClientRecord, token: AccessTokenPayload): IO[Throwable | DepartureRefusal, Unit]
 
   /** Tells the client's back channel to stop accepting every access token a refresh-token family
     * issued, named by the family rather than one `jti` at a time. The record of it, `fam`, was
@@ -70,7 +71,7 @@ object AccessTokenRevocationService:
       cache: RevocationCache,
   ) extends AccessTokenRevocationService:
 
-    override def revoke(client: OAuthClientRecord, token: AccessTokenPayload): Task[Unit] =
+    override def revoke(client: OAuthClientRecord, token: AccessTokenPayload): IO[Throwable | DepartureRefusal, Unit] =
       repository.revoke(
         Revocation(key = RevocationKey.Jti(token.id.encoded), expiresAt = token.expiresAt, issuedBefore = None),
         RevocationCause.Revoke,

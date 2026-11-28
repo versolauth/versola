@@ -40,7 +40,7 @@ trait UserMoveRepository:
 
   /** The delivery of the rows to the target succeeded: the move goes from `Exported` to `Arrived`, with the digest of what was
     * delivered, attempts and error cleared. `false` when the move is not at `Exported` any more. */
-  def arrived(userId: UserId, digest: String, now: Instant, notBefore: Instant): Task[Boolean]
+  def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** The rows were delivered to the target again, because the source had changed them: the digest of what the target holds now.
     * `false` when the move is not at `Arrived` any more. */

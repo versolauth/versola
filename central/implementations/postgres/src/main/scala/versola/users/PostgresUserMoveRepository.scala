@@ -27,7 +27,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
-      sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest
+      sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
             FROM user_moves WHERE user_id = $userId""".query[UserMove].run().headOption
 
   override def unfinished(userId: UserId): Task[Boolean] =
@@ -38,13 +38,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   /** The row of a new move in place of a finished or abandoned one; nothing when the move of the user is unfinished. */
   private def upsert(move: UserMove)(using DbCon): Boolean =
     sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before,
-                                  departed_at, move_id, digest)
+                                  departed_at, move_id, digest, live_at)
           VALUES (${move.userId}, ${move.fromCell}, ${move.toCell}, ${move.phase}, ${move.startedAt}, ${move.updatedAt}, ${move.attempts},
-                  ${move.error}, ${move.reason}, ${move.notBefore}, ${move.departedAt}, ${move.moveId}, ${move.digest})
+                  ${move.error}, ${move.reason}, ${move.notBefore}, ${move.departedAt}, ${move.moveId}, ${move.digest}, ${move.liveAt})
           ON CONFLICT (user_id) DO UPDATE SET
             from_cell = EXCLUDED.from_cell, to_cell = EXCLUDED.to_cell, phase = EXCLUDED.phase, started_at = EXCLUDED.started_at,
             updated_at = EXCLUDED.updated_at, attempts = EXCLUDED.attempts, error = EXCLUDED.error, reason = EXCLUDED.reason,
-            not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest
+            not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest, live_at = EXCLUDED.live_at
           WHERE user_moves.phase IN ('done', 'failed')""".update.run() > 0
 
   override def start(move: UserMove): Task[Boolean] =
@@ -62,7 +62,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
               LIMIT $limit
               FOR UPDATE SKIP LOCKED
             )
-            RETURNING user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest"""
+            RETURNING user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at"""
         .returning[UserMove].run()
 
   override def markDeparted(userId: UserId, now: Instant, notBefore: Instant): Task[Boolean] =
@@ -80,9 +80,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""UPDATE user_moves SET attempts = $attempts, error = $error, updated_at = $now, not_before = $notBefore
             WHERE user_id = $userId AND phase = ${phase.code}""".update.run() > 0
 
-  override def arrived(userId: UserId, digest: String, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("arrived-user-move"):
-      sql"""UPDATE user_moves SET phase = 'arrived', digest = $digest, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
+      sql"""UPDATE user_moves SET phase = 'arrived', digest = $digest, live_at = $liveAt, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
             WHERE user_id = $userId AND phase = 'exported'""".update.run() > 0
 
   override def redelivered(userId: UserId, digest: String, now: Instant): Task[Boolean] =
@@ -120,17 +120,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     xa.connectMeasured("list-user-moves"):
       (cell, phase.map(_.code)) match
         case (None, None) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
                 FROM user_moves ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (Some(cell), None) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
                 FROM user_moves WHERE from_cell = $cell OR to_cell = $cell
                 ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (None, Some(code)) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
                 FROM user_moves WHERE phase = $code ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (Some(cell), Some(code)) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
                 FROM user_moves WHERE (from_cell = $cell OR to_cell = $cell) AND phase = $code
                 ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
 
@@ -181,6 +181,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             departedAt = None,
             moveId = moveId,
             digest = None,
+            liveAt = None,
           )
           Option.when(upsert(move))(userId)
 

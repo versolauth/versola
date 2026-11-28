@@ -520,7 +520,7 @@ export interface CellStatus extends Cell {
 
 export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed';
 export type UserMoveReason = 'admin' | 'drain';
-export type UserMoveError = 'depart_failed' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
+export type UserMoveError = 'depart_failed' | 'depart_busy' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
   | 'user_gone' | 'flip_failed' | 'complete_failed' | 'cell_unavailable' | 'source_changed' | 'departure_exists' | 'arrive_rejected'
   | 'invalid_document' | 'keep_failed';
 

@@ -17,6 +17,7 @@ import zio.metrics.Metric
 import zio.test.*
 
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.util.UUID
 
 /** A user's move as the two cells say it (versolauth/versola#1051): `kz-1` is the cell the user leaves, `kz-2` the one they
@@ -68,10 +69,14 @@ object UserMovesSpec extends UnitSpecBase:
       drafts.head.actor.contains((AuthActors.service, Some("central"))) && drafts.head.details == details
 
   /** `kz-1` exports `documentOne` for `kz-2`; the envelope is what `kz-2` is asked to take in. */
-  private def exported(first: Cell, document: UserMoveDocument = documentOne): ZIO[SecurityService, Throwable | MoveError, UserMoves.Exported] =
+  private def exported(
+      first: Cell,
+      document: UserMoveDocument = documentOne,
+      liveAt: Option[Instant] = None,
+  ): ZIO[SecurityService, Throwable | MoveError, UserMoves.Exported] =
     first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving))) *>
       first.moves.read.succeedsWith(Some(document)) *>
-      first.service.flatMap(_.exportUser(userId))
+      first.service.flatMap(_.exportUser(userId, liveAt))
 
   private def envelopeOf(content: String, purpose: String = CellEnvelope.Purpose.UserMove) =
     ZIO.service[SecurityService].flatMap: security =>
@@ -92,6 +97,16 @@ object UserMovesSpec extends UnitSpecBase:
           service <- cell.service
           result <- service.begin(userId, "kz-2", moveOne).either
         yield assertTrue(result.isRight, cell.departures.begin.calls.map(call => (call._1, call._2, call._3)) == List((userId, "kz-2", moveOne)))
+      },
+      test("is refused with depart_busy, and nothing is recorded as begun, when the writers of the user's rows did not finish in time") {
+        val cell = Cell(Some(one))
+        for
+          _ <- cell.departures.find.succeedsWith(None)
+          _ <- cell.users.find.succeedsWith(Some(UserRecord.empty(userId)))
+          _ <- cell.departures.begin.returnsZIO(_ => ZIO.fail(DepartureBusy))
+          service <- cell.service
+          result <- service.begin(userId, "kz-2", moveOne).either
+        yield assertTrue(result == Left(MoveError.DepartBusy))
       },
       test("is accepted again for the same cell and move, writes nothing, and does not look at the user") {
         val cell = Cell(Some(one))
@@ -156,16 +171,25 @@ object UserMovesSpec extends UnitSpecBase:
           written._1 == documentOne,
           written._2 == "kz-1",
           result.digest == UserMoveDocument.digest(documentOne),
-          first.moves.read.calls == List((userId, moveOne)),
+          first.moves.read.calls == List((userId, moveOne, result.liveAt)),
+          // the first export fixes the instant, here the clock's
+          result.liveAt == Instant.EPOCH,
         )
+      },
+      test("a later export of the move is judged at the instant the first one fixed, and answers it") {
+        val first = Cell(Some(one))
+        val fixed = Instant.parse("2026-11-28T10:00:00Z")
+        for
+          result <- exported(first, liveAt = Some(fixed))
+        yield assertTrue(result.liveAt == fixed, first.moves.read.calls == List((userId, moveOne, fixed)))
       },
       test("is refused for a user who is not leaving, and for one who has moved; nothing is read") {
         val first = Cell(Some(one))
         for
           _ <- first.departures.find.succeedsWith(None)
-          none <- first.service.flatMap(_.exportUser(userId)).either
+          none <- first.service.flatMap(_.exportUser(userId, None)).either
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Moved)))
-          moved <- first.service.flatMap(_.exportUser(userId)).either
+          moved <- first.service.flatMap(_.exportUser(userId, None)).either
         yield assertTrue(none == Left(MoveError.NotLeaving), moved == Left(MoveError.NotLeaving), first.moves.read.calls.isEmpty)
       },
       test("is refused when this cell has no key for the cell the user is going to, and when the user is gone") {
@@ -174,10 +198,10 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
           _ <- first.moves.read.succeedsWith(Some(documentOne))
-          noKey <- first.service.flatMap(_.exportUser(userId)).either
+          noKey <- first.service.flatMap(_.exportUser(userId, None)).either
           _ <- other.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
           _ <- other.moves.read.succeedsWith(None)
-          gone <- other.service.flatMap(_.exportUser(userId)).either
+          gone <- other.service.flatMap(_.exportUser(userId, None)).either
         yield assertTrue(noKey == Left(MoveError.NoCellKey), gone == Left(MoveError.UserNotFound))
       },
     ),
@@ -187,13 +211,13 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = false))
           service <- cell.service
-          result <- service.complete(userId, moveOne, "digest").either
+          result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
         yield assertTrue(
           result.isRight,
           audited(drafts, AuthAuditKinds.UserMovedOut, AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = false)),
           !drafts.exists(_.kind == AuthAuditKinds.AccountDeleted),
-          cell.moves.complete.calls == List((userId, moveOne, "digest")),
+          cell.moves.complete.calls == List((userId, moveOne, "digest", Instant.EPOCH)),
         )
       },
       test("rows that changed after the export are still moved, and the event and the counter say so") {
@@ -202,7 +226,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           before <- counted
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
-          result <- cell.service.flatMap(_.complete(userId, moveOne, "digest")).either
+          result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
           drafts <- cell.audit.recorded
           after <- counted
         yield assertTrue(
@@ -216,7 +240,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- cell.moves.complete.succeedsWith(Completed.AlreadyMoved("kz-2"))
           service <- cell.service
-          result <- service.complete(userId, moveOne, "digest").either
+          result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
         yield assertTrue(result.isRight, drafts.isEmpty)
       },
@@ -225,7 +249,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- cell.moves.complete.succeedsWith(Completed.NotLeaving)
           service <- cell.service
-          result <- service.complete(userId, moveTwo, "digest").either
+          result <- service.complete(userId, moveTwo, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
         yield assertTrue(result == Left(MoveError.NotLeaving), drafts.isEmpty)
       },

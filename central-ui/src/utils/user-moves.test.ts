@@ -11,12 +11,13 @@ describe('user moves', () => {
     expect(MOVE_PHASES.map(phase => phase.id)).toEqual(['leaving', 'exported', 'arrived', 'flipped', 'done', 'abandoning', 'failed']);
     expect(Object.keys(MOVE_REASONS)).toEqual(['admin', 'drain']);
     expect(Object.keys(MOVE_ERRORS)).toEqual([
-      'depart_failed', 'source_lacks_user', 'export_failed', 'arrive_failed', 'target_has_user', 'user_gone', 'flip_failed', 'complete_failed',
+      'depart_failed', 'depart_busy', 'source_lacks_user', 'export_failed', 'arrive_failed', 'target_has_user', 'user_gone', 'flip_failed', 'complete_failed',
       'source_changed', 'departure_exists', 'arrive_rejected', 'invalid_document', 'keep_failed', 'cell_unavailable',
     ]);
     expect(phaseLabel('flipped')).toBe('Flipped');
     expect(reasonLabel('drain')).toBe('Draining the cell');
     expect(errorLabel('target_has_user')).toContain('already has this user');
+    expect(errorLabel('depart_busy')).toContain('still finishing a change');
     expect(phaseLabel('later' as never)).toBe('later');
   });
 

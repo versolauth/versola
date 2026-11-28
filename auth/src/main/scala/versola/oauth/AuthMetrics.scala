@@ -2,6 +2,7 @@ package versola.oauth
 
 import versola.oauth.authorize.model.AuthorizeResponse
 import versola.oauth.conversation.model.ConversationRecord
+import versola.user.move.DepartureRefusal
 import zio.UIO
 import zio.metrics.{Metric, MetricLabel}
 
@@ -18,6 +19,7 @@ object AuthMetrics:
   private val movedAnswersTotal = Metric.counter("auth_moved_answers_total")
   private val movedOutChangedTotal = Metric.counter("auth_moved_out_changed_total")
   private val refreshTokenReboundTotal = Metric.counter("auth_refresh_token_rebound_total")
+  private val userWriteRefusedTotal = Metric.counter("auth_user_write_refused_total")
 
   /** A certificate-bound grant of a client registered by an edge-group name was bound to another certificate of its group
     * (RFC 8705 §7.1). Its rate is the rate at which sessions move between the edges of a group or meet a renewed certificate. */
@@ -33,6 +35,17 @@ object AuthMetrics:
     * did not move with them. Rare; any is worth looking at. */
   def movedOutChanged: UIO[Unit] =
     movedOutChangedTotal.increment
+
+  /** A write of a user's rows passed the check an endpoint makes first and was stopped by the one inside its transaction, because the move of
+    * the user began in between: the case the check inside the transaction exists for, so that its rate says how often it is what
+    * stopped a write. `state` is `leaving` or `moved`, as the departure of the user said. */
+  def userWriteRefused(refusal: DepartureRefusal): UIO[Unit] =
+    userWriteRefusedTotal.tagged(label(
+      "state",
+      refusal match
+        case DepartureRefusal.Leaving => "leaving"
+        case DepartureRefusal.Moved(_) => "moved",
+    )).increment
 
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match

@@ -11,6 +11,7 @@ import zio.json.ast.Json
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 import java.nio.charset.StandardCharsets
+import java.time.Instant
 import java.util.UUID
 
 /** The internal endpoints central moves a user between cells with (versolauth/versola#1051); central's token, as every internal
@@ -24,11 +25,11 @@ object UserMoveController extends Controller:
   /** `{userId, to, moveId}`. */
   final case class DepartureRequest(userId: UserId, to: String, moveId: UUID) derives JsonCodec
 
-  /** `{userId, moveId, digest}`: the digest is the one of the last export. */
-  final case class CompleteRequest(userId: UserId, moveId: UUID, digest: String) derives JsonCodec
+  /** `{userId, moveId, digest, liveAt}`: the digest is the one of the last export, `liveAt` the instant that export judged the rows live at. */
+  final case class CompleteRequest(userId: UserId, moveId: UUID, digest: String, liveAt: Instant) derives JsonCodec
 
-  /** `{"envelope": "<sealed for the cell the departure names>", "digest": "..."}`: what the export answers. */
-  final case class ExportBody(envelope: String, digest: String) derives JsonCodec
+  /** `{"envelope": "<sealed for the cell the departure names>", "digest": "...", "liveAt": "<instant>"}`: what the export answers. */
+  final case class ExportBody(envelope: String, digest: String, liveAt: Instant) derives JsonCodec
 
   /** `{envelope, userId, from, moveId}`: what central asks an arrival with; the envelope is bound to all three. */
   final case class ArrivalRequest(envelope: String, userId: UserId, from: String, moveId: UUID) derives JsonCodec
@@ -59,7 +60,7 @@ object UserMoveController extends Controller:
         MoveError.ArrivalDiscarded =>
       Status.Conflict
     case MoveError.TooLarge => Status.RequestEntityTooLarge
-    case MoveError.NoCellKey => Status.ServiceUnavailable
+    case MoveError.NoCellKey | MoveError.DepartBusy => Status.ServiceUnavailable
 
   private def refused(error: MoveError): Response =
     Response.json(Json.Obj("error" -> Json.Str(error.code)).toJson).status(status(error))
@@ -86,8 +87,9 @@ object UserMoveController extends Controller:
         for
           _ <- authorizeInternal(request)
           userId <- request.url.queryZIO[UserId]("userId")
-          exported <- ZIO.serviceWithZIO[UserMoves](_.exportUser(userId))
-        yield Response.json(ExportBody(envelope = exported.envelope, digest = exported.digest).toJson)
+          liveAt <- request.url.queryZIO[Option[Instant]]("liveAt")
+          exported <- ZIO.serviceWithZIO[UserMoves](_.exportUser(userId, liveAt))
+        yield Response.json(ExportBody(envelope = exported.envelope, digest = exported.digest, liveAt = exported.liveAt).toJson)
     }
 
   val completeEndpoint =
@@ -96,7 +98,7 @@ object UserMoveController extends Controller:
         for
           _ <- authorizeInternal(request)
           body <- request.bodyAs[CompleteRequest]
-          _ <- ZIO.serviceWithZIO[UserMoves](_.complete(body.userId, body.moveId, body.digest))
+          _ <- ZIO.serviceWithZIO[UserMoves](_.complete(body.userId, body.moveId, body.digest, body.liveAt))
         yield Response.status(Status.NoContent)
     }
 

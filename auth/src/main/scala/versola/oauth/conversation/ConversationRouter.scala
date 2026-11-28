@@ -416,9 +416,16 @@ object ConversationRouter:
 
         case (submitted: PasskeyAssertionSubmission, _) =>
           passkeyElsewhere(authId, conversation, submitted.response, handed).someOrElseZIO:
-            conversationService.finishPasskeyAssertion(authId, conversation, submitted.response, ipAddress)
-              .tap(observePasskeyAssertion)
-              .flatMap(unlessLeaving)
+            // The user the assertion names (the `userHandle`, read before anything is verified) is refused here, before the assertion is finished
+            // and anything is written for it: the usage counter of the passkey, the session with the migration of the prior session's tokens.
+            // The assertion `passkeyElsewhere` did not take (no request pending for it) has no other check before this one. The one after
+            // it stays for the user the verified credential names, which the response may not.
+            webAuthnService.userFromResponse(submitted.response).flatMap(named => refusedDeparture(named)).flatMap:
+              case Some(refused) => ZIO.succeed(refused)
+              case None =>
+                conversationService.finishPasskeyAssertion(authId, conversation, submitted.response, ipAddress)
+                  .tap(observePasskeyAssertion)
+                  .flatMap(unlessLeaving)
 
         case (_: PasskeyUnavailableSubmission, ConversationRecord.PasskeyOnly(_)) =>
           conversationService.accessDenied(authId, conversation).zipLeft(AuthMetrics.stepFailed("passkey"))

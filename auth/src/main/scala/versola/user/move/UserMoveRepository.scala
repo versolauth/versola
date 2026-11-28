@@ -9,9 +9,10 @@ import java.util.UUID
 /** The rows that travel with a user, read as a document and written from one, the arrival that brought them, and the completion of
   * a departure. */
 trait UserMoveRepository:
-  /** The user's rows, with the refresh tokens and the revocations that have not expired, read in one repeatable-read transaction for the move
-    * `moveId` the document is made for; none when this cell does not hold the user. */
-  def read(userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]]
+  /** The user's rows, with the refresh tokens and the revocations that have not expired at `liveAt`, read in one repeatable-read transaction for
+    * the move `moveId` the document is made for; none when this cell does not hold the user. `liveAt` is the instant the first export of the move
+    * fixed, and every later export and the completion use the same one: a row that expires between two of them is then no change. */
+  def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]]
 
   /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it). The revocations
     * of the document that have not expired at `at` are written with the rows (and widen one the cell holds already, as a
@@ -47,8 +48,9 @@ trait UserMoveRepository:
 
   /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token that has
     * not expired, and every row of the user is deleted as `DELETE /users` deletes them, without what a deletion adds. The digest
-    * of the rows is recomputed in it, and compared with `digest`, the one the rows had when they were last exported. */
-  def complete(userId: UserId, moveId: UUID, digest: String): Task[UserMoveRepository.Completed]
+    * of the rows is recomputed in it, at `liveAt`, the instant of the export `digest` was made at, and compared with `digest`, the one the rows
+    * had when they were last exported. */
+  def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[UserMoveRepository.Completed]
 
 object UserMoveRepository:
   enum Written:

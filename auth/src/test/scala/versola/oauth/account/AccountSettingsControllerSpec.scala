@@ -360,6 +360,78 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         departures = refusing(DepartureRefusal.Leaving),
       ),
     ),
+    // The departure is also checked inside the transaction that writes, because a move can begin after the first check: the repository's
+    // refusal is answered as the first check's is (503 with Retry-After for a leaving user, 421 with the cell for one who moved).
+    suite("a write that the repository refuses after the first check")(
+      {
+        val routes: List[(String, Request, (Stubs, DepartureRefusal) => UIO[Unit])] = List(
+          (
+            "DELETE /settings/sessions",
+            Request(
+              method = Method.DELETE,
+              url = URL.empty / "settings" / "sessions",
+              body = Body.fromString(s"""{"targetSessionId":"${otherDeviceSession.publicId}"}"""),
+            ).addHeader(Header.ContentType(MediaType.application.json)),
+            (stubs, refusal) => stubs._2.invalidateForUser.failsWith(refusal),
+          ),
+          ("PATCH /settings/password", changePassword, (stubs, refusal) => stubs._8.changePassword.failsWith(refusal)),
+          (
+            "PATCH /settings/passkeys",
+            Request.patch(
+              URL.empty / "settings" / "passkeys",
+              Body.fromString(s"""{"credentialId":"${Base64.urlEncode(passkeyId)}","name":"Renamed"}"""),
+            ).addHeader(Header.ContentType(MediaType.application.json)),
+            (stubs, refusal) => stubs._3.rename.failsWith(refusal),
+          ),
+          (
+            "DELETE /settings/passkeys",
+            Request(
+              method = Method.DELETE,
+              url = URL.empty / "settings" / "passkeys",
+              body = Body.fromString(s"""{"credentialId":"${Base64.urlEncode(passkeyId)}"}"""),
+            ).addHeader(Header.ContentType(MediaType.application.json)),
+            (stubs, refusal) => stubs._3.deleteByUser.failsWith(refusal),
+          ),
+          (
+            "POST /settings/passkeys/register/finish",
+            Request.post(
+              URL.empty / "settings" / "passkeys" / "register" / "finish",
+              Body.fromString(s"""{"ticket":"${ticketFor(userId)}","response":{},"name":"My device"}"""),
+            ).addHeader(Header.ContentType(MediaType.application.json)),
+            (stubs, refusal) => stubs._4.finishRegistration.failsWith(WebAuthnError.UserAway(refusal)),
+          ),
+        )
+        suite("every route that writes")(
+          routes.flatMap((name, request, refuse) =>
+            List(
+              controllerTestCase(
+                description = s"$name answers a leaving user with 503, Retry-After: 2 and temporarily_unavailable",
+                request = request,
+                expectedStatus = Status.ServiceUnavailable,
+                setup = stubs => refuse(stubs, DepartureRefusal.Leaving),
+                verify = (response, _) =>
+                  for body <- response.body.asString
+                  yield assertTrue(
+                    response.header(Header.RetryAfter).exists(_.renderedValue == "2"),
+                    body.contains(""""error":"temporarily_unavailable""""),
+                  ),
+                verifyAudit = drafts => assertTrue(drafts.isEmpty),
+              ),
+              controllerTestCase(
+                description = s"$name answers a user who moved with 421 and exactly the cell",
+                request = request,
+                expectedStatus = Status.MisdirectedRequest,
+                setup = stubs => refuse(stubs, DepartureRefusal.Moved("kz-2")),
+                verify = (response, _) =>
+                  for body <- response.body.asString
+                  yield assertTrue(body == """{"error":"moved","cell":"kz-2"}"""),
+                verifyAudit = drafts => assertTrue(drafts.isEmpty),
+              ),
+            ),
+          )*,
+        )
+      },
+    ),
     suite("GET /settings")(
       controllerTestCase(
         description = "renders the page with the caller's own sessions and passkeys",

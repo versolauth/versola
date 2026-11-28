@@ -60,6 +60,8 @@ object MoveReason:
   *   (an envelope of another move, or a replayed one, is refused)
   * @param digest the digest of the rows the target was last given, as the source computed it at the export; none before the first
   *   delivery. The source is asked again before the flip and a change is delivered again
+  * @param liveAt the instant the source judged the rows live at, fixed by the first export and stored with the digest; given to every later
+  *   export and to the completion, so that a row expiring meanwhile is no change. None before the first delivery
   */
 case class UserMove(
     userId: UserId,
@@ -75,11 +77,15 @@ case class UserMove(
     departedAt: Option[Instant],
     moveId: UUID,
     digest: Option[String],
+    liveAt: Option[Instant],
 )
 
 /** The closed set of codes a move records as its `error`: what the processor says went wrong, never what a cell answered. */
 object MoveError:
   val DepartFailed = "depart_failed"
+
+  /** The source cell answered `503 depart_busy` to the departure: a write of the user's rows did not finish within the lock timeout. */
+  val DepartBusy = "depart_busy"
 
   /** The source cell answered `404` to the departure: it does not hold the user. */
   val SourceLacksUser = "source_lacks_user"
@@ -116,6 +122,7 @@ object MoveError:
   val all: Set[String] =
     Set(
       DepartFailed,
+      DepartBusy,
       SourceLacksUser,
       ExportFailed,
       ArriveFailed,

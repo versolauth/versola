@@ -56,6 +56,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val move = "0198e5a0-0000-7000-8000-0000000000b1"
   private val moveId = UUID.fromString(move)
+  private val liveAt = Instant.parse("2026-11-28T10:00:00Z")
   private val begun = s"""{"userId":"$userId","to":"kz-2","moveId":"$move"}"""
   private val arrived = s"""{"envelope":"v1.kz-2.abc","userId":"$userId","from":"kz-1","moveId":"$move"}"""
 
@@ -116,6 +117,14 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           invalid.status == Status.BadRequest,
         )
       },
+      test("is 503 depart_busy when a write of the user's rows did not finish in time for the move to begin") {
+        val service = stub[UserMoves]
+        for
+          _ = service.begin.returnsWith(refusing(MoveError.DepartBusy))
+          busy <- call(post("/users/departures", begun), service)
+          busyBody <- body(busy)
+        yield assertTrue(busy.status == Status.ServiceUnavailable, busyBody == """{"error":"depart_busy"}""")
+      },
       test("is 400 for a departure with no move id, and nothing is begun") {
         val service = stub[UserMoves]
         for response <- call(post("/users/departures", s"""{"userId":"$userId","to":"kz-2"}"""), service)
@@ -132,14 +141,21 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       test("is 200 with the envelope and the digest, and only those") {
         val service = stub[UserMoves]
         for
-          _ = service.exportUser.returnsWith(ZIO.succeed(UserMoves.Exported(envelope = "v1.kz-2.abc", digest = "dig")))
+          _ = service.exportUser.returnsWith(ZIO.succeed(UserMoves.Exported(envelope = "v1.kz-2.abc", digest = "dig", liveAt = liveAt)))
           response <- call(Request.get(URL.decode(s"/users/departures/export?userId=$userId").toOption.get), service)
           text <- body(response)
         yield assertTrue(
           response.status == Status.Ok,
-          text == """{"envelope":"v1.kz-2.abc","digest":"dig"}""",
-          service.exportUser.calls == List(userId),
+          text == """{"envelope":"v1.kz-2.abc","digest":"dig","liveAt":"2026-11-28T10:00:00Z"}""",
+          service.exportUser.calls == List((userId, None)),
         )
+      },
+      test("hands on the instant of the first export of the move when the request carries it") {
+        val service = stub[UserMoves]
+        for
+          _ = service.exportUser.returnsWith(ZIO.succeed(UserMoves.Exported(envelope = "e", digest = "dig", liveAt = liveAt)))
+          _ <- call(Request.get(URL.decode(s"/users/departures/export?userId=$userId&liveAt=2026-11-28T10:00:00Z").toOption.get), service)
+        yield assertTrue(service.exportUser.calls == List((userId, Some(liveAt))))
       },
       test("is 409 for a user who is not leaving, and 503 while this cell has no key for the cell the user is going to") {
         val service = stub[UserMoves]
@@ -159,19 +175,19 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
     ),
     suite("POST /users/departures/complete")(
       test("is 204 with the move and the digest handed on, and 409 for a user who is not leaving") {
-        val completed = s"""{"userId":"$userId","moveId":"$move","digest":"d"}"""
+        val completed = s"""{"userId":"$userId","moveId":"$move","digest":"d","liveAt":"2026-11-28T10:00:00Z"}"""
         val service = stub[UserMoves]
         for
           _ = service.complete.returnsWith(ZIO.unit)
           done <- call(post("/users/departures/complete", completed), service)
           _ = service.complete.returnsWith(refusing(MoveError.NotLeaving))
           refused <- call(post("/users/departures/complete", completed), service)
-          noDigest <- call(post("/users/departures/complete", s"""{"userId":"$userId","moveId":"$move"}"""), service)
+          noDigest <- call(post("/users/departures/complete", s"""{"userId":"$userId","moveId":"$move","digest":"d"}"""), service)
         yield assertTrue(
           done.status == Status.NoContent,
           refused.status == Status.Conflict,
           noDigest.status == Status.BadRequest,
-          service.complete.calls == List((userId, moveId, "d"), (userId, moveId, "d")),
+          service.complete.calls == List((userId, moveId, "d", liveAt), (userId, moveId, "d", liveAt)),
         )
       },
     ),

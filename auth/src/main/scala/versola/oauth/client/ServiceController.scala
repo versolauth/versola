@@ -5,7 +5,8 @@ import versola.oauth.handoff.CellRegistry
 import versola.oauth.jwks.JwksService
 import versola.oauth.mtls.EdgeCertificateTrust
 import versola.user.authorizeInternal
-import versola.util.http.Controller
+import versola.user.move.{DepartureRefusal, DepartureResponses}
+import versola.util.http.{Controller, Observability}
 import versola.util.{CoreConfig, EnvName}
 import zio.*
 import zio.http.*
@@ -47,6 +48,14 @@ object ServiceController extends Controller:
             _ <- authorizeInternal(request)
             repo <- ZIO.service[versola.user.UserRepository]
             id <- request.url.queryZIO[versola.user.model.UserId]("id")
-            _ <- repo.delete(id)
-          yield Response.status(Status.NoContent)
+            deleted <- repo.delete(id).either
+            response <- deleted match
+              case Right(_) => ZIO.succeed(Response.status(Status.NoContent))
+              // A user in the middle of a move, or gone from this cell, is not deleted here: answered as every endpoint of auth answers it.
+              case Left(refusal: DepartureRefusal) =>
+                Observability.setError(refusal match
+                  case DepartureRefusal.Leaving => "user_leaving"
+                  case DepartureRefusal.Moved(_) => "moved").as(DepartureResponses.of(refusal))
+              case Left(error: Throwable) => ZIO.fail(error)
+          yield response
     }

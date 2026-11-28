@@ -79,6 +79,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       departedAt = None,
       moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1"),
       digest = None,
+      liveAt = None,
     )
 
   private def refusal(description: String, refusal: MoveRefusal, status: Status) =

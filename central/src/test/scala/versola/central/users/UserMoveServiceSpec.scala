@@ -91,6 +91,7 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
             departedAt = None,
             moveId = firstMoveId,
             digest = None,
+            liveAt = None,
           ),
         ),
       )

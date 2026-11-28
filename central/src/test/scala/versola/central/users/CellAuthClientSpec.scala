@@ -462,7 +462,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a call of a move goes to the cell it is addressed to, whatever cell the directory names for the user, and to no other") {
       val env = Env()
       val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
-      val sealedRows = AuthClient.DepartureExport("e", "d")
+      val sealedRows = AuthClient.DepartureExport("e", "d", Instant.EPOCH)
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <- ZIO.foreach(env.ofCells.values.toList)(c =>
@@ -470,17 +470,17 @@ object CellAuthClientSpec extends UnitSpecBase:
             c.completeDeparture.succeedsWith(()) *> c.discardArrival.succeedsWith(()),
         )
         _ <- env.client.depart(CellId("kz-1"), userId, CellId("kz-2"), moveId)
-        exported <- env.client.exportDeparture(CellId("kz-1"), userId)
+        exported <- env.client.exportDeparture(CellId("kz-1"), userId, None)
         _ <- env.client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, exported.envelope)
         _ <- env.client.keepArrival(CellId("kz-2"), userId, moveId)
-        _ <- env.client.completeDeparture(CellId("kz-1"), userId, moveId, exported.digest)
+        _ <- env.client.completeDeparture(CellId("kz-1"), userId, moveId, exported.digest, exported.liveAt)
         _ <- env.client.discardArrival(CellId("kz-2"), userId, moveId)
       yield assertTrue(
         env.ofCells(kz1).depart.calls == List((CellId("kz-1"), userId, CellId("kz-2"), moveId)),
-        env.ofCells(kz1).exportDeparture.calls == List((CellId("kz-1"), userId)),
+        env.ofCells(kz1).exportDeparture.calls == List((CellId("kz-1"), userId, None)),
         env.ofCells(kz2).arrive.calls == List((CellId("kz-2"), userId, CellId("kz-1"), moveId, "e")),
         env.ofCells(kz2).keepArrival.calls == List((CellId("kz-2"), userId, moveId)),
-        env.ofCells(kz1).completeDeparture.calls == List((CellId("kz-1"), userId, moveId, "d")),
+        env.ofCells(kz1).completeDeparture.calls == List((CellId("kz-1"), userId, moveId, "d", Instant.EPOCH)),
         env.ofCells(kz2).discardArrival.calls == List((CellId("kz-2"), userId, moveId)),
         env.ofCells(kz2).depart.calls.isEmpty,
         env.ofCells(kz1).arrive.calls.isEmpty,

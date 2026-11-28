@@ -1,6 +1,6 @@
 package versola.user
 
-import org.scalamock.stubs.ZIOStubs
+import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.audit.{AuditReportService, AuthActors, AuthAuditDetails, AuthAuditKinds, CapturingAuditEvents}
 import versola.auth.TestEnvConfig
 import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, CredentialId, PasskeyName, PasskeyRecord, Password}
@@ -294,6 +294,151 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
               },
               test(s"$name is 409 user_moved for a user who has moved") {
                 answer(build, DepartureRefusal.Moved("kz-2")).map((status, text) =>
+                  assertTrue(status == Status.Conflict, text == """{"error":"user_moved"}"""),
+                )
+              },
+            ),
+          )*,
+        )
+      }, {
+        // versolauth/versola#1051: the departure is also checked inside the transaction that writes, because a move can begin after the first check. The
+        // repository's refusal is answered as the first check's is: `409` with the same code.
+        val uid = passkeyUserId.toString
+        val credential = Base64.urlEncode(credentialId)
+        def query(method: Method, path: String, params: (String, String)*) =
+          Request(method = method, url = URL.decode(path).toOption.get.addQueryParams(params.map((k, v) => k -> v).toList))
+        final case class Stubs(
+            users: Stub[UserRepository],
+            logout: Stub[LogoutService],
+            sessions: Stub[SessionService],
+            passkey: Stub[PasskeyRepository],
+            password: Stub[PasswordService],
+            configuration: Stub[OAuthConfigurationService],
+        )
+
+        /** What a call needs besides the write that is refused: the reads it makes first. */
+        def reads(stubs: Stubs): UIO[Unit] =
+          stubs.users.find.succeedsWith(Some(UserRecord.empty(passkeyUserId))) *>
+            stubs.configuration.accessTokenTtls.succeedsWith(ttls) *>
+            stubs.logout.announceEnded.succeedsWith(())
+        val writes: List[(String, String => Request, (Stubs, DepartureRefusal) => UIO[Unit])] = List(
+          (
+            "PUT /users",
+            t => json(Method.PUT, List("users"), s"""{"id":"$uid","version":"${UUID.randomUUID()}","email":"a@example.com"}""", t),
+            (s, r) => s.users.upsert.failsWith(r),
+          ),
+          (
+            "PATCH /users",
+            t => json(Method.PATCH, List("users"), s"""{"id":"$uid","version":"${UUID.randomUUID()}"}""", t),
+            (s, r) => s.users.patch.failsWith(r),
+          ),
+          (
+            "DELETE /users (the sessions)",
+            t => query(Method.DELETE, "/users", "id" -> uid).addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.logout.invalidateAllSessions.failsWith(r),
+          ),
+          (
+            "DELETE /users (the rows)",
+            t => query(Method.DELETE, "/users", "id" -> uid).addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.logout.invalidateAllSessions.succeedsWith(()) *> s.users.delete.failsWith(r),
+          ),
+          (
+            "PATCH /users/claims",
+            t => json(Method.PATCH, List("users", "claims"), s"""{"id":"$uid","claims":{"name":"x"}}""", t),
+            (s, r) => s.users.patchClaims.failsWith(r),
+          ),
+          (
+            "PATCH /users/roles",
+            t => json(Method.PATCH, List("users", "roles"), s"""{"userId":"$uid","tenantId":"default","add":["admin"],"remove":[]}""", t),
+            (s, r) => s.users.updateRoles.failsWith(r),
+          ),
+          (
+            "DELETE /users/sessions (every session)",
+            t => query(Method.DELETE, "/users/sessions", "userId" -> uid).addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.logout.invalidateAllSessions.failsWith(r),
+          ),
+          (
+            "DELETE /users/sessions (one session)",
+            t => query(Method.DELETE, "/users/sessions", "userId" -> uid, "sessionId" -> "s-1").addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.logout.invalidateSession.failsWith(r),
+          ),
+          (
+            "DELETE /users/user-agents",
+            t =>
+              query(
+                Method.DELETE,
+                "/users/user-agents",
+                "userId" -> uid,
+                "userAgentId" -> agentId.toString,
+              ).addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.logout.forgetUserAgent.failsWith(r),
+          ),
+          (
+            "DELETE /users/refresh-tokens",
+            t => query(Method.DELETE, "/users/refresh-tokens", "userId" -> uid, "clientId" -> "app").addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.sessions.revokeRefreshTokensByUserAndClient.failsWith(r),
+          ),
+          (
+            "PATCH /users/passkeys",
+            t => json(Method.PATCH, List("users", "passkeys"), s"""{"userId":"$uid","credentialId":"$credential","name":"x"}""", t),
+            (s, r) => s.passkey.rename.failsWith(r),
+          ),
+          (
+            "DELETE /users/passkeys",
+            t => query(Method.DELETE, "/users/passkeys", "id" -> uid, "credentialId" -> credential).addHeader(Header.Authorization.Bearer(t)),
+            (s, r) => s.passkey.deleteByUser.failsWith(r),
+          ),
+          (
+            "POST /users/password/reset",
+            t => json(Method.POST, List("users", "password", "reset"), s"""{"userId":"$uid"}""", t),
+            (s, r) => s.password.resetPassword.failsWith(r),
+          ),
+          (
+            "POST /users/password/set",
+            t => json(Method.POST, List("users", "password", "set"), s"""{"userId":"$uid","password":"Secret123!"}""", t),
+            (s, r) => s.password.setPassword.failsWith(r),
+          ),
+        )
+        def answer(build: String => Request, refuse: (Stubs, DepartureRefusal) => UIO[Unit], refusal: DepartureRefusal) =
+          for
+            client <- ZIO.service[Client]
+            tracing <- NoopTracing.layer.build
+            token <- validToken(secretKey)
+            stubs = Stubs(
+              stub[UserRepository],
+              stub[LogoutService],
+              stub[SessionService],
+              stub[PasskeyRepository],
+              stub[PasswordService],
+              stub[OAuthConfigurationService],
+            )
+            _ <- reads(stubs)
+            _ <- refuse(stubs, refusal)
+            // the first check lets the user through: it is the write that is refused
+            _ <- TestClient.addRoutes(
+              routes(
+                tracing,
+                users = stubs.users,
+                logout = stubs.logout,
+                passkey = stubs.passkey,
+                sessionsService = stubs.sessions,
+                password = stubs.password,
+                configuration = stubs.configuration,
+              ),
+            )
+            response <- client.batched(build(token))
+            text <- response.body.asString
+          yield (response.status, text)
+        suite("a write that the repository refuses after the first check")(
+          writes.flatMap((name, build, refuse) =>
+            List(
+              test(s"$name is 409 user_leaving") {
+                answer(build, refuse, DepartureRefusal.Leaving).map((status, text) =>
+                  assertTrue(status == Status.Conflict, text == """{"error":"user_leaving"}"""),
+                )
+              },
+              test(s"$name is 409 user_moved for a user who has moved") {
+                answer(build, refuse, DepartureRefusal.Moved("kz-2")).map((status, text) =>
                   assertTrue(status == Status.Conflict, text == """{"error":"user_moved"}"""),
                 )
               },

@@ -7,14 +7,16 @@ import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, 
   * #547 addendum 3.3), one phase at a time. The move has an id (`moveId`) that both cells are given, so that the arrival at the
   * target belongs to this departure and to no other:
   *
-  *  1. `leaving`: the source cell is told the user is leaving ([[AuthClient.depart]]) and `settleFor` is waited, by scheduling:
-  *     the move is not due again before then.
+  *  1. `leaving`: the source cell is told the user is leaving ([[AuthClient.depart]]). The answer means no write of the user's rows is
+  *     in flight and none will be accepted (the cell holds the user's lock exclusively while it marks the departure), so nothing is
+  *     waited for: the rows are read at once.
   *  1. `exported` and `arrived`: the user's rows are read from the source as an envelope central cannot open, with its digest, and
   *     handed to the target. The envelope is held in memory and only for as long as these two take, so a crash between them reads
   *     it again. The digest delivered is stored.
-  *  1. before the flip, the source is asked again and its digest compared with the stored one. A difference is delivered again (the
-  *     target replaces what it holds of this move) and checked again, [[UserMoveSettings.maxRedeliveries]] times at most; then the
-  *     move is abandoned as `source_changed`.
+  *  1. before the flip, the source is asked again (with the `liveAt` the first export fixed) and its digest compared with the stored one.
+  *     With the source's fence a difference cannot happen: it is an alarm (an error in the log and
+  *     `central_user_move_redelivered_total`), and it is still delivered again (the target replaces what it holds of this move) and checked
+  *     again, [[UserMoveSettings.maxRedeliveries]] times at most; then the move is abandoned as `source_changed`.
   *  1. the flip: the directory names the target, and the move is `flipped`, in one transaction ([[UserMoveRepository.flip]]).
   *     From here the move is never rolled back.
   *  1. `done`: the target is told to keep the arrival ([[AuthClient.keepArrival]]), then the source cell drops what it held
@@ -85,6 +87,7 @@ object UserMoveProcessor:
       case (_, SourceChangedError) => MoveError.SourceChanged
       case (Step.Depart, AuthClient.CellRefused(404, _)) => MoveError.SourceLacksUser
       case (Step.Depart, AuthClient.CellRefused(409, Some("departure_exists"))) => MoveError.DepartureExists
+      case (Step.Depart, AuthClient.CellRefused(503, Some("depart_busy"))) => MoveError.DepartBusy
       case (Step.Arrive, AuthClient.CellRefused(409, _)) => MoveError.TargetHasUser
       case (Step.Arrive, AuthClient.CellRefused(400 | 413, Some("invalid_document"))) => MoveError.InvalidDocument
       case (Step.Arrive, AuthClient.CellRefused(400 | 413, _)) => MoveError.ArriveRejected
@@ -98,6 +101,9 @@ object UserMoveProcessor:
 
   private val moves = Metric.gauge("central_user_moves")
   private val finished = Metric.counter("central_user_moves_finished_total")
+
+  /** The source's rows were not what the target was given although the source holds the user's lock: a broken invariant, to be alerted on. */
+  private val redelivered = Metric.counter("central_user_move_redelivered_total")
 
   private[users] class Live(
       settings: UserMoveSettings,
@@ -166,13 +172,13 @@ object UserMoveProcessor:
       for
         _ <- at(Step.Depart, move)(client.depart(move.fromCell, move.userId, move.toCell, move.moveId))
         now <- Clock.instant
-        // the rows are read after the settle time, not now
-        _ <- at(Step.Depart, move)(repo.markDeparted(move.userId, now, notBefore = now.plus(settings.settleFor)))
+        // the source's answer means nothing is in flight: the rows are read now
+        _ <- at(Step.Depart, move)(repo.markDeparted(move.userId, now, notBefore = now))
       yield ()
 
     private def exportAndArrive(move: UserMove): IO[StepFailed, Unit] =
       for
-        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId))
+        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, liveAt = None))
         advanced <-
           if move.phase == MovePhase.Leaving then advance(Step.Export, move, MovePhase.Leaving, MovePhase.Exported)
           else ZIO.succeed(true)
@@ -184,7 +190,7 @@ object UserMoveProcessor:
             _ <- ZIO.when(move.phase == MovePhase.Exported)(stillAt(Step.Arrive, stored, MovePhase.Exported))
             _ <- at(Step.Arrive, stored)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
             now <- Clock.instant
-            _ <- at(Step.Arrive, stored)(repo.arrived(move.userId, exported.digest, now, notBefore = now))
+            _ <- at(Step.Arrive, stored)(repo.arrived(move.userId, exported.digest, exported.liveAt, now, notBefore = now))
           yield ()
       yield ()
 
@@ -199,12 +205,17 @@ object UserMoveProcessor:
 
     private def verify(move: UserMove, delivered: Option[String], redeliveries: Int): IO[StepFailed, Unit] =
       for
-        current <- at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId))
+        current <- at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))
         _ <-
           if delivered.contains(current.digest) then ZIO.unit
           else if redeliveries >= settings.maxRedeliveries then ZIO.fail(StepFailed(Step.Verify, SourceChangedError, move))
           else
             for
+              // The source holds the user's lock from the departure on, so its rows cannot have changed since the export: an alarm.
+              _ <- ZIO.logError(
+                s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: the source's rows changed after the departure (redelivery ${redeliveries + 1})",
+              )
+              _ <- redelivered.increment
               _ <- stillAt(Step.Arrive, move, MovePhase.Arrived)
               _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, current.envelope))
               now <- Clock.instant
@@ -233,7 +244,9 @@ object UserMoveProcessor:
         // an empty digest says nothing was recorded (the row of a move that did not go through `arrived`): the source then reports
         // the rows as changed, which is the safe thing to say of rows nobody compared
         digest = move.digest.getOrElse("")
-        _ <- at(Step.Complete, move)(unlessGone(client.completeDeparture(move.fromCell, move.userId, move.moveId, digest)))
+        // a move with no recorded delivery has no instant either, and no digest to compare: any instant says "changed"
+        liveAt <- move.liveAt.fold(Clock.instant)(ZIO.succeed(_))
+        _ <- at(Step.Complete, move)(unlessGone(client.completeDeparture(move.fromCell, move.userId, move.moveId, digest, liveAt)))
         done <- advance(Step.Complete, move, MovePhase.Flipped, MovePhase.Done)
         _ <- ZIO.when(done)(finished.tagged(MetricLabel("outcome", "done")).increment)
       yield ()

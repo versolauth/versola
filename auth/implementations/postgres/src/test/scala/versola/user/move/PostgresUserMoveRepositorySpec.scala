@@ -3,18 +3,31 @@ package versola.user.move
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.json.JsonBDbCodec
+import versola.auth.model.{CredentialDeviceType, CredentialId, PasskeyRecord}
+import versola.oauth.challenge.passkey.PostgresPasskeyRepository
+import versola.oauth.challenge.password.PostgresPasswordRepository
+import versola.oauth.challenge.password.model.PasswordChangeEffect
+import versola.oauth.client.model.{AuthMethodRef, ClientId, ScopeToken}
 import versola.oauth.revocation.PostgresAuthRevocationRepository
+import versola.oauth.revocation.RevocationCause
+import versola.oauth.session.PostgresSessionRepository
+import versola.oauth.session.model.{PublicSessionId, RefreshTokenFamilyId, RefreshTokenRecord}
+import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
 import versola.util.postgres.{BasicCodecs, PostgresSpec}
+import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
+import versola.util.{Salt, Secret}
 import zio.json.EncoderOps
 import zio.json.ast.Json
+import zio.metrics.{Metric, MetricLabel}
 import zio.test.*
-import zio.{Chunk, Task, ZIO, ZLayer}
+import zio.{Chunk, Fiber, Task, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec, BasicCodecs:
 
@@ -139,8 +152,177 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
 
   /** What only this storage promises: the sequence that gives `user_passwords` its ids is moved past the ids a user arrives with, or the
     * next password written in this cell would be given one of them. */
+  /** What the fence is: an advisory lock, which only this storage has. Taken here by a transaction that holds it open on latches, so that a case
+    * can say what waits for what. */
+  private val Wait = 10.seconds
+
+  private def holdingFence(xa: TransactorZIO, entered: CountDownLatch, release: CountDownLatch) =
+    UserWriteFence.transactMeasured(xa, "hold-the-fence")(userOne)({
+      entered.countDown()
+      release.await(Wait.toSeconds, TimeUnit.SECONDS)
+      ()
+    })
+
+  /** A transaction that holds the lock of the user as the start of a move does, with the departure written and not yet committed. */
+  private def holdingBegin(xa: TransactorZIO, entered: CountDownLatch, release: CountDownLatch) =
+    xa.transact:
+      UserWriteFence.lockExclusively(userOne)
+      sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
+            VALUES ($userOne, ${"kz-2"}, $moveOne, ${DepartureState.Leaving.value}, $now)""".update.run()
+      entered.countDown()
+      release.await(Wait.toSeconds, TimeUnit.SECONDS)
+      ()
+
+  private def stillRunning(fiber: Fiber[?, ?]) = ZIO.sleep(500.millis) *> fiber.poll.map(_.isEmpty)
+
   override def implementationCases(env: Env) =
     List(
+      test("the start of a move waits for a writer that holds the user's fence, and returns when it has finished") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          holder <- holdingFence(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          begun <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now).fork
+          waiting <- stillRunning(begun)
+          notYet <- env.departures.find(UserId(userOne))
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          result <- begun.join
+          found <- env.departures.find(UserId(userOne))
+        yield assertTrue(waiting, notYet.isEmpty, result, found.map(_.state).contains(DepartureState.Leaving))
+      } @@ TestAspect.withLiveClock,
+      test("the start of a move fails with the lock timeout while a writer holds the fence, writes nothing, and succeeds once it is released") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          holder <- holdingFence(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          busy <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now).either
+          none <- env.departures.find(UserId(userOne))
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          again <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+        yield assertTrue(busy == Left(DepartureBusy), none.isEmpty, again)
+      } @@ TestAspect.withLiveClock,
+      test("a writer that starts while the start of a move holds the lock waits, and is then refused with nothing written") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          holder <- holdingBegin(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          writer <- env.revocations.revoke(
+            RevocationRecord(key = RevocationKey.Jti("late"), expiresAt = now.plusSeconds(60), issuedBefore = None),
+            RevocationCause.Revoke,
+            None,
+            Some(UserId(userOne)),
+          ).either.fork
+          waiting <- stillRunning(writer)
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          result <- writer.join
+          written <- env.fixtures.revocations
+        yield assertTrue(waiting, result == Left(DepartureRefusal.Leaving), written == 0)
+      } @@ TestAspect.withLiveClock,
+      test("a write the fence refuses is counted in auth_user_write_refused_total by the state of the user, and one it lets through is not") {
+        def counted(state: String) = Metric.counter("auth_user_write_refused_total").tagged(MetricLabel("state", state)).value.map(_.count)
+        def write = env.revocations.revoke(
+          RevocationRecord(key = RevocationKey.Jti("counted"), expiresAt = now.plusSeconds(60), issuedBefore = None),
+          RevocationCause.Revoke,
+          None,
+          Some(UserId(userOne)),
+        ).either
+        for
+          xa <- ZIO.service[TransactorZIO]
+          fixtures = PostgresDepartureFixtures(xa)
+          leavingBefore <- counted("leaving")
+          movedBefore <- counted("moved")
+          served <- write
+          leavingServed <- counted("leaving")
+          _ <- fixtures.leaving(UserId(userOne))
+          _ <- write
+          leavingAfter <- counted("leaving")
+          _ <- fixtures.moved(UserId(userOne), "kz-2")
+          _ <- write
+          movedAfter <- counted("moved")
+        yield assertTrue(served.isRight, leavingServed == leavingBefore, leavingAfter == leavingBefore + 1.0, movedAfter == movedBefore + 1.0)
+      },
+      test(
+        "a write into a table with no reference to users cannot commit once the start of a move has returned: refresh token, passkey, password, revocation",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          token <- PostgresSessionRepository(xa).createRefreshToken(
+            versola.util.MAC(Array.fill(32)(5.toByte)),
+            None,
+            RefreshTokenRecord(
+              familyId = RefreshTokenFamilyId("family"),
+              sessionId = versola.util.MAC(Array.fill(32)(6.toByte)),
+              publicSessionId = PublicSessionId("public"),
+              userId = UserId(userOne),
+              clientId = ClientId("app"),
+              audience = Nil,
+              authorizationDetails = None,
+              scope = Set(ScopeToken("read")),
+              issuedAt = now,
+              expiresAt = now.plusSeconds(3600),
+              requestedClaims = None,
+              uiLocales = None,
+              nonce = None,
+              amr = Set(AuthMethodRef.pwd),
+              authTime = now,
+              acr = None,
+              cnf = None,
+            ),
+            None,
+          ).either
+          passkey <- PostgresPasskeyRepository(xa).insert(
+            PasskeyRecord(
+              id = CredentialId(Array.fill(32)(7.toByte)),
+              userId = UserId(userOne),
+              publicKey = Array.fill(16)(8.toByte),
+              signatureCounter = 0L,
+              deviceType = CredentialDeviceType.MultiDevice,
+              backedUp = true,
+              backupEligible = true,
+              transports = Nil,
+              attestationObject = None,
+              clientDataJson = None,
+              aaguid = None,
+              name = None,
+              lastUsedAt = None,
+              createdAt = now,
+              updatedAt = now,
+            ),
+          ).either
+          password <- PostgresPasswordRepository(xa).createTemporary(
+            UserId(userOne),
+            Secret(Array.fill(16)(9.toByte)),
+            Salt(Array.fill(16)(10.toByte)),
+            now.plusSeconds(60),
+            PasswordChangeEffect.Untouched,
+          ).either
+          revocation <- env.revocations.revoke(
+            RevocationRecord(key = RevocationKey.Jti("after"), expiresAt = now.plusSeconds(60), issuedBefore = None),
+            RevocationCause.Revoke,
+            None,
+            Some(UserId(userOne)),
+          ).either
+          rows <- env.fixtures.rowsOf(userOne)
+          revocations <- env.fixtures.revocations
+        yield assertTrue(
+          token == Left(DepartureRefusal.Leaving),
+          passkey == Left(DepartureRefusal.Leaving),
+          password == Left(DepartureRefusal.Leaving),
+          revocation == Left(DepartureRefusal.Leaving),
+          rows == 0,
+          revocations == 0,
+        )
+      },
       test("a password written after an import is given an id past the ones the import kept") {
         for
           xa <- ZIO.service[TransactorZIO]

@@ -317,7 +317,7 @@ object OAuthTokenService:
                 family,
                 codeRecord.userId,
                 RevocationTerms.forFamily(client, RevocationCause.CodeReplay),
-              )
+              ).mapError(toTokenError)
               _ <- accessTokenRevocationService.announceFamily(
                 client = client,
                 family = family,
@@ -366,6 +366,8 @@ object OAuthTokenService:
           accessTokenAuthorizationDetails = codeRecord.authorizationDetails.getOrElse(Nil),
         ).mapError {
           case ex: Throwable => ex
+          // The user's move began after the check above: answered as that check answers it.
+          case refused @ (TokenEndpointError.Leaving | _: TokenEndpointError.Moved) => refused
           case _ => TokenEndpointError.InvalidGrant.RefreshChainAlreadyExchanged // illegal state
         }
         _ <- auditIssued("authorization_code", client, issuedTokens)
@@ -639,7 +641,11 @@ object OAuthTokenService:
       // A user who is leaving is not touched: expiring the family here, after the rows were exported, would leave the copy the
       // other cell holds live (versolauth/versola#1051). The caller is told to retry, as for any other request about the user.
       sessionRepository.findRetiredTokenOwner(replayed, client.id).flatMap(ZIO.foreachDiscard(_)(refuseDeparture)) *>
-        sessionRepository.revokeFamily(replayed, client.id, RevocationTerms.forFamily(client, RevocationCause.RefreshReuse)).flatMap:
+        sessionRepository.revokeFamily(
+          replayed,
+          client.id,
+          RevocationTerms.forFamily(client, RevocationCause.RefreshReuse),
+        ).mapError(toTokenError).flatMap:
           case Some(family) =>
             // The access tokens the chain issued are not in hand, and are not recorded anywhere
             // either: the revocation, written with the family's expiry above, and the push name the
@@ -812,9 +818,11 @@ object OAuthTokenService:
               _ <- sessionRepository
                 .renewBoundToken(
                   token = renewal.mac,
+                  userId = record.userId,
                   scope = renewal.narrowedScope.filter(_ => issuesRefreshToken),
                   cnf = record.cnf.filter(_ => renewal.rebinding.isDefined),
                 )
+                .mapError(toTokenError)
                 .filterOrFail(identity)(TokenEndpointError.InvalidGrant.RefreshTokenNotFound)
               _ <- ZIO.foreachDiscard(renewal.rebinding): rebinding =>
                 recordRebinding(client = client, record = record, rebinding = rebinding)
@@ -828,6 +836,7 @@ object OAuthTokenService:
               _ <- sessionRepository.createRefreshToken(mac, previousRefreshToken, record, idempotencyKey)
                 .mapError:
                   case ex: Throwable => ex
+                  case refusal: DepartureRefusal => toTokenError(refusal)
                   case _ => TokenEndpointError.InvalidGrant.RefreshChainAlreadyExchanged
             yield Some(token)
 

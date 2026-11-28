@@ -3,14 +3,15 @@ package versola.user.move
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.oauth.revocation.AuthRevocationRepository
+import versola.oauth.revocation.RevocationCause
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{Completed, Written}
-import versola.util.revocation.RevocationCursor
+import versola.util.revocation.{Revocation as RevocationRecord, RevocationCursor, RevocationKey}
 import versola.util.{Base64, DatabaseSpecBase}
 import zio.json.ast.Json
 import zio.test.*
-import zio.{Chunk, Task}
+import zio.{Chunk, Clock, Task}
 
 import java.time.Instant
 import java.util.UUID
@@ -37,8 +38,15 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       revocations = document.revocations.sortBy(_.key),
     )
 
+  /** The rows judged live at the instant of the test clock, as the export and the completion of a move that has just begun do. */
+  private def readNow(env: Env, userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]] =
+    Clock.instant.flatMap(env.moves.read(userId, moveId, _))
+
+  private def completeNow(env: Env, userId: UserId, moveId: UUID, digest: String): Task[Completed] =
+    Clock.instant.flatMap(env.moves.complete(userId, moveId, digest, _))
+
   def testCases(env: Env): List[Spec[Env & zio.Scope, Any]] =
-    List(departureCases(env), readCases(env), writeCases(env), arrivalCases(env), completeCases(env))
+    List(departureCases(env), readCases(env), writeCases(env), arrivalCases(env), completeCases(env), liveAtCases(env), backCases(env))
 
   private def departureCases(env: Env) =
     suite("departures")(
@@ -72,7 +80,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           cancelled <- env.departures.cancel(UserId(userOne))
           found <- env.departures.find(UserId(userOne))
         yield assertTrue(!cancelled, found.map(_.state).contains(DepartureState.Moved))
@@ -112,7 +120,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- env.departures.begin(UserId(userTwo), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           _ <- env.fixtures.tombstone(tokenId(9), "kz-2", "app", now.minusSeconds(5))
           summary <- env.departures.summary
         yield assertTrue(
@@ -125,7 +133,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   private def readCases(env: Env) =
     suite("read")(
       test("a user this cell does not hold has no document") {
-        for document <- env.moves.read(UserId(userOne), moveOne)
+        for document <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(document.isEmpty)
       },
       test(
@@ -135,7 +143,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.fixtures.seed(documentTwo)
-          document <- env.moves.read(UserId(userOne), moveOne)
+          document <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(
           document.map(sorted) == Some(sorted(liveOne)),
           document.exists(_.passwords.size == 2),
@@ -151,10 +159,10 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.fixtures.seed(documentTwo)
-          before <- env.moves.read(UserId(userOne), moveOne)
+          before <- readNow(env, UserId(userOne), moveOne)
           _ <- TestClock.setTime(revocationSub.expiresAt)
-          atExpiry <- env.moves.read(UserId(userOne), moveOne)
-          two <- env.moves.read(UserId(userTwo), moveOne)
+          atExpiry <- readNow(env, UserId(userOne), moveOne)
+          two <- readNow(env, UserId(userTwo), moveOne)
         yield assertTrue(
           before.exists(_.revocations.map(_.key).toSet == Set(revocationJti.key, revocationSub.key)),
           // the instant a revocation expires it refuses nothing any more
@@ -166,7 +174,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
-          document <- env.moves.read(UserId(userOne), moveOne)
+          document <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(document.exists(_.refreshTokens.exists(t => t.rotatedAt.isDefined && t.idempotencyKey.isDefined)))
       },
       test("nothing of another user is in the document") {
@@ -174,7 +182,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.fixtures.seed(documentTwo)
-          document <- env.moves.read(UserId(userTwo), moveOne)
+          document <- readNow(env, UserId(userTwo), moveOne)
         yield assertTrue(document.map(sorted) == Some(sorted(documentTwo)))
       },
     )
@@ -186,7 +194,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
-          exported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          exported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
           // the cell the user is moved to holds nothing of them: the rows go, and what is left of an older move of theirs is a row
           // of another move
           _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "pending", now)
@@ -194,7 +202,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seedArrival(userOne, moveTwo, "kz-3", "kept", now.minusSeconds(60))
           gone <- env.fixtures.rowsOf(userOne)
           written <- env.moves.write(exported, "kz-1", now)
-          imported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
           arrival <- env.fixtures.arrival(userOne)
         yield assertTrue(
           gone == 0,
@@ -216,7 +224,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             refreshTokens = live.refreshTokens.take(1),
           )
           second <- env.moves.write(changed, "kz-1", now.plusSeconds(5))
-          imported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
           arrival <- env.fixtures.arrival(userOne)
         yield assertTrue(
           first == Written.Inserted,
@@ -265,7 +273,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             Some(userOne),
           )
           _ <- env.moves.write(live.copy(revocations = List(shorter, longer)), "kz-1", now)
-          document <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          document <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
         yield assertTrue(
           // widest of the two on each field
           document.revocations.find(_.key == revocationJti.key).exists(_.expiresAt == revocationJti.expiresAt.plusSeconds(300)),
@@ -278,7 +286,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           first <- env.moves.write(live, "kz-1", now)
           second <- env.moves.write(live.copy(revocations = later :: live.revocations), "kz-1", now.plusSeconds(5))
-          document <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          document <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
           users <- env.fixtures.revocationUsers
         yield assertTrue(
           first == Written.Inserted,
@@ -292,9 +300,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
           _ <- env.fixtures.seed(documentTwo)
-          before <- env.moves.read(UserId(userOne), moveOne)
+          before <- readNow(env, UserId(userOne), moveOne)
           second <- env.moves.write(live.copy(user = live.user.copy(email = documentTwo.user.email)), "kz-1", now)
-          after <- env.moves.read(UserId(userOne), moveOne)
+          after <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(second == Written.Taken, before == after)
       },
       test("an arrival that is kept refuses the same move again, and leaves the rows as they were") {
@@ -302,9 +310,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
           kept <- env.moves.keep(UserId(userOne), moveOne, now)
-          before <- env.moves.read(UserId(userOne), moveOne)
+          before <- readNow(env, UserId(userOne), moveOne)
           again <- env.moves.write(live.copy(roles = Nil), "kz-1", now)
-          after <- env.moves.read(UserId(userOne), moveOne)
+          after <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(kept, again == Written.Taken, before == after)
       },
       test("a move id seen is refused even when the user is gone: a replay of an old envelope resurrects nothing") {
@@ -332,7 +340,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           none <- env.moves.write(documentOne.copy(roles = Nil), "kz-1", now)
           _ <- env.fixtures.seedArrival(userOne, moveTwo, "kz-3", "pending", now)
           other <- env.moves.write(documentOne.copy(roles = Nil), "kz-1", now)
-          document <- env.moves.read(UserId(userOne), moveOne)
+          document <- readNow(env, UserId(userOne), moveOne)
         yield assertTrue(none == Written.Taken, other == Written.Taken, document.exists(_.roles.size == 2))
       },
       test("an email, phone or login another user holds is a conflict, and nothing is written") {
@@ -362,7 +370,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- env.fixtures.seed(documentTwo.copy(passwords = documentOne.passwords.map(p => p.copy(password = Chunk.fill(32)(1.toByte)))))
           written <- env.moves.write(documentOne, "kz-1", now)
-          imported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
         yield assertTrue(
           written == Written.Inserted,
           imported.passwords.map(_.id).distinct.size == 2,
@@ -376,7 +384,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           moved <- env.departures.find(UserId(userOne))
           tokenMoved <- env.departures.findToken(mac(1), appClient)
           written <- env.moves.write(live.copy(moveId = moveTwo), "kz-2", now)
@@ -508,7 +516,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentTwo)
           _ <- env.fixtures.addSession(userOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           one <- env.fixtures.rowsOf(userOne)
           two <- env.fixtures.rowsOf(userTwo)
           tombstones <- env.fixtures.tombstones
@@ -534,7 +542,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentOne)
           before <- env.fixtures.revocationUsers
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           after <- env.fixtures.revocationUsers
         yield assertTrue(before == after, after.size == 3)
       },
@@ -547,7 +555,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             Revocation(key = "sid:kz-1.after", expiresAt = now.plusSeconds(60), issuedBefore = None, cause = "logout", tenantId = None),
             Some(userOne),
           )
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
         yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
       },
       test("a user who is not leaving is not moved, and keeps every row") {
@@ -555,7 +563,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           before <- env.fixtures.rowsOf(userOne)
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           after <- env.fixtures.rowsOf(userOne)
         yield assertTrue(result == Completed.NotLeaving, before == after)
       },
@@ -564,7 +572,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)))
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)))
           rows <- env.fixtures.rowsOf(userOne)
           departure <- env.departures.find(UserId(userOne))
         yield assertTrue(
@@ -579,7 +587,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           before <- env.fixtures.rowsOf(userOne)
-          result <- env.moves.complete(UserId(userOne), moveTwo, digestOf(liveOne))
+          result <- completeNow(env, UserId(userOne), moveTwo, digestOf(liveOne))
           after <- env.fixtures.rowsOf(userOne)
           departure <- env.departures.find(UserId(userOne))
         yield assertTrue(result == Completed.NotLeaving, before == after, departure.map(_.state).contains(DepartureState.Leaving))
@@ -589,11 +597,83 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           tombstones <- env.fixtures.tombstones
-          again <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+          again <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           tombstonesAfter <- env.fixtures.tombstones
         yield assertTrue(again == Completed.AlreadyMoved("kz-2"), tombstones == tombstonesAfter)
+      },
+    )
+
+  /** The rows are judged at the instant the first export of the move fixed, not at the clock of each call (versolauth/versola#1051). */
+  private def liveAtCases(env: Env) =
+    suite("the instant the rows are judged at")(
+      test(
+        "a revocation that expires between the export and the completion is no change: the completion judges the rows at the instant of the export",
+      ) {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          exported <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+          // the two revocations of the user (600 and 1800 seconds) are past; the tokens, which last until December, are not
+          _ <- TestClock.setTime(now.plusSeconds(3600))
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(exported), now)
+        yield assertTrue(
+          digestOf(exported) == digestOf(liveOne),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false),
+        )
+      },
+      test("a change of the rows is still reported when other rows expired between the export and the completion") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          _ <- TestClock.setTime(now.plusSeconds(3600))
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)), now)
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
+      },
+      test("a read at an instant before a row's expiry carries the row, whatever the clock says") {
+        for
+          _ <- TestClock.setTime(now.plusSeconds(3600))
+          _ <- env.fixtures.seed(documentOne)
+          early <- env.moves.read(UserId(userOne), moveOne, now)
+          late <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(3600))
+        yield assertTrue(
+          early.exists(_.revocations.map(_.key).toSet == Set(revocationJti.key, revocationSub.key)),
+          late.exists(_.revocations.isEmpty),
+        )
+      },
+    )
+
+  /** A user that moved away and comes back to this cell is served again: the arrival takes the `moved` departure away, so that the fence does not
+    * refuse every write of a user who lives here. */
+  private def backCases(env: Env) =
+    def write = env.revocations.revoke(
+      RevocationRecord(key = RevocationKey.Jti("back"), expiresAt = now.plusSeconds(60), issuedBefore = None),
+      RevocationCause.Revoke,
+      None,
+      Some(UserId(userOne)),
+    )
+    suite("a user who moves back")(
+      test("is served again: the departure is gone after the arrival, and a write is accepted where it was refused") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now)
+          moved <- env.departures.find(UserId(userOne))
+          refused <- write.either
+          written <- env.moves.write(documentOne.copy(moveId = moveTwo), "kz-2", now)
+          back <- env.departures.find(UserId(userOne))
+          accepted <- write.either
+        yield assertTrue(
+          moved.map(_.state).contains(DepartureState.Moved),
+          refused == Left(DepartureRefusal.Moved("kz-2")),
+          written == Written.Inserted,
+          back.isEmpty,
+          accepted.isRight,
+        )
       },
     )
 

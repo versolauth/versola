@@ -14,7 +14,7 @@ import versola.util.http.Observability
 import versola.util.{CoreConfig, RoutingKey}
 import zio.{Clock, IO, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
 
-import java.time.Duration as JDuration
+import java.time.{Duration as JDuration, Instant}
 import java.util.UUID
 
 /** Moving a user between cells, as the two cells see it (versolauth/versola#1051). Central drives the move; every step is
@@ -29,13 +29,15 @@ trait UserMoves:
   /** The user is `leaving`, to `to`, for the move `moveId`. A repeat for the same cell and move is accepted. */
   def begin(userId: UserId, to: String, moveId: UUID): IO[Throwable | MoveError, Unit]
 
-  /** The user's rows, sealed for the cell the departure names, and the digest of the rows. Only for a `leaving` user. */
-  def exportUser(userId: UserId): IO[Throwable | MoveError, UserMoves.Exported]
+  /** The user's rows, sealed for the cell the departure names, and the digest of the rows. Only for a `leaving` user. `liveAt` is the instant the
+    * tokens and revocations that count are judged at: none for the first export of a move, which fixes it (and answers it), and the one
+    * it fixed for every later one. */
+  def exportUser(userId: UserId, liveAt: Option[Instant]): IO[Throwable | MoveError, UserMoves.Exported]
 
   /** The departure of the move becomes `moved` and the user's rows are deleted; `digest` is the one of the last export, and
     * when the rows are no longer what it says the move is still completed (it is past its flip) and the loss is reported. A repeat
     * is accepted. */
-  def complete(userId: UserId, moveId: UUID, digest: String): IO[Throwable | MoveError, Unit]
+  def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): IO[Throwable | MoveError, Unit]
 
   /** The move was abandoned: the user is served again. Nothing to do for a user that is not leaving; a `moved` one is refused. */
   def cancel(userId: UserId): IO[Throwable | MoveError, Unit]
@@ -74,6 +76,9 @@ enum MoveError(val code: String):
   /** This cell has no key to seal for the cell the user is going to (yet): the same step is tried again. */
   case NoCellKey extends MoveError("no_cell_key")
 
+  /** A write of the user's rows did not finish in time for the move to begin: the same step is tried again. */
+  case DepartBusy extends MoveError("depart_busy")
+
   /** The user is here, or was brought by a move that is done, or an identifier, a passkey or a token is held by someone else. */
   case UserExists extends MoveError("user_exists")
 
@@ -99,8 +104,8 @@ enum MoveError(val code: String):
   case Document(error: UserMoveDocument.DocumentError) extends MoveError(error.code)
 
 object UserMoves:
-  /** What an export answers: the sealed rows, and the digest of the rows that were sealed. */
-  final case class Exported(envelope: String, digest: String)
+  /** What an export answers: the sealed rows, the digest of the rows that were sealed, and the instant they were judged live at. */
+  final case class Exported(envelope: String, digest: String, liveAt: Instant)
 
   /** How often the tombstones of expired refresh tokens and the stale arrivals are removed. */
   val CleanupEvery = 1.hour
@@ -187,26 +192,30 @@ object UserMoves:
           case None =>
             users.find(userId).flatMap:
               case None => refuse(MoveError.UserNotFound)
-              case Some(_) => Clock.instant.flatMap(departures.begin(userId, target, moveId, _)).unit
+              case Some(_) =>
+                Clock.instant.flatMap(departures.begin(userId, target, moveId, _)).unit.catchAll:
+                  case DepartureBusy => refuse(MoveError.DepartBusy)
+                  case failure: Throwable => ZIO.fail(failure)
       yield ()
 
-    override def exportUser(userId: UserId): IO[Throwable | MoveError, Exported] =
+    override def exportUser(userId: UserId, liveAt: Option[Instant]): IO[Throwable | MoveError, Exported] =
       for
         _ <- Observability.setUserId(userId.toString)
+        at <- liveAt.fold(Clock.instant)(ZIO.succeed(_))
         departure <- departures.find(userId).someOrElseZIO(refuse(MoveError.NotLeaving))
         _ <- refuse(MoveError.NotLeaving).unless(departure.state == DepartureState.Leaving)
         to <- ZIO.fromEither(RoutingKey.CellId.parse(departure.toCell)).orElse(refuse(MoveError.InvalidCell))
-        document <- moves.read(userId, departure.moveId).someOrElseZIO(refuse(MoveError.UserNotFound))
+        document <- moves.read(userId, departure.moveId, at).someOrElseZIO(refuse(MoveError.UserNotFound))
         digest <- ZIO.attempt(UserMoveDocument.digest(document))
         text <- envelope.seal(to, CellEnvelope.Purpose.UserMove, UserMoveDocument.encode(document)).catchSome:
           case CellEnvelope.NoKey(_) => refuse(MoveError.NoCellKey)
           case CellEnvelope.NotACell => refuse(MoveError.NotACell)
-      yield Exported(envelope = text, digest = digest)
+      yield Exported(envelope = text, digest = digest, liveAt = at)
 
-    override def complete(userId: UserId, moveId: UUID, digest: String): IO[Throwable | MoveError, Unit] =
+    override def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): IO[Throwable | MoveError, Unit] =
       for
         _ <- Observability.setUserId(userId.toString)
-        result <- moves.complete(userId, moveId, digest)
+        result <- moves.complete(userId, moveId, digest, liveAt)
         _ <- result match
           case Completed.Moved(toCell, _, changed) =>
             audited(AuthAuditKinds.UserMovedOut, userId, AuthAuditDetails.UserMovedOut(cell = toCell, changedAfterExport = changed)) *>

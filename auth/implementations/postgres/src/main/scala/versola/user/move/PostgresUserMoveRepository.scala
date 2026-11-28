@@ -66,10 +66,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                               ORDER BY revoked_key""".query[Revocation].run().toList,
         )
 
-  override def read(userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]] =
-    Clock.instant.flatMap: now =>
-      // One snapshot for every table: a write that lands between two reads must not be half in the document.
-      xa.repeatableRead.transactMeasured("read-user-for-move")(readRows(userId, moveId, Some(now)))
+  override def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]] =
+    // One snapshot for every table: a write that lands between two reads must not be half in the document.
+    xa.repeatableRead.transactMeasured("read-user-for-move")(readRows(userId, moveId, Some(liveAt)))
 
   // A text[] rebuilt from the JSON array a document carries; NULL for a NULL. `j` is a column of a one-row subquery so that the
   // array is built from it once and a NULL gives no row, which a scalar subquery reads as NULL.
@@ -215,7 +214,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""DELETE FROM user_arrivals WHERE at < $olderThan AND NOT EXISTS (SELECT 1 FROM users WHERE users.id = user_arrivals.user_id)"""
         .update.run()
 
-  override def complete(userId: UserId, moveId: UUID, digest: String): Task[Completed] =
+  override def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Completed] =
     Clock.instant.flatMap: now =>
       // One snapshot for the digest and the deletion: a row changed in between is a failure to retry, not a row lost unseen.
       xa.repeatableRead.transactMeasured("complete-user-departure"):
@@ -230,7 +229,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           case Some((toCell, state, _)) if DepartureState.parse(state).contains(DepartureState.Moved) => Completed.AlreadyMoved(toCell)
           case Some((toCell, _, _)) =>
             // A user who is gone, or rows that are not what was exported, are both "changed": what travelled is not what is here.
-            val changed = !readRows(userId, moveId, Some(now)).map(UserMoveDocument.digest).contains(digest)
+            val changed = !readRows(userId, moveId, Some(liveAt)).map(UserMoveDocument.digest).contains(digest)
             val tokens = sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at)
                                SELECT id, $toCell, client_id, expires_at FROM refresh_tokens WHERE user_id = $userId AND expires_at > $now
                                ON CONFLICT (id) DO UPDATE

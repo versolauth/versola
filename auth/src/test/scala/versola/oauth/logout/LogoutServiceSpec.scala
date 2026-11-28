@@ -161,6 +161,22 @@ object LogoutServiceSpec extends UnitSpecBase:
           env.outbox.submit.calls.isEmpty,
         )
       },
+      test(
+        "a session the repository refuses to end because the user's move began after the check is refused as that check refuses it, and nothing is sent",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map.empty, tokensTo = None)
+          env = Env(departures)
+          _ <- env.sessionService.invalidate.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.logout(Left(publicSessionId1), Some(redirectUri), None).either
+          _ <- env.sessionService.invalidate.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.logout(Left(publicSessionId1), Some(redirectUri), None).either
+        yield assertTrue(
+          leaving == Left(DepartureRefusal.Leaving),
+          moved == Left(DepartureRefusal.Moved("kz-2")),
+          env.outbox.submit.calls.isEmpty,
+        )
+      },
       test("a user who is served has the session ended as before, and is asked for once") {
         for
           departures <- RecordingDepartures.make(Map.empty, tokensTo = None)

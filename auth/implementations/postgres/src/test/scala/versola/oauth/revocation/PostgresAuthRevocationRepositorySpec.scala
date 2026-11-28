@@ -4,6 +4,8 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import org.postgresql.PGConnection
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
+import versola.user.move.PostgresDepartureFixtures
 import versola.util.postgres.{PostgresConfig, PostgresSpec}
 import versola.util.revocation.{PostgresRevocationNotifications, Revocation, RevocationCacheSyncSpec, RevocationKey, RevocationRepositorySpec}
 import zio.*
@@ -29,7 +31,11 @@ object PostgresAuthRevocationRepositorySpec extends PostgresSpec, RevocationRepo
         val repository = PostgresAuthRevocationRepository(xa)
         RevocationRepositorySpec.Env(
           repository = repository,
-          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None, None),
+          // no user is named, so nothing can refuse it
+          revoke = revocation =>
+            repository.revoke(revocation, RevocationCause.Revoke, None, None).mapError:
+              case refusal: DepartureRefusal => IllegalStateException(s"refused: $refusal")
+              case failure: Throwable => failure,
         )
 
   override def beforeEach(env: RevocationRepositorySpec.Env) =
@@ -96,7 +102,11 @@ object PostgresAuthRevocationCacheSyncSpec extends PostgresSpec, RevocationCache
         val repository = PostgresAuthRevocationRepository(xa)
         RevocationCacheSyncSpec.Env(
           repository = repository,
-          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None, None),
+          // no user is named, so nothing can refuse it
+          revoke = revocation =>
+            repository.revoke(revocation, RevocationCause.Revoke, None, None).mapError:
+              case refusal: DepartureRefusal => IllegalStateException(s"refused: $refusal")
+              case failure: Throwable => failure,
         )
 
   override def beforeEach(env: RevocationCacheSyncSpec.Env) =
@@ -119,9 +129,9 @@ object PostgresAuthRevocationFeedSpec extends PostgresSpec, AuthRevocationReposi
   override lazy val environment =
     ZLayer:
       for xa <- ZIO.service[TransactorZIO]
-      yield AuthRevocationRepositorySpec.Env(PostgresAuthRevocationRepository(xa), PostgresFixtures(xa))
+      yield AuthRevocationRepositorySpec.Env(PostgresAuthRevocationRepository(xa), PostgresFixtures(xa), PostgresDepartureFixtures(xa))
 
   override def beforeEach(env: AuthRevocationRepositorySpec.Env) =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
-      xa.connect(sql"TRUNCATE TABLE auth_revocations".update.run())
+      xa.connect(sql"TRUNCATE TABLE auth_revocations, user_departures".update.run())
     }.unit

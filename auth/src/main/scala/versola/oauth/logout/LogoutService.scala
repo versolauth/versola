@@ -29,13 +29,16 @@ trait LogoutService:
 
   /** Admin-panel force-logout: invalidates every active session of a user and notifies,
     * via back-channel logout, every client that participated in each one. There is no
-    * browser to redirect here, so unlike [[logout]] this produces no front-channel URIs. */
-  def invalidateAllSessions(userId: UserId, cause: RevocationCause): Task[Unit]
+    * browser to redirect here, so unlike [[logout]] this produces no front-channel URIs.
+    *
+    * This and the two below fail with a [[DepartureRefusal]] when the user is leaving this cell or has left it: [[SessionService]]
+    * refuses inside the transaction that ends the sessions, whether or not the caller asked before. */
+  def invalidateAllSessions(userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Unit]
 
   /** Ends one of the user's sessions (admin-panel action) the way [[logout]] would, relying
     * parties included. `false` when the session is not the user's or no longer live: knowing
     * a session id is not enough to end it, since ids travel in front-channel logout URLs. */
-  def invalidateSession(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): Task[Boolean]
+  def invalidateSession(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean]
 
   /** Tells the relying parties of sessions that another change ended in its own transaction (the user's
     * password change, which ends their other sessions and records the revocations with it) and records
@@ -45,7 +48,7 @@ trait LogoutService:
   /** Forgets one of the user's user agents (admin-panel "Forget device"): its live session ends the
     * way [[invalidateSession]] ends it, relying parties included, then the user agent, any earlier
     * session of it and their refresh tokens go. `false` when the user agent is not the user's. */
-  def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): Task[Boolean]
+  def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): IO[Throwable | DepartureRefusal, Boolean]
 
 object LogoutService:
   case class LogoutResult(
@@ -105,7 +108,7 @@ object LogoutService:
         identifier: Either[PublicSessionId, SessionId],
         postLogoutRedirectUri: Option[URL],
         state: Option[String],
-    ): Task[LogoutResult] =
+    ): IO[Throwable | DepartureRefusal, LogoutResult] =
       for
         session <- sessionService.invalidate(identifier, revocation)
 
@@ -133,7 +136,7 @@ object LogoutService:
       * clients costs one or two deliveries instead of ten — and the RP records one revocation
       * instead of five.
       */
-    override def invalidateSession(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): Task[Boolean] =
+    override def invalidateSession(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean] =
       sessionService.listByUser(userId).map(_.exists(_.publicId == publicId)).flatMap:
         case false => ZIO.succeed(false)
         case true => end(cause.code, cause, Left(publicId), None, None).as(true)
@@ -146,7 +149,7 @@ object LogoutService:
           _ <- auditEnded(cause.code, session)
         yield ()
 
-    override def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): Task[Boolean] =
+    override def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): IO[Throwable | DepartureRefusal, Boolean] =
       sessionService.listDevicesByUser(userId).map(_.find(_.userAgent.exists(_.id == userAgentId))).flatMap:
         case None => ZIO.succeed(false)
         case Some(device) =>
@@ -155,7 +158,7 @@ object LogoutService:
           ) *>
             sessionService.forgetUserAgent(userId, userAgentId)
 
-    override def invalidateAllSessions(userId: UserId, cause: RevocationCause): Task[Unit] =
+    override def invalidateAllSessions(userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Unit] =
       for
         sessions <- sessionService.invalidateAllByUser(userId, cause)
         // Stamped here, once, rather than left to each delivery: the RP bounds the

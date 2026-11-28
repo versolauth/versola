@@ -349,6 +349,51 @@ object RevocationServiceSpec extends UnitSpecBase:
             drafts.isEmpty,
           )).provide(env.layer)
       },
+      test(
+        "a family the repository refuses to revoke because the move began after the check is answered as the check answers it, and nothing is pushed or recorded",
+      ) {
+        RecordingDepartures.make(Map.empty, None).flatMap: departures =>
+          val env = Env(departures)
+          (for
+            now <- Clock.instant
+            credentials = ClientIdWithSecret(clientId1, Some(clientSecret1))
+            _ <- env.oauthClientService.verifySecret.succeedsWith(Some(testClient))
+            _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
+            _ <- env.tokenRepository.findToken.succeedsWith(Some(tokenRecord(now)))
+            service <- ZIO.service[RevocationService]
+            _ <- env.tokenRepository.deleteByFamily.failsWith(DepartureRefusal.Leaving)
+            leaving <- service.revokeRefreshToken(refreshToken1, credentials, None).either
+            _ <- env.tokenRepository.deleteByFamily.failsWith(DepartureRefusal.Moved("kz-2"))
+            moved <- service.revokeRefreshToken(refreshToken1, credentials, None).either
+            drafts <- env.audit.recorded
+          yield assertTrue(
+            leaving == Left(RevocationError.Unavailable),
+            moved == Left(RevocationError.Moved("kz-2")),
+            env.accessTokenRevocationService.announceFamily.calls.isEmpty,
+            drafts.isEmpty,
+          )).provide(env.layer)
+      },
+      test(
+        "an access token the repository refuses to record because the move began after the check is answered the same way, and nothing is pushed",
+      ) {
+        RecordingDepartures.make(Map.empty, None).flatMap: departures =>
+          val env = Env(departures)
+          (for
+            now <- Clock.instant
+            credentials = ClientIdWithSecret(clientId1, Some(clientSecret1))
+            _ <- env.oauthClientService.verifySecret.succeedsWith(Some(testClient))
+            service <- ZIO.service[RevocationService]
+            _ <- env.accessTokenRevocationService.revoke.failsWith(DepartureRefusal.Leaving)
+            leaving <- service.revokeAccessToken(accessTokenPayload(now), credentials, None).either
+            _ <- env.accessTokenRevocationService.revoke.failsWith(DepartureRefusal.Moved("kz-2"))
+            moved <- service.revokeAccessToken(accessTokenPayload(now), credentials, None).either
+            drafts <- env.audit.recorded
+          yield assertTrue(
+            leaving == Left(RevocationError.Unavailable),
+            moved == Left(RevocationError.Moved("kz-2")),
+            drafts.isEmpty,
+          )).provide(env.layer)
+      },
       test("an access token of a user who moved is answered moved, and of a leaving user unavailable; nothing is revoked") {
         RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Moved("kz-2")), None).zip(
           RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None),

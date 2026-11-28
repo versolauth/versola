@@ -760,7 +760,8 @@ object AuthClientSpec extends ZIOSpecDefault:
           Handler.fromFunctionZIO[Request](request =>
             request.body.asString.orDie.flatMap: body =>
               seen.update(_ :+ ((request.method, request.url.path.encode, request.url.queryParams.encode, body))).as(
-                if request.url.path.encode.endsWith("export") then Response.json("""{"envelope":"ZW52ZWxvcGU","digest":"ZGlnZXN0"}""")
+                if request.url.path.encode.endsWith("export") then
+                  Response.json("""{"envelope":"ZW52ZWxvcGU","digest":"ZGlnZXN0","liveAt":"2026-11-28T10:00:00Z"}""")
                 else if request.url.path.encode.endsWith("summary") then
                   Response.json("""{"leaving":1,"moved":2,"tokens":3,"tokensUntil":"2027-01-01T00:00:00Z"}""")
                 else Response.status(Status.NoContent),
@@ -769,10 +770,10 @@ object AuthClientSpec extends ZIOSpecDefault:
         )
         client <- ZIO.service[AuthClient]
         _ <- client.depart(source, userId, to, moveId)
-        exported <- client.exportDeparture(source, userId)
+        exported <- client.exportDeparture(source, userId, None)
         _ <- client.arrive(to, userId, source, moveId, "ZW52ZWxvcGU")
         _ <- client.keepArrival(to, userId, moveId)
-        _ <- client.completeDeparture(source, userId, moveId, "ZGlnZXN0")
+        _ <- client.completeDeparture(source, userId, moveId, "ZGlnZXN0", Instant.parse("2026-11-28T10:00:00Z"))
         _ <- client.cancelDeparture(source, userId)
         _ <- client.discardArrival(to, userId, moveId)
         summary <- client.departuresSummary(source)
@@ -783,7 +784,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         user = "userId" -> Json.Str(userId.toString)
         move = "moveId" -> Json.Str(moveId.toString)
       yield assertTrue(
-        exported == AuthClient.DepartureExport("ZW52ZWxvcGU", "ZGlnZXN0"),
+        exported == AuthClient.DepartureExport("ZW52ZWxvcGU", "ZGlnZXN0", Instant.parse("2026-11-28T10:00:00Z")),
         summary == AuthClient.DeparturesSummary(leaving = 1, moved = 2, tokens = 3, tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z"))),
         withoutActor.map(r => (r._1, r._2)) == Vector(
           (Method.POST, "users/departures"),
@@ -799,7 +800,12 @@ object AuthClientSpec extends ZIOSpecDefault:
         withoutActor(1)._3 == s"userId=$userId",
         withoutActor(2)._4.fromJson[Json.Obj] == Right(Json.Obj("envelope" -> Json.Str("ZW52ZWxvcGU"), user, "from" -> Json.Str("kz-1"), move)),
         withoutActor(3)._4.fromJson[Json.Obj] == Right(Json.Obj(user, move)),
-        withoutActor(4)._4.fromJson[Json.Obj] == Right(Json.Obj(user, move, "digest" -> Json.Str("ZGlnZXN0"))),
+        withoutActor(4)._4.fromJson[Json.Obj] == Right(Json.Obj(
+          user,
+          move,
+          "digest" -> Json.Str("ZGlnZXN0"),
+          "liveAt" -> Json.Str("2026-11-28T10:00:00Z"),
+        )),
         withoutActor(5)._3 == s"userId=$userId",
         // the discard names the move: the cell removes the arrival of that move and no other
         withoutActor(6)._3.split("&").toSet == Set(s"userId=$userId", s"moveId=$moveId"),
@@ -832,13 +838,34 @@ object AuthClientSpec extends ZIOSpecDefault:
         discarded.isRight,
       )
     }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),
+    test("the export of a move that has fixed its instant asks the source to judge the rows at it, and the first one sends none") {
+      val userId = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+      val fixed = Instant.parse("2026-11-28T10:00:00Z")
+      for
+        seen <- Ref.make(Vector.empty[String])
+        _ <- TestClient.addRoutes(
+          Handler.fromFunctionZIO[Request](request =>
+            seen.update(_ :+ request.url.queryParams.encode).as(
+              Response.json("""{"envelope":"ZW52ZWxvcGU","digest":"ZGlnZXN0","liveAt":"2026-11-28T10:00:00Z"}"""),
+            ),
+          ).toRoutes,
+        )
+        client <- ZIO.service[AuthClient]
+        _ <- client.exportDeparture(CellId("kz-1"), userId, None)
+        _ <- client.exportDeparture(CellId("kz-1"), userId, Some(fixed))
+        queries <- seen.get
+      yield assertTrue(
+        !queries(0).contains("liveAt"),
+        queries(1).replaceAll("&?actorIp=[^&]*", "").stripPrefix("?").split("&").toSet == Set(s"userId=$userId", "liveAt=2026-11-28T10%3A00%3A00Z"),
+      )
+    }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),
     test("an answer of a move that is not a refusal with a code (a proxy's page) is refused with the status and no code") {
       for
         _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ =>
           ZIO.succeed(Response.text("<html>bad gateway</html>").status(Status.BadGateway)),
         ).toRoutes)
         client <- ZIO.service[AuthClient]
-        exported <- client.exportDeparture(CellId("kz-1"), userId).either
+        exported <- client.exportDeparture(CellId("kz-1"), userId, None).either
         kept <- client.keepArrival(CellId("kz-2"), userId, UUID.fromString("00000000-0000-7000-8000-0000000000a1")).either
       yield assertTrue(exported == Left(AuthClient.CellRefused(502, None)), kept == Left(AuthClient.CellRefused(502, None)))
     }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),

@@ -63,6 +63,7 @@ object UserMoveService:
             departedAt = None,
             moveId = moveId,
             digest = None,
+            liveAt = None,
           ),
         )
         _ <- ZIO.fail(MoveRefusal.InProgress).unless(started)

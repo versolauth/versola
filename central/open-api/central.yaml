@@ -8101,6 +8101,7 @@ components:
           type: string
           enum:
             - depart_failed
+            - depart_busy
             - source_lacks_user
             - export_failed
             - arrive_failed
@@ -8117,7 +8118,8 @@ components:
           description: >-
             The code of the last failure, or why the move was abandoned (`user_gone`: the directory no longer named the
             old cell for the user, which was deleted; `source_changed`: the user's rows at the old cell kept changing while they
-            were handed over). `departure_exists`: another move of the user is leaving the old cell. `arrive_rejected`: the new
+            were handed over). `departure_exists`: another move of the user is leaving the old cell. `depart_busy`: a change of the user's rows at the old cell did not finish in
+            time for the move to begin; tried again like `depart_failed`. `arrive_rejected`: the new
             cell refused the envelope; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
             scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival; when it answers that it has no
             arrival of the move to keep (`409 no_arrival`), which repeating does not change, the move is asked again 5 times with

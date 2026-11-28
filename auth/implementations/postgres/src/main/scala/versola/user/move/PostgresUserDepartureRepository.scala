@@ -7,7 +7,7 @@ import versola.oauth.model.RefreshToken
 import versola.user.model.UserId
 import versola.util.MAC
 import versola.util.postgres.BasicCodecs
-import zio.{Clock, Task, ZLayer}
+import zio.{Clock, IO, Task, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -35,11 +35,16 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           ),
         )
 
-  override def begin(userId: UserId, toCell: String, moveId: UUID, at: Instant): Task[Boolean] =
-    xa.connectMeasured("begin-user-departure"):
+  override def begin(userId: UserId, toCell: String, moveId: UUID, at: Instant): IO[Throwable | DepartureBusy.type, Boolean] =
+    xa.transactMeasured("begin-user-departure"):
+      // The exclusive side of the fence (see [[UserWriteFence]]): waits for every writer of the user's rows that holds the shared side, and
+      // is held until this commits, so the row is visible to every writer that comes after.
+      UserWriteFence.lockExclusively(userId)
       sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
             VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving.value}, $at)
             ON CONFLICT (user_id) DO NOTHING""".update.run() > 0
+    .catchSome:
+      case failure if UserWriteFence.isLockTimeout(failure) => ZIO.fail(DepartureBusy)
 
   override def cancel(userId: UserId): Task[Boolean] =
     xa.connectMeasured("cancel-user-departure"):

@@ -16,6 +16,7 @@ import versola.oauth.session.model.{
   UserAgentRecord,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, FencedWrites}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
 import zio.test.*
@@ -245,7 +246,19 @@ trait UserAgentRepositorySpec extends DatabaseSpecBase[UserAgentRepositorySpec.E
         for forgotten <- env.repository.forget(userAgentId1, userId1)
         yield assertTrue(!forgotten)
       },
-    )
+    ) ++ fenceTests(env)
+
+  /** Forgetting a device ends the refresh tokens of its sessions, which travel with the user: behind the departure of the user (versolauth/versola#1051).
+    * Remembering a device (`create`, `touch`) writes a row that does not travel, and is not. */
+  private def fenceTests(env: UserAgentRepositorySpec.Env): List[Spec[Any, Any]] =
+    val arrange =
+      env.repository.create(userAgentId1, data1, ttl) *>
+        env.sessions.create(sessionMac1, session(userId1, userAgentId1, "public-1"), ttl, None, None) *>
+        Clock.instant.flatMap(now =>
+          env.sessions.createRefreshToken(tokenMac1, None, refreshToken(userId1, sessionMac1, "public-1", now, "family-1"), None),
+        )
+    val state = env.repository.findByUserId(userId1).zip(env.sessions.findToken(tokenMac1)).zip(env.sessions.findSession(sessionMac1))
+    FencedWrites.cases("forget", env.departures, userId1)(arrange, env.repository.forget(userAgentId1, userId1), state)
 
 object UserAgentRepositorySpec:
-  case class Env(repository: UserAgentRepository, sessions: SessionRepository)
+  case class Env(repository: UserAgentRepository, sessions: SessionRepository, departures: DepartureFixtures)

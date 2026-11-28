@@ -102,7 +102,12 @@ object UserController extends Controller:
   /** One read by user id, before the user's rows are read or changed. The reports of the audit log do not ask: the log stays in the
     * cell the user left, and is read from there. */
   private def present(userId: UserId): ZIO[UserDepartures, Throwable, Unit] =
-    ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)).mapError:
+    away(ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)))
+
+  /** A write the repository refused because the user's move began after [[present]] was asked (versolauth/versola#1051): answered as `present`
+    * answers it, `409` with the same code. */
+  private def away[R, A](effect: ZIO[R, Throwable | DepartureRefusal, A]): ZIO[R, Throwable, A] =
+    effect.mapError:
       case refusal: DepartureRefusal => UserAway(refusal)
       case failure: Throwable => failure
 
@@ -116,7 +121,7 @@ object UserController extends Controller:
         // The identifiers are what takes an account over: what changed is what the account held before the write and holds after it,
         // which also covers a write that central's version ordering ignored. Names only, never the values.
         before <- repo.find(body.id)
-        _ <- repo.upsert(body.id, body.version, body.email, body.phone, body.login)
+        _ <- away(repo.upsert(body.id, body.version, body.email, body.phone, body.login))
         after <- repo.find(body.id)
         changed = List(
           "email" -> (before.flatMap(_.email) != after.flatMap(_.email)),
@@ -142,7 +147,7 @@ object UserController extends Controller:
           case None => Observability.setError("user_not_found").as(Response.status(Status.NotFound))
           case Some(previous) =>
             for
-              _ <- repo.patch(id = body.id, version = body.version, email = body.email, phone = body.phone, login = body.login)
+              _ <- away(repo.patch(id = body.id, version = body.version, email = body.email, phone = body.phone, login = body.login))
               after <- repo.find(body.id)
               changed = List(
                 "email" -> (previous.email != after.flatMap(_.email)),
@@ -167,8 +172,8 @@ object UserController extends Controller:
         id <- request.url.queryZIO[UserId]("id")
         _ <- present(id)
         _ <- Observability.setUserId(id.toString)
-        _ <- logoutService.invalidateAllSessions(id, RevocationCause.UserDeleted)
-        _ <- repo.delete(id)
+        _ <- away(logoutService.invalidateAllSessions(id, RevocationCause.UserDeleted))
+        _ <- away(repo.delete(id))
         _ <- audited(AuthAuditKinds.AccountDeleted, id, AuthAuditDetails.Account(via = "admin", detail = None), asService)
       yield Response.status(Status.NoContent)
     }
@@ -181,7 +186,7 @@ object UserController extends Controller:
         body <- request.body.asJsonFromCodec[PatchUserClaimsPayload]
         _ <- present(body.id)
         _ <- actedBy(body.actorId)
-        _ <- repo.patchClaims(body.id, body.claims)
+        _ <- away(repo.patchClaims(body.id, body.claims))
         _ <- audited(AuthAuditKinds.AccountClaimsUpdated, body.id, AuthAuditDetails.ClaimsUpdated(body.claims.fields.map(_._1).toList.sorted))
       yield Response.status(Status.NoContent)
     }
@@ -197,7 +202,7 @@ object UserController extends Controller:
         // transaction that removes it. Adding one revokes nothing, and the refresh token is not touched either, which is
         // how the user gets a token with the roles they hold now.
         terms <- ZIO.serviceWithZIO[OAuthConfigurationService](_.accessTokenTtls).map(RevocationTerms.widest(RevocationCause.RolesChanged, _))
-        _ <- repo.updateRoles(body.userId, body.tenantId, body.add, body.remove, terms)
+        _ <- away(repo.updateRoles(body.userId, body.tenantId, body.add, body.remove, terms))
         _ <- audited(
           AuthAuditKinds.AccountRolesUpdated,
           body.userId,
@@ -348,7 +353,7 @@ object UserController extends Controller:
         actorId <- request.queryZIO[Option[UserId]]("actorId")
         _ <- actedBy(actorId)
         _ <- Observability.setUserId(userId.toString)
-        forgotten <- logoutService.forgetUserAgent(userId, userAgentId)
+        forgotten <- away(logoutService.forgetUserAgent(userId, userAgentId))
         response <-
           if forgotten then ZIO.succeed(Response.status(Status.NoContent))
           else Observability.setError("user_agent_not_found").as(Response.status(Status.NotFound))
@@ -371,13 +376,13 @@ object UserController extends Controller:
         // Why one session ends: an administrator's action, unless central says a sign-in in another cell replaced it.
         superseded = request.url.queryParams.getAll("cause").headOption.contains(RevocationCause.Superseded.code)
         response <- sessionId match
-          case None => logoutService.invalidateAllSessions(userId, RevocationCause.AdminRevoked).as(Response.status(Status.NoContent))
+          case None => away(logoutService.invalidateAllSessions(userId, RevocationCause.AdminRevoked)).as(Response.status(Status.NoContent))
           case Some(publicId) =>
-            logoutService.invalidateSession(
+            away(logoutService.invalidateSession(
               publicId,
               userId,
               if superseded then RevocationCause.Superseded else RevocationCause.AdminRevoked,
-            ).flatMap:
+            )).flatMap:
               case true => ZIO.succeed(Response.status(Status.NoContent))
               case false => Observability.setError("session_not_found").as(Response.status(Status.NotFound))
       yield response
@@ -398,7 +403,7 @@ object UserController extends Controller:
         _ <- actedBy(actorId)
         _ <- Observability.setUserId(userId.toString)
         _ <- Observability.setClientId(clientId)
-        families <- sessionService.revokeRefreshTokensByUserAndClient(userId, clientId)
+        families <- away(sessionService.revokeRefreshTokensByUserAndClient(userId, clientId))
         revoked = families.size
         client <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(clientId))
         now <- Clock.instant
@@ -476,7 +481,7 @@ object UserController extends Controller:
         repo <- ZIO.service[PasskeyRepository]
         body <- request.body.asJsonFromCodec[RenamePasskeyPayload]
         _ <- present(body.userId)
-        _ <- repo.rename(body.credentialId, body.userId, body.name)
+        _ <- away(repo.rename(body.credentialId, body.userId, body.name))
       yield Response.status(Status.NoContent)
     }
 
@@ -490,7 +495,7 @@ object UserController extends Controller:
         credentialId <- request.queryZIO[CredentialId]("credentialId")
         actorId <- request.queryZIO[Option[UserId]]("actorId")
         _ <- actedBy(actorId)
-        _ <- repo.deleteByUser(credentialId, userId)
+        _ <- away(repo.deleteByUser(credentialId, userId))
         _ <- audited(
           AuthAuditKinds.AccountPasskeyRemoved,
           userId,
@@ -514,7 +519,7 @@ object UserController extends Controller:
             for
               // A reset ends every session of the user with the temporary password (see `PasswordService.resetPassword`);
               // the relying parties of those sessions are told afterwards, best effort, as after any logout.
-              reset <- passwordService.resetPassword(body.userId, body.expiresInSeconds, body.channel)
+              reset <- away(passwordService.resetPassword(body.userId, body.expiresInSeconds, body.channel))
               _ <- ZIO.serviceWithZIO[LogoutService](_.announceEnded(reset.endedSessions, RevocationCause.PasswordChanged))
               _ <- audited(
                 AuthAuditKinds.AccountPasswordReset,
@@ -540,6 +545,7 @@ object UserController extends Controller:
         _ <- passwordService.setPassword(body.userId, Password(body.password), PasswordChangeEffect.RefuseEarlierTokens(terms))
           .mapError:
             case PasswordReuseError(n) => RuntimeException(s"Password reuse: must differ from last $n passwords")
+            case refusal: DepartureRefusal => UserAway(refusal)
             case t: Throwable => t
         _ <- audited(AuthAuditKinds.AccountPasswordSet, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
       yield Response.status(Status.NoContent)

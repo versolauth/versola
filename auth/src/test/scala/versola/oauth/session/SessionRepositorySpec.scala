@@ -14,6 +14,7 @@ import versola.oauth.session.model.{
   UserAgentId,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, FencedWrites}
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
@@ -731,7 +732,66 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId2)))
       },
+    ) ++ fenceTests(env)
+
+  /** What ends or makes a session, and the tokens and revocations that go with it, is behind the departure of the user (versolauth/versola#1051). */
+  private def fenceTests(env: SessionRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    val live = repo.create(sessionId1, session1, ttl, None, None)
+    val token = Clock.instant.flatMap(now =>
+      repo.createRefreshToken(
+        atomicTokenId,
+        None,
+        RefreshTokenRecord(
+          familyId = familyId1,
+          sessionId = sessionId1,
+          publicSessionId = publicId1,
+          userId = userId1,
+          clientId = clientId1,
+          audience = List.empty,
+          authorizationDetails = None,
+          scope = Set(ScopeToken("read")),
+          issuedAt = now,
+          expiresAt = now.plusSeconds(30.days.toSeconds),
+          requestedClaims = None,
+          uiLocales = None,
+          nonce = None,
+          amr = Set(AuthMethodRef.pwd),
+          authTime = now,
+          acr = None,
+          cnf = None,
+        ),
+        None,
+      ),
     )
+    val liveWithToken = live *> token
+    def state = repo.findSession(sessionId1).zip(repo.findToken(atomicTokenId)).zip(recorded(env))
+    def cases(label: String)(write: IO[Any, Any], snapshot: Task[Any] = state, arrange: IO[Any, Any] = liveWithToken) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
+    cases("create")(live, snapshot = repo.findSession(sessionId1), arrange = ZIO.unit) ++
+      cases("create that expires the prior session and its tokens")(
+        repo.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+      ) ++
+      cases("create that carries the prior session's tokens over")(
+        repo.create(
+          sessionId2,
+          session1.copy(publicId = publicId3),
+          ttl,
+          None,
+          Some(PriorSession.MigrateTokens(sessionId1, Set.empty, Instant.EPOCH, None)),
+        ),
+        snapshot = repo.findToken(atomicTokenId).map(_.map(record => (record.sessionId: Array[Byte]).toSeq)),
+      ) ++
+      // Another user signing in on the device ends the previous user's session and their tokens: the previous user's departure counts, not only the new one's
+      FencedWrites.cases("create for another user that expires the prior session of a user who is leaving or gone", env.departures, userId1)(
+        liveWithToken,
+        repo.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+        state,
+      ) ++
+      cases("invalidateByUserId")(repo.invalidateByUserId(userId1, terms)) ++
+      cases("invalidate")(repo.invalidate(sessionId1, terms)) ++
+      cases("invalidateByPublicId")(repo.invalidateByPublicId(publicId1, terms)) ++
+      cases("invalidateByPublicIdForUser")(repo.invalidateByPublicIdForUser(publicId1, userId1, terms))
 
 object SessionRepositorySpec:
   case class Env(
@@ -739,4 +799,5 @@ object SessionRepositorySpec:
       revocations: RevocationRepository,
       // The user a stored revocation names, which no method of the trait returns: the storage's runner reads it.
       revocationUser: RevocationKey => Task[Option[UserId]],
+      departures: DepartureFixtures,
   )

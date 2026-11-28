@@ -17,9 +17,12 @@ import versola.oauth.session.model.{
   UserDevice,
 }
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.{CoreConfig, MAC, Secret, SecurityService}
-import zio.{Duration, Task, UIO, ZLayer}
+import zio.{Duration, IO, Task, UIO, ZLayer}
 
+/** What ends a session or a refresh token fails with [[DepartureRefusal]] when the user is leaving this cell or has left it
+  * ([[SessionRepository]] checks inside its transaction); the caller answers it as its endpoint answers a user that is not served here. */
 trait SessionService:
   def find(rawId: SessionId): Task[Option[SessionInfo]]
 
@@ -35,10 +38,10 @@ trait SessionService:
    *  issued under them, in the same transaction, with `cause` as the reason (see
    *  [[versola.util.revocation.Revocation]]): ending a session is what makes the tokens issued
    *  under it unacceptable, and the two must not come apart. */
-  def invalidate(id: Either[PublicSessionId, SessionId], cause: RevocationCause): Task[Option[SessionInfo]]
+  def invalidate(id: Either[PublicSessionId, SessionId], cause: RevocationCause): IO[Throwable | DepartureRefusal, Option[SessionInfo]]
 
   /** Invalidates a public session id only when it belongs to the supplied user. */
-  def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): Task[Boolean]
+  def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean]
 
   /** Registers a relying party as logged-in on this session, so it can be notified on
    *  front/back-channel logout. Idempotent: a no-op if the client is already registered. */
@@ -56,12 +59,12 @@ trait SessionService:
 
   /** Forgets one of the user's user agents together with its sessions and their refresh tokens
    *  (see [[UserAgentRepository.forget]]). `false` when it is not this user's. */
-  def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): Task[Boolean]
+  def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): IO[Throwable | DepartureRefusal, Boolean]
 
   /** Invalidates every active session of a user (admin-panel force-logout), returning
    *  each session's record so callers (e.g. [[versola.oauth.logout.LogoutService]]) can
    *  fan out back-channel logout to its participating clients without a separate lookup. */
-  def invalidateAllByUser(userId: UserId, cause: RevocationCause): Task[List[SessionRecord]]
+  def invalidateAllByUser(userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, List[SessionRecord]]
 
   /** Every currently-live refresh token issued to a user, for admin-panel display. Not
    *  derived from [[listByUser]]'s sessions: a refresh token's expiry is fixed at issuance
@@ -73,7 +76,7 @@ trait SessionService:
    *  refresh token the client was issued for them expires now, and so do the access tokens those
    *  grants issued (`fam:` is recorded with them). The user's sessions stay. Returns the families
    *  ended. */
-  def revokeRefreshTokensByUserAndClient(userId: UserId, clientId: ClientId): Task[List[RefreshTokenFamilyId]]
+  def revokeRefreshTokensByUserAndClient(userId: UserId, clientId: ClientId): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]]
 
 object SessionService:
   def live = ZLayer.fromFunction(Impl(_, _, _, _, _))
@@ -154,10 +157,10 @@ object SessionService:
         // Signed-in devices lead, newest session first; the signed-out ones follow, most recently remembered first.
         signedIn ++ signedOut
 
-    override def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): Task[Boolean] =
+    override def forgetUserAgent(userId: UserId, userAgentId: UserAgentId): IO[Throwable | DepartureRefusal, Boolean] =
       userAgentRepository.forget(userAgentId, userId)
 
-    override def invalidate(id: Either[PublicSessionId, SessionId], cause: RevocationCause): Task[Option[SessionInfo]] =
+    override def invalidate(id: Either[PublicSessionId, SessionId], cause: RevocationCause): IO[Throwable | DepartureRefusal, Option[SessionInfo]] =
       sessionTerms(cause).flatMap: terms =>
         id match
           case Left(publicId) =>
@@ -168,16 +171,19 @@ object SessionService:
               record <- repository.invalidate(mac, terms)
             yield record.map(SessionInfo(mac, _))
 
-    override def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): Task[Boolean] =
+    override def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean] =
       sessionTerms(cause).flatMap(repository.invalidateByPublicIdForUser(publicId, userId, _))
 
-    override def invalidateAllByUser(userId: UserId, cause: RevocationCause): Task[List[SessionRecord]] =
+    override def invalidateAllByUser(userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
       sessionTerms(cause).flatMap(repository.invalidateByUserId(userId, _))
 
     override def listRefreshTokensByUser(userId: UserId): Task[List[RefreshTokenRecord]] =
       repository.findRefreshTokensByUserId(userId)
 
-    override def revokeRefreshTokensByUserAndClient(userId: UserId, clientId: ClientId): Task[List[RefreshTokenFamilyId]] =
+    override def revokeRefreshTokensByUserAndClient(
+        userId: UserId,
+        clientId: ClientId,
+    ): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]] =
       for
         client <- configuration.find(clientId)
         ttls <- configuration.accessTokenTtls
