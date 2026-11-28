@@ -1,33 +1,35 @@
 package versola.antifraud
 
 import versola.oauth.client.CentralSyncTokenService
-import versola.util.CoreConfig
+import versola.util.{CoreConfig, ListDigest}
 import zio.*
 import zio.http.{Request, Response}
 import zio.json.JsonCodec
-import zio.metrics.Metric
+import zio.metrics.{Metric, MetricLabel}
 import zio.schema.codec.JsonCodec.zioJsonBinaryCodec
 
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
-/** What central has of the antifraud policy: the settings with their version (none at version 0) and the version of the
-  * lists. */
-case class PolicyState(settingsVersion: Long, settings: Option[Tuning], listsVersion: Long) derives JsonCodec
+/** What central has of the antifraud policy: the settings with their version (none at version 0), the version of the lists and
+  * the digest of them at that version ([[ListDigest]]). An answer without one does not decode, and the round fails like any bad answer. */
+case class PolicyState(settingsVersion: Long, settings: Option[Tuning], listsVersion: Long, listsDigest: String) derives JsonCodec
 
 /** Central's lists at `version`: with `full`, every entry that has not expired; otherwise what changed since the version that
   * was asked for, the entries that are stored and not expired as they are now and the ids of those that are not stored any
-  * more. */
-case class PolicyLists(version: Long, full: Boolean, entries: List[PolicyListEntry], removed: List[UUID]) derives JsonCodec
+  * more. `digest` is the digest of the whole list as the copy holds it after the answer is applied. */
+case class PolicyLists(version: Long, full: Boolean, entries: List[PolicyListEntry], removed: List[UUID], digest: String)
+  derives JsonCodec
 
 /** Where the policy is read from: central's API, with the sync token. */
 trait AntifraudPolicySource:
   def state: Task[PolicyState]
 
   /** The lists: what changed since `since`, the version of the copy, or the whole of them for `None` (and wherever central
-    * cannot say what changed, which it says by answering `full`). */
-  def lists(since: Option[Long]): Task[PolicyLists]
+    * cannot say what changed, which it says by answering `full`: when the copy is ahead of central, or when it is at central's
+    * version with a `digest` that is not central's). `digest` is the digest of the copy at `since`. */
+  def lists(since: Option[Long], digest: Option[String]): Task[PolicyLists]
 
 object AntifraudPolicySource:
   val live: URLayer[CoreConfig & CentralSyncTokenService, AntifraudPolicySource] =
@@ -48,8 +50,9 @@ object AntifraudPolicySource:
     // Not through the configuration snapshot: a delta is an answer to a question about the copy's version, and a recorded one
     // replayed to a cell that is at another version would be applied to the wrong copy. What a cell starts from when central
     // is unreachable is its own `af_list_entry`.
-    override def lists(since: Option[Long]): Task[PolicyLists] =
-      val url = since.fold(ListsUrl)(version => ListsUrl.addQueryParam("since", version.toString))
+    override def lists(since: Option[Long], digest: Option[String]): Task[PolicyLists] =
+      val sinceUrl = since.fold(ListsUrl)(version => ListsUrl.addQueryParam("since", version.toString))
+      val url = digest.filter(_ => since.isDefined).fold(sinceUrl)(sinceUrl.addQueryParam("digest", _))
       read[PolicyLists](Request.get(url), central.liveRequest)
 
 /** Keeps this cell's copy of the antifraud policy what central has (versolauth/versola#547).
@@ -105,6 +108,30 @@ object AntifraudPolicySync:
     /** Whether the last round failed: a central that is down is said once, not every few seconds. */
     private val failing = AtomicBoolean(false)
 
+    /** The digest of the copy and what it was computed for: the version and the time of the last whole copy, which together say the
+      * copy has not changed, and the first moment an entry of it expires. Nothing is hashed on a poll that changes nothing. */
+    private val digested = AtomicReference(Option.empty[Digested])
+
+    /** The state of central a whole copy was taken for that did not make the digests equal: central's `(version, digest)`. An entry
+      * that expires between the two computations makes them differ for a moment, and a whole copy does not cure it, so one is not
+      * asked again for the same state of central. */
+    private val unreconciled = AtomicReference(Option.empty[(Long, String)])
+
+    private def digestOfCopy(copy: AntifraudListRepository.Copy, now: Instant): Task[String] =
+      val key = (copy.version, copy.fullAt)
+      digested.get match
+        case Some(kept) if kept.key == key && kept.validUntil.forall(now.isBefore) => ZIO.succeed(kept.digest)
+        case _ =>
+          lists.digestEntries(now).map: entries =>
+            val digest = ListDigest.of(entries)
+            digested.set(Some(Digested(key, digest, ListDigest.validUntil(entries, now))))
+            digest
+
+    /** A difference between this cell's lists and central's that the version did not show; counted, and said once. */
+    private def mismatch(reason: String, version: Long): UIO[Unit] =
+      mismatchTotal.tagged(MetricLabel("reason", reason)).increment *>
+        ZIO.logWarning(s"the antifraud lists of this cell differ from central's at version $version ($reason); they are copied whole")
+
     override val sync: UIO[Unit] =
       (for
         state <- source.state
@@ -117,18 +144,22 @@ object AntifraudPolicySync:
         // A whole copy is taken now and then whatever central has changed, so that a copy that drifted for any reason is
         // repaired; one that was never taken (a new cell, or the first round after this was added) is due.
         wholeDue = copy.fullAt.forall(at => !at.plusSeconds(FullCopyInterval.toSeconds).isAfter(now))
-        _ <- ZIO.when(copy.version != state.listsVersion || wholeDue):
+        // The digest of this copy: a copy at the version central has, with other entries in it, is a copy of
+        // a history central does not have any more (central was restored from a backup).
+        mine <- digestOfCopy(copy, now)
+        differs = state.listsDigest != mine
+        sameVersion = copy.version == state.listsVersion
+        settled = unreconciled.get.contains((state.listsVersion, state.listsDigest))
+        askedForDigest = differs && sameVersion && !settled
+        _ <- mismatch("same_version", state.listsVersion).when(askedForDigest)
+        _ <- mismatch("cell_ahead", state.listsVersion).when(copy.version > state.listsVersion)
+        _ <- ZIO.when(copy.version != state.listsVersion || wholeDue || askedForDigest):
           // Central answers a delta for a version it still has the changes after, and the whole list for any other.
-          source.lists(Option.unless(wholeDue)(copy.version)).flatMap: read =>
-            if read.full then
-              // The version the entries are stored under is the one they were read at, which may be past the one that was seen.
-              lists.replaceAll(
-                entries = read.entries,
-                version = read.version,
-                at = now,
-                notBefore = now.minusSeconds(FullCopyInterval.toSeconds),
-              )
-            else lists.applyChanges(entries = read.entries, removed = read.removed, from = copy.version, to = read.version)
+          source.lists(Option.unless(wholeDue)(copy.version), Option.unless(wholeDue)(mine)).flatMap: read =>
+            if read.full then wholeCopy(read, now, forced = askedForDigest, central = state)
+            else
+              lists.applyChanges(entries = read.entries, removed = read.removed, from = copy.version, to = read.version) *>
+                afterDelta(read, now, state)
         _ <- synced(now)
         _ <- ZIO.logInfo("the antifraud policy is copied from central again").when(failing.getAndSet(false))
       yield ()).catchAllCause: cause =>
@@ -137,6 +168,39 @@ object AntifraudPolicySync:
             .logWarningCause("could not copy the antifraud policy from central; this cell goes on with the copy it has", cause)
             .unless(failing.getAndSet(true))
             .unit
+
+    /** Stores a whole copy. A copy that was asked for because of the digest is written whatever the time of the last whole copy, which
+      * at the version central has would otherwise be left as it is; and its digest is compared with central's once more. */
+    private def wholeCopy(read: PolicyLists, now: Instant, forced: Boolean, central: PolicyState): Task[Unit] =
+      // The version the entries are stored under is the one they were read at, which may be past the one that was seen.
+      lists.replaceAll(
+        entries = read.entries,
+        version = read.version,
+        at = now,
+        notBefore = if forced then now else now.minusSeconds(FullCopyInterval.toSeconds),
+      ) *> verify(read, now).flatMap:
+        case Some(false) =>
+          mismatch("full_result", read.version) *> ZIO.succeed(unreconciled.set(Some((central.listsVersion, central.listsDigest))))
+        case _ => ZIO.succeed(unreconciled.set(None))
+
+    /** A delta that leaves the copy with other entries than central says it has: the whole list is asked for at once. */
+    private def afterDelta(read: PolicyLists, now: Instant, central: PolicyState): Task[Unit] =
+      verify(read, now).flatMap:
+        case Some(false) =>
+          mismatch("delta_result", read.version) *>
+            source.lists(None, None).flatMap(whole => wholeCopy(whole, now, forced = true, central = central))
+        case _ => ZIO.unit
+
+    /** Whether the copy, as it is after `read` was applied, has the digest central said the list has then; none when there is nothing
+      * to compare (the copy is at another version, another instance having applied a later change). */
+    private def verify(read: PolicyLists, now: Instant): Task[Option[Boolean]] =
+      lists.copied.flatMap: after =>
+        if after.version != read.version then ZIO.none
+        else digestOfCopy(after, now).map(own => Some(own == read.digest))
+
+  private case class Digested(key: (Long, Option[Instant]), digest: String, validUntil: Option[Instant])
+
+  private val mismatchTotal = Metric.counter("antifraud_list_digest_mismatch_total")
 
   private val syncFailedTotal = Metric.counter("antifraud_policy_sync_failed_total")
   private val syncedGauge = Metric.gauge("antifraud_policy_synced_timestamp_seconds")

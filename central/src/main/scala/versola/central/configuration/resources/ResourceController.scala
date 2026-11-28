@@ -15,7 +15,7 @@ import versola.central.configuration.{
   RotateResourceSecretResponse,
   UpdateResourceRequest,
 }
-import versola.central.{CentralConfig, SecretTransport, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, SecretTransport, authorizeAuth, authorizeBasic}
 import versola.util.http.Observability
 import versola.util.{Base64Url, SecurityService}
 import zio.http.{Method, Request, Response, Status, handler}
@@ -145,7 +145,7 @@ object ResourceController extends AuditedController:
     (Method.GET / "configuration" / "resources" / "registry").audited(Audit.Internal) -> handler { (request: Request) =>
       for
         service <- ZIO.service[ResourceService]
-        caller <- authorizeInternal(request)
+        caller <- authorizeAuth(request)
         edgeId = caller.edgeId
         resources <- service.getResourcesForSync(edgeId)
         entries = resources.map(toResourceRegistryEntry)

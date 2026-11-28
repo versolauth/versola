@@ -8,6 +8,7 @@ import versola.central.antifraud.{
   AntifraudCountersController,
   AntifraudCountersService,
   AntifraudListController,
+  AntifraudListDigests,
   AntifraudListRepository,
   AntifraudListService,
   AntifraudPolicyController,
@@ -422,6 +423,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       DirectoryKey.live >++>
       UserService.live >++>
       UserMoveService.live >++>
+      AntifraudListDigests.live >++>
       AntifraudListService.live >++>
       AntifraudSettingsService.live >++>
       AntifraudCountersService.live >++>

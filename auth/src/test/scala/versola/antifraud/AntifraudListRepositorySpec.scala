@@ -2,7 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.{ClientId, TenantId}
-import versola.util.DatabaseSpecBase
+import versola.util.{DatabaseSpecBase, ListDigestEntry}
 import zio.*
 import zio.test.*
 
@@ -126,6 +126,36 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
         yield assertTrue(
           active.map(_.id).toSet == Set(forever.id, later.id),
           active.find(_.id == later.id).flatMap(_.expiresAt).contains(at.plusSeconds(10)),
+        )
+      },
+      test("the entries of the digest are what has not expired, with every field the digest holds and the kinds this version does not know") {
+        val forever = entry(value = "forever", tenantId = Some("tenant-a"), shadow = true)
+        val later = entry(value = "later", expiresAt = Some(at.plusSeconds(10)))
+        val unknown = entry(listType = "quarantine", valueType = "mood", value = "x")
+        for
+          _ <- replace(
+            List(forever, later, unknown, entry(value = "gone", expiresAt = Some(at)), entry(value = "past", expiresAt = Some(at.minusSeconds(10)))),
+            1,
+          )
+          found <- repository.digestEntries(at)
+          same <- ZIO.succeed(found.map(_.id).toSet)
+          asDigest = (e: PolicyListEntry) =>
+            ListDigestEntry(
+              id = e.id,
+              listType = e.listType,
+              valueType = e.valueType,
+              value = e.value,
+              tenantId = e.tenantId,
+              expiresAt = e.expiresAt,
+              reason = e.reason,
+              source = e.source,
+              shadow = e.shadow,
+            )
+          afterwards <- repository.digestEntries(at.plusSeconds(10))
+        yield assertTrue(
+          same == Set(forever.id, later.id, unknown.id),
+          found.sortBy(_.id.toString) == List(forever, later, unknown).map(asDigest).sortBy(_.id.toString),
+          afterwards.map(_.id).toSet == Set(forever.id, unknown.id),
         )
       },
       test("an entry of a kind this version does not know is stored, and skipped when the cache loads") {

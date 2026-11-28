@@ -128,6 +128,23 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(response.status == expectedStatus) && verifyResult
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
+  /** A route that reaches the user's cell answers `409` with the writes' own text when the service says the user is moving, and
+    * nothing is answered of what the cell holds. */
+  private def movingCase(
+      route: String,
+      request: Request,
+      setup: Stub[UserService] => UIO[Unit],
+      called: Stub[UserService] => Int,
+  ) =
+    controllerTestCase(
+      description = s"$route answers 409 user_moving while the user is leaving its cell",
+      request = request,
+      expectedStatus = Status.Conflict,
+      setup = setup,
+      verify = (response, service) =>
+        response.body.asString.map(body => assertTrue(body.contains("being moved to another cell"), called(service) == 1)),
+    )
+
   def spec = suite("UserController")(
     controllerTestCase(
       description = "create user returns generated id",
@@ -693,6 +710,86 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "find users with no query parameter returns 400 Bad Request",
       request = Request(method = Method.GET, url = URL.empty / "users"),
       expectedStatus = Status.BadRequest,
+    ),
+    // a read, or a call to the cell, of a user the cell says is leaving it (versolauth/versola#1051): 409 `user_moving`, as the writes answer
+    movingCase(
+      "get user roles",
+      Request(method = Method.GET, url = (URL.empty / "users" / "roles").addQueryParam("id", userId.toString).addQueryParam("tenantId", "default")),
+      service => service.getRoles.failsWith(UserMoving),
+      service => service.getRoles.calls.size,
+    ),
+    movingCase(
+      "get user sessions",
+      Request(method = Method.GET, url = (URL.empty / "users" / "sessions").addQueryParam("id", userId.toString)),
+      service => service.getSessions.failsWith(UserMoving),
+      service => service.getSessions.calls.size,
+    ),
+    movingCase(
+      "get user devices",
+      Request(method = Method.GET, url = (URL.empty / "users" / "user-agents").addQueryParam("id", userId.toString)),
+      service => service.getDevices.failsWith(UserMoving),
+      service => service.getDevices.calls.size,
+    ),
+    movingCase(
+      "get user refresh tokens",
+      Request(method = Method.GET, url = (URL.empty / "users" / "refresh-tokens").addQueryParam("id", userId.toString)),
+      service => service.getRefreshTokens.failsWith(UserMoving),
+      service => service.getRefreshTokens.calls.size,
+    ),
+    movingCase(
+      "list passkeys",
+      Request(method = Method.GET, url = (URL.empty / "users" / "passkeys").addQueryParam("id", userId.toString)),
+      service => service.listPasskeys.failsWith(UserMoving),
+      service => service.listPasskeys.calls.size,
+    ),
+    movingCase(
+      "forget a device",
+      Request(
+        method = Method.DELETE,
+        url = (URL.empty / "users" / "user-agents").addQueryParam("id", userId.toString).addQueryParam("userAgentId", "ua-1"),
+      ),
+      service => service.forgetUserAgent.failsWith(UserMoving),
+      service => service.forgetUserAgent.calls.size,
+    ),
+    movingCase(
+      "invalidate every session",
+      Request(method = Method.DELETE, url = (URL.empty / "users" / "sessions").addQueryParam("userId", userId.toString)),
+      service => service.invalidateSession.failsWith(UserMoving),
+      service => service.invalidateSession.calls.size,
+    ),
+    movingCase(
+      "invalidate one session",
+      Request(
+        method = Method.DELETE,
+        url = (URL.empty / "users" / "sessions").addQueryParam("id", userId.toString).addQueryParam("sessionId", "c2lk"),
+      ),
+      service => service.endSession.failsWith(UserMoving),
+      service => service.endSession.calls.size,
+    ),
+    movingCase(
+      "reset limits",
+      Request(
+        method = Method.POST,
+        url = URL.empty / "users" / "limits" / "reset",
+        body = Body.fromString(s"""{"userId":"$userId","tenantId":"default"}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      service => service.resetLimits.failsWith(UserMoving),
+      service => service.resetLimits.calls.size,
+    ),
+    controllerTestCase(
+      description = "get user refresh tokens returns the user's tokens",
+      request = Request(method = Method.GET, url = (URL.empty / "users" / "refresh-tokens").addQueryParam("id", userId.toString)),
+      expectedStatus = Status.Ok,
+      setup = service => service.getRefreshTokens.succeedsWith(Nil),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.getRefreshTokens.calls == List(userId))),
+    ),
+    // not a failure of the cell: any other failure is still a 500, not a 409
+    controllerTestCase(
+      description = "a read that fails for another reason is still a failure, not user_moving",
+      request =
+        Request(method = Method.GET, url = (URL.empty / "users" / "roles").addQueryParam("id", userId.toString).addQueryParam("tenantId", "default")),
+      expectedStatus = Status.InternalServerError,
+      setup = service => service.getRoles.failsWith(RuntimeException("down")),
     ),
     controllerTestCase(
       description = "get user roles returns the user's roles",

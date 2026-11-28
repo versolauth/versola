@@ -3,6 +3,7 @@ package versola.oauth.session
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.oauth.revocation.PostgresAuthRevocationRepository
+import versola.user.model.UserId
 import versola.util.postgres.PostgresSpec
 import zio.*
 import zio.test.*
@@ -15,7 +16,14 @@ object PostgresSessionRepositorySpec extends PostgresSpec, SessionRepositorySpec
     ZLayer:
       for
         xa <- ZIO.service[TransactorZIO]
-      yield SessionRepositorySpec.Env(PostgresSessionRepository(xa), PostgresAuthRevocationRepository(xa))
+      yield SessionRepositorySpec.Env(
+        PostgresSessionRepository(xa),
+        PostgresAuthRevocationRepository(xa),
+        key =>
+          xa.connect(
+            sql"SELECT user_id FROM auth_revocations WHERE revoked_key = ${key.encoded}".query[Option[UUID]].run().headOption.flatten.map(UserId(_)),
+          ),
+      )
 
   override def beforeEach(env: SessionRepositorySpec.Env) =
     for

@@ -4,7 +4,7 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.topology.CellRegistry
-import versola.central.{CentralConfig, authorizeAuth, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import versola.util.JWT
 import versola.util.http.{Observability, Unauthorized}
 import zio.http.{Method, Request, Response, Status, handler}
@@ -121,7 +121,7 @@ object JwksController extends AuditedController:
   val getJwksSyncEndpoint =
     (Method.GET / "configuration" / "jwks" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[JwksService]
         jwks <- service.getRaw
       yield Response.json(jwks.toJson)

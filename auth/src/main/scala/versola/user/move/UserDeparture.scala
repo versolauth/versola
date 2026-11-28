@@ -49,5 +49,9 @@ enum ArrivalState(val value: String):
   /** Central flipped the directory: the user is this cell's. */
   case Kept extends ArrivalState("kept")
 
+  /** The move was abandoned and the rows it brought are gone. The row stays, so that the envelope of that move, which is valid for
+    * a few minutes, is not taken again. */
+  case Discarded extends ArrivalState("discarded")
+
 object ArrivalState:
   def parse(value: String): Option[ArrivalState] = values.find(_.value == value)

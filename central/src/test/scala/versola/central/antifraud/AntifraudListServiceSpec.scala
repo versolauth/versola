@@ -2,7 +2,7 @@ package versola.central.antifraud
 
 import versola.central.configuration.tenants.TenantId
 import versola.central.users.{AuthClient, UserId}
-import versola.util.{PageLimit, PageOffset, UnitSpecBase}
+import versola.util.{ListDigest, PageLimit, PageOffset, UnitSpecBase}
 import zio.*
 import zio.test.*
 
@@ -78,7 +78,8 @@ object AntifraudListServiceSpec extends UnitSpecBase:
   class Env:
     val repository = stub[AntifraudListRepository]
     val auth = stub[AuthClient]
-    val service = AntifraudListService.Impl(repository, auth)
+    val digests = stub[AntifraudListDigests]
+    val service = AntifraudListService.Impl(repository, digests, auth)
 
     /** The repository stores what it is given, as it would. */
     def storing = repository.upsert.returnsZIO((entry, _, _) => ZIO.succeed(entry))
@@ -421,17 +422,82 @@ object AntifraudListServiceSpec extends UnitSpecBase:
       },
     ),
     suite("lists")(
-      test("is what the repository holds at the time of the call, for the version asked") {
+      test("is what the repository holds at the time of the call, for the version asked, with the digest central has at that version") {
         val env = Env()
         val whole = PolicyLists(version = 4, full = true, entries = List(record(None)), removed = Nil)
-        val delta = PolicyLists(version = 6, full = false, entries = Nil, removed = List(UUID.randomUUID()))
+        val unchanged = PolicyLists(version = 4, full = false, entries = Nil, removed = Nil)
         for
           _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 4, digest = "digest-4"))
           _ <- env.repository.lists.succeedsWith(whole)
-          everything <- env.service.lists(None)
+          everything <- env.service.lists(None, None)
+          _ <- env.repository.lists.succeedsWith(unchanged)
+          nothing <- env.service.lists(Some(4), Some("digest-4"))
+        yield assertTrue(
+          everything == PolicyListsResponse(4, full = true, entries = whole.entries, removed = Nil, digest = "digest-4"),
+          nothing == PolicyListsResponse(4, full = false, entries = Nil, removed = Nil, digest = "digest-4"),
+          env.repository.lists.calls == List((None, now), (Some(4L), now)),
+          env.repository.active.calls.isEmpty,
+        )
+      },
+      test("a delta carries the digest of the list as the cell holds it after the delta") {
+        val env = Env()
+        val gone = UUID.randomUUID()
+        val delta = PolicyLists(version = 6, full = false, entries = Nil, removed = List(gone))
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 6, digest = "digest-6"))
           _ <- env.repository.lists.succeedsWith(delta)
-          changes <- env.service.lists(Some(4))
-        yield assertTrue(everything == whole, changes == delta, env.repository.lists.calls == List((None, now), (Some(4L), now)))
+          answer <- env.service.lists(Some(4), Some("digest-4"))
+        yield assertTrue(answer == PolicyListsResponse(6, full = false, entries = Nil, removed = List(gone), digest = "digest-6"))
+      },
+      test("a cell at the version central has with another digest is answered the whole list: central's history was replaced") {
+        val env = Env()
+        val entries = List(record(None))
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 4, digest = "digest-4"))
+          _ <- env.repository.active.succeedsWith(PolicyLists(version = 4, full = true, entries = entries, removed = Nil))
+          answer <- env.service.lists(Some(4), Some("another-digest"))
+        yield assertTrue(
+          answer == PolicyListsResponse(4, full = true, entries = entries, removed = Nil, digest = "digest-4"),
+          env.repository.active.calls == List(now),
+          env.repository.lists.calls.isEmpty,
+        )
+      },
+      test("a cell ahead of central is answered the whole list, whatever its digest") {
+        val env = Env()
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 4, digest = "digest-4"))
+          _ <- env.repository.active.succeedsWith(PolicyLists(version = 4, full = true, entries = Nil, removed = Nil))
+          withDigest <- env.service.lists(Some(9), Some("digest-4"))
+          without <- env.service.lists(Some(9), None)
+        yield assertTrue(withDigest.full, without.full, env.repository.lists.calls.isEmpty)
+      },
+      test("a cell that sends no digest is answered by the version alone, as before the digest existed") {
+        val env = Env()
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 4, digest = "digest-4"))
+          _ <- env.repository.lists.succeedsWith(PolicyLists(version = 4, full = false, entries = Nil, removed = Nil))
+          answer <- env.service.lists(Some(4), None)
+        yield assertTrue(!answer.full, env.repository.active.calls.isEmpty)
+      },
+      test("lists that moved on between the digest and the read: a whole copy carries the digest of its own entries, a delta becomes a whole copy") {
+        val env = Env()
+        val entries = List(record(None))
+        val moved = PolicyLists(version = 5, full = true, entries = entries, removed = Nil)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.digests.current.succeedsWith(AntifraudListDigests.Current(version = 4, digest = "digest-4"))
+          _ <- env.repository.lists.succeedsWith(moved)
+          whole <- env.service.lists(None, None)
+          _ <- env.repository.lists.succeedsWith(PolicyLists(version = 5, full = false, entries = Nil, removed = Nil))
+          _ <- env.repository.active.succeedsWith(moved)
+          delta <- env.service.lists(Some(3), Some("digest-3"))
+          expected = ListDigest.of(entries.map(_.toDigestEntry))
+        yield assertTrue(whole.digest == expected, delta.full, delta.version == 5, delta.digest == expected)
       },
     ),
     suite("cleanUp")(

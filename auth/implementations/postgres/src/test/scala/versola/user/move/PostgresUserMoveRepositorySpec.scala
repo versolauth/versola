@@ -3,6 +3,7 @@ package versola.user.move
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.json.JsonBDbCodec
+import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
@@ -65,6 +66,9 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
                         ${textArray(t.audience)}, ${textArray(t.scope)}, ${t.issuedAt}, ${t.expiresAt}, ${t.requestedClaims.map(_.toJson)}::jsonb,
                         ${textArray(t.uiLocales)}, ${t.nonce}, ${t.acr}, ${t.amr.toJson}::jsonb, ${t.authTime}, ${t.cnf.map(_.toJson)}::jsonb,
                         ${jsonbArray(t.authorizationDetails)})""".update.run()
+        document.revocations.foreach: r =>
+          sql"""INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)
+                VALUES (${r.key}, NOW(), ${r.expiresAt}, ${r.issuedBefore}, ${r.cause}, ${r.tenantId}, $userId)""".update.run()
       .unit
 
     override def addSession(userId: UUID): Task[Unit] =
@@ -88,6 +92,16 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
 
     override def revocations: Task[Int] =
       xa.connect(sql"SELECT COUNT(*) FROM auth_revocations".query[Long].run().head.toInt)
+
+    override def seedRevocation(revocation: Revocation, userId: Option[UUID]): Task[Unit] =
+      xa.connect(
+        sql"""INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)
+              VALUES (${revocation.key}, NOW(), ${revocation.expiresAt}, ${revocation.issuedBefore}, ${revocation.cause}, ${revocation.tenantId}, $userId)"""
+          .update.run(),
+      ).unit
+
+    override def revocationUsers: Task[Map[String, Option[UUID]]] =
+      xa.connect(sql"SELECT revoked_key, user_id FROM auth_revocations".query[(String, Option[UUID])].run().toMap)
 
     override def tombstones: Task[List[(Chunk[Byte], String, Instant)]] =
       xa.connect(sql"SELECT id, to_cell, expires_at FROM departed_refresh_tokens ORDER BY id".query[(Chunk[Byte], String, Instant)].run().toList)
@@ -114,7 +128,7 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
     ZLayer:
       for
         xa <- ZIO.service[TransactorZIO]
-      yield Env(PostgresUserMoveRepository(xa), PostgresUserDepartureRepository(xa), PostgresFixtures(xa))
+      yield Env(PostgresUserMoveRepository(xa), PostgresUserDepartureRepository(xa), PostgresAuthRevocationRepository(xa), PostgresFixtures(xa))
 
   override def beforeEach(env: Env) =
     for

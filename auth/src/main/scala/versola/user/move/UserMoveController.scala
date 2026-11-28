@@ -55,7 +55,9 @@ object UserMoveController extends Controller:
         MoveError.EnvelopeOtherUser | MoveError.EnvelopeOtherMove =>
       Status.BadRequest
     case MoveError.UserNotFound => Status.NotFound
-    case MoveError.DepartureExists | MoveError.NotLeaving | MoveError.UserMoved | MoveError.UserExists | MoveError.NoArrival => Status.Conflict
+    case MoveError.DepartureExists | MoveError.NotLeaving | MoveError.UserMoved | MoveError.UserExists | MoveError.NoArrival |
+        MoveError.ArrivalDiscarded =>
+      Status.Conflict
     case MoveError.TooLarge => Status.RequestEntityTooLarge
     case MoveError.NoCellKey => Status.ServiceUnavailable
 

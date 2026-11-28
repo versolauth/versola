@@ -1,6 +1,7 @@
 package versola.oauth.revocation
 
 import versola.oauth.client.model.TenantId
+import versola.user.model.UserId
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationPage, RevocationRepository}
 import zio.Task
 
@@ -18,8 +19,11 @@ trait AuthRevocationRepository extends RevocationRepository:
     *
     * Every replica, including the one writing, learns about it through
     * [[versola.util.revocation.RevocationNotifications]] rather than from the return value.
+    *
+    * @param userId the user the revocation concerns, when there is one: it travels with the user to another cell
+    *               ([[versola.user.move.UserMoveDocument]]). `None` for a token that has no user.
     */
-  def revoke(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId]): Task[Unit]
+  def revoke(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId]): Task[Unit]
 
   /** One page of what the feed serves an edge: the revocations that still matter, after `cursor`, of
     * the given tenants and of no tenant at all (`tenant_id` is `NULL` for a key no tenant owns: a

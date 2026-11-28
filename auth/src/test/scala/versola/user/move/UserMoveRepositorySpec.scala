@@ -1,9 +1,12 @@
 package versola.user.move
 
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.oauth.client.model.TenantId
+import versola.oauth.revocation.AuthRevocationRepository
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{Completed, Written}
+import versola.util.revocation.RevocationCursor
 import versola.util.{Base64, DatabaseSpecBase}
 import zio.json.ast.Json
 import zio.test.*
@@ -31,6 +34,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       roles = document.roles.sortBy(r => (r.tenantId, r.roleId)),
       consents = document.consents.sortBy(_.clientId),
       refreshTokens = document.refreshTokens.sortBy(t => key(t.id)),
+      revocations = document.revocations.sortBy(_.key),
     )
 
   def testCases(env: Env): List[Spec[Env & zio.Scope, Any]] =
@@ -133,11 +137,29 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentTwo)
           document <- env.moves.read(UserId(userOne), moveOne)
         yield assertTrue(
-          document.map(sorted) == Some(sorted(documentOne.copy(refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id)))),
+          document.map(sorted) == Some(sorted(liveOne)),
           document.exists(_.passwords.size == 2),
           document.exists(_.passkeys.size == 2),
           document.exists(_.roles.map(_.tenantId).toSet.size == 2),
           document.exists(_.refreshTokens.size == 2),
+          // the revocations of the user that still refuse something, and not the one that has expired
+          document.exists(_.revocations.map(_.key).sorted == List(revocationJti.key, revocationSub.key)),
+        )
+      },
+      test("the revocations of the user that have not expired are carried, those that have are not, and another user's are not") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.fixtures.seed(documentTwo)
+          before <- env.moves.read(UserId(userOne), moveOne)
+          _ <- TestClock.setTime(revocationSub.expiresAt)
+          atExpiry <- env.moves.read(UserId(userOne), moveOne)
+          two <- env.moves.read(UserId(userTwo), moveOne)
+        yield assertTrue(
+          before.exists(_.revocations.map(_.key).toSet == Set(revocationJti.key, revocationSub.key)),
+          // the instant a revocation expires it refuses nothing any more
+          atExpiry.exists(_.revocations.map(_.key) == List(revocationJti.key)),
+          two.exists(_.revocations == documentTwo.revocations),
         )
       },
       test("a token rotated away is carried, as a replay of it must still find its family") {
@@ -158,16 +180,18 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
     )
 
   private def writeCases(env: Env) =
-    val live = documentOne.copy(refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id))
+    val live = liveOne
     suite("write")(
       test("the rows written in an empty cell are the rows that were read, row for row, and the arrival is pending") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           exported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
-          // the cell the user is moved to holds nothing of them
+          // the cell the user is moved to holds nothing of them: the rows go, and what is left of an older move of theirs is a row
+          // of another move
           _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "pending", now)
-          _ <- env.moves.discard(UserId(userOne), moveOne)
+          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          _ <- env.fixtures.seedArrival(userOne, moveTwo, "kz-3", "kept", now.minusSeconds(60))
           gone <- env.fixtures.rowsOf(userOne)
           written <- env.moves.write(exported, "kz-1", now)
           imported <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
@@ -199,6 +223,68 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           second == Written.Replaced,
           sorted(imported) == sorted(changed),
           arrival == Some((moveOne, "kz-1", "pending")),
+        )
+      },
+      test("the revocations that arrive name the user, are not written when expired, and are in the list this cell refuses tokens by") {
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(documentOne, "kz-1", now)
+          users <- env.fixtures.revocationUsers
+          // what the cell answers `/introspect` and `/userinfo` from, and what an edge pulls
+          active <- env.revocations.activeSince(RevocationCursor.Beginning, 100)
+          feed <- env.revocations.feedSince(RevocationCursor.Beginning, 100, Set(TenantId("tenant-a")))
+          otherTenant <- env.revocations.feedSince(RevocationCursor.Beginning, 100, Set(TenantId("tenant-z")))
+        yield assertTrue(
+          written == Written.Inserted,
+          // the expired one is not written; the rest belong to the user, which is what lets them move on again
+          users == Map(revocationJti.key -> Some(userOne), revocationSub.key -> Some(userOne)),
+          active.revocations.map(_.key.encoded).toSet == Set(revocationJti.key, revocationSub.key),
+          active.revocations.find(_.key.encoded == revocationSub.key).exists(_.issuedBefore == revocationSub.issuedBefore),
+          active.revocations.find(_.key.encoded == revocationJti.key).exists(_.expiresAt == revocationJti.expiresAt),
+          feed.revocations.map(_.key.encoded).toSet == Set(revocationJti.key, revocationSub.key),
+          // the tenant limit of the feed holds for what arrived: a tenant's record goes to the edges of that tenant only
+          otherTenant.revocations.map(_.key.encoded) == List(revocationSub.key),
+        )
+      },
+      test("a revocation that expires between the export and the arrival is not written") {
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(live, "kz-1", revocationSub.expiresAt)
+          users <- env.fixtures.revocationUsers
+        yield assertTrue(written == Written.Inserted, users.keySet == Set(revocationJti.key))
+      },
+      test("a revocation the cell holds already is widened by the arrival and never narrowed") {
+        val shorter = revocationJti.copy(expiresAt = revocationJti.expiresAt.minusSeconds(300), cause = "logout")
+        val longer = revocationSub.copy(expiresAt = revocationSub.expiresAt.plusSeconds(300), issuedBefore = Some(now.minusSeconds(10)))
+        for
+          _ <- TestClock.setTime(now)
+          // an older stay of the user here left the records, a longer jti and a shorter sub
+          _ <- env.fixtures.seedRevocation(revocationJti.copy(expiresAt = revocationJti.expiresAt.plusSeconds(300)), Some(userOne))
+          _ <- env.fixtures.seedRevocation(
+            longer.copy(expiresAt = revocationSub.expiresAt.minusSeconds(300), issuedBefore = Some(now.minusSeconds(100))),
+            Some(userOne),
+          )
+          _ <- env.moves.write(live.copy(revocations = List(shorter, longer)), "kz-1", now)
+          document <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          // widest of the two on each field
+          document.revocations.find(_.key == revocationJti.key).exists(_.expiresAt == revocationJti.expiresAt.plusSeconds(300)),
+          document.revocations.find(_.key == revocationSub.key).exists(r => r.expiresAt == longer.expiresAt && r.issuedBefore == longer.issuedBefore),
+        )
+      },
+      test("the same move again replaces the revocations with the document's: a record that came later is added, none is lost") {
+        val later = Revocation(key = "sid:kz-1.later", expiresAt = now.plusSeconds(300), issuedBefore = None, cause = "logout", tenantId = None)
+        for
+          _ <- TestClock.setTime(now)
+          first <- env.moves.write(live, "kz-1", now)
+          second <- env.moves.write(live.copy(revocations = later :: live.revocations), "kz-1", now.plusSeconds(5))
+          document <- env.moves.read(UserId(userOne), moveOne).someOrFail("no document")
+          users <- env.fixtures.revocationUsers
+        yield assertTrue(
+          first == Written.Inserted,
+          second == Written.Replaced,
+          sorted(document).revocations == (later :: live.revocations).sortBy(_.key),
+          users.values.forall(_.contains(userOne)),
         )
       },
       test("a replace that clashes with another user's identifier writes nothing and leaves the rows that are there") {
@@ -301,7 +387,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
     )
 
   private def arrivalCases(env: Env) =
-    val live = documentOne.copy(refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id))
+    val live = liveOne
     suite("keep, discard and the cleanup of arrivals")(
       test("keep makes a pending arrival kept, repeats are accepted, and an arrival of another move or none is refused") {
         for
@@ -314,35 +400,83 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           arrival <- env.fixtures.arrival(userOne)
         yield assertTrue(!wrongMove, !wrongUser, kept, again, arrival == Some((moveOne, "kz-1", "kept")))
       },
-      test("discard of a pending arrival deletes every row of the user and the arrival, and leaves other users and the revocations alone") {
+      test("discard of a pending arrival deletes every row of the user and their revocations, and leaves other users alone") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
           _ <- env.fixtures.seed(documentTwo)
           _ <- env.fixtures.addSession(userOne)
-          revocations <- env.fixtures.revocations
-          from <- env.moves.discard(UserId(userOne), moveOne)
-          again <- env.moves.discard(UserId(userOne), moveOne)
-          other <- env.moves.discard(UserId(UUID.randomUUID()), moveOne)
+          before <- env.fixtures.revocationUsers
+          from <- env.moves.discard(UserId(userOne), moveOne, now)
+          again <- env.moves.discard(UserId(userOne), moveOne, now)
+          other <- env.moves.discard(UserId(UUID.randomUUID()), moveOne, now)
           one <- env.fixtures.rowsOf(userOne)
           two <- env.fixtures.rowsOf(userTwo)
+          revocationsAfter <- env.fixtures.revocationUsers
+        yield assertTrue(
+          from.contains("kz-1"),
+          again.isEmpty,
+          other.isEmpty,
+          one == 0,
+          two > 0,
+          before.keySet == Set(revocationJti.key, revocationSub.key, "fam:family-c"),
+          // nothing is added by it either (no `user_deleted`), and the other user's revocation stays
+          revocationsAfter == Map("fam:family-c" -> Some(userTwo)),
+        )
+      },
+      test("discard leaves the arrival as discarded, which is refused when the same move arrives again, and nothing is written") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(live, "kz-1", now)
+          _ <- env.moves.discard(UserId(userOne), moveOne, now.plusSeconds(5))
           arrival <- env.fixtures.arrival(userOne)
-          revocationsAfter <- env.fixtures.revocations
-        yield assertTrue(from.contains("kz-1"), again.isEmpty, other.isEmpty, one == 0, two > 0, arrival.isEmpty, revocations == revocationsAfter)
+          again <- env.moves.write(live, "kz-1", now.plusSeconds(6))
+          rows <- env.fixtures.rowsOf(userOne)
+          revocations <- env.fixtures.revocationUsers
+          kept <- env.moves.keep(UserId(userOne), moveOne, now.plusSeconds(7))
+          afterKeep <- env.fixtures.arrival(userOne)
+        yield assertTrue(
+          arrival == Some((moveOne, "kz-1", "discarded")),
+          again == Written.Discarded,
+          rows == 0,
+          revocations.isEmpty,
+          // an abandoned arrival is not one central can keep: there is nothing of the user here to keep
+          !kept,
+          afterKeep == Some((moveOne, "kz-1", "discarded")),
+        )
+      },
+      test("another move of the same user after a discarded one is taken, and the arrival is rewritten for it") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(live, "kz-1", now)
+          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          written <- env.moves.write(live.copy(moveId = moveTwo), "kz-3", now.plusSeconds(1))
+          arrival <- env.fixtures.arrival(userOne)
+        yield assertTrue(written == Written.Inserted, arrival == Some((moveTwo, "kz-3", "pending")))
       },
       test("discard does nothing for a kept arrival, for an arrival of another move, and for a user with no arrival") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
-          wrongMove <- env.moves.discard(UserId(userOne), moveTwo)
+          wrongMove <- env.moves.discard(UserId(userOne), moveTwo, now)
           _ <- env.moves.keep(UserId(userOne), moveOne, now)
-          kept <- env.moves.discard(UserId(userOne), moveOne)
+          kept <- env.moves.discard(UserId(userOne), moveOne, now)
           _ <- env.fixtures.seed(documentTwo)
-          noArrival <- env.moves.discard(UserId(userTwo), moveOne)
+          noArrival <- env.moves.discard(UserId(userTwo), moveOne, now)
           one <- env.fixtures.rowsOf(userOne)
           two <- env.fixtures.rowsOf(userTwo)
           arrival <- env.fixtures.arrival(userOne)
         yield assertTrue(wrongMove.isEmpty, kept.isEmpty, noArrival.isEmpty, one > 0, two > 0, arrival == Some((moveOne, "kz-1", "kept")))
+      },
+      test("the cleanup removes discarded arrivals older than the cut-off whose user is gone, and keeps a young one") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "discarded", now.minusSeconds(100))
+          _ <- env.fixtures.seedArrival(userTwo, moveOne, "kz-1", "discarded", now.minusSeconds(10))
+          removed <- env.moves.removeStaleArrivals(now.minusSeconds(50))
+          old <- env.fixtures.arrival(userOne)
+          young <- env.fixtures.arrival(userTwo)
+        yield assertTrue(removed == 1, old.isEmpty, young.contains((moveOne, "kz-1", "discarded")))
       },
       test("the cleanup removes arrivals older than the cut-off whose user is gone, and no other") {
         for
@@ -394,15 +528,27 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           expired.isEmpty,
         )
       },
-      test("what a deletion adds is not done: no revocation is recorded") {
+      test("what a deletion adds is not done: no revocation is recorded, and the ones the user has stay, so the old cell refuses what it did") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
-          before <- env.fixtures.revocations
+          before <- env.fixtures.revocationUsers
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
-          after <- env.fixtures.revocations
-        yield assertTrue(before == after)
+          after <- env.fixtures.revocationUsers
+        yield assertTrue(before == after, after.size == 3)
+      },
+      test("a revocation written after the export is a change the completion reports, as any row of the user") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          _ <- env.fixtures.seedRevocation(
+            Revocation(key = "sid:kz-1.after", expiresAt = now.plusSeconds(60), issuedBefore = None, cause = "logout", tenantId = None),
+            Some(userOne),
+          )
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne))
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
       },
       test("a user who is not leaving is not moved, and keeps every row") {
         for
@@ -452,7 +598,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
     )
 
 object UserMoveRepositorySpec:
-  case class Env(moves: UserMoveRepository, departures: UserDepartureRepository, fixtures: Fixtures)
+  case class Env(moves: UserMoveRepository, departures: UserDepartureRepository, revocations: AuthRevocationRepository, fixtures: Fixtures)
 
   /** What the repositories do not write: a user with every column given as the document says, a session, a tombstone, and what is
     * left in the tables after a move. The storage's runner supplies it. */
@@ -468,6 +614,12 @@ object UserMoveRepositorySpec:
 
     /** How many revocations are recorded. */
     def revocations: Task[Int]
+
+    /** A revocation as the table stores it, written by one of this cell's own writers and not by a move: for the user, or for none. */
+    def seedRevocation(revocation: Revocation, userId: Option[UUID]): Task[Unit]
+
+    /** The user each recorded revocation names, by key. */
+    def revocationUsers: Task[Map[String, Option[UUID]]]
 
     def tombstones: Task[List[(Chunk[Byte], String, Instant)]]
 
@@ -490,7 +642,11 @@ object UserMoveRepositorySpec:
   val appClient = versola.oauth.client.model.ClientId("app")
   val otherClient = versola.oauth.client.model.ClientId("other-app")
   def digestOf(document: UserMoveDocument): String = UserMoveDocument.digest(document)
-  def liveOne: UserMoveDocument = documentOne.copy(refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id))
+  def liveOne: UserMoveDocument =
+    documentOne.copy(
+      refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id),
+      revocations = documentOne.revocations.filter(_ != revocationExpired),
+    )
 
   val userOne: UUID = UUID.fromString("0198e5a0-0000-7000-8000-000000000001")
   val userTwo: UUID = UUID.fromString("0198e5a0-0000-7000-8000-000000000002")
@@ -529,6 +685,24 @@ object UserMoveRepositorySpec:
       cnf = cnf,
       authorizationDetails = Option.when(n == 2)(List(Json.Obj("type" -> Json.Str("payment_initiation")))),
     )
+
+  /** An access token of the user that was revoked, of a tenant's client. */
+  val revocationJti: Revocation =
+    Revocation(key = "jti:access-token-1", expiresAt = now.plusSeconds(1800), issuedBefore = None, cause = "revoke", tenantId = Some("tenant-a"))
+
+  /** Every token the user held before an instant, the way a password change records it: no tenant owns it. */
+  val revocationSub: Revocation =
+    Revocation(
+      key = s"sub:$userOne",
+      expiresAt = now.plusSeconds(600),
+      issuedBefore = Some(now.minusSeconds(60)),
+      cause = "password_changed",
+      tenantId = None,
+    )
+
+  /** A session of the user that was ended, past the lifetime of any token it could have issued. */
+  val revocationExpired: Revocation =
+    Revocation(key = "sid:kz-1.old-session", expiresAt = now.minusSeconds(5), issuedBefore = None, cause = "logout", tenantId = None)
 
   val expiredToken: RefreshToken = token(3, "family-b", userOne, now.minusSeconds(86400), rotated = false, cnf = None)
 
@@ -594,6 +768,7 @@ object UserMoveRepositorySpec:
         token(2, "family-a", userOne, tokenExpiry, rotated = false, cnf = Some(Json.Obj("jkt" -> Json.Str("thumbprint")))),
         expiredToken,
       ),
+      revocations = List(revocationJti, revocationSub, revocationExpired),
     )
 
   /** Another user, who shares nothing with the first; has a passkey and a token of her own. */
@@ -616,4 +791,7 @@ object UserMoveRepositorySpec:
       roles = List(Role("tenant-a", "viewer")),
       consents = Nil,
       refreshTokens = List(token(5, "family-c", userTwo, tokenExpiry, rotated = false, cnf = None)),
+      revocations = List(
+        Revocation(key = "fam:family-c", expiresAt = now.plusSeconds(900), issuedBefore = None, cause = "refresh_reuse", tenantId = Some("tenant-b")),
+      ),
     )

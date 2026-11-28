@@ -29,7 +29,7 @@ object AntifraudSettingsServiceSpec extends UnitSpecBase:
 
   class Env:
     val repository = stub[AntifraudSettingsRepository]
-    val lists = stub[AntifraudListRepository]
+    val lists = stub[AntifraudListDigests]
     val auth = stub[AuthClient]
     val service = AntifraudSettingsService.Impl(repository, lists, auth)
 
@@ -219,22 +219,22 @@ object AntifraudSettingsServiceSpec extends UnitSpecBase:
       },
     ),
     suite("state")(
-      test("is the settings with their version and the version of the lists") {
+      test("is the settings with their version and the version and digest of the lists") {
         val env = Env()
         for
           _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
-          _ <- env.lists.version.succeedsWith(11L)
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
           state <- env.service.state
-        yield assertTrue(state == PolicyState(settingsVersion = 4, settings = Some(tuned), listsVersion = 11))
+        yield assertTrue(state == PolicyState(settingsVersion = 4, settings = Some(tuned), listsVersion = 11, listsDigest = "digest-11"))
       },
       test("with no stored settings is version 0 and no settings, which needs no answer from auth") {
         val env = Env()
         for
           _ <- env.repository.find.succeedsWith(None)
-          _ <- env.lists.version.succeedsWith(0L)
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 0, digest = "digest-0"))
           state <- env.service.state
         yield assertTrue(
-          state == PolicyState(settingsVersion = 0, settings = None, listsVersion = 0),
+          state == PolicyState(settingsVersion = 0, settings = None, listsVersion = 0, listsDigest = "digest-0"),
           env.auth.checkAntifraudSettings.calls.isEmpty,
         )
       },

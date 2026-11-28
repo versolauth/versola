@@ -20,23 +20,23 @@ trait UserService:
   def findByPhone(phone: Phone): Task[Option[UserSearchRecord]]
   def findByLogin(login: Login): Task[Option[UserSearchRecord]]
 
-  def getRoles(id: UserId, tenantId: TenantId): Task[List[RoleId]]
+  def getRoles(id: UserId, tenantId: TenantId): IO[UserMoving | Throwable, List[RoleId]]
 
-  def getSessions(id: UserId): Task[List[SessionResponse]]
+  def getSessions(id: UserId): IO[UserMoving | Throwable, List[SessionResponse]]
 
   /** Every remembered device of the user -- user agent, and the live session under it or `None` once
     * signed out -- as auth stores them. */
-  def getDevices(id: UserId): Task[List[DeviceResponse]]
+  def getDevices(id: UserId): IO[UserMoving | Throwable, List[DeviceResponse]]
 
   /** Forgets a device: its user agent, session and the refresh tokens bound to that session.
     * `false` when the user agent is not the user's. */
-  def forgetUserAgent(userId: UserId, userAgentId: String): Task[Boolean]
+  def forgetUserAgent(userId: UserId, userAgentId: String): IO[UserMoving | Throwable, Boolean]
 
-  def invalidateSession(userId: UserId): Task[Unit]
+  def invalidateSession(userId: UserId): IO[UserMoving | Throwable, Unit]
 
   /** Signs one user agent out: ends that session of the user, relying parties told. `false`
     * when the session is not the user's or no longer live. */
-  def endSession(userId: UserId, sessionId: String): Task[Boolean]
+  def endSession(userId: UserId, sessionId: String): IO[UserMoving | Throwable, Boolean]
 
   /** Passes on to the cell of the session's user that a sign-in finished in another cell took the session's place
     * (versolauth/versola#1048). `false` when that cell does not know the session as this user's. */
@@ -48,7 +48,7 @@ trait UserService:
   /** Every currently-live refresh token issued to the user, independent of
     * [[getSessions]]: a refresh token's expiry is fixed at issuance and independent of a
     * session's, so a token routinely outlives the session it was issued under. */
-  def getRefreshTokens(id: UserId): Task[List[RefreshTokenResponse]]
+  def getRefreshTokens(id: UserId): IO[UserMoving | Throwable, List[RefreshTokenResponse]]
 
   def create(request: CreateUserRequest): IO[UserConflict | Throwable, UserId]
 
@@ -84,7 +84,9 @@ trait UserService:
   def homeCell(request: HomeCellRequest): Task[Option[CellId]]
 
   /** The writes below that change what travels with a user (identifiers, claims, roles, passkeys, password, refresh tokens, and the
-    * user itself) fail with [[UserMoving]] while the user has an unfinished move (versolauth/versola#1051). Reads are not blocked. */
+    * user itself) fail with [[UserMoving]] while the user has an unfinished move (versolauth/versola#1051). The reads of what the user's
+    * cell holds (roles, sessions, devices, refresh tokens, passkeys) and the other calls to that cell (forgetting a device, ending a
+    * session, resetting the limits) are not blocked by the move, but fail with [[UserMoving]] when the cell says the user is leaving it. */
   def patch(request: PatchUserRequest): IO[UserNotFound | UserConflict | UserMoving | Throwable, Unit]
 
   def patchClaims(id: UserId, patch: Json.Obj): IO[UserMoving | Throwable, Unit]
@@ -98,9 +100,9 @@ trait UserService:
 
   def updateRoles(request: UpdateUserRolesRequest): IO[UserMoving | Throwable, Unit]
 
-  def resetLimits(request: ResetUserLimitsRequest): Task[Unit]
+  def resetLimits(request: ResetUserLimitsRequest): IO[UserMoving | Throwable, Unit]
 
-  def listPasskeys(userId: UserId): Task[List[PasskeyInfo]]
+  def listPasskeys(userId: UserId): IO[UserMoving | Throwable, List[PasskeyInfo]]
 
   def renamePasskey(request: RenamePasskeyRequest): IO[UserMoving | Throwable, Unit]
 
@@ -214,6 +216,14 @@ object UserService:
     private def whileIdle[A](id: UserId)(change: Task[A]): IO[UserMoving | Throwable, A] =
       idle(id) *> change.catchSome { case AuthClient.UserLeavingCell => ZIO.fail(UserMoving) }
 
+    /** A call about a user that does not change what travels with the user (a read, forgetting a device, ending a session): the cell
+      * says the user is leaving it, or has left, when a move began after the directory was read or was flipped meanwhile. The call is
+      * made once more, which reads the directory again and so reaches the new cell of a move that has been flipped since; a user that
+      * is still leaving is [[UserMoving]]. Any other failure is not made again. */
+    private def atCell[A](call: Task[A]): IO[UserMoving | Throwable, A] =
+      call.catchSome:
+        case AuthClient.UserLeavingCell => call.catchSome { case AuthClient.UserLeavingCell => ZIO.fail(UserMoving) }
+
     override def findById(id: UserId): Task[Option[UserSearchRecord]] =
       userRepository.find(id).flatMap(enrich)
 
@@ -251,19 +261,19 @@ object UserService:
     private def identifiers(email: Option[Email], phone: Option[Phone], login: Option[Login]): List[DirectoryIdentifier] =
       List(email.map(directoryKey.email), phone.map(directoryKey.phone), login.map(directoryKey.login)).flatten
 
-    override def getRoles(id: UserId, tenantId: TenantId): Task[List[RoleId]] =
-      authClient.getUserRoles(id, tenantId)
+    override def getRoles(id: UserId, tenantId: TenantId): IO[UserMoving | Throwable, List[RoleId]] =
+      atCell(authClient.getUserRoles(id, tenantId))
 
-    override def getSessions(id: UserId): Task[List[SessionResponse]] =
+    override def getSessions(id: UserId): IO[UserMoving | Throwable, List[SessionResponse]] =
       for
-        sessions <- authClient.getUserSessions(id)
+        sessions <- atCell(authClient.getUserSessions(id))
         clients <- oAuthClientService.getAllClients
         ttlByClientId = clients.map(c => c.id -> c.accessTokenTtl).toMap
       yield sessions.map(toSessionResponse(_, ttlByClientId))
 
-    override def getDevices(id: UserId): Task[List[DeviceResponse]] =
+    override def getDevices(id: UserId): IO[UserMoving | Throwable, List[DeviceResponse]] =
       for
-        devices <- authClient.getUserDevices(id)
+        devices <- atCell(authClient.getUserDevices(id))
         clients <- oAuthClientService.getAllClients
         ttlByClientId = clients.map(c => c.id -> c.accessTokenTtl).toMap
       yield devices.map: device =>
@@ -273,8 +283,8 @@ object UserService:
           endedSessionIds = device.endedSessionIds,
         )
 
-    override def forgetUserAgent(userId: UserId, userAgentId: String): Task[Boolean] =
-      authClient.forgetUserAgent(userId, userAgentId)
+    override def forgetUserAgent(userId: UserId, userAgentId: String): IO[UserMoving | Throwable, Boolean] =
+      atCell(authClient.forgetUserAgent(userId, userAgentId))
 
     private def toUserAgentResponse(agent: AuthClient.UserAgentDto): UserAgentResponse =
       UserAgentResponse(
@@ -316,11 +326,11 @@ object UserService:
         userAgent = session.userAgent.map(toUserAgentResponse),
       )
 
-    override def invalidateSession(userId: UserId): Task[Unit] =
-      authClient.invalidateSession(userId)
+    override def invalidateSession(userId: UserId): IO[UserMoving | Throwable, Unit] =
+      atCell(authClient.invalidateSession(userId))
 
-    override def endSession(userId: UserId, sessionId: String): Task[Boolean] =
-      authClient.endSession(userId, sessionId)
+    override def endSession(userId: UserId, sessionId: String): IO[UserMoving | Throwable, Boolean] =
+      atCell(authClient.endSession(userId, sessionId))
 
     override def supersedeSession(request: SupersededSessionRequest): Task[Boolean] =
       authClient.supersedeSession(request.userId, request.sessionId)
@@ -328,8 +338,8 @@ object UserService:
     override def revokeRefreshTokens(userId: UserId, clientId: ClientId): IO[UserMoving | Throwable, Unit] =
       whileIdle(userId)(authClient.revokeRefreshTokens(userId, clientId))
 
-    override def getRefreshTokens(id: UserId): Task[List[RefreshTokenResponse]] =
-      authClient.getUserRefreshTokens(id).map(_.map { token =>
+    override def getRefreshTokens(id: UserId): IO[UserMoving | Throwable, List[RefreshTokenResponse]] =
+      atCell(authClient.getUserRefreshTokens(id)).map(_.map { token =>
         RefreshTokenResponse(
           sessionId = token.sessionId,
           clientId = token.clientId,
@@ -451,11 +461,11 @@ object UserService:
     override def updateRoles(request: UpdateUserRolesRequest): IO[UserMoving | Throwable, Unit] =
       idle(request.userId) *> userRepository.enqueueRoleUpdate(request.userId, request.tenantId, request.add, request.remove)
 
-    override def resetLimits(request: ResetUserLimitsRequest): Task[Unit] =
-      authClient.resetUserLimits(request.userId, request.tenantId, request.email, request.phone)
+    override def resetLimits(request: ResetUserLimitsRequest): IO[UserMoving | Throwable, Unit] =
+      atCell(authClient.resetUserLimits(request.userId, request.tenantId, request.email, request.phone))
 
-    override def listPasskeys(userId: UserId): Task[List[PasskeyInfo]] =
-      authClient.listPasskeys(userId)
+    override def listPasskeys(userId: UserId): IO[UserMoving | Throwable, List[PasskeyInfo]] =
+      atCell(authClient.listPasskeys(userId))
 
     override def renamePasskey(request: RenamePasskeyRequest): IO[UserMoving | Throwable, Unit] =
       whileIdle(request.userId)(authClient.renamePasskey(request.userId, request.credentialId, request.name))

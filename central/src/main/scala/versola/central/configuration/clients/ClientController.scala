@@ -8,7 +8,7 @@ import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellRegistry
-import versola.central.{Caller, CentralConfig, SecretTransport, authorizeBasic, authorizeInternal}
+import versola.central.{Caller, CentralConfig, SecretTransport, authorizeAuth, authorizeBasic}
 import versola.util.{Base64Url, CertificateSubject, Patch, SecurityService}
 import zio.*
 import zio.http.*
@@ -92,7 +92,7 @@ object ClientController extends AuditedController:
   val getAllClientsSyncEndpoint =
     (Method.GET / "configuration" / "clients" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        caller <- authorizeInternal(request)
+        caller <- authorizeAuth(request)
         response <- clientsSyncResponse(caller)
       yield Response.json(response.toJson)
     }
@@ -102,7 +102,7 @@ object ClientController extends AuditedController:
     * ([[SecretTransport]]; hybrid, not encryptRsa directly: a generated client secret fits in one
     * RSA-OAEP block, but edgeSigningKey's stored JWK document does not, and this is the one
     * transport both go through). Shared with `EdgeSyncController`, which is the only route an edge
-    * reaches it through (#554); here `caller` is what `authorizeInternal` proved, so an edge is
+    * reaches it through (#554); here `caller` is what `authorizeAuth` proved, so an edge is
     * never served another's tenants.
     */
   def clientsSyncResponse(

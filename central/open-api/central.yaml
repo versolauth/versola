@@ -18,7 +18,10 @@ info:
       `/configuration/*/registry`, `/configuration/jwks/signing-keys/sync`
       and `POST /users/registrations`, `POST /users/lookup`, `POST /users/home`, `POST /users/sessions/superseded`, `GET /antifraud/policy/sync`
       and `GET /antifraud/policy/lists/sync` (with `since`, the version of the caller's copy, it answers the changes after that version, or the whole list when
-      they do not reach back that far or `since` is ahead of central; `400` when `since` is not a whole number), which an auth reads with a token of its own: RS256, signed with the private key whose public half
+      they do not reach back that far or `since` is ahead of central; with `digest` as well, the digest of the caller's copy at `since`, it answers the
+      whole list also when central is at `since` and its own digest differs, which is a central restored from a backup that reached the same
+      version with other entries; the answer and `GET /antifraud/policy/sync` carry the digest of the whole list, which the caller compares with its own
+      once it has applied the answer, and asks for the whole list at once when they differ; `400` when `since` is not a whole number), which an auth reads with a token of its own: RS256, signed with the private key whose public half
       is in `publicKeys` of its cell (or in central's `auth.public-keys` for the auth central is configured with), `kid` the key's id, `iss`
       `auth`, `aud` `central`. Central tells who calls from the key that verifies the token, not from anything the token says of itself; HS256
       tokens, and the shared secret they were signed with, no longer exist. What the answers of these routes carry as secrets (client and
@@ -26,7 +29,7 @@ info:
       Central calls auth the same way, with RS256 under its own service key and `aud` the id of the cell it calls (`auth` for a configured auth
       with no cell id). Every route outside `/edge/*` refuses a token that authenticates an edge (`403`); the routes only an auth calls
       (`POST /users/lookup`, `/users/home`, `/users/sessions/superseded`, `GET /antifraud/policy/sync`, `/antifraud/policy/lists/sync`,
-      `GET /configuration/cells/sync` and `GET /configuration/delivery-settings/sync`) refuse it again in the handler (`401`), so that the
+      `GET /configuration/cells/sync`, `GET /configuration/delivery-settings/sync` and the other `GET /configuration/*/sync` and `GET /configuration/*/registry` routes) refuse it again in the handler (`401`), so that the
       refusal does not rest on the group alone. A token that names an edge is accepted anywhere only as RS256 with `exp`, `iss` `edge`
       and `aud` `central`, which is what every edge signs.
       `POST /users/registrations` claims the identifiers of a user a cell is registering and answers the user and the cell that holds it. A
@@ -1308,6 +1311,8 @@ paths:
                 $ref: '#/components/schemas/UserRolesResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
     patch:
       tags: [Users]
       summary: Grant and revoke a user's roles
@@ -1363,6 +1368,8 @@ paths:
                   $ref: '#/components/schemas/SessionResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
     delete:
       tags: [Users]
       summary: Invalidate a user's sessions, or one of them
@@ -1395,6 +1402,8 @@ paths:
           description: Neither `userId` nor `id` with `sessionId` was supplied.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
         '404':
           description: The `sessionId` is not a live session of this user.
 
@@ -1478,6 +1487,8 @@ paths:
                       endedSessionIds: [c2lkLTAxOThiMmEx]
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
     delete:
       tags: [Users]
       summary: Forget a device
@@ -1508,6 +1519,8 @@ paths:
           description: Either `id` or `userAgentId` is missing.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
         '404':
           description: The `userAgentId` is not a remembered user agent of this user.
 
@@ -1538,6 +1551,8 @@ paths:
                   $ref: '#/components/schemas/RefreshTokenResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
     delete:
       tags: [Users]
       summary: Revoke a client's offline access for a user
@@ -1587,6 +1602,8 @@ paths:
           description: Reset accepted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
 
   /users/move:
     post:
@@ -1696,6 +1713,8 @@ paths:
                 $ref: '#/components/schemas/ListPasskeysResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/UserMoving'
     patch:
       tags: [Users]
       summary: Rename a passkey
@@ -4064,8 +4083,11 @@ components:
       description: >-
         The user has a move between cells that is not finished (`POST /users/move`, or the drain of its cell), so a
         change of it would be made to the cell it is leaving and lost. Nothing was changed. The error code of the
-        request log is `user_moving`; try again once the move is `done` or `failed` (`GET /users/moves`). Reads are
-        not refused.
+        request log is `user_moving`; try again once the move is `done` or `failed` (`GET /users/moves`). The same answer
+        is given to what is read from the user's cell (roles, sessions, devices, refresh tokens, passkeys) and to the calls
+        that forget a device, end sessions or reset the limits, while the cell says the user is leaving it. Once the move
+        is `flipped` the directory names the new cell and those are served from it. A read of the user record
+        (`GET /users`) is not refused: it is shown with its move.
 
   parameters:
     TenantIdQuery:
@@ -8097,7 +8119,10 @@ components:
             old cell for the user, which was deleted; `source_changed`: the user's rows at the old cell kept changing while they
             were handed over). `departure_exists`: another move of the user is leaving the old cell. `arrive_rejected`: the new
             cell refused the envelope; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
-            scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival.
+            scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival; when it answers that it has no
+            arrival of the move to keep (`409 no_arrival`), which repeating does not change, the move is asked again 5 times with
+            the usual backoff and then every 6 hours, and stays `flipped` with this code and the attempts counted until an
+            operator has looked at the new cell: it is neither `done` nor `failed`.
             Absent when nothing failed.
       required: [userId, moveId, from, to, phase, reason, startedAt, updatedAt, attempts]
     UserMovesResponse:

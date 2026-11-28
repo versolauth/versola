@@ -313,7 +313,11 @@ object OAuthTokenService:
               // and its rotations produced carries. Its lifetime is bounded by the client's TTL
               // rather than read from any token, for want of one to read it from. Recorded in the
               // transaction that ends the family; the push to the client's back channel follows.
-              _ <- sessionRepository.deleteByFamily(family, RevocationTerms.forFamily(client, RevocationCause.CodeReplay))
+              _ <- sessionRepository.deleteByFamily(
+                family,
+                codeRecord.userId,
+                RevocationTerms.forFamily(client, RevocationCause.CodeReplay),
+              )
               _ <- accessTokenRevocationService.announceFamily(
                 client = client,
                 family = family,

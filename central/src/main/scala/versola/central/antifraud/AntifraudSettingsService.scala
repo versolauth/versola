@@ -29,10 +29,10 @@ trait AntifraudSettingsService:
   def state: IO[Throwable, PolicyState]
 
 object AntifraudSettingsService:
-  val live: ZLayer[AntifraudSettingsRepository & AntifraudListRepository & AuthClient, Nothing, AntifraudSettingsService] =
+  val live: ZLayer[AntifraudSettingsRepository & AntifraudListDigests & AuthClient, Nothing, AntifraudSettingsService] =
     ZLayer.fromFunction(Impl(_, _, _))
 
-  class Impl(repository: AntifraudSettingsRepository, lists: AntifraudListRepository, authClient: AuthClient) extends AntifraudSettingsService:
+  class Impl(repository: AntifraudSettingsRepository, lists: AntifraudListDigests, authClient: AuthClient) extends AntifraudSettingsService:
     private type Failure = AntifraudListError | Throwable
 
     private val off: IO[Failure, AntifraudSettings] = authClient.checkAntifraudSettings(SettingsCheck(settings = None, patch = None))
@@ -65,8 +65,13 @@ object AntifraudSettingsService:
     override def state: IO[Throwable, PolicyState] =
       for
         stored <- repository.find
-        listsVersion <- lists.version
-      yield PolicyState(settingsVersion = stored.fold(0L)(_.version), settings = stored.map(_.settings), listsVersion = listsVersion)
+        current <- lists.current
+      yield PolicyState(
+        settingsVersion = stored.fold(0L)(_.version),
+        settings = stored.map(_.settings),
+        listsVersion = current.version,
+        listsDigest = current.digest,
+      )
 
     private def write(settings: AntifraudSettings, actor: String, expectedVersion: Option[Long]): IO[Failure, VersionedAntifraudSettings] =
       for

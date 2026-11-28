@@ -11,7 +11,7 @@ object UserMoveDocumentSpec extends ZIOSpecDefault:
 
   private val digest = UserMoveDocument.digest
 
-  def spec = suite("UserMoveDocument.digest")(
+  private val digests = suite("UserMoveDocument.digest")(
     test("is the same for two exports of unchanged rows, and for the rows in another order") {
       val shuffled = documentOne.copy(
         passwords = documentOne.passwords.reverse,
@@ -35,10 +35,39 @@ object UserMoveDocumentSpec extends ZIOSpecDefault:
         documentOne.copy(refreshTokens = documentOne.refreshTokens.tail),
         documentOne.copy(refreshTokens = token.copy(scope = List("openid")) :: documentOne.refreshTokens.tail),
         documentOne.copy(moveId = UserMoveRepositorySpec.moveTwo),
+        // every field of a revocation, and the set of them
+        documentOne.copy(revocations = documentOne.revocations.tail),
+        documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(expiresAt = r.expiresAt.plusSeconds(1)))),
+        documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(issuedBefore = Some(r.expiresAt.minusSeconds(9))))),
+        documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(tenantId = Some("tenant-z")))),
+        documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(cause = "user_revoked"))),
+        documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(key = r.key + "x"))),
       )
       assertTrue(changes.forall(changed => digest(changed) != digest(documentOne)), changes.map(digest).distinct.size == changes.size)
+    },
+    test("is the same for revocations in another order") {
+      assertTrue(digest(documentOne) == digest(documentOne.copy(revocations = documentOne.revocations.reverse)))
     },
     test("is base64url of a SHA-256: 43 characters, none of + / =") {
       assertTrue(digest(documentOne).matches("[A-Za-z0-9_-]{43}"))
     },
   )
+
+  /** What a document is checked to be when it is decoded, before anything is asked of the configuration or the storage. */
+  val decoding = suite("UserMoveDocument.decode")(
+    test("takes a document whose revocations are of kinds this build knows and a `sub:` of its own user") {
+      assertTrue(UserMoveDocument.decode(UserMoveDocument.encode(documentOne)) == Right(documentOne))
+    },
+    test("refuses a revocation of a kind this build does not know, an empty one, and a `sub:` of another user") {
+      def decoded(key: String) =
+        UserMoveDocument.decode(UserMoveDocument.encode(documentOne.copy(revocations = List(documentOne.revocations.head.copy(key = key)))))
+      assertTrue(
+        decoded("xyz:abc") == Left(UserMoveDocument.DocumentError.Invalid),
+        decoded("jti:") == Left(UserMoveDocument.DocumentError.Invalid),
+        decoded("sub:" + UserMoveRepositorySpec.userTwo) == Left(UserMoveDocument.DocumentError.Invalid),
+        decoded("sub:" + UserMoveRepositorySpec.userOne).isRight,
+      )
+    },
+  )
+
+  def spec = suite("UserMoveDocument")(digests, decoding)

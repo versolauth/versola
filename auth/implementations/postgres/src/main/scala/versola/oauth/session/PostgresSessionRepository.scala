@@ -280,7 +280,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
           else revokeLocked(locked ++ toLock, ended ++ expired, roundsLeft - 1)
 
         val families = revokeLocked(Set.empty, Set.empty, roundsLeft = PostgresSessionRepository.MaxRevokeRounds).toList.sortBy(identity[String])
-        revokeFamiliesTokens(families, now, revocation)
+        revokeFamiliesTokens(userId, families, now, revocation)
         families
 
   /** What a user's own password change does when they ask to be signed out elsewhere: ends every session of
@@ -313,7 +313,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       UPDATE refresh_tokens SET expires_at = $now
       WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
     """.update.run()
-    revokeSessions(ended, now, revocation)
+    revokeSessions(userId, ended, now, revocation)
     ended
 
   override def findRefreshTokensByUserId(userId: UserId): Task[List[RefreshTokenRecord]] =
@@ -330,18 +330,24 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[RefreshTokenRecord].run().toList
 
   /** The `sid` claim of an access token is the session's public id, which is what the row names. */
-  private def revokeSession(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
+  private def revokeSession(publicId: PublicSessionId, userId: UserId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
       DbCon,
   ): Unit =
-    PostgresAuthRevocationRepository.upsert(sessionRevocation(publicId, clients, now, revocation), revocation.cause, revocation.tenantId)
+    PostgresAuthRevocationRepository.upsert(
+      sessionRevocation(publicId, clients, now, revocation),
+      revocation.cause,
+      revocation.tenantId,
+      Some(userId),
+    )
     ()
 
   /** [[revokeSession]] for every session ended at once, in one batch. */
-  private def revokeSessions(ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
+  private def revokeSessions(userId: UserId, ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
     PostgresAuthRevocationRepository.upsertAll(
       ended.map(record => sessionRevocation(record.publicId, record.clients, now, revocation)),
       revocation.cause,
       revocation.tenantId,
+      Some(userId),
     )
 
   private def sessionRevocation(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms): Revocation =
@@ -366,7 +372,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
         sql"""
           UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id
         """.update.run()
-        session.foreach(record => revokeSession(record.publicId, record.clients, now, revocation))
+        session.foreach(record => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
         session
 
   override def invalidateByPublicId(
@@ -383,7 +389,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[(MAC, SessionRecord)].run().headOption
         session.foreach { case (id, record) =>
           sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(record.publicId, record.clients, now, revocation)
+          revokeSession(record.publicId, record.userId, record.clients, now, revocation)
         }
         session
 
@@ -398,7 +404,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[(MAC, List[ClientEntry])].run().headOption
         sessionId.foreach: (id, clients) =>
           sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(publicId, clients, now, revocation)
+          revokeSession(publicId, userId, clients, now, revocation)
         sessionId.isDefined
 
   // ── refresh token methods ─────────────────────────────────────────────────
@@ -631,13 +637,20 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   /** `fam:<family>` is written under the same lock and in the same transaction as the expiry, so a
     * family cannot end without the record that its access tokens must stop being accepted too. */
-  private def revokeFamilyTokens(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
-    PostgresAuthRevocationRepository.upsert(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId)
+  private def revokeFamilyTokens(family: RefreshTokenFamilyId, userId: UserId, now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
+    PostgresAuthRevocationRepository.upsert(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId, Some(userId))
     ()
 
   /** [[revokeFamilyTokens]] for every family ended at once, in one batch. */
-  private def revokeFamiliesTokens(families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
-    PostgresAuthRevocationRepository.upsertAll(families.map(familyRevocation(_, now, revocation)), revocation.cause, revocation.tenantId)
+  private def revokeFamiliesTokens(userId: UserId, families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using
+      DbCon,
+  ): Unit =
+    PostgresAuthRevocationRepository.upsertAll(
+      families.map(familyRevocation(_, now, revocation)),
+      revocation.cause,
+      revocation.tenantId,
+      Some(userId),
+    )
 
   private def familyRevocation(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms): Revocation =
     Revocation(
@@ -672,7 +685,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
               SET expires_at = $now
               WHERE family_id = $family AND expires_at > $now
             """.update.run()
-            revokeFamilyTokens(family, now, revocation)
+            revokeFamilyTokens(family, userId, now, revocation)
 
             // The access tokens the family issued are not enumerated, because they cannot be:
             // the rows name no token, and a generation that has rotated away or been swept
@@ -741,7 +754,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
               WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
             """.query[Int].run().nonEmpty
 
-  override def deleteByFamily(familyId: RefreshTokenFamilyId, revocation: RevocationTerms): Task[Unit] =
+  override def deleteByFamily(familyId: RefreshTokenFamilyId, userId: UserId, revocation: RevocationTerms): Task[Unit] =
     Clock.instant.flatMap: now =>
       xa.transactMeasured("delete-refresh-token-family"):
         // The same lock rotation takes, for the same reason `revokeFamily` takes it: without
@@ -754,7 +767,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
           UPDATE refresh_tokens SET expires_at = $now
           WHERE family_id = $familyId AND expires_at > $now
         """.update.run()
-        revokeFamilyTokens(familyId, now, revocation)
+        revokeFamilyTokens(familyId, userId, now, revocation)
       .unit
 
 object PostgresSessionRepository:

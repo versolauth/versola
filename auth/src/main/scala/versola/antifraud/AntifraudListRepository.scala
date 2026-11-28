@@ -1,6 +1,7 @@
 package versola.antifraud
 
 import versola.oauth.client.model.TenantId
+import versola.util.ListDigestEntry
 import zio.Task
 
 import java.time.Instant
@@ -45,6 +46,10 @@ trait AntifraudListRepository:
 
   /** Every entry that has not expired at `now`: what the cache is built from. */
   def loadActive(now: Instant): Task[List[ListedValue]]
+
+  /** Every entry that has not expired at `now`, whatever its kind and every field the digest holds ([[ListDigest]]): what the digest of the
+    * copy is made of, with the rows of a kind this version does not know, which [[loadActive]] leaves out. */
+  def digestEntries(now: Instant): Task[List[ListDigestEntry]]
 
   /** Adds the hits to the counters of the entries; one that is gone is skipped. */
   def addHits(hits: List[ListHit]): Task[Unit]

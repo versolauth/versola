@@ -3,6 +3,7 @@ package versola.oauth.revocation
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import org.postgresql.PGConnection
+import versola.user.model.UserId
 import versola.util.postgres.{PostgresConfig, PostgresSpec}
 import versola.util.revocation.{PostgresRevocationNotifications, Revocation, RevocationCacheSyncSpec, RevocationKey, RevocationRepositorySpec}
 import zio.*
@@ -11,6 +12,7 @@ import zio.test.*
 import java.nio.charset.StandardCharsets
 import java.sql.DriverManager
 import java.time.Instant
+import java.util.UUID
 
 /** Binds [[RevocationRepositorySpec]] to auth's `auth_revocations` table. The cases below are what
   * only this table promises: a write fires the notification the other replicas live on and that
@@ -27,7 +29,7 @@ object PostgresAuthRevocationRepositorySpec extends PostgresSpec, RevocationRepo
         val repository = PostgresAuthRevocationRepository(xa)
         RevocationRepositorySpec.Env(
           repository = repository,
-          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None),
+          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None, None),
         )
 
   override def beforeEach(env: RevocationRepositorySpec.Env) =
@@ -43,7 +45,7 @@ object PostgresAuthRevocationRepositorySpec extends PostgresSpec, RevocationRepo
           xa <- ZIO.service[TransactorZIO]
           // What the trigger sends, built by Postgres itself from the row: the same expression the
           // trigger uses, so a change to the migration's payload fails here.
-          payload <- PostgresAuthRevocationRepository(xa).revoke(written, RevocationCause.UserDeleted, None) *>
+          payload <- PostgresAuthRevocationRepository(xa).revoke(written, RevocationCause.UserDeleted, None, None) *>
             xa.connect(
               sql"""SELECT json_build_object(
                       'key', revoked_key,
@@ -73,7 +75,7 @@ object PostgresAuthRevocationRepositorySpec extends PostgresSpec, RevocationRepo
                 ZIO.attemptBlocking(DriverManager.getConnection(config.url, config.user, new String(config.password, StandardCharsets.UTF_8))),
               )(connection => ZIO.attemptBlocking(connection.close()).ignore)
               _ <- ZIO.attemptBlocking(listener.createStatement().execute(s"LISTEN ${PostgresAuthRevocationRepository.Table.channel}"))
-              _ <- PostgresAuthRevocationRepository(xa).revoke(written, RevocationCause.UserDeleted, None)
+              _ <- PostgresAuthRevocationRepository(xa).revoke(written, RevocationCause.UserDeleted, None, None)
               payload <- ZIO.attemptBlocking:
                 listener.unwrap(classOf[PGConnection]).getNotifications(5000).map(_.getParameter).find(_.contains("user-2"))
             yield assertTrue(
@@ -94,7 +96,7 @@ object PostgresAuthRevocationCacheSyncSpec extends PostgresSpec, RevocationCache
         val repository = PostgresAuthRevocationRepository(xa)
         RevocationCacheSyncSpec.Env(
           repository = repository,
-          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None),
+          revoke = revocation => repository.revoke(revocation, RevocationCause.Revoke, None, None),
         )
 
   override def beforeEach(env: RevocationCacheSyncSpec.Env) =
@@ -108,6 +110,11 @@ object PostgresAuthRevocationFeedSpec extends PostgresSpec, AuthRevocationReposi
   private class PostgresFixtures(xa: TransactorZIO) extends AuthRevocationRepositorySpec.Fixtures:
     override def storedCause(key: RevocationKey): Task[Option[String]] =
       xa.connect(sql"SELECT cause FROM auth_revocations WHERE revoked_key = ${key.encoded}".query[String].run().headOption)
+
+    override def storedUser(key: RevocationKey): Task[Option[UserId]] =
+      xa.connect(
+        sql"SELECT user_id FROM auth_revocations WHERE revoked_key = ${key.encoded}".query[Option[UUID]].run().headOption.flatten.map(UserId(_)),
+      )
 
   override lazy val environment =
     ZLayer:

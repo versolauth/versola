@@ -4,7 +4,7 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.topology.CellRegistry
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -42,7 +42,7 @@ object ServerMetadataController extends AuditedController:
   val getMetadataSyncEndpoint =
     (Method.GET / "configuration" / "server-metadata" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[ServerMetadataService]
         metadata <- service.getMetadata
       yield Response.json(metadata.getOrElse(Json.Obj()).toJson)

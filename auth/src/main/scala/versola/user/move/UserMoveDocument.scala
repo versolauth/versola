@@ -1,6 +1,7 @@
 package versola.user.move
 
 import versola.util.Base64
+import versola.util.revocation.RevocationKey
 import zio.Chunk
 import zio.json.*
 import zio.json.ast.Json
@@ -12,13 +13,15 @@ import java.util.UUID
 import scala.util.Try
 
 /** The rows of one user that travel with them to another cell (versolauth/versola#1051): every column of `users`,
-  * `user_passwords`, `passkeys`, `user_roles`, `user_consents` and of the `refresh_tokens` that have not expired, as the cell
-  * that holds the user read them in one repeatable-read transaction. It is JSON, bytes as base64url, and it is what
+  * `user_passwords`, `passkeys`, `user_roles`, `user_consents` and of the `refresh_tokens` that have not expired, and the
+  * `auth_revocations` of the user that have not expired, as the cell that holds the user read them in one repeatable-read
+  * transaction. It is JSON, bytes as base64url, and it is what
   * [[versola.oauth.handoff.CellEnvelope]] seals under the purpose `user-move`.
   *
   * The import reproduces the rows as they are: the ids, `last_version`, timestamps, hashes and salts, the passkeys' counters,
   * a refresh token's family, `cnf`, scope, expiry and `public_session_id`. The `session_id` stays as it is although the
-  * session is not carried: a token may outlive its session.
+  * session is not carried: a token may outlive its session. A revocation is what refuses an access token before its `exp`; it
+  * travels so that a token revoked in the cell the user left is refused in the one they arrive in as well.
   *
   * @param version the shape of this document; one that is not [[UserMoveDocument.Version]] is refused whole
   * @param moveId the move central made it for: an arrival is taken only for the move its envelope names
@@ -33,6 +36,7 @@ final case class UserMoveDocument(
     roles: List[UserMoveDocument.Role],
     consents: List[UserMoveDocument.Consent],
     refreshTokens: List[UserMoveDocument.RefreshToken],
+    revocations: List[UserMoveDocument.Revocation],
 ) derives JsonCodec
 
 object UserMoveDocument:
@@ -118,6 +122,17 @@ object UserMoveDocument:
       authorizationDetails: Option[List[Json]],
   ) derives JsonCodec
 
+  /** `auth_revocations` of the user, the ones that have not expired: `key` is the stored `jti:`, `fam:`, `sid:` or `sub:` key,
+    * `cause` the stored text, `tenantId` what limits the feed an edge pulls. A revocation that names no user, or expired, is not
+    * carried: the first cannot be attributed, the second refuses nothing. */
+  final case class Revocation(
+      key: String,
+      expiresAt: Instant,
+      issuedBefore: Option[Instant],
+      cause: String,
+      tenantId: Option[String],
+  ) derives JsonCodec
+
   /** The document with its rows in an order that depends on what they are and not on how a storage returned them. */
   def canonical(document: UserMoveDocument): UserMoveDocument =
     def key(bytes: Chunk[Byte]) = Base64.urlEncode(bytes.toArray)
@@ -127,11 +142,12 @@ object UserMoveDocument:
       roles = document.roles.sortBy(role => (role.tenantId, role.roleId)),
       consents = document.consents.sortBy(_.clientId),
       refreshTokens = document.refreshTokens.sortBy(token => key(token.id)),
+      revocations = document.revocations.sortBy(_.key),
     )
 
   /** The digest the export answers with and the completion checks (base64url SHA-256): of the document in canonical order (rows
     * sorted, the fields of every JSON object sorted by name, no white space), so that two exports of rows that did not change give
-    * the same one, and a change of any column of any travelling row gives another. A refresh token that expires between two
+    * the same one, and a change of any column of any travelling row gives another. A refresh token or a revocation that expires between two
     * exports leaves the second document and so changes the digest: harmless (the target is brought up to date) and rare. */
   def digest(document: UserMoveDocument): String =
     def sorted(json: Json): Json = json match
@@ -150,7 +166,16 @@ object UserMoveDocument:
     String(bytes, StandardCharsets.UTF_8).fromJson[UserMoveDocument].left.map(_ => DocumentError.Invalid).flatMap: document =>
       if document.version != Version then Left(DocumentError.UnsupportedVersion(document.version))
       else if document.user.id != document.userId then Left(DocumentError.Invalid)
+      else if !document.revocations.forall(revocationOf(document.userId)) then Left(DocumentError.Invalid)
       else Right(document)
+
+  /** A revocation of the document is one of a kind this build knows, and a `sub:` one names the user the document is for: an entry
+    * that refused another user's tokens is not the move of this one. */
+  private def revocationOf(userId: UUID)(revocation: Revocation): Boolean =
+    RevocationKey.decode(revocation.key) match
+      case None => false
+      case Some(RevocationKey.Sub(subject)) => subject == userId.toString
+      case Some(_) => true
 
   /** Why a document is not taken: a closed set. */
   enum DocumentError(val code: String):

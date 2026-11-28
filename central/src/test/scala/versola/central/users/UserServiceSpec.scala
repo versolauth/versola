@@ -1166,6 +1166,62 @@ object UserServiceSpec extends UnitSpecBase:
           result <- env.service.delete(userId).either
         yield assertTrue(result == Left(UserNotFound), env.moves.unfinished.calls.isEmpty)
       },
+      suite("a read, or a call to the cell, of a user that is leaving it")(
+        test("is UserMoving once the cell has said so twice, with the directory read again in between; every such call") {
+          val env = Env()
+          for
+            _ <- env.authClient.getUserRoles.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.getUserSessions.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.getUserDevices.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.getUserRefreshTokens.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.listPasskeys.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.forgetUserAgent.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.invalidateSession.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.endSession.failsWith(AuthClient.UserLeavingCell)
+            _ <- env.authClient.resetUserLimits.failsWith(AuthClient.UserLeavingCell)
+            results <- ZIO.collectAll(
+              List(
+                env.service.getRoles(userId, tenantId).either,
+                env.service.getSessions(userId).either,
+                env.service.getDevices(userId).either,
+                env.service.getRefreshTokens(userId).either,
+                env.service.listPasskeys(userId).either,
+                env.service.forgetUserAgent(userId, "ua-1").either,
+                env.service.invalidateSession(userId).either,
+                env.service.endSession(userId, "s-1").either,
+                env.service.resetLimits(ResetUserLimitsRequest(userId, tenantId, None, None)).either,
+              ),
+            )
+          yield assertTrue(
+            results.forall(_ == Left(UserMoving)),
+            env.authClient.getUserRoles.calls.size == 2,
+            env.authClient.getUserSessions.calls.size == 2,
+            env.authClient.getUserDevices.calls.size == 2,
+            env.authClient.getUserRefreshTokens.calls.size == 2,
+            env.authClient.listPasskeys.calls.size == 2,
+            env.authClient.forgetUserAgent.calls.size == 2,
+            env.authClient.invalidateSession.calls.size == 2,
+            env.authClient.endSession.calls.size == 2,
+            env.authClient.resetUserLimits.calls.size == 2,
+          )
+        },
+        test("is read from the new cell when the move was flipped between the directory read and the answer: the second call goes through") {
+          val env = Env()
+          for
+            _ <- env.authClient.getUserRoles.returnsZIOOnCall:
+              case 1 => ZIO.fail(AuthClient.UserLeavingCell)
+              case _ => ZIO.succeed(List(RoleId("admin")))
+            roles <- env.service.getRoles(userId, tenantId)
+          yield assertTrue(roles == List(RoleId("admin")), env.authClient.getUserRoles.calls.size == 2)
+        },
+        test("any other failure is the failure it is, and is not asked again") {
+          val env = Env()
+          for
+            _ <- env.authClient.getUserRoles.failsWith(RuntimeException("down"))
+            result <- env.service.getRoles(userId, tenantId).either
+          yield assertTrue(result.left.exists(_.isInstanceOf[RuntimeException]), env.authClient.getUserRoles.calls.size == 1)
+        },
+      ),
       test("reads are not blocked: the user is found and its roles, sessions and passkeys are read") {
         val env = Env()
         for

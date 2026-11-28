@@ -9,17 +9,20 @@ import java.util.UUID
 /** The rows that travel with a user, read as a document and written from one, the arrival that brought them, and the completion of
   * a departure. */
 trait UserMoveRepository:
-  /** The user's rows, with the refresh tokens that have not expired, read in one repeatable-read transaction for the move
+  /** The user's rows, with the refresh tokens and the revocations that have not expired, read in one repeatable-read transaction for the move
     * `moveId` the document is made for; none when this cell does not hold the user. */
   def read(userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]]
 
-  /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it):
+  /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it). The revocations
+    * of the document that have not expired at `at` are written with the rows (and widen one the cell holds already, as a
+    * revocation is never narrowed):
     *
     *  - nothing of the user is here and no arrival of this move was seen: every row is inserted, the arrival is `pending`
     *    ([[UserMoveRepository.Written.Inserted]]);
     *  - the arrival of this move is `pending` and the user is here: their rows are replaced by the document's, as the purge
     *    deletes them and the insert writes them again ([[UserMoveRepository.Written.Replaced]]), which is how a move catches up
     *    with a source that changed after the export;
+    *  - the arrival of this move is `discarded`: nothing is written ([[UserMoveRepository.Written.Discarded]]);
     *  - anything else, an arrival of this move that is `kept` or is `pending` with no user here included, a user that is here
     *    with no `pending` arrival of this move, an identifier, a passkey or a token held by another user: nothing is written
     *    ([[UserMoveRepository.Written.Taken]]). A replay of an old envelope never resurrects or overwrites anything.
@@ -28,16 +31,18 @@ trait UserMoveRepository:
     * rows are inserted. */
   def write(document: UserMoveDocument, from: String, at: Instant): Task[UserMoveRepository.Written]
 
-  /** The arrival of the move becomes `kept`; false when this cell has no arrival of that user for that move. Repeating it is
-    * accepted. */
+  /** The arrival of the move becomes `kept`; false when this cell has no arrival of that user for that move, and for one that was
+    * `discarded`: nothing of the user is here to keep. Repeating it is accepted. */
   def keep(userId: UserId, moveId: UUID, at: Instant): Task[Boolean]
 
   /** Removes what an abandoned move left, when the arrival of that move is `pending`: every row of the user, as a deletion
-    * deletes them and with none of its side effects, and the arrival row. The cell that sealed the arrival's envelope when it did
+    * deletes them, with none of its side effects, and the revocations of the user; the arrival becomes `discarded` (at `at`), and
+    * stays so that the envelope of the move is not taken again. The cell that sealed the arrival's envelope when it did
     * something; nothing is done for any other arrival or none. */
-  def discard(userId: UserId, moveId: UUID): Task[Option[String]]
+  def discard(userId: UserId, moveId: UUID, at: Instant): Task[Option[String]]
 
-  /** Removes the arrivals that are older than `olderThan` and whose user is not here; how many. */
+  /** Removes the arrivals (`kept` and `discarded` ones among them) that are older than `olderThan` and whose user is not here; how
+    * many. */
   def removeStaleArrivals(olderThan: Instant): Task[Int]
 
   /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token that has
@@ -55,6 +60,9 @@ object UserMoveRepository:
 
     /** The arrival, the user, an identifier, a passkey or a token is held already as above: nothing was written. */
     case Taken
+
+    /** The arrival of this move was abandoned (`discarded`): nothing was written, and the envelope is of no use any more. */
+    case Discarded
 
   enum Completed:
     /** Done now. `changed`: the rows were not what the digest said, so what was written after the export did not travel. */

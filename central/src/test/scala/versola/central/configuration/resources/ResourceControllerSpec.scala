@@ -450,7 +450,7 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Conflict,
       setup = service => service.rotateSecret.failsWith(ResourceService.SecretRotationInProgress),
     ),
-    test("registry scopes resources to the edge in an edge-issued internal token") {
+    test("registry is auth's: an edge-issued internal token is refused, and no resource is read for it") {
       for
         client <- ZIO.service[Client]
         service = stub[ResourceService]
@@ -477,13 +477,8 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Request.get(URL.empty / "configuration" / "resources" / "registry")
             .addHeader(Header.Authorization.Bearer(token)),
         )
-        payload <- decodeJsonBody[GetResourcesRegistryResponse](response)
-      yield assertTrue(
-        response.status == Status.Ok,
-        service.getResourcesForSync.calls == List(Some(edgeId)),
-        payload.resources.map(_.resourceId) == resourceRecords.map(_.resourceId),
-      )
-    }.provideSomeLayer(TestClient.layer),
+      yield assertTrue(response.status == Status.Unauthorized, service.getResourcesForSync.calls.isEmpty)
+    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
     test("registry exposes the auth resource secret only") {
       for
         client <- ZIO.service[Client]

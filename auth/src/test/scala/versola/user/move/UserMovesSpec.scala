@@ -286,6 +286,17 @@ object UserMovesSpec extends UnitSpecBase:
           drafts <- second.audit.recorded
         yield assertTrue(outcome == Left(MoveError.UserExists), drafts.isEmpty)
       },
+      test("is refused with arrival_discarded when the move was abandoned here, and nothing is recorded") {
+        val first = Cell(Some(one))
+        val second = Cell(Some(two))
+        for
+          _ <- second.moves.write.succeedsWith(Written.Discarded)
+          _ <- knowing(second)
+          result <- exported(first)
+          outcome <- arriveOf(second, result.envelope)
+          drafts <- second.audit.recorded
+        yield assertTrue(outcome == Left(MoveError.ArrivalDiscarded), MoveError.ArrivalDiscarded.code == "arrival_discarded", drafts.isEmpty)
+      },
       test("is refused when the envelope was sealed by another cell than the one named, for another user, or for another move; nothing is written") {
         val first = Cell(Some(one))
         val second = Cell(Some(two))
@@ -397,12 +408,14 @@ object UserMovesSpec extends UnitSpecBase:
       test("removes what a pending arrival left, with the event user.arrival_discarded naming the cell it came from") {
         val cell = Cell(Some(two))
         for
+          _ <- TestClock.setTime(now)
           _ <- cell.moves.discard.succeedsWith(Some("kz-1"))
           service <- cell.service
           _ <- service.forgetArrival(userId, moveOne)
           drafts <- cell.audit.recorded
         yield assertTrue(
-          cell.moves.discard.calls == List((userId, moveOne)),
+          // the cell's own clock stamps the discarded arrival
+          cell.moves.discard.calls == List((userId, moveOne, now)),
           audited(drafts, AuthAuditKinds.UserArrivalDiscarded, AuthAuditDetails.UserMoved(cell = "kz-1")),
         )
       },

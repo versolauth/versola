@@ -228,6 +228,14 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           text <- body(response)
         yield assertTrue(response.status == Status.Conflict, text == """{"error":"user_exists"}""")
       },
+      test("is 409 arrival_discarded for an envelope of a move that was abandoned here: a code of its own, not user_exists") {
+        val service = stub[UserMoves]
+        for
+          _ = service.arrive.returnsWith(refusing(MoveError.ArrivalDiscarded))
+          response <- call(post("/users/arrivals", arrived), service)
+          text <- body(response)
+        yield assertTrue(response.status == Status.Conflict, text == """{"error":"arrival_discarded"}""")
+      },
       test("is 400 for an envelope that is not for this cell, not of this use, forged or expired, and for a document it does not take") {
         val service = stub[UserMoves]
         val refused = List(

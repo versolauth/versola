@@ -5,7 +5,7 @@ import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellRegistry
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import versola.util.theme.{ThemePresets, ThemeVariables}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
@@ -65,7 +65,7 @@ object ThemeController extends AuditedController:
   val syncThemesEndpoint =
     (Method.GET / "configuration" / "themes" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[ThemeService]
         themes <- service.getAllThemes
       yield Response.json(GetAllThemesResponse(themes).toJson)

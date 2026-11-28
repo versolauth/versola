@@ -105,7 +105,11 @@ object RevocationService:
               // being named. The revocation is recorded in the same transaction as the expiry; the
               // push to the client's back channel follows.
               Clock.instant.flatMap: revokedAt =>
-                sessionRepository.deleteByFamily(record.familyId, RevocationTerms.forFamily(client, RevocationCause.Revoke)) *>
+                sessionRepository.deleteByFamily(
+                  record.familyId,
+                  record.userId,
+                  RevocationTerms.forFamily(client, RevocationCause.Revoke),
+                ) *>
                   accessTokenRevocationService.announceFamily(
                     client = client,
                     family = record.familyId,

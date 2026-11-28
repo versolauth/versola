@@ -2,11 +2,14 @@ package versola.user.move
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.oauth.client.model.TenantId
+import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.user.PostgresUserRepository
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{Completed, Written}
 import versola.util.postgres.BasicCodecs
+import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import zio.json.ast.Json
 import zio.{Chunk, Clock, Task, ZLayer}
 
@@ -29,6 +32,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private given DbCodec[Role] = DbCodec.derived[Role]
   private given DbCodec[Consent] = DbCodec.derived[Consent]
   private given DbCodec[RefreshToken] = DbCodec.derived[RefreshToken]
+  private given DbCodec[Revocation] = DbCodec.derived[Revocation]
 
   /** The rows of the user for the move `moveId`, those refresh tokens that have not expired at `liveAt` (all of them with none). */
   private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[UserMoveDocument] =
@@ -55,6 +59,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                                 FROM refresh_tokens
                                 WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
                                 ORDER BY issued_at, id""".query[RefreshToken].run().toList,
+          // The revocations of the user that still refuse something: a token revoked here must stay revoked where the user goes.
+          revocations = sql"""SELECT revoked_key, expires_at, issued_before, cause, tenant_id
+                              FROM auth_revocations
+                              WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+                              ORDER BY revoked_key""".query[Revocation].run().toList,
         )
 
   override def read(userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]] =
@@ -134,6 +143,20 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                     ${token.requestedClaims}, ${textArray(token.uiLocales)}, ${token.nonce}, ${token.acr}, ${token.amr}, ${token.authTime},
                     ${token.cnf}, ${jsonbArray(token.authorizationDetails)})""".update.run()
 
+  /** The revocations of the document that have not expired, written as the revocation service writes them: an entry the cell holds
+    * already is widened and never narrowed (a replace must not drop what was recorded here since the export), and the feed an edge pulls
+    * and the cache of every replica learn of them through the same table. A key this build does not decode is not written (the
+    * document was checked when it was decoded). */
+  private def insertRevocations(document: UserMoveDocument, at: Instant)(using DbCon): Unit =
+    document.revocations.filter(_.expiresAt.isAfter(at)).foreach: revocation =>
+      RevocationKey.decode(revocation.key).foreach: key =>
+        PostgresAuthRevocationRepository.upsertCarried(
+          revocation = RevocationRecord(key = key, expiresAt = revocation.expiresAt, issuedBefore = revocation.issuedBefore),
+          cause = revocation.cause,
+          tenantId = revocation.tenantId.map(TenantId(_)),
+          userId = UserId(document.userId),
+        )
+
   override def write(document: UserMoveDocument, from: String, at: Instant): Task[Written] =
     xa.transactMeasured("write-user-from-move"):
       val userId = document.userId
@@ -143,17 +166,22 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
         // The same move again. Only a `pending` arrival whose user is here is brought up to date: a `kept` one is done with, and a
         // `pending` one with no user here means the user was deleted or moved on since, which an old envelope must not undo.
         case Some((moveId, _, state)) if moveId == document.moveId =>
-          if ArrivalState.parse(state).contains(ArrivalState.Pending) && present && !clash(document) then
+          val arrival = ArrivalState.parse(state)
+          if arrival.contains(ArrivalState.Pending) && present && !clash(document) then
             PostgresUserRepository.purge(userId)
             insertRows(document)
+            insertRevocations(document, at)
             sql"UPDATE user_arrivals SET from_cell = $from, at = $at WHERE user_id = $userId".update.run()
             Written.Replaced
+          // The move was abandoned: its envelope, still valid for a few minutes, is not taken again.
+          else if arrival.contains(ArrivalState.Discarded) then Written.Discarded
           else Written.Taken
         // Another move than the one seen, or none: a user that is here has no `pending` arrival of this move, and is not overwritten.
         case _ =>
           if present || clash(document) then Written.Taken
           else
             insertRows(document)
+            insertRevocations(document, at)
             // The user is here, so whatever said they had left (an earlier move out of this cell) no longer holds.
             sql"DELETE FROM user_departures WHERE user_id = $userId".update.run()
             document.refreshTokens.foreach(token => sql"DELETE FROM departed_refresh_tokens WHERE id = ${token.id}".update.run())
@@ -166,15 +194,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   override def keep(userId: UserId, moveId: UUID, at: Instant): Task[Boolean] =
     xa.transactMeasured("keep-user-arrival"):
       lock(userId)
-      sql"UPDATE user_arrivals SET state = ${ArrivalState.Kept.value}, at = $at WHERE user_id = $userId AND move_id = $moveId".update.run() > 0
+      // An arrival that was abandoned has nothing of the user left to keep.
+      sql"""UPDATE user_arrivals SET state = ${ArrivalState.Kept.value}, at = $at
+            WHERE user_id = $userId AND move_id = $moveId AND state <> ${ArrivalState.Discarded.value}""".update.run() > 0
 
-  override def discard(userId: UserId, moveId: UUID): Task[Option[String]] =
+  override def discard(userId: UserId, moveId: UUID, at: Instant): Task[Option[String]] =
     xa.transactMeasured("discard-user-arrival"):
       lock(userId)
       findArrival(userId) match
         case Some((arrived, from, state)) if arrived == moveId && ArrivalState.parse(state).contains(ArrivalState.Pending) =>
           PostgresUserRepository.purge(userId)
-          sql"DELETE FROM user_arrivals WHERE user_id = $userId".update.run()
+          // Their revocations came with the rows and go with them; the cell the user stays in still holds its own.
+          sql"DELETE FROM auth_revocations WHERE user_id = $userId".update.run()
+          sql"UPDATE user_arrivals SET state = ${ArrivalState.Discarded.value}, at = $at WHERE user_id = $userId".update.run()
           Some(from)
         case _ => None
 

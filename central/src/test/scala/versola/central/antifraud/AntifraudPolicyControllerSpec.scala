@@ -31,11 +31,12 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
     ruleWeights = Map("velocity_phone_1h" -> 40),
     shadowRules = Set("velocity_ip_1m"),
   )
-  private val state = PolicyState(settingsVersion = 4, settings = Some(settings), listsVersion = 11)
-  private val lists = PolicyLists(
+  private val state = PolicyState(settingsVersion = 4, settings = Some(settings), listsVersion = 11, listsDigest = "digest-11")
+  private val lists = PolicyListsResponse(
     version = 11,
     full = true,
     removed = Nil,
+    digest = "digest-11",
     entries = List(
       ListEntryRecord(
         id = UUID.fromString("00000000-0000-0000-0000-0000000000e1"),
@@ -118,7 +119,7 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         body <- response.body.asString
       yield assertTrue(
         response.status == Status.Ok,
-        body.fromJson[PolicyLists] == Right(lists),
+        body.fromJson[PolicyListsResponse] == Right(lists),
         settingsService.state.calls.isEmpty,
       )
     },
@@ -126,7 +127,7 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       val settingsService = stub[AntifraudSettingsService]
       val listService = stub[AntifraudListService]
       val removedId = UUID.fromString("00000000-0000-0000-0000-0000000000e2")
-      val delta = PolicyLists(version = 13, full = false, entries = Nil, removed = List(removedId))
+      val delta = PolicyListsResponse(version = 13, full = false, entries = Nil, removed = List(removedId), digest = "digest-13")
       for
         _ <- listService.lists.succeedsWith(lists)
         raw <- authToken
@@ -137,13 +138,47 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(
         whole.status == Status.Ok,
         changes.status == Status.Ok,
-        listService.lists.calls == List(None, Some(11L)),
-        body.fromJson[PolicyLists] == Right(delta),
+        listService.lists.calls == List((None, None), (Some(11L), None)),
+        body.fromJson[PolicyListsResponse] == Right(delta),
+        body.contains(""""digest":"digest-13""""),
         body.contains(""""full":false"""),
         body.contains(""""entries":[]"""),
         body.contains(s""""removed":["$removedId"]"""),
       )
     },
+    test("the lists endpoint passes the digest of the copy to the service, and a whole copy answer is the service's") {
+      val settingsService = stub[AntifraudSettingsService]
+      val listService = stub[AntifraudListService]
+      for
+        _ <- listService.lists.succeedsWith(lists)
+        raw <- authToken
+        response <- run(
+          Request.get(listsSync.addQueryParam(
+            "since",
+            "11",
+          ).addQueryParam("digest", "digest-of-the-copy")).addHeader(Header.Authorization.Bearer(raw)),
+          settingsService,
+          listService,
+        )
+        body <- response.body.asString
+      yield assertTrue(
+        response.status == Status.Ok,
+        listService.lists.calls == List((Some(11L), Some("digest-of-the-copy"))),
+        body.fromJson[PolicyListsResponse] == Right(lists),
+      )
+    },
+    test("the lists endpoint with a digest is refused without auth's token, and an edge's, and nothing is read") {
+      val settingsService = stub[AntifraudSettingsService]
+      val listService = stub[AntifraudListService]
+      val edges = stub[EdgeService]
+      val url = listsSync.addQueryParam("since", "3").addQueryParam("digest", "d")
+      for
+        _ <- edges.find.succeedsWith(Some(TestCentralConfig.edgeRecord))
+        raw <- TestCentralConfig.edgeToken
+        anonymous <- run(Request.get(url), settingsService, listService)
+        edge <- run(Request.get(url).addHeader(Header.Authorization.Bearer(raw)), settingsService, listService, edges)
+      yield assertTrue(anonymous.status == Status.Unauthorized, edge.status == Status.Unauthorized, listService.lists.calls.isEmpty)
+    } @@ TestAspect.silentLogging,
     test("a `since` that is not a whole number is 400 and nothing is read") {
       val settingsService = stub[AntifraudSettingsService]
       val listService = stub[AntifraudListService]

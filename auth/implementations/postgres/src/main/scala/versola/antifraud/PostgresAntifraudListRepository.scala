@@ -3,6 +3,7 @@ package versola.antifraud
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
+import versola.util.ListDigestEntry
 import versola.util.postgres.BasicCodecs
 import zio.{Duration, Task, ZLayer, durationInt}
 
@@ -168,6 +169,14 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
         FROM af_list_entry WHERE expires_at IS NULL OR expires_at > $now
       """.query[ListedRow].run().iterator.flatMap(_.toListed).toList
 
+  override def digestEntries(now: Instant): Task[List[ListDigestEntry]] =
+    xa.transactMeasured("antifraud-list-digest-entries"):
+      timed()
+      sql"""
+        SELECT id, type, value_type, value, tenant_id, expires_at, reason, source, shadow
+        FROM af_list_entry WHERE expires_at IS NULL OR expires_at > $now
+      """.query[DigestRow].run().iterator.map(_.toEntry).toList
+
   override def addHits(hits: List[ListHit]): Task[Unit] =
     if hits.isEmpty then zio.ZIO.unit
     else
@@ -210,6 +219,30 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
     def toCopy: AntifraudListRepository.Copy = AntifraudListRepository.Copy(version, fullCopiedAt)
 
   private case class Counts(matched: Long, total: Long) derives DbCodec
+
+  private case class DigestRow(
+      id: UUID,
+      listType: String,
+      valueType: String,
+      value: String,
+      tenantId: Option[String],
+      expiresAt: Option[Instant],
+      reason: Option[String],
+      source: String,
+      shadow: Boolean,
+  ) derives DbCodec:
+    def toEntry: ListDigestEntry =
+      ListDigestEntry(
+        id = id,
+        listType = listType,
+        valueType = valueType,
+        value = value,
+        tenantId = tenantId,
+        expiresAt = expiresAt,
+        reason = reason,
+        source = source,
+        shadow = shadow,
+      )
 
   private case class ListedRow(
       id: UUID,

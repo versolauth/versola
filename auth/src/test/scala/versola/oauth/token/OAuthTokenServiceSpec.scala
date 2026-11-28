@@ -1147,6 +1147,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
             List((testClient, familyId1, userId1.toString, now.plus(testClient.accessTokenTtl))),
           env.tokenRepo.deleteByFamily.calls == List((
             familyId1,
+            userId1,
             RevocationTerms(
               cause = RevocationCause.CodeReplay,
               ttl = testClient.accessTokenTtl,

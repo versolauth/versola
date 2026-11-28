@@ -178,6 +178,7 @@ object RevocationServiceSpec extends UnitSpecBase:
           env.tokenRepository.deleteByFamily.calls ==
             List((
               familyId1,
+              userId1,
               RevocationTerms(
                 cause = RevocationCause.Revoke,
                 ttl = testClient.accessTokenTtl,
@@ -574,6 +575,8 @@ object RevocationServiceSpec extends UnitSpecBase:
                 RevocationCause.Revoke,
                 // the feed serves a revoked token to the edges of its client's tenant
                 Some(client.tenantId),
+                // the record is the user's, and goes with them when they move to another cell
+                Some(userId1),
               ),
             ),
             deliveries.map(d => (d.audience.toList, d.tenantId, d.uri, d.subject)) ==
@@ -600,6 +603,16 @@ object RevocationServiceSpec extends UnitSpecBase:
             repository.revoke.calls.size == 1,
             outbox.submit.calls.isEmpty,
           )
+        },
+        test("records no user for a token whose subject is not a user id (a client's own token)") {
+          val repository = stub[AuthRevocationRepository]
+          val outbox = stub[BackChannelOutbox]
+          val service = AccessTokenRevocationService.Impl(outbox, repository, stub[RevocationCache])
+          for
+            now <- Clock.instant
+            _ <- repository.revoke.succeedsWith(())
+            _ <- service.revoke(testClient, accessTokenPayload(now).copy(subject = "client-credentials-subject"))
+          yield assertTrue(repository.revoke.calls.map(_._4) == List(None))
         },
         test("pushes nothing and fails when the record could not be written") {
           val repository = stub[AuthRevocationRepository]

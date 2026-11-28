@@ -262,7 +262,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           record1 = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
 
           // The no-write path still has to refuse: revocation is an `expires_at` write, and the
           // caller's own read can be older than it.
@@ -374,7 +374,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           record2 = tokenRecord2(now, refreshTtl).copy(cnf = Some(Cnf.certificate("certificate-1")))
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, None, record2, None)
-          _ <- env.repository.deleteByFamily(record1.familyId, terms)
+          _ <- env.repository.deleteByFamily(record1.familyId, userId1, terms)
 
           revoked <- env.repository.renewBoundToken(refreshToken1, None, Some(Cnf.certificate("certificate-2")))
           revokedNarrowing <- env.repository.renewBoundToken(refreshToken1, Some(record1.scope.take(1)), Some(Cnf.certificate("certificate-2")))
@@ -548,7 +548,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           // The path a replayed authorization code takes: nothing of the chain is presented,
           // only the family the code committed to.
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
           tipAfter <- env.repository.findToken(refreshToken2)
         yield assertTrue(tipAfter.isEmpty)
       },
@@ -561,11 +561,14 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           _ <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Fam(familyId1))
         yield assertTrue(
           // `fam`, with no issuance bound: nothing can issue a token under a revoked family.
           entries.get(RevocationKey.Fam(familyId1)).exists(_.issuedBefore.isEmpty),
           entries.get(RevocationKey.Fam(familyId1)).exists(_.expiresAt == now.plus(terms.ttl)),
           entries.size == 1,
+          // the record names the user of the family, so that it travels with them
+          user.contains(record1.userId),
         )
       },
       test("revokeFamily records nothing for a token that is not a retired member of the client's family") {
@@ -588,11 +591,14 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           // The path of a replayed authorization code after the sweep took the chain's rows:
           // the tokens the first exchange issued are still valid for their lifetime.
-          _ <- env.repository.deleteByFamily(familyId2, terms)
+          _ <- env.repository.deleteByFamily(familyId2, userId2, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Fam(familyId2))
         yield assertTrue(
           entries.keySet == Set(RevocationKey.Fam(familyId2)),
           entries.get(RevocationKey.Fam(familyId2)).exists(_.expiresAt == now.plus(terms.ttl)),
+          // the record names the user the family belongs to, so that it goes with them when they move to another cell
+          user.contains(userId2),
         )
       },
       test("deleteByFamily expires the retired generations of the family as well as its tip") {
@@ -606,7 +612,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // What a client's `/revoke` of its refresh token does: the whole family, not the one row
           // the client presented. The retired row names the family a later replay of it would
           // resolve to, so it must not outlive the revocation.
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
           retiredAfter <- env.rowVersion(refreshToken1)
           tip <- env.repository.findToken(refreshToken2)
         yield assertTrue(
@@ -621,7 +627,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           _ <- env.repository.createRefreshToken(refreshToken1, None, tokenRecord1(now, refreshTtl), None)
 
-          _ <- env.repository.deleteByFamily(familyId2, terms)
+          _ <- env.repository.deleteByFamily(familyId2, userId2, terms)
           stillLive <- env.repository.findToken(refreshToken1)
         yield assertTrue(stillLive.isDefined)
       },
@@ -642,7 +648,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // `zipPar` does not force that interleaving, so this pins the invariant rather than
           // reproducing the race: it passes against an unlocked implementation too.
           _ <- env.repository.createRefreshToken(refreshToken3, Some(refreshToken2), record1, None).either
-            .zipPar(env.repository.deleteByFamily(familyId1, terms))
+            .zipPar(env.repository.deleteByFamily(familyId1, userId1, terms))
 
           live <- ZIO.foreach(List(refreshToken1, refreshToken2, refreshToken3))(env.repository.findToken)
         yield assertTrue(live.forall(_.isEmpty))
@@ -808,4 +814,10 @@ object RefreshTokenRepositorySpec:
     *   the row's physical tuple version (`xmin`): it changes on any UPDATE, so equal values
     *   before and after a call prove the call wrote nothing.
     */
-  case class Env(repository: SessionRepository, rowVersion: MAC => Task[Option[String]], revocations: RevocationRepository)
+  case class Env(
+      repository: SessionRepository,
+      rowVersion: MAC => Task[Option[String]],
+      revocations: RevocationRepository,
+      // The user a stored revocation names, which no method of the trait returns: the storage's runner reads it.
+      revocationUser: RevocationKey => Task[Option[UserId]],
+  )

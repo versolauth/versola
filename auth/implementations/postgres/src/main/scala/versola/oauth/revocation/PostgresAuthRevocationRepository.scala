@@ -17,14 +17,15 @@ import versola.util.revocation.{
 import zio.{Clock, Task, ZEnvironment, ZIO, ZLayer}
 
 import java.time.Instant
+import java.util.UUID
 
 class PostgresAuthRevocationRepository(xa: TransactorZIO)
   extends PostgresRevocationRepository(xa, PostgresAuthRevocationRepository.Table),
     AuthRevocationRepository:
 
-  override def revoke(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId]): Task[Unit] =
+  override def revoke(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId]): Task[Unit] =
     xa.transactMeasured("revoke-token"):
-      PostgresAuthRevocationRepository.upsert(revocation, cause, tenantId)
+      PostgresAuthRevocationRepository.upsert(revocation, cause, tenantId, userId)
     .unit
 
   private given DbCodec[FeedRow] = DbCodec.derived
@@ -85,6 +86,7 @@ object PostgresAuthRevocationRepository:
       Revocation(key = RevocationKey.Sub(userId.toString), expiresAt = now.plus(terms.ttl), issuedBefore = Some(now)),
       terms.cause,
       terms.tenantId,
+      Some(userId),
     )
 
   /** Writes a revocation on the caller's connection, so that a repository method which ends a
@@ -114,22 +116,32 @@ object PostgresAuthRevocationRepository:
     * database has one clock; every row taking its `revoked_at` from it is what makes the cursor
     * comparable across replicas at all.
     */
-  def upsert(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId])(using DbCon): Int =
-    upsertStatement(revocation, cause, tenantId).run()
+  def upsert(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId])(using DbCon): Int =
+    upsertStatement(revocation, cause.code, tenantId, userId).run()
+
+  /** A revocation as a move document carries it: the cause is the text the old cell stored, which this build may not have a case for.
+    * Widens an entry already there, like [[upsert]]. */
+  def upsertCarried(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: UserId)(using DbCon): Int =
+    upsertStatement(revocation, cause, tenantId, Some(userId)).run()
 
   /** [[upsert]] for several keys of one cause at once, as one batch on the caller's connection: a method that ends
     * several families or sessions in one transaction writes their records in one round trip rather than one each.
     */
-  def upsertAll(revocations: List[Revocation], cause: RevocationCause, tenantId: Option[TenantId])(using DbCon): Unit =
+  def upsertAll(revocations: List[Revocation], cause: RevocationCause, tenantId: Option[TenantId], userId: Option[UserId])(using
+      DbCon,
+  ): Unit =
     if revocations.nonEmpty then
-      batchUpdate(revocations)(upsertStatement(_, cause, tenantId))
+      batchUpdate(revocations)(upsertStatement(_, cause.code, tenantId, userId))
       ()
 
-  private def upsertStatement(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId]): Update =
+  /** `user_id` is the user the revocation concerns, so that a move of the user can carry it (`V0038`); a row that is not widened
+    * keeps what it had, and one written without a user keeps the user it was given before. */
+  private def upsertStatement(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: Option[UserId]): Update =
     val tenant: Option[String] = tenantId.map(identity[String])
+    val user: Option[UUID] = userId.map(identity[UUID])
     sql"""
-      INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id)
-      VALUES (${revocation.key.encoded}, NOW(), ${revocation.expiresAt}, ${revocation.issuedBefore}, ${cause.code}, $tenant)
+      INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)
+      VALUES (${revocation.key.encoded}, NOW(), ${revocation.expiresAt}, ${revocation.issuedBefore}, $cause, $tenant, $user)
       ON CONFLICT (revoked_key) DO UPDATE
       SET revoked_at    = EXCLUDED.revoked_at,
           expires_at    = GREATEST(auth_revocations.expires_at, EXCLUDED.expires_at),
@@ -137,7 +149,8 @@ object PostgresAuthRevocationRepository:
                             WHEN auth_revocations.issued_before IS NULL OR EXCLUDED.issued_before IS NULL THEN NULL
                             ELSE GREATEST(auth_revocations.issued_before, EXCLUDED.issued_before)
                           END,
-          cause         = EXCLUDED.cause
+          cause         = EXCLUDED.cause,
+          user_id       = COALESCE(EXCLUDED.user_id, auth_revocations.user_id)
       WHERE auth_revocations.expires_at < EXCLUDED.expires_at
          OR (auth_revocations.issued_before IS NOT NULL
              AND (EXCLUDED.issued_before IS NULL OR auth_revocations.issued_before < EXCLUDED.issued_before))

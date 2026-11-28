@@ -13,7 +13,7 @@ import versola.central.configuration.{
   GetAuthorizationDetailTypesSyncResponse,
   UpdateAuthorizationDetailTypeRequest,
 }
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
@@ -46,7 +46,7 @@ object AuthorizationDetailTypeController extends AuditedController:
   val getAllTypesSyncEndpoint =
     (Method.GET / "configuration" / "authorization-detail-types" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[AuthorizationDetailTypeService]
         types <- service.getAllTypes
         response = types.map(record =>

@@ -457,7 +457,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f <- fixture
           _ <- cellsAnswer(f)
           _ <- f.client.keepArrival.returnsZIOOnCall:
-            case n if n <= failures => ZIO.fail(AuthClient.CellRefused(409, Some("no_arrival")))
+            case n if n <= failures => ZIO.fail(AuthClient.CellRefused(503, None))
             case _ => ZIO.unit
           _ <- begun(f, MovePhase.Arrived)
           _ <- f.processor.processOnce
@@ -477,6 +477,84 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
         )
+      },
+      test(
+        "a target that has no arrival to keep (no_arrival or arrival_discarded) is asked MaxAttempts times, then parked: flipped, keep_failed, not hammered",
+      ) {
+        ZIO.foreach(List("no_arrival", "arrival_discarded")): code =>
+          for
+            f <- fixture
+            _ <- cellsAnswer(f)
+            _ <- f.client.keepArrival.failsWith(AuthClient.CellRefused(409, Some(code)))
+            _ <- begun(f, MovePhase.Arrived)
+            _ <- f.processor.processOnce
+            _ <- failedAt(settings.maxAttempts, f)
+            parked <- f.moves.find(userId)
+            asked = f.client.keepArrival.calls.size
+            // a day short of nothing: passes of the processor for almost the whole parking change nothing
+            _ <- ZIO.foreachDiscard(1 to 5)(_ => TestClock.adjust(settings.parkedFor.dividedBy(6)) *> f.processor.processOnce)
+            stillParked <- f.moves.find(userId)
+            unfinished <- f.moves.unfinished(userId)
+            involves <- f.moves.involvesUnfinished(source)
+            moves <- f.moves.countUnfinishedByPhase
+            directory <- f.moves.cellOf(userId)
+          yield assertTrue(
+            parked.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Flipped, settings.maxAttempts, Some("keep_failed"))),
+            asked == settings.maxAttempts,
+            stillParked.map(_.phase).contains(MovePhase.Flipped),
+            // five sixths of the parking passed, and the processor asked once more at most (the first pass after the lease)
+            f.client.keepArrival.calls.size <= settings.maxAttempts + 1,
+            unfinished,
+            involves,
+            moves.get(MovePhase.Flipped).contains(1L),
+            directory.contains(target),
+            f.client.completeDeparture.calls.isEmpty,
+            f.client.cancelDeparture.calls.isEmpty,
+            f.client.discardArrival.calls.isEmpty,
+          )
+        .map(results => results.reduce(_ && _))
+      },
+      test(
+        "the process dies at the write that parks a keep that cannot succeed, before it took effect and after: it is parked in the end, never done or failed",
+      ) {
+        ZIO.foreach(List(false, true)): applied =>
+          for
+            f <- fixture
+            _ <- cellsAnswer(f)
+            _ <- f.client.keepArrival.failsWith(AuthClient.CellRefused(409, Some("no_arrival")))
+            _ <- begun(f, MovePhase.Arrived)
+            _ <- f.processor.processOnce
+            _ <- failedAt(settings.maxAttempts - 1, f)
+            // the next failed attempt is the one that parks: its retry write is the first write after the claim
+            _ <- f.moves.crashAt(1, applied)
+            _ <- f.processor.processOnce
+            _ <- f.moves.revive
+            _ <- TestClock.adjust(settings.lease + settings.maxBackoff + 1.second)
+            _ <- failedAt(2, f)
+            move <- f.moves.find(userId)
+          yield assertTrue(
+            move.map(m => (m.phase, m.error)).contains((MovePhase.Flipped, Some("keep_failed"))),
+            move.exists(_.attempts >= settings.maxAttempts),
+            move.exists(_.notBefore.isAfter(Instant.EPOCH.plusSeconds(settings.parkedFor.toSeconds / 2))),
+            f.client.completeDeparture.calls.isEmpty,
+          )
+        .map(results => results.reduce(_ && _))
+      },
+      test("a parked move is tried again after the parking, and is done once the target can keep the arrival") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.keepArrival.returnsZIOOnCall:
+            case n if n <= settings.maxAttempts => ZIO.fail(AuthClient.CellRefused(409, Some("no_arrival")))
+            case _ => ZIO.unit
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.processor.processOnce
+          _ <- failedAt(settings.maxAttempts, f)
+          before = f.client.keepArrival.calls.size
+          _ <- TestClock.adjust(settings.parkedFor + 1.second)
+          _ <- f.processor.processOnce
+          move <- f.moves.find(userId)
+        yield assertTrue(before == settings.maxAttempts, move.map(_.phase).contains(MovePhase.Done))
       },
       test("a target that is no longer registered has nothing to keep: the source is told to drop all the same") {
         for
@@ -662,6 +740,63 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // the one that lost the update told neither cell anything
           f.client.discardArrival.calls.isEmpty,
           f.client.cancelDeparture.calls.isEmpty,
+        )
+      },
+      test("one abandons while the other is about to redeliver: nothing is delivered after the discard, and nothing is recorded") {
+        for
+          f <- fixture
+          other <- fixtureOver(f.moves)
+          _ <- cellsAnswer(f)
+          _ <- cellsAnswer(other)
+          // the source changed the rows since the delivery, so the instance that redelivers has something to deliver
+          _ <- other.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2"))
+          _ <- begun(f, MovePhase.Arrived)
+          seen <- f.moves.find(userId).someOrFailException
+          _ <- f.processor.step(seen.copy(attempts = settings.maxAttempts))
+          abandoned <- f.moves.find(userId)
+          _ <- other.processor.step(seen)
+          move <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          abandoned.map(_.phase).contains(MovePhase.Failed),
+          move == abandoned,
+          other.client.arrive.calls.isEmpty,
+          other.client.keepArrival.calls.isEmpty,
+          directory.contains(source),
+        )
+      },
+      test("a target that refuses the delivery as discarded ends the work of that instance: no retry, no attempt counted") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.exportDeparture.succeedsWith(AuthClient.DepartureExport("envelope-2", "digest-2"))
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(409, Some("arrival_discarded")))
+          _ <- begun(f, MovePhase.Arrived)
+          seen <- f.moves.find(userId).someOrFailException
+          _ <- f.processor.step(seen)
+          move <- f.moves.find(userId)
+        yield assertTrue(
+          f.client.arrive.calls.size == 1,
+          move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Arrived, 0, None)),
+          f.client.keepArrival.calls.isEmpty,
+        )
+      },
+      test("an instance that saw the move flipped does not keep after another finished it") {
+        for
+          f <- fixture
+          other <- fixtureOver(f.moves)
+          _ <- cellsAnswer(f)
+          _ <- cellsAnswer(other)
+          _ <- begun(f, MovePhase.Flipped)
+          seen <- f.moves.find(userId).someOrFailException
+          _ <- other.processor.step(seen)
+          done <- f.moves.find(userId)
+          _ <- f.processor.step(seen)
+        yield assertTrue(
+          done.map(_.phase).contains(MovePhase.Done),
+          other.client.keepArrival.calls.size == 1,
+          f.client.keepArrival.calls.isEmpty,
+          f.client.completeDeparture.calls.isEmpty,
         )
       },
       test("a move is never abandoned from flipped, whatever an instance believes: the attempts do not matter after the flip") {

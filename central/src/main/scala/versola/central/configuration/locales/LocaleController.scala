@@ -4,7 +4,7 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.topology.CellRegistry
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
@@ -59,7 +59,7 @@ object LocaleController extends AuditedController:
   val getLocalesSyncEndpoint =
     (Method.GET / "configuration" / "locales" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[LocaleService]
         active <- service.getActive
         default = active.find(_.isDefault).map(_.code).getOrElse("en")

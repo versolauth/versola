@@ -475,12 +475,15 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
           _ <- env.repository.invalidate(sessionId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
         yield assertTrue(
           // The `sid` claim of an access token is the session's public id, and the entry ends
           // nothing the user's other sessions hold: `sid`, no issuance bound.
           entries.keySet == Set(RevocationKey.Sid(publicId1)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.expiresAt == now.plus(5.minutes)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.issuedBefore.isEmpty),
+          // the record names the session's user, so that it goes with them when they move to another cell
+          user.contains(userId1),
         )
       },
       test("a session's revocation lasts as long as the longest-lived client the session served") {
@@ -534,10 +537,12 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           none <- recorded(env)
           _ <- env.repository.invalidateByPublicId(publicId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
         yield assertTrue(
           none.isEmpty,
           entries.keySet == Set(RevocationKey.Sid(publicId1)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.expiresAt == now.plus(5.minutes)),
+          user.contains(userId1),
         )
       },
       test("invalidateByPublicIdForUser records the session of its owner, and nothing for another user's") {
@@ -549,7 +554,8 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           refused <- recorded(env)
           _ <- env.repository.invalidateByPublicIdForUser(publicId1, userId1, terms)
           entries <- recorded(env)
-        yield assertTrue(refused.isEmpty, entries.keySet == Set(RevocationKey.Sid(publicId1)))
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
+        yield assertTrue(refused.isEmpty, entries.keySet == Set(RevocationKey.Sid(publicId1)), user.contains(userId1))
       },
       test("invalidateByUserId records the user as revoked up to the instant their sessions ended") {
         for
@@ -558,7 +564,9 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           _ <- env.repository.invalidateByUserId(userId1, terms)
           entries <- recorded(env)
           entry = entries.get(RevocationKey.Sub(userId1.toString))
+          user <- env.revocationUser(RevocationKey.Sub(userId1.toString))
         yield assertTrue(
+          user.contains(userId1),
           // `sub`, bounded by issuance: a token the user obtains by logging in again afterwards is
           // issued after `issuedBefore` and must keep working.
           entries.keySet == Set(RevocationKey.Sub(userId1.toString)),
@@ -726,4 +734,9 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
     )
 
 object SessionRepositorySpec:
-  case class Env(repository: SessionRepository, revocations: RevocationRepository)
+  case class Env(
+      repository: SessionRepository,
+      revocations: RevocationRepository,
+      // The user a stored revocation names, which no method of the trait returns: the storage's runner reads it.
+      revocationUser: RevocationKey => Task[Option[UserId]],
+  )

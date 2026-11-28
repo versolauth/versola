@@ -16,6 +16,8 @@ import zio.{Duration, ZLayer}
   * @param batchSize how many moves one pass of the processor takes
   * @param lease how long a move belongs to the instance that took it, before another may
   * @param maxBackoff the longest wait between two attempts of a step
+  * @param parkedFor the wait between two attempts of a step after the flip that the cell refuses for good (the target has no arrival
+  *   to keep) once `maxAttempts` of them are spent: long, so that it is not hammered, and not never, so that a repaired cell completes it
   */
 case class UserMoveSettings(
     settleFor: Duration = Duration.fromSeconds(2),
@@ -27,6 +29,7 @@ case class UserMoveSettings(
     batchSize: Int = 16,
     lease: Duration = Duration.fromSeconds(60),
     maxBackoff: Duration = Duration.fromSeconds(300),
+    parkedFor: Duration = Duration.fromSeconds(21600),
 )
 
 object UserMoveSettings:

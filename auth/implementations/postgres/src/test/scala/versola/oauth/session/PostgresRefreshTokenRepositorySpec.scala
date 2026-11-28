@@ -3,9 +3,12 @@ package versola.oauth.session
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.{DbCodec, sql}
 import versola.oauth.revocation.PostgresAuthRevocationRepository
+import versola.user.model.UserId
 import versola.util.MAC
 import versola.util.postgres.PostgresSpec
 import zio.{ZIO, ZLayer}
+
+import java.util.UUID
 
 object PostgresRefreshTokenRepositorySpec extends PostgresSpec, RefreshTokenRepositorySpec:
 
@@ -19,6 +22,10 @@ object PostgresRefreshTokenRepositorySpec extends PostgresSpec, RefreshTokenRepo
         PostgresSessionRepository(xa),
         token => xa.connect(sql"SELECT xmin::text FROM refresh_tokens WHERE id = $token".query[String].run().headOption),
         PostgresAuthRevocationRepository(xa),
+        key =>
+          xa.connect(
+            sql"SELECT user_id FROM auth_revocations WHERE revoked_key = ${key.encoded}".query[Option[UUID]].run().headOption.flatten.map(UserId(_)),
+          ),
       )
 
   override def beforeEach(env: RefreshTokenRepositorySpec.Env) =

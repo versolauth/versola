@@ -220,6 +220,7 @@ trait SessionRepository:
     *
     * Also what a client's `/revoke` of a refresh token ends: every row of the family, retired
     * generations included, since any of them could be the one in the wrong hands. Records
-    * `fam:<family>` in the same transaction.
+    * `fam:<family>` in the same transaction, naming `userId`, the user of the family, so that the record
+    * travels with the user when they move to another cell.
     */
-  def deleteByFamily(familyId: RefreshTokenFamilyId, revocation: RevocationTerms): Task[Unit]
+  def deleteByFamily(familyId: RefreshTokenFamilyId, userId: UserId, revocation: RevocationTerms): Task[Unit]

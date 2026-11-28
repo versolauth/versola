@@ -46,3 +46,14 @@ CREATE TABLE user_arrivals (
 );
 
 CREATE INDEX user_arrivals_at_idx ON user_arrivals (at);
+
+-- A user who moves takes with them what refuses their tokens in this cell (versolauth/versola#1051): a token revoked here and
+-- presented to the cell they moved to must not be honoured there for the rest of its life. So a revocation names the user it
+-- concerns when the writer knew one: `jti:` (the owner of the access token), `fam:` and `sid:` (the user of the family or the
+-- session) and `sub:` (the user itself). NULL for a revocation of a token that has no user (a client's own token) and for the rows
+-- written before this column: those expire within one access token lifetime and do not travel. Nullable and unnamed by the
+-- previous release's inserts, which therefore keep working on this schema.
+ALTER TABLE auth_revocations ADD COLUMN user_id UUID;
+
+-- What the export reads: the unexpired revocations of one user.
+CREATE INDEX auth_revocations_user_id_idx ON auth_revocations (user_id) WHERE user_id IS NOT NULL;

@@ -1,6 +1,7 @@
 package versola.central.antifraud
 
 import versola.central.users.AuthClient
+import versola.util.ListDigest
 import versola.util.{PageLimit, PageOffset}
 import zio.*
 
@@ -34,8 +35,10 @@ trait AntifraudListService:
   def audit(entryId: Option[UUID], limit: Option[PageLimit], caller: AntifraudCaller): IO[AntifraudListError | Throwable, AuditResponse]
 
   /** What a cell copies: the whole list, or the changes since `since` the version of its copy (see
-    * [[AntifraudListRepository.lists]]), and the version they were read at. */
-  def lists(since: Option[Long]): Task[PolicyLists]
+    * [[AntifraudListRepository.lists]]), and the version they were read at, with the digest of the list in the state the answer
+    * leaves the cell in. `digest` is the digest of the cell's own copy at `since`: a copy at the version central has with another
+    * digest, or at a version central has not reached (central was restored from a backup), is answered the whole list. */
+  def lists(since: Option[Long], digest: Option[String]): Task[PolicyListsResponse]
 
 object AntifraudListService:
 
@@ -56,16 +59,17 @@ object AntifraudListService:
   private val PurgeBatch = 1000
 
   /** The service, and the fiber that removes expired entries and old audit records, which stops with the scope. */
-  val live: ZLayer[AntifraudListRepository & AuthClient & Scope, Nothing, AntifraudListService] =
+  val live: ZLayer[AntifraudListRepository & AntifraudListDigests & AuthClient & Scope, Nothing, AntifraudListService] =
     ZLayer.fromZIO:
       for
         repository <- ZIO.service[AntifraudListRepository]
+        digests <- ZIO.service[AntifraudListDigests]
         authClient <- ZIO.service[AuthClient]
-        service = Impl(repository, authClient)
+        service = Impl(repository, digests, authClient)
         _ <- (ZIO.sleep(CleanUpInterval) *> service.cleanUp).forever.forkScoped
       yield service
 
-  class Impl(repository: AntifraudListRepository, authClient: AuthClient) extends AntifraudListService:
+  class Impl(repository: AntifraudListRepository, digests: AntifraudListDigests, authClient: AuthClient) extends AntifraudListService:
     private type Failure = AntifraudListError | Throwable
 
     private def check(request: NewListEntryRequest, caller: AntifraudCaller): IO[AntifraudListError, ListEntryCheck] =
@@ -156,7 +160,21 @@ object AntifraudListService:
     override def audit(entryId: Option[UUID], limit: Option[PageLimit], caller: AntifraudCaller): IO[Failure, AuditResponse] =
       repository.audit(entryId = entryId, limit = limit.getOrElse(PageLimit.Default), visibleTo = caller.visibleTo).map(AuditResponse(_))
 
-    override def lists(since: Option[Long]): Task[PolicyLists] = Clock.instant.flatMap(repository.lists(since, _))
+    override def lists(since: Option[Long], digest: Option[String]): Task[PolicyListsResponse] =
+      for
+        now <- Clock.instant
+        current <- digests.current
+        // A cell that is ahead of central, or at central's version with other entries, has a copy of a history central does not have
+        diverged = since.exists(_ > current.version) || (since.contains(current.version) && digest.exists(_ != current.digest))
+        read <- if diverged then repository.active(now) else repository.lists(since, now)
+        // The digest of the list as the cell holds it after the answer: central's, unless the lists moved on between the two reads
+        answered <-
+          if read.version == current.version then ZIO.succeed((read, current.digest))
+          else if read.full then ZIO.succeed((read, ListDigest.of(read.entries.map(_.toDigestEntry))))
+          else repository.active(now).map(whole => (whole, ListDigest.of(whole.entries.map(_.toDigestEntry))))
+      yield
+        val (lists, listsDigest) = answered
+        PolicyListsResponse(version = lists.version, full = lists.full, entries = lists.entries, removed = lists.removed, digest = listsDigest)
 
     /** The entries with how often they matched, which the cells say. */
     private def counted(entries: List[ListEntryRecord]): Task[List[ListEntryResponse]] =

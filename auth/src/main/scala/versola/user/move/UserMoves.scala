@@ -77,6 +77,9 @@ enum MoveError(val code: String):
   /** The user is here, or was brought by a move that is done, or an identifier, a passkey or a token is held by someone else. */
   case UserExists extends MoveError("user_exists")
 
+  /** The move that sent this envelope was abandoned here: the envelope is of no use any more. */
+  case ArrivalDiscarded extends MoveError("arrival_discarded")
+
   /** This cell has no arrival of that move to keep. */
   case NoArrival extends MoveError("no_arrival")
 
@@ -226,8 +229,12 @@ object UserMoves:
 
     override def summary: Task[DepartureSummary] = departures.summary
 
-    /** Every tenant, client and scope the rows name is one this cell knows. Roles: this cell is not told which roles a tenant has
-      * (central keeps them), so what can be checked is the tenant. */
+    /** Every tenant, client and scope the rows name is one this cell knows. Role ids are not checked: this cell has no catalogue of
+      * them. What it syncs from central is in `OAuthConfigurationService.live` (clients, scopes, forms, themes, locales, templates,
+      * challenge settings, system settings, metadata, resources, authorization detail types) and holds only the `defaultRoles` of a
+      * tenant (`ChallengeSettingsRecord`), a subset that is no list of the roles a tenant has; `RoleRecord` in `versola.role.model`
+      * is not read by anything. Roles are central's (`RoleRepository`) and edge's (`RolesSyncClient`). So what can be checked is
+      * the tenant. */
     private def inConfiguration(document: UserMoveDocument): IO[Throwable | MoveError, Unit] =
       def unknown(what: String) = refuse(MoveError.Document(UserMoveDocument.DocumentError.NotInConfiguration(what)), Some(what))
       for
@@ -265,6 +272,7 @@ object UserMoves:
           case Written.Inserted => audited(AuthAuditKinds.UserMovedIn, userId, AuthAuditDetails.UserMoved(cell = sealer))
           case Written.Replaced => ZIO.unit
           case Written.Taken => refuse(MoveError.UserExists)
+          case Written.Discarded => refuse(MoveError.ArrivalDiscarded)
       yield ()
 
     override def keep(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit] =
@@ -275,6 +283,6 @@ object UserMoves:
 
     override def forgetArrival(userId: UserId, moveId: UUID): IO[Throwable, Unit] =
       Observability.setUserId(userId.toString) *>
-        moves.discard(userId, moveId).flatMap:
+        Clock.instant.flatMap(moves.discard(userId, moveId, _)).flatMap:
           case Some(from) => audited(AuthAuditKinds.UserArrivalDiscarded, userId, AuthAuditDetails.UserMoved(cell = from))
           case None => ZIO.unit

@@ -1,7 +1,7 @@
 package versola.antifraud
 
 import versola.oauth.client.model.{ClientId, TenantId}
-import versola.util.UnitSpecBase
+import versola.util.{ListDigestEntry, UnitSpecBase}
 import zio.*
 import zio.test.*
 
@@ -22,6 +22,8 @@ object AntifraudListsSpec extends UnitSpecBase:
     var failHits = false
     var written: List[ListHit] = Nil
     var hitsAsked: List[List[UUID]] = Nil
+
+    override def digestEntries(now: Instant): Task[List[ListDigestEntry]] = ZIO.succeed(Nil)
 
     override def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant): Task[Boolean] =
       ZIO.succeed:

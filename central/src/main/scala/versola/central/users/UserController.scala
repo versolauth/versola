@@ -109,35 +109,38 @@ object UserController extends AuditedController:
 
   val getUserRolesEndpoint =
     (Method.GET / "users" / "roles").audited(Audit.Unrecorded) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        service <- ZIO.service[UserService]
-        id <- request.queryZIO[UserId]("id")
-        tenantId <- request.queryZIO[TenantId]("tenantId")
-        roles <- service.getRoles(id, tenantId)
-      yield Response.json(UserRolesResponse(roles).toJson)
+      answeredMoving:
+        for
+          _ <- authorizeBasic(request)
+          service <- ZIO.service[UserService]
+          id <- request.queryZIO[UserId]("id")
+          tenantId <- request.queryZIO[TenantId]("tenantId")
+          roles <- service.getRoles(id, tenantId)
+        yield Response.json(UserRolesResponse(roles).toJson)
     }
 
   val getUserSessionsEndpoint =
     (Method.GET / "users" / "sessions").audited(Audit.Unrecorded) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        service <- ZIO.service[UserService]
-        id <- request.queryZIO[UserId]("id")
-        sessions <- service.getSessions(id)
-      yield Response.json(sessions.toJson)
+      answeredMoving:
+        for
+          _ <- authorizeBasic(request)
+          service <- ZIO.service[UserService]
+          id <- request.queryZIO[UserId]("id")
+          sessions <- service.getSessions(id)
+        yield Response.json(sessions.toJson)
     }
 
   /** Every remembered device, signed in (`session`) or signed out (`session: null`). Separate from
     * [[getUserSessionsEndpoint]], whose items are always live sessions. */
   val getUserDevicesEndpoint =
     (Method.GET / "users" / "user-agents").audited(Audit.Unrecorded) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        service <- ZIO.service[UserService]
-        id <- request.queryZIO[UserId]("id")
-        devices <- service.getDevices(id)
-      yield Response.json(devices.toJson)
+      answeredMoving:
+        for
+          _ <- authorizeBasic(request)
+          service <- ZIO.service[UserService]
+          id <- request.queryZIO[UserId]("id")
+          devices <- service.getDevices(id)
+        yield Response.json(devices.toJson)
     }
 
   /** Forgets a device: its user agent, its session and the refresh tokens bound to it. 404 when the
@@ -145,18 +148,19 @@ object UserController extends AuditedController:
   val forgetUserAgentEndpoint =
     (Method.DELETE / "users" / "user-agents").audited(Audit.user("user-user-agent", Audit.delete)) -> handler {
       (request: Request) =>
-        for
-          _ <- authorizeBasic(request)
-          service <- ZIO.service[UserService]
-          userId <- request.queryZIO[UserId]("id")
-          _ <- Audit.target(userId)
-          userAgentId <- request.queryZIO[String]("userAgentId")
-          _ <- Observability.setUserId(userId.toString)
-          forgotten <- service.forgetUserAgent(userId, userAgentId)
-          response <-
-            if forgotten then ZIO.succeed(Response.status(Status.NoContent))
-            else Observability.setError("user_agent_not_found").as(Response.status(Status.NotFound))
-        yield response
+        answeredMoving:
+          for
+            _ <- authorizeBasic(request)
+            service <- ZIO.service[UserService]
+            userId <- request.queryZIO[UserId]("id")
+            _ <- Audit.target(userId)
+            userAgentId <- request.queryZIO[String]("userAgentId")
+            _ <- Observability.setUserId(userId.toString)
+            forgotten <- service.forgetUserAgent(userId, userAgentId)
+            response <-
+              if forgotten then ZIO.succeed(Response.status(Status.NoContent))
+              else Observability.setError("user_agent_not_found").as(Response.status(Status.NotFound))
+          yield response
     }
 
   /** Independent of getUserSessionsEndpoint: a refresh token's expiry is fixed at issuance and
@@ -164,12 +168,13 @@ object UserController extends AuditedController:
     * under and would be invisible to an admin working from the session list alone. */
   val getUserRefreshTokensEndpoint =
     (Method.GET / "users" / "refresh-tokens").audited(Audit.Unrecorded) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        service <- ZIO.service[UserService]
-        id <- request.queryZIO[UserId]("id")
-        tokens <- service.getRefreshTokens(id)
-      yield Response.json(tokens.toJson)
+      answeredMoving:
+        for
+          _ <- authorizeBasic(request)
+          service <- ZIO.service[UserService]
+          id <- request.queryZIO[UserId]("id")
+          tokens <- service.getRefreshTokens(id)
+        yield Response.json(tokens.toJson)
     }
 
   val createUserEndpoint =
@@ -340,28 +345,29 @@ object UserController extends AuditedController:
   val invalidateSessionEndpoint =
     (Method.DELETE / "users" / "sessions").audited(Audit.user("user-session", Audit.delete)) -> handler {
       (request: Request) =>
-        for
-          _ <- authorizeBasic(request)
-          service <- ZIO.service[UserService]
-          sessionId <- request.queryZIO[Option[String]]("sessionId")
-          response <- sessionId match
-            case None =>
-              for
-                userId <- request.queryZIO[UserId]("userId")
-                _ <- Audit.target(userId)
-                _ <- service.invalidateSession(userId)
-              yield Response.status(Status.NoContent)
-            case Some(sessionId) =>
-              for
-                userId <- request.queryZIO[UserId]("id")
-                _ <- Audit.target(userId)
-                _ <- Observability.setUserId(userId.toString)
-                ended <- service.endSession(userId, sessionId)
-                response <-
-                  if ended then ZIO.succeed(Response.status(Status.NoContent))
-                  else Observability.setError("session_not_found").as(Response.status(Status.NotFound))
-              yield response
-        yield response
+        answeredMoving:
+          for
+            _ <- authorizeBasic(request)
+            service <- ZIO.service[UserService]
+            sessionId <- request.queryZIO[Option[String]]("sessionId")
+            response <- sessionId match
+              case None =>
+                for
+                  userId <- request.queryZIO[UserId]("userId")
+                  _ <- Audit.target(userId)
+                  _ <- service.invalidateSession(userId)
+                yield Response.status(Status.NoContent)
+              case Some(sessionId) =>
+                for
+                  userId <- request.queryZIO[UserId]("id")
+                  _ <- Audit.target(userId)
+                  _ <- Observability.setUserId(userId.toString)
+                  ended <- service.endSession(userId, sessionId)
+                  response <-
+                    if ended then ZIO.succeed(Response.status(Status.NoContent))
+                    else Observability.setError("session_not_found").as(Response.status(Status.NotFound))
+                yield response
+          yield response
     }
 
   /** Revokes the offline access one client holds for the user: its refresh tokens stop
@@ -384,24 +390,26 @@ object UserController extends AuditedController:
   val resetUserLimitsEndpoint =
     (Method.POST / "users" / "limits" / "reset").audited(Audit.user("user-limits", Audit.action("reset"))) -> handler {
       (request: Request) =>
-        for
-          _ <- authorizeBasic(request)
-          service <- ZIO.service[UserService]
-          body <- request.bodyAs[ResetUserLimitsRequest]
-          _ <- Audit.target(body.userId)
-          _ <- Audit.tenant(body.tenantId)
-          _ <- service.resetLimits(body)
-        yield Response.status(Status.Accepted)
+        answeredMoving:
+          for
+            _ <- authorizeBasic(request)
+            service <- ZIO.service[UserService]
+            body <- request.bodyAs[ResetUserLimitsRequest]
+            _ <- Audit.target(body.userId)
+            _ <- Audit.tenant(body.tenantId)
+            _ <- service.resetLimits(body)
+          yield Response.status(Status.Accepted)
     }
 
   val listPasskeysEndpoint =
     (Method.GET / "users" / "passkeys").audited(Audit.Unrecorded) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        service <- ZIO.service[UserService]
-        id <- request.queryZIO[UserId]("id")
-        passkeys <- service.listPasskeys(id)
-      yield Response.json(ListPasskeysResponse(passkeys).toJson)
+      answeredMoving:
+        for
+          _ <- authorizeBasic(request)
+          service <- ZIO.service[UserService]
+          id <- request.queryZIO[UserId]("id")
+          passkeys <- service.listPasskeys(id)
+        yield Response.json(ListPasskeysResponse(passkeys).toJson)
     }
 
   val renamePasskeyEndpoint =
