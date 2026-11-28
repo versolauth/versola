@@ -48,9 +48,17 @@ trait UserMoveRepository:
 
   /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token that has
     * not expired, and every row of the user is deleted as `DELETE /users` deletes them, without what a deletion adds. The digest
-    * of the rows is recomputed in it, at `liveAt`, the instant of the export `digest` was made at, and compared with `digest`, the one the rows
-    * had when they were last exported. */
-  def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[UserMoveRepository.Completed]
+    * of the rows is recomputed in it, at `liveAt`, the instant of the export `digest` was made at, over the rows as [[MoveShape.shape]] makes
+    * them travel (with `knowledge` and `maxBytes`), and compared with `digest`, the one the rows had when they were last exported. Rows that do
+    * not travel are not tombstoned, are deleted with the others, and are counted in [[Completed.Moved]]. */
+  def complete(
+      userId: UserId,
+      moveId: UUID,
+      digest: String,
+      liveAt: Instant,
+      knowledge: MoveKnowledge,
+      maxBytes: Int,
+  ): Task[UserMoveRepository.Completed]
 
 object UserMoveRepository:
   enum Written:
@@ -68,7 +76,7 @@ object UserMoveRepository:
 
   enum Completed:
     /** Done now. `changed`: the rows were not what the digest said, so what was written after the export did not travel. */
-    case Moved(toCell: String, tokens: Int, changed: Boolean)
+    case Moved(toCell: String, tokens: Int, changed: Boolean, leftOut: Map[MoveShape.LeftOut, Int])
 
     /** Done before: a repeat of a request whose answer was lost. Nothing was written. */
     case AlreadyMoved(toCell: String)

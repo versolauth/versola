@@ -34,6 +34,7 @@ import versola.antifraud.{
   VelocityRules,
 }
 import versola.audit.{AuditReadRepository, AuditReportService, AuthAudit, AuthAuditTenants, ClientAuthFailures, PostgresAuditEventRepository}
+import versola.cell.CellFingerprintController
 import versola.cleanup.PostgresCleanupManager
 import versola.oauth.account.{AccountSettingsController, AccountSettingsService}
 import versola.oauth.authorize.{
@@ -230,6 +231,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       MetadataController.routes,
       UserController.routes,
       UserMoveController.routes,
+      CellFingerprintController.routes,
       AntifraudListController.routes,
       AntifraudCountersController.routes,
       AntifraudSettingsController.routes,

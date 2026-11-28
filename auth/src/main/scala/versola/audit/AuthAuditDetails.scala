@@ -141,8 +141,9 @@ object AuthAuditDetails:
     def toJson = AuditDetails.render(this)
 
   /** `user.moved_out`: the cell the user went to, and whether their rows had changed since the export that travelled (what was
-    * written in between is lost: the move is past its flip and is not undone, so it is said here). */
-  case class UserMovedOut(cell: String, changedAfterExport: Boolean) extends AuditDetails derives JsonEncoder:
+    * written in between is lost: the move is past its flip and is not undone, so it is said here), and how many rows of each closed kind
+    * (`MoveShape.LeftOut.code`) did not travel because they could no longer be used; no ids, no names. */
+  case class UserMovedOut(cell: String, changedAfterExport: Boolean, leftOut: Map[String, Int]) extends AuditDetails derives JsonEncoder:
     def toJson = AuditDetails.render(this)
 
   /** `account.claims_updated`: the names of the claims, never their values. */

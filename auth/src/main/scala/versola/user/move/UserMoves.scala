@@ -12,7 +12,7 @@ import versola.user.move.UserMoveRepository.{Completed, Written}
 import versola.util.audit.{AuditDetails, AuditDraft, AuditEvents, AuditKind, AuditOutcome}
 import versola.util.http.Observability
 import versola.util.{CoreConfig, RoutingKey}
-import zio.{Clock, IO, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
+import zio.{Clock, IO, Schedule, Scope, Task, UIO, ZIO, ZLayer, durationInt}
 
 import java.time.{Duration as JDuration, Instant}
 import java.util.UUID
@@ -113,7 +113,8 @@ object UserMoves:
   /** How long an arrival is remembered after its user is gone: past an envelope's life the move id cannot be replayed with it. */
   val ArrivalMemory: JDuration = JDuration.ofHours(24)
 
-  /** The most a document of an arrival may weigh, in bytes, before it is parsed. */
+  /** The most a document may weigh, in bytes: an arrival refuses a larger one before it is parsed, and an export leaves the oldest
+    * refresh tokens out until the document is under it ([[MoveShape.shape]]). */
   val MaxDocumentBytes = 1024 * 1024
 
   val live: ZLayer[
@@ -205,7 +206,11 @@ object UserMoves:
         departure <- departures.find(userId).someOrElseZIO(refuse(MoveError.NotLeaving))
         _ <- refuse(MoveError.NotLeaving).unless(departure.state == DepartureState.Leaving)
         to <- ZIO.fromEither(RoutingKey.CellId.parse(departure.toCell)).orElse(refuse(MoveError.InvalidCell))
-        document <- moves.read(userId, departure.moveId, at).someOrElseZIO(refuse(MoveError.UserNotFound))
+        read <- moves.read(userId, departure.moveId, at).someOrElseZIO(refuse(MoveError.UserNotFound))
+        shape <- knowledge(read)
+        // What cannot be used here is left out, and so are the oldest tokens when the document is over the cap: a user can always be moved.
+        shaped <- ZIO.fromOption(MoveShape.shape(read, shape, MaxDocumentBytes)).orElse(refuse(MoveError.TooLarge))
+        document = shaped.document
         digest <- ZIO.attempt(UserMoveDocument.digest(document))
         text <- envelope.seal(to, CellEnvelope.Purpose.UserMove, UserMoveDocument.encode(document)).catchSome:
           case CellEnvelope.NoKey(_) => refuse(MoveError.NoCellKey)
@@ -215,11 +220,24 @@ object UserMoves:
     override def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): IO[Throwable | MoveError, Unit] =
       for
         _ <- Observability.setUserId(userId.toString)
-        result <- moves.complete(userId, moveId, digest, liveAt)
+        // The rows are shaped as the export shaped them, so that the digest is of what travelled; the rows read here only say which
+        // clients and tenants the completion has to ask the configuration about.
+        read <- moves.read(userId, moveId, liveAt)
+        shape <- read.fold(ZIO.succeed(MoveKnowledge(clients = Map.empty, tenants = Set.empty)))(knowledge)
+        result <- moves.complete(userId, moveId, digest, liveAt, shape, MaxDocumentBytes)
         _ <- result match
-          case Completed.Moved(toCell, _, changed) =>
-            audited(AuthAuditKinds.UserMovedOut, userId, AuthAuditDetails.UserMovedOut(cell = toCell, changedAfterExport = changed)) *>
-              AuthMetrics.movedOutChanged.when(changed)
+          case Completed.Moved(toCell, _, changed, leftOut) =>
+            audited(
+              AuthAuditKinds.UserMovedOut,
+              userId,
+              AuthAuditDetails.UserMovedOut(
+                cell = toCell,
+                changedAfterExport = changed,
+                leftOut = leftOut.map((kind, count) => kind.code -> count),
+              ),
+            ) *>
+              AuthMetrics.movedOutChanged.when(changed) *>
+              ZIO.foreachDiscard(leftOut)((kind, count) => AuthMetrics.rowsLeftOut(kind.code, count))
           case Completed.AlreadyMoved(_) => ZIO.unit
           case Completed.NotLeaving => refuse(MoveError.NotLeaving)
       yield ()
@@ -238,29 +256,31 @@ object UserMoves:
 
     override def summary: Task[DepartureSummary] = departures.summary
 
-    /** Every tenant, client and scope the rows name is one this cell knows. Role ids are not checked: this cell has no catalogue of
-      * them. What it syncs from central is in `OAuthConfigurationService.live` (clients, scopes, forms, themes, locales, templates,
-      * challenge settings, system settings, metadata, resources, authorization detail types) and holds only the `defaultRoles` of a
-      * tenant (`ChallengeSettingsRecord`), a subset that is no list of the roles a tenant has; `RoleRecord` in `versola.role.model`
-      * is not read by anything. Roles are central's (`RoleRepository`) and edge's (`RolesSyncClient`). So what can be checked is
-      * the tenant. */
-    private def inConfiguration(document: UserMoveDocument): IO[Throwable | MoveError, Unit] =
-      def unknown(what: String) = refuse(MoveError.Document(UserMoveDocument.DocumentError.NotInConfiguration(what)), Some(what))
+    /** What this cell's configuration says of the tenants and clients the rows of `document` name. Roles are not checked beyond their
+      * tenant: this cell has no catalogue of them. What it syncs from central is in `OAuthConfigurationService.live` (clients,
+      * scopes, forms, themes, locales, templates, challenge settings, system settings, metadata, resources, authorization detail
+      * types) and holds only the `defaultRoles` of a tenant (`ChallengeSettingsRecord`), a subset that is no list of the roles a
+      * tenant has; `RoleRecord` in `versola.role.model` is not read by anything. Roles are central's (`RoleRepository`) and edge's
+      * (`RolesSyncClient`). So what can be checked is the tenant. */
+    private def knowledge(document: UserMoveDocument): UIO[MoveKnowledge] =
       for
-        tenants <- ZIO.foreach(document.roles.map(_.tenantId).distinct): tenant =>
-          if tenant == (TenantId.default: String) then ZIO.succeed(true)
-          else configuration.findByTenant(TenantId(tenant)).map(_.nonEmpty)
-        _ <- unknown("role_tenant").when(tenants.contains(false))
+        tenants <- ZIO.foreach(document.roles.map(_.tenantId).distinct.filter(_ != (TenantId.default: String))): tenant =>
+          configuration.findByTenant(TenantId(tenant)).map(clients => Option.when(clients.nonEmpty)(tenant))
         clientIds = (document.consents.map(_.clientId) ++ document.refreshTokens.map(_.clientId)).distinct
-        clients <- ZIO.foreach(clientIds)(id => configuration.find(ClientId(id)).map(id -> _)).map(_.toMap)
-        _ <- unknown("consent_client").when(document.consents.exists(consent => clients.get(consent.clientId).flatten.isEmpty))
-        _ <- unknown("token_client").when(document.refreshTokens.exists(token => clients.get(token.clientId).flatten.isEmpty))
-        _ <- unknown("token_scope").when:
-          document.refreshTokens.exists: token =>
-            clients.get(token.clientId).flatten.exists(client =>
-              !token.scope.forall(scope => client.scope.exists(allowed => (allowed: String) == scope)),
-            )
-      yield ()
+        clients <- ZIO.foreach(clientIds)(id => configuration.find(ClientId(id)).map(id -> _))
+      yield MoveKnowledge(
+        clients = clients.collect { case (id, Some(client)) => id -> client.scope.map(scope => scope: String) }.toMap,
+        tenants = tenants.flatten.toSet,
+      )
+
+    /** The arrival refuses what the export leaves out ([[MoveShape.unusable]], the one rule): two cells whose configuration copies
+      * differ for a moment refuse, and the move is retried. */
+    private def inConfiguration(document: UserMoveDocument): IO[Throwable | MoveError, Unit] =
+      knowledge(document).flatMap: known =>
+        MoveShape.unusable(document, known).leftOut.keys.minByOption(_.ordinal) match
+          case Some(kind) =>
+            refuse(MoveError.Document(UserMoveDocument.DocumentError.NotInConfiguration(kind.what)), Some(kind.what))
+          case None => ZIO.unit
 
     override def arrive(presented: String, userId: UserId, from: String, moveId: UUID): IO[Throwable | MoveError, Unit] =
       for

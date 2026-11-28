@@ -43,7 +43,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
     Clock.instant.flatMap(env.moves.read(userId, moveId, _))
 
   private def completeNow(env: Env, userId: UserId, moveId: UUID, digest: String): Task[Completed] =
-    Clock.instant.flatMap(env.moves.complete(userId, moveId, digest, _))
+    Clock.instant.flatMap(env.moves.complete(userId, moveId, digest, _, knowsAll, UserMoves.MaxDocumentBytes))
 
   def testCases(env: Env): List[Spec[Env & zio.Scope, Any]] =
     List(departureCases(env), readCases(env), writeCases(env), arrivalCases(env), completeCases(env), liveAtCases(env), backCases(env))
@@ -525,7 +525,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           live <- env.departures.findToken(mac(1), appClient)
           expired <- env.departures.findToken(mac(3), appClient)
         yield assertTrue(
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty),
           one == 0,
           two > 0,
           tombstones.map(_._1).toSet == Set(tokenId(1), tokenId(2)),
@@ -556,7 +556,59 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             Some(userOne),
           )
           result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
-        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
+      },
+      test("rows that can no longer be used here are left out of the digest, counted, not tombstoned, and deleted with the rest") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentUnusable)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          travelling = MoveShape.unusable(liveOf(documentUnusable), knowsAll).document
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(travelling))
+          rows <- env.fixtures.rowsOf(userOne)
+          tombstones <- env.fixtures.tombstones
+          unknown <- env.departures.findToken(mac(4), deletedClient)
+        yield assertTrue(
+          result == Completed.Moved(
+            toCell = "kz-2",
+            tokens = 2,
+            changed = false,
+            leftOut = Map(
+              MoveShape.LeftOut.RoleUnknownTenant -> 1,
+              MoveShape.LeftOut.ConsentUnknownClient -> 1,
+              MoveShape.LeftOut.TokenUnknownClient -> 1,
+            ),
+          ),
+          rows == 0,
+          tombstones.map(_._1).toSet == Set(tokenId(1), tokenId(2)),
+          unknown.isEmpty,
+        )
+      },
+      test("the digest of the rows as they would have travelled whole is a change when some were left out") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentUnusable)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOf(documentUnusable)))
+        yield assertTrue(result match
+          case Completed.Moved(_, _, changed, _) => changed
+          case _ => false)
+      },
+      test("the oldest families of refresh tokens are left out when the document is over the cap, and only what travels is tombstoned") {
+        val capped = MoveShape.shape(liveOf(documentTwoFamilies), knowsAll, cap).get
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentTwoFamilies)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          result <- Clock.instant.flatMap(env.moves.complete(UserId(userOne), moveOne, digestOf(capped.document), _, knowsAll, cap))
+          rows <- env.fixtures.rowsOf(userOne)
+          tombstones <- env.fixtures.tombstones
+        yield assertTrue(
+          capped.document.refreshTokens.map(_.familyId) == List("family-c"),
+          result == Completed.Moved(toCell = "kz-2", tokens = 1, changed = false, leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2)),
+          rows == 0,
+          tombstones.map(_._1) == List(tokenId(5)),
+        )
       },
       test("a user who is not leaving is not moved, and keeps every row") {
         for
@@ -576,7 +628,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           rows <- env.fixtures.rowsOf(userOne)
           departure <- env.departures.find(UserId(userOne))
         yield assertTrue(
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty),
           rows == 0,
           departure.map(_.state).contains(DepartureState.Moved),
         )
@@ -618,10 +670,10 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           exported <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
           // the two revocations of the user (600 and 1800 seconds) are past; the tokens, which last until December, are not
           _ <- TestClock.setTime(now.plusSeconds(3600))
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(exported), now)
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(exported), now, knowsAll, UserMoves.MaxDocumentBytes)
         yield assertTrue(
           digestOf(exported) == digestOf(liveOne),
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty),
         )
       },
       test("a change of the rows is still reported when other rows expired between the export and the completion") {
@@ -630,8 +682,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- TestClock.setTime(now.plusSeconds(3600))
-          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)), now)
-        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)), now, knowsAll, UserMoves.MaxDocumentBytes)
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
       },
       test("a read at an instant before a row's expiry carries the row, whatever the clock says") {
         for
@@ -661,7 +713,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now)
+          _ <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now, knowsAll, UserMoves.MaxDocumentBytes)
           moved <- env.departures.find(UserId(userOne))
           refused <- write.either
           written <- env.moves.write(documentOne.copy(moveId = moveTwo), "kz-2", now)
@@ -721,6 +773,41 @@ object UserMoveRepositorySpec:
   val moveTwo: UUID = UUID.fromString("0198e5a0-0000-7000-8000-0000000000b2")
   val appClient = versola.oauth.client.model.ClientId("app")
   val otherClient = versola.oauth.client.model.ClientId("other-app")
+  val deletedClient = versola.oauth.client.model.ClientId("deleted-app")
+
+  /** What a cell that has configured the client and the tenants of [[documentOne]] knows. */
+  val knowsAll: MoveKnowledge =
+    MoveKnowledge(clients = Map("app" -> Set("openid", "offline_access", "profile")), tenants = Set("tenant-a", "tenant-b"))
+
+  /** The rows of `document` as they are live at [[now]]: the expired tokens and revocations are not read. */
+  def liveOf(document: UserMoveDocument): UserMoveDocument =
+    document.copy(
+      refreshTokens = document.refreshTokens.filter(_.expiresAt.isAfter(now)),
+      revocations = document.revocations.filter(_.expiresAt.isAfter(now)),
+    )
+
+  /** [[documentOne]] with a role of a tenant, a consent and a refresh token of a client this cell does not know. */
+  def documentUnusable: UserMoveDocument =
+    documentOne.copy(
+      roles = documentOne.roles :+ Role("deleted-tenant", "admin"),
+      consents = documentOne.consents :+ Consent(clientId = "deleted-app", scope = List("openid"), grantedAt = now, expiresAt = None),
+      refreshTokens = documentOne.refreshTokens :+
+        token(4, "family-d", userOne, tokenExpiry, rotated = false, cnf = None).copy(clientId = "deleted-app"),
+    )
+
+  /** [[documentOne]] with a newer family of one token beside its older one of two. */
+  def documentTwoFamilies: UserMoveDocument =
+    documentOne.copy(refreshTokens =
+      documentOne.refreshTokens :+
+        token(5, "family-c", userOne, tokenExpiry, rotated = false, cnf = None).copy(issuedAt = now.minusSeconds(10)),
+    )
+
+  /** A cap the live rows of [[documentTwoFamilies]] are over and the newest family alone fits under. */
+  def cap: Int =
+    UserMoveDocument.encode(
+      liveOf(documentTwoFamilies).copy(refreshTokens = liveOf(documentTwoFamilies).refreshTokens.filter(_.familyId == "family-c")),
+    ).length
+
   def digestOf(document: UserMoveDocument): String = UserMoveDocument.digest(document)
   def liveOne: UserMoveDocument =
     documentOne.copy(

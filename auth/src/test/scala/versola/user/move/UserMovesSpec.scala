@@ -8,14 +8,16 @@ import versola.oauth.handoff.{CellEnvelope, CellRegistry}
 import versola.user.UserRepository
 import versola.user.model.{UserId, UserRecord}
 import versola.user.move.UserMoveRepository.{Completed, Written}
-import versola.user.move.UserMoveRepositorySpec.{documentOne, moveOne, moveTwo, now, userOne, userTwo}
+import versola.user.move.UserMoveRepositorySpec.{documentOne, knowsAll, moveOne, moveTwo, now, userOne, userTwo}
 import versola.util.audit.{AuditDraft, AuditOutcome}
 import versola.util.{RoutingKey, RsaKeyPair, SecureRandom, SecurityService, UnitSpecBase}
 import zio.*
 import zio.json.*
+import zio.json.ast.Json
 import zio.metrics.Metric
 import zio.test.*
 
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
@@ -75,7 +77,7 @@ object UserMovesSpec extends UnitSpecBase:
       liveAt: Option[Instant] = None,
   ): ZIO[SecurityService, Throwable | MoveError, UserMoves.Exported] =
     first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving))) *>
-      first.moves.read.succeedsWith(Some(document)) *>
+      first.moves.read.succeedsWith(Some(document)) *> knowing(first) *>
       first.service.flatMap(_.exportUser(userId, liveAt))
 
   private def envelopeOf(content: String, purpose: String = CellEnvelope.Purpose.UserMove) =
@@ -176,6 +178,77 @@ object UserMovesSpec extends UnitSpecBase:
           result.liveAt == Instant.EPOCH,
         )
       },
+      test("leaves out the rows this cell cannot vouch for, and the digest is of what it sealed") {
+        val first = Cell(Some(one))
+        val second = Cell(Some(two))
+        val unusable = UserMoveRepositorySpec.documentUnusable
+        val travelling = MoveShape.unusable(unusable, knowsAll).document
+        for
+          _ <- second.moves.write.succeedsWith(Written.Inserted)
+          _ <- knowing(second)
+          _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
+          _ <- first.moves.read.succeedsWith(Some(unusable))
+          _ <- first.configuration.findByTenant.returnsZIO(tenant =>
+            ZIO.succeed(if (tenant: String).startsWith("tenant-") then Vector(app) else Vector.empty),
+          )
+          _ <- first.configuration.find.returnsZIO(id => ZIO.succeed(Option.when(id == ClientId("app"))(app)))
+          result <- first.service.flatMap(_.exportUser(userId, None))
+          arrived <- arriveOf(second, result.envelope)
+          written = second.moves.write.calls.head._1
+        yield assertTrue(
+          arrived.isRight,
+          written == travelling,
+          written != unusable,
+          !written.consents.exists(_.clientId == "deleted-app"),
+          !written.roles.exists(_.tenantId == "deleted-tenant"),
+          !written.refreshTokens.exists(_.clientId == "deleted-app"),
+          result.digest == UserMoveDocument.digest(travelling),
+          result.digest != UserMoveDocument.digest(unusable),
+        )
+      },
+      test("a document over the cap goes with the newest refresh tokens, whole, under the cap, with the digest of what travels") {
+        val first = Cell(Some(one))
+        val second = Cell(Some(two))
+        val template = documentOne.refreshTokens.head
+        def tokenAt(n: Int) =
+          template.copy(
+            id = Chunk.fromArray(ByteBuffer.allocate(32).putInt(n).array()),
+            familyId = s"family-$n",
+            issuedAt = now.plusSeconds(n.toLong),
+            expiresAt = UserMoveRepositorySpec.tokenExpiry,
+          )
+        val many = documentOne.copy(refreshTokens = (0 until 3000).toList.map(tokenAt))
+        for
+          _ <- second.moves.write.succeedsWith(Written.Inserted)
+          _ <- knowing(second)
+          result <- exported(first, many)
+          arrived <- arriveOf(second, result.envelope)
+          written = second.moves.write.calls.head._1
+          kept = written.refreshTokens.map(_.issuedAt)
+          droppedLatest = many.refreshTokens.map(_.issuedAt).filterNot(kept.contains).maxOption
+        yield assertTrue(
+          arrived.isRight,
+          UserMoveDocument.encode(many).length > UserMoves.MaxDocumentBytes,
+          UserMoveDocument.encode(written).length <= UserMoves.MaxDocumentBytes,
+          kept.nonEmpty,
+          kept.size < many.refreshTokens.size,
+          // the newest are kept: nothing that was kept is older than anything that was left out
+          kept.min.isAfter(droppedLatest.get),
+          kept.contains(tokenAt(2999).issuedAt),
+          !kept.contains(tokenAt(0).issuedAt),
+          written.copy(refreshTokens = Nil) == many.copy(refreshTokens = Nil),
+          result.digest == UserMoveDocument.digest(written),
+          result.digest != UserMoveDocument.digest(many),
+        )
+      },
+      test("is refused as too large when the document is over the cap with no refresh token at all") {
+        val first = Cell(Some(one))
+        val huge = documentOne.copy(
+          user = documentOne.user.copy(claims = Json.Obj("note" -> Json.Str("x" * (UserMoves.MaxDocumentBytes + 1)))),
+        )
+        for outcome <- exported(first, huge).either
+        yield assertTrue(outcome == Left(MoveError.TooLarge))
+      },
       test("a later export of the move is judged at the instant the first one fixed, and answers it") {
         val first = Cell(Some(one))
         val fixed = Instant.parse("2026-11-28T10:00:00Z")
@@ -198,6 +271,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
           _ <- first.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(first)
           noKey <- first.service.flatMap(_.exportUser(userId, None)).either
           _ <- other.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
           _ <- other.moves.read.succeedsWith(None)
@@ -209,15 +283,22 @@ object UserMovesSpec extends UnitSpecBase:
       test("completes the departure and records user.moved_out with the cell the user went to, and no deletion") {
         val cell = Cell(Some(one))
         for
-          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = false))
+          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(cell)
+          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty))
           service <- cell.service
           result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
         yield assertTrue(
           result.isRight,
-          audited(drafts, AuthAuditKinds.UserMovedOut, AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = false)),
+          audited(
+            drafts,
+            AuthAuditKinds.UserMovedOut,
+            AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = false, leftOut = Map.empty),
+          ),
           !drafts.exists(_.kind == AuthAuditKinds.AccountDeleted),
-          cell.moves.complete.calls == List((userId, moveOne, "digest", Instant.EPOCH)),
+          // the rows are shaped with what the configuration of this cell knows of the rows' clients and tenants, and the cap
+          cell.moves.complete.calls == List((userId, moveOne, "digest", Instant.EPOCH, knowsAll, UserMoves.MaxDocumentBytes)),
         )
       },
       test("rows that changed after the export are still moved, and the event and the counter say so") {
@@ -225,19 +306,62 @@ object UserMovesSpec extends UnitSpecBase:
         def counted = Metric.counter("auth_moved_out_changed_total").value.map(_.count)
         for
           before <- counted
-          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = true))
+          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(cell)
+          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
           result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
           drafts <- cell.audit.recorded
           after <- counted
         yield assertTrue(
           result.isRight,
-          audited(drafts, AuthAuditKinds.UserMovedOut, AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = true)),
+          audited(
+            drafts,
+            AuthAuditKinds.UserMovedOut,
+            AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = true, leftOut = Map.empty),
+          ),
           after - before == 1.0,
+        )
+      },
+      test("the rows that did not travel are named by count per kind in the event and counted per kind, with no id or name in either") {
+        val cell = Cell(Some(one))
+        def counted(kind: String) =
+          Metric.counter("auth_move_rows_left_out_total").tagged("kind", kind).value.map(_.count)
+        for
+          before <- counted("token_over_cap")
+          beforeClient <- counted("consent_unknown_client")
+          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(cell)
+          _ <- cell.moves.complete.succeedsWith(
+            Completed.Moved(
+              toCell = "kz-2",
+              tokens = 1,
+              changed = false,
+              leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 3, MoveShape.LeftOut.ConsentUnknownClient -> 1),
+            ),
+          )
+          result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
+          drafts <- cell.audit.recorded
+          after <- counted("token_over_cap")
+          afterClient <- counted("consent_unknown_client")
+        yield assertTrue(
+          result.isRight,
+          audited(
+            drafts,
+            AuthAuditKinds.UserMovedOut,
+            AuthAuditDetails.UserMovedOut(
+              cell = "kz-2",
+              changedAfterExport = false,
+              leftOut = Map("token_over_cap" -> 3, "consent_unknown_client" -> 1),
+            ),
+          ),
+          after - before == 3.0,
+          afterClient - beforeClient == 1.0,
         )
       },
       test("is accepted again, and the event is not recorded twice") {
         val cell = Cell(Some(one))
         for
+          _ <- cell.moves.read.succeedsWith(None)
           _ <- cell.moves.complete.succeedsWith(Completed.AlreadyMoved("kz-2"))
           service <- cell.service
           result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
@@ -247,6 +371,8 @@ object UserMovesSpec extends UnitSpecBase:
       test("is refused for a user who is not leaving, or whose departure is of another move") {
         val cell = Cell(Some(one))
         for
+          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.NotLeaving)
           service <- cell.service
           result <- service.complete(userId, moveTwo, "digest", Instant.EPOCH).either
@@ -398,7 +524,8 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- knowing(narrow)
           client <- exported(Cell(Some(one))).flatMap(e => arriveOf(unknownClient, e.envelope))
           tenant <- exported(Cell(Some(one))).flatMap(e => arriveOf(unknownTenant, e.envelope))
-          scope <- exported(Cell(Some(one)), widerToken).flatMap(e => arriveOf(narrow, e.envelope))
+          // sealed by hand: the exporting cell would have left such a token out, and the arrival must still refuse one that comes
+          scope <- envelopeOf(widerToken.toJson).flatMap(arriveOf(narrow, _))
           // the control: the same rows with a scope the client allows are taken
           _ <- knowing(second)
           taken <- exported(Cell(Some(one))).flatMap(e => arriveOf(second, e.envelope))

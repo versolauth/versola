@@ -18,6 +18,7 @@ object AuthMetrics:
   private val conversationStepTotal = Metric.counter("auth_conversation_step_total")
   private val movedAnswersTotal = Metric.counter("auth_moved_answers_total")
   private val movedOutChangedTotal = Metric.counter("auth_moved_out_changed_total")
+  private val moveRowsLeftOutTotal = Metric.counter("auth_move_rows_left_out_total")
   private val refreshTokenReboundTotal = Metric.counter("auth_refresh_token_rebound_total")
   private val userWriteRefusedTotal = Metric.counter("auth_user_write_refused_total")
 
@@ -35,6 +36,11 @@ object AuthMetrics:
     * did not move with them. Rare; any is worth looking at. */
   def movedOutChanged: UIO[Unit] =
     movedOutChangedTotal.increment
+
+  /** Rows of a user that did not travel with them (versolauth/versola#1051) because they could no longer be used where they were written,
+    * or the document was over its cap. `kind` is a `MoveShape.LeftOut.code`, a closed set. */
+  def rowsLeftOut(kind: String, count: Int): UIO[Unit] =
+    moveRowsLeftOutTotal.tagged(label("kind", kind)).incrementBy(count.toLong)
 
   /** A write of a user's rows passed the check an endpoint makes first and was stopped by the one inside its transaction, because the move of
     * the user began in between: the case the check inside the transaction exists for, so that its rate says how often it is what

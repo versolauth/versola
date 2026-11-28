@@ -214,7 +214,14 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""DELETE FROM user_arrivals WHERE at < $olderThan AND NOT EXISTS (SELECT 1 FROM users WHERE users.id = user_arrivals.user_id)"""
         .update.run()
 
-  override def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Completed] =
+  override def complete(
+      userId: UserId,
+      moveId: UUID,
+      digest: String,
+      liveAt: Instant,
+      knowledge: MoveKnowledge,
+      maxBytes: Int,
+  ): Task[Completed] =
     Clock.instant.flatMap: now =>
       // One snapshot for the digest and the deletion: a row changed in between is a failure to retry, not a row lost unseen.
       xa.repeatableRead.transactMeasured("complete-user-departure"):
@@ -228,15 +235,22 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           case Some((_, _, departing)) if departing != moveId => Completed.NotLeaving
           case Some((toCell, state, _)) if DepartureState.parse(state).contains(DepartureState.Moved) => Completed.AlreadyMoved(toCell)
           case Some((toCell, _, _)) =>
+            val rows = readRows(userId, moveId, Some(liveAt))
+            // What travelled is what the export shaped: the rows as they are now, shaped the same way. A document that no longer fits at all
+            // cannot be what travelled, so it is "changed", and its unusable rows are what is left out.
+            val exact = rows.flatMap(row => MoveShape.shape(row, knowledge, maxBytes))
+            val shaped = exact.orElse(rows.map(row => MoveShape.unusable(row, knowledge)))
             // A user who is gone, or rows that are not what was exported, are both "changed": what travelled is not what is here.
-            val changed = !readRows(userId, moveId, Some(liveAt)).map(UserMoveDocument.digest).contains(digest)
-            val tokens = sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at)
-                               SELECT id, $toCell, client_id, expires_at FROM refresh_tokens WHERE user_id = $userId AND expires_at > $now
-                               ON CONFLICT (id) DO UPDATE
-                               SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at""".update.run()
+            val changed = !exact.map(travelling => UserMoveDocument.digest(travelling.document)).contains(digest)
+            // Only a token that travels answers `moved`: to any other the new cell is no better than this one.
+            val tokens = shaped.map(_.document.refreshTokens).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).map: token =>
+              sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at)
+                    VALUES (${token.id}, $toCell, ${token.clientId}, ${token.expiresAt})
+                    ON CONFLICT (id) DO UPDATE
+                    SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at""".update.run()
             PostgresUserRepository.purge(userId)
             sql"UPDATE user_departures SET state = ${DepartureState.Moved.value}, at = $now WHERE user_id = $userId".update.run()
-            Completed.Moved(toCell = toCell, tokens = tokens, changed = changed)
+            Completed.Moved(toCell = toCell, tokens = tokens.sum, changed = changed, leftOut = shaped.fold(Map.empty)(_.leftOut))
 
 object PostgresUserMoveRepository:
   def live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
