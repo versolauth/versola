@@ -107,14 +107,14 @@ object UserMoves:
   /** What an export answers: the sealed rows, the digest of the rows that were sealed, and the instant they were judged live at. */
   final case class Exported(envelope: String, digest: String, liveAt: Instant)
 
-  /** How often the tombstones of expired refresh tokens and the stale arrivals are removed. */
+  /** How often the tombstones of expired refresh tokens and sessions and the stale arrivals are removed. */
   val CleanupEvery = 1.hour
 
   /** How long an arrival is remembered after its user is gone: past an envelope's life the move id cannot be replayed with it. */
   val ArrivalMemory: JDuration = JDuration.ofHours(24)
 
   /** The most a document may weigh, in bytes: an arrival refuses a larger one before it is parsed, and an export leaves the oldest
-    * refresh tokens out until the document is under it ([[MoveShape.shape]]). */
+    * refresh tokens out, and then the sessions closest to expiry, until the document is under it ([[MoveShape.shape]]). */
   val MaxDocumentBytes = 1024 * 1024
 
   val live: ZLayer[
@@ -132,10 +132,13 @@ object UserMoves:
         audit <- ZIO.service[AuditEvents]
         configuration <- ZIO.service[OAuthConfigurationService]
         // Rows past their expiry answer nothing, and are removed in the background. A failed run is tried again at the next.
-        _ <- (departures.removeExpiredTokens *>
+        _ <- (departures.removeExpiredTombstones *>
           Clock.instant.flatMap(now => moves.removeStaleArrivals(now.minus(ArrivalMemory))))
           .catchAllCause(cause =>
-            ZIO.logWarningCause("Could not remove the expired tombstones of moved refresh tokens or the stale arrivals; tried again later", cause),
+            ZIO.logWarningCause(
+              "Could not remove the expired tombstones of moved refresh tokens and sessions or the stale arrivals; tried again later",
+              cause,
+            ),
           )
           .repeat(Schedule.spaced(CleanupEvery))
           .forkScoped
@@ -226,7 +229,7 @@ object UserMoves:
         shape <- read.fold(ZIO.succeed(MoveKnowledge(clients = Map.empty, tenants = Set.empty)))(knowledge)
         result <- moves.complete(userId, moveId, digest, liveAt, shape, MaxDocumentBytes)
         _ <- result match
-          case Completed.Moved(toCell, _, changed, leftOut) =>
+          case Completed.Moved(toCell, _, _, changed, leftOut) =>
             audited(
               AuthAuditKinds.UserMovedOut,
               userId,
@@ -254,7 +257,12 @@ object UserMoves:
               case None => ZIO.unit
       yield ()
 
-    override def summary: Task[DepartureSummary] = departures.summary
+    override def summary: Task[DepartureSummary] =
+      for
+        now <- Clock.instant
+        window <- configuration.widestAccessTokenTtl
+        summary <- departures.summary(now.minus(window))
+      yield summary
 
     /** What this cell's configuration says of the tenants and clients the rows of `document` name. Roles are not checked beyond their
       * tenant: this cell has no catalogue of them. What it syncs from central is in `OAuthConfigurationService.live` (clients,
@@ -266,7 +274,8 @@ object UserMoves:
       for
         tenants <- ZIO.foreach(document.roles.map(_.tenantId).distinct.filter(_ != (TenantId.default: String))): tenant =>
           configuration.findByTenant(TenantId(tenant)).map(clients => Option.when(clients.nonEmpty)(tenant))
-        clientIds = (document.consents.map(_.clientId) ++ document.refreshTokens.map(_.clientId)).distinct
+        clientIds = (document.consents.map(_.clientId) ++ document.refreshTokens.map(_.clientId) ++
+          document.sessions.flatMap(_.clients.map(_.clientId))).distinct
         clients <- ZIO.foreach(clientIds)(id => configuration.find(ClientId(id)).map(id -> _))
       yield MoveKnowledge(
         clients = clients.collect { case (id, Some(client)) => id -> client.scope.map(scope => scope: String) }.toMap,

@@ -178,6 +178,8 @@ object AuditRoutesSpec extends ZIOSpecDefault:
       )
     // stopping a rebalance is the DELETE of the rebalances: an action of the cell, named so that it is not read as deleting the cell
     if method == Method.DELETE && path == "/configuration/cells/rebalances" then "action:stop-rebalance"
+    // cancelling a retirement is the same: an action of the cell, not the deletion of it
+    else if method == Method.DELETE && path == "/configuration/cells/retirements" then "action:cancel-retirement"
     else if actions.contains(last) then s"action:$last"
     else
       method match

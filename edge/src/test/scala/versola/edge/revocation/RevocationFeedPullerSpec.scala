@@ -349,7 +349,7 @@ object RevocationFeedPullerSpec extends UnitSpecBase:
           _ <- env.cursors.acquire.succeedsWith(None)
           _ <- env.cursors.lagSeconds.succeedsWith(None)
           _ = env.factory.at.returns(_ => env.client)
-          topology <- Ref.make(CellTopology(Vector(cell("kz-1", mtls = true).copy(mtlsUrl = Some(native.authMutualTlsUrl))), None))
+          topology <- Ref.make(CellTopology(Vector(cell("kz-1", mtls = true).copy(mtlsUrl = Some(native.authMutualTlsUrl))), None, Map.empty))
           cells = new CellTable:
             override def current = topology.get
             override def refreshNow = ZIO.unit
@@ -408,7 +408,7 @@ object RevocationFeedPullerSpec extends UnitSpecBase:
     )
 
   private def table(cells: Vector[EdgeCell]): CellTable = new CellTable:
-    override def current = ZIO.succeed(CellTopology(cells, None))
+    override def current = ZIO.succeed(CellTopology(cells, None, Map.empty))
     override def refreshNow = ZIO.unit
     override def aside = ZIO.succeed(Set.empty[String])
     override def didNotServe(cell: String) = ZIO.unit

@@ -2,8 +2,8 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
-import type { Cell, CellRebalance, CellState, CellStatus, Edge, Partition, Region } from '../types';
-import { createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
+import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region } from '../types';
+import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { formatDateTime, localZone } from '../utils/date-format';
 import { copyToClipboard } from '../utils/helpers';
@@ -23,6 +23,7 @@ import './record-header';
 import './side-panel';
 import { ID_RULE, PUBLIC_KEYS_HINT, addressError, certificatesOf, parsePublicKeys, publicKeysText, validId } from '../utils/topology-input';
 import type { ApiError } from '../utils/central-api';
+import { heirCandidates, retirementFailureText, retirementPercent, retirementProgressText, retirementRefusalText } from '../utils/retirement';
 import { rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText } from '../utils/rebalance';
 import './user-moves-list';
 
@@ -105,6 +106,12 @@ export class VersolaCellsList extends LitElement {
   @state() private rebalanceError = '';
   @state() private rebalanceSubmitted = false;
   @state() private isRebalancing = false;
+  /** The cell the delete dialog is open for (a cell with another cell of its partition to hand its answers to). */
+  @state() private deleteFor: CellStatus | null = null;
+  @state() private deleteHeir = '';
+  @state() private deleteForce = false;
+  @state() private deleteError = '';
+  @state() private isDeleting = false;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   @query('versola-data-table') private table?: VersolaDataTable<CellStatus>;
   private draftKey = '';
@@ -238,7 +245,7 @@ export class VersolaCellsList extends LitElement {
     super.connectedCallback();
     void this.loadData();
     // Moving users out takes a while: the progress of a running one is read again every few seconds.
-    this.pollTimer = setInterval(() => void this.refreshRebalances(), REBALANCE_POLL_MS);
+    this.pollTimer = setInterval(() => { void this.refreshRebalances(); void this.refreshRetirements(); }, REBALANCE_POLL_MS);
   }
 
   disconnectedCallback() {
@@ -312,6 +319,14 @@ export class VersolaCellsList extends LitElement {
       const ended = this.rebalances.some(before => before.state === 'running' && next.find(rebalance => rebalance.id === before.id)?.state !== 'running');
       this.rebalances = next;
       if (ended) this.cells = (await fetchTopology()).cells;
+    } catch { /* the next read tries again; what is shown stays */ }
+  }
+
+  /** A retirement that is under way is read again: its progress, a failure, and its end (the cell is gone from the topology). */
+  private async refreshRetirements() {
+    if (!this.cells.some(cell => cell.retirement)) return;
+    try {
+      this.cells = (await fetchTopology()).cells;
     } catch { /* the next read tries again; what is shown stays */ }
   }
 
@@ -593,6 +608,15 @@ export class VersolaCellsList extends LitElement {
   }
 
   private async handleDeleteCell(cell: CellStatus) {
+    // With another cell of the partition its answers go there first; alone in its partition there is nobody to hand them to.
+    if (heirCandidates(cell, this.cells, this.regions).length > 0) {
+      this.deleteFor = cell;
+      this.deleteHeir = '';
+      this.deleteForce = false;
+      this.deleteError = '';
+      this.isDeleting = false;
+      return;
+    }
     const confirmed = await confirmDestructiveAction({
       title: 'Delete cell',
       messagePrefix: 'Delete cell ',
@@ -602,6 +626,48 @@ export class VersolaCellsList extends LitElement {
     });
     if (!confirmed) return;
     await this.deleteWith(cell, {});
+  }
+
+  private closeDelete() {
+    this.deleteFor = null;
+  }
+
+  private async submitDelete(event: Event) {
+    event.preventDefault();
+    const cell = this.deleteFor;
+    if (!cell || this.isDeleting) return;
+    this.isDeleting = true;
+    this.deleteError = '';
+    try {
+      const retirement = await deleteCell(cell.id, this.deleteForce ? { force: true } : { heir: this.deleteHeir || undefined });
+      this.deleteFor = null;
+      if (retirement === null) {
+        this.cells = this.cells.filter(candidate => candidate.id !== cell.id);
+        if (this.route.id === cell.id) dispatchRecordRoute(this, { id: null, edit: null, create: false, layout: null });
+      } else {
+        // The cell stays, closed, with its retirement: read it back, and the poll follows it to the end.
+        this.cells = (await fetchTopology()).cells;
+      }
+    } catch (error) {
+      const details = (error as ApiError).details;
+      this.deleteError = rebalanceRefusalText(details) ?? retirementRefusalText(details) ?? deleteRefusal(error).message;
+    } finally {
+      this.isDeleting = false;
+    }
+  }
+
+  private async handleCancelRetirement(cell: CellStatus) {
+    const retirement = cell.retirement;
+    if (!retirement) return;
+    this.actionError = '';
+    try {
+      await cancelCellRetirement(retirement.id);
+    } catch (error) {
+      this.actionError = error instanceof Error ? error.message : 'Failed to cancel the retirement';
+    }
+    try {
+      this.cells = (await fetchTopology()).cells;
+    } catch { /* the next poll reads it again */ }
   }
 
   /** The cell is gone for good with its users: central deletes it although the directory still places users in it. */
@@ -675,6 +741,10 @@ export class VersolaCellsList extends LitElement {
 
   private stateChip(cell: CellStatus) {
     const differs = cell.settingsDiffer?.length ? html`<span class="chip warn">${statusIcon('alert', 'icon', 14)}Settings differ</span>` : '';
+    if (cell.retirement) {
+      const failed = cell.retirement.state === 'failed';
+      return html`<span class="chip">Closed</span><span class="chip ${failed ? 'danger' : 'warn'}">${failed ? 'Retirement failed' : 'Retiring'}</span>${differs}`;
+    }
     switch (cell.state) {
       case 'open': return html`<span class="chip ok">${statusIcon('check', 'icon', 14)}Open</span>${differs}`;
       case 'draining': return html`<span class="chip warn">Draining</span>${cell.drainBlocked ? html`<span class="chip warn">Blocked</span>` : ''}${differs}`;
@@ -707,7 +777,7 @@ export class VersolaCellsList extends LitElement {
           <span class="row-title">${cell.id}</span>
         </button>` },
       { id: 'region', label: 'Region', cell: cell => html`<div class="chips"><span class="chip">${cell.regionId}</span></div>` },
-      { id: 'state', label: 'State', cell: cell => html`<div class="chips">${this.stateChip(cell)}</div>` },
+      { id: 'state', label: 'State', cell: cell => html`<div class="chips">${this.stateChip(cell)}</div>${cell.retirement ? html`<div class="hint">${this.retirementCell(cell.retirement)}</div>` : ''}` },
       { id: 'weight', label: 'Weight', class: 'muted', cell: cell => String(cell.weight) },
       { id: 'users', label: 'Users', class: 'muted', cell: cell => String(cell.users) },
       { id: 'moving', label: 'Moving', class: 'muted', cell: cell => String(cell.moving) },
@@ -719,7 +789,8 @@ export class VersolaCellsList extends LitElement {
       ...(this.canManage && cell.state !== 'draining' ? [{
         label: 'Move users out…', ariaLabel: `Move users out of ${cell.id}`, disabledReason: this.rebalanceBlock(cell) || undefined, onSelect: () => this.openRebalance(cell),
       }] : []),
-      ...(this.canManage && cell.state === 'closed' ? [{ label: 'Delete cell', danger: true, ariaLabel: `Delete cell ${cell.id}`, onSelect: () => void this.handleDeleteCell(cell) }] : []),
+      ...(this.canManage && cell.retirement ? [{ label: 'Cancel retirement', ariaLabel: `Cancel the retirement of ${cell.id}`, onSelect: () => void this.handleCancelRetirement(cell) }] : []),
+      ...(this.canManage && cell.state === 'closed' && !cell.retirement ? [{ label: 'Delete cell', danger: true, ariaLabel: `Delete cell ${cell.id}`, onSelect: () => void this.handleDeleteCell(cell) }] : []),
     ];
     return html`
       <versola-data-table selectable
@@ -778,6 +849,35 @@ export class VersolaCellsList extends LitElement {
     return html`${cell.tokens}${cell.tokensUntil ? html`<span class="muted"> · the last expires ${formatDateTime(cell.tokensUntil, localZone())}</span>` : ''}`;
   }
 
+  private sessionsText(cell: CellStatus) {
+    if (cell.sessions === undefined) return html`<span class="muted">Unknown: the cell did not answer</span>`;
+    return html`${cell.sessions}`;
+  }
+
+  /** The list's cell of a retirement: to whom, how far, and why it stopped. */
+  private retirementCell(retirement: CellRetirement) {
+    return html`<span>To <span class="mono">${retirement.heir}</span> · ${retirementProgressText(retirement)}</span>${retirement.failure ? html`<div class="hint">${retirementFailureText(retirement.failure)}</div>` : ''}`;
+  }
+
+  private renderRetirementCard(cell: CellStatus) {
+    const retirement = cell.retirement;
+    if (!retirement) return '';
+    const failed = retirement.state === 'failed';
+    const percent = retirementPercent(retirement);
+    return html`
+      <versola-record-card heading="Retirement" subheading="The cell is closed. Its answers for moved-out users are being copied to its heir, and then it is deleted." .body=${html`
+        ${failed && retirement.failure ? html`<div class="banner warn" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}The retirement is waiting</div>
+          <div>${retirementFailureText(retirement.failure)} It is tried again by itself; cancel it to keep the cell.</div></div></div>` : ''}
+        ${this.row('State', html`<div class="chips"><span class="chip ${failed ? 'danger' : 'warn'}">${failed ? 'Failed' : 'Running'}</span></div>`)}
+        ${this.row('Heir', html`<span class="mono">${retirement.heir}</span><div class="hint">The cell that answers for the refresh tokens and browser sessions of users moved out of this cell, once it is deleted.</div>`)}
+        ${this.row('Progress', html`${retirementProgressText(retirement)}${percent === null ? '' : html`<span class="muted"> · ${percent}%</span>`}`)}
+        ${this.row('Started', html`${formatDateTime(retirement.startedAt, localZone())}`)}
+        ${this.canManage ? html`<versola-record-row .value=${html`<div class="progress-actions">
+          <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Cancel the retirement of ${cell.id}`} @click=${() => this.handleCancelRetirement(cell)}>Cancel retirement</button></div>
+          <div class="hint">The heir keeps what was copied; it expires by itself.</div>`}></versola-record-row>` : ''}
+      `}></versola-record-card>`;
+  }
+
   /** Why a draining cell is waiting, by the closed code central gives. */
   private drainWaiting(cell: CellStatus) {
     const text = cell.drainBlocked === 'settings_differ'
@@ -798,7 +898,8 @@ export class VersolaCellsList extends LitElement {
         ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
         ${this.row(draining ? 'Users left' : 'Users', html`${cell.users}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
-        ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. While there are any, deleting the cell needs force and makes them invalid.</div>`)}
+        ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
+        ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}
         ${this.canManage && !draining ? html`<versola-record-row .value=${html`<div class="progress-actions">
           <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Move users out of ${cell.id}`} ?disabled=${block !== ''} title=${block}
             @click=${() => this.openRebalance(cell)}>Move users out…</button></div>
@@ -833,6 +934,40 @@ export class VersolaCellsList extends LitElement {
     if (!cell.settingsDiffer?.length) return '';
     return html`<div class="banner warn drain-warning" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}Settings differ from the other cells</div>
       <div>This cell is configured differently from another cell of its partition in ${settingsText(cell.settingsDiffer)}. No user is moved to or from it, and it is not opened, until they agree. The values are never shown: compare the configuration of the cells.</div></div></div>`;
+  }
+
+  private renderDeleteDialog() {
+    const cell = this.deleteFor;
+    if (!cell) return '';
+    const heirs = heirCandidates(cell, this.cells, this.regions);
+    return html`
+      <dialog class="modal" aria-labelledby="delete-title" @close=${() => this.closeDelete()}>
+        <form @submit=${this.submitDelete} novalidate>
+          <h2 id="delete-title">Delete cell ${cell.id}</h2>
+          <p class="lead">The cell keeps answering for the refresh tokens and browser sessions of users moved out of it. Before it is deleted these answers go to an heir, another cell of its partition, so the apps and browsers that hold them keep working. The cell stays closed while they are copied, and its ID is never registered again.</p>
+          <div class="form-group">
+            <label for="delete-heir">Heir (Optional)</label>
+            <select id="delete-heir" class="compact-input" .value=${this.deleteHeir} ?disabled=${this.deleteForce} aria-describedby="delete-heir-hint"
+              @change=${(e: Event) => { this.deleteHeir = (e.target as HTMLSelectElement).value; }}>
+              <option value="" ?selected=${this.deleteHeir === ''}>Chosen automatically</option>
+              ${heirs.map(heir => html`<option value=${heir.id} ?selected=${heir.id === this.deleteHeir}>${heir.id} (${heir.regionId})</option>`)}
+            </select>
+            <div class="hint" id="delete-heir-hint">A cell that is not configured as ${cell.id} is, or does not answer, is refused.</div>
+          </div>
+          <div class="form-group">
+            <label class="check-row" for="delete-force">
+              <input id="delete-force" type="checkbox" .checked=${this.deleteForce} aria-describedby="delete-force-hint"
+                @change=${(e: Event) => { this.deleteForce = (e.target as HTMLInputElement).checked; }} />
+              Delete without handing over</label>
+            <div class="hint" id="delete-force-hint">The cell is deleted now and nothing is handed to an heir: the refresh tokens and browser sessions of moved-out users become invalid, and the apps and browsers that hold them have to sign in again.</div>
+          </div>
+          ${this.deleteError ? html`<div class="editor-error" role="alert">${this.deleteError}</div>` : ''}
+          <div class="modal-actions">
+            <button type="button" class="btn btn-secondary" @click=${() => this.closeDelete()}>Cancel</button>
+            <button type="submit" class="btn ${this.deleteForce ? 'btn-danger' : 'btn-primary'}" ?disabled=${this.isDeleting}>${this.isDeleting ? 'Deleting…' : this.deleteForce ? 'Delete without handing over' : 'Delete and hand over'}</button>
+          </div>
+        </form>
+      </dialog>`;
   }
 
   private renderRebalanceDialog() {
@@ -881,6 +1016,7 @@ export class VersolaCellsList extends LitElement {
       `} @edit=${() => dispatchRecordRoute(this, { edit: 'placement', create: false })}></versola-record-card>
 
       ${this.renderUsersCard(cell)}
+      ${this.renderRetirementCard(cell)}
 
       <versola-record-card heading="Addresses" subheading="Where an edge reaches this cell's auth, and the certificates it is pinned by." ?editable=${this.canManage} .body=${html`
         ${this.row('Internal URL', html`<span class="mono">${cell.internalUrl}</span>`)}
@@ -902,9 +1038,9 @@ export class VersolaCellsList extends LitElement {
       `}></versola-record-card>
 
       ${this.canManage ? html`
-        <versola-danger-card heading="Delete cell" text="Removes the cell from the registry. This can't be undone."
+        <versola-danger-card heading="Delete cell" text="Removes the cell from the registry once its answers for moved-out users are handed to another cell of its partition. This can't be undone."
           actionLabel="Delete cell" .actionAriaLabel=${`Delete cell ${cell.id}`}
-          .disabledReason=${cell.state === 'closed' ? '' : 'Only a closed cell is deleted: close it first, once it holds no users.'}
+          .disabledReason=${cell.retirement ? 'The cell is being retired: cancel the retirement first.' : cell.state === 'closed' ? '' : 'Only a closed cell is deleted: close it first, once it holds no users.'}
           @action=${() => this.handleDeleteCell(cell)}></versola-danger-card>
         <versola-danger-card heading="The cell is lost" text="The cell is gone for good with its database. Deletes it although the directory still places users in it: they stay in the directory and cannot sign in until they are deleted. Not the way to retire a working cell."
           actionLabel="Delete as lost" .actionAriaLabel=${`Delete cell ${cell.id} as lost`}
@@ -946,9 +1082,10 @@ export class VersolaCellsList extends LitElement {
         <label for="cell-state">State</label>
         <select id="cell-state" class="compact-input" .value=${this.draftState} aria-describedby="cell-state-hint"
           @change=${(e: Event) => this.draftState = (e.target as HTMLSelectElement).value as CellState}>
-          ${STATES.map(option => html`<option value=${option.id} ?selected=${option.id === this.draftState}>${option.label}</option>`)}
+          ${STATES.map(option => html`<option value=${option.id} ?selected=${option.id === this.draftState}
+            ?disabled=${option.id !== 'closed' && !!this.openCell?.retirement && this.editorMode === 'edit'}>${option.label}</option>`)}
         </select>
-        <div class="hint" id="cell-state-hint">${text}</div>
+        <div class="hint" id="cell-state-hint">${this.editorMode === 'edit' && this.openCell?.retirement ? 'The cell is being retired and stays closed. Cancel the retirement to open it.' : text}</div>
       </div>
       ${this.field('cell-weight', 'Weight *', this.draftWeight, this.weightError, value => this.draftWeight = value,
         { hint: 'The share of new users among the open cells of the region. 0 takes none.' })}
@@ -1131,7 +1268,7 @@ export class VersolaCellsList extends LitElement {
     const cell = this.openCell;
     const panel = this.renderPanel(cell);
     if (cell && this.route.layout === 'page') {
-      return html`${this.renderRecordPage(cell)}${this.editorMode === 'view' ? '' : panel}${this.renderRebalanceDialog()}`;
+      return html`${this.renderRecordPage(cell)}${this.editorMode === 'view' ? '' : panel}${this.renderRebalanceDialog()}${this.renderDeleteDialog()}`;
     }
 
     const canRegister = this.canManage && this.regions.length > 0;
@@ -1161,7 +1298,7 @@ export class VersolaCellsList extends LitElement {
         ${this.renderRegions()}
       `}
       ${panel}
-      ${this.renderRebalanceDialog()}
+      ${this.renderRebalanceDialog()}${this.renderDeleteDialog()}
     `;
   }
 }

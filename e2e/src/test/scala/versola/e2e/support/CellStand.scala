@@ -45,6 +45,9 @@ final case class CellStand(
     stopSecond: Task[Unit],
     /** Starts the process of cell 2 again, on the same configuration, database and ports, and waits until it is ready. */
     startSecond: Task[Unit],
+    /** A third cell that lives for the scope of the effect that asks for it ([[CellStand.Doomed]]): a spec deletes it, so it cannot be one of
+      * the two cells the other specs share. */
+    doomed: ZIO[Scope, Throwable, CellStand.Doomed],
 ):
   private def takingUsers(first: Boolean, second: Boolean): Task[Unit] =
     states(if first then "open" else "closed", if second then "open" else "closed")
@@ -84,7 +87,7 @@ object CellStand:
   val SecondCellId = "local-2"
 
   /** How many registration setups are made up front. */
-  val Setups = 24
+  val Setups = 28
 
   /** A client as a spec uses it at `/authorize` and `/token`. */
   final case class RegisteredClient(clientId: String, clientSecret: String, redirectUri: String)
@@ -106,10 +109,17 @@ object CellStand:
   /** @param auth the cell reached by its own address, as nothing in front of it would route */
   final case class Cell(id: String, auth: OAuthClient, url: String, mutualTlsUrl: String)
 
-  private val Port = 9051
-  private val DiagnosticsPort = 9052
-  private val AdditionalPort = 9057
-  private val MutualTlsPort = 9058
+  /** The four listeners of a cell's process. */
+  private final case class Ports(http: Int, diagnostics: Int, additional: Int, mutualTls: Int)
+
+  private val SecondPorts = Ports(http = 9051, diagnostics = 9052, additional = 9057, mutualTls = 9058)
+
+  /** The cell a spec deletes ([[Doomed]]): ports of its own, so that it runs beside the other two. */
+  private val DoomedPorts = Ports(http = 9061, diagnostics = 9062, additional = 9067, mutualTls = 9068)
+
+  private val Port = SecondPorts.http
+  private val AdditionalPort = SecondPorts.additional
+  private val MutualTlsPort = SecondPorts.mutualTls
 
   private val StartTimeout = 4.minutes
 
@@ -160,7 +170,13 @@ object CellStand:
       ))
     def startAgain: Task[Process] = stop *> start.tap(process => running.set(Some(process)))
 
-  private def launch(config: E2EConfig, database: String, key: CellIdentity.ServiceKey): ZIO[Scope, Throwable, Launched] =
+  private def launch(
+      config: E2EConfig,
+      database: String,
+      key: CellIdentity.ServiceKey,
+      cellId: String,
+      ports: Ports,
+  ): ZIO[Scope, Throwable, Launched] =
     for
       files <- ZIO.acquireRelease(
         ZIO.attemptBlocking:
@@ -172,7 +188,7 @@ object CellStand:
           // sign-in may be handed on), so a cell that named its own listener differently would refuse that proof.
           val overrides =
             s"""
-               |cell-id = "$SecondCellId"
+               |cell-id = "$cellId"
                |central.key-id = "${key.keyId}"
                |central.private-key = "${key.encoded}"
                |postgres.url = "$database"
@@ -187,7 +203,7 @@ object CellStand:
         val root = Path.of(config.authEnvConf).toAbsolutePath.nn.normalize.nn.getParent.nn.getParent.nn.getParent.nn
         val launcher = Path.of(config.authLauncher).toAbsolutePath.nn.normalize.nn.toString
         val builder = ProcessBuilder(launcher, s"-Denv.path=$conf").directory(root.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
-        Map("PORT" -> Port, "DPORT" -> DiagnosticsPort, "APORT" -> AdditionalPort, "MPORT" -> MutualTlsPort)
+        Map("PORT" -> ports.http, "DPORT" -> ports.diagnostics, "APORT" -> ports.additional, "MPORT" -> ports.mutualTls)
           .foreach((key, value) => builder.environment().nn.put(key, value.toString))
         // Its database is empty at the first start: this is the one instance of the suite that migrates.
         builder.environment().nn.put("RUN_MIGRATIONS", "true")
@@ -198,8 +214,8 @@ object CellStand:
       _ <- ZIO.acquireRelease(launched.startAgain)(_ => launched.stop.ignore)
     yield launched
 
-  private def awaitReady(process: Process, log: Path, client: Client): Task[Unit] =
-    val ready = ZIO.scoped(client.request(Request.get(URL.decode(s"http://localhost:$DiagnosticsPort/readiness").toOption.get)))
+  private def awaitReady(process: Process, log: Path, client: Client, ports: Ports): Task[Unit] =
+    val ready = ZIO.scoped(client.request(Request.get(URL.decode(s"http://localhost:${ports.diagnostics}/readiness").toOption.get)))
       .map(_.status.isSuccess).catchAll(_ => ZIO.succeed(false))
     (ready <*> ZIO.attemptBlocking(!process.isAlive))
       .repeat(Schedule.spaced(1.second) *> Schedule.recurUntil[(Boolean, Boolean)]((r, stopped) => r || stopped))
@@ -210,6 +226,89 @@ object CellStand:
           ZIO.attemptBlocking(Files.readString(log)).flatMap(out =>
             ZIO.fail(RuntimeException(s"the second cell did not become ready:\n${out.takeRight(4000)}")),
           )
+
+  /** A third cell for the one spec that deletes a cell: another `auth` of the same build with its own database and key, registered in the stand's
+    * region as `closed` with no weight, under an id made up for this run (an id of a deleted cell is never registered again). It runs beside the
+    * other two, on ports of its own, and is stopped and removed when the scope closes, whether or not the spec deleted it.
+    *
+    * @param cell the cell reached by its own address
+    * @param stop stops its process: the cell stays registered and does not answer
+    * @param takesUsers runs the effect with this the only cell that takes users, and puts the stand back whatever happens: an address nobody holds
+    *   is registered in the cell central names for it, and with one taking cell that cell is named for every address
+    * @param closed puts it back to `closed` with no weight, which is the state it has to be in to be deleted */
+  final case class Doomed(cell: Cell, stop: Task[Unit], takesUsers: [R, A] => ZIO[R, Throwable, A] => ZIO[R, Throwable, A], closed: Task[Unit])
+
+  private def doomedCell(
+      config: E2EConfig,
+      client: Client,
+      oauth: OAuthClient,
+      central: CentralApi,
+      edge: EdgeApi,
+      server: Database,
+      pin: String,
+      region: String,
+  ): ZIO[Scope, Throwable, Doomed] =
+    for
+      suffix <- Random.nextIntBounded(0xffffff).map(n => f"$n%06x")
+      id = s"e2e-doomed-$suffix"
+      database = s"${server.name}_cell3"
+      key <- CellIdentity.generate(s"auth-$id-e2e")
+      publicKey <- key.publicJwk
+      firstKey <- CellIdentity.stagedAuth(config).flatMap(_.publicJwk)
+      url = s"http://localhost:${DoomedPorts.http}"
+      mutualTlsUrl = s"https://localhost:${DoomedPorts.mutualTls}"
+      _ <- ZIO.acquireRelease(freshDatabase(server, database))(_ => dropDatabase(server, database).ignore)
+      put = (state: String, weight: Int) =>
+        central.put(
+          "/configuration/cells",
+          cell(id, url, mutualTlsUrl, pin, state = state, weight = weight, publicKey = publicKey),
+        ).flatMap(accepted(s"the state of cell $id", _))
+      putFirst = (state: String, weight: Int) =>
+        central
+          .put(
+            "/configuration/cells",
+            cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = state, weight = weight, publicKey = firstKey),
+          )
+          .flatMap(accepted(s"the state of cell ${config.authCellId}", _))
+      // Registered before it starts, closed: central knows an auth by its key, and a cell it does not know cannot read the configuration.
+      _ <- ZIO.acquireRelease(
+        central.post(
+          "/configuration/cells",
+          cell(id, url, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey),
+        ).flatMap(accepted(s"cell $id", _)) *>
+          edge.syncConfiguration,
+      )(_ =>
+        // Deleted by the spec, or not: whatever is left is taken away, and nothing to remove is not an error.
+        (central.put("/configuration/cells", cell(id, url, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey)) *>
+          central.delete("/configuration/cells", "cellId" -> id, "lost" -> "true")).ignore *>
+          CentralDatabase.forgetRetiredCells(List(id)).ignore *> edge.syncConfiguration.ignore,
+      )
+      launched <- launch(config, server.named(database), key, id, DoomedPorts)
+      _ <- launched.current.flatMap(awaitReady(_, launched.log, client, DoomedPorts))
+    yield Doomed(
+      cell = Cell(
+        id,
+        OAuthClient(client, config.copy(authUrl = url, authAdditionalUrl = s"http://localhost:${DoomedPorts.additional}", authCellId = id)),
+        url,
+        mutualTlsUrl,
+      ),
+      stop = launched.stop,
+      takesUsers = [R, A] =>
+        (effect: ZIO[R, Throwable, A]) =>
+          (putFirst("closed", 0) *> put("open", 100) *> edge.syncConfiguration *> effect)
+            .ensuring((put("closed", 0) *> putFirst("open", 100) *> edge.syncConfiguration).orDie),
+      closed = put("closed", 0) *> edge.syncConfiguration.unit,
+    )
+
+  private def dropDatabase(server: Database, name: String): Task[Unit] =
+    ZIO.attemptBlocking:
+      val connection = DriverManager.getConnection(server.url, server.user, server.password).nn
+      try
+        val statement = connection.createStatement().nn
+        try statement.execute(s"DROP DATABASE IF EXISTS $name WITH (FORCE)")
+        finally statement.close()
+      finally connection.close()
+    .unit
 
   private def cell(id: String, internalUrl: String, mutualTlsUrl: String, pin: String, state: String, weight: Int, publicKey: Json.Obj): Json.Obj =
     Json.Obj(
@@ -235,7 +334,10 @@ object CellStand:
     val remove =
       ZIO.foreachDiscard(List(first, second))(cell =>
         (central.put("/configuration/cells", closed(cell)) *> central.delete("/configuration/cells", "cellId" -> id(cell), "lost" -> "true")).ignore,
-      ) *> central.delete("/configuration/regions", "regionId" -> Region).ignore *> edge.syncConfiguration.ignore
+      ) *> central.delete("/configuration/regions", "regionId" -> Region).ignore *>
+        // The removal above is a deletion of cells that are gone, which records the cell that answers for each; these are the stand's own
+        // cells, registered again by the next spec ([[CentralDatabase.forgetRetiredCells]]).
+        CentralDatabase.forgetRetiredCells(List(first, second).map(id)).ignore *> edge.syncConfiguration.ignore
     ZIO.acquireRelease(
       for
         _ <- remove
@@ -305,8 +407,8 @@ object CellStand:
           first = cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
           second = cell(SecondCellId, secondUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey),
         )
-        launched <- launch(config, server.named(database), secondKey)
-        _ <- launched.current.flatMap(awaitReady(_, launched.log, client))
+        launched <- launch(config, server.named(database), secondKey, SecondCellId, SecondPorts)
+        _ <- launched.current.flatMap(awaitReady(_, launched.log, client, SecondPorts))
         unused <- Ref.make(setups)
         // An open cell takes users with a weight of 100; a closed and a draining one take none, unless the spec says otherwise.
         placed = (id: String, url: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
@@ -336,5 +438,6 @@ object CellStand:
             edge.syncConfiguration.unit,
         setups = unused,
         stopSecond = launched.stop,
-        startSecond = launched.startAgain.flatMap(awaitReady(_, launched.log, client)),
+        startSecond = launched.startAgain.flatMap(awaitReady(_, launched.log, client, SecondPorts)),
+        doomed = doomedCell(config, client, oauth, central, edge, server, pin, region = Region),
       )

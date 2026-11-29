@@ -48,7 +48,7 @@ object UserMoveController extends AuditedController:
   private def refused(refusal: MoveRefusal): UIO[Response] =
     val status = refusal match
       case MoveRefusal.NoSuchUser => Status.NotFound
-      case MoveRefusal.InProgress | _: MoveRefusal.SettingsDiffer => Status.Conflict
+      case MoveRefusal.InProgress | MoveRefusal.TargetRetiring | _: MoveRefusal.SettingsDiffer => Status.Conflict
       case _: MoveRefusal.CellUnavailable => Status.ServiceUnavailable
       case _ => Status.BadRequest
     val body = refusal match

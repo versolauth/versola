@@ -20,12 +20,16 @@ object DepartureState:
 /** A row of `user_departures`. */
 final case class UserDeparture(userId: UserId, toCell: String, moveId: UUID, state: DepartureState, at: Instant)
 
-/** What `GET /users/departures/summary` says: how many users are leaving and moved, and the refresh tokens of the moved that
-  * are still answered `moved`, with the latest expiry among them (after which nothing is left to answer). */
+/** What `GET /users/departures/summary` says: how many users are leaving and moved, the refresh tokens (`tokens`) and the browser
+  * sessions (`sessions`) of the moved that are still answered `moved`, the users moved recently enough that an access token the cell
+  * issued for them can still be live (`recentUsers`, what a retirement hands over for requests that name a user), and the latest expiry
+  * among the tokens and the sessions (`tokensUntil`, after which nothing is left to answer them). */
 final case class DepartureSummary(
     leaving: Long,
     moved: Long,
     tokens: Long,
+    sessions: Long,
+    recentUsers: Long,
     @jsonExplicitNull tokensUntil: Option[Instant],
 ) derives JsonCodec
 

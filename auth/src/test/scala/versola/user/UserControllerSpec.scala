@@ -14,6 +14,7 @@ import versola.oauth.logout.LogoutService
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.revoke.AccessTokenRevocationService
 import versola.oauth.session.SessionService
+import versola.oauth.session.model.SessionId
 import versola.oauth.session.model.{
   ClientEntry,
   PublicSessionId,
@@ -27,6 +28,7 @@ import versola.oauth.session.model.{
 import versola.role.model.RoleId
 import versola.user.model.*
 import versola.user.move.{DepartureRefusal, UserDepartures}
+import versola.util.MAC
 import versola.util.RsaKeyPair
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.{NoopTracing, Observability}
@@ -263,6 +265,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
             override def refuse(userId: UserId) = ZIO.fail(refusal)
             override def refuseToken(token: versola.util.MAC.Of[versola.oauth.model.RefreshToken], clientId: versola.oauth.client.model.ClientId) =
               ZIO.fail(refusal)
+            override def refuseSession(id: MAC.Of[SessionId]) = ZIO.fail(refusal)
+            override def refuseSessionOf(publicId: PublicSessionId) = ZIO.fail(refusal)
         def answer(build: String => Request, refusal: DepartureRefusal) =
           for
             client <- ZIO.service[Client]
@@ -467,7 +471,11 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                     override def refuseToken(
                         token: versola.util.MAC.Of[versola.oauth.model.RefreshToken],
                         clientId: versola.oauth.client.model.ClientId,
-                    ) = ZIO.fail(DepartureRefusal.Leaving)) ++ tracing,
+                    ) = ZIO.fail(DepartureRefusal.Leaving)
+                    override def refuseSession(id: MAC.Of[SessionId]) =
+                      ZIO.fail(DepartureRefusal.Leaving)
+                    override def refuseSessionOf(publicId: PublicSessionId) =
+                      ZIO.fail(DepartureRefusal.Leaving)) ++ tracing,
               ),
             ),
           )

@@ -16,7 +16,9 @@ import zio.{Duration, ZLayer}
   * @param lease how long a move belongs to the instance that took it, before another may
   * @param maxBackoff the longest wait between two attempts of a step
   * @param parkedFor the wait between two attempts of a step after the flip that the cell refuses for good (the target has no arrival
-  *   to keep) once `maxAttempts` of them are spent: long, so that it is not hammered, and not never, so that a repaired cell completes it
+  *   to keep) once `maxAttempts` of them are spent: long, so that it is not hammered, and not never, so that a repaired cell completes it; also the wait of a retirement of a cell
+  *   that failed `maxAttempts` batches in a row
+  * @param tombstoneBatch how many tombstones one batch of a retirement copies to the heir (1 to 1000: a cell refuses a batch of more, and the retirement then fails as `export_failed`)
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,
@@ -28,6 +30,7 @@ case class UserMoveSettings(
     lease: Duration = Duration.fromSeconds(60),
     maxBackoff: Duration = Duration.fromSeconds(300),
     parkedFor: Duration = Duration.fromSeconds(21600),
+    tombstoneBatch: Int = 500,
 )
 
 object UserMoveSettings:

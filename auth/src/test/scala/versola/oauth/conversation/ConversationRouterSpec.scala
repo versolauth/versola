@@ -39,6 +39,7 @@ import versola.role.model.RoleId
 import versola.user.model.{Login, UserId, UserRecord}
 import versola.user.move.{DepartureRefusal, RecordingDepartures, UserDepartures}
 import versola.user.{UserDirectory, UserRepository}
+import versola.util.MAC
 import versola.util.audit.AuditOutcome
 import versola.util.http.Observability
 import versola.util.{CoreConfig, Email, Phone, RoutingKey, SecureRandom, UnitSpecBase}
@@ -802,6 +803,8 @@ object ConversationRouterSpec extends UnitSpecBase:
         override def refuse(userId: UserId) = ZIO.fail(RuntimeException("db down"))
         override def refuseToken(token: versola.util.MAC.Of[versola.oauth.model.RefreshToken], clientId: versola.oauth.client.model.ClientId) =
           ZIO.unit
+        override def refuseSession(id: MAC.Of[SessionId]) = ZIO.unit
+        override def refuseSessionOf(publicId: PublicSessionId) = ZIO.unit
       val env = Env(departures = unreadable)
       for
         _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord.copy(userId = Some(testUserId))))

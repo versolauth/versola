@@ -514,6 +514,10 @@ export interface CellStatus extends Cell {
   tokens?: number;
   /** When the last of those tokens expires. */
   tokensUntil?: string;
+  /** The browser sessions of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */
+  sessions?: number;
+  /** The retirement of the cell in progress or failed (`DELETE /configuration/cells` with an heir); absent when there is none. */
+  retirement?: CellRetirement | null;
   /** A draining cell that cannot be emptied now: no open cell of its partition (weight above 0) can take its users (`no_open_cell`), the
    *  open cells are not configured as it is (`settings_differ`, the names in `drainBlockedSettings`), or they did not answer. */
   drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
@@ -522,6 +526,29 @@ export interface CellStatus extends Cell {
   /** The names of the settings (fingerprints) in which the cell differs from another cell of its partition that answered; empty or
    *  absent when it agrees with them or did not answer. */
   settingsDiffer?: string[];
+}
+
+export type CellRetirementState = 'running' | 'failed';
+
+/** A closed cell whose answers for moved-out users (refresh tokens, browser sessions) are being copied to its heir before it is deleted. */
+export interface CellRetirement {
+  id: string;
+  heir: string;
+  state: CellRetirementState;
+  /** Tombstones copied so far, and how many there are (`null` until counted). */
+  copied: number;
+  total: number | null;
+  /** The closed code of the last failure; see `src/utils/retirement.ts`. */
+  failure: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** A deleted cell: values that name it are answered by its heir. */
+export interface RetiredCell {
+  cellId: string;
+  heir: string;
+  retiredAt: string;
 }
 
 export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed';
@@ -569,6 +596,7 @@ export interface Topology {
   partitions: Partition[];
   regions: Region[];
   cells: CellStatus[];
+  retiredCells?: RetiredCell[];
 }
 
 /** A group of edges, as `GET /configuration/edge-groups` lists it. */

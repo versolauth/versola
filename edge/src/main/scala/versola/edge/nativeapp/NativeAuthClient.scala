@@ -176,7 +176,7 @@ object NativeAuthClient:
     private def afterMoved(topology: CellTopology, asked: Option[EdgeCell], call: Option[EdgeCell] => Task[Relayed])(first: Relayed): Task[Relayed] =
       val moved = Option.when(first.status.code == 421)(first.bodyAsString.fromJson[Moved].toOption).flatten
         .collect { case Moved("moved", Some(cell)) => cell }
-        .flatMap(to => topology.cells.find(_.id == to))
+        .flatMap(topology.resolve)
         .filterNot(target => asked.exists(_.id == target.id))
       moved.fold(ZIO.succeed(first))(target => call(Some(target)))
 

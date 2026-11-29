@@ -9,13 +9,14 @@ import versola.oauth.challenge.password.PostgresPasswordRepository
 import versola.oauth.challenge.password.model.PasswordChangeEffect
 import versola.oauth.client.model.{AuthMethodRef, ClientId, ScopeToken}
 import versola.oauth.revocation.PostgresAuthRevocationRepository
-import versola.oauth.revocation.RevocationCause
+import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.PostgresSessionRepository
-import versola.oauth.session.model.{PublicSessionId, RefreshTokenFamilyId, RefreshTokenRecord}
+import versola.oauth.session.model.{ClientEntry, PublicSessionId, RefreshTokenFamilyId, RefreshTokenRecord, SessionRecord, UserAgentId}
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
+import versola.util.MAC
 import versola.util.postgres.{BasicCodecs, PostgresSpec}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import versola.util.{Salt, Secret}
@@ -23,7 +24,7 @@ import zio.json.EncoderOps
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.test.*
-import zio.{Chunk, Fiber, Task, ZIO, ZLayer, durationInt}
+import zio.{Chunk, Clock, Fiber, Task, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
 import java.util.UUID
@@ -79,18 +80,17 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
                         ${textArray(t.audience)}, ${textArray(t.scope)}, ${t.issuedAt}, ${t.expiresAt}, ${t.requestedClaims.map(_.toJson)}::jsonb,
                         ${textArray(t.uiLocales)}, ${t.nonce}, ${t.acr}, ${t.amr.toJson}::jsonb, ${t.authTime}, ${t.cnf.map(_.toJson)}::jsonb,
                         ${jsonbArray(t.authorizationDetails)})""".update.run()
+        document.userAgents.foreach: a =>
+          sql"""INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
+                VALUES (${a.id}, $userId, ${a.platform}, ${a.os}, ${a.browser}, ${a.version}, ${a.raw}, ${a.createdAt}, ${a.expiresAt})"""
+            .update.run()
+        document.sessions.foreach: ss =>
+          sql"""INSERT INTO sso_sessions (id, public_id, clients, user_id, user_agent_id, created_at, amr, expires_at, idle_expires_at)
+                VALUES (${ss.id}, ${ss.publicId}, ${ss.clients.toJson}::jsonb, $userId, ${ss.userAgentId}, ${ss.createdAt}, ${ss.amr.toJson}::jsonb,
+                        ${ss.expiresAt}, ${ss.idleExpiresAt})""".update.run()
         document.revocations.foreach: r =>
           sql"""INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)
                 VALUES (${r.key}, NOW(), ${r.expiresAt}, ${r.issuedBefore}, ${r.cause}, ${r.tenantId}, $userId)""".update.run()
-      .unit
-
-    override def addSession(userId: UUID): Task[Unit] =
-      xa.connect:
-        sql"""INSERT INTO sso_sessions (id, public_id, clients, user_id, user_agent_id, created_at, amr, expires_at, idle_expires_at)
-              VALUES (${Chunk.fill[Byte](32)(
-            9,
-          )}, ${"kz-1.sess"}, '[]'::jsonb, $userId, ${UUID.randomUUID()}, ${now}, '{}'::jsonb, ${tokenExpiry}, NULL)"""
-          .update.run()
       .unit
 
     override def rowsOf(userId: UUID): Task[Int] =
@@ -101,7 +101,8 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
                    + (SELECT COUNT(*) FROM user_roles WHERE user_id = $userId)
                    + (SELECT COUNT(*) FROM user_consents WHERE user_id = $userId)
                    + (SELECT COUNT(*) FROM refresh_tokens WHERE user_id = $userId)
-                   + (SELECT COUNT(*) FROM sso_sessions WHERE user_id = $userId)""".query[Long].run().head.toInt
+                   + (SELECT COUNT(*) FROM sso_sessions WHERE user_id = $userId)
+                   + (SELECT COUNT(*) FROM user_agents WHERE user_id = $userId)""".query[Long].run().head.toInt
 
     override def revocations: Task[Int] =
       xa.connect(sql"SELECT COUNT(*) FROM auth_revocations".query[Long].run().head.toInt)
@@ -122,10 +123,44 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
     override def tombstoneClients: Task[List[(Chunk[Byte], String, String)]] =
       xa.connect(sql"SELECT id, to_cell, client_id FROM departed_refresh_tokens ORDER BY id".query[(Chunk[Byte], String, String)].run().toList)
 
-    override def tombstone(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant): Task[Unit] =
+    override def tombstoneMovedAt(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant, movedAt: Instant): Task[Unit] =
       xa.connect(
-        sql"INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at) VALUES ($id, $toCell, $clientId, $expiresAt)".update.run(),
+        sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
+              VALUES ($id, $toCell, $clientId, $expiresAt, $movedAt)""".update.run(),
       ).unit
+
+    override def tombstoneMoments: Task[Map[Chunk[Byte], Instant]] =
+      xa.connect(sql"SELECT id, moved_at FROM departed_refresh_tokens".query[(Chunk[Byte], Instant)].run().toMap)
+
+    override def sessionTombstoneMoments: Task[Map[Chunk[Byte], Instant]] =
+      xa.connect(sql"SELECT id, moved_at FROM departed_sessions".query[(Chunk[Byte], Instant)].run().toMap)
+
+    override def sessionTombstones: Task[List[(Chunk[Byte], String, Instant)]] =
+      xa.connect(sql"SELECT id, to_cell, expires_at FROM departed_sessions ORDER BY id".query[(Chunk[Byte], String, Instant)].run().toList)
+
+    override def sessionTombstoneMovedAt(id: Chunk[Byte], publicId: String, toCell: String, expiresAt: Instant, movedAt: Instant): Task[Unit] =
+      xa.connect(
+        sql"""INSERT INTO departed_sessions (id, public_id, to_cell, expires_at, moved_at)
+              VALUES ($id, $publicId, $toCell, $expiresAt, $movedAt)""".update.run(),
+      ).unit
+
+    override def movedUser(userId: UUID, toCell: String, at: Instant): Task[Unit] =
+      xa.connect(
+        sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
+              VALUES ($userId, $toCell, ${UUID.randomUUID()}, ${DepartureState.Moved.value}, $at)""".update.run(),
+      ).unit
+
+    override def departedUsers: Task[List[(UUID, String, Instant)]] =
+      xa.connect(sql"SELECT user_id, to_cell, expires_at FROM departed_users ORDER BY user_id".query[(UUID, String, Instant)].run().toList)
+
+    override def departedUsersInsert(userId: UUID, toCell: String, expiresAt: Instant): Task[Unit] =
+      xa.connect(
+        sql"""INSERT INTO departed_users (user_id, to_cell, expires_at) VALUES ($userId, $toCell, $expiresAt)
+              ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""".update.run(),
+      ).unit
+
+    override def sessionTombstoneNames: Task[List[(Chunk[Byte], String, String)]] =
+      xa.connect(sql"SELECT id, public_id, to_cell FROM departed_sessions ORDER BY id".query[(Chunk[Byte], String, String)].run().toList)
 
     override def arrival(userId: UUID): Task[Option[(UUID, String, String)]] =
       xa.connect(sql"SELECT move_id, from_cell, state FROM user_arrivals WHERE user_id = $userId".query[(UUID, String, String)].run().headOption)
@@ -146,8 +181,10 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
   override def beforeEach(env: Env) =
     for
       xa <- ZIO.service[TransactorZIO]
-      _ <- xa.connect(sql"""TRUNCATE TABLE users, user_passwords, passkeys, user_roles, user_consents, refresh_tokens, sso_sessions,
-                                          user_departures, departed_refresh_tokens, user_arrivals, auth_revocations CASCADE""".update.run())
+      _ <- xa.connect(
+        sql"""TRUNCATE TABLE users, user_passwords, passkeys, user_roles, user_consents, refresh_tokens, sso_sessions,
+                                          user_agents, user_departures, departed_refresh_tokens, departed_sessions, departed_users, user_arrivals, auth_revocations CASCADE""".update.run(),
+      )
     yield ()
 
   /** What only this storage promises: the sequence that gives `user_passwords` its ids is moved past the ids a user arrives with, or the
@@ -173,10 +210,42 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
       release.await(Wait.toSeconds, TimeUnit.SECONDS)
       ()
 
+  /** A transaction that holds the arrival lock of the user as the writing of an arrival does, with the user inserted and not yet committed. */
+  private def holdingArrival(xa: TransactorZIO, entered: CountDownLatch, release: CountDownLatch) =
+    xa.transact:
+      PostgresUserMoveRepository.lockArrival(userOne)
+      sql"INSERT INTO users (id, claims) VALUES ($userOne, '{}'::jsonb)".update.run()
+      entered.countDown()
+      release.await(Wait.toSeconds, TimeUnit.SECONDS)
+      ()
+
   private def stillRunning(fiber: Fiber[?, ?]) = ZIO.sleep(500.millis) *> fiber.poll.map(_.isEmpty)
 
   override def implementationCases(env: Env) =
     List(
+      test("the import of a user's tombstone waits for the arrival lock of that user and then stores nothing for the user who arrived") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val rows = TombstoneRows(
+          Nil,
+          Nil,
+          List(Tombstone.User(userOne, "kz-3", now.plusSeconds(3600)), Tombstone.User(userTwo, "kz-3", now.plusSeconds(3600))),
+          None,
+        )
+        for
+          xa <- ZIO.service[TransactorZIO]
+          holder <- holdingArrival(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          imported <- env.departures.importTombstones(rows, now).fork
+          waiting <- stillRunning(imported)
+          during <- env.fixtures.departedUsers
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          _ <- imported.join
+          after <- env.fixtures.departedUsers
+          away <- env.departures.findAway(UserId(userOne))
+        yield assertTrue(waiting, during.isEmpty, after.map(_._1) == List(userTwo), away.isEmpty)
+      } @@ TestAspect.withLiveClock,
       test("the start of a move waits for a writer that holds the user's fence, and returns when it has finished") {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -321,6 +390,61 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           revocation == Left(DepartureRefusal.Leaving),
           rows == 0,
           revocations == 0,
+        )
+      },
+      test(
+        "a session the repository ended before the export is not carried, and one that is live is: ended by a logout, a force-logout, a forgotten device",
+      ) {
+        def session(n: Int, publicId: String) =
+          SessionRecord(
+            userId = UserId(userOne),
+            clients = List(ClientEntry(appClient, now)),
+            userAgentId = UserAgentId(agentOne.id),
+            createdAt = now,
+            amr = Map.empty,
+            publicId = PublicSessionId(publicId),
+            expiresAt = now,
+          )
+        def macOf(n: Int) = MAC(Array.fill(32)(n.toByte))
+        val terms = RevocationTerms(RevocationCause.Logout, ttl = 10.minutes, tenantId = None, ttlByClient = Map(appClient -> 5.minutes))
+        for
+          _ <- TestClock.setTime(now)
+          xa <- ZIO.service[TransactorZIO]
+          sessions = PostgresSessionRepository(xa)
+          _ <- env.fixtures.seed(documentOne.copy(sessions = Nil, userAgents = Nil))
+          _ <- ZIO.foreachDiscard(List(1, 2, 3, 4))(n => sessions.create(macOf(n), session(n, s"v1.kz-1.live-$n"), 1.hour, Some(30.minutes), None))
+          _ <- sessions.invalidate(macOf(1), terms)
+          _ <- sessions.invalidateByPublicId(PublicSessionId("v1.kz-1.live-2"), terms)
+          _ <- sessions.invalidateByPublicIdForUser(PublicSessionId("v1.kz-1.live-3"), UserId(userOne), terms)
+          _ <- TestClock.adjust(1.second)
+          document <- Clock.instant.flatMap(at => env.moves.read(UserId(userOne), moveOne, at)).someOrFail("no document")
+        yield assertTrue(document.sessions.map(_.publicId) == List("v1.kz-1.live-4"))
+      },
+      test("a session ended at the new cell after the move is not usable there, and the document that carried it cannot bring it back") {
+        val terms = RevocationTerms(RevocationCause.Logout, ttl = 10.minutes, tenantId = None, ttlByClient = Map(appClient -> 5.minutes))
+        val carried = MAC(sessionOne.id.toArray)
+        for
+          _ <- TestClock.setTime(now)
+          xa <- ZIO.service[TransactorZIO]
+          sessions = PostgresSessionRepository(xa)
+          written <- env.moves.write(liveOne, "kz-2", now)
+          before <- sessions.findSession(carried)
+          ended <- sessions.invalidate(carried, terms)
+          after <- sessions.findSession(carried)
+          // a redelivery of the same envelope is not taken once the arrival is kept: the ended session is not written again
+          _ <- env.moves.keep(UserId(userOne), moveOne, now)
+          again <- env.moves.write(liveOne, "kz-2", now)
+          stillGone <- sessions.findSession(carried)
+        yield assertTrue(
+          written == Written.Inserted,
+          before.map(_.publicId.toString).contains(sessionOne.publicId),
+          // its authentication time, factors and clients are the source's
+          before.exists(_.createdAt == sessionOne.createdAt),
+          before.exists(_.clients.map(_.clientId.toString) == sessionOne.clients.map(_.clientId)),
+          ended.isDefined,
+          after.isEmpty,
+          again == Written.Taken,
+          stillGone.isEmpty,
         )
       },
       test("a password written after an import is given an id past the ones the import kept") {

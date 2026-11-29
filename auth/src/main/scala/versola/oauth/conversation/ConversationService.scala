@@ -1092,7 +1092,7 @@ object ConversationService:
       )
       renderStep(authId, conversation, setPasswordStep)
 
-    private def createUserAgent(data: UserAgentData, ttl: Duration): Task[UserAgentId] =
+    private def createUserAgent(data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, UserAgentId] =
       for
         newId <- secureRandom.nextUUIDv7.map(UserAgentId(_))
         _ <- userAgentRepository.create(newId, data, ttl)
@@ -1225,26 +1225,28 @@ object ConversationService:
         // If the cookie's user-agent row is gone (e.g. expired and swept by the cleanup
         // job), touch returns false: fall back to creating a fresh row instead of
         // referencing a dangling id, which would violate sso_sessions' FK on user_agents.
-        userAgentId <- conversation.userAgentCookie match
+        // The device is a row that travels with the user, so it is written under the fence, after the conversation is taken (below).
+        resolveUserAgent = conversation.userAgentCookie match
           case Some(cookie) =>
             userAgentRepository.touch(cookie.id, userAgentData, userAgentTtl).flatMap:
               case true => ZIO.succeed(cookie.id)
               case false => createUserAgent(userAgentData, userAgentTtl)
           case None =>
             createUserAgent(userAgentData, userAgentTtl)
-        session = SessionRecord(
-          userId = userId,
-          clients = List(ClientEntry(conversation.clientId, now)),
-          userAgentId = userAgentId,
-          createdAt = now,
-          amr = conversation.amr,
-          publicId = publicSessionId,
-          expiresAt = now.plusSeconds(sessionTtl.toSeconds),
-        )
         codeMac <- securityService.mac(Secret(code), config.security.authCodesSecret)
         claimed <- conversationRepository.delete(authId, conversation.version)
         result <- if claimed then
           renderAway(for
+            userAgentId <- resolveUserAgent
+            session = SessionRecord(
+              userId = userId,
+              clients = List(ClientEntry(conversation.clientId, now)),
+              userAgentId = userAgentId,
+              createdAt = now,
+              amr = conversation.amr,
+              publicId = publicSessionId,
+              expiresAt = now.plusSeconds(sessionTtl.toSeconds),
+            )
             _ <- Observability.setSessionId(publicSessionId)
             _ <- Observability.setUserAgentId(userAgentId.toString)
             _ <- authorizationCodeRepository.create(codeMac, record, 1.minute)

@@ -17,6 +17,7 @@ import versola.oauth.model.RefreshToken
 import versola.oauth.mtls.{ClientCertificate, EdgeCertificateTrust}
 import versola.oauth.revocation.AuthRevocationRepository
 import versola.oauth.revoke.AccessTokenRevocationService
+import versola.oauth.session.model.SessionId
 import versola.oauth.session.model.{PublicSessionId, RefreshTokenFamilyId}
 import versola.oauth.userinfo.model.{UserInfoError, UserInfoResponse}
 import versola.user.model.UserId
@@ -148,6 +149,8 @@ object UserInfoControllerSpec extends UnitSpecBase:
     new UserDepartures:
       override def refuse(userId: UserId) = ZIO.fail(refusal)
       override def refuseToken(token: MAC.Of[RefreshToken], clientId: versola.oauth.client.model.ClientId) = ZIO.fail(refusal)
+      override def refuseSession(id: MAC.Of[SessionId]) = ZIO.fail(refusal)
+      override def refuseSessionOf(publicId: PublicSessionId) = ZIO.fail(refusal)
 
   def userInfoTestCase(
       description: String,

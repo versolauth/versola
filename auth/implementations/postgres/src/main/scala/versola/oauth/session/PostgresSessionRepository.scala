@@ -177,26 +177,27 @@ class PostgresSessionRepository(xa: TransactorZIO)
             AND (idle_expires_at IS NULL OR idle_expires_at > $now)
         """.query[SessionRecord].run().headOption
 
-  override def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit] =
+  override def touch(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      val newEntry = List(ClientEntry(clientId, now))
-      xa.connectMeasured("register-session-client"):
-        sql"""
-          UPDATE sso_sessions
-          SET clients = clients || $newEntry::jsonb
-          WHERE id = $id AND NOT (clients @> jsonb_build_array(jsonb_build_object('clientId', $clientId)))
-        """.update.run()
-      .unit
+      UserWriteFence.transactMeasured(xa, "touch-session")(userId):
+        touchRow(id, userId, clientId, idleTtl.map(ttl => now.plusSeconds(ttl.toSeconds)), now)
 
-  override def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit] =
-    Clock.instant.flatMap: now =>
-      xa.connectMeasured("prolong-idle"):
-        sql"""
-          UPDATE sso_sessions
-          SET idle_expires_at = ${now.plusSeconds(idleTtl.toSeconds)}
-          WHERE id = $id AND idle_expires_at IS NOT NULL
-        """.update.run()
-      .unit
+  /** The one write of [[touch]]. It takes the fence the caller holds as an argument, which only [[UserWriteFence.transactMeasured]] makes, so
+    * that a write of a travelling session without the fence does not compile; and it names the user, so that it cannot touch another's row. */
+  private def touchRow(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleExpiresAt: Option[Instant], now: Instant)(using
+      DbCon,
+      Held,
+  ): Unit =
+    UserWriteFence.requireFor(userId)
+    val joined = List(ClientEntry(clientId, now))
+    sql"""
+      UPDATE sso_sessions
+      SET idle_expires_at = CASE WHEN idle_expires_at IS NOT NULL AND $idleExpiresAt::timestamptz IS NOT NULL
+                                 THEN $idleExpiresAt::timestamptz ELSE idle_expires_at END,
+          clients = CASE WHEN clients @> jsonb_build_array(jsonb_build_object('clientId', $clientId)) THEN clients ELSE clients || $joined::jsonb END
+      WHERE id = $id AND user_id = $userId AND expires_at > $now
+    """.update.run()
+    ()
 
   override def findByUserId(userId: UserId): Task[List[StoredSession]] =
     for

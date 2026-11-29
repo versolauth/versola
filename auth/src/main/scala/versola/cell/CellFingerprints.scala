@@ -8,9 +8,15 @@ import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
 /** What a cell says it shares with the other cells of its partition, without saying it (versolauth/versola#547): every cell must hold
-  * the same `passwords-secret` and the way passwords are hashed, `refresh-tokens-secret`, `security.antifraud-subject-secret`,
+  * the same `passwords-secret` and the way passwords are hashed, `refresh-tokens-secret`, `sessions-secret`,
+  * `session-cookie-secret`, `user-agent-cookie-secret`, `security.antifraud-subject-secret`,
   * `jwt.issuer` and `mutual-tls.external-url`, or a user moved to a cell that differs cannot sign in there, and the move is never
-  * rolled back. Central asks each cell (`GET /cell/fingerprints`) and compares.
+  * rolled back.
+  *
+  * The three session secrets are what a browser session that travels with its user is found by: `sessions-secret` keys the stored id of
+  * the session (`sso_sessions.id` is the MAC of the cookie's secret part under it), `session-cookie-secret` signs the cookie the browser
+  * still presents (the new cell verifies a cookie the old one issued), and `user-agent-cookie-secret` signs the remembered-device cookie it
+  * presents with it. With any of them different, a carried session is silently not found, or its cookie refused, and the user signs in again. Central asks each cell (`GET /cell/fingerprints`) and compares.
   *
   * A fingerprint is lowercase hex of 32 bytes, over the ASCII label `versola cell fingerprint v1:<name>`:
   *  - a secret: HMAC-SHA256 keyed with the secret over the label. The secret never leaves the cell, and the fingerprint gives no
@@ -31,7 +37,17 @@ import javax.crypto.spec.SecretKeySpec
   */
 object CellFingerprints:
   val Names: List[String] =
-    List("passwords-secret", "password-hashing", "refresh-tokens-secret", "antifraud-subject-secret", "issuer", "mutual-tls-external-url")
+    List(
+      "passwords-secret",
+      "password-hashing",
+      "refresh-tokens-secret",
+      "sessions-secret",
+      "session-cookie-secret",
+      "user-agent-cookie-secret",
+      "antifraud-subject-secret",
+      "issuer",
+      "mutual-tls-external-url",
+    )
 
   /** The Argon2id parameters a stored password was hashed with, as `SecurityService` applies them (OWASP: 19 MiB, 2 passes, 1 lane);
     * the pepper (`passwords-secret`) is Argon2's `additional` input and the salt is stored with the password. */
@@ -57,6 +73,9 @@ object CellFingerprints:
       "passwords-secret" -> secret("passwords-secret", security.passwordsSecret),
       "password-hashing" -> setting("password-hashing", PasswordHashing),
       "refresh-tokens-secret" -> secret("refresh-tokens-secret", security.refreshTokensSecret),
+      "sessions-secret" -> secret("sessions-secret", security.sessionsSecret),
+      "session-cookie-secret" -> secret("session-cookie-secret", security.sessionCookieSecret),
+      "user-agent-cookie-secret" -> secret("user-agent-cookie-secret", security.userAgentCookieSecret),
       "antifraud-subject-secret" -> secret("antifraud-subject-secret", security.antifraudSubjectSecret.getOrElse(security.sessionsSecret)),
       "issuer" -> setting("issuer", config.jwt.issuer),
       "mutual-tls-external-url" -> setting("mutual-tls-external-url", optional(config.mutualTls.map(_.externalUrl))),

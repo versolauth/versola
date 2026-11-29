@@ -21,7 +21,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
   private val one = cell("kz-1", "almaty")
   private val two = cell("kz-2", "almaty")
   private val three = cell("kz-3", "astana")
-  private val topology = CellTopology(Vector(one, two, three), region = Some("almaty"))
+  private val topology = CellTopology(Vector(one, two, three), region = Some("almaty"), retired = Map.empty)
 
   private def route(routing: CellRouting, roll: Double = 0.0, topology: CellTopology = topology, aside: Set[String] = Set.empty) =
     CellRouting.route(topology, routing, roll, aside)
@@ -161,6 +161,19 @@ object CellRoutingSpec extends ZIOSpecDefault:
           route(CellRouting.ByValue("v1.kz-1")).left.exists(_.isInstanceOf[CellRoutingError.Malformed]),
         )
       },
+      test("a value or a token that names a cell that was deleted goes to its heir, a chain is not followed, and an unknown heir is unknown") {
+        val deleted = topology.copy(retired = Map("kz-0" -> "kz-1", "kz-7" -> "kz-0", "kz-8" -> "kz-9"))
+        assertTrue(
+          route(CellRouting.ByValue("v1.kz-0.abc"), topology = deleted) == Right(Some(one)),
+          route(CellRouting.ByHeader(Some("kz-0")), topology = deleted) == Right(Some(one)),
+          // central keeps no chains: kz-7 names a deleted cell, which is not a cell, and edge takes one step
+          route(CellRouting.ByValue("v1.kz-7.abc"), topology = deleted) == Left(CellRoutingError.Unknown("kz-7")),
+          route(CellRouting.ByValue("v1.kz-8.abc"), topology = deleted) == Left(CellRoutingError.Unknown("kz-8")),
+          route(CellRouting.ByValue("v1.kz-9.abc"), topology = deleted) == Left(CellRoutingError.Unknown("kz-9")),
+          // a cell that is registered is itself, even if an old row names it
+          route(CellRouting.ByValue("v1.kz-1.abc"), topology = deleted) == Right(Some(one)),
+        )
+      },
       test("a token goes to the cell of its header, and a token without one is the legacy deployment") {
         assertTrue(
           route(CellRouting.ByHeader(Some("kz-2"))) == Right(Some(two)),
@@ -239,14 +252,14 @@ object CellRoutingSpec extends ZIOSpecDefault:
         )
       },
       test("a request not served at a cell is placed again at another cell that takes users, never the same one") {
-        val two = CellTopology(Vector(one, this.two), Some("almaty"))
+        val two = CellTopology(Vector(one, this.two), Some("almaty"), Map.empty)
         assertTrue(
           CellRouting.placeElsewhere(topology, "kz-1", 0.0, Set.empty).map(_.id) == Some("kz-2"),
           CellRouting.placeElsewhere(topology, "kz-2", 0.0, Set.empty).map(_.id) == Some("kz-1"),
           // the others set aside: still tried, but not the one that failed
           CellRouting.placeElsewhere(two, "kz-1", 0.0, Set("kz-2")).map(_.id) == Some("kz-2"),
           // no other cell takes users
-          CellRouting.placeElsewhere(CellTopology(Vector(one), None), "kz-1", 0.0, Set.empty) == None,
+          CellRouting.placeElsewhere(CellTopology(Vector(one), None, Map.empty), "kz-1", 0.0, Set.empty) == None,
           CellRouting.placeElsewhere(two.copy(cells = Vector(one, this.two.copy(state = EdgeCellState.Closed))), "kz-1", 0.0, Set.empty) == None,
         )
       },
@@ -290,7 +303,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
       test(
         "a native pushed request placed at a cell that did not serve is placed once at another; one for a value is not, and a 503 with Retry-After is the cell's own",
       ) {
-        val two = CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"))
+        val two = CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty)
         val cells = table(two)
         for
           _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
@@ -315,7 +328,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
         )
       },
       test("a native cell answering 503 with Retry-After is serving: not set aside, not placed again") {
-        val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty")))
+        val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty))
         for
           _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
           hosts <- serve(_ => leaving)
@@ -352,6 +365,20 @@ object CellRoutingSpec extends ZIOSpecDefault:
           revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
           seen <- hosts.get
         yield assertTrue(revoked.status.code == 421, seen == List("kz-1-mtls"))
+      },
+      test("a native value of a deleted cell goes to its heir, and a moved answer that names a deleted cell goes to its heir, once") {
+        val cells = topology.copy(cells = Vector(secured("kz-1"), secured("kz-3")), retired = Map("kz-0" -> "kz-1", "kz-4" -> "kz-3"))
+        for
+          hosts <- serve(host =>
+            if host == "kz-1-mtls" then Response.json("""{"error":"moved","cell":"kz-4"}""").status(Status.fromInt(421)) else Response.json("{}"),
+          )
+          client <- ZIO.service[Client]
+          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-0.abc"), Headers.empty)
+          seen <- hosts.get
+          unknownHosts <- serve(_ => Response.json("{}"))
+          unknown <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-9.abc"), Headers.empty).either
+          unknownSeen <- unknownHosts.get
+        yield assertTrue(seen.reverse == List("kz-1-mtls", "kz-3-mtls"), revoked.status == Status.Ok, unknownSeen.isEmpty)
       },
       test("a native revocation answered moved twice is the caller's: one replay, no chasing") {
         val cells = topology.copy(cells = Vector(secured("kz-1"), secured("kz-3")))
@@ -445,6 +472,42 @@ object CellRoutingSpec extends ZIOSpecDefault:
           unknown <- exchange(sso, "v1.kz-1.abc").flip
           seen <- hosts.get
         yield assertTrue(unknown == SSOClient.CellMoved("kz-9"), seen.size == 1)
+      },
+      test("a refresh token that names a deleted cell is exchanged at its heir, and a made-up token with an unknown prefix is an invalid grant") {
+        val deleted = topology.copy(retired = Map("kz-0" -> "kz-1"))
+        for
+          hosts <- serve(_ => Response.json(tokenJson))
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, table(deleted))
+          _ <- exchange(sso, "v1.kz-0.abc")
+          unknown <- sso.exchangeRefreshToken(RefreshToken("v1.kz-9.abc"), ClientId("web-app"), secret).flip
+          seen <- hosts.get
+        yield assertTrue(seen == List("kz-1"), unknown == SSOClient.InvalidGrant)
+      },
+      test("a token of a deleted cell whose heir answers moved is asked once more, at the cell named: routing to the heir is not a replay") {
+        val deleted = topology.copy(retired = Map("kz-0" -> "kz-1"))
+        for
+          hosts <- serve(host => if host == "kz-1" then moved else Response.json(tokenJson))
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, table(deleted))
+          _ <- exchange(sso, "v1.kz-0.abc")
+          seen <- hosts.get
+        yield assertTrue(seen.reverse == List("kz-1", "kz-3"))
+      },
+      test("an answer that names a deleted cell is followed to its heir, once, unless that is the cell just asked") {
+        val deleted = topology.copy(retired = Map("kz-0" -> "kz-3", "kz-4" -> "kz-1"))
+        for
+          first <- serve(host =>
+            if host == "kz-1" then Response.json("""{"error":"moved","cell":"kz-0"}""").status(Status.fromInt(421)) else Response.json(tokenJson),
+          )
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, table(deleted))
+          _ <- exchange(sso, "v1.kz-1.abc")
+          followed <- first.get
+          second <- serve(_ => Response.json("""{"error":"moved","cell":"kz-4"}""").status(Status.fromInt(421)))
+          itself <- exchange(sso, "v1.kz-1.abc").flip
+          notFollowed <- second.get
+        yield assertTrue(followed.reverse == List("kz-1", "kz-3"), itself == SSOClient.CellMoved("kz-4"), notFollowed == List("kz-1"))
       },
       test("a refresh token that names an unknown cell is an invalid grant, before any call") {
         for

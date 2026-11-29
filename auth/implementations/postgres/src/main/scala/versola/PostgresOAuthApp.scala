@@ -89,6 +89,8 @@ import versola.oauth.{PostgresAuthorizationCodeRepository, PostgresPushedAuthori
 import versola.user.move.{
   PostgresUserDepartureRepository,
   PostgresUserMoveRepository,
+  TombstoneController,
+  Tombstones,
   UserDepartureRepository,
   UserDepartures,
   UserMoveController,
@@ -168,6 +170,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       UserMoveRepository &
       UserDepartures &
       UserMoves &
+      Tombstones &
       ConversationService &
       AntifraudEvents &
       AntifraudCounters &
@@ -231,6 +234,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       MetadataController.routes,
       UserController.routes,
       UserMoveController.routes,
+      TombstoneController.routes,
       CellFingerprintController.routes,
       AntifraudListController.routes,
       AntifraudCountersController.routes,
@@ -498,6 +502,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       CellEnvelope.live >++>
       CellHandoff.live >++>
       UserMoves.live >++>
+      Tombstones.live >++>
       ConversationRouter.live >++>
       AuthorizationResponseService.live >++>
       AuthorizeEndpointService.live >++>

@@ -1,6 +1,6 @@
 package versola.edge
 
-import versola.util.http.{Controller, Observability}
+import versola.util.http.{Controller, MovedReplay, Observability}
 import zio.http.*
 import zio.http.codec.PathCodec.trailing
 import zio.json.*
@@ -120,6 +120,20 @@ object IssuerFront extends Controller:
   private[edge] def replayable(method: Method, path: List[String]): Boolean =
     method == Method.GET || (method == Method.POST && path == List("authorize"))
 
+  /** Whether the first attempt of a request carries [[MovedReplay.Header]]: the cell may answer a session cookie that names a session which moved
+    * to another cell `421 moved`, because this edge will send the request again there, once. Only where that is allowed ([[replayable]]) and the
+    * session cookie is read (`/authorize`, `/logout`): the steps under `/challenge` carry the conversation, and a `POST /logout` is the
+    * confirmation of a page the cell showed, which is posted to the cell that showed it. A request this edge may not send again is answered by
+    * the cell as one with no session cookie, which is a new sign-in and never an error page. */
+  private[edge] def followsMoved(method: Method, path: List[String]): Boolean =
+    replayable(method, path) && (path == List("authorize") || path == List("logout"))
+
+  /** The cell a `421 {"error":"moved","cell":"<id>"}` names; none for any other answer. */
+  private[edge] def movedTo(response: Response, body: Chunk[Byte]): Option[String] =
+    Option.when(response.status == Status.MisdirectedRequest):
+      String(body.toArray, StandardCharsets.UTF_8).fromJson[Json.Obj].toOption
+    .flatten.filter(_.get("error").flatMap(_.asString).contains("moved")).flatMap(_.get("cell")).flatMap(_.asString)
+
   /** The `sid` claim of an ID token given as a hint, which carries the routing key of the session's cell (#606).
     * Unverified: it only chooses an address, the hint is verified by `auth`. */
   private def sessionOf(idToken: String): Option[String] =
@@ -165,16 +179,47 @@ object IssuerFront extends Controller:
             case Left(error) =>
               Observability.setError(CellRoutingError.code(error), Some(error.getMessage)).as(Response.status(Status.ServiceUnavailable))
             case Right(Decision(cell, placed)) =>
-              attempt(config, cells, cell, request, body).flatMap: first =>
+              val path = request.url.path.segments.toList
+              val follow = followsMoved(request.method, path)
+              attempt(config, cells, cell, request, body, follow).flatMap: first =>
                 cell match
-                  case Some(failed) if placed && unserved(first) && replayable(request.method, request.url.path.segments.toList) =>
+                  case Some(failed) if placed && unserved(first) && replayable(request.method, path) =>
                     Random.nextDouble.flatMap: secondRoll =>
                       CellRouting.placeElsewhere(topology, failed.id, secondRoll, aside) match
                         case Some(other) =>
-                          cells.placementMoved(failed.id) *> attempt(config, cells, Some(other), request, body).flatMap(ZIO.fromEither(_))
+                          cells.placementMoved(failed.id) *>
+                            attempt(config, cells, Some(other), request, body, follow = false).flatMap(ZIO.fromEither(_))
                         case None => ZIO.fromEither(first)
-                  case _ => ZIO.fromEither(first)
+                  case _ => sentOn(config, cells, topology, cell, request, body, first, follow)
         yield answer
+
+  /** The cookie of the session the request carries names a session that moved to another cell with its user: the cell it left answered `421
+    * moved` (only to a request that presented the session cookie itself), and the request is sent again, once, to the cell it names, with the
+    * body that was buffered and without [[MovedReplay.Header]], so that the answer of that cell is the last. Its `Set-Cookie`, the session under
+    * its own routing key, reaches the browser as any other header does. A cell this edge does not know is not guessed at: the `421` stands, and
+    * is recorded. The cell that answered `moved` served the request, so it is not set aside ([[CellHealth.refused]] is false for a `421`). */
+  private def sentOn(
+      config: EdgeConfig,
+      cells: CellTable,
+      topology: CellTopology,
+      cell: Option[EdgeCell],
+      request: Request,
+      body: Chunk[Byte],
+      first: Either[Throwable, Response],
+      follow: Boolean,
+  ): ZIO[Upstream, Throwable, Response] =
+    first match
+      case Right(answer) if follow =>
+        answer.body.asChunk.flatMap: answered =>
+          movedTo(answer, answered) match
+            case None => ZIO.succeed(answer)
+            case Some(named) =>
+              // a cell that was deleted is answered for by its heir: the cell named is resolved to the cell that is there, which is a routing decision
+              // and not another follow, and an answer that names the cell just asked is not sent there again
+              topology.resolve(named).filterNot(known => cell.exists(_.id == known.id)) match
+                case Some(target) => attempt(config, cells, Some(target), request, body, follow = false).flatMap(ZIO.fromEither(_))
+                case None => Observability.setError("moved_cell_unknown").as(answer)
+      case other => ZIO.fromEither(other)
 
   /** One send to `cell`, its failure kept as a value so that it can be sent elsewhere; a cell that did not serve is set aside
     * ([[CellHealth]]), whether the request was placed at it or routed to it by what it carries. */
@@ -184,14 +229,21 @@ object IssuerFront extends Controller:
       cell: Option[EdgeCell],
       request: Request,
       body: Chunk[Byte],
+      follow: Boolean,
   ): ZIO[Upstream, Nothing, Either[Throwable, Response]] =
-    send(config, cell, request, body).either.tap: result =>
+    send(config, cell, request, body, follow).either.tap: result =>
       ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(unserved(result))
 
   private def unserved(result: Either[Throwable, Response]): Boolean =
     result.fold(_ => true, response => CellHealth.refused(response.status, response.headers))
 
-  private def send(config: EdgeConfig, cell: Option[EdgeCell], request: Request, body: Chunk[Byte]): ZIO[Upstream, Throwable, Response] =
+  private def send(
+      config: EdgeConfig,
+      cell: Option[EdgeCell],
+      request: Request,
+      body: Chunk[Byte],
+      follow: Boolean,
+  ): ZIO[Upstream, Throwable, Response] =
     ZIO.serviceWithZIO[Upstream]: upstream =>
       val base = cell.fold(config.internalUrl)(_.internalUrl)
       // A cell is authenticated by its own pins; the configured auth by those of the configuration, as edge's own calls are.
@@ -205,7 +257,8 @@ object IssuerFront extends Controller:
       val caller = ClientAddress.trustedLiteral(request, config.clientIp, config.clientIpHeader)
       val passed = request.headers.toList.filterNot: header =>
         val name = header.headerName.toLowerCase
-        HopHeaders.contains(name) || name == "x-real-ip" || name == "x-forwarded-for" || name == "cookie"
+        // What a client sent as [[MovedReplay.Header]] is not passed on: only this edge says it will send the request again.
+        HopHeaders.contains(name) || name == "x-real-ip" || name == "x-forwarded-for" || name == "cookie" || name == MovedReplay.Header.toLowerCase
       // Edge's own session is not auth's to see, where the issuer's address and edge's are one.
       val cookies = request.cookies.filterNot(_.name == EdgeSessionCookie.name).map(cookie => s"${cookie.name}=${cookie.content}").mkString("; ")
       val forwardedFor = (request.headers.get("X-Forwarded-For").toList ++ caller).mkString(", ")
@@ -213,6 +266,7 @@ object IssuerFront extends Controller:
         .addHeaders(Headers(Option.when(cookies.nonEmpty)(Header.Custom("Cookie", cookies)).toList))
         .addHeaders(Headers(caller.map(Header.Custom("X-Real-IP", _)).toList))
         .addHeaders(Headers(Option.when(forwardedFor.nonEmpty)(Header.Custom("X-Forwarded-For", forwardedFor)).toList))
+        .addHeaders(Headers(Option.when(follow)(Header.Custom(MovedReplay.Header, MovedReplay.Value)).toList))
       val outgoing = Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
       ZIO.scoped(client.request(outgoing).flatMap(response => response.body.asChunk.map(relayed(response, _))))
 

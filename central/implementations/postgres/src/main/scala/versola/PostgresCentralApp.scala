@@ -87,6 +87,8 @@ import versola.central.users.{
   CellRebalanceController,
   CellRebalanceRepository,
   CellRebalanceService,
+  CellRetirementProcessor,
+  CellRetirementRepository,
   DirectoryKey,
   ServiceController,
   UserController,
@@ -130,7 +132,7 @@ import versola.configuration.system.PostgresSystemSettingsRepository
 import versola.configuration.tenants.PostgresTenantRepository
 import versola.configuration.themes.PostgresThemeRepository
 import versola.configuration.topology.PostgresTopologyRepository
-import versola.users.{PostgresCellRebalanceRepository, PostgresUserMoveRepository, PostgresUserRepository}
+import versola.users.{PostgresCellRebalanceRepository, PostgresCellRetirementRepository, PostgresUserMoveRepository, PostgresUserRepository}
 import versola.util.*
 import versola.util.SequentialLayers.*
 import versola.util.audit.{AuditEventRepository, AuditEvents, AuditTenants}
@@ -209,6 +211,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       UserRepository &
       UserMoveRepository &
       CellRebalanceRepository &
+      CellRetirementRepository &
       CellFingerprints &
       UserService &
       UserMoveService &
@@ -230,6 +233,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       UserOutboxProcessor &
       UserMoveProcessor &
       CellDrain &
+      CellRetirementProcessor &
       ClientCertificateIssuanceRepository &
       EdgeCertificateEnrollmentRepository &
       ClientEstRepository &
@@ -357,7 +361,8 @@ object PostgresCentralApp extends VersolaApp("central"):
           PostgresAuditEventRepository.live >++>
           PostgresUserRepository.live >++>
           PostgresUserMoveRepository.live >++>
-          PostgresCellRebalanceRepository.live
+          PostgresCellRebalanceRepository.live >++>
+          PostgresCellRetirementRepository.live
       )
 
   /** This process in the audit log: its host, which is what tells the instances of a deployment apart, and a part that is its own
@@ -442,6 +447,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       UserOutboxProcessor.live >++>
       UserMoveProcessor.live >++>
       CellDrain.live >++>
+      CellRetirementProcessor.live >++>
       // Renews the certificates central issued, for as long as it runs. A no-op where
       // `client-certificates` is not configured.
       ClientCertificateService.renewal >++>

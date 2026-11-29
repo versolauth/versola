@@ -2,6 +2,7 @@ package versola.user.move
 
 import versola.oauth.AuthMetrics
 import versola.oauth.client.model.ClientId
+import versola.oauth.session.model.PublicSessionId
 import versola.user.model.UserId
 import versola.user.move.UserMoveRepositorySpec.{appClient, mac, moveOne, now, otherClient, userOne}
 import versola.util.UnitSpecBase
@@ -21,18 +22,18 @@ object UserDeparturesSpec extends UnitSpecBase:
     test("a user with no departure is served, at the cost of one read by user id") {
       val repository = stub[UserDepartureRepository]
       for
-        _ <- repository.find.succeedsWith(None)
+        _ <- repository.findAway.succeedsWith(None)
         service <- departures(repository)
         result <- service.refuse(userId).either
-      yield assertTrue(result.isRight, repository.find.calls == List(userId), repository.findToken.calls.isEmpty)
+      yield assertTrue(result.isRight, repository.findAway.calls == List(userId), repository.findToken.calls.isEmpty)
     },
     test("a leaving user is refused as leaving, and one who moved as moved, with the cell") {
       val leaving = stub[UserDepartureRepository]
       val moved = stub[UserDepartureRepository]
       for
         _ <-
-          leaving.find.succeedsWith(Some(UserDeparture(userId = userId, toCell = "kz-2", moveId = moveOne, state = DepartureState.Leaving, at = now)))
-        _ <- moved.find.succeedsWith(Some(UserDeparture(userId = userId, toCell = "kz-2", moveId = moveOne, state = DepartureState.Moved, at = now)))
+          leaving.findAway.succeedsWith(Some((DepartureState.Leaving, "kz-2")))
+        _ <- moved.findAway.succeedsWith(Some((DepartureState.Moved, "kz-2")))
         first <- departures(leaving).flatMap(_.refuse(userId).either)
         second <- departures(moved).flatMap(_.refuse(userId).either)
       yield assertTrue(first == Left(DepartureRefusal.Leaving), second == Left(DepartureRefusal.Moved("kz-2")))
@@ -41,7 +42,7 @@ object UserDeparturesSpec extends UnitSpecBase:
       val repository = stub[UserDepartureRepository]
       val failure = RuntimeException("db down")
       for
-        _ <- repository.find.failsWith(failure)
+        _ <- repository.findAway.failsWith(failure)
         result <- departures(repository).flatMap(_.refuse(userId).either)
       yield assertTrue(result == Left(failure))
     },
@@ -53,7 +54,24 @@ object UserDeparturesSpec extends UnitSpecBase:
         _ <- unknown.findToken.succeedsWith(None)
         first <- departures(moved).flatMap(_.refuseToken(mac(1), appClient).either)
         second <- departures(unknown).flatMap(_.refuseToken(mac(1), appClient).either)
-      yield assertTrue(first == Left(DepartureRefusal.Moved("kz-2")), second.isRight, moved.find.calls.isEmpty)
+      yield assertTrue(first == Left(DepartureRefusal.Moved("kz-2")), second.isRight, moved.findAway.calls.isEmpty)
+    },
+    test("a session named by its public id is refused as moved, with the cell, when a tombstone of it is here; one that is not is served") {
+      val moved = stub[UserDepartureRepository]
+      val unknown = stub[UserDepartureRepository]
+      for
+        _ <- moved.findSessionByPublicId.succeedsWith(Some("kz-2"))
+        _ <- unknown.findSessionByPublicId.succeedsWith(None)
+        first <- departures(moved).flatMap(_.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either)
+        second <- departures(unknown).flatMap(_.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either)
+      yield assertTrue(first == Left(DepartureRefusal.Moved("kz-2")), second.isRight, moved.findAway.calls.isEmpty)
+    },
+    test("a user a retired cell handed over is refused as moved, with the cell, through the same one read") {
+      val repository = stub[UserDepartureRepository]
+      for
+        _ <- repository.findAway.succeedsWith(Some((DepartureState.Moved, "kz-3")))
+        result <- departures(repository).flatMap(_.refuse(userId).either)
+      yield assertTrue(result == Left(DepartureRefusal.Moved("kz-3")), repository.findAway.calls == List(userId), repository.find.calls.isEmpty)
     },
     test("a token is asked for with the client that presents it, and a tombstone of another client is not found") {
       val repository = stub[UserDepartureRepository]
@@ -67,8 +85,8 @@ object UserDeparturesSpec extends UnitSpecBase:
       val moves = stub[UserMoveRepository]
       for
         _ <- moves.removeStaleArrivals.succeedsWith(0)
-        _ <- repository.removeExpiredTokens.failsWith(RuntimeException("db down"))
-        _ <- repository.removeExpiredTokens.succeedsWith(0)
+        _ <- repository.removeExpiredTombstones.failsWith(RuntimeException("db down"))
+        _ <- repository.removeExpiredTombstones.succeedsWith(0)
         _ <- ZIO.scoped(UserMoves.live.build.provideSome[Scope](
           ZLayer.succeed(versola.auth.TestEnvConfig.coreConfig),
           ZLayer.succeed(stub[versola.user.UserRepository]),
@@ -79,7 +97,7 @@ object UserDeparturesSpec extends UnitSpecBase:
           ZLayer.succeed[versola.util.audit.AuditEvents](versola.util.audit.AuditEvents.noop),
         ) *> (ZIO.yieldNow *> TestClock.adjust(UserMoves.CleanupEvery + 1.second) *> ZIO.yieldNow *> TestClock.adjust(UserMoves.CleanupEvery)))
       yield assertTrue(
-        repository.removeExpiredTokens.calls.size >= 2,
+        repository.removeExpiredTombstones.calls.size >= 2,
         moves.removeStaleArrivals.calls.nonEmpty,
         // the cut-off is a day before the run (the test clock is within hours of its epoch), not the run's own time
         moves.removeStaleArrivals.calls.forall(cutOff => cutOff.isBefore(java.time.Instant.EPOCH)),

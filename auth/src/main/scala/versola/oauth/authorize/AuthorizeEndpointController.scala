@@ -9,11 +9,13 @@ import versola.oauth.clientauth.ClientAssertionRepository
 import versola.oauth.conversation.model.AuthId
 import versola.oauth.conversation.{ConversationController, ConversationRenderService, ConversationRouter}
 import versola.oauth.handoff.CellHandoff
-import versola.oauth.model.{AuthorizationCode, ConversationCookie}
+import versola.oauth.model.{AuthorizationCode, ConversationCookie, SessionCookie}
+import versola.oauth.session.SessionService
 import versola.oauth.session.model.SupersededSession
+import versola.user.move.DepartureResponses
 import versola.util.CoreConfig
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome, AuditUnavailableException}
-import versola.util.http.{Controller, Observability}
+import versola.util.http.{Controller, MovedReplay, Observability}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -25,7 +27,7 @@ import java.time.Instant
 object AuthorizeEndpointController extends Controller:
   type Env = Tracing & AuthorizeRequestParser & AuthorizeEndpointService & AuthorizationResponseService &
     OAuthConfigurationService & CoreConfig & AuditEvents & ClientAuthFailures & CellHandoff & ClientAssertionRepository &
-    ConversationRouter & ConversationRenderService
+    ConversationRouter & ConversationRenderService & SessionService
 
   def routes: Routes[Env, Throwable] = Routes(
     getAuthorizeRoute,
@@ -161,9 +163,26 @@ object AuthorizeEndpointController extends Controller:
         for
           parser <- ZIO.service[AuthorizeRequestParser]
           parsedRequest <- parser.parse(request)
-          response <- authorizeAndRedirect(parsedRequest, pushed(request))
-        yield response
+          // A pushed request was consumed by the parse and cannot be sent again: its session cookie is read as no session instead.
+          follow = followsMoved(request) && !pushed(request)
+          response <- authorizeAnd(parsedRequest, pushed(request), followMoved = follow)((_, started) => ZIO.succeed(started))
+          answer <- withHomeCookie(request, response)
+        yield answer
     }
+
+  /** Whether an edge in front of this cell will send the request again to the cell a `421 moved` names ([[MovedReplay]]). */
+  private def followsMoved(request: Request): Boolean =
+    request.headers.get(MovedReplay.Header).contains(MovedReplay.Value)
+
+  /** The first time the browser presents the cookie of a session that moved here with its user, it is given the same session under this
+    * cell's routing key (see [[SessionService.homeCookie]]), so that its next request is sent here and not to the cell the session left. */
+  private def withHomeCookie(request: Request, response: Response): ZIO[SessionService, Throwable, Response] =
+    request.cookie(SessionCookie.name) match
+      case None => ZIO.succeed(response)
+      case Some(presented) =>
+        ZIO.serviceWithZIO[SessionService](_.homeCookie(presented.content)).map:
+          case Some(cookie) if !response.headers(Header.SetCookie).exists(_.value.name == SessionCookie.name) => response.addCookie(cookie)
+          case _ => response
 
   /** The answer to an authorization request that failed: a `400` where there is no client to tell, the client's redirect
     * URI with the error where there is. */
@@ -260,7 +279,7 @@ object AuthorizeEndpointController extends Controller:
     * @param onStarted what answers a request that started a conversation, given its id and the redirect to its first
     *   step, which carries its cookie
     */
-  private def authorizeAnd[R](request: AuthorizeRequest, par: Boolean, handed: Boolean = false)(
+  private def authorizeAnd[R](request: AuthorizeRequest, par: Boolean, handed: Boolean = false, followMoved: Boolean = false)(
       onStarted: (AuthId, Response) => ZIO[R, Throwable, Response],
   ) =
     for
@@ -269,8 +288,18 @@ object AuthorizeEndpointController extends Controller:
       responseService <- ZIO.service[AuthorizationResponseService]
       config <- ZIO.service[CoreConfig]
       authConversationTtl <- configService.getAuthConversationTtl(request.clientId)
-      started = if handed then authService.authorizeHanded(request) else authService.authorize(request)
-      response <- started.tap(AuthMetrics.authorizeOutcome).tap(_ => auditSuccess(request, par)).flatMap:
+      started = (current: AuthorizeRequest) =>
+        (if handed then authService.authorizeHanded(current) else authService.authorize(current)).tap(AuthMetrics.authorizeOutcome)
+      // With no edge in front to send the request again to the cell a moved session went to, the cookie is read as no session at all (below).
+      first <- started(request)
+      answered <- first match
+        case AuthorizeResponse.SessionMoved(_) if !followMoved => started(request.copy(sessionId = None))
+        case other => ZIO.succeed(other)
+      // A request sent on to the cell its session moved to is recorded there, by the cell that answers it.
+      audited = answered match
+        case AuthorizeResponse.SessionMoved(_) => ZIO.unit
+        case _ => auditSuccess(request, par)
+      response <- audited.as(answered).flatMap:
         case AuthorizeResponse.Authorized(code, idToken) =>
           responseService.redirect(
             request.clientId,
@@ -282,6 +311,16 @@ object AuthorizeEndpointController extends Controller:
         // No cookie: the conversation this cell started is over, the home cell starts its own.
         case AuthorizeResponse.HandedOff(location) =>
           ZIO.succeed(Response.seeOther(location))
+
+        // The session cookie names a session that moved with its user (versolauth/versola#1051). The cookie is the secret this is answered for: no
+        // request without a valid one is told where a user is. An edge in front sends the request again to the cell named, once. With none in
+        // front, a browser cannot follow a 421, so the request was run again as if it carried no session (above) and starts a new sign-in, as
+        // one with an unknown cookie does.
+        case AuthorizeResponse.SessionMoved(cell) =>
+          if followMoved then
+            Observability.setError("moved") *> AuthMetrics.movedAnswered("authorize") *>
+              ZIO.succeed(DepartureResponses.moved(cell).addHeader(Header.CacheControl.NoStore))
+          else ZIO.fail(IllegalStateException("a moved session was not read as no session"))
 
         case AuthorizeResponse.Initialize(authId) =>
           onStarted(

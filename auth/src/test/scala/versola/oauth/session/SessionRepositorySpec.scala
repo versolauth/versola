@@ -197,19 +197,19 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.isEmpty)
       },
-      test("prolongIdle slides idle expiry forward") {
+      test("touch slides idle expiry forward") {
         for
           _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
           _ <- TestClock.adjust(4.minutes)
-          _ <- env.repository.prolongIdle(sessionId1, 5.minutes)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, Some(5.minutes))
           _ <- TestClock.adjust(4.minutes)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(withoutExpiry(found).contains(session1))
       },
-      test("prolongIdle does not promote a session created without an idle window") {
+      test("touch does not promote a session created without an idle window") {
         for
           _ <- env.repository.create(sessionId1, session1, 1.hour, None, None)
-          _ <- env.repository.prolongIdle(sessionId1, 1.minute)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, Some(1.minute))
           _ <- TestClock.adjust(2.minutes)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(withoutExpiry(found).contains(session1))
@@ -692,19 +692,46 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           tokenAfter <- env.repository.findToken(atomicTokenId)
         yield assertTrue(tokenAfter.isEmpty)
       },
-      test("registerClient adds a client id to the session") {
+      test("touch adds a client id to the session") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1, clientId2)))
       },
-      test("registerClient is idempotent") {
+      test("touch registers a client once") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId1)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, None)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1)))
+      },
+      test("touch slides the idle expiry and registers the client in one call") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- TestClock.adjust(4.minutes)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, Some(5.minutes))
+          _ <- TestClock.adjust(4.minutes)
+          found <- env.repository.findSession(sessionId1)
+        yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1, clientId2)))
+      },
+      test("touch writes nothing on a session of another user than the one it is made for") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- env.repository.touch(sessionId1, userId2, clientId2, Some(1.hour))
+          _ <- TestClock.adjust(6.minutes)
+          found <- env.repository.findSession(sessionId1)
+        // neither the client is registered nor the idle window slid: the session idled out as it would have
+        yield assertTrue(found.isEmpty)
+      },
+      test("touch does not bring an ended session back, nor register a client on it") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- env.repository.invalidate(sessionId1, terms)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, Some(1.hour))
+          found <- env.repository.findSession(sessionId1)
+          ended <- env.repository.findEndedByUserId(userId1)
+        yield assertTrue(found.isEmpty, ended.map(_.publicId) == List(publicId1))
       },
       // A conversation can outlive the session it started from (the session expired, or was ended
       // elsewhere). Both prior-session operations are guarded by `expires_at > now`, so completing
@@ -717,7 +744,7 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
         val rotated = session2.copy(userId = userId1, clients = List(ClientEntry(clientId1, Instant.EPOCH)))
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           _ <- env.repository.create(sessionId2, rotated, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId).toSet == Set(clientId1, clientId2)))
@@ -727,7 +754,7 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
       test("create does not carry over the prior session's client ids when another user signed in") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId2)))
@@ -787,6 +814,12 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
         liveWithToken,
         repo.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1))),
         state,
+      ) ++
+      // The slide of the idle window and the registration of a client are writes of a row that travels with the user
+      cases("touch")(
+        repo.touch(sessionId1, userId1, clientId2, Some(5.minutes)),
+        snapshot = repo.findSession(sessionId1),
+        arrange = repo.create(sessionId1, session1, ttl, Some(1.minute), None),
       ) ++
       cases("invalidateByUserId")(repo.invalidateByUserId(userId1, terms)) ++
       cases("invalidate")(repo.invalidate(sessionId1, terms)) ++

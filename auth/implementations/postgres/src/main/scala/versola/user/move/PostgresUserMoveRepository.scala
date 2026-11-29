@@ -33,6 +33,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private given DbCodec[Consent] = DbCodec.derived[Consent]
   private given DbCodec[RefreshToken] = DbCodec.derived[RefreshToken]
   private given DbCodec[Revocation] = DbCodec.derived[Revocation]
+  private given clients: DbCodec[List[SessionClient]] = jsonBCodec[List[SessionClient]]
+  private given DbCodec[Session] = DbCodec.derived[Session]
+  private given DbCodec[UserAgent] = DbCodec.derived[UserAgent]
 
   /** The rows of the user for the move `moveId`, those refresh tokens that have not expired at `liveAt` (all of them with none). */
   private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[UserMoveDocument] =
@@ -59,6 +62,18 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                                 FROM refresh_tokens
                                 WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
                                 ORDER BY issued_at, id""".query[RefreshToken].run().toList,
+          // A session is carried if it is usable at `liveAt` by both of its expiries: one that ended (expired in place, or idle) is not,
+          // and a logout or an administrator's force-logout ends a session by setting `expires_at`, so what it ended does not come back.
+          sessions = sql"""SELECT id, public_id, clients, user_agent_id, created_at, amr, expires_at, idle_expires_at
+                           FROM sso_sessions
+                           WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR
+                             (expires_at > $liveAt::timestamptz AND (idle_expires_at IS NULL OR idle_expires_at > $liveAt::timestamptz)))
+                           ORDER BY created_at, id""".query[Session].run().toList,
+          // Every remembered device that is still remembered, with or without a live session: it is what recognises the browser at the next sign-in.
+          userAgents = sql"""SELECT id, platform, os, browser, version, raw, created_at, expires_at
+                             FROM user_agents
+                             WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+                             ORDER BY created_at, id""".query[UserAgent].run().toList,
           // The revocations of the user that still refuse something: a token revoked here must stay revoked where the user goes.
           revocations = sql"""SELECT revoked_key, expires_at, issued_before, cause, tenant_id
                               FROM auth_revocations
@@ -84,7 +99,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   private def exists(query: Frag)(using DbCon): Boolean = query.query[Int].run().nonEmpty
 
-  /** Whether an identifier, a passkey or a token of the document is held by a user other than the one it is for. */
+  /** Whether an identifier, a passkey, a token or a session of the document is held by a user other than the one it is for. */
   private def clash(document: UserMoveDocument)(using DbCon): Boolean =
     val user = document.user
     val id = document.userId
@@ -92,7 +107,10 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     user.phone.exists(phone => exists(sql"SELECT 1 FROM users WHERE phone = $phone AND id <> $id")) ||
     user.login.exists(login => exists(sql"SELECT 1 FROM users WHERE login = $login AND id <> $id")) ||
     document.passkeys.exists(passkey => exists(sql"SELECT 1 FROM passkeys WHERE id = ${passkey.id} AND user_id <> $id")) ||
-    document.refreshTokens.exists(token => exists(sql"SELECT 1 FROM refresh_tokens WHERE id = ${token.id} AND user_id <> $id"))
+    document.refreshTokens.exists(token => exists(sql"SELECT 1 FROM refresh_tokens WHERE id = ${token.id} AND user_id <> $id")) ||
+    document.sessions.exists(session =>
+      exists(sql"SELECT 1 FROM sso_sessions WHERE (id = ${session.id} OR public_id = ${session.publicId}) AND user_id <> $id"),
+    )
 
   /** The arrival of a user: the move and its state, when there is one. A state this build does not know reads as none that may be
     * replaced (the caller compares with [[ArrivalState.Pending]]). */
@@ -100,14 +118,12 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     sql"SELECT move_id, from_cell, state FROM user_arrivals WHERE user_id = $userId".query[(UUID, String, String)].run().headOption
 
   /** One import or discard of a user at a time: what is read below and what is written after it are one decision. */
-  private def lock(userId: UUID)(using DbCon): Unit =
-    sql"SELECT 1 FROM pg_advisory_xact_lock(hashtext(${userId.toString}))".query[Int].run()
-    ()
+  private def lock(userId: UUID)(using DbCon): Unit = PostgresUserMoveRepository.lockArrival(userId)
 
   /** The ids of `user_passwords` are a sequence of this cell, so those of another cell may be taken here by someone else's
     * password: the rows keep their ids when all are free (and the sequence is moved past them, or a later password would be
     * given one of them), and are given new ones, in the order they had, when one is not. What the ids are for is that order. */
-  private def insertRows(document: UserMoveDocument)(using DbCon): Unit =
+  private def insertRows(document: UserMoveDocument, at: Instant)(using DbCon): Unit =
     val userId = document.userId
     val user = document.user
     sql"""INSERT INTO users (id, email, phone, login, claims, ui_locales, last_version)
@@ -141,6 +157,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                     $userId, ${token.clientId}, ${textArray(token.audience)}, ${textArray(token.scope)}, ${token.issuedAt}, ${token.expiresAt},
                     ${token.requestedClaims}, ${textArray(token.uiLocales)}, ${token.nonce}, ${token.acr}, ${token.amr}, ${token.authTime},
                     ${token.cnf}, ${jsonbArray(token.authorizationDetails)})""".update.run()
+    // A device another user's row holds the id of here is left as that row is: a browser used by two users on two cells has one id in both,
+    // and what a move brings never overwrites a row of someone else.
+    document.userAgents.filter(_.expiresAt.isAfter(at)).foreach: agent =>
+      sql"""INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
+            VALUES (${agent.id}, $userId, ${agent.platform}, ${agent.os}, ${agent.browser}, ${agent.version}, ${agent.raw}, ${agent.createdAt},
+                    ${agent.expiresAt})
+            ON CONFLICT (id) DO NOTHING""".update.run()
+    // The session is written for the user of the document and no other, and only while both expiries are ahead of `at`: one that ran out in
+    // transit is not brought in. Its ids, `auth_time` (`created_at`), `amr`, clients and expiries are the source's, so that it is the same session.
+    document.sessions.filter(session => session.expiresAt.isAfter(at) && session.idleExpiresAt.forall(_.isAfter(at))).foreach: session =>
+      sql"""INSERT INTO sso_sessions (id, public_id, clients, user_id, user_agent_id, created_at, amr, expires_at, idle_expires_at)
+            VALUES (${session.id}, ${session.publicId}, ${session.clients}, $userId, ${session.userAgentId}, ${session.createdAt}, ${session.amr},
+                    ${session.expiresAt}, ${session.idleExpiresAt})""".update.run()
 
   /** The revocations of the document that have not expired, written as the revocation service writes them: an entry the cell holds
     * already is widened and never narrowed (a replace must not drop what was recorded here since the export), and the feed an edge pulls
@@ -168,7 +197,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           val arrival = ArrivalState.parse(state)
           if arrival.contains(ArrivalState.Pending) && present && !clash(document) then
             PostgresUserRepository.purge(userId)
-            insertRows(document)
+            insertRows(document, at)
             insertRevocations(document, at)
             sql"UPDATE user_arrivals SET from_cell = $from, at = $at WHERE user_id = $userId".update.run()
             Written.Replaced
@@ -179,11 +208,14 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
         case _ =>
           if present || clash(document) then Written.Taken
           else
-            insertRows(document)
+            insertRows(document, at)
             insertRevocations(document, at)
             // The user is here, so whatever said they had left (an earlier move out of this cell) no longer holds.
             sql"DELETE FROM user_departures WHERE user_id = $userId".update.run()
+            // ... and so does a tombstone an earlier retirement of another cell handed over for them (`departed_users`).
+            sql"DELETE FROM departed_users WHERE user_id = $userId".update.run()
             document.refreshTokens.foreach(token => sql"DELETE FROM departed_refresh_tokens WHERE id = ${token.id}".update.run())
+            document.sessions.foreach(session => sql"DELETE FROM departed_sessions WHERE id = ${session.id}".update.run())
             sql"""INSERT INTO user_arrivals (user_id, move_id, from_cell, state, at)
                   VALUES ($userId, ${document.moveId}, $from, ${ArrivalState.Pending.value}, $at)
                   ON CONFLICT (user_id) DO UPDATE
@@ -244,14 +276,45 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             val changed = !exact.map(travelling => UserMoveDocument.digest(travelling.document)).contains(digest)
             // Only a token that travels answers `moved`: to any other the new cell is no better than this one.
             val tokens = shaped.map(_.document.refreshTokens).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).map: token =>
-              sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at)
-                    VALUES (${token.id}, $toCell, ${token.clientId}, ${token.expiresAt})
+              // A row of this cell's own completion is the latest word about the token, whatever an import stored: it replaces it.
+              sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
+                    VALUES (${token.id}, $toCell, ${token.clientId}, ${token.expiresAt}, $now)
                     ON CONFLICT (id) DO UPDATE
-                    SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at""".update.run()
+                    SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at,
+                        moved_at = excluded.moved_at""".update.run()
+            // The same for a browser session that travels: its cookie is answered `moved`, and the edge sends the request to `toCell`.
+            val sessions = shaped.map(_.document.sessions).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).map: session =>
+              sql"""INSERT INTO departed_sessions (id, public_id, to_cell, expires_at, moved_at)
+                    VALUES (${session.id}, ${session.publicId}, $toCell, ${session.expiresAt}, $now)
+                    ON CONFLICT (id) DO UPDATE
+                    SET public_id = excluded.public_id, to_cell = excluded.to_cell, expires_at = excluded.expires_at,
+                        moved_at = excluded.moved_at""".update.run()
             PostgresUserRepository.purge(userId)
             sql"UPDATE user_departures SET state = ${DepartureState.Moved.value}, at = $now WHERE user_id = $userId".update.run()
-            Completed.Moved(toCell = toCell, tokens = tokens.sum, changed = changed, leftOut = shaped.fold(Map.empty)(_.leftOut))
+            Completed.Moved(
+              toCell = toCell,
+              tokens = tokens.sum,
+              sessions = sessions.size,
+              changed = changed,
+              leftOut = shaped.fold(Map.empty)(_.leftOut),
+            )
 
 object PostgresUserMoveRepository:
+  /** The lock of a user's arrival: `pg_advisory_xact_lock(hashtext(<user id>))`, the one-argument form, held until the transaction ends. It
+    * is taken by the writing of an arrival, its keeping and its discarding, and by the import of a retired cell's tombstones for a user
+    * ([[PostgresUserDepartureRepository.importTombstones]]), so that the import's check "this cell holds no such user" and its insert are
+    * not interleaved with an arrival of that user. */
+  def lockArrival(userId: UUID)(using DbCon): Unit =
+    sql"SELECT 1 FROM pg_advisory_xact_lock(hashtext(${userId.toString}))".query[Int].run()
+    ()
+
+  /** The arrival locks of several users, in the order of their keys (`hashtext` of the id): a transaction that holds several waits for no
+    * other that holds one of them while asking for an earlier one, so two of them cannot wait for each other, whether or not two users
+    * share a key. The arrival itself holds one lock of this kind and takes no other of the `UserWriteFence` or family namespaces after it
+    * (those are two-argument keys, a key space of their own), so it cannot be part of a cycle with this. */
+  def lockArrivals(userIds: Seq[UUID])(using DbCon): Unit =
+    val keys = userIds.distinct.map(id => sql"SELECT hashtext(${id.toString})".query[Int].run().head).distinct.sorted
+    keys.foreach(key => sql"SELECT 1 FROM pg_advisory_xact_lock(${key.toLong})".query[Int].run())
+
   def live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
     ZLayer.fromFunction(PostgresUserMoveRepository(_))

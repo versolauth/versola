@@ -59,6 +59,7 @@ import versola.central.configuration.topology.{
   PartitionRecord,
   RegionId,
   RegionRecord,
+  RetiredCellSync,
   Topology,
   TopologyService,
 }
@@ -71,6 +72,7 @@ import versola.central.configuration.{
   ResourceUri,
   SignEdgeCertificateResponse,
 }
+import versola.central.users.RetiredCell
 import versola.central.{CentralConfig, TestCentralConfig}
 import versola.util.audit.AuditEvents
 import versola.util.http.DeclaredRateLimitBy
@@ -433,7 +435,7 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
     version = 0L,
   )
 
-  private def topology(edgeRegions: Map[EdgeId, RegionId]) = Topology(
+  private def topology(edgeRegions: Map[EdgeId, RegionId], retired: Vector[RetiredCell] = Vector.empty) = Topology(
     partitions = Vector(PartitionRecord(PartitionId("kz"))),
     regions = Vector(RegionRecord(RegionId("almaty"), PartitionId("kz")), RegionRecord(RegionId("astana"), PartitionId("kz"))),
     cells = Vector(
@@ -459,6 +461,7 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
       ),
     ),
     edgeRegions = edgeRegions,
+    retired = retired,
   )
 
   private def sync(resource: String): URL = URL.root / "edge" / "sync" / resource
@@ -851,6 +854,26 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 weight = 0,
               ),
             ),
+          ),
+      ),
+      testCase(
+        description = "cells: the cells that were deleted are told with the cell that answers for each, and nothing else of them",
+        request = Request.get(sync("cells")),
+        expectedStatus = Status.Ok,
+        setup = _.topology.get.succeedsWith(
+          topology(
+            edgeRegions = Map.empty,
+            retired = Vector(RetiredCell(CellId("kz-0"), CellId("kz-1"), Instant.parse("2026-11-29T10:00:00Z"))),
+          ),
+        ),
+        verify = (response, _) =>
+          for
+            text <- response.body.asString
+            body <- ZIO.fromEither(text.fromJson[CellsSyncResponse]).mapError(message => RuntimeException(message))
+          yield assertTrue(
+            body.retired == Vector(RetiredCellSync(CellId("kz-0"), CellId("kz-1"))),
+            // the retirement time is the operator's to read, not the edge's
+            !text.contains("retiredAt"),
           ),
       ),
       testCase(

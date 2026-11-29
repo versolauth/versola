@@ -178,8 +178,16 @@ test('edits the placement and keeps the addresses; edits the addresses and keeps
   });
 });
 
-test('deletes a closed cell', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: cellsPath, state: topology });
+/** kz-3 alone in its partition: there is no other cell to hand its answers to, so it is deleted at once. */
+const alone = <T extends typeof topology>(base: T) => ({
+  ...base,
+  partitions: [...base.partitions, { id: 'uz' }],
+  regions: [...base.regions, { id: 'tashkent', partitionId: 'uz' }],
+  cells: base.cells.map(item => item.id === 'kz-3' ? { ...item, regionId: 'tashkent' } : item),
+});
+
+test('deletes a closed cell that is alone in its partition at once, with no heir to hand over to', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: alone(topology) });
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
@@ -415,10 +423,10 @@ test('a cell that still holds users is not deleted, and the way out is named', a
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
-  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete and hand over' }).click();
 
   await expect(page.getByRole('alert').filter({ hasText: 'still holds 7 user(s)' })).toBeVisible();
-  // `force` does not lift this refusal, so it is not offered.
+  // `force` does not lift this refusal; the dialog stays open with the reason.
   await expect(page.getByRole('button', { name: 'Delete and invalidate' })).toHaveCount(0);
   expect(deleteCellRequests(api).map(request => request.searchParams)).toEqual([{ cellId: 'kz-3' }]);
   await expect(page.locator('versola-data-table').first()).toContainText('kz-3');
@@ -429,7 +437,7 @@ test('a cell with a move that is not finished is not deleted', async ({ page }) 
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
-  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('button', { name: 'Delete and hand over' }).click();
 
   await expect(page.getByRole('alert').filter({ hasText: 'A move from or to this cell is not finished' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Delete and invalidate' })).toHaveCount(0);
@@ -437,7 +445,7 @@ test('a cell with a move that is not finished is not deleted', async ({ page }) 
 });
 
 test('a cell that still answers for refresh tokens is deleted only after the consequence is accepted, with force', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, tokens: 5 } : item) } });
+  const api = await loadAdminApp(page, { path: cellsPath, state: alone({ ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, tokens: 5 } : item) }) });
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
@@ -459,7 +467,7 @@ test('a cell that still answers for refresh tokens is deleted only after the con
 });
 
 test('a cell that did not answer is also deleted only with force, and says so', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, tokens: null } : item) } });
+  const api = await loadAdminApp(page, { path: cellsPath, state: alone({ ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, tokens: null } : item) }) });
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
@@ -760,3 +768,145 @@ test('the dialog and the progress card pass the accessibility checks in the dark
   await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).toBeVisible();
   expect(await axe(page)).toEqual([]);
 });
+
+const retiring = (extra: Record<string, unknown> = {}) => ({
+  id: '00000000-0000-7000-8000-000000000003', heir: 'kz-1', state: 'running', copied: 120, total: 400, failure: null,
+  startedAt: '2026-11-29T10:00:00Z', updatedAt: '2026-11-29T10:01:00Z', ...extra,
+});
+const withRetirement = (extra: Record<string, unknown> = {}) => ({
+  ...busy,
+  cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, tokens: 300, sessions: 100, retirement: retiring(extra) } : item),
+});
+
+test('deleting a cell with another cell in its partition hands its answers to an heir and keeps it listed as retiring', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: busy });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await expect(dialog).toContainText('these answers go to an heir');
+  // the heir is chosen by central unless the operator picks one; a cell that is itself retiring or the cell itself is not offered
+  await expect(dialog.getByLabel('Heir (Optional)')).toContainText('Chosen automatically');
+  await expect(dialog.getByLabel('Heir (Optional)').locator('option')).toHaveText(['Chosen automatically', 'kz-1 (almaty)', 'kz-2 (almaty)']);
+  await dialog.getByLabel('Heir (Optional)').selectOption('kz-1');
+  await dialog.getByRole('button', { name: 'Delete and hand over' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', heir: 'kz-1' });
+  const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+  await expect(row).toContainText('Retiring');
+  await expect(row).toContainText('To kz-1');
+});
+
+test('with no heir named, central chooses: nothing but the cell is sent', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: busy });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Delete cell kz-3' }).getByRole('button', { name: 'Delete and hand over' }).click();
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3' });
+  await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' })).toContainText('Retiring');
+});
+
+test('deleting without handing over is an explicit forced choice that says what becomes invalid', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: busy });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await expect(dialog.getByRole('checkbox', { name: 'Delete without handing over' })).not.toBeChecked();
+  await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeVisible();
+  await dialog.getByRole('checkbox', { name: 'Delete without handing over' }).check();
+  await expect(dialog).toContainText('become invalid');
+  await expect(dialog.getByLabel('Heir (Optional)')).toBeDisabled();
+  await dialog.getByRole('button', { name: 'Delete without handing over' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', force: 'true' });
+  await expect(page.locator('versola-data-table').first()).not.toContainText('kz-3');
+});
+
+test('an heir that differs in settings or does not answer is refused in the dialog, and the cell stays', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, settingsDiffer: ['sessions-secret'] } : item) } });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await dialog.getByLabel('Heir (Optional)').selectOption('kz-1');
+  await dialog.getByRole('button', { name: 'Delete and hand over' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('the session secret');
+  await expect(page.locator('versola-data-table').first()).toContainText('kz-3');
+});
+
+test('a retiring cell shows its heir, progress and counts, cannot be deleted again or opened, and the retirement can be cancelled', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withRetirement() });
+
+  const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+  await expect(row).toContainText('Retiring');
+  await expect(row).toContainText('To kz-1 · 120 of 400 copied');
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  const retirement = panel(page, 'kz-3').getByRole('region', { name: 'Retirement' });
+  await expect(retirement).toContainText('kz-1');
+  await expect(retirement).toContainText('120 of 400 copied');
+  await expect(retirement).toContainText('30%');
+  await expect(panel(page, 'kz-3').getByRole('region', { name: 'Users and moves' })).toContainText('Carried browser sessions');
+  await expect(panel(page, 'kz-3').getByRole('region', { name: 'Users and moves' })).toContainText('100');
+  await expect(panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true })).toBeDisabled();
+
+  // it stays closed: the state cannot be set to open while it is being retired
+  await panel(page, 'kz-3').getByRole('region', { name: 'Placement' }).getByRole('button', { name: 'Edit' }).click();
+  const state = panel(page, 'Edit placement').getByLabel('State');
+  await expect(state.locator('option[value="open"]')).toBeDisabled();
+  await expect(state.locator('option[value="draining"]')).toBeDisabled();
+  await expect(panel(page, 'Edit placement')).toContainText('Cancel the retirement to open it');
+  await panel(page, 'Edit placement').getByRole('button', { name: 'Cancel', exact: true }).click();
+
+  await retirement.getByRole('button', { name: 'Cancel the retirement of kz-3' }).click();
+  expect((await findRequest(api.requests, 'DELETE', '/configuration/cells/retirements')).searchParams).toEqual({ id: '00000000-0000-7000-8000-000000000003' });
+  await expect(row).not.toContainText('Retiring');
+});
+
+test('a failed retirement says why by a label from the closed list, and an unknown code is not shown', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: withRetirement({ state: 'failed', failure: 'heir_unavailable' }) });
+
+  const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+  await expect(row).toContainText('Retirement failed');
+  await expect(row).toContainText('The heir did not answer.');
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await expect(panel(page, 'kz-3').getByRole('region', { name: 'Retirement' })).toContainText('The heir did not answer.');
+});
+
+test('an unknown failure code of a retirement is shown as a plain failure, never as the code', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: withRetirement({ state: 'failed', failure: 'brand_new_code' }) });
+
+  const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+  await expect(row).toContainText('The retirement failed.');
+  await expect(row).not.toContainText('brand_new_code');
+});
+
+test('the read-only console offers no cancel of a retirement', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...withRetirement(), myPermissions: readOnly } });
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await expect(panel(page, 'kz-3').getByRole('button', { name: /Cancel the retirement/ })).toHaveCount(0);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`the retirement card, the failed retirement and the delete dialog pass the accessibility checks in the ${scheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await loadAdminApp(page, { path: cellsPath, state: withRetirement({ state: 'failed', failure: 'import_failed' }) });
+    await expect(page.locator('versola-data-table').first()).toContainText('Retirement failed');
+    expect(await axe(page)).toEqual([]);
+    await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+    await expect(panel(page, 'kz-3').getByRole('region', { name: 'Retirement' })).toBeVisible();
+    expect(await axe(page)).toEqual([]);
+  });
+
+  test(`the delete dialog passes the accessibility checks in the ${scheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await loadAdminApp(page, { path: cellsPath, state: busy });
+    // From the row menu: the record panel's "Delete as lost" button has an accessible name that omits its visible text (axe
+    // label-content-name-mismatch), a finding of the panel that predates the dialog and is not part of what is checked here.
+    await page.getByRole('button', { name: 'Actions for kz-3' }).click();
+    await page.getByRole('menuitem', { name: 'Delete cell kz-3' }).click();
+    await page.getByRole('dialog', { name: 'Delete cell kz-3' }).getByRole('checkbox').check();
+    expect(await axe(page)).toEqual([]);
+  });
+}

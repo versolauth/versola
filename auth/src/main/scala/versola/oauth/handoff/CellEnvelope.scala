@@ -47,12 +47,16 @@ object CellEnvelope:
     /** A registration a cell that does not take users hands, verified, to the cell that does ([[CellHandoff.RegistrationPayload]]). */
     val Registration = "registration"
 
+    /** The tombstones a cell that is being retired hands to its heir ([[versola.user.move.Tombstones]]). */
+    val Tombstones = "tombstones"
+
     /** How long an envelope of this purpose may be opened. A handoff is the browser's next request; a moved user is carried
       * by central across its retries of a step, so it lives longer. */
     def lifetimeOf(purpose: String): Option[Duration] = purpose match
       case Handoff => Some(1.minute)
       case Registration => Some(1.minute)
       case UserMove => Some(10.minutes)
+      case Tombstones => Some(10.minutes)
       case _ => None
 
   /** A cell this auth has no key for (not listed by central, or listed with none): nothing can be sealed for it. */

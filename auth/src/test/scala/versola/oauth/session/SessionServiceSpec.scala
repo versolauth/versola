@@ -3,6 +3,7 @@ package versola.oauth.session
 import versola.auth.TestEnvConfig
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.ClientId
+import versola.oauth.model.SessionCookie
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{
   ClientEntry,
@@ -20,8 +21,11 @@ import versola.oauth.session.model.{
 }
 import versola.oauth.token.OAuthTokenServiceSpec
 import versola.user.model.UserId
-import versola.util.{MAC, SecurityService, UnitSpecBase}
+import versola.user.move.{DepartureRefusal, UserDepartures}
+import versola.util.{CoreConfig, MAC, RoutingKey, Secret, SecurityService, UnitSpecBase}
 import zio.*
+import zio.http.Cookie
+import zio.http.Path
 import zio.test.*
 
 import java.time.Instant
@@ -69,15 +73,177 @@ object SessionServiceSpec extends UnitSpecBase:
   private val widestTtl = 15.minutes
   private def termsOf(cause: RevocationCause) = RevocationTerms(cause = cause, ttl = widestTtl, tenantId = None, ttlByClient = clientTtls)
 
-  class Env:
+  class Env(config: CoreConfig):
+    def this() = this(TestEnvConfig.coreConfig)
     val repository = stub[SessionRepository]
     val security = stub[SecurityService]
     val userAgentRepository = stub[UserAgentRepository]
     val configuration = stub[OAuthConfigurationService]
+    val departures = stub[UserDepartures]
     configuration.accessTokenTtls.returnsWith(ZIO.succeed(clientTtls))
-    val service: SessionService = SessionService.Impl(repository, security, TestEnvConfig.coreConfig, userAgentRepository, configuration)
+    val service: SessionService = SessionService.Impl(repository, security, config, userAgentRepository, configuration, departures)
+
+  private val kz1 = RoutingKey.CellId.parse("kz-1").toOption.get
+  private val kz2 = RoutingKey.CellId.parse("kz-2").toOption.get
+  private val cellConfig = TestEnvConfig.cellCoreConfig // this cell is kz-1
+  private val cookieSecret = cellConfig.security.sessionCookieSecret
+  private val live = record.copy(expiresAt = Instant.ofEpochSecond(3600))
 
   def spec = suite("SessionService")(
+    suite("touch")(
+      test("writes the idle window and the client in one repository call, under the user of the session the caller read") {
+        val env = Env()
+        for
+          _ <- env.repository.touch.succeedsWith(())
+          _ <- env.service.touch(SessionInfo(mac, record), ClientId("client-2"), Some(5.minutes))
+        yield assertTrue(env.repository.touch.calls == List((mac, userId, ClientId("client-2"), Some(5.minutes))))
+      },
+      test("writes nothing, and opens no transaction, when there is no idle window to slide and the client is on the session already") {
+        val env = Env()
+        for
+          _ <- env.departures.refuse.succeedsWith(())
+          _ <- env.service.touch(SessionInfo(mac, record), clientId, None)
+        yield assertTrue(env.repository.touch.calls.isEmpty, env.departures.refuse.calls == List(userId))
+      },
+      test("a user who is leaving is refused on the shortcut too, with nothing written: a silent authorization is not answered from their session") {
+        val env = Env()
+        for
+          _ <- env.departures.refuse.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.touch(SessionInfo(mac, record), clientId, None).either
+        yield assertTrue(result == Left(DepartureRefusal.Leaving), env.repository.touch.calls.isEmpty)
+      },
+      test("a user whose departure says moved is answered with the cell on the shortcut, with nothing written") {
+        val env = Env()
+        for
+          _ <- env.departures.refuse.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.touch(SessionInfo(mac, record), clientId, None).either
+        yield assertTrue(result == Left(DepartureRefusal.Moved("kz-2")), env.repository.touch.calls.isEmpty)
+      },
+      test("a touch that writes does not read the departure itself: the fence of its transaction is the check") {
+        val env = Env()
+        for
+          _ <- env.repository.touch.succeedsWith(())
+          _ <- env.service.touch(SessionInfo(mac, record), ClientId("client-2"), None)
+        yield assertTrue(env.departures.refuse.calls.isEmpty)
+      },
+      test("still slides the idle window of a session the client is on already, and registers a client that is not when there is no window") {
+        val env = Env()
+        for
+          _ <- env.repository.touch.succeedsWith(())
+          _ <- env.service.touch(SessionInfo(mac, record), clientId, Some(1.minute))
+          _ <- env.service.touch(SessionInfo(mac, record), ClientId("client-2"), None)
+        yield assertTrue(env.repository.touch.calls.map(_._4) == List(Some(1.minute), None))
+      },
+      test("a refusal of the fence is the caller's: the user who is leaving or gone is not touched") {
+        val env = Env()
+        for
+          _ <- env.repository.touch.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.touch(SessionInfo(mac, record), ClientId("client-2"), None).either
+        yield assertTrue(result == Left(DepartureRefusal.Moved("kz-2")))
+      },
+    ),
+    suite("refuseMoved")(
+      test("asks the tombstones by the stored id of the cookie's session, and fails with the cell when one answers") {
+        val env = Env()
+        for
+          _ <- env.security.mac.succeedsWith(mac)
+          _ <- env.departures.refuseSession.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.refuseMoved(rawId).either
+        yield assertTrue(result == Left(DepartureRefusal.Moved("kz-2")), env.departures.refuseSession.calls == List(mac))
+      },
+      test("is nothing for a session no tombstone names") {
+        val env = Env()
+        for
+          _ <- env.security.mac.succeedsWith(mac)
+          _ <- env.departures.refuseSession.succeedsWith(())
+          result <- env.service.refuseMoved(rawId).either
+        yield assertTrue(result == Right(()))
+      },
+    ),
+    suite("refuseMovedSid")(
+      test("a session this cell holds is served and no tombstone is asked: the live row first") {
+        val env = Env()
+        for
+          _ <- env.repository.findSessionOwner.succeedsWith(Some(userId))
+          _ <- env.departures.refuseSessionOf.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.refuseMovedSid(publicId).either
+        yield assertTrue(result == Right(()), env.departures.refuseSessionOf.calls.isEmpty)
+      },
+      test("a sid this cell holds no session for is asked of the tombstones, and fails with the cell when one names it") {
+        val env = Env()
+        for
+          _ <- env.repository.findSessionOwner.succeedsWith(None)
+          _ <- env.departures.refuseSessionOf.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.refuseMovedSid(publicId).either
+        yield assertTrue(result == Left(DepartureRefusal.Moved("kz-2")), env.departures.refuseSessionOf.calls == List(publicId))
+      },
+      test("is nothing for a sid no tombstone names") {
+        val env = Env()
+        for
+          _ <- env.repository.findSessionOwner.succeedsWith(None)
+          _ <- env.departures.refuseSessionOf.succeedsWith(())
+          result <- env.service.refuseMovedSid(publicId).either
+        yield assertTrue(result == Right(()))
+      },
+    ),
+    suite("homeCookie")(
+      test("a session of another cell that this cell holds is given back under this cell's routing key, for the rest of its life") {
+        val env = Env(cellConfig)
+        val presented = SessionCookie(rawId, 1.hour, cookieSecret, Some(kz2)).content
+        for
+          _ <- env.security.mac.succeedsWith(mac)
+          _ <- env.repository.findSession.succeedsWith(Some(live))
+          cookie <- env.service.homeCookie(presented)
+        yield assertTrue(
+          cookie.exists(_.content.startsWith("v1.kz-1.")),
+          cookie.exists(_.maxAge.contains(1.hour)),
+          cookie.exists(_.name == SessionCookie.name),
+          // the cookie is the one it replaces but for the routing key: the same session, signed the same way
+          cookie.exists(c => SessionCookie.parse(c.content, cookieSecret).map(id => (id: Array[Byte]).toSeq) == Right((rawId: Array[Byte]).toSeq)),
+          cookie.exists(c => c.isSecure && c.isHttpOnly && c.path.contains(Path.root) && c.domain.isEmpty),
+          cookie.exists(_.sameSite.contains(Cookie.SameSite.Lax)),
+          env.security.mac.calls.map(call => (call._1: Array[Byte]).toSeq) == List((rawId: Array[Byte]).toSeq),
+        )
+      },
+      test("none for the cookie of this cell, for one with no routing key, and when this cell has no cell id: nothing is read") {
+        val own = Env(cellConfig)
+        val bare = Env(cellConfig)
+        val uncelled = Env()
+        for
+          ownCookie <- own.service.homeCookie(SessionCookie(rawId, 1.hour, cookieSecret, Some(kz1)).content)
+          bareCookie <- bare.service.homeCookie(SessionCookie(rawId, 1.hour, cookieSecret, None).content)
+          uncelledCookie <- uncelled.service.homeCookie(
+            SessionCookie(rawId, 1.hour, TestEnvConfig.coreConfig.security.sessionCookieSecret, Some(kz2)).content,
+          )
+        yield assertTrue(
+          ownCookie.isEmpty,
+          bareCookie.isEmpty,
+          uncelledCookie.isEmpty,
+          own.repository.findSession.calls.isEmpty,
+          bare.repository.findSession.calls.isEmpty,
+          uncelled.repository.findSession.calls.isEmpty,
+        )
+      },
+      test("none for a cookie whose signature is not this deployment's, or that is not a cookie at all: no session is looked up for it") {
+        val env = Env(cellConfig)
+        val forged = SessionCookie(rawId, 1.hour, Secret.Bytes32(Array.fill(32)(7.toByte)), Some(kz2)).content
+        val tampered = SessionCookie(rawId, 1.hour, cookieSecret, Some(kz2)).content.dropRight(2) + "xx"
+        for
+          other <- env.service.homeCookie(forged)
+          changed <- env.service.homeCookie(tampered)
+          junk <- env.service.homeCookie("v1.kz-2.not-a-cookie")
+          malformed <- env.service.homeCookie("v1.")
+        yield assertTrue(other.isEmpty, changed.isEmpty, junk.isEmpty, malformed.isEmpty, env.repository.findSession.calls.isEmpty)
+      },
+      test("none when this cell holds no such session: a cookie is made for no session this cell does not know, or that ended") {
+        val env = Env(cellConfig)
+        for
+          _ <- env.security.mac.succeedsWith(mac)
+          _ <- env.repository.findSession.succeedsWith(None)
+          cookie <- env.service.homeCookie(SessionCookie(rawId, 1.hour, cookieSecret, Some(kz2)).content)
+        yield assertTrue(cookie.isEmpty)
+      },
+    ),
     suite("invalidate")(
       test("Right(rawId) computes the MAC and delegates to repository.invalidate") {
         val env = Env()

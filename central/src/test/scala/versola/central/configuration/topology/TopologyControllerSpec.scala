@@ -4,7 +4,7 @@ import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.configuration.resources.ResourceService
-import versola.central.users.AuthClient
+import versola.central.users.{AuthClient, CellRetirement, RetiredCell, RetirementState}
 import versola.central.{TestAdminAuth, TestCentralConfig}
 import versola.util.JWT
 import versola.util.http.Observability
@@ -17,6 +17,7 @@ import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
 
 import java.time.Instant
+import java.util.UUID
 
 /** The admin API of partitions, regions and cells: what each refusal of the service is answered with, and who may call. */
 object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
@@ -109,6 +110,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private def json(method: Method, url: URL, body: String) =
     Request(method = method, url = url, body = Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.json))
 
+  private val retirementId = UUID.fromString("00000000-0000-7000-8000-0000000000c1")
   private val cells = URL.root / "configuration" / "cells"
   private val syncUrl = cells / "sync"
 
@@ -118,7 +120,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = Request.get(URL.root / "configuration" / "topology"),
       expectedStatus = Status.Ok,
       setup = stubs =>
-        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map(EdgeId("edge-1") -> almaty.id))) *>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map(EdgeId("edge-1") -> almaty.id), Vector.empty)) *>
           stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
             users = 0,
             moving = 0,
@@ -126,11 +128,12 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlocked = None,
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
+            retirement = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString
         yield assertTrue(
-          body.fromJson[TopologyResponse] == Right(TopologyResponse(Vector(kz), Vector(almaty), Vector(CellResponse.of(cell, None)))),
+          body.fromJson[TopologyResponse] == Right(TopologyResponse(Vector(kz), Vector(almaty), Vector(CellResponse.of(cell, None)), Vector.empty)),
         ),
     ),
     testCase(
@@ -138,17 +141,25 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = Request.get(URL.root / "configuration" / "topology"),
       expectedStatus = Status.Ok,
       setup = stubs =>
-        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty)) *>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty, Vector.empty)) *>
           stubs.topology.cellStatuses.succeedsWith(
             Map(
               cell.id -> CellStatus(
                 users = 12,
                 moving = 3,
                 departures =
-                  Some(AuthClient.DeparturesSummary(leaving = 1, moved = 9, tokens = 4, tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z")))),
+                  Some(AuthClient.DeparturesSummary(
+                    leaving = 1,
+                    moved = 9,
+                    tokens = 4,
+                    sessions = 6,
+                    recentUsers = 2,
+                    tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z")),
+                  )),
                 drainBlocked = Some("no_open_cell"),
                 drainBlockedSettings = Nil,
                 settingsDiffer = Nil,
+                retirement = None,
               ),
             ),
           ),
@@ -161,6 +172,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             field("users").contains(Json.Num(12)),
             field("moving").contains(Json.Num(3)),
             field("tokens").contains(Json.Num(4)),
+            field("sessions").contains(Json.Num(6)),
             field("tokensUntil").contains(Json.Str("2027-01-01T00:00:00Z")),
             field("drainBlocked").contains(Json.Str("no_open_cell")),
             field("drainBlockedSettings").contains(Json.Arr()),
@@ -175,7 +187,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = Request.get(URL.root / "configuration" / "topology"),
       expectedStatus = Status.Ok,
       setup = stubs =>
-        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty)) *>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty, Vector.empty)) *>
           stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
             users = 5,
             moving = 0,
@@ -183,13 +195,21 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlocked = None,
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
+            retirement = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
         yield
           val kz1 = body.fields.collectFirst { case ("cells", Json.Arr(cells)) => cells.head.asInstanceOf[Json.Obj] }.get
           val names = kz1.fields.map(_._1).toSet
-          assertTrue(names.contains("users"), !names.contains("tokens"), !names.contains("tokensUntil"), !names.contains("drainBlocked")),
+          assertTrue(
+            names.contains("users"),
+            !names.contains("tokens"),
+            !names.contains("sessions"),
+            !names.contains("tokensUntil"),
+            !names.contains("retirement"),
+            !names.contains("drainBlocked"),
+          ),
     ),
     testCase(
       description = "a cell is created and answered 201",
@@ -238,7 +258,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = Request.get(URL.root / "configuration" / "topology"),
       expectedStatus = Status.Ok,
       setup = stubs =>
-        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty)) *>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty, Vector.empty)) *>
           stubs.topology.cellStatuses.succeedsWith(
             Map(
               cell.id -> CellStatus(
@@ -248,6 +268,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 drainBlocked = Some("settings_differ"),
                 drainBlockedSettings = List("issuer"),
                 settingsDiffer = List("issuer", "password-hashing"),
+                retirement = None,
               ),
             ),
           ),
@@ -278,42 +299,170 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a cell is deleted by its id",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(()),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
     ),
     testCase(
       description = "a cell said to be lost is deleted as lost, and any other value of the parameter is not that",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("lost", "true")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(()),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, true, false)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, true, false, None)))),
     ),
     testCase(
       description = "lost=yes is not lost=true: the cell is deleted only if it holds no user",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("lost", "yes")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(()),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
     ),
     testCase(
       description = "force=true is passed on, and any other value of the parameter is not that",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("force", "true")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(()),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, true)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, true, None)))),
     ),
     testCase(
       description = "force=1 is not force=true",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("force", "1")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(()),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
     ),
     testCase(
       description = "a delete refused because of an unfinished move or the tokens a cell still answers for is 409",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
       expectedStatus = Status.Conflict,
       setup = _.topology.deleteCell.failsWith(TopologyError.Conflict("cell 'kz-1' still answers for 4 refresh token(s)")),
+    ),
+    testCase(
+      description =
+        "a cell that has an heir is not deleted at once: 202 with the id of the retirement and the heir, and the heir asked for is passed on",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("heir", "kz-2")),
+      expectedStatus = Status.Accepted,
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Retiring(retirementId, CellId("kz-2"))),
+      verify = (response, stubs) =>
+        response.body.asString.map(body =>
+          assertTrue(
+            body.fromJson[Json.Obj] == Right(Json.Obj("retirementId" -> Json.Str(retirementId.toString), "heir" -> Json.Str("kz-2"))),
+            stubs.topology.deleteCell.calls == List((cell.id, false, false, Some(CellId("kz-2")))),
+          ),
+        ),
+    ),
+    testCase(
+      description = "an heir that is not an id of a cell is refused before the service is asked",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("heir", "Not A Cell")),
+      expectedStatus = Status.BadRequest,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls.isEmpty)),
+    ),
+    testCase(
+      description =
+        "an heir whose settings differ from the cell's is 409 cell_settings_differ with the names, and one that did not answer is 503 cell_unavailable",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
+      expectedStatus = Status.Conflict,
+      setup = _.topology.deleteCell.failsWith(TopologyError.SettingsDiffer(List("issuer"))),
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj(
+            "error" -> Json.Str("cell_settings_differ"),
+            "settings" -> Json.Arr(Json.Str("issuer")),
+          ))),
+        ),
+    ),
+    testCase(
+      description = "an heir that did not answer is 503 cell_unavailable",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
+      expectedStatus = Status.ServiceUnavailable,
+      setup = _.topology.deleteCell.failsWith(TopologyError.CellUnavailable(CellId("kz-2"))),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str("cell_unavailable"))))),
+    ),
+    testCase(
+      description = "a retirement is cancelled by its id: 204, and one that is not there is 404",
+      request = Request.delete((cells / "retirements").addQueryParam("id", retirementId.toString)),
+      expectedStatus = Status.NoContent,
+      setup = _.topology.cancelRetirement.succeedsWith(()),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.cancelRetirement.calls == List(retirementId))),
+    ),
+    testCase(
+      description = "a retirement that is not there is 404",
+      request = Request.delete((cells / "retirements").addQueryParam("id", retirementId.toString)),
+      expectedStatus = Status.NotFound,
+      setup = _.topology.cancelRetirement.failsWith(TopologyError.Missing("retirement does not exist")),
+    ),
+    testCase(
+      description = "a retirement id that is not a UUID is 400",
+      request = Request.delete((cells / "retirements").addQueryParam("id", "x")),
+      expectedStatus = Status.BadRequest,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.cancelRetirement.calls.isEmpty)),
+    ),
+    testCase(
+      description = "cancelling a retirement needs the admin credential",
+      request = Request.delete((cells / "retirements").addQueryParam("id", retirementId.toString)),
+      authorized = false,
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.cancelRetirement.calls.isEmpty)),
+    ),
+    testCase(
+      description =
+        "a cell with a retirement under way shows it with the heir, the progress and the closed failure code, and the deleted cells are listed",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(
+          Topology(
+            Vector(kz),
+            Vector(almaty),
+            Vector(cell),
+            Map.empty,
+            Vector(RetiredCell(CellId("kz-0"), CellId("kz-1"), Instant.parse("2026-11-29T10:00:00Z"))),
+          ),
+        ) *>
+          stubs.topology.cellStatuses.succeedsWith(
+            Map(
+              cell.id -> CellStatus(
+                users = 0,
+                moving = 0,
+                departures = None,
+                drainBlocked = None,
+                drainBlockedSettings = Nil,
+                settingsDiffer = Nil,
+                retirement = Some(
+                  CellRetirement(
+                    id = retirementId,
+                    cellId = cell.id,
+                    heir = CellId("kz-2"),
+                    state = RetirementState.Failed,
+                    cursor = Some("t:AQID"),
+                    copied = 40L,
+                    total = Some(100L),
+                    attempts = 5,
+                    failure = Some("import_failed"),
+                    notBefore = Instant.EPOCH,
+                    startedAt = Instant.parse("2026-11-29T10:00:00Z"),
+                    updatedAt = Instant.parse("2026-11-29T10:05:00Z"),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      verify = (response, _) =>
+        for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
+        yield
+          val kz1 = body.fields.collectFirst { case ("cells", Json.Arr(cells)) => cells.head.asInstanceOf[Json.Obj] }.get
+          val retirement = kz1.fields.collectFirst { case ("retirement", Json.Obj(fields)) => fields.toMap }.get
+          assertTrue(
+            retirement("heir") == Json.Str("kz-2"),
+            retirement("state") == Json.Str("failed"),
+            retirement("copied") == Json.Num(40),
+            retirement("total") == Json.Num(100),
+            retirement("failure") == Json.Str("import_failed"),
+            retirement("id") == Json.Str(retirementId.toString),
+            // the cursor is the cell's, not the console's
+            !retirement.contains("cursor"),
+            body.fields.collectFirst { case ("retiredCells", Json.Arr(rows)) => rows.size }.contains(1),
+          ),
     ),
     testCase(
       description = "an edge is put in a region, and a body that names none takes it out",

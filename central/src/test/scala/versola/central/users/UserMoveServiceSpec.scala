@@ -52,15 +52,19 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private class Env(
       held: Option[UserDirectoryRecord] = Some(UserDirectoryRecord(userId, Some(CellId("kz-1")))),
       registered: Vector[CellRecord] = cells,
+      retiring: Vector[CellRetirement] = Vector.empty,
   ):
     val users = stub[UserRepository]
     val moves = stub[UserMoveRepository]
     val topology = stub[TopologyRepository]
     val random = stub[SecureRandom]
+    val retirements = stub[CellRetirementRepository]
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints)
+    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints, retirements)
     val ready: UIO[Unit] =
-      users.find.succeedsWith(held) *> topology.getCells.succeedsWith(registered) *> topology.getRegions.succeedsWith(regions) *>
+      retirements.all.succeedsWith(retiring) *> users.find.succeedsWith(held) *> topology.getCells.succeedsWith(
+        registered,
+      ) *> topology.getRegions.succeedsWith(regions) *>
         moves.start.succeedsWith(true) *>
         random.nextUUIDv7.returnsZIOOnCall:
           case 1 => ZIO.succeed(firstMoveId)
@@ -109,6 +113,27 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val env = Env()
       for result <- refused(env, "kz-4")
       yield assertTrue(result.isRight)
+    },
+    test("a cell that is being retired is not moved to: it is deleted when its answers are copied, and a user there would be lost with it") {
+      val retiring = CellRetirement(
+        id = firstMoveId,
+        cellId = CellId("kz-4"),
+        heir = CellId("kz-2"),
+        state = RetirementState.Running,
+        cursor = None,
+        copied = 0L,
+        total = None,
+        attempts = 0,
+        failure = None,
+        notBefore = Instant.EPOCH,
+        startedAt = Instant.EPOCH,
+        updatedAt = Instant.EPOCH,
+      )
+      val env = Env(retiring = Vector(retiring))
+      for
+        result <- refused(env, "kz-4")
+        other <- refused(env, "kz-2")
+      yield assertTrue(result == Left(MoveRefusal.TargetRetiring), other.isRight, env.moves.start.calls.size == 1)
     },
     test("an unknown user is not found") {
       val env = Env(held = None)

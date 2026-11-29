@@ -26,10 +26,46 @@ CREATE TABLE departed_refresh_tokens (
     -- The client the token was issued to: `moved` is answered only to that client, any other is told what it is told for a token
     -- that does not exist.
     client_id TEXT NOT NULL,
-    expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    -- When the token left this cell (the completion of its user's move). A cell that is retired hands its tombstones to an heir, which
+    -- may hold one of its own for the same token (a token that went on, X to Y to H to Z): the later move is the better knowledge, so an
+    -- imported tombstone replaces a stored one only when this is later in it.
+    moved_at TIMESTAMP WITH TIME ZONE NOT NULL
 );
 
 CREATE INDEX departed_refresh_tokens_expires_at_idx ON departed_refresh_tokens (expires_at);
+
+-- What is left of a moved user's browser sessions, so that a request whose session cookie names one is answered `moved` and the edge in
+-- front of the cells sends it to the cell the session went to: the id is the key of `sso_sessions` (the MAC of the cookie's secret), nothing
+-- of the cookie itself. A row is of no use past `expires_at`, the session's absolute expiry, which is also what the cleanup reads. It is
+-- written only for a session that travelled, and answered only to a request that presents the cookie, which is the secret.
+CREATE TABLE departed_sessions (
+    id BYTEA PRIMARY KEY,
+    -- The session's public id (the `sid` of its ID tokens): an RP-initiated logout that carries only an `id_token_hint` names the session by it.
+    -- The id token is the secret that answer is given for, so the column is read only for a hint this cell has verified.
+    public_id TEXT NOT NULL,
+    to_cell TEXT NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+    -- When the session left this cell; see `departed_refresh_tokens.moved_at`.
+    moved_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE INDEX departed_sessions_expires_at_idx ON departed_sessions (expires_at);
+CREATE INDEX departed_sessions_public_id_idx ON departed_sessions (public_id);
+
+-- Where the users of a cell that was retired went (the cell's tombstones handed to an heir cell, `POST /cell/tombstones/import`): the
+-- heir answers `moved` for what is asked about a user of the deleted cell by the user id (an access token the deleted cell issued, a
+-- `/userinfo`, `/introspect` or `/revoke` call for it), as the deleted cell did from its `user_departures` rows. Written only by the
+-- import, and only for a user that is not here; a user that arrives here later removes its row. `expires_at` is the end of the longest
+-- access token the deleted cell could have issued before the move, after which nothing asks for the user by that token and the row is
+-- removed by the hourly cleanup.
+CREATE TABLE departed_users (
+    user_id UUID PRIMARY KEY,
+    to_cell TEXT NOT NULL,
+    expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+);
+
+CREATE INDEX departed_users_expires_at_idx ON departed_users (expires_at);
 
 -- A user that arrived from another cell, and the move that brought them: an envelope is acted on only for the move it was made for,
 -- and a move id that was seen is not taken again (a replay of an old envelope must not resurrect or overwrite anything). The row

@@ -9,13 +9,14 @@ import java.util.UUID
 /** The rows that travel with a user, read as a document and written from one, the arrival that brought them, and the completion of
   * a departure. */
 trait UserMoveRepository:
-  /** The user's rows, with the refresh tokens and the revocations that have not expired at `liveAt`, read in one repeatable-read transaction for
+  /** The user's rows, with the refresh tokens, browser sessions (by both expiries), remembered devices and revocations that have not expired at `liveAt`, read in one repeatable-read transaction for
     * the move `moveId` the document is made for; none when this cell does not hold the user. `liveAt` is the instant the first export of the move
     * fixed, and every later export and the completion use the same one: a row that expires between two of them is then no change. */
   def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]]
 
-  /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it). The revocations
-    * of the document that have not expired at `at` are written with the rows (and widen one the cell holds already, as a
+  /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it). The sessions, devices and revocations
+    * of the document that have not expired at `at` (a session by both of its expiries) are written with the rows, for the user the document is for
+    * and no other (a device whose id another user's row holds here is left as that row is, and the session's own is written all the same) (and widen one the cell holds already, as a
     * revocation is never narrowed):
     *
     *  - nothing of the user is here and no arrival of this move was seen: every row is inserted, the arrival is `pending`
@@ -25,10 +26,10 @@ trait UserMoveRepository:
     *    with a source that changed after the export;
     *  - the arrival of this move is `discarded`: nothing is written ([[UserMoveRepository.Written.Discarded]]);
     *  - anything else, an arrival of this move that is `kept` or is `pending` with no user here included, a user that is here
-    *    with no `pending` arrival of this move, an identifier, a passkey or a token held by another user: nothing is written
+    *    with no `pending` arrival of this move, an identifier, a passkey, a token or a session held by another user: nothing is written
     *    ([[UserMoveRepository.Written.Taken]]). A replay of an old envelope never resurrects or overwrites anything.
     *
-    * Since the user is here again, whatever said they had left (a departure, the tombstones of their tokens) is forgotten when
+    * Since the user is here again, whatever said they had left (a departure, the tombstones of their tokens and sessions) is forgotten when
     * rows are inserted. */
   def write(document: UserMoveDocument, from: String, at: Instant): Task[UserMoveRepository.Written]
 
@@ -46,8 +47,8 @@ trait UserMoveRepository:
     * many. */
   def removeStaleArrivals(olderThan: Instant): Task[Int]
 
-  /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token that has
-    * not expired, and every row of the user is deleted as `DELETE /users` deletes them, without what a deletion adds. The digest
+  /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token and a
+    * `departed_sessions` row for every browser session that travels and has not expired, and every row of the user is deleted as `DELETE /users` deletes them, without what a deletion adds. The digest
     * of the rows is recomputed in it, at `liveAt`, the instant of the export `digest` was made at, over the rows as [[MoveShape.shape]] makes
     * them travel (with `knowledge` and `maxBytes`), and compared with `digest`, the one the rows had when they were last exported. Rows that do
     * not travel are not tombstoned, are deleted with the others, and are counted in [[Completed.Moved]]. */
@@ -76,7 +77,7 @@ object UserMoveRepository:
 
   enum Completed:
     /** Done now. `changed`: the rows were not what the digest said, so what was written after the export did not travel. */
-    case Moved(toCell: String, tokens: Int, changed: Boolean, leftOut: Map[MoveShape.LeftOut, Int])
+    case Moved(toCell: String, tokens: Int, sessions: Int, changed: Boolean, leftOut: Map[MoveShape.LeftOut, Int])
 
     /** Done before: a repeat of a request whose answer was lost. Nothing was written. */
     case AlreadyMoved(toCell: String)

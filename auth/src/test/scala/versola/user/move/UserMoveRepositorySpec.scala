@@ -4,14 +4,16 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.oauth.revocation.AuthRevocationRepository
 import versola.oauth.revocation.RevocationCause
+import versola.oauth.session.model.PublicSessionId
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{Completed, Written}
+import versola.util.MAC
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationCursor, RevocationKey}
 import versola.util.{Base64, DatabaseSpecBase}
 import zio.json.ast.Json
 import zio.test.*
-import zio.{Chunk, Clock, Task}
+import zio.{Chunk, Clock, Duration, Task, ZIO, durationInt}
 
 import java.time.Instant
 import java.util.UUID
@@ -35,6 +37,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       roles = document.roles.sortBy(r => (r.tenantId, r.roleId)),
       consents = document.consents.sortBy(_.clientId),
       refreshTokens = document.refreshTokens.sortBy(t => key(t.id)),
+      sessions = document.sessions.sortBy(session => key(session.id)),
+      userAgents = document.userAgents.sortBy(_.id.toString),
       revocations = document.revocations.sortBy(_.key),
     )
 
@@ -46,7 +50,17 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
     Clock.instant.flatMap(env.moves.complete(userId, moveId, digest, _, knowsAll, UserMoves.MaxDocumentBytes))
 
   def testCases(env: Env): List[Spec[Env & zio.Scope, Any]] =
-    List(departureCases(env), readCases(env), writeCases(env), arrivalCases(env), completeCases(env), liveAtCases(env), backCases(env))
+    List(
+      departureCases(env),
+      readCases(env),
+      writeCases(env),
+      arrivalCases(env),
+      completeCases(env),
+      liveAtCases(env),
+      backCases(env),
+      sessionCases(env),
+      tombstoneCases(env),
+    )
 
   private def departureCases(env: Env) =
     suite("departures")(
@@ -103,29 +117,45 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           other <- env.departures.findToken(mac(1), otherClient)
         yield assertTrue(own.contains("kz-2"), other.isEmpty)
       },
-      test("the cleanup removes the tombstones that have expired and only those") {
+      test("the cleanup removes the tombstones of tokens and of sessions that have expired and only those") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.tombstone(tokenId(1), "kz-2", "app", now.minusSeconds(1))
           _ <- env.fixtures.tombstone(tokenId(2), "kz-2", "app", now)
           _ <- env.fixtures.tombstone(tokenId(3), "kz-2", "app", now.plusSeconds(1))
-          removed <- env.departures.removeExpiredTokens
+          _ <- env.fixtures.sessionTombstone(tokenId(11), "sid-11", "kz-2", now.minusSeconds(1))
+          _ <- env.fixtures.sessionTombstone(tokenId(12), "sid-12", "kz-2", now)
+          _ <- env.fixtures.sessionTombstone(tokenId(13), "sid-13", "kz-2", now.plusSeconds(1))
+          removed <- env.departures.removeExpiredTombstones
           left <- env.fixtures.tombstones
-        yield assertTrue(removed == 2, left.map(_._1) == List(tokenId(3)))
+          sessionsLeft <- env.fixtures.sessionTombstones
+        yield assertTrue(removed == 4, left.map(_._1) == List(tokenId(3)), sessionsLeft.map(_._1) == List(tokenId(13)))
+      },
+      test("a moved user's session is found while it can be used, and is not found past its expiry or for another session") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.sessionTombstone(tokenId(11), "sid-11", "kz-2", now.plusSeconds(60))
+          found <- env.departures.findSession(mac(11))
+          other <- env.departures.findSession(mac(12))
+          // a token's id is not a session's: the two tombstones are of two tables
+          asToken <- env.departures.findToken(mac(11), appClient)
+          _ <- TestClock.setTime(now.plusSeconds(61))
+          late <- env.departures.findSession(mac(11))
+        yield assertTrue(found.contains("kz-2"), other.isEmpty, asToken.isEmpty, late.isEmpty)
       },
       test("the summary counts leaving and moved users and the live tombstones, with the latest expiry") {
         for
           _ <- TestClock.setTime(now)
-          empty <- env.departures.summary
+          empty <- env.departures.summary(now.minusSeconds(3600))
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- env.departures.begin(UserId(userTwo), "kz-2", moveOne, now)
           _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           _ <- env.fixtures.tombstone(tokenId(9), "kz-2", "app", now.minusSeconds(5))
-          summary <- env.departures.summary
+          summary <- env.departures.summary(now.minusSeconds(3600))
         yield assertTrue(
-          empty == DepartureSummary(leaving = 0, moved = 0, tokens = 0, tokensUntil = None),
-          summary == DepartureSummary(leaving = 1, moved = 1, tokens = 2, tokensUntil = Some(tokenExpiry)),
+          empty == DepartureSummary(leaving = 0, moved = 0, tokens = 0, sessions = 0, recentUsers = 0, tokensUntil = None),
+          summary == DepartureSummary(leaving = 1, moved = 1, tokens = 2, sessions = 2, recentUsers = 1, tokensUntil = Some(tokenExpiry)),
         )
       },
     )
@@ -413,7 +443,6 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
           _ <- env.fixtures.seed(documentTwo)
-          _ <- env.fixtures.addSession(userOne)
           before <- env.fixtures.revocationUsers
           from <- env.moves.discard(UserId(userOne), moveOne, now)
           again <- env.moves.discard(UserId(userOne), moveOne, now)
@@ -514,7 +543,6 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.fixtures.seed(documentTwo)
-          _ <- env.fixtures.addSession(userOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
           one <- env.fixtures.rowsOf(userOne)
@@ -525,7 +553,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           live <- env.departures.findToken(mac(1), appClient)
           expired <- env.departures.findToken(mac(3), appClient)
         yield assertTrue(
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty),
           one == 0,
           two > 0,
           tombstones.map(_._1).toSet == Set(tokenId(1), tokenId(2)),
@@ -556,7 +584,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             Some(userOne),
           )
           result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
-        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty))
       },
       test("rows that can no longer be used here are left out of the digest, counted, not tombstoned, and deleted with the rest") {
         for
@@ -567,21 +595,28 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           result <- completeNow(env, UserId(userOne), moveOne, digestOf(travelling))
           rows <- env.fixtures.rowsOf(userOne)
           tombstones <- env.fixtures.tombstones
+          sessionTombstones <- env.fixtures.sessionTombstones
+          unknownSession <- env.departures.findSession(MAC(sessionUnknownClient.id.toArray))
           unknown <- env.departures.findToken(mac(4), deletedClient)
         yield assertTrue(
           result == Completed.Moved(
             toCell = "kz-2",
             tokens = 2,
+            sessions = 2,
             changed = false,
             leftOut = Map(
               MoveShape.LeftOut.RoleUnknownTenant -> 1,
               MoveShape.LeftOut.ConsentUnknownClient -> 1,
               MoveShape.LeftOut.TokenUnknownClient -> 1,
+              MoveShape.LeftOut.SessionUnknownClient -> 1,
             ),
           ),
           rows == 0,
           tombstones.map(_._1).toSet == Set(tokenId(1), tokenId(2)),
           unknown.isEmpty,
+          // a session of a client this cell does not know does not travel, so nothing answers `moved` for it
+          sessionTombstones.map(_._1).toSet == Set(sessionOne.id, sessionTwo.id),
+          unknownSession.isEmpty,
         )
       },
       test("the digest of the rows as they would have travelled whole is a change when some were left out") {
@@ -591,7 +626,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOf(documentUnusable)))
         yield assertTrue(result match
-          case Completed.Moved(_, _, changed, _) => changed
+          case Completed.Moved(_, _, _, changed, _) => changed
           case _ => false)
       },
       test("the oldest families of refresh tokens are left out when the document is over the cap, and only what travels is tombstoned") {
@@ -605,7 +640,13 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           tombstones <- env.fixtures.tombstones
         yield assertTrue(
           capped.document.refreshTokens.map(_.familyId) == List("family-c"),
-          result == Completed.Moved(toCell = "kz-2", tokens = 1, changed = false, leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2)),
+          result == Completed.Moved(
+            toCell = "kz-2",
+            tokens = 1,
+            sessions = 2,
+            changed = false,
+            leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2),
+          ),
           rows == 0,
           tombstones.map(_._1) == List(tokenId(5)),
         )
@@ -628,7 +669,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           rows <- env.fixtures.rowsOf(userOne)
           departure <- env.departures.find(UserId(userOne))
         yield assertTrue(
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty),
           rows == 0,
           departure.map(_.state).contains(DepartureState.Moved),
         )
@@ -673,7 +714,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           result <- env.moves.complete(UserId(userOne), moveOne, digestOf(exported), now, knowsAll, UserMoves.MaxDocumentBytes)
         yield assertTrue(
           digestOf(exported) == digestOf(liveOne),
-          result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty),
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty),
         )
       },
       test("a change of the rows is still reported when other rows expired between the export and the completion") {
@@ -683,7 +724,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- TestClock.setTime(now.plusSeconds(3600))
           result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne.copy(roles = Nil)), now, knowsAll, UserMoves.MaxDocumentBytes)
-        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
+        yield assertTrue(result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty))
       },
       test("a read at an instant before a row's expiry carries the row, whatever the clock says") {
         for
@@ -694,6 +735,530 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         yield assertTrue(
           early.exists(_.revocations.map(_.key).toSet == Set(revocationJti.key, revocationSub.key)),
           late.exists(_.revocations.isEmpty),
+        )
+      },
+    )
+
+  /** A browser session travels with its user (versolauth/versola#1051): the sessions that are usable and the devices that are remembered are
+    * read, written for the user of the document and no other, replaced on a redelivery, purged on a discard, and tombstoned by the completion. */
+  private val window = Duration.fromSeconds(3600)
+  private val heirUserOne = UUID.fromString("0198e5a0-0000-7000-8000-000000000011")
+  private val heirUserTwo = UUID.fromString("0198e5a0-0000-7000-8000-000000000012")
+  private val heirUserOld = UUID.fromString("0198e5a0-0000-7000-8000-000000000013")
+
+  /** What a cell that is retired hands over, and what its heir stores (versolauth/versola#557): the tombstones of tokens, sessions and moved users,
+    * walked in a stable order after a cursor, and taken in idempotently without ever standing in for a row that is here. */
+  private def tombstoneCases(env: Env) =
+    def walk(from: Option[TombstoneCursor], limit: Int, at: Instant): Task[List[TombstoneRows]] =
+      env.departures.tombstonesAfter(from, limit, at, at.minus(window), window).flatMap: batch =>
+        batch.next match
+          case Some(next) => walk(Some(next), limit, at).map(batch :: _)
+          case None => ZIO.succeed(List(batch))
+
+    def seedTombstones: Task[Unit] =
+      for
+        _ <- ZIO.foreachDiscard(List(3, 1, 2))(n => env.fixtures.tombstone(tokenId(n), "kz-3", "app", now.plusSeconds(100 + n)))
+        _ <- env.fixtures.tombstone(tokenId(9), "kz-3", "app", now.minusSeconds(1))
+        _ <- ZIO.foreachDiscard(List(12, 11))(n => env.fixtures.sessionTombstone(tokenId(n), s"v1.kz-1.sid-$n", "kz-3", now.plusSeconds(200 + n)))
+        _ <- env.fixtures.sessionTombstone(tokenId(19), "v1.kz-1.sid-19", "kz-3", now)
+        _ <- env.fixtures.movedUser(heirUserTwo, "kz-3", now.minusSeconds(600))
+        _ <- env.fixtures.movedUser(heirUserOne, "kz-4", now.minusSeconds(300))
+        // moved longer ago than an access token lives: nothing asks for this user by a token any more
+        _ <- env.fixtures.movedUser(heirUserOld, "kz-3", now.minusSeconds(7200))
+      yield ()
+
+    suite("tombstones handed to an heir")(
+      test("a session that moved is found by its public id while it can be used, and by no other") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.sessionTombstone(tokenId(11), "v1.kz-1.sid-11", "kz-2", now.plusSeconds(60))
+          found <- env.departures.findSessionByPublicId(PublicSessionId("v1.kz-1.sid-11"))
+          other <- env.departures.findSessionByPublicId(PublicSessionId("v1.kz-1.sid-12"))
+          _ <- TestClock.setTime(now.plusSeconds(61))
+          late <- env.departures.findSessionByPublicId(PublicSessionId("v1.kz-1.sid-11"))
+        yield assertTrue(found.contains("kz-2"), other.isEmpty, late.isEmpty)
+      },
+      test("the walk gives every unexpired tombstone once, tokens then sessions then users, each by its key, in batches of the size asked for") {
+        for
+          _ <- seedTombstones
+          batches <- walk(None, 2, now)
+          whole <- walk(None, 100, now)
+        yield assertTrue(
+          // 3 tokens, 2 sessions, 2 users in the window: seven rows in batches of two
+          batches.map(_.size) == List(2, 2, 2, 1),
+          batches.last.next.isEmpty,
+          batches.init.forall(_.next.isDefined),
+          batches.flatMap(_.tokens).map(_.id) == List(tokenId(1), tokenId(2), tokenId(3)),
+          batches.flatMap(_.sessions).map(_.publicId) == List("v1.kz-1.sid-11", "v1.kz-1.sid-12"),
+          batches.flatMap(_.users).map(_.userId) == List(heirUserOne, heirUserTwo),
+          // the same rows whatever the size of the batch
+          whole.size == 1,
+          whole.head.tokens == batches.flatMap(_.tokens),
+          whole.head.sessions == batches.flatMap(_.sessions),
+          whole.head.users == batches.flatMap(_.users),
+          // a user's tombstone lasts as long as an access token issued before the move could, counted from the move
+          whole.head.users.map(row => row.userId -> row.expiresAt).toMap == Map(
+            heirUserOne -> now.minusSeconds(300).plus(window),
+            heirUserTwo -> now.minusSeconds(600).plus(window),
+          ),
+          whole.head.tokens.forall(row => row.clientId == "app" && row.toCell == "kz-3"),
+        )
+      },
+      test("a walk that stops and starts again from the cursor it was given loses and repeats nothing") {
+        for
+          _ <- seedTombstones
+          first <- env.departures.tombstonesAfter(None, 3, now, now.minus(window), window)
+          second <- env.departures.tombstonesAfter(first.next, 3, now, now.minus(window), window)
+          again <- env.departures.tombstonesAfter(first.next, 3, now, now.minus(window), window)
+          third <- env.departures.tombstonesAfter(second.next, 3, now, now.minus(window), window)
+        yield assertTrue(
+          first.next.exists(_.kind == TombstoneKind.Token),
+          second == again,
+          first.size == 3,
+          second.size == 3,
+          third.size == 1,
+          third.next.isEmpty,
+        )
+      },
+      test("a cell with no tombstones has an empty, last batch") {
+        for batch <- env.departures.tombstonesAfter(None, 10, now, now.minus(window), window)
+        yield assertTrue(batch.size == 0, batch.next.isEmpty)
+      },
+      test("the cursor of a kind is read from the start of the next: after the last token the walk goes on with the sessions") {
+        for
+          _ <- seedTombstones
+          batch <- env.departures.tombstonesAfter(
+            Some(TombstoneCursor(TombstoneKind.Token, Base64.urlEncode(tokenId(3).toArray))),
+            10,
+            now,
+            now.minus(window),
+            window,
+          )
+          fromUsers <-
+            env.departures.tombstonesAfter(Some(TombstoneCursor(TombstoneKind.User, heirUserOne.toString)), 10, now, now.minus(window), window)
+        yield assertTrue(
+          batch.tokens.isEmpty,
+          batch.sessions.size == 2,
+          batch.users.size == 2,
+          fromUsers.users.map(_.userId) == List(heirUserTwo),
+          fromUsers.sessions.isEmpty,
+        )
+      },
+      test("what is imported answers as the cell it came from did, and importing a batch again changes nothing") {
+        val rows = TombstoneRows(
+          tokens = List(Tombstone.Token(tokenId(1), "kz-3", "app", now.plusSeconds(100), now)),
+          sessions = List(Tombstone.Session(tokenId(11), "v1.kz-1.sid-11", "kz-3", now.plusSeconds(100), now)),
+          users = List(Tombstone.User(heirUserOne, "kz-3", now.plusSeconds(100))),
+          next = None,
+        )
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.importTombstones(rows, now)
+          once <- env.fixtures.tombstoneClients.zip(env.fixtures.sessionTombstoneNames.zip(env.fixtures.departedUsers))
+          _ <- env.departures.importTombstones(rows, now)
+          twice <- env.fixtures.tombstoneClients.zip(env.fixtures.sessionTombstoneNames.zip(env.fixtures.departedUsers))
+          token <- env.departures.findToken(mac(1), appClient)
+          otherClient <- env.departures.findToken(mac(1), otherClient)
+          session <- env.departures.findSession(mac(11))
+          bySid <- env.departures.findSessionByPublicId(PublicSessionId("v1.kz-1.sid-11"))
+          away <- env.departures.findAway(UserId(heirUserOne))
+        yield assertTrue(
+          once == twice,
+          once._1.size == 1,
+          once._2._1.size == 1,
+          once._2._2.size == 1,
+          token.contains("kz-3"),
+          otherClient.isEmpty,
+          session.contains("kz-3"),
+          bySid.contains("kz-3"),
+          away.contains((DepartureState.Moved, "kz-3")),
+        )
+      },
+      test("an imported tombstone replaces the one that is stored under the same key") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.tombstone(tokenId(1), "kz-3", "app", now.plusSeconds(100))
+          _ <- env.departures.importTombstones(
+            TombstoneRows(List(Tombstone.Token(tokenId(1), "kz-4", "app", now.plusSeconds(500), now)), Nil, Nil, None),
+            now,
+          )
+          stored <- env.fixtures.tombstones
+        yield assertTrue(stored == List((tokenId(1), "kz-4", now.plusSeconds(500))))
+      },
+      test("an imported tombstone replaces a stored one only when the move it tells of is later, and a batch delivered again changes nothing") {
+        val earlier = now.minusSeconds(100)
+        val later = now.minusSeconds(10)
+        def token(to: String, movedAt: Instant) =
+          TombstoneRows(List(Tombstone.Token(tokenId(1), to, "app", now.plusSeconds(100), movedAt)), Nil, Nil, None)
+        def session(to: String, movedAt: Instant) =
+          TombstoneRows(Nil, List(Tombstone.Session(tokenId(11), "v1.kz-1.sid-11", to, now.plusSeconds(100), movedAt)), Nil, None)
+        def whereTo = env.departures.findToken(mac(1), appClient).zip(env.departures.findSession(mac(11)))
+        for
+          _ <- TestClock.setTime(now)
+          // this cell's own word: the token and the session went on from here to kz-5 at `later`
+          _ <- env.fixtures.tombstoneMovedAt(tokenId(1), "kz-5", "app", now.plusSeconds(100), later)
+          _ <- env.fixtures.sessionTombstoneMovedAt(tokenId(11), "v1.kz-1.sid-11", "kz-5", now.plusSeconds(100), later)
+          // a retired cell hands over what it knew of them, from before: the stale word does not replace the own one
+          _ <- env.departures.importTombstones(token("kz-3", earlier), now)
+          _ <- env.departures.importTombstones(session("kz-3", earlier), now)
+          stale <- whereTo
+          staleMoments <- env.fixtures.tombstoneMoments.zip(env.fixtures.sessionTombstoneMoments)
+          // one of a later move is the better knowledge
+          _ <- env.departures.importTombstones(token("kz-6", now), now)
+          _ <- env.departures.importTombstones(session("kz-6", now), now)
+          newer <- whereTo
+          // redelivery of that batch, and of the stale one, changes nothing
+          _ <- env.departures.importTombstones(token("kz-6", now), now)
+          _ <- env.departures.importTombstones(session("kz-6", now), now)
+          _ <- env.departures.importTombstones(token("kz-3", earlier), now)
+          _ <- env.departures.importTombstones(session("kz-3", earlier), now)
+          again <- whereTo
+          moments <- env.fixtures.tombstoneMoments.zip(env.fixtures.sessionTombstoneMoments)
+        yield assertTrue(
+          stale == (Some("kz-5"), Some("kz-5")),
+          staleMoments == (Map(tokenId(1) -> later), Map(tokenId(11) -> later)),
+          newer == (Some("kz-6"), Some("kz-6")),
+          again == newer,
+          moments == (Map(tokenId(1) -> now), Map(tokenId(11) -> now)),
+        )
+      },
+      test("a token tombstone written at the completion of a move says when it left, and one that is carried on is walked with that time") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          _ <- TestClock.adjust(5.seconds)
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
+          at <- Clock.instant
+          moments <- env.fixtures.tombstoneMoments.zip(env.fixtures.sessionTombstoneMoments)
+          batch <- env.departures.tombstonesAfter(None, 100, at, at.minus(window), window)
+        yield assertTrue(
+          at == now.plusSeconds(5),
+          moments._1.nonEmpty,
+          moments._2.nonEmpty,
+          moments._1.values.forall(_ == at),
+          moments._2.values.forall(_ == at),
+          batch.tokens.forall(_.movedAt == at),
+          batch.sessions.forall(_.movedAt == at),
+        )
+      },
+      test("an import that comes after the arrival of the user stores nothing for them, and the arrival after an import removes the row") {
+        val rows = TombstoneRows(Nil, Nil, List(Tombstone.User(userOne, "kz-3", now.plusSeconds(3600))), None)
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(liveOne, "kz-2", now)
+          _ <- env.departures.importTombstones(rows, now)
+          afterArrival <- env.fixtures.departedUsers
+          away <- env.departures.findAway(UserId(userOne))
+        yield assertTrue(written == Written.Inserted, afterArrival.isEmpty, away.isEmpty)
+      },
+      test(
+        "the walk hands on the users a cell took over as well as the ones it moved out itself, its own departure winning, each with its own expiry",
+      ) {
+        val imported = now.plusSeconds(900)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.movedUser(heirUserOne, "kz-4", now.minusSeconds(300))
+          _ <- env.departures.importTombstones(
+            TombstoneRows(
+              Nil,
+              Nil,
+              List(Tombstone.User(heirUserTwo, "kz-3", imported), Tombstone.User(userTwo, "kz-9", imported)),
+              None,
+            ),
+            now,
+          )
+          // a duplicate: the user is both in `user_departures` and in `departed_users` (it moved out of here after a tombstone was stored)
+          _ <- env.fixtures.departedUsersInsert(heirUserOne, "kz-8", imported)
+          _ <- env.fixtures.departedUsersInsert(heirUserOld, "kz-7", now.minusSeconds(1))
+          whole <- walk(None, 100, now)
+          small <- walk(None, 1, now)
+        yield assertTrue(
+          whole.flatMap(_.users).map(row => row.userId -> (row.toCell, row.expiresAt)).toMap == Map(
+            heirUserOne -> ("kz-4", now.minusSeconds(300).plus(window)),
+            heirUserTwo -> ("kz-3", imported),
+            userTwo -> ("kz-9", imported),
+          ),
+          whole.flatMap(_.users).size == 3,
+          // stable and complete however small the batch
+          small.flatMap(_.users) == whole.flatMap(_.users),
+          small.flatMap(_.users).map(_.userId) == List(userTwo, heirUserOne, heirUserTwo),
+        )
+      },
+      test("an imported tombstone is never stored for what this cell holds a live row of: a token, a session, a user, a departure of its own") {
+        val rows = TombstoneRows(
+          tokens = List(
+            Tombstone.Token(documentOne.refreshTokens.head.id, "kz-3", "app", tokenExpiry, now),
+            Tombstone.Token(tokenId(77), "kz-3", "app", tokenExpiry, now),
+          ),
+          sessions = List(
+            Tombstone.Session(sessionOne.id, sessionOne.publicId, "kz-3", tokenExpiry, now),
+            Tombstone.Session(tokenId(78), "v1.kz-1.sid-78", "kz-3", tokenExpiry, now),
+          ),
+          users = List(
+            Tombstone.User(userOne, "kz-3", tokenExpiry),
+            Tombstone.User(userTwo, "kz-3", tokenExpiry),
+            Tombstone.User(heirUserOne, "kz-3", tokenExpiry),
+          ),
+          next = None,
+        )
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          // a user who lived here and moved on has a departure of their own, which is the better knowledge
+          _ <- env.fixtures.movedUser(userTwo, "kz-5", now)
+          _ <- env.departures.importTombstones(rows, now)
+          tokens <- env.fixtures.tombstones
+          sessions <- env.fixtures.sessionTombstones
+          users <- env.fixtures.departedUsers
+          away <- env.departures.findAway(UserId(userOne))
+          awayTwo <- env.departures.findAway(UserId(userTwo))
+        yield assertTrue(
+          tokens.map(_._1) == List(tokenId(77)),
+          sessions.map(_._1) == List(tokenId(78)),
+          users.map(_._1) == List(heirUserOne),
+          // the live user is served here, and the one who moved on is where their own departure says
+          away.isEmpty,
+          awayTwo.contains((DepartureState.Moved, "kz-5")),
+        )
+      },
+      test("an imported tombstone that has expired is not stored, and one that expires is removed by the cleanup") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.importTombstones(
+            TombstoneRows(
+              tokens =
+                List(Tombstone.Token(tokenId(1), "kz-3", "app", now, now), Tombstone.Token(tokenId(2), "kz-3", "app", now.plusSeconds(10), now)),
+              sessions = List(Tombstone.Session(tokenId(11), "v1.kz-1.sid-11", "kz-3", now.minusSeconds(1), now)),
+              users = List(Tombstone.User(heirUserOne, "kz-3", now.plusSeconds(10)), Tombstone.User(heirUserTwo, "kz-3", now.minusSeconds(1))),
+              next = None,
+            ),
+            now,
+          )
+          stored <- env.fixtures.tombstones
+          sessions <- env.fixtures.sessionTombstones
+          users <- env.fixtures.departedUsers
+          _ <- TestClock.setTime(now.plusSeconds(11))
+          removed <- env.departures.removeExpiredTombstones
+          left <- env.fixtures.departedUsers
+        yield assertTrue(stored.map(_._1) == List(tokenId(2)), sessions.isEmpty, users.map(_._1) == List(heirUserOne), removed == 2, left.isEmpty)
+      },
+      test("a tombstone of a user is not answered past its expiry") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.importTombstones(TombstoneRows(Nil, Nil, List(Tombstone.User(heirUserOne, "kz-3", now.plusSeconds(10))), None), now)
+          during <- env.departures.findAway(UserId(heirUserOne))
+          _ <- TestClock.setTime(now.plusSeconds(11))
+          after <- env.departures.findAway(UserId(heirUserOne))
+        yield assertTrue(during.contains((DepartureState.Moved, "kz-3")), after.isEmpty)
+      },
+      test("the user whose tombstone was imported arrives here: their tombstone is forgotten and they are served") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.importTombstones(TombstoneRows(Nil, Nil, List(Tombstone.User(userOne, "kz-3", now.plusSeconds(3600))), None), now)
+          before <- env.departures.findAway(UserId(userOne))
+          written <- env.moves.write(liveOne, "kz-2", now)
+          after <- env.departures.findAway(UserId(userOne))
+          left <- env.fixtures.departedUsers
+        yield assertTrue(before.contains((DepartureState.Moved, "kz-3")), written == Written.Inserted, after.isEmpty, left.isEmpty)
+      },
+      test("the departures of a user are answered before anything imported: a leaving user is leaving, a moved one is moved") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          _ <- env.fixtures.movedUser(userTwo, "kz-4", now)
+          leaving <- env.departures.findAway(UserId(userOne))
+          moved <- env.departures.findAway(UserId(userTwo))
+          nobody <- env.departures.findAway(UserId(heirUserTwo))
+        yield assertTrue(leaving.contains((DepartureState.Leaving, "kz-2")), moved.contains((DepartureState.Moved, "kz-4")), nobody.isEmpty)
+      },
+      test("the summary counts the sessions that moved and the users moved recently, and the latest expiry is of both kinds") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- seedTombstones
+          summary <- env.departures.summary(now.minus(window))
+        yield assertTrue(
+          summary.tokens == 3,
+          summary.sessions == 2,
+          summary.recentUsers == 2,
+          summary.moved == 3,
+          summary.tokensUntil.contains(now.plusSeconds(212)),
+        )
+      },
+    )
+
+  private def sessionCases(env: Env) =
+    def id(session: Session) = MAC(session.id.toArray)
+    suite("browser sessions and remembered devices")(
+      test("the document carries the sessions usable by both expiries and the devices still remembered, every column as stored") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          document <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          document.sessions.sortBy(_.publicId) == List(sessionOne, sessionTwo),
+          document.userAgents.sortBy(_.id.toString) == List(agentOne, agentTwo),
+          // the session that ended (expired in place), the one whose idle window ran out and the device that is forgotten are not
+          !document.sessions.exists(session => session.publicId == sessionEnded.publicId || session.publicId == sessionIdleOut.publicId),
+          !document.userAgents.exists(_.id == agentExpired.id),
+        )
+      },
+      test("a session is judged by both expiries at the instant the read is given, and a device by its own") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          idle <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(1801)).someOrFail("no document")
+          absolute <- env.moves.read(UserId(userOne), moveOne, tokenExpiry).someOrFail("no document")
+        yield assertTrue(
+          idle.sessions.map(_.publicId) == List(sessionOne.publicId),
+          idle.userAgents.map(_.id) == List(agentOne.id, agentTwo.id),
+          absolute.sessions.isEmpty,
+          absolute.userAgents.isEmpty,
+        )
+      },
+      test("another user's sessions and devices are not in the document") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.fixtures.seed(documentTwo)
+          one <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+          two <- readNow(env, UserId(userTwo), moveOne).someOrFail("no document")
+        yield assertTrue(
+          !one.sessions.exists(session => documentTwo.sessions.exists(_.publicId == session.publicId)),
+          !one.userAgents.exists(agent => agent.id == agentOfTwo.id),
+          two.sessions == documentTwo.sessions,
+          two.userAgents == List(agentOfTwo),
+        )
+      },
+      test("the arrival writes the sessions and devices for the user of the document, as they were: ids, auth_time, amr, clients and both expiries") {
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(liveOne, "kz-2", now)
+          document <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          written == Written.Inserted,
+          document.sessions.sortBy(_.publicId) == List(sessionOne, sessionTwo),
+          document.userAgents.sortBy(_.id.toString) == List(agentOne, agentTwo),
+        )
+      },
+      test("a session that ran out while it travelled, by either expiry, and a device that was forgotten are not written") {
+        val travelling = liveOne.copy(
+          sessions = List(sessionOne.copy(expiresAt = now.plusSeconds(10)), sessionTwo),
+          userAgents = List(agentOne.copy(expiresAt = now.plusSeconds(10)), agentTwo),
+        )
+        for
+          _ <- TestClock.setTime(now.plusSeconds(1800))
+          at = now.plusSeconds(1800)
+          written <- env.moves.write(travelling, "kz-2", at)
+          document <- env.moves.read(UserId(userOne), moveOne, at).someOrFail("no document")
+          // the second still has its absolute expiry, but its idle window ended at `at` exactly: both expiries must be ahead
+          all <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+        yield assertTrue(written == Written.Inserted, document.sessions.isEmpty, all.sessions.isEmpty, all.userAgents.map(_.id) == List(agentTwo.id))
+      },
+      test("a session another user holds here is not overwritten and not taken: nothing of the document is written") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentTwo.copy(sessions = List(sessionOne)))
+          written <- env.moves.write(liveOne, "kz-2", now)
+          rows <- env.fixtures.rowsOf(userOne)
+          theirs <- readNow(env, UserId(userTwo), moveOne).someOrFail("no document")
+        yield assertTrue(written == Written.Taken, rows == 0, theirs.sessions == List(sessionOne))
+      },
+      test("a device another user's row holds the id of here is left as that row is, and the rest of the document is written") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentTwo.copy(userAgents = List(agentOne.copy(os = Some("Linux")))))
+          written <- env.moves.write(liveOne, "kz-2", now)
+          mine <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+          theirs <- readNow(env, UserId(userTwo), moveOne).someOrFail("no document")
+        yield assertTrue(
+          written == Written.Inserted,
+          mine.userAgents.map(_.id) == List(agentTwo.id),
+          mine.sessions.size == 2,
+          theirs.userAgents.map(_.os) == List(Some("Linux")),
+        )
+      },
+      test("a redelivery replaces the sessions and devices with the document's: one that ended at the source is gone, one that began is there") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(liveOne, "kz-2", now)
+          again <- env.moves.write(
+            liveOne.copy(sessions = List(sessionTwo, sessionUnknownClient), userAgents = List(agentOne)),
+            "kz-2",
+            now,
+          )
+          document <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          again == Written.Replaced,
+          document.sessions.map(_.publicId).sorted == List(sessionTwo.publicId, sessionUnknownClient.publicId).sorted,
+          document.userAgents.map(_.id) == List(agentOne.id),
+        )
+      },
+      test("a discard of the arrival deletes the carried sessions and devices with the rest, and not another user's") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentTwo)
+          _ <- env.moves.write(liveOne, "kz-2", now)
+          before <- env.fixtures.rowsOf(userOne)
+          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          one <- env.fixtures.rowsOf(userOne)
+          two <- readNow(env, UserId(userTwo), moveOne).someOrFail("no document")
+        yield assertTrue(before > 0, one == 0, two.sessions == documentTwo.sessions, two.userAgents == documentTwo.userAgents)
+      },
+      test("a user who comes back is no longer answered `moved` for the sessions that arrive with them") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.sessionTombstone(sessionOne.id, sessionOne.publicId, "kz-2", tokenExpiry)
+          _ <- env.fixtures.sessionTombstone(tokenId(99), "sid-99", "kz-2", tokenExpiry)
+          before <- env.departures.findSession(id(sessionOne))
+          _ <- env.moves.write(liveOne, "kz-2", now)
+          after <- env.departures.findSession(id(sessionOne))
+          other <- env.departures.findSession(mac(99))
+        yield assertTrue(before.contains("kz-2"), after.isEmpty, other.contains("kz-2"))
+      },
+      test("the completion leaves a tombstone for each session that travels, until its absolute expiry, and none for one that did not") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          result <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
+          rows <- env.fixtures.rowsOf(userOne)
+          tombstones <- env.fixtures.sessionTombstones
+          moved <- env.departures.findSession(id(sessionOne))
+          ended <- env.departures.findSession(id(sessionEnded))
+          idleOut <- env.departures.findSession(id(sessionIdleOut))
+        yield assertTrue(
+          result == Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty),
+          // nothing of the user is left: the sessions and the devices go with the rest
+          rows == 0,
+          tombstones.map(_._1).toSet == Set(sessionOne.id, sessionTwo.id),
+          tombstones.forall(_._2 == "kz-2"),
+          tombstones.map(_._3).toSet == Set(tokenExpiry),
+          moved.contains("kz-2"),
+          ended.isEmpty,
+          idleOut.isEmpty,
+        )
+      },
+      test(
+        "the sessions closest to expiry are left out when the document is over the cap with no refresh token, and only what travels is tombstoned",
+      ) {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          capped = MoveShape.shape(liveOne, knowsAll, capSessions).get
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(capped.document), now, knowsAll, capSessions)
+          tombstones <- env.fixtures.sessionTombstones
+        yield assertTrue(
+          capped.document.sessions.map(_.publicId) == List(sessionOne.publicId),
+          result == Completed.Moved(
+            toCell = "kz-2",
+            tokens = 0,
+            sessions = 1,
+            changed = false,
+            leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2, MoveShape.LeftOut.SessionOverCap -> 1),
+          ),
+          tombstones.map(_._1) == List(sessionOne.id),
         )
       },
     )
@@ -738,10 +1303,7 @@ object UserMoveRepositorySpec:
     /** The rows of the document, exactly as it says, expired tokens included. */
     def seed(document: UserMoveDocument): Task[Unit]
 
-    /** A browser session of the user: one of the rows a move ends. */
-    def addSession(userId: UUID): Task[Unit]
-
-    /** How many rows the user has in every table of theirs, a session's included. */
+    /** How many rows the user has in every table of theirs, a session's and a remembered device's included. */
     def rowsOf(userId: UUID): Task[Int]
 
     /** How many revocations are recorded. */
@@ -758,7 +1320,38 @@ object UserMoveRepositorySpec:
     /** The tombstones as `(id, cell, client)`. */
     def tombstoneClients: Task[List[(Chunk[Byte], String, String)]]
 
-    def tombstone(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant): Task[Unit]
+    /** A tombstone of a token that left this cell at `movedAt`. */
+    def tombstoneMovedAt(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant, movedAt: Instant): Task[Unit]
+
+    /** One whose time of leaving does not matter to the case. */
+    def tombstone(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant): Task[Unit] =
+      tombstoneMovedAt(id, toCell, clientId, expiresAt, Instant.EPOCH)
+
+    /** When each token tombstone says the token left. */
+    def tombstoneMoments: Task[Map[Chunk[Byte], Instant]]
+
+    /** When each session tombstone says the session left. */
+    def sessionTombstoneMoments: Task[Map[Chunk[Byte], Instant]]
+
+    /** The tombstones of sessions that moved, as `(id, cell, expiry)`. */
+    def sessionTombstones: Task[List[(Chunk[Byte], String, Instant)]]
+
+    def sessionTombstoneMovedAt(id: Chunk[Byte], publicId: String, toCell: String, expiresAt: Instant, movedAt: Instant): Task[Unit]
+
+    def sessionTombstone(id: Chunk[Byte], publicId: String, toCell: String, expiresAt: Instant): Task[Unit] =
+      sessionTombstoneMovedAt(id, publicId, toCell, expiresAt, Instant.EPOCH)
+
+    /** A user who moved out of this cell at `at`, as a completed departure leaves them: the `user_departures` row, with nothing of the user. */
+    def movedUser(userId: UUID, toCell: String, at: Instant): Task[Unit]
+
+    /** The tombstones a retired cell handed over for users, as `(user, cell, expiry)`. */
+    def departedUsers: Task[List[(UUID, String, Instant)]]
+
+    /** A `departed_users` row as it is stored, with no check of what else the cell holds of the user. */
+    def departedUsersInsert(userId: UUID, toCell: String, expiresAt: Instant): Task[Unit]
+
+    /** The tombstones of sessions as `(id, public id, cell)`. */
+    def sessionTombstoneNames: Task[List[(Chunk[Byte], String, String)]]
 
     /** The arrival of the user as stored: the move, the cell it came from and its state. */
     def arrival(userId: UUID): Task[Option[(UUID, String, String)]]
@@ -783,12 +1376,15 @@ object UserMoveRepositorySpec:
   def liveOf(document: UserMoveDocument): UserMoveDocument =
     document.copy(
       refreshTokens = document.refreshTokens.filter(_.expiresAt.isAfter(now)),
+      sessions = document.sessions.filter(session => session.expiresAt.isAfter(now) && session.idleExpiresAt.forall(_.isAfter(now))),
+      userAgents = document.userAgents.filter(_.expiresAt.isAfter(now)),
       revocations = document.revocations.filter(_.expiresAt.isAfter(now)),
     )
 
-  /** [[documentOne]] with a role of a tenant, a consent and a refresh token of a client this cell does not know. */
+  /** [[documentOne]] with a role of a tenant, a consent, a refresh token and a session of a client this cell does not know. */
   def documentUnusable: UserMoveDocument =
     documentOne.copy(
+      sessions = documentOne.sessions :+ sessionUnknownClient,
       roles = documentOne.roles :+ Role("deleted-tenant", "admin"),
       consents = documentOne.consents :+ Consent(clientId = "deleted-app", scope = List("openid"), grantedAt = now, expiresAt = None),
       refreshTokens = documentOne.refreshTokens :+
@@ -808,12 +1404,12 @@ object UserMoveRepositorySpec:
       liveOf(documentTwoFamilies).copy(refreshTokens = liveOf(documentTwoFamilies).refreshTokens.filter(_.familyId == "family-c")),
     ).length
 
+  /** A cap the live rows of [[documentOne]] are over, with no refresh token, and the session of the later expiry alone fits under. */
+  def capSessions: Int =
+    UserMoveDocument.encode(liveOne.copy(refreshTokens = Nil, sessions = List(sessionOne))).length
+
   def digestOf(document: UserMoveDocument): String = UserMoveDocument.digest(document)
-  def liveOne: UserMoveDocument =
-    documentOne.copy(
-      refreshTokens = documentOne.refreshTokens.filter(_.id != expiredToken.id),
-      revocations = documentOne.revocations.filter(_ != revocationExpired),
-    )
+  def liveOne: UserMoveDocument = liveOf(documentOne)
 
   val userOne: UUID = UUID.fromString("0198e5a0-0000-7000-8000-000000000001")
   val userTwo: UUID = UUID.fromString("0198e5a0-0000-7000-8000-000000000002")
@@ -872,6 +1468,60 @@ object UserMoveRepositorySpec:
     Revocation(key = "sid:kz-1.old-session", expiresAt = now.minusSeconds(5), issuedBefore = None, cause = "logout", tenantId = None)
 
   val expiredToken: RefreshToken = token(3, "family-b", userOne, now.minusSeconds(86400), rotated = false, cnf = None)
+
+  val agentOne: UserAgent = UserAgent(
+    id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000c1"),
+    platform = Some("Web"),
+    os = Some("macOS"),
+    browser = Some("Safari"),
+    version = Some("17"),
+    raw = Some("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"),
+    createdAt = now.minusSeconds(90000),
+    expiresAt = tokenExpiry,
+  )
+
+  /** A device remembered with nothing parsed of it. */
+  val agentTwo: UserAgent =
+    UserAgent(
+      id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000c2"),
+      platform = None,
+      os = None,
+      browser = None,
+      version = None,
+      raw = None,
+      createdAt = now.minusSeconds(500),
+      expiresAt = now.plusSeconds(86400),
+    )
+
+  /** A device that is not remembered any more. */
+  val agentExpired: UserAgent = agentOne.copy(id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000c3"), expiresAt = now.minusSeconds(5))
+
+  private def session(n: Int, agent: UserAgent, clients: List[String], expiresAt: Instant, idleExpiresAt: Option[Instant]): Session =
+    Session(
+      id = bytes(n, 32),
+      publicId = s"v1.kz-1.session-$n",
+      clients = clients.map(SessionClient(_, now.minusSeconds(900))),
+      userAgentId = agent.id,
+      createdAt = now.minusSeconds(1000),
+      amr = Json.Obj("password" -> Json.Obj("at" -> Json.Str("2026-05-31T23:00:00Z"), "methods" -> Json.Arr(Json.Str("pwd")))),
+      expiresAt = expiresAt,
+      idleExpiresAt = idleExpiresAt,
+    )
+
+  /** A session with no idle window. */
+  val sessionOne: Session = session(61, agentOne, List("app"), tokenExpiry, None)
+
+  /** A session that is idle in half an hour: the nearer of its two expiries is the idle one. */
+  val sessionTwo: Session = session(62, agentTwo, List("app"), tokenExpiry, Some(now.plusSeconds(1800)))
+
+  /** A session that ended: a logout and a force-logout set the expiry to the instant they happened. */
+  val sessionEnded: Session = session(63, agentOne, List("app"), now.minusSeconds(5), None)
+
+  /** A session whose idle window ran out. */
+  val sessionIdleOut: Session = session(64, agentOne, List("app"), tokenExpiry, Some(now.minusSeconds(5)))
+
+  /** A session a client this cell does not know joined. */
+  val sessionUnknownClient: Session = session(65, agentOne, List("app", "deleted-app"), tokenExpiry, None)
 
   /** A user with every kind of row, in every shape a column takes: two passwords, one of them temporary, two passkeys, one with
     * every optional column and one with none, roles in two tenants, a consent, and three refresh tokens: one rotated away, one
@@ -935,8 +1585,12 @@ object UserMoveRepositorySpec:
         token(2, "family-a", userOne, tokenExpiry, rotated = false, cnf = Some(Json.Obj("jkt" -> Json.Str("thumbprint")))),
         expiredToken,
       ),
+      sessions = List(sessionOne, sessionTwo, sessionEnded, sessionIdleOut),
+      userAgents = List(agentOne, agentTwo, agentExpired),
       revocations = List(revocationJti, revocationSub, revocationExpired),
     )
+
+  val agentOfTwo: UserAgent = agentOne.copy(id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000d1"))
 
   /** Another user, who shares nothing with the first; has a passkey and a token of her own. */
   val documentTwo: UserMoveDocument =
@@ -958,6 +1612,8 @@ object UserMoveRepositorySpec:
       roles = List(Role("tenant-a", "viewer")),
       consents = Nil,
       refreshTokens = List(token(5, "family-c", userTwo, tokenExpiry, rotated = false, cnf = None)),
+      sessions = List(session(71, agentOfTwo, List("app"), tokenExpiry, None)),
+      userAgents = List(agentOfTwo),
       revocations = List(
         Revocation(key = "fam:family-c", expiresAt = now.plusSeconds(900), issuedBefore = None, cause = "refresh_reuse", tenantId = Some("tenant-b")),
       ),

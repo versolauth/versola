@@ -35,11 +35,19 @@ final case class EdgeCell(
 )
 
 /** The cells of the deployment and the region this edge is in. Empty for an installation that registered none: the edge
-  * then reaches the one `auth` its configuration names, as it always did. */
-final case class CellTopology(cells: Vector[EdgeCell], region: Option[String])
+  * then reaches the one `auth` its configuration names, as it always did.
+  *
+  * @param retired the cells that were deleted, each with the cell that answers for it now (versolauth/versola#557): central keeps the table
+  *                free of chains, so the edge takes one step, and an heir that is not itself a cell of `cells` is not known
+  */
+final case class CellTopology(cells: Vector[EdgeCell], region: Option[String], retired: Map[String, String]):
+  /** The cell an id names: the cell itself, or when it was deleted its heir, which is where what names it (a cookie, a token, a `421 moved`) is
+    * sent. One step, never more; an id that no cell has and no deleted cell had is none. */
+  def resolve(id: String): Option[EdgeCell] =
+    cells.find(_.id == id).orElse(retired.get(id).flatMap(heir => cells.find(_.id == heir)))
 
 object CellTopology:
-  val empty: CellTopology = CellTopology(Vector.empty, None)
+  val empty: CellTopology = CellTopology(Vector.empty, None, Map.empty)
 
 /** Where a call goes, as far as the edge can tell before it is made. */
 enum CellRouting:
@@ -91,7 +99,7 @@ object CellRouting:
   private def named(topology: CellTopology, id: Option[String]): Either[CellRoutingError, Option[EdgeCell]] =
     id match
       case None => Right(None)
-      case Some(id) => topology.cells.find(_.id == id).map(Some(_)).toRight(CellRoutingError.Unknown(id))
+      case Some(id) => topology.resolve(id).map(Some(_)).toRight(CellRoutingError.Unknown(id))
 
   /** Another cell for a request that was placed at `failed` and was not served there: placed again as a new request,
     * the cell that failed left out. `None` when no other cell takes users, in which case the answer stays the one the
@@ -176,7 +184,7 @@ object CellsSyncClient:
         request = Request.get(CellsURL).addHeader(Header.Authorization.Bearer(token))
         body <- ZIO.scoped(centralSyncTokenService.syncRequest(httpClient, request).flatMap(_.bodyAs[CellsResponse]))
         cells <- ZIO.foreach(body.cells.toVector)(toCell)
-      yield CellTopology(cells, body.region)
+      yield CellTopology(cells, body.region, body.retired.map(row => row.id -> row.heir).toMap)
 
     private def toCell(cell: CellResponse): Task[EdgeCell] =
       for
@@ -223,7 +231,9 @@ object CellsSyncClient:
       weight: Int,
   ) derives JsonCodec
 
-  private case class CellsResponse(cells: List[CellResponse], region: Option[String]) derives JsonCodec
+  private case class RetiredResponse(id: String, heir: String) derives JsonCodec
+
+  private case class CellsResponse(cells: List[CellResponse], region: Option[String], retired: List[RetiredResponse]) derives JsonCodec
 
 /** The cells this edge could not reach lately and until when ([[CellHealth]]). Only cells that failed are in it, so it is as small as
   * the set of cells; one instance is the memory of one edge process. */

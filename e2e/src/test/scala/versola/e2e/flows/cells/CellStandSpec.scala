@@ -8,6 +8,7 @@ import zio.json.ast.Json
 import zio.test.*
 
 import java.net.URLEncoder
+import java.util.Base64
 
 /** Two cells behind one central and one edge (versolauth/versola#547, #604): what each cell issues names it, the
   * directory in central keeps one user for an address whichever cell is asked (#1041), and the staged edge, told the
@@ -94,7 +95,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
 
   private def segment(jwt: String, index: Int): Task[Json.Obj] =
     for
-      text <- ZIO.attempt(String(java.util.Base64.getUrlDecoder.decode(jwt.split('.')(index)), "UTF-8"))
+      text <- ZIO.attempt(String(Base64.getUrlDecoder.decode(jwt.split('.')(index)), "UTF-8"))
       json <- ZIO.fromEither(text.fromJson[Json.Obj]).mapError(RuntimeException(_))
     yield json
 
@@ -179,7 +180,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       (authorize, submitted) <- submitCode(cell, setup, email)
       code <- submitted.assertRedirect
       // The code names the cell that issued it, which is the one that took the registration.
-      issuer = if code.startsWith(s"v1.${s.second.id}.") then s.second else s.first
+      issuer = List(cell, s.second, s.first).find(known => code.startsWith(s"v1.${known.id}.")).getOrElse(s.first)
       tokens <- issuer.auth.token(
         code,
         authorize.verifier,
@@ -200,11 +201,20 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
 
   /** The same for a user of `cell`. */
   private def loginUserOf(s: CellStand, cell: CellStand.Cell): ZIO[OAuthClient & CentralApi & CellStand & E2EConfig & Client, Throwable, LoginUser] =
+    loginUserOfCell(s, cell, [R, A] => (effect: ZIO[R, Throwable, A]) => effect)
+
+  /** The same, where `registering` makes `cell` the one cell that takes users for as long as the registration lasts (a cell that is not one of
+    * the stand's two, which [[CellStand.Doomed.takesUsers]] does for the third). */
+  private def loginUserOfCell(
+      s: CellStand,
+      cell: CellStand.Cell,
+      registering: [R, A] => ZIO[R, Throwable, A] => ZIO[R, Throwable, A],
+  ): ZIO[OAuthClient & CentralApi & CellStand & E2EConfig & Client, Throwable, LoginUser] =
     for
       auth <- ZIO.service[OAuthClient]
       central <- ZIO.service[CentralApi]
       setup <- s.nextRegistration
-      registered <- register(cell, setup, setup.email.get)
+      registered <- registering(register(cell, setup, setup.email.get))
       sub <- subject(registered.tokens.accessToken)
       userId <- ZIO.fromOption(sub).mapBoth(_ => RuntimeException("the token has no sub"), java.util.UUID.fromString)
       login <- CentralApi.login("cell")
@@ -258,6 +268,75 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       cookie = authorize.conversationCookie.get
       card <- front.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
     yield (authorize, cookie, card)
+
+  /** A browser's sign-in at `cell` with a login and a password: the session cookie it was given, and what the code it ended in issued. */
+  private case class BrowserSession(cookie: String, tokens: TokenResult.Success, idToken: String, claims: Json.Obj):
+    def sid: Option[String] = claims.str("sid")
+
+  private def browserSignIn(
+      cell: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      user: LoginUser,
+      scope: String = "openid",
+  ): Task[BrowserSession] =
+    for
+      authorize <- cell.auth.authorize(scope = scope, clientId = Some(client.clientId), redirectUri = Some(client.redirectUri))
+        .assertChallengeRedirect
+      conversation = authorize.conversationCookie.get
+      card <- cell.auth.getChallenge(conversation).assertStep(ConversationStep.Credential)
+      submitted <- cell.auth.submitLoginPassword(conversation, user.login, user.password, card.csrf)
+      code <- submitted.assertRedirect
+      cookie <- ZIO.fromOption(submitted.sessionCookie).orElseFail(RuntimeException(s"${cell.id} set no session cookie"))
+      tokens <- cell.auth.token(
+        code,
+        authorize.verifier,
+        clientId = Some(client.clientId),
+        clientSecret = Some(client.clientSecret),
+        redirectUri = Some(client.redirectUri),
+      ).success
+      idToken <- ZIO.fromOption(tokens.idToken).orElseFail(RuntimeException("the token response carries no id_token"))
+      claims <- segment(idToken, 1)
+    yield BrowserSession(cookie, tokens, idToken, claims)
+
+  /** `/authorize` with `prompt=none` and the browser's session cookie, as the browser sends it. */
+  private def silently(
+      at: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      cookie: String,
+      extraHeaders: List[(String, String)],
+  ): Task[AuthorizeResult] =
+    at.auth.authorizeRaw(
+      clientId = client.clientId,
+      redirectUri = client.redirectUri,
+      prompt = Some("none"),
+      sessionCookie = Some(cookie),
+      extraHeaders = extraHeaders,
+    )
+
+  /** The session cookie a response sets, when it sets one that is not the one dropping it. */
+  private def sessionCookieSet(response: Response): Option[String] =
+    response.headers.getAll(Header.SetCookie).collectFirst {
+      case h if h.value.name == "__Host-SSO_SESSION" && h.value.content.nonEmpty => h.value.content
+    }
+
+  /** The code of the redirect that answers a silent request, exchanged at `cell`. */
+  private def exchanged(cell: CellStand.Cell, client: CellStand.RegisteredClient, answer: AuthorizeResult): Task[TokenResult.Success] =
+    for
+      code <- answer.assertCodeRedirect
+      tokens <- cell.auth.token(
+        code,
+        answer.verifier,
+        clientId = Some(client.clientId),
+        clientSecret = Some(client.clientSecret),
+        redirectUri = Some(client.redirectUri),
+      ).success
+    yield tokens
+
+  private def codeOf(answer: AuthorizeResult): Option[String] =
+    URL.decode(answer.location).toOption.flatMap(_.queryParams.getAll("code").headOption)
+
+  private def errorOf(answer: AuthorizeResult): Option[String] =
+    URL.decode(answer.location).toOption.flatMap(_.queryParams.getAll("error").headOption)
 
   private def sentTo(cell: CellStand.Cell, result: SubmitResult): Boolean =
     result.response.status == Status.TemporaryRedirect && result.location.contains(s"/challenge/handoff?handoff=v1.${cell.id}.")
@@ -1042,6 +1121,239 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(sentTo(s.first, typedAtSecond))
           .label(s"cell 2 no longer holds the user and hands it on: ${typedAtSecond.response.status} ${typedAtSecond.location}") &&
         assertTrue(number(old, "tokens").exists(_ >= 1)).label(s"cell 2 reports the tokens it still answers moved for: ${old.toJson}")
+    },
+    // versolauth/versola#1051: a browser session travels with its user.
+    test(
+      "a browser session of a user moved to another cell goes on there: the same session, answered silently by the new cell through edge, with the old sid and a cookie of its own; a session ended before the move stays ended",
+    ) {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        front <- front
+        user <- loginUserOfSecond(s)
+        // The user signs in in a browser at cell 2, twice: two sessions, two cookies of cell 2. The second is ended there by a logout before the move.
+        live <- browserSignIn(s.second, s.loginClient, user)
+        ended <- browserSignIn(s.second, s.loginClient, user)
+        loggedOut <- s.second.auth.logoutWithSessionAndHint(ended.cookie, ended.idToken)
+        // Awaited: ending the session is in the answer's own transaction, so it is ended by now; the bound is for the front-channel page only.
+        refusedBefore <- silently(s.second, s.loginClient, ended.cookie, Nil)
+        servedBefore <- silently(s.second, s.loginClient, live.cookie, Nil)
+        record <- moved(central, user.userId.toString, s.first.id)
+        // The browser comes back through edge with the cookie of cell 2: the cell answers `moved`, and edge asks cell 1, which holds the session.
+        resumed <- silently(front, s.loginClient, live.cookie, Nil)
+        resumedTokens <- exchanged(s.first, s.loginClient, resumed)
+        resumedClaims <- ZIO.fromOption(resumedTokens.idToken).orElseFail(RuntimeException("no id_token")).flatMap(segment(_, 1))
+        homeCookie = sessionCookieSet(resumed.response)
+        // With the cookie of cell 1 the next request goes straight to cell 1.
+        next <- ZIO.fromOption(homeCookie).orElseFail(RuntimeException(s"cell 1 gave the browser no cookie: ${resumed.response.status}"))
+          .flatMap(cookie => silently(front, s.loginClient, cookie, Nil))
+        nextTokens <- exchanged(s.first, s.loginClient, next)
+        // A session ended at cell 2 before the move is not revived: not by the old cell, not by the new one, not through edge.
+        endedThroughEdge <- silently(front, s.loginClient, ended.cookie, Nil)
+        endedAtNew <- silently(s.first, s.loginClient, ended.cookie, Nil)
+        // Only a request that presents the session cookie is told where the user is, and only when an edge will follow it.
+        stranger <- silently(s.second, s.loginClient, s"v1.${s.second.id}.AAAA.BBBB", List("X-Versola-Follow-Moved" -> "1"))
+        noCookie <- s.second.auth.authorizeRaw(
+          clientId = s.loginClient.clientId,
+          redirectUri = s.loginClient.redirectUri,
+          prompt = Some("none"),
+          extraHeaders = List("X-Versola-Follow-Moved" -> "1"),
+        )
+        withoutEdge <- s.second.auth.authorizeRaw(
+          clientId = s.loginClient.clientId,
+          redirectUri = s.loginClient.redirectUri,
+          sessionCookie = Some(live.cookie),
+        )
+        followed <- silently(s.second, s.loginClient, live.cookie, List("X-Versola-Follow-Moved" -> "1"))
+        followedBody <- followed.response.body.asString
+        // RP-initiated logout with the ID token issued before the move, and the cookie of cell 1: the carried session is ended there.
+        loggedOutAtNew <- front.auth.logoutWithSessionAndHint(homeCookie.get, live.idToken)
+        afterLogout <- silently(front, s.loginClient, homeCookie.get, Nil)
+        // And the cookie it was issued under, of cell 2, leads to the same end: cell 2 says `moved`, and cell 1 has nothing left.
+        afterLogoutOld <- silently(front, s.loginClient, live.cookie, Nil)
+        // The access token the carried session issued is refused once its `sid` is revoked at cell 1 (awaited: the record reaches the replica's list).
+        revokedUserinfo <- s.first.auth.userinfo(resumedTokens.accessToken).map(_.response.status)
+          .repeat(Schedule.spaced(200.millis) && Schedule.recurUntil[Status](_ == Status.Unauthorized))
+          .map(_._2)
+          .timeoutFail(RuntimeException("cell 1 still honours a token of the session that was ended by a logout with the old sid"))(15.seconds)
+      yield assertTrue(record.str("cell").contains(s.first.id)).label(s"the directory names cell 1: ${record.toJson}") &&
+        assertTrue(live.cookie.startsWith(s"v1.${s.second.id}."), live.sid.exists(_.startsWith(s"v1.${s.second.id}.")))
+          .label(s"before the move the session and its sid name cell 2: ${live.cookie} ${live.sid}") &&
+        assertTrue(loggedOut.status == Status.Ok, errorOf(refusedBefore) == Some("login_required"), servedBefore.response.status == Status.SeeOther)
+          .label(s"a session ended at cell 2 is no session before the move: ${errorOf(refusedBefore)}") &&
+        assertTrue(resumed.response.status == Status.SeeOther, resumedTokens.accessToken.nonEmpty)
+          .label(
+            s"edge sent the request again to cell 1, which answered with a code and no sign-in: ${resumed.response.status} ${resumed.location}",
+          ) &&
+        assertTrue(codeOf(resumed).exists(_.startsWith(s"v1.${s.first.id}.")))
+          .label(s"the code is cell 1's: ${resumed.location}") &&
+        assertTrue(homeCookie.exists(_.startsWith(s"v1.${s.first.id}.")))
+          .label(s"the browser holds a session cookie of cell 1 now: $homeCookie") &&
+        assertTrue(resumedClaims.str("sid") == live.sid, resumedClaims.str("sid").exists(_.startsWith(s"v1.${s.second.id}.")))
+          .label(s"the sid is the one the ID token issued before the move carries: ${resumedClaims.str("sid")} was ${live.sid}") &&
+        assertTrue(
+          resumedClaims.get("auth_time") == live.claims.get("auth_time"),
+          resumedClaims.get("amr") == live.claims.get("amr"),
+        ).label(s"auth_time and amr are the session's, unchanged: ${resumedClaims.get("auth_time")} ${resumedClaims.get("amr")}") &&
+        assertTrue(codeOf(next).exists(_.startsWith(s"v1.${s.first.id}.")), nextTokens.accessToken.nonEmpty)
+          .label(s"the next request goes to cell 1 with its own cookie: ${next.location}") &&
+        assertTrue(
+          errorOf(endedThroughEdge) == Some("login_required"),
+          errorOf(endedAtNew) == Some("login_required"),
+        ).label(s"a session ended before the move is not revived: ${errorOf(endedThroughEdge)} ${errorOf(endedAtNew)}") &&
+        assertTrue(
+          stranger.response.status == Status.SeeOther,
+          errorOf(stranger) == Some("login_required"),
+          noCookie.response.status == Status.SeeOther,
+          errorOf(noCookie) == Some("login_required"),
+        ).label(
+          s"a cookie that is not a session's, or none, is told nothing of where the user is: ${stranger.response.status} ${noCookie.response.status}",
+        ) &&
+        assertTrue(withoutEdge.response.status == Status.SeeOther, withoutEdge.location.contains("/challenge"))
+          .label(
+            s"with no edge in front a browser is sent to a new sign-in, not to an error page: ${withoutEdge.response.status} ${withoutEdge.location}",
+          ) &&
+        assertTrue(followed.response.status == Status.MisdirectedRequest, followedBody.contains(s""""cell":"${s.first.id}""""))
+          .label(s"with the cookie and an edge to follow it, cell 2 answers moved and the cell: ${followed.response.status} $followedBody") &&
+        assertTrue(
+          loggedOutAtNew.status == Status.Ok,
+          errorOf(afterLogout) == Some("login_required"),
+          errorOf(afterLogoutOld) == Some("login_required"),
+          revokedUserinfo == Status.Unauthorized,
+        ).label(
+          s"a logout with the old sid and the ID token of before the move ends the carried session: ${loggedOutAtNew.status} ${errorOf(afterLogout)} ${errorOf(afterLogoutOld)} $revokedUserinfo",
+        )
+    },
+    // versolauth/versola#557: a drained cell is deleted, and its answers go to an heir cell.
+    test(
+      "a cell that was drained and deleted is answered for by its heir: a carried browser session and ID token, and a refresh token and access token of a user the heir holds or a third cell does",
+    ) {
+      ZIO.scoped:
+        for
+          s <- stand
+          central <- ZIO.service[CentralApi]
+          edge <- ZIO.service[EdgeApi]
+          front <- front
+          d <- s.doomed
+          id = d.cell.id
+          // Two users of the doomed cell, each signed in in a browser with offline access: a session, an ID token, a refresh token, an access token.
+          one <- loginUserOfCell(s, d.cell, d.takesUsers)
+          two <- loginUserOfCell(s, d.cell, d.takesUsers)
+          oneBrowser <- browserSignIn(d.cell, s.loginClient, one, scope = "openid offline_access")
+          twoBrowser <- browserSignIn(d.cell, s.loginClient, two, scope = "openid offline_access")
+          oneRefresh <- ZIO.fromOption(oneBrowser.tokens.refreshToken).orElseFail(RuntimeException("no refresh token for the first user"))
+          twoRefresh <- ZIO.fromOption(twoBrowser.tokens.refreshToken).orElseFail(RuntimeException("no refresh token for the second user"))
+          // The first user moves to cell 1, which will be the heir (the open cell), the second to cell 2, a third cell.
+          _ <- moved(central, one.userId.toString, s.first.id)
+          _ <- moved(central, two.userId.toString, s.second.id)
+          _ <- d.closed
+          answering <- cellOfTopology(central, id)
+          deleting <- central.delete("/configuration/cells", "cellId" -> id)
+          deletingBody <- deleting.obj
+          // The retirement is carried out in the background: awaited, within a bound, until the cell is gone and the heir is recorded.
+          topology <- central.get("/configuration/topology").flatMap(_.obj)
+            .repeat(
+              Schedule.recurUntil[Json.Obj](topology => !topology.objs("cells").exists(_.str("id").contains(id))) &&
+                Schedule.spaced(500.millis) && Schedule.recurs(240),
+            ).map(_._1)
+          _ <- ZIO.fail(RuntimeException(s"the retirement of cell $id did not finish within two minutes: ${topology.toJson}"))
+            .when(topology.objs("cells").exists(_.str("id").contains(id)))
+          retired = topology.objs("retiredCells").find(_.str("cellId").contains(id))
+          // What is left of the cell is stopped, and the edge is told the cells as they are now.
+          _ <- d.stop
+          _ <- edge.syncConfiguration
+          // An id of a deleted cell is not registered again.
+          again <- central.post(
+            "/configuration/cells",
+            Json.Obj(
+              "id" -> Json.Str(id),
+              "regionId" -> Json.Str("e2e-stand-region"),
+              "internalUrl" -> Json.Str(d.cell.url),
+              "trustedCertificates" -> Json.Arr(),
+              "state" -> Json.Str("closed"),
+              "weight" -> Json.Num(0),
+              "publicKeys" -> Json.Arr(),
+            ),
+          )
+          // Through edge, with the cookies issued by the deleted cell: the first user's session lives in the heir, which serves it; the second user's
+          // lives in cell 2, which the heir names from the tombstone it was given, and edge follows once.
+          resumedOne <- silently(front, s.loginClient, oneBrowser.cookie, Nil)
+          resumedTwo <- silently(front, s.loginClient, twoBrowser.cookie, Nil)
+          homeOne = sessionCookieSet(resumedOne.response)
+          homeTwo = sessionCookieSet(resumedTwo.response)
+          // The access tokens the deleted cell issued, at the heir: the first user is the heir's, the second is where the tombstone says.
+          userinfoOne <- s.first.auth.userinfo(oneBrowser.tokens.accessToken).map(_.response.status)
+          userinfoTwo <- s.first.auth.userinfo(twoBrowser.tokens.accessToken)
+          userinfoTwoBody <- userinfoTwo.response.body.asString
+          // The refresh tokens, at the heir (the edge has no `/token` for a browser client): the first user's is served by the heir and replaced, the
+          // old one is then refused; the second user's is answered `moved` with cell 2 from the imported tombstone and served there.
+          atHeirOne <-
+            s.first.auth.refresh(oneRefresh, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret)).success
+          oneAgain <- s.first.auth.refresh(oneRefresh, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret))
+          atHeirTwo <- s.first.auth.refresh(twoRefresh, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret))
+          atThirdTwo <-
+            s.second.auth.refresh(twoRefresh, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret)).success
+          twoAgain <- s.second.auth.refresh(twoRefresh, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret))
+          madeUp <- s.first.auth.refresh(
+            s"v1.$id.${Base64.getUrlEncoder.withoutPadding.encodeToString(Array.fill[Byte](32)(7))}",
+            clientId = Some(s.loginClient.clientId),
+            clientSecret = Some(s.loginClient.clientSecret),
+          )
+          // RP-initiated logout with the ID token issued before the move and no cookie, through edge: routed to the heir by the `sid`, which ends the
+          // carried session where it lives, at the heir for the first user and, by `moved` and one follow, at cell 2 for the second.
+          loggedOutOne <- front.auth.logoutWithIdTokenHint(oneBrowser.idToken)
+          loggedOutTwo <- front.auth.logoutWithIdTokenHint(twoBrowser.idToken)
+          afterOne <- ZIO.foreach(homeOne)(cookie => silently(front, s.loginClient, cookie, Nil))
+          afterTwo <- ZIO.foreach(homeTwo)(cookie => silently(front, s.loginClient, cookie, Nil))
+          afterOldOne <- silently(front, s.loginClient, oneBrowser.cookie, Nil)
+          afterOldTwo <- silently(front, s.loginClient, twoBrowser.cookie, Nil)
+        yield assertTrue(number(answering, "tokens").exists(_ >= 2), number(answering, "sessions").exists(_ >= 2))
+          .label(s"the cell reports the tokens and sessions it answers for: ${answering.toJson}") &&
+          assertTrue(deleting.status == Status.Accepted, deletingBody.str("heir").contains(s.first.id), deletingBody.str("retirementId").nonEmpty)
+            .label(s"the cell has an heir, the open cell, and is being retired: ${deleting.status} ${deleting.body}") &&
+          assertTrue(retired.flatMap(_.str("heir")).contains(s.first.id)).label(s"the heir is recorded for the deleted cell: ${topology.toJson}") &&
+          assertTrue(again.status == Status.Conflict).label(s"the id of a deleted cell is not registered again: ${again.status} ${again.body}") &&
+          assertTrue(
+            resumedOne.response.status == Status.SeeOther,
+            codeOf(resumedOne).exists(_.startsWith(s"v1.${s.first.id}.")),
+            homeOne.exists(_.startsWith(s"v1.${s.first.id}.")),
+          ).label(s"the session of the deleted cell is served by the heir: ${resumedOne.response.status} ${resumedOne.location}") &&
+          assertTrue(
+            resumedTwo.response.status == Status.SeeOther,
+            codeOf(resumedTwo).exists(_.startsWith(s"v1.${s.second.id}.")),
+            homeTwo.exists(_.startsWith(s"v1.${s.second.id}.")),
+          ).label(s"the session of a user of a third cell: the heir says moved and edge follows once to cell 2: ${resumedTwo.location}") &&
+          assertTrue(atHeirOne.refreshToken.exists(_.startsWith(s"v1.${s.first.id}.")), oneAgain.isInstanceOf[TokenResult.Failure])
+            .label(s"the heir replaces the old refresh token of its user with its own, and the old one is refused after: $oneAgain") &&
+          assertTrue(
+            atHeirTwo match
+              case TokenResult.Failure(response, body) => response.status.code == 421 && body.contains(s.second.id)
+              case _: TokenResult.Success => false,
+            atThirdTwo.refreshToken.exists(_.startsWith(s"v1.${s.second.id}.")),
+            twoAgain.isInstanceOf[TokenResult.Failure],
+          ).label(s"the heir answers moved for the token of a user of a third cell, which serves it once: $atHeirTwo") &&
+          assertTrue(
+            madeUp match
+              case TokenResult.Failure(response, body) => response.status == Status.BadRequest && body.contains("invalid_grant")
+              case _: TokenResult.Success => false,
+          ).label(s"a made-up token with the deleted cell's prefix gets the ordinary invalid_grant: $madeUp") &&
+          assertTrue(
+            userinfoOne == Status.Ok,
+            userinfoTwo.response.status == Status.MisdirectedRequest,
+            userinfoTwoBody.contains(s""""cell":"${s.second.id}""""),
+          ).label(
+            s"an access token of the deleted cell: served for the heir's user, moved for the third cell's: $userinfoOne ${userinfoTwo.response.status} $userinfoTwoBody",
+          ) &&
+          assertTrue(loggedOutOne.status == Status.Ok, loggedOutTwo.status == Status.Ok)
+            .label(s"the logouts with only the ID token through edge are answered: ${loggedOutOne.status} ${loggedOutTwo.status}") &&
+          assertTrue(
+            afterOne.flatMap(errorOf).contains("login_required"),
+            afterTwo.flatMap(errorOf).contains("login_required"),
+            errorOf(afterOldOne).contains("login_required"),
+            errorOf(afterOldTwo).contains("login_required"),
+          ).label(
+            s"the carried sessions are ended where they live, by the ID token alone: ${afterOne.flatMap(errorOf)} ${afterTwo.flatMap(errorOf)} ${errorOf(afterOldOne)} ${errorOf(afterOldTwo)}",
+          )
     },
     test("an edge session of a user moved to another cell goes on: userinfo is asked again at the cell the old one names") {
       for

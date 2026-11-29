@@ -22,10 +22,10 @@ import zio.*
 
 import java.time.Instant
 
-/** What ends a session or a refresh token, or issues one, writes rows that travel with the user, and fails with [[DepartureRefusal]]
+/** What changes a session, ends one, or issues a refresh token writes rows that travel with the user, and fails with [[DepartureRefusal]]
   * when the user is leaving this cell or has left it: the check is made inside the transaction, under the lock the start of a move
-  * takes, and nothing is written (see [[versola.user.UserRepository]]). The sessions' own rows, and the registration of a client on one,
-  * do not travel and are not behind it. */
+  * takes, and nothing is written (see [[versola.user.UserRepository]]). A browser session travels with its user (versolauth/versola#1051), so
+  * every write of one is behind it: its creation, ending, the slide of its idle expiry and the registration of a client on it. */
 trait SessionRepository:
   /** Creates a new session in a single transaction.
    *  When `priorSession` is provided the INSERT and prior-session handling are atomic.
@@ -50,12 +50,14 @@ trait SessionRepository:
     * here. Asked before a logout ends it, so that a user who is leaving this cell is not touched (versolauth/versola#1051). */
   def findSessionOwner(publicId: PublicSessionId): Task[Option[UserId]]
 
-  /** Slide the idle expiry of an online session forward. No-op for sessions created without an idle window. */
-  def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit]
-
-  /** Registers a relying party as logged-in on this session, so it can be notified on
-   *  front/back-channel logout. Idempotent: a no-op if the client is already registered. */
-  def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit]
+  /** What a silent authorization writes on the session it is answered from, in one transaction under the fence of `userId` (the session's
+    * user, as the caller read it): slides the idle expiry forward by `idleTtl` when it is given (a no-op for a session created without an
+    * idle window), and registers `clientId` as logged in on it, so that it can be notified on front/back-channel logout (idempotent: a no-op
+    * if the client is already registered). Nothing of a session of another user, or of one that has ended, is written.
+    *
+    * One transaction and not two statements, so the fence costs one lock and one read of `user_departures` for both writes. Fails with
+    * [[DepartureRefusal]], writing nothing, when the user is leaving this cell or has left it. */
+  def touch(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit]
 
   /** The user's live sessions, newest first, each with its idle expiry. */
   def findByUserId(

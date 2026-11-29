@@ -15,6 +15,7 @@ import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.UserRepository
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.MAC
 import versola.util.http.Observability
 import versola.util.{AuthPropertyGenerator, CoreConfig, JWT, Secret, SecureRandom, SecurityService}
@@ -24,6 +25,7 @@ import zio.prelude.{NonEmptyList, NonEmptySet}
 import zio.{Chunk, Clock, Task, UIO, ZIO, ZLayer, durationInt}
 
 import java.util.UUID
+import scala.util.control.NoStackTrace
 
 trait AuthorizeEndpointService:
 
@@ -37,6 +39,10 @@ trait AuthorizeEndpointService:
 
 object AuthorizeEndpointService:
   private case class HintClaims(sub: UserId, aud: Option[Json], iss: Option[String]) derives JsonDecoder
+
+  /** The session this request is answered from moved to `cell` with its user (versolauth/versola#1051). Carries the answer out of the steps
+    * between, and is turned into [[AuthorizeResponse.SessionMoved]] by [[Impl.start]]. */
+  private final case class MovedAway(cell: String) extends RuntimeException(s"the session moved to cell $cell") with NoStackTrace
 
   /** What to do when a known identity (session- or id_token_hint-derived) no longer resolves to a user. */
   private enum MissingUserBehavior:
@@ -76,6 +82,11 @@ object AuthorizeEndpointService:
       start(request, handed = true)
 
     private def start(request: AuthorizeRequest, handed: Boolean): Task[AuthorizeResponse] =
+      run(request, handed).catchSome:
+        // The session this request is answered from moved away with its user: nothing was started or written here.
+        case MovedAway(cell) => ZIO.succeed(AuthorizeResponse.SessionMoved(cell))
+
+    private def run(request: AuthorizeRequest, handed: Boolean): Task[AuthorizeResponse] =
       for
         // Generated upfront so every log line for this request carries auth.id, and so the same
         // id is used throughout (conversation record, cookie) rather than one being minted later
@@ -102,7 +113,17 @@ object AuthorizeEndpointService:
 
         sessionInfo <- request.sessionId match
           case None => ZIO.none
-          case Some(rawId) => sessionService.find(rawId)
+          // A cookie that names no live session here is asked of the tombstones of the sessions that moved away, so that the request can be sent
+          // to the cell the session went to; any other unknown or expired cookie is no session, as it always was.
+          case Some(rawId) =>
+            sessionService.find(rawId).flatMap:
+              case some @ Some(_) => ZIO.succeed(some)
+              case None =>
+                sessionService.refuseMoved(rawId).as(None).catchAll:
+                  case DepartureRefusal.Moved(cell) => ZIO.fail(MovedAway(cell))
+                  // A tombstone is never `leaving`; read as no session, as an unknown cookie is.
+                  case DepartureRefusal.Leaving => ZIO.none
+                  case failure: Throwable => ZIO.fail(failure)
         _ <- ZIO.foreachDiscard(sessionInfo)(info => Observability.setPriorSessionId(info.record.publicId))
         now <- Clock.instant
 
@@ -468,8 +489,13 @@ object AuthorizeEndpointService:
         idleTtl <- ZIO.unless(grantedScope.contains(ScopeToken.OfflineAccess))(
           configurationService.getSessionIdleTtl(request.clientId),
         )
-        _ <- ZIO.foreachDiscard(idleTtl.flatten)(sessionService.prolongIdle(sessionInfo.id, _))
-        _ <- sessionService.registerClient(sessionInfo.id, request.clientId)
+        // One transaction under the fence of the session's user. A user who is leaving is asked to come back in a moment; one who left is sent
+        // where they went, as a cookie of a session that moved is.
+        _ <- sessionService.touch(sessionInfo, request.clientId, idleTtl.flatten).catchAll:
+          case DepartureRefusal.Moved(cell) => ZIO.fail(MovedAway(cell))
+          case DepartureRefusal.Leaving =>
+            ZIO.fail(Error.TemporarilyUnavailable(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode))
+          case failure: Throwable => ZIO.fail(failure)
         code <- authPropertyGenerator.nextAuthorizationCode
         accessToken <- authPropertyGenerator.nextAccessToken
         familyId <- authPropertyGenerator.nextRefreshTokenFamilyId

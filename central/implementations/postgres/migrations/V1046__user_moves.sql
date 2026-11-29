@@ -77,3 +77,39 @@ CREATE TABLE cell_rebalances (
 );
 
 CREATE UNIQUE INDEX cell_rebalances_running_idx ON cell_rebalances (from_cell) WHERE state = 'running';
+
+-- Deleting a closed, empty cell whose users were moved out (versolauth/versola#557): the cell still answers `421 moved` for the refresh
+-- tokens, browser sessions and users it sent away, so before it is deleted those answers are copied, in batches, to an heir cell of the same
+-- partition, and then the cell is deleted in one transaction. A row is the retirement under way of one cell: a unique index, so that a cell has
+-- at most one; it is removed when the cell is deleted and when an operator cancels it.
+-- `state`: running | failed (the last `max-attempts` tries in a row failed: tried again only every `parked-for`, and shown in the console).
+-- `cursor` is where the walk over the cell's tombstones stands, as the cell gave it (opaque to central); `copied` and `total` are rows, for a
+-- progress bar (`total` is the cell's own count when the retirement started, none when the cell did not say).
+CREATE TABLE cell_retirements (
+    id         UUID        NOT NULL PRIMARY KEY,
+    cell_id    TEXT        NOT NULL,
+    heir       TEXT        NOT NULL,
+    state      TEXT        NOT NULL,
+    cursor     TEXT,
+    copied     BIGINT      NOT NULL,
+    total      BIGINT,
+    -- Failed attempts of the batch the retirement is at; set back to 0 when a batch is copied.
+    attempts   INT         NOT NULL,
+    -- The closed code of the last failure, never the text of an answer; null when the last attempt did not fail.
+    failure    TEXT,
+    -- Nothing works on the retirement before this time: the backoff after a failure, and the lease of the instance that took it.
+    not_before TIMESTAMPTZ NOT NULL,
+    started_at TIMESTAMPTZ NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX cell_retirements_cell_idx ON cell_retirements (cell_id);
+
+-- A cell that was deleted, and the cell that answers for it now: an edge routes what names the deleted cell (a cookie, a token, a `421 moved`)
+-- to the heir, and an id in this table is never registered again. A row is never removed (a few bytes per cell). When the heir is deleted
+-- in turn, the rows that named it are changed to name its heir, in the same transaction, so that the table has no chains.
+CREATE TABLE retired_cells (
+    cell_id    TEXT        NOT NULL PRIMARY KEY,
+    heir       TEXT        NOT NULL,
+    retired_at TIMESTAMPTZ NOT NULL
+);

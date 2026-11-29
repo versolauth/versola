@@ -35,6 +35,16 @@ object UserMoveDocumentSpec extends ZIOSpecDefault:
         documentOne.copy(refreshTokens = documentOne.refreshTokens.tail),
         documentOne.copy(refreshTokens = token.copy(scope = List("openid")) :: documentOne.refreshTokens.tail),
         documentOne.copy(moveId = UserMoveRepositorySpec.moveTwo),
+        // a session, every column of it, and a device
+        documentOne.copy(sessions = documentOne.sessions.tail),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(idleExpiresAt = Some(s.expiresAt)))),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(expiresAt = s.expiresAt.plusSeconds(1)))),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(createdAt = s.createdAt.minusSeconds(1)))),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(publicId = s.publicId + "x"))),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(amr = Json.Obj("otp" -> Json.Obj("at" -> Json.Str("x")))))),
+        documentOne.copy(sessions = documentOne.sessions.map(s => s.copy(clients = Nil))),
+        documentOne.copy(userAgents = documentOne.userAgents.tail),
+        documentOne.copy(userAgents = documentOne.userAgents.map(a => a.copy(raw = Some("other")))),
         // every field of a revocation, and the set of them
         documentOne.copy(revocations = documentOne.revocations.tail),
         documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(expiresAt = r.expiresAt.plusSeconds(1)))),
@@ -44,6 +54,11 @@ object UserMoveDocumentSpec extends ZIOSpecDefault:
         documentOne.copy(revocations = documentOne.revocations.map(r => r.copy(key = r.key + "x"))),
       )
       assertTrue(changes.forall(changed => digest(changed) != digest(documentOne)), changes.map(digest).distinct.size == changes.size)
+    },
+    test("is the same for sessions and devices in another order") {
+      assertTrue(
+        digest(documentOne) == digest(documentOne.copy(sessions = documentOne.sessions.reverse, userAgents = documentOne.userAgents.reverse)),
+      )
     },
     test("is the same for revocations in another order") {
       assertTrue(digest(documentOne) == digest(documentOne.copy(revocations = documentOne.revocations.reverse)))
@@ -57,6 +72,16 @@ object UserMoveDocumentSpec extends ZIOSpecDefault:
   val decoding = suite("UserMoveDocument.decode")(
     test("takes a document whose revocations are of kinds this build knows and a `sub:` of its own user") {
       assertTrue(UserMoveDocument.decode(UserMoveDocument.encode(documentOne)) == Right(documentOne))
+    },
+    test("refuses a document that names a session or a device twice") {
+      val twice = documentOne.copy(sessions = documentOne.sessions :+ documentOne.sessions.head)
+      val samePublicId = documentOne.copy(sessions = documentOne.sessions :+ documentOne.sessions.head.copy(id = Chunk.fill(32)(1.toByte)))
+      val device = documentOne.copy(userAgents = documentOne.userAgents :+ documentOne.userAgents.head)
+      assertTrue(
+        UserMoveDocument.decode(UserMoveDocument.encode(twice)) == Left(UserMoveDocument.DocumentError.Invalid),
+        UserMoveDocument.decode(UserMoveDocument.encode(samePublicId)) == Left(UserMoveDocument.DocumentError.Invalid),
+        UserMoveDocument.decode(UserMoveDocument.encode(device)) == Left(UserMoveDocument.DocumentError.Invalid),
+      )
     },
     test("refuses a revocation of a kind this build does not know, an empty one, and a `sub:` of another user") {
       def decoded(key: String) =

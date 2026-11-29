@@ -1508,6 +1508,7 @@ export async function fetchTopology(): Promise<Topology> {
     partitions: sortById(response.partitions),
     regions: sortById(response.regions),
     cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0 }))),
+    retiredCells: response.retiredCells ?? [],
   };
 }
 
@@ -1546,13 +1547,23 @@ export async function updateCell(cell: Cell): Promise<void> {
   await requestVoid('/configuration/cells', { method: 'PUT', body: cellRecord(cell) });
 }
 
-/** `lost`: the cell is gone for good with its users. `force`: delete although it still answers for carried refresh tokens, which
- *  become invalid. Neither is sent unless it is true. */
-export async function deleteCell(cellId: string, options: { lost?: boolean; force?: boolean } = {}): Promise<void> {
-  await requestVoid('/configuration/cells', {
-    method: 'DELETE',
-    query: { cellId, ...(options.lost ? { lost: 'true' } : {}), ...(options.force ? { force: 'true' } : {}) },
-  });
+/** `lost`: the cell is gone for good with its users. `force`: delete now, without handing the answers for moved-out users over to an
+ *  heir: their refresh tokens and browser sessions become invalid. `heir`: the cell that takes those answers (central chooses one when
+ *  it is absent). Nothing is sent unless it is set. `null` when the cell was deleted at once (`204`); with an heir a retirement starts
+ *  instead (`202`), the cell stays closed until it is done, and its id and heir are answered. */
+export async function deleteCell(
+  cellId: string,
+  options: { lost?: boolean; force?: boolean; heir?: string } = {},
+): Promise<{ retirementId: string; heir: string } | null> {
+  const query = { cellId, ...(options.lost ? { lost: 'true' } : {}), ...(options.force ? { force: 'true' } : {}), ...(options.heir ? { heir: options.heir } : {}) };
+  // `204` has no body; `202` has the retirement's.
+  const answer = await request<{ retirementId: string; heir: string } | undefined>('/configuration/cells', { method: 'DELETE', query });
+  return answer?.retirementId ? answer : null;
+}
+
+/** Cancels a retirement; the heir keeps what was copied, which expires. */
+export async function cancelCellRetirement(id: string): Promise<void> {
+  await requestVoid('/configuration/cells/retirements', { method: 'DELETE', query: { id } });
 }
 
 /** Moves `count` users out of `from` to `to`, or to the open cells of the partition by weight when there is none; answers the id of the

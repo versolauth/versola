@@ -178,8 +178,17 @@ trait AuthClient:
   /** `cell` removes what the move `moveId` left of the user, if it is still pending there. Nothing there is not a failure. */
   def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
 
-  /** How many departures `cell` is part of and how many refresh tokens of moved users it still answers `moved` for. */
+  /** How many departures `cell` is part of and how many refresh tokens and browser sessions of moved users it still answers `moved` for. */
   def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary]
+
+  /** The next batch of the tombstones `cell` keeps for what it sent away (refresh tokens, browser sessions, users), sealed by it for `to`, the heir
+    * that takes over its answers: the envelope, which central cannot read, where the next batch starts, and how many tombstones it holds. `after` is
+    * the `next` of the batch before, none for the first. Bound to the retirement `retirementId`. */
+  def exportTombstones(cell: CellId, retirementId: UUID, to: CellId, after: Option[String], limit: Int): Task[AuthClient.TombstoneExport]
+
+  /** `cell`, the heir, opens `envelope` (sealed by `from`, for it, for the retirement and the batch that starts at `after`) and stores its tombstones.
+    * Delivering a batch again changes nothing. */
+  def importTombstones(cell: CellId, retirementId: UUID, from: CellId, after: Option[String], envelope: String): Task[Unit]
 
   /** What `cell` is configured with that every cell of a partition has to agree on, as opaque fingerprints by name
     * (`GET /cell/fingerprints`): central compares them by name and never reads them. A cell that does not answer fails the call. */
@@ -249,11 +258,26 @@ object AuthClient:
   /** The cell a call of a move is addressed to is not registered, or its address is not one. */
   final case class CellNotRegistered(cell: CellId) extends Exception(s"cell '$cell' is not registered or has no valid address")
 
-  /** `GET /users/departures/summary` of a cell: departures under way (`leaving`), finished (`moved`), and the refresh tokens that
-    * are answered `moved` still (`tokens`), the latest of which expires at `tokensUntil`. */
+  /** `GET /users/departures/summary` of a cell: departures under way (`leaving`), finished (`moved`), the refresh tokens (`tokens`) and the
+    * browser sessions (`sessions`) that are answered `moved` still, the users moved recently enough that an access token of theirs can be live
+    * (`recentUsers`), and the latest expiry among the tokens and the sessions (`tokensUntil`). */
   private case class FingerprintsResponse(fingerprints: Map[String, String]) derives JsonCodec
 
-  case class DeparturesSummary(leaving: Long, moved: Long, tokens: Long, tokensUntil: Option[Instant]) derives JsonCodec
+  case class DeparturesSummary(
+      leaving: Long,
+      moved: Long,
+      tokens: Long,
+      sessions: Long,
+      recentUsers: Long,
+      tokensUntil: Option[Instant],
+  ) derives JsonCodec
+
+  /** `POST /cell/tombstones/export`: the sealed batch, where the next one starts (none after the last), and how many tombstones it holds. */
+  case class TombstoneExport(envelope: String, next: Option[String], rows: Int) derives JsonCodec
+
+  private case class TombstoneExportPayload(retirementId: UUID, to: CellId, after: Option[String], limit: Int) derives JsonCodec
+
+  private case class TombstoneImportPayload(envelope: String, retirementId: UUID, from: CellId, after: Option[String]) derives JsonCodec
 
   private case class DepartPayload(userId: UserId, to: CellId, moveId: UUID) derives JsonCodec
 
@@ -674,6 +698,26 @@ object AuthClient:
       moveCall(Request.get(departuresUrl / "summary")): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DeparturesSummary]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
+
+    override def exportTombstones(cell: CellId, retirementId: UUID, to: CellId, after: Option[String], limit: Int): Task[TombstoneExport] =
+      moveCall(
+        Request(
+          method = Method.POST,
+          url = base / "cell" / "tombstones" / "export",
+          body = Body.from(TombstoneExportPayload(retirementId, to, after, limit)),
+        ),
+      ): response =>
+        response.body.asString.flatMap: body =>
+          ZIO.fromEither(body.fromJson[TombstoneExport]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
+
+    override def importTombstones(cell: CellId, retirementId: UUID, from: CellId, after: Option[String], envelope: String): Task[Unit] =
+      moveCall(
+        Request(
+          method = Method.POST,
+          url = base / "cell" / "tombstones" / "import",
+          body = Body.from(TombstoneImportPayload(envelope, retirementId, from, after)),
+        ),
+      )(_ => ZIO.unit)
 
     override def fingerprints(cell: CellId): Task[Map[String, String]] =
       moveCall(Request.get(base / "cell" / "fingerprints")): response =>

@@ -596,6 +596,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
       responseMode: Option[String] = None,
       /** The address the tenant's IP header (`X-Forwarded-For`) carries, which the antifraud rules key on. */
       ip: Option[String] = None,
+      /** Further request headers, as the caller in front of the cell would add them. */
+      extraHeaders: List[(String, String)] = Nil,
   ): Task[AuthorizeResult] =
     val (verifier, challenge) = PkceHelper.generate()
     val state = java.util.UUID.randomUUID().toString
@@ -633,7 +635,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
       reqWithSession = sessionCookie.fold(req)(sc =>
         req.addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request("__Host-SSO_SESSION", sc)))),
       )
-      response <- Client.batched(reqWithSession).provide(ZLayer.succeed(client))
+      reqWithHeaders = extraHeaders.foldLeft(reqWithSession)((request, header) => request.addHeader(Header.Custom(header._1, header._2)))
+      response <- Client.batched(reqWithHeaders).provide(ZLayer.succeed(client))
     yield AuthorizeResult(response, verifier, state, OAuthClient.extractConversationCookie(response))
 
   /** POST /par — pushes an authorization request per RFC 9126, returning a `request_uri`

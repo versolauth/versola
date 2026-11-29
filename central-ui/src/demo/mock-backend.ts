@@ -51,7 +51,9 @@ type CellDto = {
   id: string; regionId: string; internalUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
   publicKeys?: Array<Record<string, unknown>>;
   /** What the topology adds to a cell: the users the directory places in it, the carried refresh tokens it reports (0 when absent; `null`: it did not answer), a blocked drain. */
-  users?: number; tokens?: number | null; tokensUntil?: string; drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
+  users?: number; tokens?: number | null; tokensUntil?: string;
+  /** The carried browser sessions it reports (0 when absent; `null`: it did not answer), and a retirement in progress or failed. */
+  sessions?: number | null; retirement?: { id: string; heir: string; state: 'running' | 'failed'; copied: number; total: number | null; failure: string | null; startedAt: string; updatedAt: string } | null; drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
   /** With `settings_differ`: the names the draining cell differs in. */
   drainBlockedSettings?: string[];
   /** The names of the settings the cell differs in from another cell of its partition; it is not opened, and no user is moved to or from it, while there are any. */
@@ -472,6 +474,8 @@ export type MockConfigState = {
   partitions: Array<{ id: string }>;
   regions: Array<{ id: string; partitionId: string }>;
   cells: CellDto[];
+  /** The deleted cells and the heirs that answer for them. */
+  retiredCells: Array<{ cellId: string; heir: string; retiredAt: string }>;
   /** The latest move of each user (`GET /users/moves`), and which cell the directory places each user in (what `POST /users/move` checks the target against). */
   moves: UserMoveDto[];
   userCells: Record<string, string>;
@@ -616,6 +620,7 @@ const defaultState: MockConfigState = {
   partitions: [],
   regions: [],
   cells: [],
+  retiredCells: [],
   moves: [],
   rebalances: [],
   userCells: {},
@@ -664,6 +669,7 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     partitions: clone(overrides.partitions ?? defaultState.partitions),
     regions: clone(overrides.regions ?? defaultState.regions),
     cells: clone(overrides.cells ?? defaultState.cells),
+    retiredCells: clone(overrides.retiredCells ?? defaultState.retiredCells),
     moves: clone(overrides.moves ?? defaultState.moves),
     rebalances: clone(overrides.rebalances ?? defaultState.rebalances),
     userCells: clone(overrides.userCells ?? defaultState.userCells),
@@ -1588,15 +1594,17 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
     // needs its region and is deleted only when closed.
     if (pathname === '/configuration/topology' && method === 'GET') {
       const unfinished = (move: UserMoveDto) => move.phase !== 'done' && move.phase !== 'failed';
-      const cells = state.cells.map(({ tokens, ...cell }) => ({
+      const cells = state.cells.map(({ tokens, sessions, ...cell }) => ({
         ...cell,
         ...(tokens === null ? {} : { tokens: tokens ?? 0 }),
+        ...(sessions === null ? {} : { sessions: sessions ?? 0 }),
+        retirement: cell.retirement ?? null,
         users: cell.users ?? 0,
         moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
         settingsDiffer: cell.settingsDiffer ?? [],
         drainBlockedSettings: cell.drainBlockedSettings ?? [],
       }));
-      await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells }));
+      await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells: state.retiredCells }));
       return;
     }
 
@@ -1667,6 +1675,14 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
           return;
         }
         // A cell put into the open state has to answer what it is configured with and agree with the others of its partition.
+        if (payload.state !== 'closed' && existing?.retirement) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${payload.id}' is being retired and stays closed` });
+          return;
+        }
+        if (method === 'POST' && state.retiredCells.some(retired => retired.cellId === payload.id)) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${payload.id}' was retired: its ID is not registered again` });
+          return;
+        }
         if (payload.state === 'open' && existing?.state !== 'open') {
           const candidate = existing ?? payload;
           const refuseOpen = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
@@ -1688,6 +1704,35 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         const lost = url.searchParams.get('lost') === 'true';
         const force = url.searchParams.get('force') === 'true';
         const refuse = (text: string) => route.fulfill({ status: 409, contentType: 'text/plain', body: text });
+        if (cell?.retirement) {
+          await refuse(`cell '${cellId}' is being retired`);
+          return;
+        }
+        // With another cell of the partition to hand the answers to, and neither `force` nor `lost`, a retirement starts and the cell stays.
+        const partitionOfCell = (candidate: CellDto) => state.regions.find(region => region.id === candidate.regionId)?.partitionId;
+        const others = cell ? state.cells.filter(other => other.id !== cell.id && !other.retirement && partitionOfCell(other) === partitionOfCell(cell)) : [];
+        const wanted = url.searchParams.get('heir');
+        const unfinished = state.moves.some(move => (move.from === cellId || move.to === cellId) && move.phase !== 'done' && move.phase !== 'failed');
+        if (cell && !lost && !force && others.length > 0 && (cell.users ?? 0) === 0 && !unfinished) {
+          const heir = wanted ? others.find(other => other.id === wanted) : others.find(other => other.state === 'open') ?? others[0];
+          if (!heir) {
+            await refuse(`heir '${wanted}' is not a cell of the partition that can take the answers`);
+            return;
+          }
+          if (heir.settingsDiffer?.length) {
+            await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_settings_differ', settings: heir.settingsDiffer }) });
+            return;
+          }
+          if (heir.silent) {
+            await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'cell_unavailable' }) });
+            return;
+          }
+          const now = new Date().toISOString();
+          const id = `00000000-0000-7000-8000-${String(state.cells.indexOf(cell) + 1).padStart(12, '0')}`;
+          cell.retirement = { id, heir: heir.id, state: 'running', copied: 0, total: (cell.tokens ?? 0) + (cell.sessions ?? 0), failure: null, startedAt: now, updatedAt: now };
+          await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ retirementId: id, heir: heir.id }) });
+          return;
+        }
         if (cell && !lost && (cell.users ?? 0) > 0) {
           await refuse(`cell '${cellId}' still holds ${cell.users} user(s) in the directory: they are moved out first`);
           return;
@@ -1708,6 +1753,17 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 204, body: '' });
         return;
       }
+    }
+
+    if (pathname === '/configuration/cells/retirements' && method === 'DELETE') {
+      const cell = state.cells.find(candidate => candidate.retirement?.id === url.searchParams.get('id'));
+      if (!cell) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'there is no such retirement' });
+        return;
+      }
+      cell.retirement = null;
+      await route.fulfill({ status: 204, body: '' });
+      return;
     }
 
     if (pathname === '/configuration/edges/region' && method === 'PUT') {

@@ -296,7 +296,7 @@ object SSOClient:
       call(initial).catchSome:
         case SSOClient.CellMoved(to) =>
           cells.current.flatMap: topology =>
-            topology.cells.find(_.id == to) match
+            topology.resolve(to) match
               case Some(target) if !initial.exists(_.id == target.id) => call(Some(target))
               case _ => ZIO.fail(SSOClient.CellMoved(to))
 

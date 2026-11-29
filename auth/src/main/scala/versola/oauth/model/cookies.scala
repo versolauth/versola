@@ -200,6 +200,11 @@ object SessionCookie:
   def parse(presented: String, secret: Secret.Bytes32): Either[String, SessionId] =
     RoutingKey.decode(presented).map(_.value).flatMap(parseSigned(_, secret))
 
+  /** The cell a presented cookie names in its routing key; none for a cookie issued before cells existed or one that does not spell a key. A
+    * hint outside the signature: it says where the cookie was issued, which is where a session that has since moved with its user is not. */
+  def cellOf(presented: String): Option[RoutingKey.CellId] =
+    RoutingKey.decode(presented).toOption.flatMap(_.cell)
+
   private def parseSigned(content: String, secret: Secret.Bytes32): Either[String, SessionId] =
     val dotIdx = content.lastIndexOf('.')
     if dotIdx < 0 then Left("missing signature")

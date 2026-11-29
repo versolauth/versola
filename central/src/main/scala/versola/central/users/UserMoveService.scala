@@ -13,6 +13,7 @@ enum MoveRefusal(val code: String, val message: String):
   case SameCell extends MoveRefusal("same_cell", "the target cell is the cell the user is in")
   case OtherPartition extends MoveRefusal("other_partition", "the target cell is in another partition")
   case TargetDraining extends MoveRefusal("target_cell_draining", "the target cell is being drained")
+  case TargetRetiring extends MoveRefusal("target_cell_retiring", "the target cell is being retired")
   case InProgress extends MoveRefusal("move_in_progress", "a move of the user is in progress")
 
   /** The two cells are not configured alike in the named settings (`cell_settings_differ`): the user would arrive in a cell that cannot
@@ -40,8 +41,12 @@ trait UserMoveService:
   def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]]
 
 object UserMoveService:
-  val live: ZLayer[UserRepository & UserMoveRepository & TopologyRepository & SecureRandom & CellFingerprints, Nothing, UserMoveService] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _))
+  val live: ZLayer[
+    UserRepository & UserMoveRepository & TopologyRepository & SecureRandom & CellFingerprints & CellRetirementRepository,
+    Nothing,
+    UserMoveService,
+  ] =
+    ZLayer.fromFunction(Impl(_, _, _, _, _, _))
 
   class Impl(
       users: UserRepository,
@@ -49,6 +54,7 @@ object UserMoveService:
       topology: TopologyRepository,
       secureRandom: SecureRandom,
       fingerprints: CellFingerprints,
+      retirements: CellRetirementRepository,
   ) extends UserMoveService:
     override def start(userId: UserId, to: CellId): IO[MoveRefusal | Throwable, Unit] =
       for
@@ -64,6 +70,9 @@ object UserMoveService:
         _ <- ZIO.fail(MoveRefusal.OtherPartition)
           .unless(partitionOf.get(source.regionId).exists(partitionOf.get(target.regionId).contains))
         _ <- ZIO.fail(MoveRefusal.TargetDraining).when(target.state == CellState.Draining)
+        // its answers are being copied to an heir and it is then deleted: no user is moved into it
+        retiring <- retirements.all
+        _ <- ZIO.fail(MoveRefusal.TargetRetiring).when(retiring.exists(_.cellId == to))
         // last, so that the cheaper refusals are not answered by a call to two cells; a cell that does not answer is a refusal too
         _ <- fingerprints.check(Vector(from, to)).mapError(MoveRefusal.of)
         now <- Clock.instant

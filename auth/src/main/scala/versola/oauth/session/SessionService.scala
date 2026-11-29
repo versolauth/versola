@@ -2,6 +2,7 @@ package versola.oauth.session
 
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.ClientId
+import versola.oauth.model.SessionCookie
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{
   PublicSessionId,
@@ -17,9 +18,10 @@ import versola.oauth.session.model.{
   UserDevice,
 }
 import versola.user.model.UserId
-import versola.user.move.DepartureRefusal
+import versola.user.move.{DepartureRefusal, UserDepartures}
 import versola.util.{CoreConfig, MAC, Secret, SecurityService}
-import zio.{Duration, IO, Task, UIO, ZLayer}
+import zio.http.Cookie
+import zio.{Clock, Duration, IO, Task, UIO, ZIO, ZLayer}
 
 /** What ends a session or a refresh token fails with [[DepartureRefusal]] when the user is leaving this cell or has left it
   * ([[SessionRepository]] checks inside its transaction); the caller answers it as its endpoint answers a user that is not served here. */
@@ -28,7 +30,32 @@ trait SessionService:
 
   /** The user of a session named by its public id; none when this cell has no such session. */
   def findOwner(publicId: PublicSessionId): Task[Option[UserId]]
-  def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit]
+
+  /** What a silent authorization writes on a session it answers from: the idle expiry slid by `idleTtl` when given, and `clientId` registered
+    * (see [[SessionRepository.touch]]). Nothing is written, and no transaction opened, when there is nothing to write: no idle window to
+    * slide and the client already on the session. Fails with [[DepartureRefusal]] when the user is leaving this cell or has left it: a
+    * touch that writes is checked by the fence inside its transaction, and one that has nothing to write by a read of the user's departure
+    * (one query by the key of the table, no transaction), so that a user who is leaving is not answered a silent authorization from
+    * the session that is still stored. */
+  def touch(session: SessionInfo, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit]
+
+  /** The cookie a browser is given the first time it presents the cookie of a session that moved here with its user: the same session
+    * under the routing key of this cell, so that its next request is routed straight here and the cell it came from is not asked again. The
+    * attributes are the session cookie's (`__Host-`, `Secure`, `HttpOnly`, `Path=/`, `SameSite`), and its life the session's remaining one.
+    *
+    * Only for a cookie that verifies, names another cell than this one, and names a session this cell holds and has not ended: anything else
+    * is none, and no cookie is made for a session this cell does not know. `presented` is the content of the cookie as the request carried it. */
+  def homeCookie(presented: String): Task[Option[Cookie.Response]]
+
+  /** The stored id of the session a cookie presented to this cell names, and the user's cell when that session moved away with its user, for a
+    * cookie that names no live session here: `Moved` only when this cell holds a tombstone of that very session (see
+    * [[versola.user.move.UserDepartures.refuseSession]]). Unknown and expired cookies fail with nothing, as they always have. */
+  def refuseMoved(rawId: SessionId): IO[Throwable | DepartureRefusal, Unit]
+
+  /** The same by the public id (`sid`) of a session, for an RP-initiated logout that carries only an `id_token_hint` and no session cookie:
+    * `Moved` only when this cell holds no live session with that `sid` and holds a tombstone of one that moved. The caller asks only with the
+    * `sid` of an ID token it has verified (signature and issuer), which is the secret the answer is given for; anything else is none. */
+  def refuseMovedSid(publicId: PublicSessionId): IO[Throwable | DepartureRefusal, Unit]
 
   /** Atomically invalidates the session resolved by either its public id or raw id,
    *  returning the session that was invalidated so callers (e.g. logout) can use its
@@ -42,10 +69,6 @@ trait SessionService:
 
   /** Invalidates a public session id only when it belongs to the supplied user. */
   def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean]
-
-  /** Registers a relying party as logged-in on this session, so it can be notified on
-   *  front/back-channel logout. Idempotent: a no-op if the client is already registered. */
-  def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit]
 
   /** Lists all active sessions of a user, one per user agent (device/browser) that
    *  created them, enriched with its details, so callers (e.g. controllers) never
@@ -79,7 +102,7 @@ trait SessionService:
   def revokeRefreshTokensByUserAndClient(userId: UserId, clientId: ClientId): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]]
 
 object SessionService:
-  def live = ZLayer.fromFunction(Impl(_, _, _, _, _))
+  def live = ZLayer.fromFunction(Impl(_, _, _, _, _, _))
 
   class Impl(
       repository: SessionRepository,
@@ -87,6 +110,7 @@ object SessionService:
       config: CoreConfig,
       userAgentRepository: UserAgentRepository,
       configuration: OAuthConfigurationService,
+      departures: UserDepartures,
   ) extends SessionService:
 
     /** A session entry is bounded by the longest TTL of the clients the session served, which the
@@ -107,11 +131,36 @@ object SessionService:
     private def macOf(rawId: SessionId): Task[MAC.Of[SessionId]] =
       securityService.mac(Secret(rawId), config.security.sessionsSecret)
 
-    override def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit] =
-      repository.prolongIdle(id, idleTtl)
+    override def touch(session: SessionInfo, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit] =
+      if idleTtl.isEmpty && session.record.clients.exists(_.clientId == clientId) then departures.refuse(session.record.userId)
+      else repository.touch(session.id, session.record.userId, clientId, idleTtl)
 
-    override def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit] =
-      repository.registerClient(id, clientId)
+    override def homeCookie(presented: String): Task[Option[Cookie.Response]] =
+      (config.cellId, SessionCookie.cellOf(presented)) match
+        case (Some(own), Some(named)) if named != own =>
+          SessionCookie.parse(presented, config.security.sessionCookieSecret) match
+            case Left(_) => ZIO.none
+            case Right(rawId) =>
+              find(rawId).zipWith(Clock.instant):
+                case (Some(info), now) =>
+                  Some(
+                    SessionCookie(
+                      value = rawId,
+                      ttl = Duration.fromInterval(now, info.record.expiresAt),
+                      secret = config.security.sessionCookieSecret,
+                      cell = Some(own),
+                    ),
+                  )
+                case (None, _) => None
+        case _ => ZIO.none
+
+    override def refuseMoved(rawId: SessionId): IO[Throwable | DepartureRefusal, Unit] =
+      macOf(rawId).flatMap(departures.refuseSession)
+
+    override def refuseMovedSid(publicId: PublicSessionId): IO[Throwable | DepartureRefusal, Unit] =
+      repository.findSessionOwner(publicId).flatMap:
+        case Some(_) => ZIO.unit
+        case None => departures.refuseSessionOf(publicId)
 
     override def listByUser(userId: UserId): Task[List[SessionUnderUserAgent]] =
       liveSessions(userId).map(_._1)

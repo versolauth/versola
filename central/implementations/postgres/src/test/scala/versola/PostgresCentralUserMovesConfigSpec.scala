@@ -45,11 +45,14 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
         config.userMoves.maxAttempts == 5,
         config.userMoves.retryAfter == 10.minutes,
         config.userMoves.parkedFor == 6.hours,
+        config.userMoves.tombstoneBatch == 500,
       )
     },
     test("the keys that are given are used, and the ones that are not keep their defaults") {
-      for config <- load("""user-moves { parallel = 8, batch-size = 64, poll-interval = "250 millis", retry-after = "1 hour" }""")
+      for config <-
+          load("""user-moves { parallel = 8, batch-size = 64, poll-interval = "250 millis", retry-after = "1 hour", tombstone-batch = 100 }""")
       yield assertTrue(
+        config.userMoves.tombstoneBatch == 100,
         config.userMoves.parallel == 8,
         config.userMoves.batchSize == 64,
         config.userMoves.pollInterval == 250.millis,

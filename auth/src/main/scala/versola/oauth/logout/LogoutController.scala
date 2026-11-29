@@ -1,12 +1,13 @@
 package versola.oauth.logout
 
+import versola.oauth.AuthMetrics
 import versola.oauth.conversation.{ConversationRenderService, UiLocales}
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{SessionCookie, State}
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.{PublicSessionId, SessionId, SessionInfo}
 import versola.user.move.{DepartureRefusal, DepartureResponses}
-import versola.util.http.{Controller, Observability}
+import versola.util.http.{Controller, MovedReplay, Observability}
 import versola.util.{Base64, CoreConfig, FormDecoder, JWT}
 import zio.*
 import zio.http.*
@@ -64,7 +65,10 @@ object LogoutController extends Controller:
                 val redirect = postLogoutRedirectUri.map(_.encode)
                 setSessionAuth(info) *>
                   renderService.renderLogoutConfirm(info, csrfToken(rawId, redirect, state, config), redirect, state, uiLocales)
-              case None => Observability.setError("session_not_found") *> renderService.renderLogout(List.empty, None, state, uiLocales, None)
+              case None =>
+                gone(rawId, request)(
+                  Observability.setError("session_not_found") *> renderService.renderLogout(List.empty, None, state, uiLocales, None),
+                )
             }
           case (Some(rawId), Some(hintId)) =>
             ZIO.serviceWithZIO[SessionService](_.find(rawId)).flatMap {
@@ -73,11 +77,16 @@ object LogoutController extends Controller:
               case Some(info) =>
                 confirmUnmatchedHint(rawId, info, postLogoutRedirectUri.map(_.encode), state, config, renderService, uiLocales)
               // The cookie names a session that is gone: there is nothing left to end, and the page says so.
-              case None => Observability.setError("hint_mismatch") *> renderService.renderLogout(List.empty, None, state, uiLocales, None)
+              case None =>
+                gone(rawId, request)(
+                  Observability.setError("hint_mismatch") *> renderService.renderLogout(List.empty, None, state, uiLocales, None),
+                )
             }
-          case (None, Some(hintId)) => performLogout(Left(hintId), postLogoutRedirectUri, state, renderService, uiLocales)
+          case (None, Some(hintId)) =>
+            goneByHint(hintId, request)(performLogout(Left(hintId), postLogoutRedirectUri, state, renderService, uiLocales))
           case (None, None) => renderService.renderLogout(List.empty, None, state, uiLocales, None)
-      yield response
+        answer <- withHomeCookie(request, response)
+      yield answer
     }
 
   // Submission of the confirmation page: the logout parameters travel in the form body, signed by
@@ -141,12 +150,71 @@ object LogoutController extends Controller:
               case Some(info) =>
                 confirmUnmatchedHint(rawId, info, postLogoutRedirectUri.map(_.encode), state, config, renderService, uiLocales)
               // The cookie names a session that is gone: there is nothing left to end, and the page says so.
-              case None => Observability.setError("hint_mismatch") *> renderService.renderLogout(List.empty, None, state, uiLocales, None)
+              case None =>
+                gone(rawId, request)(
+                  Observability.setError("hint_mismatch") *> renderService.renderLogout(List.empty, None, state, uiLocales, None),
+                )
             }
           case (None, Some(hintId)) => performLogout(Left(hintId), postLogoutRedirectUri, state, renderService, uiLocales)
           case (None, None) => renderService.renderLogout(List.empty, None, state, uiLocales, None)
-      yield response
+        answer <- withHomeCookie(request, response)
+      yield answer
     }
+
+  /** The session cookie names no live session here. When it names one that moved away with its user, and an edge in front will send the
+    * request again to the cell it went to ([[MovedReplay]]), the answer is `421 moved` with that cell: the cookie is the secret this is
+    * answered for, and no request without a valid one is told where a user is. Otherwise, and for any other unknown or expired cookie, it is
+    * `otherwise`: the page that says there is nothing left to end, which a browser with no edge in front sees. */
+  private def gone(rawId: SessionId, request: Request)(otherwise: Task[Response]): ZIO[SessionService, Throwable, Response] =
+    if !request.headers.get(MovedReplay.Header).contains(MovedReplay.Value) then otherwise
+    else
+      ZIO.serviceWithZIO[SessionService](_.refuseMoved(rawId)).foldZIO(
+        {
+          case DepartureRefusal.Moved(cell) =>
+            Observability.setError("moved") *> AuthMetrics.movedAnswered("logout") *>
+              ZIO.succeed(DepartureResponses.moved(cell).addHeader(Header.CacheControl.NoStore))
+          case DepartureRefusal.Leaving => otherwise
+          case failure: Throwable => ZIO.fail(failure)
+        },
+        _ => otherwise,
+      )
+
+  /** A logout that carries only an `id_token_hint` (verified: its signature and issuer, as [[resolveHint]] checks them) whose `sid` names a session that
+    * moved away with its user, when an edge in front will send the request again to the cell it went to ([[MovedReplay]]): `421 moved` with that
+    * cell, so that the carried session is ended where it lives and not left alive. Without the cookie the edge routes the request by the `sid` of the
+    * hint, which still names the cell that issued it.
+    *
+    * Acceptable because the answer goes only to the holder of a valid ID token of that very session, who has the session's `sid` already and is told
+    * a cell id that the same ID token's holder could be told by the cell that holds the session; a forged, unverified or foreign hint never gets here
+    * ([[resolveHint]] drops it), and a `sid` this cell has a live session for, or has no tombstone of, is `otherwise`: exactly what it answered
+    * before. */
+  private def goneByHint[R](
+      hintId: PublicSessionId,
+      request: Request,
+  )(otherwise: ZIO[R, Throwable, Response]): ZIO[R & SessionService, Throwable, Response] =
+    if !request.headers.get(MovedReplay.Header).contains(MovedReplay.Value) then otherwise
+    else
+      ZIO.serviceWithZIO[SessionService](_.refuseMovedSid(hintId)).foldZIO(
+        {
+          case DepartureRefusal.Moved(cell) =>
+            Observability.setError("moved") *> AuthMetrics.movedAnswered("logout") *>
+              ZIO.succeed(DepartureResponses.moved(cell).addHeader(Header.CacheControl.NoStore))
+          case DepartureRefusal.Leaving => otherwise
+          case failure: Throwable => ZIO.fail(failure)
+        },
+        _ => otherwise,
+      )
+
+  /** The first time the browser presents the cookie of a session that moved here with its user, it is given the same session under this
+    * cell's routing key (see [[SessionService.homeCookie]]), so that the confirmation it is shown posts here and not to the cell the session
+    * left. Not when the answer already sets the session cookie (the logout ended it and expired it). */
+  private def withHomeCookie(request: Request, response: Response): ZIO[SessionService, Throwable, Response] =
+    request.cookie(SessionCookie.name) match
+      case None => ZIO.succeed(response)
+      case Some(presented) =>
+        ZIO.serviceWithZIO[SessionService](_.homeCookie(presented.content)).map:
+          case Some(cookie) if !response.headers(Header.SetCookie).exists(_.value.name == SessionCookie.name) => response.addCookie(cookie)
+          case _ => response
 
   /** OIDC RP-Initiated Logout 1.0 §2: the OP MUST ask the End-User whether to log out if the supplied ID Token does not belong
     * to the current OP session with the RP. The `sid` of an ID token the RP still holds is that of an earlier session once the

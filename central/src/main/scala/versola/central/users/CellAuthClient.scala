@@ -120,6 +120,12 @@ final class CellAuthClient(
   override def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary] =
     registered(cell).flatMap(_.departuresSummary(cell))
 
+  override def exportTombstones(cell: CellId, retirementId: UUID, to: CellId, after: Option[String], limit: Int): Task[AuthClient.TombstoneExport] =
+    registered(cell).flatMap(_.exportTombstones(cell, retirementId, to, after, limit))
+
+  override def importTombstones(cell: CellId, retirementId: UUID, from: CellId, after: Option[String], envelope: String): Task[Unit] =
+    registered(cell).flatMap(_.importTombstones(cell, retirementId, from, after, envelope))
+
   override def fingerprints(cell: CellId): Task[Map[String, String]] =
     registered(cell).flatMap(_.fingerprints(cell))
 

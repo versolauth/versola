@@ -4,10 +4,11 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.ClientId
 import versola.oauth.model.RefreshToken
+import versola.oauth.session.model.{PublicSessionId, SessionId}
 import versola.user.model.UserId
-import versola.util.MAC
 import versola.util.postgres.BasicCodecs
-import zio.{Clock, IO, Task, ZIO, ZLayer}
+import versola.util.{Base64, MAC}
+import zio.{Chunk, Clock, Duration, IO, Task, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -17,6 +18,13 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
   private given DbCodec[UserId] = DbCodec.UUIDCodec.biMap(UserId(_), identity[UUID])
   private given DbCodec[MAC] = DbCodec.ByteArrayCodec.biMap(MAC(_), identity[Array[Byte]])
   private given DbCodec[Instant] = DbCodec.InstantCodec
+  private given DbCodec[Chunk[Byte]] = DbCodec.ByteArrayCodec.biMap(Chunk.fromArray, _.toArray)
+
+  // The columns of a tombstone as stored, in the order they are selected.
+  private case class TokenRow(id: Chunk[Byte], toCell: String, clientId: String, expiresAt: Instant, movedAt: Instant)
+  private case class SessionRow(id: Chunk[Byte], publicId: String, toCell: String, expiresAt: Instant, movedAt: Instant)
+  private given DbCodec[TokenRow] = DbCodec.derived
+  private given DbCodec[SessionRow] = DbCodec.derived
 
   override def find(userId: UserId): Task[Option[UserDeparture]] =
     xa.connectMeasured("find-user-departure"):
@@ -58,24 +66,170 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           .run()
           .headOption
 
-  override def summary: Task[DepartureSummary] =
+  override def findSession(id: MAC.Of[SessionId]): Task[Option[String]] =
+    Clock.instant.flatMap: now =>
+      xa.connectMeasured("find-departed-session"):
+        sql"SELECT to_cell FROM departed_sessions WHERE id = $id AND expires_at > $now".query[String].run().headOption
+
+  override def findSessionByPublicId(publicId: PublicSessionId): Task[Option[String]] =
+    Clock.instant.flatMap: now =>
+      xa.connectMeasured("find-departed-session-by-public-id"):
+        sql"SELECT to_cell FROM departed_sessions WHERE public_id = ${publicId: String} AND expires_at > $now"
+          .query[String]
+          .run()
+          .headOption
+
+  override def findAway(userId: UserId): Task[Option[(DepartureState, String)]] =
+    Clock.instant.flatMap: now =>
+      xa.connectMeasured("find-user-away"):
+        // One round trip for both: the user's own departure first, and a tombstone a retired cell handed over when there is none.
+        sql"""(SELECT state, to_cell FROM user_departures WHERE user_id = $userId)
+              UNION ALL
+              (SELECT ${DepartureState.Moved.value}, to_cell FROM departed_users WHERE user_id = $userId AND expires_at > $now)
+              LIMIT 1""".query[(String, String)].run().headOption.map: (state, toCell) =>
+          // A state this build does not know is not read as "not leaving".
+          (DepartureState.parse(state).getOrElse(throw IllegalStateException("unknown departure state")), toCell)
+
+  override def summary(movedSince: Instant): Task[DepartureSummary] =
     Clock.instant.flatMap: now =>
       xa.connectMeasured("user-departure-summary"):
-        val (leaving, moved) =
+        val (leaving, moved, recent) =
           sql"""SELECT COUNT(*) FILTER (WHERE state = ${DepartureState.Leaving.value}),
-                       COUNT(*) FILTER (WHERE state = ${DepartureState.Moved.value})
-                FROM user_departures""".query[(Long, Long)].run().head
-        val (tokens, until) =
+                       COUNT(*) FILTER (WHERE state = ${DepartureState.Moved.value}),
+                       COUNT(*) FILTER (WHERE state = ${DepartureState.Moved.value} AND at > $movedSince)
+                FROM user_departures""".query[(Long, Long, Long)].run().head
+        val (tokens, tokenUntil) =
           sql"SELECT COUNT(*), MAX(expires_at) FROM departed_refresh_tokens WHERE expires_at > $now"
             .query[(Long, Option[Instant])]
             .run()
             .head
-        DepartureSummary(leaving = leaving, moved = moved, tokens = tokens, tokensUntil = until)
+        val (sessions, sessionUntil) =
+          sql"SELECT COUNT(*), MAX(expires_at) FROM departed_sessions WHERE expires_at > $now"
+            .query[(Long, Option[Instant])]
+            .run()
+            .head
+        DepartureSummary(
+          leaving = leaving,
+          moved = moved,
+          tokens = tokens,
+          sessions = sessions,
+          recentUsers = recent,
+          tokensUntil = List(tokenUntil, sessionUntil).flatten.maxOption,
+        )
 
-  override def removeExpiredTokens: Task[Int] =
+  override def tombstonesAfter(
+      after: Option[TombstoneCursor],
+      limit: Int,
+      now: Instant,
+      movedSince: Instant,
+      window: Duration,
+  ): Task[TombstoneRows] =
+    xa.connectMeasured("tombstones-after"):
+      // One more than asked for tells whether the batch is the last. Each kind is read from after the cursor if the cursor is of it, from the
+      // start if the cursor is of an earlier kind, and not at all if it is of a later one.
+      def key(kind: TombstoneKind) = after.filter(_.kind == kind).map(_.key)
+      def passed(kind: TombstoneKind) = after.exists(_.kind.ordinal > kind.ordinal)
+      def bytes(text: String) = MAC(Base64.urlDecode(text))
+      val wanted = limit + 1
+      val tokens =
+        if passed(TombstoneKind.Token) then Vector.empty
+        else
+          val rows = key(TombstoneKind.Token) match
+            case Some(from) =>
+              sql"""SELECT id, to_cell, client_id, expires_at, moved_at FROM departed_refresh_tokens
+                    WHERE expires_at > $now AND id > ${bytes(from)} ORDER BY id LIMIT $wanted""".query[TokenRow].run()
+            case None =>
+              sql"""SELECT id, to_cell, client_id, expires_at, moved_at FROM departed_refresh_tokens
+                    WHERE expires_at > $now ORDER BY id LIMIT $wanted""".query[TokenRow].run()
+          rows.map(row =>
+            Tombstone.Token(id = row.id, toCell = row.toCell, clientId = row.clientId, expiresAt = row.expiresAt, movedAt = row.movedAt),
+          )
+      val sessions =
+        if passed(TombstoneKind.Session) || tokens.size >= wanted then Vector.empty
+        else
+          val room = wanted - tokens.size
+          val rows = key(TombstoneKind.Session) match
+            case Some(from) =>
+              sql"""SELECT id, public_id, to_cell, expires_at, moved_at FROM departed_sessions
+                    WHERE expires_at > $now AND id > ${bytes(from)} ORDER BY id LIMIT $room""".query[SessionRow].run()
+            case None =>
+              sql"""SELECT id, public_id, to_cell, expires_at, moved_at FROM departed_sessions
+                    WHERE expires_at > $now ORDER BY id LIMIT $room""".query[SessionRow].run()
+          rows.map(row =>
+            Tombstone.Session(id = row.id, publicId = row.publicId, toCell = row.toCell, expiresAt = row.expiresAt, movedAt = row.movedAt),
+          )
+      val users =
+        if tokens.size + sessions.size >= wanted then Vector.empty
+        else
+          val room = wanted - tokens.size - sessions.size
+          // The union of the users this cell moved out itself (`user_departures`, expiring `window` after the move) and the ones a cell it
+          // took over from handed it (`departed_users`, with the expiry they came with): a cell that is retired in turn hands on both. Of a user
+          // in both, the cell's own departure is the better knowledge.
+          def walk(afterId: Option[UUID]) =
+            val lower = afterId.fold(sql"TRUE")(id => sql"user_id > $id")
+            sql"""SELECT DISTINCT ON (user_id) user_id, to_cell, ts, own FROM (
+                    SELECT user_id, to_cell, at AS ts, TRUE AS own FROM user_departures
+                    WHERE state = ${DepartureState.Moved.value} AND at > $movedSince
+                    UNION ALL
+                    SELECT user_id, to_cell, expires_at AS ts, FALSE AS own FROM departed_users WHERE expires_at > $now
+                  ) walked WHERE $lower ORDER BY user_id, own DESC LIMIT $room""".query[(UUID, String, Instant, Boolean)].run()
+          val rows = walk(key(TombstoneKind.User).map(UUID.fromString))
+          rows.map((userId, toCell, ts, own) =>
+            Tombstone.User(userId = userId, toCell = toCell, expiresAt = if own then ts.plus(window) else ts),
+          )
+      // The rows are walked in the order token, session, user; those past `limit` are the next batch's.
+      val all: Vector[Either[Tombstone.Token, Either[Tombstone.Session, Tombstone.User]]] =
+        tokens.map(Left(_)) ++ sessions.map(row => Right(Left(row))) ++ users.map(row => Right(Right(row)))
+      val kept = all.take(limit)
+      val keptTokens = kept.collect { case Left(row) => row }
+      val keptSessions = kept.collect { case Right(Left(row)) => row }
+      val keptUsers = kept.collect { case Right(Right(row)) => row }
+      val next =
+        if all.size <= limit then None
+        else
+          kept.lastOption.map:
+            case Left(row) => TombstoneCursor(TombstoneKind.Token, Base64.urlEncode(row.id.toArray))
+            case Right(Left(row)) => TombstoneCursor(TombstoneKind.Session, Base64.urlEncode(row.id.toArray))
+            case Right(Right(row)) => TombstoneCursor(TombstoneKind.User, row.userId.toString)
+      TombstoneRows(tokens = keptTokens.toList, sessions = keptSessions.toList, users = keptUsers.toList, next = next)
+
+  override def importTombstones(rows: TombstoneRows, now: Instant): Task[Unit] =
+    xa.transactMeasured("import-tombstones"):
+      val users = rows.users.filter(_.expiresAt.isAfter(now))
+      // The users first: the arrival of a user takes its lock for the whole of its transaction, and the check below ("this cell holds no such
+      // user") and the insert are one decision that an arrival of the same user, committed in between, would make wrong (the user would live
+      // here with a tombstone that answers `moved` for them). All the locks are taken before anything is written, in the order of their keys.
+      PostgresUserMoveRepository.lockArrivals(users.map(_.userId))
+      // Each row is written only when this cell holds nothing live under the same key. An existing tombstone is replaced only by one of a
+      // later move (`moved_at`): the one that went on from here to somewhere else and came back by a retired cell's batch is not undone by
+      // it, and a batch delivered again changes nothing.
+      rows.tokens.filter(_.expiresAt.isAfter(now)).foreach: row =>
+        sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
+              SELECT ${row.id}, ${row.toCell}, ${row.clientId}, ${row.expiresAt}, ${row.movedAt}
+              WHERE NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE id = ${row.id})
+              ON CONFLICT (id) DO UPDATE
+              SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at, moved_at = excluded.moved_at
+              WHERE departed_refresh_tokens.moved_at < excluded.moved_at""".update.run()
+      rows.sessions.filter(_.expiresAt.isAfter(now)).foreach: row =>
+        sql"""INSERT INTO departed_sessions (id, public_id, to_cell, expires_at, moved_at)
+              SELECT ${row.id}, ${row.publicId}, ${row.toCell}, ${row.expiresAt}, ${row.movedAt}
+              WHERE NOT EXISTS (SELECT 1 FROM sso_sessions WHERE id = ${row.id})
+              ON CONFLICT (id) DO UPDATE
+              SET public_id = excluded.public_id, to_cell = excluded.to_cell, expires_at = excluded.expires_at, moved_at = excluded.moved_at
+              WHERE departed_sessions.moved_at < excluded.moved_at""".update.run()
+      users.foreach: row =>
+        sql"""INSERT INTO departed_users (user_id, to_cell, expires_at)
+              SELECT ${row.userId}, ${row.toCell}, ${row.expiresAt}
+              WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ${row.userId})
+                AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_id = ${row.userId})
+              ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""".update.run()
+
+  override def removeExpiredTombstones: Task[Int] =
     Clock.instant.flatMap: now =>
-      xa.connectMeasured("remove-expired-departed-refresh-tokens"):
-        sql"DELETE FROM departed_refresh_tokens WHERE expires_at <= $now".update.run()
+      xa.transactMeasured("remove-expired-departed-rows"):
+        sql"DELETE FROM departed_refresh_tokens WHERE expires_at <= $now".update.run() +
+          sql"DELETE FROM departed_sessions WHERE expires_at <= $now".update.run() +
+          sql"DELETE FROM departed_users WHERE expires_at <= $now".update.run()
 
 object PostgresUserDepartureRepository:
   def live: ZLayer[TransactorZIO, Nothing, UserDepartureRepository] =

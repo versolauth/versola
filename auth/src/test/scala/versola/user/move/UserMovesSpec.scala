@@ -265,6 +265,21 @@ object UserMovesSpec extends UnitSpecBase:
           moved <- first.service.flatMap(_.exportUser(userId, None)).either
         yield assertTrue(none == Left(MoveError.NotLeaving), moved == Left(MoveError.NotLeaving), first.moves.read.calls.isEmpty)
       },
+      test("leaves out a session a client this cell does not know joined: what is sealed is the rows that can be used, and the digest says so") {
+        val first = Cell(Some(one))
+        val deleted = documentOne.sessions.head.copy(
+          id = Chunk.fill(32)(9.toByte),
+          publicId = "v1.kz-1.deleted",
+          clients = List(UserMoveDocument.SessionClient("deleted-app", now)),
+        )
+        for
+          _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
+          _ <- first.moves.read.succeedsWith(Some(documentOne.copy(sessions = documentOne.sessions :+ deleted)))
+          _ = first.configuration.find.returns(id => ZIO.succeed(if id == ClientId("deleted-app") then None else Some(app)))
+          _ <- first.configuration.findByTenant.succeedsWith(Vector(app))
+          exported <- first.service.flatMap(_.exportUser(userId, None))
+        yield assertTrue(exported.digest == UserMoveDocument.digest(documentOne))
+      },
       test("is refused when this cell has no key for the cell the user is going to, and when the user is gone") {
         val first = Cell(Some(one), known = Map("kz-1" -> TestEnvConfig.authKeyPair))
         val other = Cell(Some(one))
@@ -285,7 +300,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- cell.moves.read.succeedsWith(Some(documentOne))
           _ <- knowing(cell)
-          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = false, leftOut = Map.empty))
+          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty))
           service <- cell.service
           result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
@@ -308,7 +323,7 @@ object UserMovesSpec extends UnitSpecBase:
           before <- counted
           _ <- cell.moves.read.succeedsWith(Some(documentOne))
           _ <- knowing(cell)
-          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, changed = true, leftOut = Map.empty))
+          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty))
           result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
           drafts <- cell.audit.recorded
           after <- counted
@@ -335,6 +350,7 @@ object UserMovesSpec extends UnitSpecBase:
             Completed.Moved(
               toCell = "kz-2",
               tokens = 1,
+              sessions = 0,
               changed = false,
               leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 3, MoveShape.LeftOut.ConsentUnknownClient -> 1),
             ),
@@ -537,6 +553,18 @@ object UserMovesSpec extends UnitSpecBase:
           unknownClient.moves.write.calls.isEmpty,
           unknownTenant.moves.write.calls.isEmpty,
           narrow.moves.write.calls.isEmpty,
+        )
+      },
+      test("is refused when a session names a client this cell does not know, as the export would have left it out, and nothing is written") {
+        val unknownClient = Cell(Some(two))
+        val sessionsOnly = documentOne.copy(roles = Nil, consents = Nil, refreshTokens = Nil)
+        for
+          _ <- unknownClient.configuration.findByTenant.succeedsWith(Vector(app))
+          _ <- unknownClient.configuration.find.succeedsWith(None)
+          refused <- envelopeOf(sessionsOnly.toJson).flatMap(arriveOf(unknownClient, _))
+        yield assertTrue(
+          refused == Left(MoveError.Document(UserMoveDocument.DocumentError.NotInConfiguration("session_client"))),
+          unknownClient.moves.write.calls.isEmpty,
         )
       },
     ),

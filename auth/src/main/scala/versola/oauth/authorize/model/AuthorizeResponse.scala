@@ -22,3 +22,10 @@ object AuthorizeResponse:
   case class HandedOff(
       location: URL,
   ) extends AuthorizeResponse
+
+  /** The session cookie names a session that moved to another cell with its user (versolauth/versola#1051), or the user's move finished while
+    * the request was answered from it: nothing was started or written here. What the controller answers is its own to say (see
+    * [[AuthorizeEndpointController]]). */
+  case class SessionMoved(
+      cell: String,
+  ) extends AuthorizeResponse

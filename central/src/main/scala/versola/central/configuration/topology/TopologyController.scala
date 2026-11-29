@@ -3,6 +3,7 @@ package versola.central.configuration.topology
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.{EdgeId, EdgeService}
 import versola.central.configuration.resources.ResourceService
+import versola.central.users.{CellRetirementResponse, RetiredCell}
 import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import versola.util.http.{Observability, Unauthorized}
 import zio.http.{Method, Request, Response, Status, handler}
@@ -12,6 +13,7 @@ import zio.schema.*
 import zio.{IO, ZIO}
 
 import java.time.Instant
+import java.util.UUID
 
 /** The topology an operator registers (#557): partitions, regions, cells and the region of an edge site. Read with
   * `edges:read` and changed with `edges:manage`, like the edges and their groups it describes.
@@ -27,6 +29,7 @@ object TopologyController extends AuditedController:
     createCellEndpoint,
     updateCellEndpoint,
     deleteCellEndpoint,
+    cancelRetirementEndpoint,
     setEdgeRegionEndpoint,
     cellsSyncEndpoint,
   )
@@ -55,6 +58,7 @@ object TopologyController extends AuditedController:
           partitions = topology.partitions,
           regions = topology.regions,
           cells = topology.cells.map(cell => CellResponse.of(cell, statuses.get(cell.id))),
+          retiredCells = topology.retired,
         )
       yield Response.json(response.toJson)
     }
@@ -110,19 +114,39 @@ object TopologyController extends AuditedController:
       yield response
     }
 
+  /** Deletes a closed cell with no users. Answers `204` when it is gone, and `202` with `{"retirementId", "heir"}` when the partition has another
+    * cell and the cell's answers are being copied to it first (see [[TopologyService.deleteCell]]). */
   val deleteCellEndpoint =
     (Method.DELETE / "configuration" / "cells").audited(Audit.change("cell", Audit.delete)) -> handler { (request: Request) =>
       for
         _ <- authorizeBasic(request)
         cellId <- request.url.queryZIO[CellId]("cellId")
+        heir <- request.url.queryZIO[Option[CellId]]("heir")
         // `lost=true`: the cell is gone for good with the users it held (see `TopologyService.deleteCell`).
         lost = request.url.queryParams.getAll("lost").headOption.contains("true")
-        // `force=true`: delete although the cell still answers `moved` for refresh tokens, which this makes invalid.
+        // `force=true`: delete now, without handing the answers it keeps for moved users to an heir; those refresh tokens and sessions stop working.
         force = request.url.queryParams.getAll("force").headOption.contains("true")
         _ <- Audit.target(cellId)
-        response <- answered(Status.NoContent)(ZIO.serviceWithZIO[TopologyService](_.deleteCell(cellId, lost, force)))
+        response <- ZIO.serviceWithZIO[TopologyService](_.deleteCell(cellId, lost, force, heir)).map:
+          case CellDeletion.Deleted => Response.status(Status.NoContent)
+          case CellDeletion.Retiring(retirementId, heir) =>
+            Response.json(Json.Obj("retirementId" -> Json.Str(retirementId.toString), "heir" -> Json.Str(heir)).toJson).status(Status.Accepted)
+        .catchAll:
+          case error: TopologyError => refusal(error)
+          case failure: Throwable => ZIO.fail(failure)
       yield response
     }
+
+  /** Cancels a retirement: the cell stays registered and closed; what the heir was given stays there and expires. */
+  val cancelRetirementEndpoint =
+    (Method.DELETE / "configuration" / "cells" / "retirements").audited(Audit.change("cell", Audit.action("cancel-retirement"))) ->
+      handler { (request: Request) =>
+        for
+          _ <- authorizeBasic(request)
+          id <- request.url.queryZIO[UUID]("id")
+          response <- answered(Status.NoContent)(ZIO.serviceWithZIO[TopologyService](_.cancelRetirement(id)))
+        yield response
+      }
 
   /** Where one of the operator's own edge sites is. A body with no `regionId` takes the edge out of any region. */
   val setEdgeRegionEndpoint =
@@ -158,10 +182,12 @@ object TopologyController extends AuditedController:
       case _ => Response.text(error.message)
     Observability.setError(code, Some(error.message)).as(body.status(status))
 
+/** @param retiredCells the cells that were deleted, each with the cell that answers for it now */
 case class TopologyResponse(
     partitions: Vector[PartitionRecord],
     regions: Vector[RegionRecord],
     cells: Vector[CellResponse],
+    retiredCells: Vector[RetiredCell],
 ) derives Schema, JsonCodec
 
 /** A cell as the console reads it: the record, and what the cell's users and moves add to it (versolauth/versola#1051).
@@ -170,7 +196,9 @@ case class TopologyResponse(
   * @param moving how many moves that leave the cell are unfinished
   * @param tokens refresh tokens of moved users the cell still answers `moved` for, from the cell's own report; absent when the
   *   cell did not answer
-  * @param tokensUntil when the last of those tokens expires; absent with `tokens`, or when there are none
+  * @param sessions the same for browser sessions that moved with their users
+  * @param tokensUntil when the last of those tokens and sessions expires; absent with `tokens`, or when there are none
+  * @param retirement the retirement of the cell under way (its answers are being copied to an heir before it is deleted), if there is one
   * @param drainBlocked set on a draining cell that no open cell of its partition can take users from: `no_open_cell`, `settings_differ`
   *   (the open cells are not configured as the cell is; the names are in `drainBlockedSettings`) or `cell_unavailable` (they did not answer)
   * @param drainBlockedSettings the names of the settings the draining cell differs in from the open cells, with `settings_differ`
@@ -189,10 +217,12 @@ case class CellResponse(
     users: Long,
     moving: Long,
     tokens: Option[Long],
+    sessions: Option[Long],
     tokensUntil: Option[Instant],
     drainBlocked: Option[String],
     drainBlockedSettings: List[String],
     settingsDiffer: List[String],
+    retirement: Option[CellRetirementResponse],
 ) derives Schema, JsonCodec
 
 object CellResponse:
@@ -209,10 +239,12 @@ object CellResponse:
       users = status.fold(0L)(_.users),
       moving = status.fold(0L)(_.moving),
       tokens = status.flatMap(_.departures).map(_.tokens),
+      sessions = status.flatMap(_.departures).map(_.sessions),
       tokensUntil = status.flatMap(_.departures).flatMap(_.tokensUntil),
       drainBlocked = status.flatMap(_.drainBlocked),
       drainBlockedSettings = status.fold(Nil)(_.drainBlockedSettings),
       settingsDiffer = status.fold(Nil)(_.settingsDiffer),
+      retirement = status.flatMap(_.retirement).map(CellRetirementResponse.of),
     )
 
 case class SetEdgeRegionRequest(
@@ -231,12 +263,18 @@ case class CellSyncRecord(
     weight: Int,
 ) derives Schema, JsonCodec
 
+/** A cell that was deleted, and the cell that answers for it now. */
+case class RetiredCellSync(id: CellId, heir: CellId) derives Schema, JsonCodec
+
 /** @param region the region of the edge that asked, which is where it looks for an open cell first; `None` for an
   *               edge in no region and for auth
+  * @param retired the cells that were deleted, each with the cell that answers for it now: what names one (a cookie, a token, a `421 moved`) is
+  *                routed to its heir. Never chained: an heir is a cell that is registered or is not known
   */
 case class CellsSyncResponse(
     cells: Vector[CellSyncRecord],
     region: Option[RegionId],
+    retired: Vector[RetiredCellSync],
 ) derives Schema, JsonCodec
 
 object CellsSyncResponse:
@@ -256,6 +294,7 @@ object CellsSyncResponse:
             weight = cell.weight,
           ),
       region = region,
+      retired = topology.retired.map(cell => RetiredCellSync(id = cell.cellId, heir = cell.heir)),
     )
 
 /** A cell as an `auth` is told of it (`GET /configuration/cells/sync`, #1050): the state, the weight and the region, and the public

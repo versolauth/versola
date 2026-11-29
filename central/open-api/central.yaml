@@ -3162,6 +3162,29 @@ paths:
     delete:
       tags: [Topology]
       summary: Delete a cell
+      description: |
+        Deletes a `closed` cell that the directory places no user in and that is part of no unfinished move. A cell that has sent users away
+        still answers `421 moved` for their refresh tokens, browser sessions and (for as long as an access token the cell issued can be
+        live) for the users themselves, and keeps answering for as long as the longest of those lives; so the answers are handed to an
+        heir first.
+
+        When the partition has another cell, nothing is deleted at once: central chooses the heir (the `heir` asked for, else an `open`
+        cell of the partition, else any other cell of it, never a cell that is being retired itself), checks that it is configured as the
+        cell is (the same check a move makes: `409 cell_settings_differ`, `503 cell_unavailable`), records a retirement and answers `202`.
+        A background job copies the cell's tombstones to the heir in batches, sealed for it (central cannot read them), and then
+        deletes the cell and records the heir in one transaction. Until then the cell stays `closed`: it cannot be opened, put to drain,
+        moved to, or chosen as an heir, and it is not deleted again. A cell that is the heir of a retirement under way is not deleted, and no retirement
+        is started into a cell that is being retired itself, whichever of the two requests comes first (`409`). Progress is `retirement` of the cell in `GET /configuration/topology`;
+        `DELETE /configuration/cells/retirements` cancels it. The edges learn the heir with the cells: what names the deleted cell (a
+        cookie, a token, a `421 moved`) is sent to the heir, which answers for it, and the id of a deleted cell, or of one that answers for it, is never registered again.
+
+        `force=true` deletes now, without handing anything over: the refresh tokens, sessions and users the cell answers for are then
+        answered by nobody and stop working, but for those whose user went to the heir, which holds the carried rows itself. It is the only
+        way to delete the last cell of a partition while it still answers for tokens or sessions: it has no heir, and what names it is
+        unknown to the edges afterwards (a new sign-in for a session or cookie, `invalid_grant` for a token).
+
+        `lost=true` is for a cell that is gone (nothing can be read from it): it is deleted at once. When there is an heir it is still recorded,
+        so that carried tokens and sessions whose user went to the heir keep working; the rest end as with `force`.
       operationId: deleteCell
       parameters:
         - name: cellId
@@ -3169,12 +3192,20 @@ paths:
           required: true
           schema:
             $ref: '#/components/schemas/TopologyId'
+        - name: heir
+          in: query
+          required: false
+          description: >-
+            The cell of the same partition that takes over the answers of the deleted cell. Absent, central chooses (see above). It must be
+            another cell of the partition that is not being retired itself.
+          schema:
+            $ref: '#/components/schemas/TopologyId'
         - name: lost
           in: query
           required: false
           description: >-
             `true` when the cell is gone for good with the users it held (its database was lost, a
-            stand is taken down): it is deleted although the directory still places users in it.
+            stand is taken down): it is deleted although the directory still places users in it, and nothing is handed over.
             Those users stay in the directory and cannot sign in until they are deleted. Not the way
             to retire a working cell. The cell still has to be `closed`.
           schema:
@@ -3184,15 +3215,32 @@ paths:
           in: query
           required: false
           description: >-
-            `true` deletes the cell although it still answers `moved` for refresh tokens of users that were moved out of it
-            (`tokens` of the cell in `GET /configuration/topology`), or did not say whether it does. The edge does not know a
-            deleted cell, so those refresh tokens stop working. Does not lift the refusal for a move that is not finished.
+            `true` deletes the cell now, without handing its answers to an heir, although it still answers `moved` for refresh tokens
+            or sessions of users that were moved out of it (`tokens` and `sessions` of the cell in `GET /configuration/topology`), or
+            did not say whether it does. Those tokens and sessions then stop working, but for those whose user lives in the heir.
+            Does not lift the refusal for a move that is not finished.
           schema:
             type: boolean
             default: false
       responses:
+        '202':
+          description: >-
+            The cell has an heir and is being retired: its answers are copied to the heir, and it is deleted when that is done.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  retirementId:
+                    type: string
+                    format: uuid
+                  heir:
+                    $ref: '#/components/schemas/TopologyId'
+                required: [retirementId, heir]
         '204':
           description: Cell deleted.
+        '400':
+          description: The `heir` is not another cell of the partition, or does not exist.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -3200,9 +3248,39 @@ paths:
         '409':
           description: >-
             The cell is `open` or `draining`, or the user directory still places users in it, or a move from or to it
-            is not finished, or it still answers `moved` for refresh tokens of moved users (or did not answer in
-            time) and `force` is not `true`. `lost=true` skips the last three, not the state rule. Only a `closed`
-            cell that holds no user and has no move under way is deleted.
+            is not finished, or a retirement is under way from it or to it, or the `heir` is being retired itself, or the id is
+            of a cell that was deleted (for a registration), or, for the last cell of its partition, it still answers `moved` for refresh tokens or
+            sessions of moved users (or did not answer in time) and `force` is not `true`. `lost=true` skips the directory, the moves
+            and the tokens, not the state rule. Also `{"error": "cell_settings_differ", "settings": [...]}`: the heir is not configured as the cell is
+            (the names of the fingerprints, never their values).
+        '503':
+          description: '`{"error": "cell_unavailable"}`: the cell or the heir did not say what it is configured with.'
+
+  /configuration/cells/retirements:
+    delete:
+      tags: [Topology]
+      summary: Cancel the retirement of a cell
+      description: >-
+        Cancels a retirement that is under way: the cell stays registered and `closed`, and what the heir was given stays there (it
+        expires). The cell can be opened or retired again.
+      operationId: cancelCellRetirement
+      parameters:
+        - name: id
+          in: query
+          required: true
+          description: '`retirement.id` of the cell in `GET /configuration/topology`.'
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: The retirement is cancelled.
+        '400':
+          description: The id is not a UUID.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: There is no such retirement.
 
   /configuration/cells/rebalance:
     post:
@@ -8165,7 +8243,61 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/CellStatus'
-      required: [partitions, regions, cells]
+        retiredCells:
+          type: array
+          description: >-
+            The cells that were deleted, each with the cell that answers for it now. An id in it, as the cell or as the heir, is never registered again. Never
+            chained: when the heir is deleted in turn the rows that named it name its heir.
+          items:
+            type: object
+            properties:
+              cellId:
+                $ref: '#/components/schemas/TopologyId'
+              heir:
+                $ref: '#/components/schemas/TopologyId'
+              retiredAt:
+                type: string
+                format: date-time
+            required: [cellId, heir, retiredAt]
+      required: [partitions, regions, cells, retiredCells]
+    CellRetirement:
+      type: object
+      description: >-
+        The retirement of a cell under way: its answers are being copied to `heir`, after which it is deleted
+        (`DELETE /configuration/cells`).
+      properties:
+        id:
+          type: string
+          format: uuid
+        heir:
+          $ref: '#/components/schemas/TopologyId'
+        state:
+          type: string
+          enum: [running, failed]
+          description: >-
+            `running`, also while it waits to try a failed step again. `failed` once `user-moves.max-attempts` steps in a row failed:
+            it is tried again only every `user-moves.parked-for`, and a repaired cell finishes it.
+        copied:
+          type: integer
+          format: int64
+          description: How many tombstones (refresh tokens, sessions and users) were copied so far.
+        total:
+          type: integer
+          format: int64
+          description: How many the cell reported when the retirement started; absent when it did not say.
+        failure:
+          type: string
+          enum: [cell_unavailable, heir_unavailable, export_failed, import_failed, delete_failed]
+          description: >-
+            The closed code of the last failed step; absent when the last attempt did not fail. `cell_unavailable`: the cell is not registered or did not answer; `heir_unavailable`: the same of the heir; `export_failed`: the cell did not hand over a batch; `import_failed`: the heir did not
+            take it; `delete_failed`: everything is copied and the cell could not be deleted (it holds users or is part of a move again).
+        startedAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+      required: [id, heir, state, copied, startedAt, updatedAt]
     CellStatus:
       description: >-
         A cell as `GET /configuration/topology` answers it: the record, and what the users and the moves add to it.
@@ -8188,10 +8320,18 @@ components:
                 How many refresh tokens of users moved out of the cell it still answers `moved` for, from the cell's own
                 report (`GET /users/departures/summary`). Absent when the cell did not answer in time: that is not an error of
                 the request.
+            sessions:
+              type: integer
+              format: int64
+              description: >-
+                How many browser sessions of users moved out of the cell it still answers `moved` for, from the same report. Absent when
+                the cell did not answer.
             tokensUntil:
               type: string
               format: date-time
-              description: When the last of those tokens expires. Absent with `tokens`, or when there are none.
+              description: When the last of those tokens and sessions expires. Absent with `tokens`, or when there are none.
+            retirement:
+              $ref: '#/components/schemas/CellRetirement'
             drainBlocked:
               type: string
               enum: [no_open_cell, settings_differ, cell_unavailable]
@@ -8210,7 +8350,7 @@ components:
                 type: string
               description: >-
                 The names of the fingerprints (`passwords-secret`, `password-hashing`, `refresh-tokens-secret`,
-                `antifraud-subject-secret`, `issuer`, `mutual-tls-external-url`) in which the cell differs from another cell of its
+                `sessions-secret`, `session-cookie-secret`, `user-agent-cookie-secret`, `antifraud-subject-secret`, `issuer`, `mutual-tls-external-url`) in which the cell differs from another cell of its
                 partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
                 compared.
           required: [users, moving, drainBlockedSettings, settingsDiffer]

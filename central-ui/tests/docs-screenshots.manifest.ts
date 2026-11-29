@@ -464,7 +464,7 @@ const cellsState: MockState = {
   regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
   cells: [
     { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240 },
-    { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, tokens: 12, tokensUntil: '2026-12-01T10:00:00Z' },
+    { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, tokens: 12, sessions: 7, tokensUntil: '2026-12-01T10:00:00Z' },
     { id: 'kz-3', regionId: 'astana', internalUrl: 'http://auth-kz-3.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-3-2026')], users: 9120 },
   ],
   moves: [
@@ -483,6 +483,19 @@ const cellsState: MockState = {
 const cellsDifferState: MockState = {
   ...cellsState,
   cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, settingsDiffer: ['issuer', 'passwords-secret'] } : cell),
+};
+/** A closed cell with no users left in it, which is what a cell is when it is deleted: its answers for moved-out users go to an heir first. */
+const cellsClosedState: MockState = {
+  ...cellsState,
+  moves: [],
+  cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, state: 'closed', weight: 0, users: 0, tokens: 14, sessions: 6, tokensUntil: '2027-02-10T10:00:00Z' } : cell),
+};
+/** The same cell once its deletion has been asked for: its answers are being copied to kz-1. */
+const cellsRetiringState: MockState = {
+  ...cellsClosedState,
+  cells: (cellsClosedState.cells ?? []).map(cell => cell.id === 'kz-3'
+    ? { ...cell, retirement: { id: '00000000-0000-7000-8000-000000000003', heir: 'kz-1', state: 'running', copied: 120, total: 400, failure: null, startedAt: '2026-11-29T10:00:00Z', updatedAt: '2026-11-29T10:01:00Z' } }
+    : cell),
 };
 const cellsRebalanceState: MockState = {
   ...cellsState,
@@ -915,6 +928,7 @@ const consoleShots: DocsShot[] = [
       await page.getByRole('button', { name: 'Open cell kz-1' }).click();
       await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Placement' })).toContainText('New users are placed here');
       await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Public keys' })).toContainText('kz-1-2026');
+      await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Users and moves' })).toContainText('Carried browser sessions');
     },
   },
   {
@@ -922,6 +936,30 @@ const consoleShots: DocsShot[] = [
     before: async page => {
       await page.getByRole('button', { name: 'Open cell kz-2' }).click();
       await expect(sidePanel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Carried refresh tokens');
+      await expect(sidePanel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Carried browser sessions');
+    },
+  },
+  {
+    name: 'console/cell-delete-dialog', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsClosedState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await sidePanel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+      await expect(dialog).toContainText('these answers go to an heir');
+      await expect(dialog.getByLabel('Heir (Optional)')).toContainText('Chosen automatically');
+      await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeVisible();
+    },
+  },
+  {
+    name: 'console/cell-retiring', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsRetiringState,
+    before: async page => {
+      const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+      await expect(row).toContainText('Retiring');
+      await expect(row).toContainText('To kz-1 · 120 of 400 copied');
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      const retirement = sidePanel(page, 'kz-3').getByRole('region', { name: 'Retirement' });
+      await expect(retirement).toContainText('120 of 400 copied');
+      await retirement.scrollIntoViewIfNeeded();
     },
   },
   {

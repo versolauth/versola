@@ -765,7 +765,7 @@ object AuthClientSpec extends ZIOSpecDefault:
                 else if request.url.path.encode.endsWith("fingerprints") then
                   Response.json("""{"fingerprints":{"issuer":"aa","passwords-secret":"bb"}}""")
                 else if request.url.path.encode.endsWith("summary") then
-                  Response.json("""{"leaving":1,"moved":2,"tokens":3,"tokensUntil":"2027-01-01T00:00:00Z"}""")
+                  Response.json("""{"leaving":1,"moved":2,"tokens":3,"sessions":4,"recentUsers":5,"tokensUntil":"2027-01-01T00:00:00Z"}""")
                 else Response.status(Status.NoContent),
               ),
           ).toRoutes,
@@ -788,7 +788,14 @@ object AuthClientSpec extends ZIOSpecDefault:
         move = "moveId" -> Json.Str(moveId.toString)
       yield assertTrue(
         exported == AuthClient.DepartureExport("ZW52ZWxvcGU", "ZGlnZXN0", Instant.parse("2026-11-28T10:00:00Z")),
-        summary == AuthClient.DeparturesSummary(leaving = 1, moved = 2, tokens = 3, tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z"))),
+        summary == AuthClient.DeparturesSummary(
+          leaving = 1,
+          moved = 2,
+          tokens = 3,
+          sessions = 4,
+          recentUsers = 5,
+          tokensUntil = Some(Instant.parse("2027-01-01T00:00:00Z")),
+        ),
         withoutActor.map(r => (r._1, r._2)) == Vector(
           (Method.POST, "users/departures"),
           (Method.GET, "users/departures/export"),
@@ -814,6 +821,47 @@ object AuthClientSpec extends ZIOSpecDefault:
         withoutActor(5)._3 == s"userId=$userId",
         // the discard names the move: the cell removes the arrival of that move and no other
         withoutActor(6)._3.split("&").toSet == Set(s"userId=$userId", s"moveId=$moveId"),
+      )
+    }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),
+    test("the calls of a retirement send what the contract names: the batch is asked of the cell and delivered to the heir, the envelope untouched") {
+      val retirementId = UUID.fromString("00000000-0000-7000-8000-0000000000c1")
+      for
+        seen <- Ref.make(Vector.empty[(Method, String, String)])
+        _ <- TestClient.addRoutes(
+          Handler.fromFunctionZIO[Request](request =>
+            request.body.asString.orDie.flatMap: body =>
+              seen.update(_ :+ ((request.method, request.url.path.encode, body))).as(
+                if request.url.path.encode.endsWith("export") then Response.json("""{"envelope":"ZW52ZWxvcGU","next":"s:AQID","rows":7}""")
+                else Response.status(Status.NoContent),
+              ),
+          ).toRoutes,
+        )
+        client <- ZIO.service[AuthClient]
+        first <- client.exportTombstones(CellId("kz-1"), retirementId, CellId("kz-2"), None, 500)
+        last <- client.exportTombstones(CellId("kz-1"), retirementId, CellId("kz-2"), Some("s:AQID"), 500)
+        _ <- client.importTombstones(CellId("kz-2"), retirementId, CellId("kz-1"), Some("s:AQID"), "ZW52ZWxvcGU")
+        sent <- seen.get
+        bodies = sent.map(call => call._3.fromJson[Json.Obj].toOption.get)
+      yield assertTrue(
+        first == AuthClient.TombstoneExport("ZW52ZWxvcGU", Some("s:AQID"), 7),
+        last == first,
+        sent.map(call => (call._1, call._2.stripPrefix("/"))) == Vector(
+          (Method.POST, "cell/tombstones/export"),
+          (Method.POST, "cell/tombstones/export"),
+          (Method.POST, "cell/tombstones/import"),
+        ),
+        bodies(0) == Json.Obj(
+          "retirementId" -> Json.Str(retirementId.toString),
+          "to" -> Json.Str("kz-2"),
+          "limit" -> Json.Num(500),
+        ),
+        bodies(1).fields.toMap.get("after").contains(Json.Str("s:AQID")),
+        bodies(2) == Json.Obj(
+          "envelope" -> Json.Str("ZW52ZWxvcGU"),
+          "retirementId" -> Json.Str(retirementId.toString),
+          "from" -> Json.Str("kz-1"),
+          "after" -> Json.Str("s:AQID"),
+        ),
       )
     }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),
     test(

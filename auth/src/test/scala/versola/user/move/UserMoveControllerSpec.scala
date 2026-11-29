@@ -209,17 +209,31 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         val service = stub[UserMoves]
         for
           _ = service.summary.returnsWith(
-            ZIO.succeed(DepartureSummary(leaving = 1, moved = 2, tokens = 3, tokensUntil = Some(Instant.parse("2026-12-01T00:00:00Z")))),
+            ZIO.succeed(DepartureSummary(
+              leaving = 1,
+              moved = 2,
+              tokens = 3,
+              sessions = 4,
+              recentUsers = 5,
+              tokensUntil = Some(Instant.parse("2026-12-01T00:00:00Z")),
+            )),
           )
           full <- call(Request.get(URL.decode("/users/departures/summary").toOption.get), service)
           fullBody <- body(full)
-          _ = service.summary.returnsWith(ZIO.succeed(DepartureSummary(leaving = 0, moved = 0, tokens = 0, tokensUntil = None)))
+          _ = service.summary.returnsWith(ZIO.succeed(DepartureSummary(
+            leaving = 0,
+            moved = 0,
+            tokens = 0,
+            sessions = 0,
+            recentUsers = 0,
+            tokensUntil = None,
+          )))
           empty <- call(Request.get(URL.decode("/users/departures/summary").toOption.get), service)
           emptyBody <- body(empty)
         yield assertTrue(
           full.status == Status.Ok,
-          fullBody == """{"leaving":1,"moved":2,"tokens":3,"tokensUntil":"2026-12-01T00:00:00Z"}""",
-          emptyBody == """{"leaving":0,"moved":0,"tokens":0,"tokensUntil":null}""",
+          fullBody == """{"leaving":1,"moved":2,"tokens":3,"sessions":4,"recentUsers":5,"tokensUntil":"2026-12-01T00:00:00Z"}""",
+          emptyBody == """{"leaving":0,"moved":0,"tokens":0,"sessions":0,"recentUsers":0,"tokensUntil":null}""",
         )
       },
     ),

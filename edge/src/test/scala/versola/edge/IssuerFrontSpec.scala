@@ -3,6 +3,7 @@ package versola.edge
 import io.opentelemetry.api
 import versola.edge.model.EdgeId
 import versola.util.Secret
+import versola.util.http.MovedReplay
 import zio.*
 import zio.http.*
 import zio.metrics.{Metric, MetricLabel}
@@ -25,7 +26,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
     EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), None, None, state, weight)
 
   // One open cell, so that placement has one answer; the second is reached only by what names it.
-  private val topology = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None)
+  private val topology = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty)
 
   private def b64(json: String) = Base64.getUrlEncoder.withoutPadding.encodeToString(json.getBytes("UTF-8"))
 
@@ -125,7 +126,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
 
   private def rolls = TestRandom.feedDoubles(List.fill(20)(0.0)*)
 
-  private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None)
+  private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None, retired = Map.empty)
 
   private def hosts(seen: Ref[List[Request]]) = seen.get.map(_.reverse.map(_.url.path.segments.headOption.getOrElse("")))
 
@@ -212,7 +213,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         )
       },
       test("with no cell registered everything goes to the configured auth, and with none open a new request has nowhere to go") {
-        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None)
+        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty)
         assertTrue(
           where(routing("challenge", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-2.abc.def")), CellTopology.empty) == Right(None),
           where(routing("authorize"), CellTopology.empty) == Right(None),
@@ -282,7 +283,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         yield assertTrue(response.status == Status.NotFound, called.isEmpty)
       },
       test("registered cells that none takes answer a new request 503, and a body over the limit is refused unread by a cell") {
-        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None)
+        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty)
         for
           (seen, call) <- front(shut)(_ => Response.ok)
           placed <- call(Request.get(url("https://idp.example/authorize")))
@@ -437,7 +438,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         )
       },
       test("with no other cell that takes users there is no second attempt") {
-        val onlyOne = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None)
+        val onlyOne = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty)
         for
           _ <- rolls
           (seen, call, cells) <- frontOf(table(onlyOne), unreachable = Set.empty)(_ => unavailable)
@@ -491,4 +492,221 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         )
       },
     ).provideLayer(TestClient.layer ++ Scope.default) @@ TestAspect.silentLogging @@ TestAspect.sequential,
+    suite("a session that moved to another cell with its user")(
+      suite("which requests ask for it")(
+        test("only a request that may be sent again and reads the session cookie carries the header: GET and POST /authorize, GET /logout") {
+          assertTrue(
+            IssuerFront.followsMoved(Method.GET, List("authorize")),
+            IssuerFront.followsMoved(Method.POST, List("authorize")),
+            IssuerFront.followsMoved(Method.GET, List("logout")),
+            // the confirmation of a logout is posted to the cell that showed it, and the steps carry the conversation
+            !IssuerFront.followsMoved(Method.POST, List("logout")),
+            !IssuerFront.followsMoved(Method.GET, List("challenge", "otp")),
+            !IssuerFront.followsMoved(Method.POST, List("challenge", "otp")),
+          )
+        },
+      ),
+      test(
+        "the request is sent again once, to the cell the 421 names, with its cookies, query and body, and the answer of that cell is the browser's",
+      ) {
+        for
+          _ <- rolls
+          (seen, call, cells) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then movedTo("kz-2") else cookieIssued(name))
+          get <- call(Request.get(url("https://idp.example/authorize?client_id=web&prompt=none")).addHeader(Header.Custom("Cookie", movedCookie)))
+          afterGet <- seen.get.map(_.reverse)
+          aside <- cells.aside
+          (postSeen, postCall, _) <- frontOf(table(both), unreachable = Set.empty)(name =>
+            if name == "kz-1" then movedTo("kz-2") else cookieIssued(name),
+          )
+          post <- postCall(post("authorize", "client_id" -> "web", "state" -> "s").addHeader(Header.Custom("Cookie", movedCookie)))
+          afterPost <- postSeen.get.map(_.reverse)
+          postBodies <- ZIO.foreach(afterPost)(_.body.asString)
+        yield assertTrue(
+          get.status == Status.Ok,
+          get.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.")),
+          afterGet.map(_.url.path.segments.headOption.getOrElse("")) == List("kz-1", "kz-2"),
+          // the first attempt asks for the answer, the one that follows does not: it is the last, so a loop is not possible
+          afterGet.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), None),
+          afterGet.forall(_.url.queryParams.getAll("prompt").toList == List("none")),
+          afterGet.forall(_.headers.get("Cookie").exists(_.contains("v1.kz-1.abc.def"))),
+          // a cell that answered `moved` served the request: it is not left out of placement
+          aside.isEmpty,
+          post.status == Status.Ok,
+          afterPost.map(_.url.path.segments.headOption.getOrElse("")) == List("kz-1", "kz-2"),
+          postBodies.forall(body => body.contains("client_id=web") && body.contains("state=s")),
+        )
+      },
+      test("a logout is sent again the same way, and the cell that took the session answers it") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then movedTo("kz-2") else ok(name))
+          answer <- call(Request.get(url("https://idp.example/logout?state=s")).addHeader(Header.Custom("Cookie", movedCookie)))
+          reached <- hosts(seen)
+        yield assertTrue(answer.status == Status.Ok, reached == List("kz-1", "kz-2"))
+      },
+      test("the second answer is final: a 421 from the cell it was sent to is relayed, and nothing is sent a third time") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => movedTo(if name == "kz-1" then "kz-2" else "kz-1"))
+          answer <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", movedCookie)))
+          reached <- hosts(seen)
+        yield assertTrue(answer.status == Status.MisdirectedRequest, reached == List("kz-1", "kz-2"))
+      },
+      test("a POST /logout and the steps under /challenge are not sent again, and are not asked to answer `moved`: the 421 is relayed as it is") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then movedTo("kz-2") else ok(name))
+          logout <- call(post("logout", "csrf_token" -> "t").addHeader(Header.Custom("Cookie", movedCookie)))
+          step <- call(post("challenge/otp", "code" -> "1").addHeader(Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")))
+          reached <- hosts(seen)
+          sent <- seen.get.map(_.reverse)
+        yield assertTrue(
+          logout.status == Status.MisdirectedRequest,
+          step.status == Status.MisdirectedRequest,
+          reached == List("kz-1", "kz-1"),
+          sent.forall(_.headers.get(MovedReplay.Header).isEmpty),
+        )
+      },
+      test("a 421 that names a cell this edge does not know, the same cell, or is not a `moved` answer is relayed and not followed") {
+        for
+          _ <- rolls
+          results <- ZIO.foreach(
+            List(
+              movedTo("kz-9"),
+              movedTo("kz-1"),
+              Response.json("""{"error":"other","cell":"kz-2"}""").status(Status.MisdirectedRequest),
+              Response.text("not json").status(Status.MisdirectedRequest),
+              Response.json("""{"error":"moved","cell":"kz-2"}""").status(Status.Ok),
+            ),
+          ): first =>
+            for
+              (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then first else ok(name))
+              answer <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", movedCookie)))
+              reached <- hosts(seen)
+            yield (answer.status, reached)
+        yield assertTrue(
+          results == List(
+            (Status.MisdirectedRequest, List("kz-1")),
+            (Status.MisdirectedRequest, List("kz-1")),
+            (Status.MisdirectedRequest, List("kz-1")),
+            (Status.MisdirectedRequest, List("kz-1")),
+            (Status.Ok, List("kz-1")),
+          ),
+        )
+      },
+      test("the header a client sent is not passed on, on the requests that ask for it or on any other") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(ok)
+          _ <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom(MovedReplay.Header, "1")))
+          _ <- call(post("challenge/otp", "code" -> "1").addHeader(Header.Custom(MovedReplay.Header, "1")))
+          _ <- call(post("logout", "csrf_token" -> "t").addHeader(Header.Custom(MovedReplay.Header, "1")))
+          sent <- seen.get.map(_.reverse)
+        yield assertTrue(
+          // the first is the edge's own, one value; the others carry none
+          sent.map(_.headers.toList.count(_.headerName.equalsIgnoreCase(MovedReplay.Header))) == List(1, 0, 0),
+        )
+      },
+      test("a 421 is not a cell that did not serve") {
+        assertTrue(
+          !CellHealth.refused(Status.MisdirectedRequest, Headers.empty),
+          CellHealth.refused(Status.ServiceUnavailable, Headers.empty),
+        )
+      },
+    ).provideLayer(TestClient.layer ++ Scope.default) @@ TestAspect.silentLogging @@ TestAspect.sequential,
+    suite("a cell that was deleted is answered for by its heir")(
+      test("what names it, a cookie, a request_uri or the sid of a hint, goes to the heir, and any other id is unknown, as before") {
+        assertTrue(
+          where(routing("challenge/otp", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-0.abc.def")), afterRetirement) == Right(Some("kz-1")),
+          where(routing("authorize", cookies = Map("__Host-SSO_SESSION" -> "v1.kz-0.abc.def")), afterRetirement) == Right(Some("kz-1")),
+          where(
+            routing("authorize", query = Map("request_uri" -> "urn:ietf:params:oauth:request_uri:v1.kz-0.abc")),
+            afterRetirement,
+          ) == Right(Some("kz-1")),
+          where(routing("logout", query = Map("id_token_hint" -> idTokenOf("v1.kz-0.AAAA"))), afterRetirement) == Right(Some("kz-1")),
+          // an id nobody had is placed like a request with none, and one whose heir this edge does not know is unknown too
+          where(routing("challenge", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-9.abc.def")), afterRetirement) == Right(Some("kz-1")),
+          where(routing("challenge", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-8.abc.def")), afterRetirement) == Right(Some("kz-1")),
+          // a cell that is there is itself, whatever the table says of others
+          where(routing("challenge/otp", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-2.abc.def")), afterRetirement) == Right(Some("kz-2")),
+        )
+      },
+      test("the request is sent to the heir, and the heir is the cell that is set aside when it does not serve") {
+        for
+          _ <- rolls
+          (seen, call, cells) <- frontOf(table(afterRetirement), unreachable = Set("kz-1"))(ok)
+          _ <- call(Request.get(url("https://idp.example/logout")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-0.abc.def")))
+          aside <- cells.aside
+        yield assertTrue(aside == Set("kz-1"))
+      },
+      test("a 421 moved that names a deleted cell is followed once, to its heir") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(afterRetirement), unreachable = Set.empty)(name => if name == "kz-2" then movedTo("kz-0") else ok(name))
+          answer <- call(
+            Request.get(url("https://idp.example/authorize?prompt=none")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-2.abc.def")),
+          )
+          reached <- hosts(seen)
+        yield assertTrue(answer.status == Status.Ok, reached == List("kz-2", "kz-1"))
+      },
+      test("a value of the deleted cell whose user lives in a third cell is followed once: to the heir, which says moved, and then to the third") {
+        // `kz-0` is deleted and `kz-1` answers for it; the user went to `kz-2`, which the heir knows from the tombstone it was given
+        for
+          _ <- rolls
+          (seen, call, _) <-
+            frontOf(table(afterRetirement), unreachable = Set.empty)(name => if name == "kz-1" then movedTo("kz-2") else cookieIssued(name))
+          answer <- call(
+            Request.get(url("https://idp.example/authorize?prompt=none")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-0.abc.def")),
+          )
+          reached <- hosts(seen)
+          sent <- seen.get.map(_.reverse)
+        yield assertTrue(
+          answer.status == Status.Ok,
+          // routing it to the heir is not a follow: the request is sent twice, once to the heir and once to the cell it names
+          reached == List("kz-1", "kz-2"),
+          sent.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), None),
+          answer.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.")),
+        )
+      },
+      test("the limit holds: an heir that names the deleted cell again is not followed back to itself, and the answer is the browser's") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(afterRetirement), unreachable = Set.empty)(name => movedTo("kz-0"))
+          answer <- call(
+            Request.get(url("https://idp.example/authorize?prompt=none")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-0.abc.def")),
+          )
+          reached <- hosts(seen)
+        yield assertTrue(answer.status == Status.MisdirectedRequest, reached == List("kz-1"))
+      },
+      test("a 421 moved that names an id nobody had, or a deleted cell whose heir is not known, is relayed and not followed") {
+        for
+          _ <- rolls
+          results <- ZIO.foreach(List("kz-9", "kz-8")): named =>
+            for
+              (seen, call, _) <- frontOf(table(afterRetirement), unreachable = Set.empty)(name => if name == "kz-2" then movedTo(named) else ok(name))
+              answer <- call(
+                Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-2.abc.def")),
+              )
+              reached <- hosts(seen)
+            yield (answer.status, reached)
+        yield assertTrue(results == List((Status.MisdirectedRequest, List("kz-2")), (Status.MisdirectedRequest, List("kz-2"))))
+      },
+    ).provideLayer(TestClient.layer ++ Scope.default) @@ TestAspect.silentLogging @@ TestAspect.sequential,
   )
+
+  /** `kz-0` was deleted and `kz-1` answers for it; `kz-8` was deleted and its heir is no cell this edge knows. */
+  private val afterRetirement = CellTopology(
+    Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)),
+    region = None,
+    retired = Map("kz-0" -> "kz-1", "kz-8" -> "kz-7"),
+  )
+
+  private val movedCookie = "__Host-SSO_SESSION=v1.kz-1.abc.def"
+
+  /** What a cell answers a session cookie that names a session that moved to `cell`. */
+  private def movedTo(cell: String) =
+    Response.json(s"""{"error":"moved","cell":"$cell"}""").status(Status.MisdirectedRequest)
+
+  /** The cell that took the session: the page, and the session under its own routing key. */
+  private def cookieIssued(cell: String) =
+    Response.text(cell).addHeader(Header.Custom("Set-Cookie", s"__Host-SSO_SESSION=v1.$cell.abc.def; Path=/; Secure; HttpOnly; SameSite=Lax"))

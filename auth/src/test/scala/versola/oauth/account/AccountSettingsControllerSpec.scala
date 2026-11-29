@@ -12,6 +12,7 @@ import versola.oauth.conversation.ConversationRenderService
 import versola.oauth.model.RefreshToken
 import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.SessionService
+import versola.oauth.session.model.SessionId
 import versola.oauth.session.model.{PublicSessionId, SessionUnderUserAgent}
 import versola.user.UserRepository
 import versola.user.model.UserId
@@ -153,6 +154,8 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
     new UserDepartures:
       override def refuse(userId: UserId) = ZIO.fail(refusal)
       override def refuseToken(token: MAC.Of[RefreshToken], clientId: versola.oauth.client.model.ClientId) = ZIO.fail(refusal)
+      override def refuseSession(id: MAC.Of[SessionId]) = ZIO.fail(refusal)
+      override def refuseSessionOf(publicId: PublicSessionId) = ZIO.fail(refusal)
 
   private def controllerTestCase(
       description: String,

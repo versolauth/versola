@@ -28,7 +28,7 @@ object AuthMetrics:
     refreshTokenReboundTotal.increment
 
   /** A request was answered `421 moved`: the user, or the refresh token, went to another cell (versolauth/versola#1051). `endpoint` is one
-    * of `token`, `userinfo`, `revoke`, `introspect`. Its rate says how many clients still call the cell a user left. */
+    * of `token`, `userinfo`, `revoke`, `introspect`, `authorize`, `logout` (the last two for a session cookie). Its rate says how many clients still call the cell a user left. */
   def movedAnswered(endpoint: String): UIO[Unit] =
     movedAnswersTotal.tagged(label("endpoint", endpoint)).increment
 
@@ -58,6 +58,7 @@ object AuthMetrics:
       case _: AuthorizeResponse.Authorized => authorize("silent")
       case _: AuthorizeResponse.Initialize => authorize("interactive")
       case _: AuthorizeResponse.HandedOff => authorize("handed_off")
+      case _: AuthorizeResponse.SessionMoved => authorize("session_moved")
 
   def authorizeError(reason: String): UIO[Unit] =
     authorize("error", Some(reason))

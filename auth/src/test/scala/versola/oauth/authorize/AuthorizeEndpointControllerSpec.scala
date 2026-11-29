@@ -19,11 +19,12 @@ import versola.oauth.conversation.{
   PasskeyAssertionSubmission,
 }
 import versola.oauth.handoff.CellHandoff
-import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMethod, ConversationCookie}
-import versola.oauth.session.model.{PublicSessionId, SupersededSession}
+import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMethod, ConversationCookie, SessionCookie}
+import versola.oauth.session.SessionService
+import versola.oauth.session.model.{PublicSessionId, SessionId, SupersededSession}
 import versola.user.model.{Login, UserId}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
-import versola.util.http.{NoopTracing, Observability}
+import versola.util.http.{MovedReplay, NoopTracing, Observability}
 import versola.util.{Email, Phone, UnitSpecBase}
 import zio.*
 import zio.http.*
@@ -76,6 +77,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       assertions: Stub[ClientAssertionRepository],
       router: Stub[ConversationRouter],
       renderService: Stub[ConversationRenderService],
+      sessions: Stub[SessionService],
   )
 
   def controllerTestCase(
@@ -98,9 +100,10 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         assertions = stub[ClientAssertionRepository]
         router = stub[ConversationRouter]
         renderService = stub[ConversationRenderService]
+        sessions = stub[SessionService]
         responseService = AuthorizationResponseService.Impl(config, configService, TestEnvConfig.jwksService)
         tracing <- NoopTracing.layer.build
-        services = Services(parser, authService, configService, handoff, assertions, router, renderService)
+        services = Services(parser, authService, configService, handoff, assertions, router, renderService, sessions)
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
             AuthorizeEndpointController.routes
@@ -116,6 +119,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
                   ZEnvironment(assertions) ++
                   ZEnvironment(router) ++
                   ZEnvironment(renderService) ++
+                  ZEnvironment(sessions) ++
                   tracing,
               ),
           ),
@@ -266,6 +270,116 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     )
 
   val spec = suite("AuthorizeEndpointController")(
+    // versolauth/versola#1051: the session cookie names a session that moved to another cell with its user.
+    suite("a session that moved with its user")(
+      controllerTestCase(
+        description = "is answered 421 moved with the cell, never cached, when an edge in front will send the request again; nothing is started",
+        request = Request.get(URL.root / "authorize").addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.MisdirectedRequest,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.SessionMoved("kz-2"))
+          yield (),
+        verify = resp =>
+          resp.body.asString.map(body =>
+            assertTrue(
+              body == """{"error":"moved","cell":"kz-2"}""",
+              resp.header(Header.CacheControl).isDefined,
+              resp.header(Header.SetCookie).isEmpty,
+              resp.header(Header.Location).isEmpty,
+            ),
+          ),
+        verifyServices = services => assertTrue(services.authService.authorize.calls.size == 1),
+      ),
+      controllerTestCase(
+        description = "with no edge in front is a new sign-in, as for an unknown cookie: the request is run again as if it carried no session",
+        request = Request.get(URL.root / "authorize"),
+        expectedStatus = Status.SeeOther,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ = services.authService.authorize.returns:
+              case request if request.sessionId.isDefined => ZIO.succeed(AuthorizeResponse.SessionMoved("kz-2"))
+              case _ => ZIO.succeed(AuthorizeResponse.Initialize(authId))
+          yield (),
+        verify = resp =>
+          ZIO.succeed(
+            assertTrue(
+              resp.header(Header.Location).exists(_.url.path.encode.contains("challenge")),
+              resp.headers(Header.SetCookie).exists(_.value.name == ConversationCookie.name),
+            ),
+          ),
+        verifyServices = services => assertTrue(services.authService.authorize.calls.map(_.sessionId.isDefined) == List(true, false)),
+      ),
+      controllerTestCase(
+        description = "is a new sign-in too for a pushed request, which was consumed and cannot be sent again, even with the header",
+        request = Request.get((URL.root / "authorize").addQueryParam("request_uri", "urn:ietf:params:oauth:request_uri:abc"))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.SeeOther,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ = services.authService.authorize.returns:
+              case request if request.sessionId.isDefined => ZIO.succeed(AuthorizeResponse.SessionMoved("kz-2"))
+              case _ => ZIO.succeed(AuthorizeResponse.Initialize(authId))
+          yield (),
+        verify = resp => ZIO.succeed(assertTrue(resp.status == Status.SeeOther)),
+        verifyServices = services => assertTrue(services.authService.authorize.calls.map(_.sessionId.isDefined) == List(true, false)),
+      ),
+      controllerTestCase(
+        description = "no 421 is answered for a request with no session that moved: the header alone changes nothing",
+        request = Request.get(URL.root / "authorize").addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.SeeOther,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest)
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
+          yield (),
+        verify = resp => ZIO.succeed(assertTrue(resp.header(Header.Location).exists(_.url.path.encode.contains("challenge")))),
+      ),
+      controllerTestCase(
+        description = "the browser is given the session under this cell's routing key the first time it presents the cookie of another cell",
+        request = Request.get(URL.root / "authorize")
+          .addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(SessionCookie.name, "v1.kz-1.abc.def")))),
+        expectedStatus = Status.SeeOther,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest)
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
+            _ <- services.sessions.homeCookie.succeedsWith(
+              Some(SessionCookie(SessionId(Array.fill(32)(1.toByte)), 1.hour, config.security.sessionCookieSecret, config.cellId)),
+            )
+          yield (),
+        verify = resp =>
+          ZIO.succeed(
+            assertTrue(
+              resp.headers(Header.SetCookie).count(_.value.name == SessionCookie.name) == 1,
+              resp.headers(Header.SetCookie).exists(_.value.name == ConversationCookie.name),
+            ),
+          ),
+        verifyServices = services => assertTrue(services.sessions.homeCookie.calls == List("v1.kz-1.abc.def")),
+      ),
+      controllerTestCase(
+        description = "no session cookie is made when this cell holds no such session, and none when the request carries no session cookie",
+        request = Request.get(URL.root / "authorize")
+          .addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(SessionCookie.name, "v1.kz-1.abc.def")))),
+        expectedStatus = Status.SeeOther,
+        setup = services =>
+          for
+            _ <- services.parser.parse.succeedsWith(baseRequest)
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
+            _ <- services.sessions.homeCookie.succeedsWith(None)
+          yield (),
+        verify = resp => ZIO.succeed(assertTrue(!resp.headers(Header.SetCookie).exists(_.value.name == SessionCookie.name))),
+      ),
+    ),
     suite("GET /authorize")(
       controllerTestCase(
         description = "returns BadRequest when parser fails with BadRequest",

@@ -57,7 +57,10 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
   def spec = suite("CellsSyncClient")(
     test("reads the cells, their state and the region of this edge with the sync token") {
       for (topology, request) <-
-          served(s"""{"cells":[${cell("kz-1")},${cell("kz-2", state = "draining")},${cell("kz-3", state = "closed")}],"region":"almaty"}""")
+          served(s"""{"cells":[${cell("kz-1")},${cell(
+              "kz-2",
+              state = "draining",
+            )},${cell("kz-3", state = "closed")}],"region":"almaty","retired":[]}""")
       yield assertTrue(
         request.url.path.encode.contains("edge/sync/cells"),
         request.header(Header.Authorization).contains(Header.Authorization.Bearer(syncToken)),
@@ -66,12 +69,25 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
           Vector("kz-1" -> EdgeCellState.Open, "kz-2" -> EdgeCellState.Draining, "kz-3" -> EdgeCellState.Closed),
         topology.cells.forall(c => c.weight == 70 && c.partitionId == "kz" && c.trust.isEmpty),
         topology.cells.head.mtlsUrl.map(_.encode).contains("https://kz-1.mtls:9443"),
+        topology.retired.isEmpty,
+      )
+    },
+    test("the cells that were deleted are read with their heirs, and resolve to the heir when it is a cell, one step") {
+      for (topology, _) <-
+          served(s"""{"cells":[${cell("kz-1")}],"region":null,"retired":[{"id":"kz-0","heir":"kz-1"},{"id":"kz-8","heir":"kz-7"}]}""")
+      yield assertTrue(
+        topology.retired == Map("kz-0" -> "kz-1", "kz-8" -> "kz-7"),
+        topology.resolve("kz-0").map(_.id).contains("kz-1"),
+        topology.resolve("kz-1").map(_.id).contains("kz-1"),
+        // the heir of kz-8 is no cell this edge knows, and a chain is not followed: unknown
+        topology.resolve("kz-8").isEmpty,
+        topology.resolve("kz-9").isEmpty,
       )
     },
     test("an answer with a state or an address this build cannot read fails the load, so the table it has is kept") {
       for
-        state <- served(s"""{"cells":[${cell("kz-1", state = "paused")}],"region":null}""").exit
-        address <- served(s"""{"cells":[${cell("kz-1", internalUrl = "not a url")}],"region":null}""").exit
+        state <- served(s"""{"cells":[${cell("kz-1", state = "paused")}],"region":null,"retired":[]}""").exit
+        address <- served(s"""{"cells":[${cell("kz-1", internalUrl = "not a url")}],"region":null,"retired":[]}""").exit
       yield assertTrue(state.isFailure, address.isFailure)
     },
     test("the pins of a cell become a trust file of this process's own, the same one for the same pins") {
