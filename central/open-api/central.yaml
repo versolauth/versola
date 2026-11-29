@@ -1621,8 +1621,8 @@ paths:
         names the new cell, the new cell is told to keep the arrival, and the old cell drops what it held. Browser sessions, conversations,
         authorization codes, remembered devices and attempt counters end with the move; a person signed in in a
         browser signs in again, and an app holding a refresh token keeps working (the old cell answers `moved` and the
-        edge repeats the call to the new one). The audit log, the antifraud events and counters, and the revocation
-        records stay in the old cell.
+        edge repeats the call to the new one). The user's unexpired revocation records travel too. The audit log and the
+        antifraud events and counters stay in the old cell.
 
         A failure before the directory is changed is retried five times with a backoff and then abandoned: the new cell
         forgets the user, the old one serves it again, and the move is `failed` with an `error` code (`abandoning` until that

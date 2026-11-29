@@ -14,18 +14,16 @@ import scala.util.Try
   * sign-in, which carries no routing value yet, at an open cell, and once a cell has not answered it places new sign-ins at the
   * cells that do, for a short time, and retries the sign-in it was in the middle of at another cell.
   *
-  * The second cell is stopped by finding its process (the one `CellStand` started, which is the only one with `-Denv.path` naming
-  * a file `e2e-cell-*`) and started again with the same launcher, configuration and ports. `CellStand` has no handle to stop and
-  * start the cell, and it is not edited for this: what this spec does to the cell is its own. The cell is left stopped when the spec ends (the process this spec started is
-  * stopped with the test, and `CellStand` stops its own, which is already gone), and the cells' states are put back by `whileSecondTakesUsers`.
+  * The second cell is stopped and started again through the stand (`CellStand.stopSecond`, `startSecond`): the stand is shared by the
+  * specs of a run, so the cell is started again before this spec ends, whatever happens, and the cells' states are put back by
+  * `whileSecondTakesUsers`.
   *
   * Both cells are open at full weight while the spec runs, so without the fix about half of the starts would be placed at the
   * stopped cell and fail.
   */
 object CellOutageSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2EConfig & Client & CellStand]:
 
-  // The ports `CellStand` starts the second cell on: `PORT`, `DPORT`, `APORT`, `MPORT`.
-  private val SecondCellEnvironment = Map("PORT" -> "9051", "DPORT" -> "9052", "APORT" -> "9057", "MPORT" -> "9058")
+  // The diagnostics port `CellStand` starts the second cell on.
   private val DiagnosticsUrl = "http://localhost:9052/readiness"
 
   /** The sign-ins started while the cell is down. */
@@ -59,47 +57,6 @@ object CellOutageSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2ECo
     yield cookie
 
   /** The processes of the second cell and what they were started with: the file the cell's configuration is in. */
-  private def secondCell: Task[(List[ProcessHandle], Option[String])] =
-    ZIO.attemptBlocking:
-      val handles = ProcessHandle.allProcesses().nn.iterator().nn.asScala.toList.filter(handle => envPath(handle).isDefined)
-      (handles, handles.flatMap(envPath).headOption)
-
-  private def envPath(handle: ProcessHandle): Option[String] =
-    Option(handle.info().nn.arguments().nn.orElse(null))
-      .flatMap(_.find(argument => argument.startsWith("-Denv.path=") && argument.contains("e2e-cell-")))
-      .map(_.stripPrefix("-Denv.path="))
-
-  /** Stops the second cell, children first, and waits until nothing of it is alive. */
-  private def stopSecondCell: Task[Option[String]] =
-    secondCell.flatMap: (handles, conf) =>
-      ZIO.attemptBlocking:
-        val all = handles.flatMap(handle => handle.descendants().nn.iterator().nn.asScala.toList :+ handle).distinct
-        all.foreach(_.destroy())
-        all.foreach: handle =>
-          Try(handle.onExit().nn.get(30, TimeUnit.SECONDS)).failed.foreach(_ => handle.destroyForcibly())
-        conf
-
-  /** Starts the second cell again as `CellStand` did: the same launcher and configuration file, the same ports, from the repository
-    * root. Its database was migrated by the first run. The process is stopped when `scope` closes. */
-  private def startSecondCell(config: E2EConfig, conf: String): ZIO[Scope, Throwable, Unit] =
-    ZIO.acquireRelease(
-      ZIO.attemptBlocking:
-        val root = Path.of(config.authEnvConf).toAbsolutePath.nn.normalize.nn.getParent.nn.getParent.nn.getParent.nn
-        val launcher = Path.of(config.authLauncher).toAbsolutePath.nn.normalize.nn.toString
-        val log = Files.createTempFile("e2e-cell-outage-", ".log").nn
-        val builder = ProcessBuilder(launcher, s"-Denv.path=$conf").directory(root.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
-        SecondCellEnvironment.foreach((key, value) => builder.environment().nn.put(key, value))
-        builder.environment().nn.put("RUN_MIGRATIONS", "true")
-        builder.environment().nn.putIfAbsent("HTTP_CLIENT_POOL_SIZE", "10")
-        (builder.start().nn, log),
-    )((process, log) =>
-      ZIO.attemptBlocking {
-        process.destroy()
-        if !process.waitFor(30, TimeUnit.SECONDS) then process.destroyForcibly()
-        Files.deleteIfExists(log)
-      }.ignore,
-    ).unit
-
   private def ready(client: Client): UIO[Boolean] =
     client.batched(Request.get(URL.decode(DiagnosticsUrl).toOption.get)).map(_.status.isSuccess).catchAll(_ => ZIO.succeed(false))
 
@@ -116,19 +73,18 @@ object CellOutageSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2ECo
               // With both cells answering, placements reach both (the stand makes them equally heavy); nothing to assert about the split
               // beyond that a start is served.
               _ <- started(front, s.loginClient)
-              conf <- stopSecondCell.flatMap(ZIO.fromOption(_).orElseFail(RuntimeException("the second cell's process was not found")))
+              _ <- s.stopSecond
               stopped <- ready(client).map(!_)
               // Cookieless starts, each placed by edge: whichever of the two cells it was first placed at, it is served by the cell that is up.
               cookies <- ZIO.foreach(List.range(0, Starts))(_ => started(front, s.loginClient))
               // The cell is back. The window after which edge places at it again is its own and a start is only a try.
-              _ <- startSecondCell(config, conf)
-              _ <- ready(client).repeat(Schedule.spaced(1.second) *> Schedule.recurUntil[Boolean](identity)).timeoutFail(
-                RuntimeException("the second cell did not become ready again"),
-              )(BackWithin)
+              _ <- s.startSecond
               placedAgain <- started(front, s.loginClient)
                 .repeat(Schedule.spaced(1.second) *> Schedule.recurUntil[String](_.startsWith(s"v1.${s.second.id}.")))
                 .timeoutFail(RuntimeException(s"no start was placed at ${s.second.id} again within $BackWithin"))(BackWithin)
             yield (stopped, cookies, placedAgain)
+            // The stand is shared by the specs of a run: the cell is started again whatever happened above.
+          .tapError(_ => s.startSecond.ignore)
           (stopped, cookies, placedAgain) = outcome
         yield assertTrue(stopped).label("the second cell does not answer") &&
           assertTrue(cookies.size == Starts && cookies.forall(_.startsWith(s"v1.${s.first.id}.")))

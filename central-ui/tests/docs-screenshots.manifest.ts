@@ -479,6 +479,18 @@ const cellsState: MockState = {
   ],
 };
 
+// A cell that is not configured as the others of its partition are, and moving part of a cell that is under way.
+const cellsDifferState: MockState = {
+  ...cellsState,
+  cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, settingsDiffer: ['issuer', 'passwords-secret'] } : cell),
+};
+const cellsRebalanceState: MockState = {
+  ...cellsState,
+  rebalances: [
+    { id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', to: 'kz-3', count: 500, moved: 180, failed: 2, remaining: 318, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:12:00Z' },
+  ],
+};
+
 const deliverySettingsState: MockState = {
   deliverySettings: {
     smtp: { host: 'smtp.example.com', port: 587, username: 'mailer', from: 'noreply@example.com', subject: 'Your verification code', startTls: true, enabled: true },
@@ -910,6 +922,35 @@ const consoleShots: DocsShot[] = [
     before: async page => {
       await page.getByRole('button', { name: 'Open cell kz-2' }).click();
       await expect(sidePanel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Carried refresh tokens');
+    },
+  },
+  {
+    name: 'console/cell-rebalance-dialog', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+      await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Move users out of kz-1' });
+      await expect(dialog).toContainText('The cell holds 18240 users.');
+      await dialog.getByLabel('Number of users').fill('500');
+      await dialog.getByLabel('Target cell (Optional)').selectOption('kz-3');
+    },
+  },
+  {
+    name: 'console/cell-rebalance-progress', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsRebalanceState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      const progress = sidePanel(page, 'kz-1').getByRole('region', { name: 'Moving users out' });
+      await expect(progress).toContainText('Running');
+      await progress.getByRole('button', { name: 'Stop moving users out of kz-1' }).scrollIntoViewIfNeeded();
+      await expect(progress.getByRole('button', { name: 'Stop moving users out of kz-1' })).toBeVisible();
+    },
+  },
+  {
+    name: 'console/cell-settings-differ', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsDifferState,
+    before: async page => {
+      await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' })).toContainText('Settings differ');
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await expect(sidePanel(page, 'kz-3').getByRole('status').filter({ hasText: 'Settings differ from the other cells' })).toContainText('the issuer, the password secret');
     },
   },
   {

@@ -967,7 +967,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         before <- signInAt(s.second, s.loginClient, user, scope = "openid offline_access")
         carried <- ZIO.fromOption(before.refreshToken).orElseFail(RuntimeException("cell 2 issued no refresh token"))
         // Two access tokens of the user at cell 2; one is revoked there before the move (RFC 7009), the other stays as a control.
-        kept <- signInAt(s.second, s.loginClient, user)
+        kept <- signInAt(s.second, s.loginClient, user, scope = "openid offline_access")
+        keptAtOld <- s.second.auth.userinfo(kept.accessToken).map(_.response.status)
         revoked <- s.second.auth.revoke(
           before.accessToken,
           clientId = s.loginClient.clientId,
@@ -982,20 +983,13 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         record <- moved(central, user.userId.toString, s.first.id)
         // The record of the revocation went with the user: the token is refused by the cell the user lives in now, and a token
         // that was not revoked, issued by the other cell, is honoured there, so the refusal is the record's and not the signature's.
-        revokedAtNew <- s.first.auth.introspect(
-          before.accessToken,
-          clientId = Some(s.loginClient.clientId),
-          clientSecret = Some(s.loginClient.clientSecret),
-        ).success
-          .repeat(Schedule.spaced(200.millis) && Schedule.recurUntil[IntrospectResult.Success](!_.active))
-          .map(_._2)
-          .timeoutFail(RuntimeException("cell 1 still introspects the revoked access token as active"))(15.seconds)
-        keptAtNew <- s.first.auth.introspect(
-          kept.accessToken,
-          clientId = Some(s.loginClient.clientId),
-          clientSecret = Some(s.loginClient.clientSecret),
-        ).success
+        // Asked at /userinfo, which answers by the same list of revocations as /introspect and needs no right over the token
+        // (the stand's client has no resource, so /introspect answers it `active: false` for any token). Awaited: the record
+        // reaches the replica's list by notification.
         revokedUserinfo <- s.first.auth.userinfo(before.accessToken).map(_.response.status)
+          .repeat(Schedule.spaced(200.millis) && Schedule.recurUntil[Status](_ == Status.Unauthorized))
+          .map(_._2)
+          .timeoutFail(RuntimeException("cell 1 still honours the access token that was revoked at cell 2"))(15.seconds)
         keptUserinfo <- s.first.auth.userinfo(kept.accessToken).map(_.response.status)
         // The old cell does not have the token any more, and says where it went.
         atOld <- s.second.auth.refresh(carried, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret))
@@ -1034,10 +1028,10 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       yield assertTrue(record.str("cell").contains(s.first.id)).label(s"the directory names cell 1: ${record.toJson}") &&
         assertTrue(revoked.status.isSuccess, refusedAtOld == Status.Unauthorized)
           .label(s"cell 2 revoked the access token: ${revoked.status}, userinfo then ${refusedAtOld}") &&
-        assertTrue(!revokedAtNew.active, revokedUserinfo == Status.Unauthorized)
-          .label(s"cell 1 refuses the token revoked at cell 2 before the move: introspect ${revokedAtNew.active}, userinfo $revokedUserinfo") &&
-        assertTrue(keptAtNew.active, keptUserinfo == Status.Ok)
-          .label(s"cell 1 honours the token of cell 2 that was not revoked: introspect ${keptAtNew.active}, userinfo $keptUserinfo") &&
+        assertTrue(revokedUserinfo == Status.Unauthorized)
+          .label(s"cell 1 refuses the token revoked at cell 2 before the move: userinfo $revokedUserinfo") &&
+        assertTrue(keptAtOld == Status.Ok, keptUserinfo == Status.Ok)
+          .label(s"the token that was not revoked is honoured by cell 2 before the move and by cell 1 after it: $keptAtOld, $keptUserinfo") &&
         assertTrue(oldAnswer._1 == 421, oldAnswer._2.contains("\"moved\""), oldAnswer._2.contains(s.first.id))
           .label(s"cell 2 answers the carried token with moved and the cell: $oldAnswer") &&
         assertTrue(own != carried, own.startsWith(s"v1.${s.first.id}."), newCell.contains(s.first.id), newSub == user.sub)

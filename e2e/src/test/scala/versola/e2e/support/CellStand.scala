@@ -40,6 +40,11 @@ final case class CellStand(
     private val setups: Ref[List[Flows.Setup]],
     private val states: (String, String) => Task[Unit],
     private val secondClosedAtFullWeight: Task[Unit],
+    /** Stops the process of cell 2: the cell stays registered and does not answer. A spec that calls it starts the cell again
+      * ([[startSecond]]) before it ends, whatever happens: the stand is shared by the specs of a run. */
+    stopSecond: Task[Unit],
+    /** Starts the process of cell 2 again, on the same configuration, database and ports, and waits until it is ready. */
+    startSecond: Task[Unit],
 ):
   private def takingUsers(first: Boolean, second: Boolean): Task[Unit] =
     states(if first then "open" else "closed", if second then "open" else "closed")
@@ -141,23 +146,42 @@ object CellStand:
       finally connection.close()
     .unit
 
-  private def launch(config: E2EConfig, database: String, key: CellIdentity.ServiceKey): ZIO[Scope, Throwable, (Process, Path)] =
-    ZIO.acquireRelease(
-      ZIO.attemptBlocking:
-        val conf = Files.createTempFile("e2e-cell-", ".conf").nn
-        val log = Files.createTempFile("e2e-cell-", ".log").nn
-        // Appended, so each replaces what the running auth's file says: a later definition of a key wins.
-        // `mutual-tls.external-url` is NOT replaced: it is the issuer's name for the listener, the same in every cell,
-        // like `jwt.issuer`. A device signs the `htu` of its proof before anyone knows which cell will answer (a
-        // sign-in may be handed on), so a cell that named its own listener differently would refuse that proof.
-        val overrides =
-          s"""
-             |cell-id = "$SecondCellId"
-             |central.key-id = "${key.keyId}"
-             |central.private-key = "${key.encoded}"
-             |postgres.url = "$database"
-             |""".stripMargin
-        Files.writeString(conf, Files.readString(Path.of(config.authEnvConf)) + overrides)
+  /** The second cell's process, which a spec may stop and start again ([[CellStand.stopSecond]], [[CellStand.startSecond]]): the
+    * configuration file is written once, and whichever process is running when the stand is released is the one that is stopped. */
+  private final class Launched(val log: Path, start: Task[Process], running: Ref[Option[Process]]):
+    def current: Task[Process] = running.get.someOrFail(RuntimeException("the second cell is stopped"))
+    def stop: Task[Unit] =
+      running.getAndSet(None).flatMap(ZIO.foreachDiscard(_)(process =>
+        ZIO.attemptBlocking {
+          process.destroy()
+          if !process.waitFor(30, TimeUnit.SECONDS) then process.destroyForcibly()
+          ()
+        },
+      ))
+    def startAgain: Task[Process] = stop *> start.tap(process => running.set(Some(process)))
+
+  private def launch(config: E2EConfig, database: String, key: CellIdentity.ServiceKey): ZIO[Scope, Throwable, Launched] =
+    for
+      files <- ZIO.acquireRelease(
+        ZIO.attemptBlocking:
+          val conf = Files.createTempFile("e2e-cell-", ".conf").nn
+          val log = Files.createTempFile("e2e-cell-", ".log").nn
+          // Appended, so each replaces what the running auth's file says: a later definition of a key wins.
+          // `mutual-tls.external-url` is NOT replaced: it is the issuer's name for the listener, the same in every cell,
+          // like `jwt.issuer`. A device signs the `htu` of its proof before anyone knows which cell will answer (a
+          // sign-in may be handed on), so a cell that named its own listener differently would refuse that proof.
+          val overrides =
+            s"""
+               |cell-id = "$SecondCellId"
+               |central.key-id = "${key.keyId}"
+               |central.private-key = "${key.encoded}"
+               |postgres.url = "$database"
+               |""".stripMargin
+          Files.writeString(conf, Files.readString(Path.of(config.authEnvConf)) + overrides)
+          (conf, log),
+      )((conf, log) => ZIO.attemptBlocking { Files.deleteIfExists(conf); Files.deleteIfExists(log) }.ignore)
+      (conf, log) = files
+      start = ZIO.attemptBlocking:
         // From the repository root, as the staged auth is started: a service finds its migrations under the directory
         // it runs in, and this one has a database to migrate.
         val root = Path.of(config.authEnvConf).toAbsolutePath.nn.normalize.nn.getParent.nn.getParent.nn.getParent.nn
@@ -165,18 +189,14 @@ object CellStand:
         val builder = ProcessBuilder(launcher, s"-Denv.path=$conf").directory(root.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
         Map("PORT" -> Port, "DPORT" -> DiagnosticsPort, "APORT" -> AdditionalPort, "MPORT" -> MutualTlsPort)
           .foreach((key, value) => builder.environment().nn.put(key, value.toString))
-        // Its database is empty: this is the one instance of the suite that migrates.
+        // Its database is empty at the first start: this is the one instance of the suite that migrates.
         builder.environment().nn.put("RUN_MIGRATIONS", "true")
         builder.environment().nn.putIfAbsent("HTTP_CLIENT_POOL_SIZE", "10")
-        (builder.start().nn, conf, log),
-    )((process, conf, log) =>
-      ZIO.attemptBlocking {
-        process.destroy()
-        if !process.waitFor(30, TimeUnit.SECONDS) then process.destroyForcibly()
-        Files.deleteIfExists(conf)
-        Files.deleteIfExists(log)
-      }.ignore,
-    ).map((process, _, log) => (process, log))
+        builder.start().nn
+      running <- Ref.make(Option.empty[Process])
+      launched = Launched(log, start, running)
+      _ <- ZIO.acquireRelease(launched.startAgain)(_ => launched.stop.ignore)
+    yield launched
 
   private def awaitReady(process: Process, log: Path, client: Client): Task[Unit] =
     val ready = ZIO.scoped(client.request(Request.get(URL.decode(s"http://localhost:$DiagnosticsPort/readiness").toOption.get)))
@@ -285,8 +305,8 @@ object CellStand:
           first = cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
           second = cell(SecondCellId, secondUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey),
         )
-        (process, log) <- launch(config, server.named(database), secondKey)
-        _ <- awaitReady(process, log, client)
+        launched <- launch(config, server.named(database), secondKey)
+        _ <- launched.current.flatMap(awaitReady(_, launched.log, client))
         unused <- Ref.make(setups)
         // An open cell takes users with a weight of 100; a closed and a draining one take none, unless the spec says otherwise.
         placed = (id: String, url: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
@@ -315,4 +335,6 @@ object CellStand:
             placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, "closed", 100) *>
             edge.syncConfiguration.unit,
         setups = unused,
+        stopSecond = launched.stop,
+        startSecond = launched.startAgain.flatMap(awaitReady(_, launched.log, client)),
       )
