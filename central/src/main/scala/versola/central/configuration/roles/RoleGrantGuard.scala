@@ -1,13 +1,14 @@
 package versola.central.configuration.roles
 
-import versola.central.audit.AuditHook
+import versola.central.audit.{AuditHook, CentralAudit}
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.permissions.Permission
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.{CreateRoleRequest, UpdateRoleRequest}
 import versola.central.users.{UpdateUserRolesRequest, UserId, UserService}
 import versola.util.http.Observability
-import zio.http.{Request, Response, Status}
+import versola.util.audit.AuditContext
+import zio.http.{Response, Status}
 import zio.metrics.{Metric, MetricLabel}
 import zio.{IO, UIO, ZIO}
 
@@ -35,13 +36,13 @@ import scala.util.control.NoStackTrace
   * yet defined grants nothing and is not refused.
   *
   * ==Who is the administrator==
-  * The `actorId` and `actorTenantId` edge puts on every call from the verified token ([[AuditHook]]). A call without them, or
-  * made by a client (a client credentials token's subject is the client), is a service's: not held to this, as every direct
-  * caller of central has always been -- the shared secret it presents is the whole of its authority. Refusing such calls would
-  * stop the load emulator, the operator's scripts and a deployment whose edge has not yet read the registration of an endpoint.
-  * Such a call is counted (`central_role_change_unchecked_total{route,reason}`), so that an administrator's call that arrived without
-  * the parameters (an endpoint registered without its inject rules) can be seen. A subject that is neither a client nor a valid user
-  * id is refused: it is not a service's call, and what it holds cannot be known.
+  * The one [[AuditHook]] found: it reads the `actorId`, `actorTenantId` and `actorClientId` edge puts on every call from the verified
+  * token, refuses with `401` a call that names no valid actor, and leaves the actor and the tenant of the token in the [[AuditContext]]
+  * of the request. This reads them from there and parses nothing. A call made by a client (a client credentials token's subject is the
+  * client) is a service's: not held to this, as every direct caller of central has always been -- the shared secret it presents is the
+  * whole of its authority; refusing it would stop the load emulator and the operator's scripts. Such a call is counted
+  * (`central_role_change_by_client_total{route}`). A request that has no actor in its context, which only a route not wrapped by the hook
+  * can be, is refused: what it holds cannot be known.
   */
 object RoleGrantGuard:
 
@@ -55,30 +56,7 @@ object RoleGrantGuard:
   /** The reason, naming the roles and permissions, which are the administrator's own to see, and no secret. */
   final class Denied(val message: String) extends RuntimeException(message) with NoStackTrace
 
-  private def param(request: Request, name: String): Option[String] =
-    request.url.queryParams.getAll(name).headOption.map(_.trim).filter(_.nonEmpty)
-
-  /** Who is behind the call. */
-  private enum Subject:
-    case Admin(actor: Actor)
-    /** A service's or a client's call: not held to the ceiling. `reason` says which, for the count. */
-    case Service(reason: String)
-    /** An `actorId` that is neither a client nor a user id. */
-    case Malformed
-
-  private def subjectOf(request: Request): Subject =
-    val sub = param(request, AuditHook.ActorIdParam)
-    val client = param(request, AuditHook.ActorClientParam).map(ClientId(_))
-    sub match
-      case None => Subject.Service("no_actor")
-      case Some(id) if client.contains(ClientId(id)) => Subject.Service("client")
-      case Some(id) =>
-        UserId.parse(id).fold(
-          _ => Subject.Malformed,
-          userId => Subject.Admin(Actor(userId, param(request, AuditHook.ActorTenantParam).map(TenantId(_)))),
-        )
-
-  private val unchecked = Metric.counter("central_role_change_unchecked_total")
+  private val byClient = Metric.counter("central_role_change_by_client_total")
 
   /** The routes' answer to a refused change: `403` with the reason, recorded as the request's error (the audit log records it as
     * denied). Used as `.catchSome(RoleGrantGuard.refused)` on the handler. */
@@ -86,14 +64,21 @@ object RoleGrantGuard:
     case denied: Denied =>
       Observability.setError("role_grant_refused", Some(denied.message)).as(Response.text(denied.message).status(Status.Forbidden))
 
-  /** Runs `check` for the administrator behind the request. A call that is not an administrator's is not checked, and is counted under
-    * `route`; one whose subject is not a known kind is refused. */
-  private def forActor(request: Request, route: String)(check: Actor => ZIO[Env, Throwable, Unit]): ZIO[Env, Throwable, Unit] =
-    subjectOf(request) match
-      case Subject.Admin(actor) => check(actor)
-      case Subject.Service(reason) => unchecked.tagged(Set(MetricLabel("route", route), MetricLabel("reason", reason))).increment
-      case Subject.Malformed =>
-        ZIO.fail(Denied("the caller is neither a client nor a user, so what they hold cannot be checked"))
+  /** Runs `check` for the administrator behind the request. A call made by a client is not checked, and is counted under `route`; one
+    * with no actor in its context is refused. */
+  private def forActor(route: String)(check: Actor => ZIO[Env, Throwable, Unit]): ZIO[Env, Throwable, Unit] =
+    AuditContext.current.flatMap: state =>
+      state.actor match
+        case Some((kind, Some(id))) if kind == CentralAudit.Actors.Admin =>
+          UserId.parse(id).fold(
+            _ => ZIO.fail(unknown),
+            userId => check(Actor(userId, state.tenantId.map(TenantId(_)))),
+          )
+        case Some((kind, _)) if kind == CentralAudit.Actors.Client =>
+          byClient.tagged(MetricLabel("route", route)).increment
+        case _ => ZIO.fail(unknown)
+
+  private val unknown = Denied("the caller is neither a client nor a user, so what they hold cannot be checked")
 
   /** What `needed` holds that `held` does not. */
   def missing(held: Set[Permission], needed: Set[Permission]): Set[Permission] = needed -- held
@@ -110,7 +95,7 @@ object RoleGrantGuard:
     yield permissions
 
   /** `PATCH /users/roles`. */
-  def checkAssignment(request: Request, body: UpdateUserRolesRequest): ZIO[Env, Throwable, Unit] = forActor(request, "users_roles"): actor =>
+  def checkAssignment(body: UpdateUserRolesRequest): ZIO[Env, Throwable, Unit] = forActor("users_roles"): actor =>
     val changed = body.add ++ body.remove
     for
       _ <- ZIO.fail(Denied("a user may not change their own roles")).when(body.userId == actor.userId && changed.nonEmpty)
@@ -127,11 +112,11 @@ object RoleGrantGuard:
     yield ()
 
   /** `POST /configuration/roles`: a role is created with permissions the caller holds. */
-  def checkCreate(request: Request, body: CreateRoleRequest): ZIO[Env, Throwable, Unit] = forActor(request, "roles_create"): actor =>
+  def checkCreate(body: CreateRoleRequest): ZIO[Env, Throwable, Unit] = forActor("roles_create"): actor =>
     held(actor).flatMap(actorHeld => refuseBeyond(actorHeld, body.permissions, "a role may be created only with permissions the caller holds"))
 
   /** `PUT /configuration/roles`: the permissions added are held by the caller, and so is everything the role holds now. */
-  def checkUpdate(request: Request, body: UpdateRoleRequest): ZIO[Env, Throwable, Unit] = forActor(request, "roles_update"): actor =>
+  def checkUpdate(body: UpdateRoleRequest): ZIO[Env, Throwable, Unit] = forActor("roles_update"): actor =>
     for
       actorHeld <- held(actor)
       current <- currentPermissions(body.tenantId, body.id)
@@ -140,7 +125,7 @@ object RoleGrantGuard:
     yield ()
 
   /** `DELETE /configuration/roles`. */
-  def checkDelete(request: Request, tenantId: TenantId, id: RoleId): ZIO[Env, Throwable, Unit] = forActor(request, "roles_delete"): actor =>
+  def checkDelete(tenantId: TenantId, id: RoleId): ZIO[Env, Throwable, Unit] = forActor("roles_delete"): actor =>
     for
       actorHeld <- held(actor)
       current <- currentPermissions(tenantId, id)
@@ -149,10 +134,10 @@ object RoleGrantGuard:
 
   /** The challenge settings of a tenant: the roles that are added to `defaultRoles`, which every new registration is given, are
     * roles that grant nothing the caller does not hold. */
-  def checkDefaultRoles(request: Request, tenantId: TenantId, added: Set[RoleId]): ZIO[Env, Throwable, Unit] =
+  def checkDefaultRoles(tenantId: TenantId, added: Set[RoleId]): ZIO[Env, Throwable, Unit] =
     if added.isEmpty then ZIO.unit
     else
-      forActor(request, "default_roles"): actor =>
+      forActor("default_roles"): actor =>
         for
           actorHeld <- held(actor)
           beyond <- beyondOf(actorHeld, tenantId, added)

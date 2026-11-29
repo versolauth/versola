@@ -4,7 +4,7 @@ import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
-import versola.central.audit.AuditHook
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.permissions.Permission
 import versola.central.configuration.roles.{RoleId, RoleRecord, RoleRepository, RoleService}
 import versola.central.users.{UserId, UserService}
@@ -122,12 +122,12 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            OtpChallengeController.routes.provideEnvironment(
+            (OtpChallengeController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[OtpChallengeService](service) ++
                 ZEnvironment[ChallengeSettingsService](challengeSettingsService) ++
                 tracing ++ ZEnvironment[CentralConfig](config) ++ ZEnvironment[EdgeService](edgeService) ++
                 ZEnvironment[ResourceService](resourceService) ++ ZEnvironment[RoleRepository](roleRepository) ++
-                ZEnvironment[RoleService](roleServiceStub) ++ ZEnvironment[UserService](usersStub),
+                ZEnvironment[RoleService](roleServiceStub) ++ ZEnvironment[UserService](usersStub) ++ TestAuditHook.silent,
             ),
           ),
         )
@@ -139,7 +139,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         requestWithAuth = request.headers.header(Header.Authorization) match
           case None => request.addHeader(TestAdminAuth.basicAuthHeader)
           case _ => request
-        response <- client.batched(requestWithAuth.addHeader(Header.Accept(MediaType.application.json)))
+        response <- client.batched(withActor(requestWithAuth).addHeader(Header.Accept(MediaType.application.json)))
         verifyResult <- verify(response, service)
         settingsVerifyResult <- settingsVerify(response, challengeSettingsService)
       yield assertTrue(response.status == expectedStatus) && verifyResult && settingsVerifyResult && roleVerify(roleRepository)
@@ -201,6 +201,9 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val held = Set(Permission("users:read"), Permission("users:manage"))
 
   /** The call as edge sends it for an administrator: who they are and the tenant of their token. */
+  private def withActor(request: Request): Request =
+    if request.url.queryParams.hasQueryParam(AuditHook.ActorIdParam) then request else asAdministrator(request)
+
   private def asAdministrator(request: Request): Request =
     request.updateURL(_.addQueryParams(List(AuditHook.ActorIdParam -> administrator.toString, AuditHook.ActorTenantParam -> actorTenant.toString)))
 

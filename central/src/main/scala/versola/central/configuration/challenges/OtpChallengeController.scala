@@ -109,7 +109,7 @@ object OtpChallengeController extends AuditedController:
         _ <- Audit.tenant(body.tenantId)
         existing <- service.getSettings(body.tenantId)
         // the roles every new registration is given are held to the ceiling of whoever adds them, as a user's roles are
-        _ <- RoleGrantGuard.checkDefaultRoles(request, body.tenantId, body.defaultRoles -- existing.fold(Set.empty[RoleId])(_.defaultRoles))
+        _ <- RoleGrantGuard.checkDefaultRoles(body.tenantId, body.defaultRoles -- existing.fold(Set.empty[RoleId])(_.defaultRoles))
         mtlsCertificateHeader = body.mtlsCertificateHeader.applyTo(existing.flatMap(_.mtlsCertificateHeader))
         mtlsCertificateEncoding = body.mtlsCertificateEncoding.applyTo(existing.flatMap(_.mtlsCertificateEncoding))
         clientAssertionMaxLifetimeSeconds = body.clientAssertionMaxLifetimeSeconds
@@ -194,7 +194,7 @@ object OtpChallengeController extends AuditedController:
         // the roles this patch adds to `defaultRoles`, if it names them and applies at all (what does not apply is the service's to refuse)
         added <- body.defaultRoles.fold(ZIO.succeed(Option.empty[Set[RoleId]])): _ =>
           service.getSettings(body.tenantId).map(_.flatMap(record => body.applyTo(record).toOption.map(_.defaultRoles -- record.defaultRoles)))
-        _ <- ZIO.foreachDiscard(added)(RoleGrantGuard.checkDefaultRoles(request, body.tenantId, _))
+        _ <- ZIO.foreachDiscard(added)(RoleGrantGuard.checkDefaultRoles(body.tenantId, _))
         _ <- service.patchSettings(body)
       yield Response.status(Status.NoContent))
         .catchSome(RoleGrantGuard.refused)

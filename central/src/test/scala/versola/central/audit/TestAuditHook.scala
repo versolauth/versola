@@ -19,7 +19,8 @@ import versola.central.configuration.system.SystemSettingsController
 import versola.central.configuration.tenants.TenantController
 import versola.central.configuration.themes.ThemeController
 import versola.central.users.{ServiceController, UserController}
-import versola.util.audit.{AuditEvents, AuditTenants}
+import versola.util.audit.{AuditEvent, AuditEvents, AuditTenants}
+import zio.*
 import zio.http.*
 
 /** For a spec of the hook that serves its own handlers on the paths of real routes: each route is given the declaration the controller
@@ -52,6 +53,16 @@ object TestAuditHook:
       ServerMetadataController.endpoints,
       ServiceController.endpoints,
     ).flatten.map(e => (e.route.routePattern.method, e.route.routePattern.pathCodec.render) -> e.entry).toMap
+
+  /** What the hook needs when a spec does not look at the log: it records nothing, and every tenant keeps its log. */
+  val silent: ZEnvironment[AuditEvents & AuditTenants] =
+    ZEnvironment[AuditEvents, AuditTenants](
+      AuditEvents.noop,
+      new AuditTenants:
+        override def tenantOf(event: AuditEvent): UIO[Option[String]] = ZIO.none
+
+        override def recording(tenantId: String): UIO[Boolean] = ZIO.succeed(true),
+    )
 
   val middleware: Middleware[AuditEvents & AuditTenants] = new Middleware[AuditEvents & AuditTenants]:
     def apply[Env1 <: AuditEvents & AuditTenants, Err](routes: Routes[Env1, Err]): Routes[Env1, Err] =

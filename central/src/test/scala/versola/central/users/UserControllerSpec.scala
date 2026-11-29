@@ -2,6 +2,7 @@ package versola.central.users
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.audit.AuditReportService
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.EdgeService
@@ -87,14 +88,14 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            UserController.routes.provideEnvironment(
+            (UserController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[UserService](service) ++
                 ZEnvironment[CentralConfig](TestCentralConfig.config) ++
                 tracing ++ ZEnvironment[ResourceService](resourceService) ++
                 ZEnvironment[EdgeService](edgeService) ++
                 ZEnvironment[RoleService](stub[RoleService]) ++
                 ZEnvironment[EnvName](env) ++
-                ZEnvironment[AuditReportService](stub[AuditReportService]),
+                ZEnvironment[AuditReportService](stub[AuditReportService]) ++ TestAuditHook.silent,
             ),
           ),
         )
@@ -103,6 +104,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         authorizationHeader <- authorization
         response <- client.batched(
           request
+            .updateURL(_.addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc")))
             .addHeader(Header.Accept(MediaType.application.json))
             .addHeader(authorizationHeader),
         )

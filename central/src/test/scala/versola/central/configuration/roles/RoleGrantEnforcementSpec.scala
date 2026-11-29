@@ -2,7 +2,7 @@ package versola.central.configuration.roles
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
-import versola.central.audit.{AuditHook, AuditReportService}
+import versola.central.audit.{AuditHook, AuditReportService, TestAuditHook}
 import versola.central.configuration.*
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.permissions.Permission
@@ -25,8 +25,8 @@ import java.util.UUID
 /** Nobody grants what they do not have, through the real routes and the real [[RoleGrantGuard]], over stubbed services.
   *
   * The administrator is the one edge names in `actorId` and `actorTenantId`; what they hold is the permissions of their active
-  * roles. A call that names no administrator (a service, a client, a deployment whose edge predates the parameters) is not
-  * checked, which is what keeps every direct caller of central working.
+  * roles. The routes run behind the audit hook, which reads the
+  * actor and refuses a call that names none; a call by a client is not checked, which is what keeps every direct caller of central working.
   */
 object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
 
@@ -88,10 +88,11 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       tracing <- tracingLayer.build
       _ <- TestClient.addRoutes(
         Observability.handleErrors(
-          (RoleController.routes ++ UserController.routes).provideEnvironment(
+          ((RoleController.routes ++ UserController.routes) @@ TestAuditHook.middleware).provideEnvironment(
             ZEnvironment[UserService](users) ++ ZEnvironment[RoleService](roleService) ++ ZEnvironment[ResourceService](resources) ++
               ZEnvironment[EdgeService](stub[EdgeService]) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++
-              ZEnvironment[EnvName](EnvName.Test("test")) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++ tracing,
+              ZEnvironment[EnvName](EnvName.Test("test")) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++ tracing ++
+              TestAuditHook.silent,
           ),
         ),
       )
@@ -192,11 +193,11 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(patchRoles(otherUser, add = Set(viewer), url = asActor(URL.empty / "users" / "roles", tenantId = None)))
         yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty)
       },
-      test("a call that names no administrator is not checked, as every direct caller of central has always been") {
+      test("a call that names no administrator is refused by the audit hook, before the guard") {
         for r <- run(patchRoles(actorId, add = Set(admin), url = URL.empty / "users" / "roles"))
-        yield assertTrue(r.response.status == Status.Accepted, r.users.getRoles.calls.isEmpty)
+        yield assertTrue(r.response.status == Status.Unauthorized, r.users.updateRoles.calls.isEmpty, r.users.getRoles.calls.isEmpty)
       },
-      test("a subject that is neither a client nor a user id is refused, not read as a service's call") {
+      test("a subject that is neither a client nor a user id is refused by the audit hook") {
         for
           r <- run(
             Request(
@@ -207,16 +208,13 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
               body = Body.fromString(UpdateUserRolesRequest(otherUser, tenant, Set(admin), Set.empty).toJson),
             ).addHeader(Header.ContentType(MediaType.application.json)),
           )
-        yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty)
+        yield assertTrue(r.response.status == Status.Unauthorized, r.users.updateRoles.calls.isEmpty)
       },
-      test("a call that is not checked is counted by route and reason, so that an administrator's call without the parameters can be seen") {
-        def count(route: String, reason: String) =
-          Metric.counter("central_role_change_unchecked_total").tagged(Set(MetricLabel("route", route), MetricLabel("reason", reason))).value.map(_.count)
+      test("a call by a client is counted by route, so that the calls that are not checked can be seen") {
+        def count(route: String) =
+          Metric.counter("central_role_change_by_client_total").tagged(Set(MetricLabel("route", route))).value.map(_.count)
         for
-          before <- count("users_roles", "no_actor")
-          _ <- run(patchRoles(actorId, add = Set(admin), url = URL.empty / "users" / "roles"))
-          afterNoActor <- count("users_roles", "no_actor")
-          clientBefore <- count("users_roles", "client")
+          before <- count("users_roles")
           _ <- run(
             Request(
               method = Method.PATCH,
@@ -224,8 +222,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
               body = Body.fromString(UpdateUserRolesRequest(otherUser, tenant, Set(admin), Set.empty).toJson),
             ).addHeader(Header.ContentType(MediaType.application.json)),
           )
-          clientAfter <- count("users_roles", "client")
-        yield assertTrue(afterNoActor == before + 1, clientAfter == clientBefore + 1)
+          after <- count("users_roles")
+        yield assertTrue(after == before + 1)
       },
       test("a client credentials token, whose subject is the client, is not checked") {
         val client = "loadgen-client"
@@ -260,8 +258,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           !r.body.contains("users:read"),
         )
       },
-      test("a call that names no administrator creates any role") {
-        for r <- run(createRole(Set(accessManage), url = URL.empty / "configuration" / "roles"))
+      test("a call by a client creates any role") {
+        for r <- run(createRole(Set(accessManage), url = (URL.empty / "configuration" / "roles").addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc"))))
         yield assertTrue(r.response.status == Status.Created)
       },
     ),
@@ -295,8 +293,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(deleteRole(admin))
         yield assertTrue(r.response.status == Status.Forbidden, r.roleService.deleteRole.calls.isEmpty)
       },
-      test("a call that names no administrator deletes any role") {
-        for r <- run(deleteRole(admin, url = URL.empty / "configuration" / "roles"))
+      test("a call by a client deletes any role") {
+        for r <- run(deleteRole(admin, url = (URL.empty / "configuration" / "roles").addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc"))))
         yield assertTrue(r.response.status == Status.NoContent)
       },
     ),

@@ -240,7 +240,7 @@ object UserController extends AuditedController:
         _ <- Audit.target(body.userId)
         _ <- Audit.tenant(body.tenantId)
         _ <- Audit.changed(body, "userId", "tenantId")
-        _ <- RoleGrantGuard.checkAssignment(request, body)
+        _ <- RoleGrantGuard.checkAssignment(body)
         _ <- service.updateRoles(body)
       yield Response.status(Status.Accepted))
         .catchSome(RoleGrantGuard.refused)
