@@ -2,7 +2,7 @@ package versola.edge.partner
 
 import versola.edge.model.{RefreshTokenFamilyId, SessionId}
 import versola.edge.partner.PartnerCentral.{Answer, Failure}
-import versola.edge.{EdgeConfig, EdgeService, SSOClient}
+import versola.edge.{CsrfGuard, CsrfReport, EdgeConfig, EdgeService, SSOClient}
 import versola.util.audit.AuditEvent
 import versola.util.http.Observability
 import zio.http.*
@@ -73,6 +73,10 @@ final class PartnerApi(
       // organisation
       Method.GET / "partner" / "api" / "settings" -> endpoint(StaffLevel.admin)(getSettings),
       Method.PUT / "partner" / "api" / "settings" -> endpoint(StaffLevel.admin)(putSettings),
+      // the rate limits of the group's edges: one setting, the limit on /native/start with it
+      Method.GET / "partner" / "api" / "rate-limits" -> endpoint(StaffLevel.viewer)(getRateLimits),
+      Method.GET / "partner" / "api" / "rate-limits" / "recommended" -> endpoint(StaffLevel.viewer)(recommendedRateLimits),
+      Method.PUT / "partner" / "api" / "rate-limits" -> endpoint(StaffLevel.admin)(putRateLimits),
       Method.GET / "partner" / "api" / "profile" -> endpoint(StaffLevel.admin)(getProfile),
       Method.PUT / "partner" / "api" / "profile" -> endpoint(StaffLevel.admin)(putProfile),
     )
@@ -118,20 +122,17 @@ final class PartnerApi(
 
   private val internalError: Response = json(Status.InternalServerError, Json.Obj("error" -> Json.Str("internal_error")))
 
-  /** A state-changing request from another origin is not the console's: the cookie is `SameSite=Strict`, which already keeps it from
-    * being sent, and this refuses what a browser that ignored that would send. A request with no `Origin` is not a browser's. */
+  private val csrfReport = CsrfReport("partner")
+
+  /** A state-changing request from another origin is not the console's: the cookie is `SameSite=Strict`, which does not keep out another
+    * subdomain of the same site, so the call is checked as a cookie call to a resource is ([[CsrfGuard]]): by its `Origin`, else by
+    * `Sec-Fetch-Site`. The console's origin is edge's. A request that says neither is not a browser's. */
   private def sameOrigin(request: Request): IO[Fail, Unit] =
-    val mutating = request.method != Method.GET && request.method != Method.HEAD
-    val origin = request.header(Header.Origin).map {
-      case Header.Origin.Value(scheme, host, port) => s"$scheme://$host${port.fold("")(p => s":$p")}"
-      case _ => "null"
-    }
-    val own = config.edgeUrl.scheme.fold("")(_.encode) + "://" + config.edgeUrl.host.getOrElse("") + config.edgeUrl.port.filterNot(p =>
-      p == 443 || p == 80,
-    ).fold("")(p => s":$p")
-    ZIO.fail(Fail(Status.Forbidden, "origin_mismatch")).when(mutating && origin.exists(_ != own)).tapError(_ =>
-      Observability.setError("origin_mismatch"),
-    ).unit
+    val verdict = CsrfGuard.verdict(request, List(config.edgeUrl))
+    csrfReport.record(verdict, request, "console") *>
+      ZIO.fail(Fail(Status.Forbidden, "origin_mismatch")).when(CsrfGuard.refused(verdict)).tapError(_ =>
+        Observability.setError("origin_mismatch"),
+      ).unit
 
   private def consoleOf(request: Request): IO[Fail | Throwable, EdgeService.ConsoleSession] =
     edgeService.consoleSession(request).catchAll:
@@ -577,6 +578,44 @@ final class PartnerApi(
       _ <- forward(session, Method.PUT, List("settings"), body = Some(payload))
     yield Response.status(Status.NoContent)
 
+  // ── rate limits ──────────────────────────────────────────────────────────────────────────────
+
+  /** `{rateLimits: <policies> | null, revision, waiting}`: what every edge of the group applies, the revision a save names, and the limit
+    * on `/native/start` that waits for the operator, if one does. */
+  private def getRateLimits(session: Session, request: Request): IO[Fail | Throwable, Response] =
+    forward(session, Method.GET, List("rate-limits")).map(answer => ok(rateLimitsDto(answer.obj.getOrElse(Json.Obj()))))
+
+  private def recommendedRateLimits(session: Session, request: Request): IO[Fail | Throwable, Response] =
+    forward(session, Method.GET, List("rate-limits", "recommended")).map(answer => ok(answer.obj.getOrElse(Json.Obj())))
+
+  /** Replaces the group's rate limits as a whole. Only `rateLimits` and a numeric `expectedRevision` go on to central, which validates them; `rateLimits`
+    * must be in the body (`null` removes them), so a body without it is refused here and not read as a removal. */
+  private def putRateLimits(session: Session, request: Request): IO[Fail | Throwable, Response] =
+    for
+      body <- jsonBody(request)
+      limits <- ZIO.fromOption(field(body, "rateLimits").filter(value => value == Json.Null || value.asObject.isDefined))
+        .orElseFail(Fail(
+          Status.BadRequest,
+          "invalid_request",
+          fields = List("rateLimits"),
+          message = Some("rateLimits is required: the limits, or null to remove them"),
+        ))
+      // a revision that is not a number is refused: sent on without it, the save would overwrite a change it never saw
+      revision <- field(body, "expectedRevision").filter(_ != Json.Null) match
+        case None => ZIO.none
+        case Some(number: Json.Num) => ZIO.some(number)
+        case Some(_) =>
+          ZIO.fail(Fail(
+            Status.BadRequest,
+            "invalid_request",
+            fields = List("expectedRevision"),
+            message = Some("expectedRevision is a number: the revision that was read"),
+          ))
+      payload = Json.Obj((List("rateLimits" -> limits) ++ revision.map(number => "expectedRevision" -> (number: Json)))*)
+      answer <- forward(session, Method.PUT, List("rate-limits"), body = Some(payload))
+    // central's `202`: a looser limit on /native/start waits for the operator, and the body says which
+    yield json(if answer.status == Status.Accepted then Status.Accepted else Status.Ok, rateLimitsDto(answer.obj.getOrElse(Json.Obj())))
+
   /** What waits for the operator is not kept by central's contract for the partner to read back (the answer of the change itself is
     * the only place it is told): `null`, until central serves it. */
   private def getProfile(session: Session, request: Request): IO[Fail | Throwable, Response] =
@@ -851,6 +890,19 @@ object PartnerApi:
 
   /** A partner resource as the console reads it: no `internal` (always true for a partner), no limits and no owner. */
   private[partner] def resourceDto(resource: Json.Obj): Json.Obj = without(resource, "internal", "partnerId", "audienceRateLimits")
+
+  private[partner] def rateLimitsDto(answer: Json.Obj): Json.Obj =
+    Json.Obj(
+      "rateLimits" -> field(answer, "rateLimits").getOrElse(Json.Null),
+      "revision" -> field(answer, "revision").getOrElse(Json.Num(0)),
+      // the limit on /native/start that waits for the operator, if one does: what was asked and when, not the request's id
+      "waiting" -> field(answer, "waiting").collect { case waiting: Json.Obj =>
+        Json.Obj(
+          "nativeStart" -> field(waiting, "nativeStart").getOrElse(Json.Null),
+          "requestedAt" -> field(waiting, "requestedAt").getOrElse(Json.Null),
+        )
+      }.getOrElse(Json.Null),
+    )
 
   private val EndpointFields = List("id", "path", "method", "fetchUserInfo", "allow", "inject", "stepUpCondition", "stepUpAcr", "maxAge", "rateLimit")
 
