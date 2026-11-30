@@ -16,8 +16,8 @@ import scala.jdk.CollectionConverters.*
   * Several `auth` instances (`targets.auth-urls`) are given the sessions in turn, **a session staying on the instance
   * it started on**: its conversation, authorization code and tokens are in the database, so another instance could
   * continue it, but every call of one session going to one instance is what a deployment's balancer does with a
-  * sticky cookie and what this measures. The antifraud state that is in memory per instance (the SMS budget, the
-  * velocity counters between flushes) therefore sees a share of the traffic of each scenario.
+  * sticky cookie and what this measures. The antifraud state that is in memory per instance (the velocity counters between
+  * flushes) therefore sees a share of the traffic of each scenario.
   *
   * @param auths the client of each instance; a session with a source address uses it with the address in the header the
   *              stack reads it from (see [[SourcesConfig]])

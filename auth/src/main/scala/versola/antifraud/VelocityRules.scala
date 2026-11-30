@@ -118,24 +118,16 @@ object VelocityRules:
           signal(keyType, window) -> (counters.count(keyType, key, window, at) + extra(keyType)).toString
     ctx.copy(signals = ctx.signals ++ counts)
 
-  /** Whether a limit on the key is meant for the deployment and not for one cell. A count is per cell, so these are the
-    * keys a person can spread over the cells: the address (`ip`), its AS and the range of numbers. A `phone` belongs to
-    * one cell, since an address nobody holds reaches one cell and a registered one is held by one (versolauth/versola#1052);
-    * a `device` is not shared out either. */
-  def sharedAcrossCells(keyType: VelocityKey): Boolean = keyType match
-    case VelocityKey.ip | VelocityKey.asn | VelocityKey.prefix => true
-    case VelocityKey.phone | VelocityKey.device => false
-
-  /** The rules of the configured limits. Carry no state: the counts are in the context.
-    *
-    * @param share this cell's share of the limits that are meant for the deployment (see [[CellShare]]) */
-  def rules(thresholds: Thresholds, share: CellShare.Share): List[AntifraudRule] =
+  /** The rules of the configured limits, each applied as it is: a count is the cell's own (a velocity counter is kept per cell), and so
+    * is the limit; a deployment that wants another limit in one cell gives that cell an override (see [[AntifraudTuning]]). Carry no
+    * state: the counts are in the context. */
+  def rules(thresholds: Thresholds): List[AntifraudRule] =
     val limits =
       for
         keyType <- VelocityKey.values.toList
         limit = thresholds.of(keyType)
         window <- VelocityWindow.values.toList
-        max = if sharedAcrossCells(keyType) then share.of(limit.of(window)) else limit.of(window)
+        max = limit.of(window)
         if max > 0
       yield (
         signal(keyType, window),
@@ -159,9 +151,9 @@ object VelocityRules:
 
   /** The rule set for [[Antifraud.Impl]], from the limits of the request's tenant (see [[AntifraudTuning]]); empty while the
     * counters are off. */
-  def ruleSet(settings: VelocityCounters.Settings, tuning: AntifraudTuning, cellShare: CellShare): Antifraud.RuleSet =
+  def ruleSet(settings: VelocityCounters.Settings, tuning: AntifraudTuning): Antifraud.RuleSet =
     new Antifraud.RuleSet:
       override def rules: UIO[List[AntifraudRule]] =
-        if settings.enabled then cellShare.current.map(VelocityRules.rules(tuning.current.thresholds, _)) else ZIO.succeed(Nil)
+        if settings.enabled then ZIO.succeed(VelocityRules.rules(tuning.current.thresholds)) else ZIO.succeed(Nil)
 
       override def rulesFor(ctx: AntifraudContext): UIO[List[AntifraudRule]] = rules

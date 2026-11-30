@@ -401,6 +401,18 @@ object AntifraudFixture:
         finally connection.close()
     yield steps
 
+  /** The codes the SMS budget of the cell's database counts for the range of numbers `prefix` (`af_sms_budget`), whatever the tenant and the
+    * minute: what the instances of one cell have charged between them. */
+  def smsBudgetSent(prefix: String): Task[Long] =
+    database: connection =>
+      val query = connection.prepareStatement("SELECT COALESCE(SUM(sent), 0) FROM af_sms_budget WHERE prefix = ?").nn
+      try
+        query.setString(1, prefix)
+        val rows = query.executeQuery().nn
+        rows.next()
+        rows.getLong(1)
+      finally query.close()
+
   /** What the event log holds for `clientId`: the outcome of each step and the AS, class and country it was recorded with. */
   def eventsOf(clientId: String): Task[List[(String, Option[Int], Option[String], Option[String])]] =
     database: connection =>

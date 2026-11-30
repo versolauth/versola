@@ -50,7 +50,6 @@ object CellAuthClientSpec extends UnitSpecBase:
     decision = AntifraudDecisionStatus(enabled = true),
     lists = AntifraudListsStatus(enabled = true, snapshotAgeSeconds = Some(1), size = 4, skipped = 0, lastRefreshError = None),
     tuning = AntifraudTuningStatus(available = true, version = Some(version), ageSeconds = Some(2), lastRefreshError = None),
-    cellShare = Some(1.0),
   )
 
   private val reset = ResetCountersRequest(CounterScope.velocity, Some(CounterValueType.phone), Some("+77011234567"), userId)

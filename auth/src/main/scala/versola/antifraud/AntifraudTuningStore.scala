@@ -15,7 +15,8 @@ case class TuningStatus(available: Boolean, version: Option[Long], checkedAt: Op
 /** The tuning this cell applies, and what is said of a tuning before it is stored.
   *
   * ==The row==
-  * The settings are central's, one for every cell. `af_settings` holds this cell's copy of them, one row with every key,
+  * The settings are central's: the same for every cell, except that a cell may have an override of its address limits and SMS limits, which
+  * central puts in the settings it answers that cell with (the cell has no notion of it). `af_settings` holds this cell's copy of them, one row with every key,
   * which [[AntifraudPolicySync]] keeps current; a row that lacks a key added by a later version is read with the key's default
   * (see [[Tuning]]). A cell with no row (central has none, or the first copy has not been made) is taken to have
   * everything off ([[Tuning.off]]). Nothing in the configuration says what a threshold is.

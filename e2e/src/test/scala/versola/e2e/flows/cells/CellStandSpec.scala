@@ -506,6 +506,100 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(reached.keySet == Set(s.first.id, s.second.id)).label(s"the status lists both cells: $reached") &&
         assertTrue(reached.values.forall(_ == version)).label(s"both cells hold version $version: $reached")
     },
+    // versolauth/versola#1052: the limits on codes sent are a limit of a cell. The settings are what every cell applies, as they are, and a
+    // cell may have an override that central puts into the settings it answers that cell with; the budget is counted in the cell's database.
+    test(
+      "an override of the SMS limits set for cell 2 is enforced by cell 2 and not by cell 1, survives a restart of cell 2, and goes when it is deleted",
+    ) {
+      val settings = "/antifraud/settings"
+      val cellLimits = "/antifraud/settings/cells"
+      // What the cell is given: the least limit the settings accept (a limit of fewer than 20 codes is refused as a mistake).
+      val limit = 20
+      // The page the conversation is on, as its step says (a page that has no form, the refusal's, has no token to read).
+      def stepOf(client: Client, cell: CellStand.Cell, cookie: String): Task[(Option[ConversationStep], String)] =
+        client.batched(
+          Request.get(s"${cell.url}/challenge").addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$cookie")),
+        ).flatMap(_.body.asString).map(html => (ConversationStep.fromHtml(html), html))
+      def askForCode(cell: CellStand.Cell, setup: Flows.Setup): ZIO[Client, Throwable, Option[ConversationStep]] =
+        for
+          client <- ZIO.service[Client]
+          authorize <- cell.auth.authorize(clientId = Some(setup.clientId), redirectUri = Some(setup.redirectUri)).assertChallengeRedirect
+          cookie <- ZIO.fromOption(authorize.conversationCookie).orElseFail(RuntimeException(s"${cell.id} set no conversation cookie"))
+          challenge <- cell.auth.getChallenge(cookie)
+          _ <- cell.auth.submitPhone(cookie, setup.phone.get, challenge.csrf)
+          next <- stepOf(client, cell, cookie)
+          _ <-
+            ZIO.fail(RuntimeException(s"${cell.id} answered a request for a code with an unknown page: ${next._2.take(500)}")).when(next._1.isEmpty)
+        yield next._1
+      def refused(step: Option[ConversationStep]) = step.contains(ConversationStep.AccessDenied)
+      // Asked until the answer is `wanted` (what an asynchronous copy of central's policy is awaited with), at most `max` times.
+      def untilAnswered(
+          cell: CellStand.Cell,
+          setup: Flows.Setup,
+          wanted: Boolean,
+          max: Int,
+      ): ZIO[Client, Throwable, (Int, Option[ConversationStep])] =
+        ZIO.iterate((0, Option.empty[ConversationStep]))(state => state._1 < max && (state._1 == 0 || refused(state._2) != wanted))((n, _) =>
+          ZIO.sleep(250.millis).when(n > 0) *> askForCode(cell, setup).map(step => (n + 1, step)),
+        )
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        operator = central.asAdmin(Operator)
+        read <- central.get(settings).flatMap(_.obj)
+        original = Json.Obj(read.fields.filterNot((name, _) => name == "version"))
+        // Put back as they were: the stack is shared by the specs of a run, and the next run finds what was there.
+        restore = operator.put(settings, Json.Obj("settings" -> original)).ignore *>
+          operator.deleteWithBody(cellLimits, Json.Obj("cellId" -> Json.Str(s.second.id))).ignore *>
+          operator.post("/antifraud/counters/reset", Json.Obj("scope" -> Json.Str("budget"))).ignore
+        result <- (for
+          // `shadow` lets every code go out, whatever the limits say; the limits are in force in `enforce`.
+          enforced <- operator.patch(settings, Json.Obj("mode" -> Json.Str("enforce")))
+          // A budget of nothing sent: whatever an earlier run left in the last hour, in either cell.
+          cleared <- operator.post("/antifraud/counters/reset", Json.Obj("scope" -> Json.Str("budget")))
+          put <- operator.put(
+            cellLimits,
+            Json.Obj(
+              "cellId" -> Json.Str(s.second.id),
+              "limits" -> Json.Obj(
+                "smsLimits" -> Json.Obj(
+                  "default" -> Json.Obj("sentPerHour" -> Json.Num(limit), "minVolume" -> Json.Num(0), "minConversion" -> Json.Num(0.1)),
+                  "byPrefix" -> Json.Obj(),
+                ),
+              ),
+            ),
+          )
+          listed <- central.get(cellLimits).flatMap(_.obj)
+          // Cell 1 was told nothing: the same number, as often, is sent a code every time (cell 1 is the only cell that takes users, so a number
+          // nobody holds is registered, and its code sent, here).
+          atFirst <- ZIO.foreach(List.range(0, limit + 5))(_ => askForCode(s.first, s.phoneRegistration))
+          // A number nobody holds is registered in the cell central names for it, and sent its code there: with cell 2 the only cell that takes
+          // users, that is cell 2 whichever cell is asked.
+          (askedAtSecond, closedAtSecond, afterRestart, deleted, reopened) <- s.whileOnlySecondTakesUsers(
+            for
+              // Cell 2 copies the override on its next poll of central and applies it on its next refresh: asked until it refuses a code.
+              closing <- untilAnswered(s.second, s.phoneRegistration, wanted = true, max = 200)
+              // The budget is the cell's database's: a restart of the process empties no memory that was keeping it.
+              _ <- (s.stopSecond *> s.startSecond).foldCauseZIO(cause => s.startSecond *> ZIO.failCause(cause), _ => ZIO.unit)
+              afterRestart <- askForCode(s.second, s.phoneRegistration)
+              // Taken away: cell 2 applies the settings again, and its next requests go out.
+              deleted <- operator.deleteWithBody(cellLimits, Json.Obj("cellId" -> Json.Str(s.second.id)))
+              reopening <- untilAnswered(s.second, s.phoneRegistration, wanted = false, max = 200)
+            yield (closing._1, closing._2, afterRestart, deleted, reopening._2),
+          )
+          again <- operator.deleteWithBody(cellLimits, Json.Obj("cellId" -> Json.Str(s.second.id)))
+        yield assertTrue(enforced.status.isSuccess).label(s"the settings are put in force: ${enforced.status} ${enforced.body}") &&
+          assertTrue(cleared.status.isSuccess).label(s"the budget is cleared: ${cleared.status} ${cleared.body}") &&
+          assertTrue(put.status.isSuccess).label(s"central stores the override: ${put.status} ${put.body}") &&
+          assertTrue(listed.objs("cells").exists(_.str("cellId").contains(s.second.id))).label(s"the override is listed: $listed") &&
+          assertTrue(refused(closedAtSecond)).label(s"cell 2 refuses a code once it has the override ($askedAtSecond requests)") &&
+          assertTrue(atFirst.forall(step => !refused(step))).label(s"cell 1 applies the settings, which have no limit: $atFirst") &&
+          assertTrue(refused(afterRestart)).label(s"the budget survives the restart of cell 2: $afterRestart") &&
+          assertTrue(deleted.status == Status.NoContent).label(s"the override is deleted: ${deleted.status} ${deleted.body}") &&
+          assertTrue(!refused(reopened)).label("cell 2 sends codes again once the override is gone") &&
+          assertTrue(again.status == Status.NotFound).label(s"a second delete finds none: ${again.status}")).ensuring(restore)
+      yield result
+    },
     // Phase 2 step 4 (versolauth/versola#1044): the pages of a sign-in behind edge.
     test("through edge a new sign-in is placed and finished at one cell, and a returning browser goes to the cell of its session") {
       for

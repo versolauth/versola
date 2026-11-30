@@ -136,6 +136,39 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         env.source.lists.calls.isEmpty,
       )
     },
+    // versolauth/versola#1052: central answers the settings this cell applies, with the cell's own override of its limits in them; a change
+    // of that override moves no version of the settings, so the copy is compared by what it holds as well.
+    test(
+      "settings that differ from the copy's at the same version (a change of this cell's override) replace the copy, and the same ones write nothing",
+    ) {
+      val env = Env()
+      val limit = VelocityRules.Limit(perHour = 9, weight = 20)
+      val overridden = tuning.copy(thresholds = tuning.thresholds.copy(ip = limit), smsLimits = SmsLimits(SmsLimit(sentPerHour = 50), Map.empty))
+      for
+        _ <- env.copyAt(settingsVersion = Some(4), listsVersion = 7, fullAt = Some(Instant.parse("2026-11-20T09:00:00Z")))
+        _ <- env.source.state.succeedsWith(PolicyState(settingsVersion = 4, settings = Some(overridden), listsVersion = 7, listsDigest = emptyDigest))
+        _ <- TestClock.setTime(Instant.parse("2026-11-20T10:00:00Z"))
+        _ <- env.sync.sync
+        replaced = env.settings.replace.calls
+        // the copy now holds what was written: the next round, with the same answer, writes nothing
+        _ <- env.settings.find.succeedsWith(Some(StoredTuning(overridden, 4)))
+        _ <- env.sync.sync
+      yield assertTrue(
+        replaced == List((Some(overridden), 4L, Instant.parse("2026-11-20T10:00:00Z"))),
+        env.settings.replace.calls.size == 1,
+        env.lists.replaceAll.calls.isEmpty,
+      )
+    },
+    test("an override taken away at the same version puts the settings back: the copy is replaced by the stored ones") {
+      val env = Env()
+      val overridden = tuning.copy(smsLimits = SmsLimits(SmsLimit(sentPerHour = 50), Map.empty))
+      for
+        _ <- env.copyAt(settingsVersion = Some(4), listsVersion = 7)
+        _ <- env.settings.find.succeedsWith(Some(StoredTuning(overridden, 4)))
+        _ <- env.source.state.succeedsWith(PolicyState(settingsVersion = 4, settings = Some(tuning), listsVersion = 7, listsDigest = emptyDigest))
+        _ <- env.sync.sync
+      yield assertTrue(env.settings.replace.calls.map(c => (c._1, c._2)) == List((Some(tuning), 4L)))
+    },
     test("a copy with no settings row is replaced when central has settings") {
       val env = Env()
       for

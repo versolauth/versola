@@ -3916,7 +3916,7 @@ paths:
       tags: [Antifraud settings]
       summary: The settings
       description: |
-        What applies to the whole deployment, with the `version` of the row next to the settings and the same number as the
+        What applies to the whole deployment (a cell may override its address limits and its limits on codes sent, see `/antifraud/settings/cells`), with the `version` of the row next to the settings and the same number as the
         `ETag`: a change may be made on it (see `PUT` and `PATCH`). Until the first change nothing is stored, and a read gives
         everything off at version `0`. Nothing in auth's configuration sets these values. Needs `antifraud:read`.
       operationId: getAntifraudSettings
@@ -4101,6 +4101,86 @@ paths:
             ETag:
               schema: { type: string }
 
+  /antifraud/settings/cells:
+    get:
+      tags: [Antifraud settings]
+      summary: The overrides of the cells' limits
+      description: |
+        The cells that apply other limits than the settings', each with the limits it overrides. A cell that is not in the list applies
+        the settings as they are. Needs `antifraud:read`.
+      operationId: getAntifraudCellLimits
+      responses:
+        '200':
+          description: Every override there is.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellOverrides' }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Antifraud settings]
+      summary: Set the limits a cell applies
+      description: |
+        The limits that belong to a cell are the velocity limits by address (`ip`, `asn`, `prefix`) and the limits on codes sent
+        (`smsLimits`): a count of them is kept in the cell, so what the settings say is what each cell applies, as it is, and nothing is
+        divided between cells. This replaces the override of one registered cell, whole: a member that is named replaces the settings'
+        value for it (`smsLimits` replaces its `default` and every `byPrefix` entry), a member that is not named is the settings'. At
+        least one member is named; to go back to the settings, `DELETE`.
+
+        The cell is answered the settings with its limits put in when it next polls central (`antifraud.tuning.refresh-interval`), and
+        no other cell is told anything: central resolves the override from the cell the sync token's key belongs to, so `auth` has no
+        notion of one. A change of the settings reaches the cell with the override still in it. The values are validated as the settings
+        are (`400`, with the reason as text). There is no version: the override is the declared state of the cell, and the audit log
+        names who set it. Needs `antifraud:operate`.
+      operationId: putAntifraudCellLimits
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cellId: { type: string, description: A registered cell. }
+                limits: { $ref: '#/components/schemas/AntifraudCellLimits' }
+                userId: { $ref: '#/components/schemas/UserId' }
+              required: [cellId, limits, userId]
+      responses:
+        '200':
+          description: The override as stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellOverride' }
+        '400':
+          description: The body is not valid (a member that is not a limit of a cell included), the cell is not registered, no limit is named, or auth refused the values (text body with the reason).
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      tags: [Antifraud settings]
+      summary: Take the override of a cell away
+      description: |
+        The cell applies the settings again, as soon as it next polls central. An override also goes with its cell when the cell is deleted.
+        The caller is in the body, where edge adds `userId`. Needs `antifraud:operate`.
+      operationId: deleteAntifraudCellLimits
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cellId: { type: string }
+                userId: { $ref: '#/components/schemas/UserId' }
+              required: [cellId, userId]
+      responses:
+        '204':
+          description: The override is gone.
+        '400':
+          description: The body is not valid.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The cell has no override.
+
   # ─────────────────────────────── Antifraud operations ───────────────────────────────
   /antifraud/counters/reset:
     post:
@@ -4110,8 +4190,9 @@ paths:
         Clears the velocity counters, the SMS budget, or both: all of them, or those of one value (a phone, an address or a
         range of numbers). It is the support path for "my number gets no code" and for a range that was closed. The counters are
         each cell's own, so the reset goes to every cell, and one that cannot be reached fails the call. Each auth hashes
-        a phone, clears the memory of every instance (they pick the reset up within `antifraud.tuning.refresh-interval`) and the
-        stored rows, and records who did it. `valueType` and `value` go together. Needs `antifraud:operate`.
+        a phone, clears the memory of every instance for the velocity counters (they pick the reset up within
+        `antifraud.tuning.refresh-interval`) and the stored rows, deletes the SMS budget in the cell's database (one budget for the
+        cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together. Needs `antifraud:operate`.
       operationId: resetAntifraudCounters
       requestBody:
         required: true
@@ -9386,10 +9467,34 @@ components:
               cell: { type: string, description: The id of the cell. }
               status:
                 type: object
-                description: "What the instance said: `decision`, `lists` and `tuning`, as above, and `cellShare`: the share of a limit by address (`ip`, `asn`, `prefix`) the cell applies, its weight among the cells that take users, so that the limit holds for the deployment and not once per cell (a limit of 100 at a share of 0.34 fires above 34 in that cell). Absent when the cell did not answer."
+                description: "What the instance said: `decision`, `lists` and `tuning`, as above, as above. Absent when the cell did not answer."
               error: { type: string, description: Why the cell did not answer; absent when it did. }
             required: [cell]
       required: [decision, lists, tuning, cells]
+    AntifraudCellLimits:
+      type: object
+      description: |
+        What a cell applies in place of the settings, for the limits that belong to a cell. A member that is named replaces the
+        settings' value whole; one that is not is the settings'. At least one is named.
+      additionalProperties: false
+      properties:
+        ip: { $ref: '#/components/schemas/AntifraudVelocityLimit' }
+        asn: { $ref: '#/components/schemas/AntifraudVelocityLimit' }
+        prefix: { $ref: '#/components/schemas/AntifraudVelocityLimit' }
+        smsLimits: { $ref: '#/components/schemas/AntifraudSmsLimits' }
+    AntifraudCellOverride:
+      type: object
+      properties:
+        cellId: { type: string }
+        limits: { $ref: '#/components/schemas/AntifraudCellLimits' }
+      required: [cellId, limits]
+    AntifraudCellOverrides:
+      type: object
+      properties:
+        cells:
+          type: array
+          items: { $ref: '#/components/schemas/AntifraudCellOverride' }
+      required: [cells]
     AntifraudVelocityLimit:
       type: object
       description: The most requests a key may have in each window (0 for no limit); a rule fires above it and adds `weight` to the score.

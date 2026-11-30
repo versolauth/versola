@@ -910,3 +910,155 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(await axe(page)).toEqual([]);
   });
 }
+
+/**
+ * The limits of a cell: what it applies for an address, an AS, a range of numbers and the codes it sends, the settings' own or an override
+ * of its own (`/antifraud/settings/cells`). The settings are not edited here.
+ */
+const limitsState = { ...topology, cells: [cell('kz-1', 'almaty', 'open', 100), cell('kz-2', 'almaty', 'closed', 0)] };
+const ipOverride = { perMinute: 0, perTenMinutes: 0, perHour: 9, perDay: 0, weight: 20 };
+const smsOverride = { default: { sentPerHour: 40, minVolume: 0, minConversion: 0.1 }, byPrefix: { '4915': { sentPerHour: 25, minVolume: 0, minConversion: 0.1 } } };
+const operateOnly = (permissions: string[]) => ({ resources: { central: { permissions: ['edges:read', ...permissions] } }, isProd: false });
+const limitsCard = (page: import('@playwright/test').Page) => panel(page, 'kz-1').getByRole('region', { name: 'Antifraud limits' });
+
+async function openLimits(page: import('@playwright/test').Page, state: Record<string, unknown> = {}) {
+  const harness = await loadAdminApp(page, { path: cellsPath, state: { ...limitsState, ...state } });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(limitsCard(page)).toContainText('Source');
+  return harness;
+}
+
+test('a cell with no override says it uses the default settings, and shows the values it applies', async ({ page }) => {
+  await openLimits(page);
+
+  const card = limitsCard(page);
+  await expect(card).toContainText('Uses the default settings');
+  await expect(card).not.toContainText('Overrides the default limits');
+  await expect(card.getByText('Address', { exact: true })).toBeVisible();
+  await expect(card).toContainText('100 per hour · weight 20');
+  await expect(card).toContainText('5000 per day · weight 20');
+  await expect(card).toContainText('200 codes per hour, closes below 10% verified from 50 codes');
+  await expect(card).toContainText('+7701: 80 codes per hour');
+  await expect(card.getByRole('button', { name: 'Reset to default' })).toHaveCount(0);
+});
+
+test('a cell with an override says so, marks what it overrides and shows the default next to it', async ({ page }) => {
+  await openLimits(page, { cellLimits: [{ cellId: 'kz-1', limits: { ip: ipOverride, smsLimits: smsOverride } }] });
+
+  const card = limitsCard(page);
+  await expect(card).toContainText('Overrides the default limits');
+  await expect(card).toContainText('9 per hour · weight 20');
+  await expect(card).toContainText('Default: 100 per hour · weight 20');
+  await expect(card).toContainText('40 codes per hour');
+  await expect(card).toContainText('+4915: 25 codes per hour');
+  await expect(card).toContainText('Default: 200 codes per hour');
+  // The AS and the range are not overridden: no mark, no default beside them.
+  await expect(card.getByText('Override', { exact: true })).toHaveCount(2);
+  // Another cell does not see it.
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  await expect(panel(page, 'kz-2').getByRole('region', { name: 'Antifraud limits' })).toContainText('Uses the default settings');
+});
+
+test('sets an override of the address limit: only the member that is on is sent, with no user, and the mark appears', async ({ page }) => {
+  const { requests } = await openLimits(page);
+
+  await limitsCard(page).getByRole('button', { name: 'Edit limits' }).click();
+  // The editor starts from what the cell applies, every member off.
+  await expect(page.getByLabel('Override the limit on requests from one address (its network)')).not.toBeChecked();
+  await expect(page.locator('#limit-ip-perHour')).toBeDisabled();
+  await page.getByLabel('Override the limit on requests from one address (its network)').check();
+  await expect(page.locator('#limit-ip-perHour')).toHaveValue('100');
+  await page.locator('#limit-ip-perHour').fill('9');
+  await page.getByRole('button', { name: 'Save limits' }).click();
+
+  const put = await findRequest(requests, 'PUT', '/antifraud/settings/cells');
+  expect(put.body).toEqual({ cellId: 'kz-1', limits: { ip: { perMinute: 0, perTenMinutes: 0, perHour: 9, perDay: 0, weight: 20 } } });
+  await expect(limitsCard(page)).toContainText('Overrides the default limits');
+  await expect(limitsCard(page)).toContainText('9 per hour · weight 20');
+  await expect(limitsCard(page)).toContainText('Default: 100 per hour');
+});
+
+test('sets the sms limits with prefixes, and a mistake is said in the field and sends nothing', async ({ page }) => {
+  const { requests } = await openLimits(page);
+
+  await limitsCard(page).getByRole('button', { name: 'Edit limits' }).click();
+  await page.getByLabel('Override the limits on codes sent to a range of numbers').check();
+  await page.locator('#limit-sms-sentPerHour').fill('15');
+  await page.getByRole('button', { name: 'Save limits' }).click();
+  await expect(page.locator('#limit-sms-error')).toContainText('0 (off) or at least 20');
+  await expect(page.locator('#limit-sms-sentPerHour')).toHaveAttribute('aria-invalid', 'true');
+  expect(requests.some(request => request.method === 'PUT')).toBe(false);
+
+  await page.locator('#limit-sms-sentPerHour').fill('40');
+  await page.locator('#limit-sms-minVolume').fill('0');
+  await page.locator('#limit-sms-prefixes').fill('4915 25 0 0.1');
+  await page.getByRole('button', { name: 'Save limits' }).click();
+  const put = await findRequest(requests, 'PUT', '/antifraud/settings/cells');
+  expect(put.body).toEqual({ cellId: 'kz-1', limits: { smsLimits: smsOverride } });
+  await expect(limitsCard(page)).toContainText('+4915: 25 codes per hour');
+});
+
+test('an override of nothing is not sent', async ({ page }) => {
+  const { requests } = await openLimits(page);
+
+  await limitsCard(page).getByRole('button', { name: 'Edit limits' }).click();
+  await page.getByRole('button', { name: 'Save limits' }).click();
+  await expect(page.getByText('Override at least one of the limits')).toBeVisible();
+  expect(requests.some(request => request.method === 'PUT')).toBe(false);
+});
+
+test('the reason central gives for limits it refuses is shown where the operator edits, and the editor stays', async ({ page }) => {
+  await openLimits(page, { cellLimitsRejection: 'default counts must be 0 or at least 20' });
+
+  await limitsCard(page).getByRole('button', { name: 'Edit limits' }).click();
+  await page.getByLabel('Override the limit on requests from one address (its network)').check();
+  await page.getByRole('button', { name: 'Save limits' }).click();
+  await expect(page.getByRole('alert').filter({ hasText: 'default counts must be 0 or at least 20' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Save limits' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Cancel' }).first().click();
+  await expect(limitsCard(page)).toContainText('Uses the default settings');
+});
+
+test('resets an override to the default after a confirmation, and Cancel leaves it', async ({ page }) => {
+  const { requests } = await openLimits(page, { cellLimits: [{ cellId: 'kz-1', limits: { ip: ipOverride } }] });
+
+  await limitsCard(page).getByRole('button', { name: 'Reset to default' }).click();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(limitsCard(page)).toContainText('Overrides the default limits');
+  expect(requests.some(request => request.method === 'DELETE' && request.pathname === '/antifraud/settings/cells')).toBe(false);
+
+  await limitsCard(page).getByRole('button', { name: 'Reset to default' }).click();
+  await page.getByRole('button', { name: 'Reset', exact: true }).click();
+  const deleted = await findRequest(requests, 'DELETE', '/antifraud/settings/cells');
+  expect(deleted.body).toEqual({ cellId: 'kz-1' });
+  await expect(limitsCard(page)).toContainText('Uses the default settings');
+  await expect(limitsCard(page)).toContainText('100 per hour · weight 20');
+});
+
+test('with antifraud:read only the limits are shown and nothing can be changed; without it the card is not there', async ({ page }) => {
+  await openLimits(page, { cellLimits: [{ cellId: 'kz-1', limits: { ip: ipOverride } }], myPermissions: operateOnly(['antifraud:read']) });
+  const card = limitsCard(page);
+  await expect(card).toContainText('Overrides the default limits');
+  await expect(card.getByRole('button', { name: 'Edit limits' })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Reset to default' })).toHaveCount(0);
+
+});
+
+test('without antifraud:read the cell has no limits card and the limits are not asked for', async ({ page }) => {
+  const harness = await loadAdminApp(page, { path: cellsPath, state: { ...limitsState, myPermissions: readOnly } });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Placement' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Antifraud limits' })).toHaveCount(0);
+  expect(harness.requests.some(request => request.pathname.startsWith('/antifraud/'))).toBe(false);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+  test(`the limits card and its editor pass the accessibility checks in the ${scheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await openLimits(page, { cellLimits: [{ cellId: 'kz-1', limits: { ip: ipOverride, smsLimits: smsOverride } }] });
+    await limitsCard(page).getByRole('button', { name: 'Edit limits' }).click();
+    await page.getByLabel('Override the limit on requests from one address (its network)').check();
+    expect((await axe(page)).filter(violation => !violation.startsWith('label-content-name-mismatch'))).toEqual([]);
+  });
+}

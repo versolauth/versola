@@ -21,8 +21,9 @@ import zio.json.ast.Json
   * @param challengeAt    score from which a step is challenged; 0 disables the threshold (likewise `blockAt`)
   * @param blockAt        score from which a step is refused
   * @param pow            how much work a proof-of-work challenge asks (see [[PowChallengeVerifier]])
-  * @param thresholds     the limits (and weights) of the velocity rules
-  * @param smsLimits      the limits on codes sent to a range of numbers
+  * @param thresholds     the limits (and weights) of the velocity rules; `ip`, `asn` and `prefix` are what each cell applies, and a cell may
+  *                       have its own (see [[AntifraudTuning]])
+  * @param smsLimits      the limits on codes sent to a range of numbers, what each cell applies to the budget kept in its own database
   * @param ruleWeights    the weight of a rule by its name, in place of the one it has; a rule that forces an action is not
   *                       weighed
   * @param shadowRules    rules that are evaluated and listed in the fired rules as `shadow:<name>`, but add no weight
@@ -89,7 +90,9 @@ object Tuning:
 /** The tuning the rules and the budget read, from memory.
   *
   * Where it comes from is the store's business ([[AntifraudTuningStore]]); this is what the engine, the counters, the budget
-  * and the challenge are given. One tuning applies to the whole deployment. */
+  * and the challenge are given. It is what central answered this cell's sync with: the settings of the deployment, with this cell's
+  * override of the limits that belong to a cell (the velocity limits by address, `ip`, `asn` and `prefix`, and `smsLimits`) put in where it
+  * has one. Those limits are applied as they are here: a count is the cell's own, and so is the limit. */
 trait AntifraudTuning:
   /** What applies. Before the tuning has been read once, [[Tuning.off]]. */
   def current: Tuning

@@ -37,6 +37,9 @@ final case class CellStand(
     second: CellStand.Cell,
     passwordClient: CellStand.RegisteredClient,
     loginClient: CellStand.RegisteredClient,
+    /** A phone-code client of a tenant that lets a new number register, and a number nobody has: any number it asks a code for is
+      * sent a real one, which is what the SMS budget counts (versolauth/versola#1052). Registered before the second cell started too. */
+    phoneRegistration: Flows.Setup,
     private val setups: Ref[List[Flows.Setup]],
     private val states: (String, String) => Task[Unit],
     private val secondClosedAtFullWeight: Task[Unit],
@@ -386,6 +389,7 @@ object CellStand:
           allowedScopes = Set("openid", "offline_access"),
           authFlow = Some(Flows.loginPasswordPasskeyAuthFlow),
         ).success
+        phoneRegistration <- Flows.setupPhoneRegistration().provideEnvironment(ZEnvironment(oauth))
         // Each cell is known to central by its own key: the staged auth's, which central's configuration lists as `auth.public-keys`
         // (the cell it is configured with is this one), and one generated for the second cell, whose kid no other key has.
         firstKey <- CellIdentity.stagedAuth(config)
@@ -428,6 +432,7 @@ object CellStand:
         ),
         passwordClient = RegisteredClient(passwordClientId, passwordClient.secret, RedirectUri),
         loginClient = RegisteredClient(loginClientId, loginClient.secret, RedirectUri),
+        phoneRegistration = phoneRegistration,
         states = (firstState, secondState) =>
           placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, firstState, if firstState == "open" then 100 else 0) *>
             placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, secondState, if secondState == "open" then 100 else 0) *>

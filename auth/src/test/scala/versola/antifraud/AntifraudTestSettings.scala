@@ -38,7 +38,6 @@ object AntifraudTestSettings:
 
   /** The sizes and limits the components have in the service. */
   val sizing: AntifraudEvents.Sizing = AntifraudEvents.Sizing.standard
-  val smsSizing: SmsBudget.Sizing = SmsBudget.Sizing.standard
   val velocityLimits: VelocityCounters.Limits = VelocityCounters.Limits.standard
   val listsPolicy: AntifraudLists.Policy = AntifraudLists.Policy.standard
   val analytics: AntifraudDetectors.Analytics = AntifraudDetectors.Analytics.standard
@@ -57,8 +56,8 @@ object AntifraudTestSettings:
     Antifraud.Impl(decision, ruleSets, fixed(tuning))
 
   /** The velocity rules for the limits of `tuning`. */
-  def velocityRules(velocity: VelocityCounters.Settings, tuning: Tuning, share: CellShare = CellShare.whole): Antifraud.RuleSet =
-    VelocityRules.ruleSet(velocity, fixed(tuning), share)
+  def velocityRules(velocity: VelocityCounters.Settings, tuning: Tuning): Antifraud.RuleSet =
+    VelocityRules.ruleSet(velocity, fixed(tuning))
 
   /** Counters with the service's limits, for settings of the specs. */
   def counters(settings: VelocityCounters.Settings, limits: VelocityCounters.Limits = velocityLimits): VelocityCounters =

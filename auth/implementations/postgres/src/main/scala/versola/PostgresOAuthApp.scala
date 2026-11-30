@@ -20,15 +20,16 @@ import versola.antifraud.{
   AntifraudStatusController,
   AntifraudTuning,
   AntifraudTuningStore,
-  CellShare,
   ChallengeVerifier,
   PostgresAntifraudCounterResetRepository,
   PostgresAntifraudEventRepository,
   PostgresAntifraudListRepository,
   PostgresAntifraudProposalRepository,
   PostgresAntifraudSettingsRepository,
+  PostgresSmsBudgetRepository,
   PostgresVelocityRepository,
   PowChallengeVerifier,
+  SmsBudgetRepository,
   VelocityCounters,
   VelocityRepository,
   VelocityRules,
@@ -163,7 +164,6 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       ConversationRouter &
       CellSyncClient &
       CellRegistry &
-      CellShare &
       CellEnvelope &
       CellHandoff &
       UserDepartureRepository &
@@ -183,6 +183,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       AntifraudLists &
       AntifraudProposalRepository &
       AntifraudSettingsRepository &
+      SmsBudgetRepository &
       AntifraudTuning &
       AntifraudTuningStore &
       AntifraudEvents.Settings &
@@ -330,6 +331,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       PostgresAntifraudListRepository.live >++>
       PostgresAntifraudProposalRepository.live >++>
       PostgresAntifraudSettingsRepository.live >++>
+      PostgresSmsBudgetRepository.live >++>
       PostgresCleanupManager.live
   )
 
@@ -484,7 +486,6 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       // auth that is no cell never reads them.
       CellSyncClient.live >++>
       CellRegistry.live >++>
-      CellShare.live >++>
       Antifraud.live >++>
       // The database the ASN of a request's address is looked up in: read from `antifraud.asn.file`, refreshed in the
       // background, nothing at all while the block is absent.

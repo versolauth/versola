@@ -646,7 +646,7 @@ export class VersolaAdmin extends LitElement {
       case 'edges':
         return html`<versola-edges-list .tenantId=${this.currentTenantId} .canManage=${this.canManage('edges')} .route=${this.recordRoute}></versola-edges-list>`;
       case 'cells':
-        return html`<versola-cells-list .canManage=${this.canManage('cells')} .route=${this.recordRoute}></versola-cells-list>`;
+        return html`<versola-cells-list .canManage=${this.canManage('cells')} .canReadLimits=${this.adminPermissions.has('antifraud:read')} .canOperateLimits=${this.adminPermissions.has('antifraud:operate')} .route=${this.recordRoute}></versola-cells-list>`;
       case 'users':
         return html`<versola-users-list .tenantId=${this.currentTenantId} .canManage=${this.canManage('users')} .canRevealPassword=${!this.isProd} .canReadAudit=${this.adminPermissions.has('audit:read')} .route=${this.recordRoute}></versola-users-list>`;
       case 'forms':

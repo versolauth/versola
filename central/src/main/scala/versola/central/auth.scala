@@ -44,6 +44,11 @@ enum Caller:
     case Edge(id) => Some(id)
     case _ => None
 
+  /** The registered cell whose `auth` this is; none for an edge and for the configured `auth`. */
+  def cellId: Option[CellId] = this match
+    case Cell(id, _) => Some(id)
+    case _ => None
+
   /** The key an `auth` caller proved itself with; an edge's is the one registered for it. */
   def authKey: Option[RSAPublicKey] = this match
     case Cell(_, key) => Some(key)

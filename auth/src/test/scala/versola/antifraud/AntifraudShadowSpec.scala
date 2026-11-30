@@ -253,7 +253,6 @@ object AntifraudShadowSpec extends UnitSpecBase:
               asn = VelocityRules.Limit(1, 1, 1, 1, 1),
               prefix = VelocityRules.Limit(1, 1, 1, 1, 1),
             ),
-            CellShare.Whole,
           )
             .forall(r => names.contains(r.name)),
         )

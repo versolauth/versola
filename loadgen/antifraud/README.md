@@ -155,9 +155,10 @@ an instance in turn (round robin) **and stays on it for all its calls**: a conve
 token are in Postgres (`auth_conversations`, with an optimistic version; the code and session repositories), and the cookie is signed
 with a key from the shared configuration, so another instance could continue one, but every call of a session going to one
 instance is what a balancer with a sticky cookie does, and hopping inside a session is not exercised by the tool. What is in
-**memory per instance** is what the second instance changes in a run: the SMS budget windows (a range is closed after
-`sentPerHour` codes *at that instance*, so the effective limit is up to the number of instances times it), the velocity counters
-between a flush and the other instances' load (`flush-interval + load-interval`), and the lists until the next refresh.
+**memory per instance** is what the second instance changes in a run: the velocity counters
+between a flush and the other instances' load (`flush-interval + load-interval`), and the lists until the next refresh. The SMS budget is
+not among them: it is counted in the database the instances share (`af_sms_budget`), so a range is closed after `sentPerHour` codes
+whatever the number of instances, at the price of a short transaction per code sent.
 Round robin splits a scenario's load evenly, so a `distributed-attack` or `normal` run against two instances measures exactly that.
 The report names the instances. The runbook's `stack.sh start_auth2` starts the second one on its own ports against the same Postgres.
 

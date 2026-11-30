@@ -89,7 +89,9 @@ object FakeTimingCheck:
       Option.when(fake.reachedSms > 0)(
         s"${fake.reachedSms} of the fake numbers were sent a code: the fake entry is not seeded, has not been reloaded yet (auth reads the lists every few seconds), or does not match these numbers",
       ),
-      Option.when(real.sent > 0 && real.reachedSms == 0)("no real number was sent a code: the SMS stub is not what auth sends to (env = prod, otp-provider)"),
+      Option.when(
+        real.sent > 0 && real.reachedSms == 0,
+      )("no real number was sent a code: the SMS stub is not what auth sends to (env = prod, otp-provider)"),
       Option.when(fake.sent < minSamples)(s"only ${fake.sent} fake requests were sent (at least $minSamples are needed)"),
       Option.when(real.sent < minSamples)(s"only ${real.sent} real requests were sent (at least $minSamples are needed)"),
       Option.when(math.abs(gap) > toleranceMs)(f"the medians differ by $gap%.1f ms, more than the tolerance of $toleranceMs%.1f ms"),
@@ -242,7 +244,7 @@ object ReportText:
             .mkString("\n")
     val queue =
       val header =
-        "| scenario | enqueued | written | dropped | refused by budget | budget table full | queue peak |\n|---|---:|---:|---:|---:|---:|---:|\n"
+        "| scenario | enqueued | written | dropped | refused by budget | queue peak |\n|---|---:|---:|---:|---:|---:|\n"
       header + report.scenarios
         .map: s =>
           val a = s.auth
@@ -250,7 +252,7 @@ object ReportText:
           s"| ${s.scenario} | ${a.enqueued.toLong} | ${a.written.toLong} | ${a.droppedTotal.toLong}${
               if reasons.isEmpty then "" else s" ($reasons)"
             } | " +
-            s"${a.smsRefused.toLong} | ${a.smsBudgetFull.toLong} | ${a.queueSize.toLong} |"
+            s"${a.smsRefused.toLong} | ${a.queueSize.toLong} |"
         .mkString("\n")
     val clientText = s"Client: `${report.client}`; auth instances: ${if report.instances.isEmpty then "1" else report.instances.mkString(", ")}."
     s"""## antifraud loadgen: `${report.label}`

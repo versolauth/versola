@@ -27,8 +27,9 @@ object AntifraudPolicyController extends AuditedController:
   val stateEndpoint =
     (Method.GET / "antifraud" / "policy" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeAuth(request)
-        state <- ZIO.serviceWithZIO[AntifraudSettingsService](_.state)
+        caller <- authorizeAuth(request)
+        // The cell the token's key belongs to: what it is answered is the settings that cell applies.
+        state <- ZIO.serviceWithZIO[AntifraudSettingsService](_.state(caller.cellId))
       yield Response.json(state.toJson)
     }
 

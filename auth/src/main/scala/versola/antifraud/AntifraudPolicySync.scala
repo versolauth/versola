@@ -57,7 +57,7 @@ object AntifraudPolicySource:
 
 /** Keeps this cell's copy of the antifraud policy what central has (versolauth/versola#547).
   *
-  * The settings and the lists are central's, one policy for every cell. Each instance asks central for the two versions
+  * The settings and the lists are central's, one policy for every cell (the settings with this cell's override of its limits, if it has one). Each instance asks central for the two versions
   * every `antifraud.tuning.refresh-interval` on a fiber of its own, never on a request, and where one is not the version of
   * the copy in this cell's database it writes the copy: the settings travel with the versions, the lists are read only
   * then. Several instances that see the same change write it once ([[AntifraudListRepository.replaceAll]]); the others
@@ -80,9 +80,6 @@ object AntifraudPolicySync:
   /** How often the lists are copied whole, once for a cell and not once for each of its instances, in place of the changes
     * since the version of the copy (versolauth/versola#1052). */
   val FullCopyInterval: Duration = 6.hours
-
-  /** No version central can have. */
-  private val UnreadableCopy = -1L
 
   /** Syncs once before the lists and the tuning are first read (so that an instance of a new cell starts with the policy,
     * not with everything off), then on a fiber of its own, which stops with the scope. A start without central goes on with
@@ -138,8 +135,12 @@ object AntifraudPolicySync:
         now <- Clock.instant
         // A copy that cannot be read (a row with a key this build does not know) is at no version, so it is written again
         // from what central has; if the database itself is down, the write below fails and the round with it.
-        copied <- settings.find.map(_.fold(0L)(_.version)).orElseSucceed(UnreadableCopy)
-        _ <- settings.replace(tuning = state.settings, version = state.settingsVersion, at = now).when(copied != state.settingsVersion)
+        copied <- settings.find.map(Option(_)).orElseSucceed(None)
+        // The settings are compared as well as their version: what central answers is the settings this cell applies, with the cell's own
+        // override of its limits put in (versolauth/versola#1052), and a change of that override moves no version. Another cell's
+        // change does not reach this answer, so it writes nothing here.
+        current = copied.exists(row => row.fold(0L)(_.version) == state.settingsVersion && row.map(_.tuning) == state.settings)
+        _ <- settings.replace(tuning = state.settings, version = state.settingsVersion, at = now).unless(current)
         copy <- lists.copied
         // A whole copy is taken now and then whatever central has changed, so that a copy that drifted for any reason is
         // repaired; one that was never taken (a new cell, or the first round after this was added) is due.

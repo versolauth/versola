@@ -14,6 +14,7 @@ import zio.metrics.{Metric, MetricLabel}
 import java.nio.charset.StandardCharsets
 import java.time.temporal.ChronoUnit
 import java.time.{Instant, LocalDate, ZoneOffset}
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** The antifraud event log, as the sign-in steps see it: something to tell, never something to wait for.
   *
@@ -32,15 +33,18 @@ trait AntifraudEvents:
     * range is not converting (see [[SmsBudget]]). With `charge` the code is counted as sent at once (and is to be given
     * back with [[releaseSms]] if it is not sent after all); without it the answer alone is given, for a request that
     * sends nothing and must be answered exactly like one that does. In `shadow` mode a closed range is answered
-    * [[SmsBudget.Decision.WouldRefuse]], and the code goes out. Always allowed while no budget is configured. */
-  def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): UIO[SmsBudget.Decision]
+    * [[SmsBudget.Decision.WouldRefuse]], and the code goes out. Always allowed while no budget is configured. The budget is in the
+    * database of the cell: where it cannot be read or written this fails, as the step's own writes do, and nothing is allowed on
+    * the strength of a budget that could not be asked. */
+  def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): Task[SmsBudget.Decision]
 
-  /** Gives back a code that [[allowSms]] charged at `at` and that was not sent. */
+  /** Gives back a code that [[allowSms]] charged at `at` and that was not sent. A failure is counted and logged and leaves the code
+    * counted (the budget errs on the side of closing). */
   def releaseSms(clientId: ClientId, phone: Phone, at: Instant): UIO[Unit]
 
-  /** Forgets this instance's SMS budget of the ranges `prefix` is in or contains (digits), or of all ranges for `None`
+  /** Forgets the cell's SMS budget of the ranges `prefix` is in or contains (digits), or of all ranges for `None`
     * (a reset: see [[AntifraudCounters]]). */
-  def resetBudget(prefix: Option[String]): UIO[Unit]
+  def resetBudget(prefix: Option[String]): Task[Unit]
 
   /** A real code took `took` to hand to the provider; what a fake send imitates. */
   def sendTook(took: Duration): UIO[Unit]
@@ -125,7 +129,6 @@ object AntifraudEvents:
     *                        leave the writer without a partition
     * @param statsLookback   how far back each rollup recomputes, so that events written late are still counted
     * @param statsPrefixLength digits of a number, country code included, that make a range in `af_dest_stats`
-    * @param smsBudget       the size of the SMS budget
     */
   case class Sizing(
       queueCapacity: Int,
@@ -134,7 +137,6 @@ object AntifraudEvents:
       partitionsAhead: Int,
       statsLookback: Duration,
       statsPrefixLength: Int,
-      smsBudget: SmsBudget.Sizing,
   )
 
   object Sizing:
@@ -145,7 +147,6 @@ object AntifraudEvents:
       partitionsAhead = 7,
       statsLookback = 2.minutes,
       statsPrefixLength = 4,
-      smsBudget = SmsBudget.Sizing.standard,
     )
 
   /** Records nothing. For tests of what calls it, and for a deployment that does not want the log. */
@@ -154,7 +155,7 @@ object AntifraudEvents:
 
     override def subjectHash(credential: Either[Email, Phone]): Task[String] = ZIO.succeed(credential.fold(identity[String], identity[String]))
 
-    override def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): UIO[SmsBudget.Decision] =
+    override def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): Task[SmsBudget.Decision] =
       ZIO.succeed(SmsBudget.Decision.Allowed)
 
     override def sendTook(took: Duration): UIO[Unit] = ZIO.unit
@@ -163,7 +164,7 @@ object AntifraudEvents:
 
     override def releaseSms(clientId: ClientId, phone: Phone, at: Instant): UIO[Unit] = ZIO.unit
 
-    override def resetBudget(prefix: Option[String]): UIO[Unit] = ZIO.unit
+    override def resetBudget(prefix: Option[String]): Task[Unit] = ZIO.unit
 
     override def decideOtpRequest(clientId: ClientId, userAgent: Option[String], credential: Either[Email, Phone], repeated: Boolean): UIO[Decision] =
       ZIO.succeed(Decision.allow)
@@ -199,20 +200,21 @@ object AntifraudEvents:
   /** Starts the writer and the partition maintenance; both stop with the scope, and what is still queued is written
     * once more on the way out, within a bound. */
   val live: ZLayer[
-    AntifraudEventRepository & Settings & Antifraud & AntifraudTuning & VelocityCounters & SecurityService & SecureRandom & CoreConfig & OAuthConfigurationService & AsnResolver & GeoResolver & Scope,
+    AntifraudEventRepository & SmsBudgetRepository & Settings & Antifraud & AntifraudTuning & VelocityCounters & SecurityService & SecureRandom & CoreConfig & OAuthConfigurationService & AsnResolver & GeoResolver & Scope,
     Nothing,
     AntifraudEvents,
   ] =
     liveWith(Sizing.standard)
 
   def liveWith(sizing: Sizing): ZLayer[
-    AntifraudEventRepository & Settings & Antifraud & AntifraudTuning & VelocityCounters & SecurityService & SecureRandom & CoreConfig & OAuthConfigurationService & AsnResolver & GeoResolver & Scope,
+    AntifraudEventRepository & SmsBudgetRepository & Settings & Antifraud & AntifraudTuning & VelocityCounters & SecurityService & SecureRandom & CoreConfig & OAuthConfigurationService & AsnResolver & GeoResolver & Scope,
     Nothing,
     AntifraudEvents,
   ] =
     ZLayer.fromZIO:
       for
         repository <- ZIO.service[AntifraudEventRepository]
+        budgets <- ZIO.service[SmsBudgetRepository]
         settings <- ZIO.service[Settings]
         antifraud <- ZIO.service[Antifraud]
         velocity <- ZIO.service[VelocityCounters]
@@ -229,8 +231,8 @@ object AntifraudEvents:
         // its own for it (one written before it existed) falls back on the sessions secret.
         rootKey = config.security.antifraudSubjectSecret.getOrElse(config.security.sessionsSecret)
         subjectKey <- securityService.mac(Secret("versola/antifraud/subject/v1".getBytes(StandardCharsets.UTF_8)), rootKey).map(Secret(_)).orDie
-        budget = new SmsBudget(settings.smsBudget, sizing.smsBudget, () => tuning.current.smsLimits)
-        events = Impl(
+        budget = new SmsBudget(settings.smsBudget, budgets, () => tuning.current.smsLimits)
+        events = new Impl(
           queue,
           sizing.queueCapacity,
           budget,
@@ -246,7 +248,7 @@ object AntifraudEvents:
           asn,
           geo,
         )
-        _ <- (ZIO.sleep(10.minutes) *> Clock.instant.map(budget.evict)).forever.forkScoped
+        _ <- (ZIO.sleep(10.minutes) *> events.pruneBudget).forever.forkScoped
         _ <- Rollup(repository, settings, sizing).run
         _ <- Maintenance(repository, settings, sizing).run
         _ <- Retention(repository, settings).run
@@ -270,7 +272,10 @@ object AntifraudEvents:
       geo: GeoResolver,
   ) extends AntifraudEvents:
 
-    override def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): UIO[SmsBudget.Decision] =
+    /** Whether the last write of the budget that may not fail its request did. */
+    private val budgetFailing = AtomicBoolean(false)
+
+    override def allowSms(clientId: ClientId, phone: Phone, at: Instant, charge: Boolean): Task[SmsBudget.Decision] =
       if !tuning.current.smsLimits.enabled then ZIO.succeed(SmsBudget.Decision.Allowed)
       else
         for
@@ -281,7 +286,7 @@ object AntifraudEvents:
           // at where registration is closed for the number.
           breaker = !PhoneRegion.allowsRegistration(regions, phone)
           mode = tuning.current.mode
-          verdict = budget.assess(
+          verdict <- budget.assess(
             client.map(_.tenantId),
             phone.filter(_.isDigit),
             at,
@@ -289,11 +294,9 @@ object AntifraudEvents:
             conversionBreaker = breaker,
             enforce = mode == TuningMode.enforce,
           )
-          _ <- ZIO.succeed(budget.drainEvicted()).flatMap(n => AntifraudMetrics.smsBudgetEvicted(n).when(n > 0))
           _ <- verdict.decision match
             case SmsBudget.Decision.Refused | SmsBudget.Decision.WouldRefuse =>
               AntifraudMetrics.smsRefused(verdict.reason.fold("cap")(_.label), mode)
-            case SmsBudget.Decision.Untracked => AntifraudMetrics.smsBudgetFull
             case SmsBudget.Decision.Allowed => ZIO.unit
         yield verdict.decision
 
@@ -376,7 +379,7 @@ object AntifraudEvents:
         country = None,
       )
 
-    override def resetBudget(prefix: Option[String]): UIO[Unit] = ZIO.succeed(budget.forget(prefix))
+    override def resetBudget(prefix: Option[String]): Task[Unit] = budget.forget(prefix)
 
     override def sendTook(took: Duration): UIO[Unit] = ZIO.succeed(latency.add(took))
 
@@ -386,8 +389,22 @@ object AntifraudEvents:
 
     override def releaseSms(clientId: ClientId, phone: Phone, at: Instant): UIO[Unit] =
       ZIO.when(tuning.current.smsLimits.enabled):
-        configService.find(clientId).map(client => budget.release(client.map(_.tenantId), phone.filter(_.isDigit), at))
-      .unit
+        configService.find(clientId).flatMap(client => budget.release(client.map(_.tenantId), phone.filter(_.isDigit), at))
+      .unit.catchAllCause(cause => budgetFailed("release", cause))
+
+    /** Forgets what is past the hour, a batch at a time; every ten minutes, by whichever instance gets the lock. */
+    val pruneBudget: UIO[Unit] =
+      Clock.instant.flatMap(now => budget.prune(now, PruneBatch, PruneBatches)).foldCauseZIO(
+        cause => budgetFailed("prune", cause),
+        _ => ZIO.succeed(budgetFailing.set(false)),
+      )
+
+    /** A write of the budget that is not allowed to fail the request it is made on: counted, and the first of a run of them logged
+      * with its stack (the counter says how long it lasts). The count it leaves is the safe one: a verification that is lost makes
+      * the conversion look lower, a release that is lost leaves a code counted. */
+    private def budgetFailed(what: String, cause: Cause[Throwable]): UIO[Unit] =
+      AntifraudMetrics.smsBudgetFailed(what) *>
+        ZIO.logWarningCause(s"the antifraud SMS budget could not $what", cause).unless(budgetFailing.getAndSet(true)).unit
 
     override def record(event: AntifraudEvent): UIO[Unit] =
       feedBudget(event) *> enqueue(event)
@@ -398,7 +415,11 @@ object AntifraudEvents:
         event.outcome match
           // A passkey that passed in place of a sent code converts it as a verified code does: a range whose codes are passed by passkey is not one
           // whose codes nobody enters.
-          case AntifraudOutcome.verified | AntifraudOutcome.passkey_alternative => ZIO.succeed(budget.verified(event.tenantId, prefix, event.at))
+          case AntifraudOutcome.verified | AntifraudOutcome.passkey_alternative =>
+            ZIO.when(tuning.current.smsLimits.enabled)(budget.verified(event.tenantId, prefix, event.at)).unit.catchAllCause(budgetFailed(
+              "verify",
+              _,
+            ))
           case _ => ZIO.unit
 
     private def enqueue(event: AntifraudEvent): UIO[Unit] =
@@ -543,6 +564,10 @@ object AntifraudEvents:
 
   /** How often the rows past the retention are deleted. */
   val PruneInterval: Duration = 5.minutes
+
+  /** Rows of the SMS budget deleted per statement, and the statements of one run at most. */
+  private val PruneBatch = 10000
+  private val PruneBatches = 100
 
   /** The leading digits of a phone number, country code included, an event keeps. Statistics group by a shorter
     * one with `left()`; this is the longest they could want. */
@@ -722,20 +747,16 @@ object AntifraudMetrics:
 
   private val smsRefusedTotal = Metric.counter("antifraud_sms_budget_refused_total")
 
-  private val smsBudgetFullTotal = Metric.counter("antifraud_sms_budget_full_total")
-
   /** A range was closed to a code: `reason` is `cap` or `conversion`, and `mode` the tuning's, since in `shadow` the code
     * went out all the same. No label for the range: the ranges are whatever an attacker's numbers make them. */
   def smsRefused(reason: String, mode: TuningMode): UIO[Unit] =
     smsRefusedTotal.tagged(Set(MetricLabel("reason", reason), MetricLabel("mode", mode.label))).increment
 
-  private val smsBudgetEvictedTotal = Metric.counter("antifraud_sms_budget_evicted_total")
+  private val smsBudgetFailedTotal = Metric.counter("antifraud_sms_budget_failed_total")
 
-  /** Ranges that made room for a new one in a full budget table, having had the fewest codes of a sample of eight. */
-  def smsBudgetEvicted(count: Long): UIO[Unit] = smsBudgetEvictedTotal.incrementBy(count)
-
-  /** A code to a new range went out untracked because the budget already follows `max-ranges` ranges and could make no room. */
-  val smsBudgetFull: UIO[Unit] = smsBudgetFullTotal.increment
+  /** A write of the SMS budget that does not fail its request failed: `what` is `verify`, `release` or `prune`, a closed set. (A
+    * charge that fails fails the step, which the request's own error says.) */
+  def smsBudgetFailed(what: String): UIO[Unit] = smsBudgetFailedTotal.tagged(Set(MetricLabel("what", what))).increment
 
   private val decisionsTotal = Metric.counter("antifraud_decisions_total")
 

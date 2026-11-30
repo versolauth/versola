@@ -952,8 +952,7 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   Upgrade: `decision.fake-send-delay` and `challenge.pause` are the newest keys, so an `env.conf` generated before them has
   to be given the lines (or be regenerated) before `auth` of this version starts. `decision.failure-action` no longer
   accepts `delay`. Sizes that are constants of the service and not keys: the event queue and batch, the velocity counters'
-  `max-keys` (20000 per kind), `stripes`, `share-from`, `max-flush-rows` and `max-load-keys`, the SMS budget's
-  `max-ranges` (10000), the lists' hit flush (30 seconds), weights and traffic share, and the detectors' pace and
+  `max-keys` (20000 per kind), `stripes`, `share-from`, `max-flush-rows` and `max-load-keys`, the lists' hit flush (30 seconds), weights and traffic share, and the detectors' pace and
   thresholds. What each switch does, with the rules and the rollout from `shadow` to `enforce`, is on the Antifraud pages
   of the documentation (`antifraud/overview`, `antifraud/settings`, `antifraud/rollout`).
 
@@ -1018,9 +1017,9 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   takes no part in a decision. Auth keeps in memory, per instance: the settings and the lists (reread every
   `tuning.refresh-interval` and `lists.refresh-interval`; a request never queries the database), the velocity counters
   (at most 20000 keys of each of five kinds, see the velocity bullet below),
-  the SMS budget's counts over the last hour (at most 10000 ranges), the list hit counters, the event queue, and the
-  ASN and country databases (some 30 MB for the ASN one). A restart loses what was queued and unwritten of the events, the
-  budget's counts and up to the flush interval of the other counts. Postgres holds the tables of the migrations above; the
+  the list hit counters, the event queue, and the
+  ASN and country databases (some 30 MB for the ASN one). A restart loses what was queued and unwritten of the events and up to the flush interval of the velocity counts; the SMS
+  budget is in the cell's database (`af_sms_budget`, logged) and survives it. Postgres holds the tables of the migrations above; the
   velocity table and the conversations are `UNLOGGED`, so a crash of the database empties them and a standby never
   receives them. Background jobs, in every instance, with an advisory lock where one instance at a time must run them:
 
@@ -1101,11 +1100,18 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   the Antifraud lists page of the documentation (`antifraud/lists`).
 
 - **SMS budget, velocity counters, detectors and the challenge: what to know when deploying.** The SMS budget
-  (`antifraud.sms-budget.prefix-length`, the tuned `smsLimits`) and the velocity counters (`antifraud.velocity.enabled`, the
+  (`antifraud.sms-budget.prefix-length`, the tuned `smsLimits`) counts in the database of the cell, so the instances of a cell
+  apply one budget and a restart does not empty it; a code to send takes one short transaction (a lock on the range, the count, the
+  hour read), and where the database cannot be reached the step fails, as its own writes do, instead of sending unlimited. The
+  table holds a row per tenant, range and minute of the last hour, so it is at most `10^prefix-length` ranges of a tenant times
+  sixty rows, and rows past the hour are deleted every ten minutes. The velocity counters (`antifraud.velocity.enabled`, the
   tuned `thresholds`) hold their counts in memory per instance (an estimate, not a measurement: a key seen for the first time
   costs about 0.4 to 0.8 KB, so a full table of 100000 keys, the five kinds of 20000, is about 50 to 80 MB, a key busy all
-  day up to about 90 to 130 KB, and the other instances' counts are held too, about the same again for each of them), so a limit holds to within the number of instances
-  and starts again from zero after a restart; both limits are off by default (`0`). **A closed range refuses every
+  day up to about 90 to 130 KB, and the other instances' counts are held too, about the same again for each of them), so a velocity limit
+  holds to within the number of instances and starts again from zero after a restart; both limits are off by default (`0`).
+  The limits by address (`ip`, `asn`, `prefix`) and `smsLimits` are what each cell applies, as stored: a count is the cell's own, nothing is divided
+  by the number of cells, and a cell that needs other values has an override (`PUT /antifraud/settings/cells`), which central puts into the
+  settings it answers that cell's sync with. **A closed range refuses every
   code to it, the legitimate users' included**: size `sentPerHour` above the real peak of the busiest range before it is
   turned on, see the Velocity counters and SMS budget page of the documentation (`antifraud/velocity`). Changing the
   prefix length mixes lengths in `af_dest_stats`, so clear the table first. The detectors (`antifraud.detectors.enabled`,
@@ -1166,7 +1172,7 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   `antifraud_list_hits_total{list_type,value_type,shadow}`. Velocity and the SMS budget: `antifraud_velocity_flushed_total`,
   `antifraud_velocity_keys`, `antifraud_velocity_failed_total{what}` (`flush`, `load`, `prune`),
   `antifraud_velocity_evicted_total`, `antifraud_velocity_untracked_total`, `antifraud_sms_budget_refused_total{reason,mode}`
-  (`cap`, `conversion`; `shadow`, `enforce`), `antifraud_sms_budget_evicted_total`, `antifraud_sms_budget_full_total`,
+  (`cap`, `conversion`; `shadow`, `enforce`), `antifraud_sms_budget_failed_total{what}` (`verify`, `release`, `prune`: the writes that do not fail their request),
   `antifraud_counters_reset_total{scope}`, `antifraud_counters_reset_failed_total{what}` (`poll`, `delete`). Detectors:
   `antifraud_proposals_created_total{kind}`, `antifraud_detector_failed_total{kind}`,
   `antifraud_proposal_housekeeping_failed_total`. The signals: `antifraud_asn_lookups_total{result}` and

@@ -1,5 +1,6 @@
 package versola.central.antifraud
 
+import versola.central.configuration.topology.{CellId, CellRecord, TopologyRepository}
 import versola.central.users.{AuthClient, UserId}
 import versola.util.{Patch, UnitSpecBase}
 import zio.*
@@ -27,11 +28,23 @@ object AntifraudSettingsServiceSpec extends UnitSpecBase:
   private val patch = AntifraudSettingsPatch.empty.copy(blockAt = Some(Patch.Modified(90)))
   private val patched = tuned.copy(blockAt = 90)
 
+  private val cellIp = VelocityLimitDto(perMinute = 0, perTenMinutes = 0, perHour = 9, perDay = 0, weight = 20)
+  private val cellOverride =
+    AntifraudCellLimits(ip = Some(cellIp), asn = None, prefix = None, smsLimits = Some(SmsLimitsDto(SmsLimitDto(50, 0, 0.1), Map.empty)))
+  private val withOverride = tuned.copy(
+    thresholds = tuned.thresholds.copy(ip = cellIp),
+    smsLimits = SmsLimitsDto(SmsLimitDto(50, 0, 0.1), Map.empty),
+  )
+
   class Env:
     val repository = stub[AntifraudSettingsRepository]
     val lists = stub[AntifraudListDigests]
     val auth = stub[AuthClient]
-    val service = AntifraudSettingsService.Impl(repository, lists, auth)
+    val cellLimits = stub[AntifraudCellLimitsRepository]
+    val topology = stub[TopologyRepository]
+    val service = AntifraudSettingsService.Impl(repository, lists, auth, cellLimits, topology)
+
+  private def cellRecord(id: String): CellRecord = versola.central.TestCentralConfig.cellRecord(id)
 
   private def patchRequest(version: Option[Long]) = PatchAntifraudSettingsRequest(patch = patch, userId = admin, version = version)
 
@@ -218,21 +231,134 @@ object AntifraudSettingsServiceSpec extends UnitSpecBase:
         yield assertTrue(failed == Left(AntifraudListError.StaleVersion("the settings are at version 8", Some(8))))
       },
     ),
+    suite("cell limits")(
+      test("an override is validated by auth as the settings the cell would have, and stored for a registered cell as the admin") {
+        val env = Env()
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.topology.getCells.succeedsWith(Vector(cellRecord("kz-1")))
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.auth.checkAntifraudSettings.succeedsWith(withOverride)
+          _ <- env.cellLimits.put.succeedsWith(())
+          put <- env.service.putCellLimits(PutAntifraudCellLimitsRequest(cellId = CellId("kz-1"), limits = cellOverride, userId = admin))
+        yield assertTrue(
+          put == AntifraudCellOverride(cellId = CellId("kz-1"), limits = cellOverride),
+          env.auth.checkAntifraudSettings.calls == List(SettingsCheck(settings = Some(withOverride), patch = None)),
+          env.cellLimits.put.calls == List((CellId("kz-1"), cellOverride, admin.toString, now)),
+        )
+      },
+      test("auth's refusal of the limits (the bounds of the settings) comes through and nothing is stored") {
+        val env = Env()
+        for
+          _ <- env.topology.getCells.succeedsWith(Vector(cellRecord("kz-1")))
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.auth.checkAntifraudSettings.failsWith(AntifraudListError.Invalid("default counts must be 0 or at least 20"))
+          failed <- env.service.putCellLimits(PutAntifraudCellLimitsRequest(cellId = CellId("kz-1"), limits = cellOverride, userId = admin)).either
+        yield assertTrue(failed == Left(AntifraudListError.Invalid("default counts must be 0 or at least 20")), env.cellLimits.put.calls.isEmpty)
+      },
+      test("a cell that is not registered, and an override that names no limit, are refused before auth is asked") {
+        val env = Env()
+        for
+          _ <- env.topology.getCells.succeedsWith(Vector(cellRecord("kz-1")))
+          unknown <- env.service.putCellLimits(PutAntifraudCellLimitsRequest(cellId = CellId("kz-9"), limits = cellOverride, userId = admin)).either
+          empty <- env.service.putCellLimits(
+            PutAntifraudCellLimitsRequest(cellId = CellId("kz-1"), limits = AntifraudCellLimits(None, None, None, None), userId = admin),
+          ).either
+        yield assertTrue(
+          unknown == Left(AntifraudListError.Invalid("cell 'kz-9' is not registered")),
+          empty.left.exists(_.isInstanceOf[AntifraudListError.Invalid]),
+          env.auth.checkAntifraudSettings.calls.isEmpty,
+          env.cellLimits.put.calls.isEmpty,
+        )
+      },
+      test("the overrides are listed, and an override is removed, or is not found where there is none") {
+        val env = Env()
+        for
+          _ <- env.cellLimits.all.succeedsWith(List(AntifraudCellOverride(CellId("kz-1"), cellOverride)))
+          _ <- env.cellLimits.delete.returnsZIO(cell => ZIO.succeed(cell == CellId("kz-1")))
+          listed <- env.service.cellLimits
+          removed <- env.service.deleteCellLimits(DeleteAntifraudCellLimitsRequest(CellId("kz-1"), admin)).either
+          missing <- env.service.deleteCellLimits(DeleteAntifraudCellLimitsRequest(CellId("kz-2"), admin)).either
+        yield assertTrue(
+          listed == AntifraudCellOverrides(List(AntifraudCellOverride(CellId("kz-1"), cellOverride))),
+          removed == Right(()),
+          missing == Left(AntifraudListError.NotFound),
+        )
+      },
+    ),
     suite("state")(
       test("is the settings with their version and the version and digest of the lists") {
         val env = Env()
         for
           _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
           _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
-          state <- env.service.state
+          state <- env.service.state(None)
         yield assertTrue(state == PolicyState(settingsVersion = 4, settings = Some(tuned), listsVersion = 11, listsDigest = "digest-11"))
+      },
+      test("of a cell with an override is the settings with its limits put in, at the settings' own version") {
+        val env = Env()
+        for
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
+          _ <- env.cellLimits.find.succeedsWith(Some(cellOverride))
+          state <- env.service.state(Some(CellId("kz-1")))
+        yield assertTrue(
+          state == PolicyState(settingsVersion = 4, settings = Some(withOverride), listsVersion = 11, listsDigest = "digest-11"),
+          env.cellLimits.find.calls == List(CellId("kz-1")),
+          // what is not a limit of a cell is the settings'
+          state.settings.exists(applied =>
+            applied.blockAt == tuned.blockAt && applied.thresholds.phone == tuned.thresholds.phone && applied.thresholds.device == tuned.thresholds.device,
+          ),
+        )
+      },
+      test("of a cell without an override, and of an auth that is no cell, is the settings as they are") {
+        val env = Env()
+        for
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
+          _ <- env.cellLimits.find.succeedsWith(None)
+          without <- env.service.state(Some(CellId("kz-2")))
+          noCell <- env.service.state(None)
+        yield assertTrue(without.settings.contains(tuned), noCell.settings.contains(tuned), env.cellLimits.find.calls == List(CellId("kz-2")))
+      },
+      test("another cell is not disturbed by the override of one: each is answered from its own row, and the version is the settings' for both") {
+        val env = Env()
+        for
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
+          _ <- env.cellLimits.find.returnsZIO(cell => ZIO.succeed(Option.when(cell == CellId("kz-1"))(cellOverride)))
+          one <- env.service.state(Some(CellId("kz-1")))
+          two <- env.service.state(Some(CellId("kz-2")))
+        yield assertTrue(one.settings.contains(withOverride), two.settings.contains(tuned), one.settingsVersion == two.settingsVersion)
+      },
+      test("an override that is taken away puts the settings back in the next answer, with no version moved") {
+        val env = Env()
+        for
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 11, digest = "digest-11"))
+          present <- Ref.make(true)
+          _ <- env.cellLimits.find.returnsZIO(_ => present.get.map(Option.when(_)(cellOverride)))
+          before <- env.service.state(Some(CellId("kz-1")))
+          _ <- present.set(false)
+          after <- env.service.state(Some(CellId("kz-1")))
+        yield assertTrue(before.settings.contains(withOverride), after.settings.contains(tuned), before.settingsVersion == after.settingsVersion)
+      },
+      test("of a cell with an override where nothing is stored is everything off, as auth says it is, with the limits put in, at version 0") {
+        val env = Env()
+        for
+          _ <- env.repository.find.succeedsWith(None)
+          _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 0, digest = "digest-0"))
+          _ <- env.cellLimits.find.succeedsWith(Some(cellOverride))
+          _ <- env.auth.checkAntifraudSettings.succeedsWith(off)
+          state <- env.service.state(Some(CellId("kz-1")))
+        yield assertTrue(state.settingsVersion == 0L, state.settings.contains(cellOverride.applyTo(off)))
       },
       test("with no stored settings is version 0 and no settings, which needs no answer from auth") {
         val env = Env()
         for
           _ <- env.repository.find.succeedsWith(None)
           _ <- env.lists.current.succeedsWith(AntifraudListDigests.Current(version = 0, digest = "digest-0"))
-          state <- env.service.state
+          state <- env.service.state(None)
         yield assertTrue(
           state == PolicyState(settingsVersion = 0, settings = None, listsVersion = 0, listsDigest = "digest-0"),
           env.auth.checkAntifraudSettings.calls.isEmpty,

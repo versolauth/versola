@@ -1,5 +1,6 @@
 import { clientKindOf, type ClientKind } from './client-presets';
 import type { ThemeVariableCatalog } from './theme-variables';
+import type { AddressLimits, CellLimits, CellSettings, SmsLimits } from './cell-limits';
 import type { AudienceRateLimit, DeclaredRateLimit } from './declared-rate-limit';
 import type {
   AuthFlow,
@@ -1499,6 +1500,29 @@ export async function approvePartnerApproval(id: string, note: string, overrides
 
 export async function rejectPartnerApproval(id: string, note: string): Promise<void> {
   await requestVoid('/configuration/partners/approvals/reject', { method: 'POST', body: { id, note } });
+}
+
+/** The stored antifraud settings, as far as the limits of a cell go (`GET /antifraud/settings`): what every cell applies that has no override. */
+export async function fetchAntifraudCellSettings(): Promise<CellSettings> {
+  const settings = await request<{ thresholds: AddressLimits; smsLimits: SmsLimits }>('/antifraud/settings', { fresh: true });
+  return { ip: settings.thresholds.ip, asn: settings.thresholds.asn, prefix: settings.thresholds.prefix, smsLimits: settings.smsLimits };
+}
+
+/** The overrides of the cells' limits there are, by cell (`GET /antifraud/settings/cells`). */
+export async function fetchCellLimitOverrides(): Promise<Record<string, CellLimits>> {
+  const response = await request<{ cells: Array<{ cellId: string; limits: CellLimits }> }>('/antifraud/settings/cells', { fresh: true });
+  return Object.fromEntries(response.cells.map(entry => [entry.cellId, entry.limits]));
+}
+
+/** Sets what the cell applies in place of the settings; a refusal is a `400` whose text is in the error's `bodyText`. */
+export async function putCellLimits(cellId: string, limits: CellLimits): Promise<CellLimits> {
+  const answer = await request<{ cellId: string; limits: CellLimits }>('/antifraud/settings/cells', { method: 'PUT', body: { cellId, limits } });
+  return answer.limits;
+}
+
+/** Takes the override away: the cell applies the settings again. */
+export async function deleteCellLimits(cellId: string): Promise<void> {
+  await requestVoid('/antifraud/settings/cells', { method: 'DELETE', body: { cellId } });
 }
 
 /** Partitions, regions and cells in one read. */

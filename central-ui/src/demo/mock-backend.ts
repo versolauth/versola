@@ -542,7 +542,17 @@ export type MockConfigState = {
   localeActivationMissing: Record<string, string[]>;
   serverMetadata: Record<string, unknown> | null;
   myPermissions: MyPermissionsDto;
+  /** The antifraud settings central stores (`GET /antifraud/settings`), as far as the limits of a cell go, and the override of each cell (`/antifraud/settings/cells`). */
+  antifraudSettings: AntifraudSettingsMock;
+  cellLimits: Array<{ cellId: string; limits: Record<string, unknown> }>;
+  /** Makes `PUT /antifraud/settings/cells` answer 400 with this message, as central does for limits auth refuses. */
+  cellLimitsRejection?: string;
 };
+
+type AntifraudSettingsMock = {
+  thresholds: Record<'phone' | 'ip' | 'device' | 'asn' | 'prefix', Record<string, number>> & { trustedDiscount: number };
+  smsLimits: { default: Record<string, number>; byPrefix: Record<string, Record<string, number>> };
+} & Record<string, unknown>;
 
 /** A user's audit report as the mock serves it: the events newest first (windowed, paged by cursor and cut to `limit` like the
  *  API), the summary of the first page, and switches for the cases a screen has to survive. */
@@ -583,7 +593,8 @@ export const defaultMyPermissions: MyPermissionsDto = {
         'tenants:read', 'tenants:manage',
         'edges:read', 'edges:manage',
         'jwks:read', 'jwks:manage',
-        'partners:read', 'partners:manage'
+        'partners:read', 'partners:manage',
+        'antifraud:read', 'antifraud:operate'
       ]
     }
   },
@@ -596,6 +607,20 @@ const defaultState: MockConfigState = {
     { id: 'tenant-bravo', description: 'Bravo Workspace', edgeGroupId: null },
   ],
   myPermissions: defaultMyPermissions,
+  antifraudSettings: {
+    mode: 'enforce', challengeAt: 40, blockAt: 80, pow: { minDifficulty: 14, maxDifficulty: 18, scoreStep: 15 },
+    thresholds: {
+      phone: { perMinute: 0, perTenMinutes: 0, perHour: 5, perDay: 20, weight: 50 },
+      ip: { perMinute: 0, perTenMinutes: 0, perHour: 100, perDay: 0, weight: 20 },
+      device: { perMinute: 0, perTenMinutes: 0, perHour: 5, perDay: 0, weight: 60 },
+      asn: { perMinute: 0, perTenMinutes: 0, perHour: 0, perDay: 5000, weight: 20 },
+      prefix: { perMinute: 0, perTenMinutes: 0, perHour: 400, perDay: 0, weight: 30 },
+      trustedDiscount: 40,
+    },
+    smsLimits: { default: { sentPerHour: 200, minVolume: 50, minConversion: 0.1 }, byPrefix: { '7701': { sentPerHour: 80, minVolume: 0, minConversion: 0.1 } } },
+    ruleWeights: {}, shadowRules: [], version: 4,
+  },
+  cellLimits: [],
   clients: {
     'tenant-alpha': [{ id: 'alpha-web', clientName: { en: 'Alpha Web' }, redirectUris: ['https://alpha.example/callback'], scope: ['openid'], permissions: ['alpha:read'], secretRotation: false }],
     'tenant-bravo': [{ id: 'bravo-web', clientName: { en: 'Bravo Web' }, redirectUris: ['https://bravo.example/callback'], scope: ['email'], permissions: ['bravo:read'], secretRotation: false }],
@@ -711,6 +736,9 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     localeActivationMissing: clone(overrides.localeActivationMissing ?? defaultState.localeActivationMissing),
     serverMetadata: 'serverMetadata' in overrides ? clone(overrides.serverMetadata ?? null) : clone(defaultState.serverMetadata),
     myPermissions: clone(overrides.myPermissions ?? defaultState.myPermissions),
+    antifraudSettings: clone(overrides.antifraudSettings ?? defaultState.antifraudSettings),
+    cellLimits: clone(overrides.cellLimits ?? defaultState.cellLimits),
+    cellLimitsRejection: overrides.cellLimitsRejection,
   };
 }
 
@@ -2483,6 +2511,55 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       }
       found.state = 'stopped';
       found.updatedAt = new Date().toISOString();
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    await route.fulfill(json({ message: `No mock handler for ${method} ${pathname}` }, 404));
+  });
+
+  await page.route('**/antifraud/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = backendPath(url.pathname);
+    const method = request.method();
+    const body = readBody(request);
+
+    if (!pathname.startsWith('/antifraud/')) {
+      await route.fallback();
+      return;
+    }
+    requests.push({ method, pathname, searchParams: Object.fromEntries(url.searchParams.entries()), body });
+
+    if (pathname === '/antifraud/settings' && method === 'GET') {
+      await route.fulfill(json(state.antifraudSettings));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'GET') {
+      await route.fulfill(json({ cells: state.cellLimits }));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'PUT') {
+      const payload = body as { cellId: string; limits: Record<string, unknown> };
+      if (state.cellLimitsRejection) {
+        await route.fulfill({ status: 400, contentType: 'text/plain', body: state.cellLimitsRejection });
+        return;
+      }
+      if (!state.cells.some(cell => cell.id === payload.cellId)) {
+        await route.fulfill({ status: 400, contentType: 'text/plain', body: `cell '${payload.cellId}' is not registered` });
+        return;
+      }
+      state.cellLimits = [...state.cellLimits.filter(entry => entry.cellId !== payload.cellId), { cellId: payload.cellId, limits: payload.limits }];
+      await route.fulfill(json({ cellId: payload.cellId, limits: payload.limits }));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'DELETE') {
+      const payload = body as { cellId: string };
+      if (!state.cellLimits.some(entry => entry.cellId === payload.cellId)) {
+        await route.fulfill({ status: 404, body: '' });
+        return;
+      }
+      state.cellLimits = state.cellLimits.filter(entry => entry.cellId !== payload.cellId);
       await route.fulfill({ status: 204, body: '' });
       return;
     }

@@ -411,7 +411,6 @@ object AuthClientSpec extends ZIOSpecDefault:
         AntifraudDecisionStatus(true),
         AntifraudListsStatus(true, Some(4), 10, 1, None),
         AntifraudTuningStatus(true, Some(2), Some(1), Some("down")),
-        Some(0.34),
       )
       for
         seen <- Ref.make(List.empty[Request])

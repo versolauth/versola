@@ -78,7 +78,6 @@ object AntifraudSpec extends ZIOSpecDefault:
           metrics.dropped == Map("queue_full" -> 3.0, "throttled_shed" -> 2.0),
           metrics.droppedTotal == 5.0,
           metrics.smsRefused == 40.0,
-          metrics.smsBudgetFull == 0.0,
           metrics.queueSize == 17.0,
         )
       },

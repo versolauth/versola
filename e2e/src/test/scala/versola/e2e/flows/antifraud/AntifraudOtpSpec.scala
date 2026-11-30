@@ -437,6 +437,61 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
     },
   )
 
+  /** The SMS budget is kept in the cell's database, so the instances of a cell apply one. */
+  private def smsBudgetSuite = suite("the SMS budget of the cell")(
+    test("is one for both instances: codes sent through either count against one limit, and what the table holds is the limit") {
+      val operatorId = "00000000-0000-0000-0000-0000000e2e08"
+      val limit = 20
+      // The fixture's tenant lets a number nobody has register, so a code to any number of the range is a real one, which is what is counted.
+      def toNumber(instance: AntifraudInstance, s: Flows.Setup): Task[Option[ConversationStep]] =
+        val number = f"+49152${scala.util.Random.nextLong(100_000_000L)}%08d"
+        for
+          authorize <- instance.auth.authorize(clientId = Some(s.clientId), redirectUri = Some(s.redirectUri)).assertChallengeRedirect
+          cookie = authorize.conversationCookie.get
+          challenge <- instance.auth.getChallenge(cookie)
+          _ <- instance.auth.submitPhone(cookie, number, challenge.csrf, Some(randomIp()))
+          next <- instance.auth.getChallenge(cookie)
+        yield next.step
+      for
+        f <- ZIO.service[AntifraudFixture]
+        central <- ZIO.service[CentralApi]
+        operator = central.asAdmin(operatorId)
+        s = f.registration
+        reset = operator.post("/antifraud/counters/reset", Json.Obj("scope" -> Json.Str("budget")))
+        result <- (for
+          // Nothing counted in the range from before, in either instance's database (they share one).
+          cleared <- reset
+          put <- operator.patch(
+            "/antifraud/settings",
+            Json.Obj(
+              "smsLimits" -> Json.Obj("default" -> Json.Obj(
+                "sentPerHour" -> Json.Num(limit),
+                "minVolume" -> Json.Num(0),
+                "minConversion" -> Json.Num(0.1),
+              )),
+            ),
+          )
+          // Alternating until both have refused: each instance copies the settings on its own clock, and the codes sent before it has them
+          // are not counted. The limit is on what the database counts, whichever instance charged it.
+          asked <- ZIO.iterate((List.empty[(String, Boolean)], Set.empty[String]))((_, refusedBy) => refusedBy.size < 2)((asked, refusedBy) =>
+            val instance = if asked.size % 2 == 0 then f.a else f.b
+            if asked.size >= 400 then ZIO.fail(RuntimeException(s"both instances did not refuse within ${asked.size} requests"))
+            else
+              ZIO.sleep(100.millis) *> toNumber(instance, s).map: step =>
+                val denied = step.contains(ConversationStep.AccessDenied)
+                ((instance.name -> denied) :: asked, if denied then refusedBy + instance.name else refusedBy),
+          ).map(_._1.reverse)
+          counted <- AntifraudFixture.smsBudgetSent("4915")
+          acceptedBy = (name: String) => asked.count((who, denied) => who == name && !denied)
+        yield assertTrue(cleared.status.isSuccess, put.status.isSuccess).label(s"the limit is set: ${put.status} ${put.body}") &&
+          assertTrue(counted == limit.toLong).label(s"the database counts exactly the limit, whichever instance sent: $counted") &&
+          assertTrue(acceptedBy(f.a.name) > 0 && acceptedBy(f.b.name) > 0).label("codes went out through both instances")).ensuring(
+          operator.patch("/antifraud/settings", Json.Obj("smsLimits" -> Json.Null)).ignore *> reset.ignore,
+        )
+      yield result
+    },
+  )
+
   /** The settings, changed through central with `If-Match`. They are one row for the whole fixture, so the change is one no
     * other case reacts to (the weight of a rule only this case fires: `watch_list:cidr`) and is put back afterwards. */
   private def settingsSuite = suite("settings over HTTP")(
@@ -872,5 +927,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
     },
   )
 
-  def spec = suite("Antifraud decision of an OTP request")(velocitySuite, listsSuite, settingsSuite, asnSuite, geoSuite, challengeSuite) @@
-    TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.timeout(15.minutes)
+  def spec =
+    // The budget suite is last: it sends dozens of codes, and events of that number before the list suites would bring the stand past the 100
+    // events from which central judges how much of the traffic a new enforcing entry matches.
+    suite("Antifraud decision of an OTP request")(velocitySuite, listsSuite, settingsSuite, asnSuite, geoSuite, challengeSuite, smsBudgetSuite) @@
+      TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.timeout(15.minutes)

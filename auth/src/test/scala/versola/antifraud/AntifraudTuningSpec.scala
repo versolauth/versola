@@ -285,20 +285,16 @@ object AntifraudTuningSpec extends UnitSpecBase:
         (store, _, repo) <- storeLayer
         // Stored by hand: the limits of 1 and 2 codes are what the store refuses, and what keeps the counts short here.
         _ <- repo.replace(Some(base.copy(smsLimits = limits)), 2, at) *> store.refresh
-        budget = new SmsBudget(AntifraudTestSettings.smsBudget.copy(prefixLength = 6), AntifraudTestSettings.smsSizing, () => store.current.smsLimits)
-        first = budget.decide(tenant, "491512", at, charge = true)
-        second = budget.decide(tenant, "491512", at, charge = true)
-        german = (
-          budget.decide(tenant, "491612", at, charge = true),
-          budget.decide(tenant, "491612", at, charge = true),
-          budget.decide(tenant, "491612", at, charge = true),
-        )
-        elsewhere = (1 to 5).map(_ => budget.decide(tenant, "771012", at, charge = true)).toSet
+        budget = new SmsBudget(AntifraudTestSettings.smsBudget.copy(prefixLength = 6), InMemorySmsBudgetRepository(), () => store.current.smsLimits)
+        first <- budget.decide(tenant, "491512", at, charge = true)
+        second <- budget.decide(tenant, "491512", at, charge = true)
+        german <- ZIO.foreach(1 to 3)(_ => budget.decide(tenant, "491612", at, charge = true))
+        elsewhere <- ZIO.foreach(1 to 5)(_ => budget.decide(tenant, "771012", at, charge = true)).map(_.toSet)
       yield assertTrue(
         store.current.smsLimits.enabled,
         first == SmsBudget.Decision.Allowed,
         second == SmsBudget.Decision.Refused,
-        german == (SmsBudget.Decision.Allowed, SmsBudget.Decision.Allowed, SmsBudget.Decision.Refused),
+        german == List(SmsBudget.Decision.Allowed, SmsBudget.Decision.Allowed, SmsBudget.Decision.Refused),
         elsewhere == Set(SmsBudget.Decision.Allowed),
       )
     },
@@ -306,7 +302,7 @@ object AntifraudTuningSpec extends UnitSpecBase:
       val limit = AntifraudTestSettings.limit.copy(perHour = 2)
       for
         (store, _, repo) <- storeLayer
-        ruleSet = VelocityRules.ruleSet(AntifraudTestSettings.velocity.copy(enabled = true), store, CellShare.whole)
+        ruleSet = VelocityRules.ruleSet(AntifraudTestSettings.velocity.copy(enabled = true), store)
         before <- ruleSet.rulesFor(ctx)
         _ <- copied(store, repo, base.copy(thresholds = base.thresholds.copy(phone = limit)))
         after <- ruleSet.rulesFor(ctx)

@@ -44,7 +44,7 @@ The rules select by metric name and sum by `namespace`; they do not assume a `jo
 | `AntifraudDetectorFailed` | a detector failed (by kind) | 5m | warning |
 | `AntifraudProposalHousekeepingFailed` | expiring or deleting proposals failed | 5m | warning |
 | `AntifraudVelocityUntracked` | requests were not counted, a key could not be admitted to the full table | 5m | warning |
-| `AntifraudSmsBudgetFull` | ranges went untracked, the SMS budget table is full | 5m | warning |
+| `AntifraudSmsBudgetWritesFailing` | the SMS budget could not count a verification, give a code back or prune | 10m | warning |
 | `AntifraudEventsDropped` | events dropped with reason `write_failed` or `queue_full` | 10m | warning |
 | `AntifraudVelocityFailed` | the velocity counters failed to flush, load or prune | 10m | warning |
 | `AntifraudEvaluationFailed` | evaluations gave no decision (by reason) | 5m | warning |

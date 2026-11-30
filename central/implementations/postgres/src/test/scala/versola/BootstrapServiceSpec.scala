@@ -372,7 +372,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects(method, path).filterNot(_.name.startsWith("actor")).map(r => (r.target, r.name, r.expression))
       val user = (method: String) => (if method == "GET" then InjectTarget.query else InjectTarget.body, "userId", "token.sub")
       assertTrue(
-        antifraud.size == 17,
+        antifraud.size == 20,
         antifraud.toSet == Set(
           "GET" -> "/antifraud/lists",
           "POST" -> "/antifraud/lists",
@@ -388,6 +388,9 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           "PUT" -> "/antifraud/settings",
           "PATCH" -> "/antifraud/settings",
           "DELETE" -> "/antifraud/settings",
+          "GET" -> "/antifraud/settings/cells",
+          "PUT" -> "/antifraud/settings/cells",
+          "DELETE" -> "/antifraud/settings/cells",
           "POST" -> "/antifraud/counters/reset",
           "GET" -> "/antifraud/rules",
           "GET" -> "/antifraud/status",
@@ -399,10 +402,13 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         injected("PUT", "/antifraud/settings") == Vector(user("PUT")),
         injected("PATCH", "/antifraud/settings") == Vector(user("PATCH")),
         injected("DELETE", "/antifraud/settings") == Vector(user("DELETE")),
+        injected("PUT", "/antifraud/settings/cells") == Vector(user("PUT")),
+        injected("DELETE", "/antifraud/settings/cells") == Vector(user("DELETE")),
         injected("POST", "/antifraud/counters/reset") == Vector(user("POST")),
         injected("GET", "/antifraud/global/lists").isEmpty,
         injected("GET", "/antifraud/global/lists/audit").isEmpty,
         injected("GET", "/antifraud/settings").isEmpty,
+        injected("GET", "/antifraud/settings/cells").isEmpty,
         injected("GET", "/antifraud/rules").isEmpty,
         injected("GET", "/antifraud/status").isEmpty,
         injected("GET", "/users").isEmpty,
@@ -461,12 +467,15 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           id("PUT", "/antifraud/settings"),
           id("PATCH", "/antifraud/settings"),
           id("DELETE", "/antifraud/settings"),
+          id("PUT", "/antifraud/settings/cells"),
+          id("DELETE", "/antifraud/settings/cells"),
           id("POST", "/antifraud/counters/reset"),
         ),
         read == Set(
           id("GET", "/antifraud/lists"),
           id("GET", "/antifraud/lists/audit"),
           id("GET", "/antifraud/settings"),
+          id("GET", "/antifraud/settings/cells"),
           id("GET", "/antifraud/rules"),
           id("GET", "/antifraud/status"),
         ),

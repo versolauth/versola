@@ -11,6 +11,7 @@ import { EMPTY_RECORD_ROUTE, dispatchRecordRoute, type RecordRoute } from '../ut
 import { confirmDiscardDraft } from '../utils/draft-guard';
 import { statusIcon } from './status-icon';
 import type { DataTableColumn, RowMenuItem, VersolaDataTable } from './data-table';
+import './cell-limits';
 import './content-header';
 import './danger-card';
 import './data-table';
@@ -73,6 +74,9 @@ function deleteRefusal(error: unknown): DeleteRefusal {
 @customElement('versola-cells-list')
 export class VersolaCellsList extends LitElement {
   @property({ type: Boolean }) canManage = false;
+  /** `antifraud:read` and `antifraud:operate`: the limits of a cell (see `versola-cell-limits`). */
+  @property({ type: Boolean }) canReadLimits = false;
+  @property({ type: Boolean }) canOperateLimits = false;
   @property({ attribute: false }) route: RecordRoute = EMPTY_RECORD_ROUTE;
 
   @state() private cells: CellStatus[] = [];
@@ -1017,6 +1021,8 @@ export class VersolaCellsList extends LitElement {
 
       ${this.renderUsersCard(cell)}
       ${this.renderRetirementCard(cell)}
+
+      <versola-cell-limits .cellId=${cell.id} .canRead=${this.canReadLimits} .canOperate=${this.canOperateLimits} ?compact=${this.route.layout !== 'page'}></versola-cell-limits>
 
       <versola-record-card heading="Addresses" subheading="Where an edge reaches this cell's auth, and the certificates it is pinned by." ?editable=${this.canManage} .body=${html`
         ${this.row('Internal URL', html`<span class="mono">${cell.internalUrl}</span>`)}

@@ -123,14 +123,14 @@ groups:
           summary: "Antifraud velocity counters are full in {{ $labels.namespace }}"
           description: "Requests whose key could not be admitted to a full velocity table were not counted for 5 minutes, so no velocity limit applied to them. After the sampled eviction this should be rare: a flood of distinct keys far above velocity.max-keys, or max-keys set too low."
 
-      - alert: AntifraudSmsBudgetFull
-        expr: sum by (namespace) (increase(antifraud_sms_budget_full_total[5m])) > 0
-        for: 5m
+      - alert: AntifraudSmsBudgetWritesFailing
+        expr: sum by (namespace, what) (increase(antifraud_sms_budget_failed_total[5m])) > 0
+        for: 10m
         labels:
           severity: warning
         annotations:
-          summary: "Antifraud SMS budget table is full in {{ $labels.namespace }}"
-          description: "Codes to new number ranges went out unchecked for 5 minutes because the budget already tracks the most ranges it can. The budget no longer protects the tenant whose attacker filled it. Check the SMS panels of the antifraud board."
+          summary: "Antifraud SMS budget writes are failing in {{ $labels.namespace }}"
+          description: "The SMS budget could not {{ $labels.what }} for 10 minutes (verify, release or prune). The budget is kept in the cell's database and the instances of a cell share it, so a verification that is not counted makes a range look less converted than it is, and a code that is not given back makes it look fuller. A code to send that cannot be counted fails the sign-in step instead, which shows as errors on the endpoint. Check the database of the cell."
 
       - alert: AntifraudEventsDropped
         expr: sum by (namespace, reason) (increase(antifraud_events_dropped_total{reason=~"write_failed|queue_full"}[5m])) > 0

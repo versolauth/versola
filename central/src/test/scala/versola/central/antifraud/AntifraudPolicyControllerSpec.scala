@@ -5,7 +5,7 @@ import org.scalamock.stubs.ZIOStubs
 import versola.central.TestCentralConfig
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.topology.CellRegistry
+import versola.central.configuration.topology.{CellId, CellRegistry}
 import versola.util.JWT
 import versola.util.http.Observability
 import zio.*
@@ -75,6 +75,7 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       settingsService: AntifraudSettingsService,
       listService: AntifraudListService,
       edges: EdgeService = stub[EdgeService],
+      registry: CellRegistry = TestCentralConfig.noCells,
   ) =
     for
       client <- ZIO.service[Client]
@@ -85,7 +86,7 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             ZEnvironment[AntifraudSettingsService](settingsService) ++
               ZEnvironment[AntifraudListService](listService) ++
               ZEnvironment[EdgeService](edges) ++
-              ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++
+              ZEnvironment[CellRegistry](registry) ++
               ZEnvironment(TestCentralConfig.config) ++
               tracing,
           ),
@@ -108,6 +109,36 @@ object AntifraudPolicyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         body.fromJson[PolicyState] == Right(state),
         listService.lists.calls.isEmpty,
       )
+    },
+    test("the state is asked for the cell the key of the token belongs to, and for none where the token is the configured auth's") {
+      val kz1 = TestCentralConfig.newKeyPair("kz-1-key")
+      val kz2 = TestCentralConfig.newKeyPair("kz-2-key")
+      val registry = TestCentralConfig.registryOf(TestCentralConfig.cellRecord("kz-1", kz1), TestCentralConfig.cellRecord("kz-2", kz2))
+      val settingsService = stub[AntifraudSettingsService]
+      def ask(raw: String) =
+        run(Request.get(sync).addHeader(Header.Authorization.Bearer(raw)), settingsService, stub[AntifraudListService], registry = registry)
+      for
+        _ <- settingsService.state.succeedsWith(state)
+        first <- TestCentralConfig.authTokenBy(kz1, Some("kz-1")).flatMap(ask)
+        second <- TestCentralConfig.authTokenBy(kz2, Some("kz-2")).flatMap(ask)
+        configured <- authToken.flatMap(ask)
+      yield assertTrue(
+        List(first, second, configured).forall(_.status == Status.Ok),
+        settingsService.state.calls == List(Some(CellId("kz-1")), Some(CellId("kz-2")), None),
+      )
+    },
+    test("a cell is not told whose it is by what the token says of itself: a cell_id that disagrees with its key is refused") {
+      val kz1 = TestCentralConfig.newKeyPair("kz-1-key")
+      val registry = TestCentralConfig.registryOf(
+        TestCentralConfig.cellRecord("kz-1", kz1),
+        TestCentralConfig.cellRecord("kz-2", TestCentralConfig.newKeyPair("kz-2-key")),
+      )
+      val settingsService = stub[AntifraudSettingsService]
+      for
+        raw <- TestCentralConfig.authTokenBy(kz1, Some("kz-2"))
+        response <-
+          run(Request.get(sync).addHeader(Header.Authorization.Bearer(raw)), settingsService, stub[AntifraudListService], registry = registry)
+      yield assertTrue(response.status == Status.Unauthorized, settingsService.state.calls.isEmpty)
     },
     test("the lists endpoint answers the entries that have not expired and the version they were read at") {
       val settingsService = stub[AntifraudSettingsService]

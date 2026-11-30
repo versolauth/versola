@@ -2,9 +2,10 @@ package versola
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.zaxxer.hikari.HikariDataSource
-import versola.antifraud.{PostgresAntifraudListRepository, PostgresAntifraudSettingsRepository}
+import versola.antifraud.{PostgresAntifraudCellLimitsRepository, PostgresAntifraudListRepository, PostgresAntifraudSettingsRepository}
 import versola.audit.PostgresAuditEventRepository
 import versola.central.antifraud.{
+  AntifraudCellLimitsRepository,
   AntifraudCountersController,
   AntifraudCountersService,
   AntifraudListController,
@@ -219,6 +220,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       UserMoveSettings &
       AntifraudListRepository &
       AntifraudSettingsRepository &
+      AntifraudCellLimitsRepository &
       AntifraudListService &
       AntifraudSettingsService &
       AntifraudCountersService &
@@ -344,6 +346,7 @@ object PostgresCentralApp extends VersolaApp("central"):
           PostgresTopologyRepository.live >++>
           PostgresAntifraudListRepository.live >++>
           PostgresAntifraudSettingsRepository.live >++>
+          PostgresAntifraudCellLimitsRepository.live >++>
           PostgresEdgeEnrollmentTokenRepository.live >++>
           PostgresEdgeCertificateRepository.live >++>
           PostgresPartnerRepository.live >++>

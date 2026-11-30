@@ -932,6 +932,26 @@ const consoleShots: DocsShot[] = [
     },
   },
   {
+    name: 'console/cell-limits', kind: 'frame', path: '/?view=cells&tenant=default',
+    state: {
+      ...cellsState,
+      cellLimits: [{
+        cellId: 'kz-1',
+        limits: {
+          ip: { perMinute: 0, perTenMinutes: 0, perHour: 9, perDay: 0, weight: 20 },
+          smsLimits: { default: { sentPerHour: 40, minVolume: 0, minConversion: 0.1 }, byPrefix: {} },
+        },
+      }],
+    },
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      const limits = sidePanel(page, 'kz-1').getByRole('region', { name: 'Antifraud limits' });
+      await expect(limits).toContainText('Overrides the default limits');
+      await expect(limits).toContainText('9 per hour');
+      await limits.scrollIntoViewIfNeeded();
+    },
+  },
+  {
     name: 'console/cell-drain', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
     before: async page => {
       await page.getByRole('button', { name: 'Open cell kz-2' }).click();

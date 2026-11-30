@@ -17,7 +17,6 @@ case class AuthAntifraudMetrics(
     written: Double,
     dropped: Map[String, Double],
     smsRefused: Double,
-    smsBudgetFull: Double,
     queueSize: Double,
 ):
   def minus(before: AuthAntifraudMetrics): AuthAntifraudMetrics =
@@ -28,7 +27,6 @@ case class AuthAntifraudMetrics(
         reason -> (dropped.getOrElse(reason, 0.0) - before.dropped.getOrElse(reason, 0.0)),
       ).toMap,
       smsRefused = smsRefused - before.smsRefused,
-      smsBudgetFull = smsBudgetFull - before.smsBudgetFull,
       queueSize = queueSize,
     )
 
@@ -37,9 +35,10 @@ case class AuthAntifraudMetrics(
     AuthAntifraudMetrics(
       enqueued = enqueued + other.enqueued,
       written = written + other.written,
-      dropped = (dropped.keySet ++ other.dropped.keySet).map(reason => reason -> (dropped.getOrElse(reason, 0.0) + other.dropped.getOrElse(reason, 0.0))).toMap,
+      dropped = (dropped.keySet ++ other.dropped.keySet).map(reason =>
+        reason -> (dropped.getOrElse(reason, 0.0) + other.dropped.getOrElse(reason, 0.0)),
+      ).toMap,
       smsRefused = smsRefused + other.smsRefused,
-      smsBudgetFull = smsBudgetFull + other.smsBudgetFull,
       queueSize = queueSize + other.queueSize,
     )
 
@@ -47,7 +46,7 @@ case class AuthAntifraudMetrics(
 
 object AuthAntifraudMetrics:
   val empty: AuthAntifraudMetrics =
-    AuthAntifraudMetrics(enqueued = 0, written = 0, dropped = Map.empty, smsRefused = 0, smsBudgetFull = 0, queueSize = 0)
+    AuthAntifraudMetrics(enqueued = 0, written = 0, dropped = Map.empty, smsRefused = 0, queueSize = 0)
 
   given JsonCodec[AuthAntifraudMetrics] = DeriveJsonCodec.gen
 
@@ -70,7 +69,6 @@ object AuthAntifraudMetrics:
       written = sum("antifraud_events_written_total"),
       dropped = dropped,
       smsRefused = sum("antifraud_sms_budget_refused_total"),
-      smsBudgetFull = sum("antifraud_sms_budget_full_total"),
       queueSize = sum("antifraud_event_queue_size"),
     )
 
