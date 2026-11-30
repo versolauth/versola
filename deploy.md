@@ -905,6 +905,11 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   permissions beyond its own needs it; give it to no other. A client's permissions are held to the same rule: a client is created with
   permissions the caller holds, and changed, deleted, given a new secret or an enrolment token only if it holds nothing the caller does
   not, so a provisioning client that creates clients beyond its own permissions needs `access:escalate` too.
+  Only a deployment that runs bootstrap gets those two grants; without it, give `access:escalate` to whoever provisions (`loadgen
+  provision`, the end-to-end provisioning client), or its calls are answered `403`. A custom admin role that holds `access:manage`,
+  `users:manage` or `oauth:manage` without `access:escalate` can give only what it holds itself, and does not give a role that is not
+  defined yet. Permissions name endpoints by id, so a resource's endpoint keeps its method and path for such a caller; the other
+  settings of an endpoint (`allow`, step-up, `inject`) stay `resources:manage`'s.
 
   The `ip` of an `admin.*` row is the address edge found for the caller by its own `client-ip` setting (`socket`, the peer of the
   connection, or `forwarded`, the header named by `client-ip-header`), so it is only as right as that setting: with `socket` behind a

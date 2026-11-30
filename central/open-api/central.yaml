@@ -615,9 +615,13 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/RoleGrantRefused'
-        '403':
-          description: The client is not registered with `estEnrollment`, or does not exist.
+          description: |
+            The client is not registered with `estEnrollment`, or does not exist; or the client holds permissions the
+            caller does not (`RoleGrantRefused`: the text names them), so an enrolment token for it is not the caller's to ask for.
+          content:
+            text/plain:
+              schema:
+                type: string
         '400':
           description: The validity asked for is out of range.
 
@@ -805,6 +809,8 @@ paths:
           description: The resource or one of its endpoints is invalid. There is no body, the reason is in central's log.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     delete:
       tags: [Resources]
       summary: Delete a resource
@@ -3770,7 +3776,9 @@ components:
         caller can already call (those of the permissions it holds); a client is registered only with permissions
         the caller holds, and is changed, deleted, given a new secret or an enrolment token only if it holds no
         permission the caller lacks, since whoever has its credential holds them; a user's own roles are not
-        theirs to change.
+        theirs to change; a role nobody has defined is not given (to a user, or to `defaultRoles`), since what it
+        would grant is not known; a resource's endpoint keeps its method and path, and an endpoint id that a
+        permission already names is not defined anew, because permissions name endpoints by id.
         The roles added to a tenant's `defaultRoles` (which every new registration is given) are held to the same
         rule; those already in it are not. What a user holds is the permissions of their active roles in the
         tenant of their token; what a client holds is the permissions of its record. The caller is the
