@@ -556,9 +556,12 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           "POST" -> "/configuration/clients/rotate-secret",
           "DELETE" -> "/configuration/clients",
           "PUT" -> "/configuration/resources",
+          "DELETE" -> "/configuration/resources",
           "POST" -> "/users/password/reset",
           "PATCH" -> "/users",
           "DELETE" -> "/users/passkeys",
+          "DELETE" -> "/users",
+          "POST" -> "/users/limits/reset",
         ).forall(route => prod.contains(route) && injected(route._1, route._2) == params),
       )
     },

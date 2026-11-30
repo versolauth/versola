@@ -35,13 +35,17 @@ import scala.util.control.NoStackTrace
   *    the client: a client is created only with permissions the caller holds, and changed (given permissions, deleted, or handed a
   *    new credential: a rotated secret, an enrolment token) only if it holds nothing the caller does not hold, since whoever
   *    obtains the credential of a client holds its permissions;
-  *  - the endpoints a permission opens are the ones its ids stand for: a resource's endpoint keeps its method and path, and an id a
-  *    permission already names is not defined anew, unless the caller may escalate.
+  *  - the endpoints a permission opens are the ones its ids stand for: unless the caller may escalate, a resource's endpoint keeps its
+  *    method and path, an id a permission already names is not defined anew, and an endpoint a permission names (or a resource with
+  *    one) is not deleted; the endpoints of central's own resource are what tells an administrator's permissions from the others
+  *    (below), so they are not shrunk by a caller who may not escalate.
   *
   *  - the credentials of a user (a password reset or set, the email, phone or login, a passkey deleted: the routes `users:credentials`
-  *    holds) are changed only if the user holds no admin-plane permission the caller lacks: whoever changes how a user proves who they
-  *    are becomes them, so a caller cannot take over an administrator. The admin-plane permissions are the ones that open an endpoint
-  *    of central's own resource (`central`); what the user holds is read in every tenant that has roles, since a role of any tenant
+  *    holds), and the two routes of `users:manage` that lock an account out or help guess into it (`DELETE /users`, the reset of the
+  *    limits), are changed only if the user holds no admin-plane permission the caller lacks: whoever changes how a user proves who they
+  *    are becomes them, so a caller cannot take over (or lock out) an administrator. The admin-plane permissions are the ones that open an endpoint
+  *    of central's own resource (`central`), read from the repository (a deployment where that resource is not known refuses the call
+  *    instead of reading "nobody is an administrator"); what the user holds is read in every tenant that has roles, since a role of any tenant
   *    can name such a permission and edge keys the permission by name. A user with no roles, or with only the permissions of other
   *    resources, is not protected: that is what lets support reset a customer's password. A user changing their own credentials
   *    is not refused: it raises nobody's power.
@@ -53,7 +57,10 @@ import scala.util.control.NoStackTrace
   * resources, edges and partners, nor the other settings of an endpoint (`allow`, step-up, `inject`, rate limit) or the upstream of a
   * resource: they tune checks on a route that is already open to the holders of its permission and belong to `resources:manage`;
   * "no weaker than before" cannot be told of two expressions. Of the routes of `users:manage`, `PATCH /users/claims` is left out too:
-  * claims describe a user and no rule of central or edge reads them to let a call through.
+  * claims describe a user and no rule of central or edge reads them to let a call through, and so are the revocation of a user's
+  * sessions, user agents and refresh tokens, which only sign a user out. The text of a refusal names the permissions the target holds
+  * and the caller lacks, which tells a caller with `users:credentials` who is an administrator: acceptable on an administrators' API,
+  * as are the other messages of the guard, which name roles and permissions.
   *
   * Permissions are compared by name everywhere above except here: a role of a customer's tenant may hold permissions of that
   * customer's own resources, which the administrator who edits it need not hold; the credentials of a user are held to the permissions
@@ -82,8 +89,11 @@ import scala.util.control.NoStackTrace
   * ==Who is the caller==
   * The one [[AuditHook]] found: it reads the `actorId`, `actorTenantId` and `actorClientId` edge puts on every call from the verified
   * token, refuses with `401` a call that names no valid actor, and leaves the actor and the tenant of the token in the [[AuditContext]]
-  * of the request. This reads them from there and parses nothing. A `sub` that is a user id is a user; otherwise a `sub` equal to the
-  * client is a client (a client credentials token's subject is the client), the definition edge applies to the permissions of a call.
+  * of the request. This reads them from there and parses nothing. The hook tests the user first: a `sub` that is a user id is a user,
+  * otherwise a `sub` equal to the client is a client (a client credentials token's subject is the client). Edge tests the other way
+  * round (`sub == client_id` is a service token, see `EdgeService.checkPermissions`); the two differ only for a subject that is both,
+  * which cannot exist (a `ClientId` matches `^[a-z][a-z0-9-]*$`, a user id starts with a digit), and were one to, user-first holds
+  * the call to the ceiling.
   * A request that has no actor in its context, which only a route not wrapped by the hook can be, is refused: what it holds cannot
   * be known.
   */
@@ -251,9 +261,14 @@ object RoleGrantGuard:
 
   /** `PUT /configuration/resources`: permissions name endpoints by id, and an id is only a label, so the endpoint an id stands for is
     * what a permission opens. A caller that may not escalate does not change the method or the path of an endpoint the resource
-    * already has, and does not define an id that a permission already names (an endpoint deleted in one request and defined again in
-    * the next would otherwise be re-pointed). */
-  def checkResourceUpdate(resourceId: ResourceId, requested: Vector[CreateResourceEndpointRequest]): ZIO[Env, Throwable, Unit] =
+    * already has, does not define an id that a permission already names (an endpoint deleted in one request and defined again in the
+    * next would otherwise be re-pointed), and does not delete an endpoint that a permission names (the set of endpoints of central's own
+    * resource is what tells an administrator's permissions from the others, so it is not shrunk by a caller that may not escalate). */
+  def checkResourceUpdate(
+      resourceId: ResourceId,
+      requested: Vector[CreateResourceEndpointRequest],
+      deleted: Set[ResourceEndpointId],
+  ): ZIO[Env, Throwable, Unit] =
     forCaller: caller =>
       ceiling(caller):
         for
@@ -264,6 +279,7 @@ object RoleGrantGuard:
           repointed = requested.filter(r => stored.get(r.id).exists(_ != (r.method.toUpperCase, r.path.trim))).map(_.id)
           fresh = requested.map(_.id).filterNot(stored.contains).toSet
           named <- ZIO.serviceWithZIO[PermissionService](_.getNamedEndpoints(fresh))
+          namedDeleted <- ZIO.serviceWithZIO[PermissionService](_.getNamedEndpoints(deleted))
           _ <- ZIO.fail(
             Denied(
               "an endpoint of a resource keeps its method and path unless the caller may escalate; " +
@@ -276,11 +292,33 @@ object RoleGrantGuard:
                 s"named: ${named.toList.map(_.toString).sorted.mkString(", ")}",
             ),
           ).when(named.nonEmpty)
+          _ <- ZIO.fail(
+            Denied(
+              "an endpoint that a permission names is deleted only by a caller that may escalate; " +
+                s"named: ${namedDeleted.toList.map(_.toString).sorted.mkString(", ")}",
+            ),
+          ).when(namedDeleted.nonEmpty)
         yield ()
 
-  /** `POST /users/password/reset`, `POST /users/password/set`, `PATCH /users`, `DELETE /users/passkeys`: the user whose credentials
-    * change holds no admin-plane permission, in any tenant, that the caller lacks. A failure to read the user's roles is the call's:
-    * nothing is written. */
+  /** `DELETE /configuration/resources`: a resource with an endpoint that a permission names is deleted only by a caller that may
+    * escalate, for the reason a named endpoint is not deleted by an update. */
+  def checkResourceDelete(resourceId: ResourceId): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    ceiling(caller):
+      for
+        existing <- ZIO.serviceWithZIO[ResourceService](_.findResource(resourceId))
+        named <- ZIO.serviceWithZIO[PermissionService](_.getNamedEndpoints(existing.fold(Set.empty[ResourceEndpointId])(_.endpoints.map(_.id).toSet)))
+        _ <- ZIO.fail(
+          Denied(
+            "a resource with an endpoint that a permission names is deleted only by a caller that may escalate; " +
+              s"named: ${named.toList.map(_.toString).sorted.mkString(", ")}",
+          ),
+        ).when(named.nonEmpty)
+      yield ()
+
+  /** `POST /users/password/reset`, `POST /users/password/set`, `PATCH /users`, `DELETE /users/passkeys`, and the two that lock an
+    * account out or help guess into it, `DELETE /users` and `POST /users/limits/reset`: the user the change is made to holds no
+    * admin-plane permission, in any tenant, that the caller lacks. A failure to read the user's roles is the call's: nothing is
+    * written. The user's roles are read in the tenants that have defined roles, a few at a time. */
   def checkUserCredentials(userId: UserId): ZIO[Env, Throwable, Unit] = forCaller: caller =>
     if caller.userId.contains(userId) then ZIO.unit
     else
@@ -288,11 +326,12 @@ object RoleGrantGuard:
         for
           adminPlane <- adminPlanePermissions
           tenants <- ZIO.serviceWithZIO[RoleService](_.getTenantsWithRoles)
-          held <- ZIO.foreach(tenants.toList): tenant =>
-            for
-              roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenant))
-              permissions <- ZIO.serviceWithZIO[RoleService](_.getActivePermissionsForRoles(tenant, roleIds.toSet))
-            yield permissions
+          held <- ZIO.withParallelism(TenantLookups):
+            ZIO.foreachPar(tenants.toList): tenant =>
+              for
+                roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenant))
+                permissions <- ZIO.serviceWithZIO[RoleService](_.getActivePermissionsForRoles(tenant, roleIds.toSet))
+              yield permissions
           beyond = missing(caller.held, held.flatten.toSet.intersect(adminPlane))
           _ <- ZIO.fail(
             Denied(
@@ -302,11 +341,16 @@ object RoleGrantGuard:
           ).when(beyond.nonEmpty)
         yield ()
 
-  /** The permissions that open an endpoint of central's own resource. */
+  /** How many tenants a target's roles are read in at once. */
+  private val TenantLookups = 4
+
+  /** The permissions that open an endpoint of central's own resource. The endpoints are read from the repository: this decides who is
+    * an administrator. A deployment where the resource is not known (not seeded, or no endpoints) cannot tell, and the call is refused
+    * rather than read as "nobody is". */
   private def adminPlanePermissions: ZIO[Env, Throwable, Set[Permission]] =
-    ZIO.serviceWithZIO[ResourceService](_.getCentralEndpointIds).flatMap(ids =>
-      ZIO.serviceWithZIO[PermissionService](_.getPermissionsOpening(ids)),
-    )
+    ZIO.serviceWithZIO[ResourceService](_.getCentralEndpointIds).flatMap: ids =>
+      if ids.isEmpty then ZIO.fail(Denied("the endpoints of the admin API are not known, so what a user holds of it cannot be checked"))
+      else ZIO.serviceWithZIO[PermissionService](_.getPermissionsOpening(ids))
 
   /** The endpoints the permissions the caller holds open, in the tenant of their token (of the client's record). */
   private def reachable(caller: Caller): ZIO[Env, Throwable, Set[ResourceEndpointId]] =

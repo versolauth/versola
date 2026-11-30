@@ -216,6 +216,17 @@ object RoleServiceSpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(result.isEmpty)
     },
     // The edge ignores an inactive role, so what an administrator holds, which decides what they may grant, ignores it too.
+    test("getTenantsWithRoles is the tenants that have defined a role, an inactive one included, and leaves out the rest") {
+      val withRoles = new Env(Vector(operatorRole, otherTenantRole))
+      val inactiveOnly = new Env(Vector(operatorRole))
+      val none = new Env()
+
+      for
+        both <- withRoles.service.getTenantsWithRoles
+        onlyA <- inactiveOnly.service.getTenantsWithRoles
+        nobody <- none.service.getTenantsWithRoles
+      yield assertTrue(both == Set(tenantId, otherTenantId), onlyA == Set(tenantId), !onlyA.contains(otherTenantId), nobody.isEmpty)
+    },
     test("getActivePermissionsForRoles leaves out an inactive role and a role of another tenant") {
       val env = new Env(Vector(adminRole, operatorRole.copy(active = false), otherTenantRole))
 

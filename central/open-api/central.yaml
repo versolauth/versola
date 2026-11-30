@@ -822,6 +822,8 @@ paths:
           description: Resource deleted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/resources/rotate-secret:
     post:
@@ -1268,6 +1270,8 @@ paths:
           description: No `id`, or one that is not a UUID.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No user with this `id`.
 
@@ -1587,6 +1591,8 @@ paths:
           description: Reset accepted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /users/passkeys:
     get:
@@ -3786,7 +3792,8 @@ components:
         permission the caller lacks, since whoever has its credential holds them; a user's own roles are not
         theirs to change; a role nobody has defined is not given (to a user, or to `defaultRoles`), since what it
         would grant is not known; a resource's endpoint keeps its method and path, and an endpoint id that a
-        permission already names is not defined anew, because permissions name endpoints by id.
+        permission already names is not defined anew, and an endpoint that a permission names (or a resource with one) is
+        not deleted, because permissions name endpoints by id.
         The roles added to a tenant's `defaultRoles` (which every new registration is given) are held to the same
         rule; those already in it are not. What a user holds is the permissions of their active roles in the
         tenant of their token; what a client holds is the permissions of its record. The caller is the
@@ -3795,9 +3802,11 @@ components:
         not held to this rule (a user still does not change their own roles). The same status answers a caller
         whose tenant (a user's) or record (a client's) is unknown, since what it holds cannot then be known.
         The credentials of a user (`users:credentials`: a password reset or set, the email, phone or login, a passkey
-        removed) are changed only if the user holds no permission of the admin API (one that opens an endpoint of
-        central itself, in any tenant) that the caller lacks; a user with none, and a user's own credentials, are not
-        refused.
+        removed), and the deletion of a user and the reset of their limits (`users:manage`), are changed only if the
+        user holds no permission of the admin API (one that opens an endpoint of central itself, in any tenant) that
+        the caller lacks; a user with none, and a user's own account, are not refused. The same status answers when
+        the endpoints of the admin API are not known, since an administrator then cannot be told from another user.
+        The text names the permissions of the user that the caller lacks.
       content:
         text/plain:
           schema:

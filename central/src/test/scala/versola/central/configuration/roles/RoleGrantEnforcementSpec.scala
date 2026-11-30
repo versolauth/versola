@@ -48,6 +48,9 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
   private val ghost = RoleId("ghost")
   private val customer = RoleId("customer")
   private val ordersRead = Permission("orders:read")
+  /** Tenants that have defined roles besides the two of the requests, and one that has not. */
+  private val third = TenantId("tenant-c")
+  private val tenantWithoutRoles = TenantId("tenant-d")
   private val brokenUser = UserId(UUID.fromString("018f0f2a-1c7b-7000-8000-0000000000c3"))
 
   /** What the administrator holds: `users:read` and `users:manage`, through their `support` role. */
@@ -120,6 +123,13 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
     partnerId = None,
   )
 
+  /** A resource of a customer: its endpoint is named by no permission. */
+  private val reportsResource = ResourceId("reports-api")
+  private val reportsRecord = centralRecord.copy(
+    resourceId = reportsResource,
+    endpoints = Vector(endpointRecord(endpoint(7), "GET", "/reports")),
+  )
+
   /** The endpoint ids some permission already names, which includes ones the resource does not have (an id left behind by a deleted endpoint). */
   private val namedEndpoints = Set(readUsers, writeUsers, writeRoles)
   private val freshEndpoint = endpoint(7)
@@ -130,21 +140,32 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
   private def updateResource(
       create: Vector[CreateResourceEndpointRequest],
       url: URL = asActor(URL.empty / "configuration" / "resources"),
+      delete: Set[ResourceEndpointId] = Set.empty,
+      resourceId: ResourceId = centralResource,
   ) =
     Request(
       method = Method.PUT,
       url = url,
       body = Body.fromString(
         UpdateResourceRequest(
-          resourceId = centralResource,
+          resourceId = resourceId,
           resource = None,
           audience = PatchAudience(add = Set.empty, remove = Set.empty),
-          deleteEndpoints = Set.empty,
+          deleteEndpoints = delete,
           createEndpoints = create,
           audienceRateLimits = None,
         ).toJson,
       ),
     ).addHeader(json)
+
+  private def deleteResource(resourceId: ResourceId, url: URL = asActor(URL.empty / "configuration" / "resources")) =
+    Request.delete(url.addQueryParams(List("resourceId" -> resourceId.toString)))
+
+  private def deleteUser(user: UserId, url: URL = asActor(URL.empty / "users")) =
+    Request.delete(url.addQueryParams(List("id" -> user.toString)))
+
+  private def resetLimits(user: UserId, url: URL = asActor(URL.empty / "users" / "limits" / "reset")) =
+    Request.post(url, Body.fromString(s"""{"userId":"$user","tenantId":"$tenant"}""")).addHeader(json)
 
   private def asActor(
       url: URL,
@@ -167,6 +188,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       request: Request,
       userHolds: Set[Permission] = held,
       targetRoles: Map[(UserId, TenantId), List[RoleId]] = Map.empty,
+      centralEndpoints: Set[ResourceEndpointId] = centralRecord.endpoints.map(_.id).toSet,
+      tenantsWithRoles: Set[TenantId] = Set(actorTenant, tenant),
   ): ZIO[Scope, Throwable, Run] =
     (for
       client <- ZIO.service[Client]
@@ -198,11 +221,11 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       _ <- roleService.getActivePermissionsForRoles.returnsZIO((t, ids) =>
         ZIO.succeed(
           if t == actorTenant && ids == Set(support) then userHolds
-          else if t == tenant then ids.flatMap(id => roles.get(id).toSet.flatMap(_.permissions))
+          else if Set(actorTenant, tenant, third).contains(t) then ids.flatMap(id => roles.get(id).toSet.flatMap(_.permissions))
           else Set.empty[Permission],
         ),
       )
-      _ <- roleService.getTenantsWithRoles.succeedsWith(Set(actorTenant, tenant))
+      _ <- roleService.getTenantsWithRoles.succeedsWith(tenantsWithRoles)
       // a role is read in the tenant the request names
       _ <- roleService.findRole.returnsZIO((t, id) => ZIO.succeed(if t == tenant then roles.get(id) else None))
       _ <- roleService.createRole.succeedsWith(())
@@ -221,14 +244,19 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         ZIO.succeed(permissionRecords.values.filter(_.endpointIds.exists(ids.contains)).map(_.id).toSet),
       )
       _ <- permissionService.getNamedEndpoints.returnsZIO(ids => ZIO.succeed(ids.intersect(namedEndpoints)))
-      _ <- resources.findResource.returnsZIO(id => ZIO.succeed(if id == centralResource then Some(centralRecord) else None))
-      _ <- resources.getCentralEndpointIds.succeedsWith(centralRecord.endpoints.map(_.id).toSet)
+      _ <- resources.findResource.returnsZIO(id =>
+        ZIO.succeed(if id == centralResource then Some(centralRecord) else if id == reportsResource then Some(reportsRecord) else None),
+      )
+      _ <- resources.getCentralEndpointIds.succeedsWith(centralEndpoints)
       _ <- resources.updateResource.succeedsWith(Right(()))
+      _ <- resources.deleteResource.succeedsWith(())
       _ <- users.patch.succeedsWith(())
       _ <- users.patchClaims.succeedsWith(())
       _ <- users.deletePasskey.succeedsWith(())
       _ <- users.resetPassword.succeedsWith(None)
       _ <- users.setPassword.succeedsWith(())
+      _ <- users.delete.succeedsWith(())
+      _ <- users.resetLimits.succeedsWith(())
       response <- client.batched(request.addHeader(Header.Accept(MediaType.application.json)).addHeader(TestAdminAuth.basicAuthHeader))
       body <- response.body.asString
     yield Run(response, body, users, roleService, permissionService, resources)).provideSomeLayer[Scope](TestClient.layer)
@@ -629,6 +657,30 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(updateResource(Vector(endpointRequest(readUsers, "POST", "/configuration/tenants"))), userHolds = held + escalate)
         yield assertTrue(r.response.status == Status.NoContent, r.resourceService.updateResource.calls.size == 1)
       },
+      test("an endpoint that a permission names is not deleted by a caller that may not escalate, and nothing is written") {
+        for
+          central <- run(updateResource(Vector.empty, delete = Set(readUsers)))
+          // `writeUsers` is named too, and the resource no longer has it: deleting an id is refused whether or not it is stored
+          dangling <- run(updateResource(Vector.empty, delete = Set(writeUsers)))
+        yield assertTrue(
+          central.response.status == Status.Forbidden,
+          dangling.response.status == Status.Forbidden,
+          central.resourceService.updateResource.calls.isEmpty,
+          dangling.resourceService.updateResource.calls.isEmpty,
+          central.body.contains(readUsers.toString),
+        )
+      },
+      test("an endpoint that no permission names is deleted, and a caller that may escalate deletes any") {
+        for
+          unnamed <- run(updateResource(Vector.empty, delete = Set(freshEndpoint), resourceId = reportsResource))
+          escalating <- run(updateResource(Vector.empty, delete = Set(readUsers)), userHolds = held + escalate)
+        yield assertTrue(
+          unnamed.response.status == Status.NoContent,
+          unnamed.resourceService.updateResource.calls.size == 1,
+          escalating.response.status == Status.NoContent,
+          escalating.resourceService.updateResource.calls.size == 1,
+        )
+      },
       test("a client is held to the same rule, and one that holds access:escalate is not") {
         val url = asClient(URL.empty / "configuration" / "resources", _: String)
         val repoint = Vector(endpointRequest(readUsers, "POST", "/configuration/tenants"))
@@ -636,6 +688,27 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           limited <- run(updateResource(repoint, url(limitedClient)))
           escalating <- run(updateResource(repoint, url(escalatingClient)))
         yield assertTrue(limited.response.status == Status.Forbidden, escalating.response.status == Status.NoContent)
+      },
+    ),
+    suite("DELETE /configuration/resources")(
+      test("a resource with an endpoint that a permission names is not deleted by a caller that may not escalate, and nothing is written") {
+        for r <- run(deleteResource(centralResource))
+        yield assertTrue(r.response.status == Status.Forbidden, r.resourceService.deleteResource.calls.isEmpty, r.body.contains(readUsers.toString))
+      },
+      test("a resource whose endpoints no permission names is deleted") {
+        for r <- run(deleteResource(reportsResource))
+        yield assertTrue(r.response.status == Status.NoContent, r.resourceService.deleteResource.calls == List(reportsResource))
+      },
+      test("a caller that may escalate deletes any resource, a user and a client alike") {
+        for
+          user <- run(deleteResource(centralResource), userHolds = held + escalate)
+          client <- run(deleteResource(centralResource, asClient(URL.empty / "configuration" / "resources", escalatingClient)))
+          limited <- run(deleteResource(centralResource, asClient(URL.empty / "configuration" / "resources", limitedClient)))
+        yield assertTrue(
+          user.response.status == Status.NoContent,
+          client.response.status == Status.NoContent,
+          limited.response.status == Status.Forbidden,
+        )
       },
     ),
     suite("the credentials of a user")(
@@ -646,6 +719,9 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           ("POST /users/password/set", u => setPassword(u), _.users.setPassword.calls.size),
           ("PATCH /users", u => patchUser(u), _.users.patch.calls.size),
           ("DELETE /users/passkeys", u => deletePasskey(u), _.users.deletePasskey.calls.size),
+          // the two of `users:manage` that lock an account out or help guess into it
+          ("DELETE /users", u => deleteUser(u), _.users.delete.calls.size),
+          ("POST /users/limits/reset", u => resetLimits(u), _.users.resetLimits.calls.size),
         ).map: (name, request, wrote) =>
           suite(name)(
             test("a user who holds a permission of the admin API that the caller lacks is refused, and nothing is written") {
@@ -698,6 +774,38 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
             },
           ),
       ),
+      test("the roles of the target are read in every tenant that has roles: an admin role in the caller's tenant or in a third tenant refuses") {
+        val tenants = Set(actorTenant, tenant, third)
+        for
+          inActorTenant <- run(resetPassword(otherUser), targetRoles = Map((otherUser, actorTenant) -> List(admin)), tenantsWithRoles = tenants)
+          inThird <- run(resetPassword(otherUser), targetRoles = Map((otherUser, third) -> List(admin)), tenantsWithRoles = tenants)
+        yield assertTrue(
+          inActorTenant.response.status == Status.Forbidden,
+          inActorTenant.users.resetPassword.calls.isEmpty,
+          inThird.response.status == Status.Forbidden,
+          inThird.users.resetPassword.calls.isEmpty,
+          inThird.body.contains("access:manage"),
+        )
+      },
+      test("a tenant that has defined no role is not asked: the target's roles are read only where roles exist") {
+        for r <- run(resetPassword(otherUser), targetRoles = Map((otherUser, tenantWithoutRoles) -> List(admin)), tenantsWithRoles = Set(tenant))
+        yield assertTrue(
+          r.response.status.isSuccess,
+          r.users.getRoles.calls.filter(_._1 == otherUser) == List((otherUser, tenant)),
+        )
+      },
+      test("a deployment that does not know the endpoints of central cannot tell who is an administrator: the call is refused, and an escalator's is not") {
+        for
+          refused <- run(resetPassword(otherUser), centralEndpoints = Set.empty)
+          escalating <- run(resetPassword(otherUser), userHolds = Set(escalate), centralEndpoints = Set.empty)
+        yield assertTrue(
+          refused.response.status == Status.Forbidden,
+          refused.users.resetPassword.calls.isEmpty,
+          refused.body.contains("not known"),
+          escalating.response.status.isSuccess,
+          escalating.users.resetPassword.calls.size == 1,
+        )
+      },
       test("a route of `users:manage` that is not a credential does not ask for the roles of the user") {
         for r <- run(
             Request(method = Method.PATCH, url = asActor(URL.empty / "users" / "claims"), body = Body.fromString(s"""{"id":"$otherUser","claims":{"name":"x"}}""")).addHeader(json),

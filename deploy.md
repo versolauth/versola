@@ -899,22 +899,6 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   and, for a change, recorded as a denial with the reason `actor_required`. So a script that holds the central resource secret and calls
   central directly is refused; it goes through edge, which states who it is.
 
-  A change of roles, of a permission or of a tenant's `defaultRoles` is held to what the caller holds: a user's roles in the tenant of
-  their token, a client's permissions as its record lists them; nobody grants what they do not hold, and nobody changes their own roles.
-  `access:escalate` lifts that for its holder (the `oauth-admin` role and the `utils` client hold it). A client that provisions roles or
-  permissions beyond its own needs it; give it to no other. A client's permissions are held to the same rule: a client is created with
-  permissions the caller holds, and changed, deleted, given a new secret or an enrolment token only if it holds nothing the caller does
-  not, so a provisioning client that creates clients beyond its own permissions needs `access:escalate` too.
-  Only a deployment that runs bootstrap gets those two grants; without it, give `access:escalate` to whoever provisions (`loadgen
-  provision`, the end-to-end provisioning client), or its calls are answered `403`. A custom admin role that holds `access:manage`,
-  `users:manage` or `oauth:manage` without `access:escalate` can give only what it holds itself, and does not give a role that is not
-  defined yet. Permissions name endpoints by id, so a resource's endpoint keeps its method and path for such a caller; the other
-  settings of an endpoint (`allow`, step-up, `inject`) stay `resources:manage`'s.
-  How a user signs in (a password reset, the email, phone or login, a passkey removed) is `users:credentials`, not `users:manage`, and
-  is changed only for a user who holds no permission of the admin API that the caller lacks, so an administrator's account is not taken
-  over by whoever may reset passwords; a customer's is. The default `support` and `security` roles hold it; a custom role that held
-  `users:manage` and reset passwords must be given `users:credentials` after the upgrade (bootstrap does not add it to a custom role).
-
   The `ip` of an `admin.*` row is the address edge found for the caller by its own `client-ip` setting (`socket`, the peer of the
   connection, or `forwarded`, the header named by `client-ip-header`), so it is only as right as that setting: with `socket` behind a
   proxy or load balancer it is the proxy's address. Edge sends none on its mutual-TLS listener, and none under `forwarded` when the

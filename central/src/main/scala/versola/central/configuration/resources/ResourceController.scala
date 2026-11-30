@@ -81,7 +81,7 @@ object ResourceController extends AuditedController:
           body <- request.bodyAs[UpdateResourceRequest]
           _ <- Audit.target(body.resourceId)
           _ <- Audit.changed(body, "resourceId")
-          _ <- RoleGrantGuard.checkResourceUpdate(body.resourceId, body.createEndpoints)
+          _ <- RoleGrantGuard.checkResourceUpdate(body.resourceId, body.createEndpoints, body.deleteEndpoints)
           result <- service.updateResource(body).tap(refused)
         yield result match
           case Right(_) => Response.status(Status.NoContent)
@@ -125,13 +125,14 @@ object ResourceController extends AuditedController:
   val deleteResourceRoute =
     (Method.DELETE / "configuration" / "resources").audited(Audit.change("resource", Audit.delete)) -> handler {
       (request: Request) =>
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[ResourceService]
           resourceId <- request.url.queryZIO[ResourceId]("resourceId")
           _ <- Audit.target(resourceId)
+          _ <- RoleGrantGuard.checkResourceDelete(resourceId)
           _ <- service.deleteResource(resourceId)
-        yield Response.status(Status.NoContent)
+        yield Response.status(Status.NoContent)).catchSome(RoleGrantGuard.refused)
     }
 
   /** Under the shared transport secret: only auth reads the registry. An edge is served its

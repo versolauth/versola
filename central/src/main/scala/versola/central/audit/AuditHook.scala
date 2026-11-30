@@ -103,8 +103,10 @@ object AuditHook:
     val session = param(ActorSessionParam)
     val stated = param(ActorIpParam)
     val ip = stated.flatMap(IpAddress.literal)
-    // A subject that is a user id is a user, whatever client the token was issued to; a client credentials token's subject is the
-    // client itself.
+    // A subject that is a user id is a user, whatever client the token was issued to; otherwise a subject equal to the client is the
+    // client (a client credentials token's subject is the client itself). Edge tests the other way round (`sub == client_id` is a
+    // service token): the two differ only for a subject that is both, which cannot exist (a ClientId starts with a letter, a user id
+    // with a digit), and user-first holds such a call to the permission ceiling of a user rather than exempting it.
     val user = sub.flatMap(UserId.parse(_).toOption)
     val isClient = user.isEmpty && sub.exists(id => client.contains(ClientId(id)))
     val kind =

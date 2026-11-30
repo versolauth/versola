@@ -28,7 +28,7 @@ trait ResourceService:
   /** The resource as stored now, not as the cache last saw it: a decision about changing its endpoints is made on what they are now. */
   def findResource(resourceId: ResourceId): Task[Option[ResourceRecord]]
 
-  /** The endpoints of central's own resource (`central`), as the cache last read them: the admin API. */
+  /** The endpoints of central's own resource (`central`) as stored now, empty if the resource is not stored: the admin API. */
   def getCentralEndpointIds: Task[Set[ResourceEndpointId]]
 
   def verifySecret(provided: Secret): Task[Boolean]
@@ -133,7 +133,7 @@ object ResourceService:
       resourceRepository.findResource(resourceId)
 
     override def getCentralEndpointIds: Task[Set[ResourceEndpointId]] =
-      cache.get.map(_.find(_.resourceId == ResourceId("central")).fold(Set.empty[ResourceEndpointId])(_.endpoints.map(_.id).toSet))
+      resourceRepository.findResource(ResourceId("central")).map(_.fold(Set.empty[ResourceEndpointId])(_.endpoints.map(_.id).toSet))
 
     override def createResource(request: CreateResourceRequest): Task[Either[ResourceValidationError, (ResourceId, Option[Secret])]] =
       if !ResourceId.isValid(request.resourceId) then ZIO.left(ResourceValidationError.InvalidResourceId)

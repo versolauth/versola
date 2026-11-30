@@ -214,9 +214,11 @@ object UserController extends AuditedController:
         id <- request.queryZIO[UserId]("id")
         _ <- Audit.target(id)
         _ <- Observability.setUserId(id.toString)
+        _ <- RoleGrantGuard.checkUserCredentials(id)
         _ <- service.delete(id)
       yield Response.status(Status.NoContent))
         .catchAll:
+          case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
           case UserNotFound => Observability.setError("user_not_found").as(Response.status(Status.NotFound))
           case error: Throwable => ZIO.fail(error)
     }
@@ -296,14 +298,16 @@ object UserController extends AuditedController:
   val resetUserLimitsEndpoint =
     (Method.POST / "users" / "limits" / "reset").audited(Audit.user("user-limits", Audit.action("reset"))) -> handler {
       (request: Request) =>
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[UserService]
           body <- request.bodyAs[ResetUserLimitsRequest]
           _ <- Audit.target(body.userId)
           _ <- Audit.tenant(body.tenantId)
+          _ <- RoleGrantGuard.checkUserCredentials(body.userId)
           _ <- service.resetLimits(body)
-        yield Response.status(Status.Accepted)
+        yield Response.status(Status.Accepted))
+          .catchSome(RoleGrantGuard.refused)
     }
 
   val listPasskeysEndpoint =
