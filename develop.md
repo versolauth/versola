@@ -135,7 +135,7 @@ The script first asks for the environment **Name** (default `local`):
   nginx as the entry point for application traffic (used by `versola bootstrap local`). Files are
   written to `.local/env/docker-local/` (see below). The proxy (`2821`), OpenBao (`8200`) and the
   diagnostic ports (central `8091`, auth `8081`, edge `8096`) are published on `127.0.0.1` only.
-  Diagnostics serve `/metrics`, `/liveness` and `/readiness`; the CLI polls them from the host.
+  Diagnostics serve `/metrics`, `/liveness` and `/readiness`; the CLI polls `/readiness` from the host.
   Listeners inside the containers remain reachable on the Compose network.
 
   Defaults split into two kinds, and it matters which is which:
