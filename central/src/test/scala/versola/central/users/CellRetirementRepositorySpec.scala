@@ -30,7 +30,7 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
   protected val t0 = Instant.parse("2027-01-01T00:00:00Z")
   private def later(seconds: Long) = t0.plusSeconds(seconds)
   private val lease = Duration.fromSeconds(60)
-  private val key = DirectoryKey.derive(Secret(Array.fill(16)(7.toByte)))
+  private val key = DirectoryKey.derive(Secret.Bytes32(Array.fill(32)(7.toByte)))
 
   protected def cellId(n: Int) = CellId(s"retire-spec-$n")
   protected def idOf(n: Int) = UUID.fromString(f"00000000-0000-7000-8000-$n%012d")

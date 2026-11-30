@@ -202,13 +202,14 @@ genuinely shared value stays bare. So:
 | `AUTH_CODES_SECRET` | auth | `auth-codes-secret` — not `auth-auth-codes-secret` |
 | `EDGE_PUBLIC_JWK` | central | `central-edge-public-jwk` — central holds edge's public half |
 | `CLIENT_SECRETS_SECRET` | auth *and* central | `client-secrets-secret` — one key, one value |
+| `DIRECTORY_SECRET` | central | `central-directory-secret` — 32 bytes; the key of central's directory of users is derived from it, and no auth is given it |
 | `AUTH_SERVICE_PRIVATE_KEY`, `AUTH_SERVICE_KEY_ID` | auth | `auth-service-private-key`, `auth-service-key-id` — auth's own key pair, which signs its calls to central |
 | `AUTH_SERVICE_PUBLIC_JWK` | central | `central-auth-service-public-jwk` — central holds the public half of auth's key |
 | `CENTRAL_SERVICE_PRIVATE_KEY`, `CENTRAL_SERVICE_KEY_ID` | central | `central-service-private-key`, `central-service-key-id` — central's own key pair, which signs its calls to auth |
 | `CENTRAL_SERVICE_PUBLIC_JWK` | auth | `auth-central-service-public-jwk` — auth holds the public half of central's key |
 | `POSTGRES_PASSWORD` | each | `auth-postgres-password`, `central-postgres-password`, `edge-postgres-password` |
 
-Thirty-five keys in total. `versola.secretEnv` fails the template if `secrets.existingSecret` is
+Thirty-six keys in total. `versola.secretEnv` fails the template if `secrets.existingSecret` is
 unset, and a missing key surfaces as an unresolved HOCON substitution at startup, so both
 mistakes fail loudly rather than silently.
 

@@ -43,6 +43,6 @@ final class DirectoryKey private (key: IdentifierDirectory.Key):
 
 object DirectoryKey:
   val live: ZLayer[CentralConfig, Nothing, DirectoryKey] =
-    ZLayer.fromFunction((config: CentralConfig) => derive(config.clientSecretsSecret))
+    ZLayer.fromFunction((config: CentralConfig) => derive(config.directorySecret))
 
-  def derive(secret: Secret): DirectoryKey = DirectoryKey(IdentifierDirectory.deriveKey(secret))
+  def derive(secret: Secret.Bytes32): DirectoryKey = DirectoryKey(IdentifierDirectory.deriveKey(secret))

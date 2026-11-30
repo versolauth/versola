@@ -19,10 +19,11 @@ object IdentifierDirectory:
   /** Never to change: it is part of every MAC in the table. */
   private val Context = "versola central identifier directory v1".getBytes(StandardCharsets.UTF_8)
 
-  /** The key identifiers are MACed under, derived from central's `client-secrets-secret` with BLAKE3's key derivation
-    * mode under a context of its own: the directory needs no secret of its own to provision, and the two uses of the
-    * secret never share a key. What follows from the derivation: replacing that secret means building the directory
-    * again from the cells, which hold the identifiers themselves.
+  /** The key identifiers are MACed under, derived from central's `directory-secret` with BLAKE3's key derivation mode
+    * under the context above. The secret is the directory's own and only central holds it: no `auth` can compute the
+    * MAC of an identifier, and replacing the key central encrypts client secrets with leaves the directory as it is.
+    * Replacing `directory-secret` itself means building the directory again from the cells, which hold the identifiers
+    * themselves.
     */
   final class Key private[IdentifierDirectory] (key: Array[Byte]):
 
@@ -39,7 +40,7 @@ object IdentifierDirectory:
         .doFinalize(mac)
       mac
 
-  def deriveKey(clientSecretsSecret: Array[Byte]): Key =
+  def deriveKey(directorySecret: Array[Byte]): Key =
     val key = Array.ofDim[Byte](MacLength)
-    Blake3.initKeyDerivationFunction(Context).update(clientSecretsSecret).doFinalize(key)
+    Blake3.initKeyDerivationFunction(Context).update(directorySecret).doFinalize(key)
     Key(key)

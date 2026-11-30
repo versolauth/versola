@@ -20,7 +20,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   private val kz1 = CellId("kz-1")
   private val kz2 = CellId("kz-2")
   private val kz3 = CellId("kz-3")
-  private val key = DirectoryKey.derive(Secret(Array.fill(16)(7.toByte)))
+  private val key = DirectoryKey.derive(Secret.Bytes32(Array.fill(32)(7.toByte)))
   private val t0 = Instant.parse("2027-01-01T00:00:00Z")
   private def later(seconds: Long) = t0.plusSeconds(seconds)
   private val drainMoveId = UUID.fromString("00000000-0000-7000-8000-0000000000dd")

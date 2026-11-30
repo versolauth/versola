@@ -616,7 +616,7 @@ enum OnMissing(val json: String):
   /** Take the candidate on a first install only; on an upgrade a missing value is an
     * error, because something already depends on the real one: either something outside the
     * store holds it (POSTGRES_PASSWORD: the role in Postgres has a password of its own), or
-    * data it protects is stored (PASSWORDS_SECRET, REFRESH_TOKENS_SECRET, CLIENT_SECRETS_SECRET,
+    * data it protects is stored (PASSWORDS_SECRET, REFRESH_TOKENS_SECRET, CLIENT_SECRETS_SECRET, DIRECTORY_SECRET,
     * EDGE_TOKEN_ENC_KEY, CENTRAL_RESOURCE_SECRET, the signing, edge and utils key pairs). */
   case GenerateOnFirstInstallOnly extends OnMissing("generate-on-first-install-only")
 
@@ -685,7 +685,7 @@ object SecretSchema:
     * applied for a deployment (a deployment with no record is revision 1) and compare `since`
     * with that; this file only says what the current content is. Removing or renaming a secret
     * is not described by `since`. */
-  val Revision = 2
+  val Revision = 3
 
   /** `since` of everything the schema started with: the secrets that existed before it had a
     * revision at all. Deliberately a constant of its own and not `Revision`, which moves. */
@@ -842,6 +842,9 @@ object SecretSchema:
     // and operator tools present the value from the store, so a fresh one after the first install
     // is a 401 for them. (A rotation through the admin API changes central's copy, not the store's.)
     opaque("CENTRAL_RESOURCE_SECRET", List("central"), OnMissing.GenerateOnFirstInstallOnly),
+    // What the key of the identifier MACs in central's directory of users is derived from (IdentifierDirectory). Only
+    // central holds it. With a fresh one no stored phone, email or login is found, and each registers a second account.
+    bound("DIRECTORY_SECRET", List("central"), 32, since = 3),
     grouped("JWKS_JSON", List("central"), SecretType.JwkSet, None, "jwt", onMissing = OnMissing.GenerateOnFirstInstallOnly),
     // The edge's key pair: the private half and its kid at the edge, the public half at central.
     // (central already trusts the real public key: a fresh edge pair makes every sync call 401)
@@ -1160,6 +1163,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
 
   // ── Random secrets ────────────────────────────────────────────────────────────
   val clientSecretsSecret = rand(rng, 16) // shared: auth + central (central: AES key of client secrets, signing keys, resource secrets at rest)
+  val directorySecret = rand(rng, 32)     // central only: the key of the identifier MACs in its directory of users is derived from it
   val accessTokensSecret = rand(rng, 32)
   val refreshTokensSecret = rand(rng, 32)
   val authCodesSecret = rand(rng, 32)
@@ -2395,6 +2399,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |  private-key = ${secretKeyField(useOpenBao, centralServiceKey.privateB64, "CENTRAL_SERVICE_PRIVATE_KEY")}
        |}
        |client-secrets-secret = ${secretField(useOpenBao, clientSecretsSecret, "CLIENT_SECRETS_SECRET")}
+       |directory-secret = ${secretField(useOpenBao, directorySecret, "DIRECTORY_SECRET")}
        |
        |auth {
        |  url = "$authInternalUrl"
@@ -2688,6 +2693,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
             // The public half of auth's service key: central trusts it for the auth at auth.url.
             "AUTH_SERVICE_PUBLIC_JWK" -> authServiceKey.jwk,
             "CLIENT_SECRETS_SECRET" -> clientSecretsSecret,
+            "DIRECTORY_SECRET" -> directorySecret,
             "ACCOUNT_RESOURCE_SECRET" -> accountResourceSecret,
             // Reached only when useOpenBao is true (isLocal, the only other target that ever
             // sets these, has its own pinned literals and never runs this far -- see

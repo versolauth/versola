@@ -34,6 +34,7 @@ object SecretSchemaSpec extends ZIOSpecDefault:
     "CENTRAL_SERVICE_KEY_ID",
     "AUTH_SERVICE_PUBLIC_JWK",
     "CLIENT_SECRETS_SECRET",
+    "DIRECTORY_SECRET",
     "ACCOUNT_RESOURCE_SECRET",
     "CENTRAL_RESOURCE_SECRET",
     "UTILITY_CLIENT_PUBLIC_JWK",
@@ -180,6 +181,16 @@ object SecretSchemaSpec extends ZIOSpecDefault:
           SecretSchema.specs.filter(_.name == "EDGE_PRIVATE_KEY").forall(_.since == 1),
         )
       },
+      test("the secret of central's directory of users appeared in revision 3, is central's alone and is 32 bytes") {
+        val directory = specNamed("DIRECTORY_SECRET")
+        assertTrue(
+          SecretSchema.Revision >= 3,
+          directory.since == 3,
+          directory.services == List("central"),
+          directory.size.contains(32),
+          directory.onMissing == OnMissing.GenerateOnFirstInstallOnly,
+        )
+      },
       test("the members of a group appeared in the same revision") {
         val byGroup = SecretSchema.specs.flatMap(spec => spec.group.map(_ -> spec.since)).groupBy(_._1)
         assertTrue(byGroup.nonEmpty, byGroup.values.forall(_.map(_._2).distinct.size == 1))
@@ -241,6 +252,7 @@ object SecretSchemaSpec extends ZIOSpecDefault:
             "PASSWORDS_SECRET",
             "REFRESH_TOKENS_SECRET",
             "CLIENT_SECRETS_SECRET",
+            "DIRECTORY_SECRET",
             "CENTRAL_RESOURCE_SECRET",
             "EDGE_TOKEN_ENC_KEY",
             "JWT_PRIVATE_KEY",

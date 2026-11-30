@@ -39,8 +39,9 @@ object PostgresCentralServiceKeyConfigSpec extends ZIOSpecDefault:
       privateKey: String = rsaPrivateKey,
       publicKeys: Option[List[String]] = None,
       cellId: Option[String] = None,
+      directorySecret: Option[String] = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
   ) =
-    val base = Map[String, AnyRef](
+    val settings = Map[String, AnyRef](
       "client-secrets-secret" -> "AAAAAAAAAAAAAAAAAAAAAA",
       "service-key.key-id" -> "central-test",
       "service-key.private-key" -> privateKey,
@@ -52,6 +53,7 @@ object PostgresCentralServiceKeyConfigSpec extends ZIOSpecDefault:
       "user-outbox.max-attempts" -> Integer.valueOf(3),
       "configuration-cache-refresh-interval" -> "5 minutes",
     )
+    val base = directorySecret.fold(settings)(secret => settings + ("directory-secret" -> secret))
     val withKeys = publicKeys.fold(base)(keys => base + ("auth.public-keys" -> keys.asJava))
     val all = cellId.fold(withKeys)(id => withKeys + ("auth.cell-id" -> id))
     ConfigProvider.fromTypesafeConfigZIO(ConfigFactory.parseMap(all.asJava)).map(_.kebabCase)
@@ -99,6 +101,21 @@ object PostgresCentralServiceKeyConfigSpec extends ZIOSpecDefault:
         empty.isFailure,
         !wrongKind.toString.contains(ec),
         !garbage.toString.contains("bm90LWEta2V5"),
+      )
+    },
+    test("directory-secret is 32 bytes of base64url: an absent one, a shorter one and the 16 bytes of client-secrets-secret are refused") {
+      val sixteen = "AQEBAQEBAQEBAQEBAQEBAQ"
+      for
+        present <- load().exit
+        absent <- load(directorySecret = None).exit
+        short <- load(directorySecret = Some(sixteen)).exit
+        garbage <- load(directorySecret = Some("not base64url!")).exit
+      yield assertTrue(
+        present.isSuccess,
+        absent.isFailure,
+        short.isFailure,
+        garbage.isFailure,
+        !short.toString.contains(sixteen),
       )
     },
     test("a cell id the routing key cannot carry is refused") {

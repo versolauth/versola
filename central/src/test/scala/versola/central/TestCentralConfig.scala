@@ -49,6 +49,7 @@ object TestCentralConfig:
   val config = CentralConfig(
     bootstrap = None,
     clientSecretsSecret = Secret(Array.fill(16)(5.toByte)),
+    directorySecret = Secret.Bytes32(Array.fill(32)(6.toByte)),
     serviceKey = CentralConfig.ServiceKey(keyId = serviceKeyPair.keyId, privateKey = serviceKeyPair.privateKey),
     auth = authConfig,
     userOutbox = userOutboxConfig,

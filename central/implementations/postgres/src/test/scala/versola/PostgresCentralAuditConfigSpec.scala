@@ -26,6 +26,7 @@ object PostgresCentralAuditConfigSpec extends ZIOSpecDefault:
   private val required =
     s"""
        |client-secrets-secret = "AAAAAAAAAAAAAAAAAAAAAA"
+       |directory-secret = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
        |service-key { key-id = "central-test", private-key = "$servicePrivateKey" }
        |auth { url = "http://localhost:9003" }
        |user-outbox { poll-interval = "1 second", batch-size = 1, lease = "1 minute", max-backoff = "1 minute", max-attempts = 3 }

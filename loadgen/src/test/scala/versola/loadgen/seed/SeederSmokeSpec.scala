@@ -60,9 +60,9 @@ object SeederSmokeSpec extends ZIOSpecDefault:
     */
   private val pepper: Secret.Bytes16 = Secret.Bytes16(Array.tabulate(16)(index => (index * 7 + 3).toByte))
 
-  private val clientSecrets: Secret = Secret(Array.tabulate(16)(index => (index * 5 + 1).toByte))
+  private val directorySecret: Secret.Bytes32 = Secret.Bytes32(Array.tabulate(32)(index => (index * 5 + 1).toByte))
 
-  private val directoryKey = IdentifierDirectory.deriveKey(clientSecrets)
+  private val directoryKey = IdentifierDirectory.deriveKey(directorySecret)
 
   private val shardCount = 8
 
@@ -71,7 +71,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
     central = SutDatabaseConfig("unused-in-this-spec", "unused", Config.Secret("unused")),
     tenantId = "default",
     passwordsSecret = pepper,
-    clientSecretsSecret = clientSecrets,
+    directorySecret = directorySecret,
     shardCount = shardCount,
     hashParallelism = 4,
     // Four batches over 1,000 users, so the batch loop, the per-batch transaction and the

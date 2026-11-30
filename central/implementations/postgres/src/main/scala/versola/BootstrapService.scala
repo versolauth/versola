@@ -1477,7 +1477,7 @@ object BootstrapService:
 
     private def seedAdminUser(config: CentralConfig.BootstrapConfig): Task[Unit] =
       val adminUserId = UserId(config.adminUserId)
-      val key = DirectoryKey.derive(this.config.clientSecretsSecret)
+      val key = DirectoryKey.derive(this.config.directorySecret)
       val phone = BootstrapService.adminPhone(envName)
       val login = Login(config.login)
       userRepo.find(adminUserId).flatMap:

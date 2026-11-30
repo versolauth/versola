@@ -1317,7 +1317,7 @@ cannot read UTF-16 and the service crash-loops with a parse error at its next re
 Every secret is declared in the release's `secrets.schema.json` (see [`develop.md`](develop.md),
 "How the CLI applies the schema"), and `configure` follows it. A secret new in a release is
 generated on the upgrade to it. A key that stored data depends on (the JWT and edge key pairs,
-`PASSWORDS_SECRET`, `REFRESH_TOKENS_SECRET`, `CLIENT_SECRETS_SECRET`, `CENTRAL_RESOURCE_SECRET`,
+`PASSWORDS_SECRET`, `REFRESH_TOKENS_SECRET`, `CLIENT_SECRETS_SECRET`, `DIRECTORY_SECRET`, `CENTRAL_RESOURCE_SECRET`,
 `EDGE_TOKEN_ENC_KEY`, the Postgres password) is generated only on the first install, and `configure`
 stops if one goes missing later. The `utils` key pair is handled apart (`secret/versola/vps/utils`):
 a missing private key is replaced by a new one, and `configure` only warns if central's public half

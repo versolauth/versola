@@ -17,7 +17,7 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
   private val userId1 = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
   private val userId2 = UserId(UUID.fromString("00000000-0000-0000-0000-000000000002"))
   private val userId3 = UserId(UUID.fromString("00000000-0000-0000-0000-000000000003"))
-  private val key = DirectoryKey.derive(Secret(Array.fill(16)(7.toByte)))
+  private val key = DirectoryKey.derive(Secret.Bytes32(Array.fill(32)(7.toByte)))
   private val email = key.email(Email("user@example.com"))
   private val phone = key.phone(Phone("+15551234567"))
   private val otherPhone = key.phone(Phone("+15557654321"))

@@ -65,7 +65,7 @@ object Seeder:
           CopySink.OfConnection(auth),
           CopySink.OfConnection(central),
           config.population.phonePrefix,
-          IdentifierDirectory.deriveKey(seedConfig.clientSecretsSecret),
+          IdentifierDirectory.deriveKey(seedConfig.directorySecret),
         ),
         store = CopySink.OfTransactor(store),
         hasher = BulkHasher(security, random, seedConfig.passwordsSecret, seedConfig.hashParallelism),

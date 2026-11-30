@@ -20,7 +20,7 @@ object UserServiceSpec extends UnitSpecBase:
   private val tenantId = TenantId("t1")
   private val email = Email("user@example.com")
   private val indexRecord = UserDirectoryRecord(userId, cellId = None)
-  private val key = DirectoryKey.derive(Secret(Array.fill(16)(7.toByte)))
+  private val key = DirectoryKey.derive(Secret.Bytes32(Array.fill(32)(7.toByte)))
   private val cell = CellId("kz-1")
   private def held(email: Option[Email] = None, phone: Option[Phone] = None, login: Option[Login] = None) =
     AuthClient.UserDto(email = email, phone = phone, login = login, claims = Json.Obj())
@@ -259,7 +259,7 @@ object UserServiceSpec extends UnitSpecBase:
       yield assertTrue(named.cell == Some(CellId("kz-9")), none.cell.isEmpty, env.userRepository.claim.calls.size == 2)
     },
     test("the MAC of an identifier depends on its kind and on the key, and is the same for the same value") {
-      val other = DirectoryKey.derive(Secret(Array.fill(16)(8.toByte)))
+      val other = DirectoryKey.derive(Secret.Bytes32(Array.fill(32)(8.toByte)))
       val phone = Phone("+15551234567")
       assertTrue(
         key.phone(phone).mac.toList == key.phone(phone).mac.toList,

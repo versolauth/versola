@@ -15,6 +15,9 @@ import java.security.PrivateKey
 case class CentralConfig(
     bootstrap: Option[CentralConfig.BootstrapConfig],
     clientSecretsSecret: Secret,
+    /** What the key of the identifier MACs in the directory of users is derived from (`IdentifierDirectory`). A secret of its
+      * own, which no `auth` is given: with a fresh one no phone, email or login is found in the directory. */
+    directorySecret: Secret.Bytes32,
     /** Central's own key pair (#1050), the service key: the private half signs the tokens it sends `auth`, the public half is
       * what every `auth` is configured with (`central.public-key-jwk`). */
     serviceKey: CentralConfig.ServiceKey,
