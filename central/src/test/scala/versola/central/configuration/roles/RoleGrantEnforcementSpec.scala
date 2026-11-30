@@ -4,18 +4,18 @@ import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.audit.{AuditHook, AuditReportService, TestAuditHook}
 import versola.central.configuration.*
+import versola.central.configuration.clients.{ClientId, OAuthClientRecord, OAuthClientService}
 import versola.central.configuration.edges.EdgeService
-import versola.central.configuration.permissions.Permission
-import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionController, PermissionService}
+import versola.central.configuration.resources.{ResourceEndpointId, ResourceService}
 import versola.central.configuration.tenants.TenantId
 import versola.central.users.{UpdateUserRolesRequest, UserController, UserId, UserService}
-import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
+import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig, TestClients}
 import versola.util.EnvName
 import versola.util.http.Observability
 import zio.*
 import zio.http.*
 import zio.json.*
-import zio.metrics.{Metric, MetricLabel}
 import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
@@ -24,9 +24,10 @@ import java.util.UUID
 
 /** Nobody grants what they do not have, through the real routes and the real [[RoleGrantGuard]], over stubbed services.
   *
-  * The administrator is the one edge names in `actorId` and `actorTenantId`; what they hold is the permissions of their active
-  * roles. The routes run behind the audit hook, which reads the
-  * actor and refuses a call that names none; a call by a client is not checked, which is what keeps every direct caller of central working.
+  * The caller is the one edge names in `actorId` (a user, with `actorTenantId`) or `actorClientId` (a client credentials token's
+  * subject is the client); what a user holds is the permissions of their active roles in the tenant of their token, what a client holds
+  * is the permissions of its record. The routes run behind the audit hook, which reads the actor and refuses a call that names none.
+  * The stubs answer only for the tenant the real service would be asked in, so that a guard that asked in another tenant fails.
   */
 object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
 
@@ -39,6 +40,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
   private val usersManage = Permission("users:manage")
   private val accessManage = Permission("access:manage")
   private val securityManage = Permission("security:manage")
+  private val escalate = RoleGrantGuard.EscalatePermission
 
   private val support = RoleId("support")
   private val viewer = RoleId("viewer")
@@ -57,6 +59,27 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
     admin -> role(admin, Set(usersManage, accessManage, securityManage)),
   )
 
+  private def endpoint(n: Int) = ResourceEndpointId(UUID.fromString(s"018f0f2a-1c7b-7000-8000-00000000e0$n$n"))
+  private val readUsers = endpoint(1)
+  private val writeUsers = endpoint(2)
+  private val writeRoles = endpoint(3)
+
+  /** What each permission opens: `users:read` and `users:manage` the user endpoints, `access:manage` the role endpoint. */
+  private val permissionRecords = Map(
+    usersRead -> PermissionRecord(tenant, usersRead, Map.empty, Set(readUsers)),
+    usersManage -> PermissionRecord(tenant, usersManage, Map.empty, Set(readUsers, writeUsers)),
+    accessManage -> PermissionRecord(tenant, accessManage, Map.empty, Set(writeRoles)),
+  )
+
+  /** The clients: `limited` holds what the administrator holds, `escalating` holds `access:escalate`. */
+  private val limitedClient = "limited-client"
+  private val escalatingClient = "escalating-client"
+  private val clientTenant = TenantId("client-tenant")
+  private val clients: Map[ClientId, OAuthClientRecord] = Map(
+    ClientId(limitedClient) -> TestClients.holding(limitedClient, clientTenant, held),
+    ClientId(escalatingClient) -> TestClients.holding(escalatingClient, clientTenant, Set(escalate)),
+  )
+
   private val tracingLayer: ULayer[Tracing] =
     ZLayer.make[Tracing](
       Tracing.live(logAnnotated = false),
@@ -64,7 +87,13 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       ZLayer.succeed(api.OpenTelemetry.noop().getTracer("test")),
     )
 
-  private case class Run(response: Response, body: String, users: Stub[UserService], roleService: Stub[RoleService])
+  private case class Run(
+      response: Response,
+      body: String,
+      users: Stub[UserService],
+      roleService: Stub[RoleService],
+      permissions: Stub[PermissionService],
+  )
 
   private def asActor(
       url: URL,
@@ -79,17 +108,24 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
     ).flatten
     url.addQueryParams(params)
 
-  private def run(request: Request): ZIO[Scope, Throwable, Run] =
+  /** The call of a client credentials token: its subject is the client. */
+  private def asClient(url: URL, client: String): URL =
+    url.addQueryParams(List(AuditHook.ActorIdParam -> client, AuditHook.ActorClientParam -> client, AuditHook.ActorTenantParam -> clientTenant.toString))
+
+  private def run(request: Request, userHolds: Set[Permission] = held): ZIO[Scope, Throwable, Run] =
     (for
       client <- ZIO.service[Client]
       users = stub[UserService]
       roleService = stub[RoleService]
+      permissionService = stub[PermissionService]
+      clientService = stub[OAuthClientService]
       resources = stub[ResourceService]
       tracing <- tracingLayer.build
       _ <- TestClient.addRoutes(
         Observability.handleErrors(
-          ((RoleController.routes ++ UserController.routes) @@ TestAuditHook.middleware).provideEnvironment(
+          ((RoleController.routes ++ UserController.routes ++ PermissionController.routes) @@ TestAuditHook.middleware).provideEnvironment(
             ZEnvironment[UserService](users) ++ ZEnvironment[RoleService](roleService) ++ ZEnvironment[ResourceService](resources) ++
+              ZEnvironment[OAuthClientService](clientService) ++ ZEnvironment[PermissionService](permissionService) ++
               ZEnvironment[EdgeService](stub[EdgeService]) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++
               ZEnvironment[EnvName](EnvName.Test("test")) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++ tracing ++
               TestAuditHook.silent,
@@ -97,28 +133,44 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         ),
       )
       _ <- resources.verifySecret.succeedsWith(true)
-      _ <- users.getRoles.succeedsWith(List(support))
+      // the administrator's roles are the ones of their token's tenant, and so is what the roles grant
+      _ <- users.getRoles.returnsZIO((user, t) => ZIO.succeed(if user == actorId && t == actorTenant then List(support) else Nil))
       _ <- users.updateRoles.succeedsWith(())
-      _ <- roleService.getActivePermissionsForRoles.succeedsWith(held)
-      _ <- roleService.findRole.returnsZIO((_, id) => ZIO.succeed(roles.get(id)))
+      _ <- roleService.getActivePermissionsForRoles.returnsZIO((t, ids) =>
+        ZIO.succeed(if t == actorTenant && ids == Set(support) then userHolds else Set.empty),
+      )
+      // a role is read in the tenant the request names
+      _ <- roleService.findRole.returnsZIO((t, id) => ZIO.succeed(if t == tenant then roles.get(id) else None))
       _ <- roleService.createRole.succeedsWith(())
       _ <- roleService.updateRole.succeedsWith(())
       _ <- roleService.deleteRole.succeedsWith(())
+      _ <- clientService.findClientFresh.returnsZIO(id => ZIO.succeed(clients.get(id)))
+      // what a permission opens: asked for the permissions held, in the tenant of the token (of the client's record)
+      _ <- permissionService.getEndpointsForPermissions.returnsZIO((t, held) =>
+        ZIO.succeed(if t == actorTenant || t == clientTenant then permissionRecords.values.filter(r => held.contains(r.id)).flatMap(_.endpointIds).toSet else Set.empty),
+      )
+      _ <- permissionService.findPermission.returnsZIO((t, p) => ZIO.succeed(if t == tenant then permissionRecords.get(p) else None))
+      _ <- permissionService.createPermission.succeedsWith(())
+      _ <- permissionService.updatePermission.succeedsWith(())
+      _ <- permissionService.deletePermission.succeedsWith(())
       response <- client.batched(request.addHeader(Header.Accept(MediaType.application.json)).addHeader(TestAdminAuth.basicAuthHeader))
       body <- response.body.asString
-    yield Run(response, body, users, roleService)).provideSomeLayer[Scope](TestClient.layer)
+    yield Run(response, body, users, roleService, permissionService)).provideSomeLayer[Scope](TestClient.layer)
+
+  private val json = Header.ContentType(MediaType.application.json)
 
   private def patchRoles(
       userId: UserId,
       add: Set[RoleId] = Set.empty,
       remove: Set[RoleId] = Set.empty,
       url: URL = asActor(URL.empty / "users" / "roles"),
+      in: TenantId = tenant,
   ) =
     Request(
       method = Method.PATCH,
       url = url,
-      body = Body.fromString(UpdateUserRolesRequest(userId = userId, tenantId = tenant, add = add, remove = remove).toJson),
-    ).addHeader(Header.ContentType(MediaType.application.json))
+      body = Body.fromString(UpdateUserRolesRequest(userId = userId, tenantId = in, add = add, remove = remove).toJson),
+    ).addHeader(json)
 
   private def createRole(permissions: Set[Permission], url: URL = asActor(URL.empty / "configuration" / "roles")) =
     Request(
@@ -127,9 +179,15 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       body = Body.fromString(
         CreateRoleRequest(tenantId = tenant, id = RoleId("new-role"), description = Map.empty, permissions = permissions, active = true).toJson,
       ),
-    ).addHeader(Header.ContentType(MediaType.application.json))
+    ).addHeader(json)
 
-  private def updateRole(id: RoleId, add: Set[Permission], url: URL = asActor(URL.empty / "configuration" / "roles")) =
+  private def updateRole(
+      id: RoleId,
+      add: Set[Permission] = Set.empty,
+      remove: Set[Permission] = Set.empty,
+      active: Option[Boolean] = None,
+      url: URL = asActor(URL.empty / "configuration" / "roles"),
+  ) =
     Request(
       method = Method.PUT,
       url = url,
@@ -138,14 +196,44 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           tenantId = tenant,
           id = id,
           description = PatchDescription(add = Map.empty, delete = Set.empty),
-          permissions = PatchPermissions(add = add, remove = Set.empty),
-          active = None,
+          permissions = PatchPermissions(add = add, remove = remove),
+          active = active,
         ).toJson,
       ),
-    ).addHeader(Header.ContentType(MediaType.application.json))
+    ).addHeader(json)
 
   private def deleteRole(id: RoleId, url: URL = asActor(URL.empty / "configuration" / "roles")) =
     Request.delete(url.addQueryParams(List("tenantId" -> tenant.toString, "roleId" -> id.toString)))
+
+  private def createPermission(endpoints: Set[ResourceEndpointId], url: URL = asActor(URL.empty / "configuration" / "permissions")) =
+    Request(
+      method = Method.POST,
+      url = url,
+      body = Body.fromString(
+        CreatePermissionRequest(tenantId = tenant, permission = Permission("reports:read"), description = Map.empty, endpointIds = endpoints).toJson,
+      ),
+    ).addHeader(json)
+
+  private def updatePermission(
+      permission: Permission,
+      endpoints: Option[Set[ResourceEndpointId]],
+      url: URL = asActor(URL.empty / "configuration" / "permissions"),
+  ) =
+    Request(
+      method = Method.PUT,
+      url = url,
+      body = Body.fromString(
+        UpdatePermissionRequest(
+          tenantId = tenant,
+          permission = permission,
+          description = PatchDescription(add = Map("en" -> "x"), delete = Set.empty),
+          endpointIds = endpoints,
+        ).toJson,
+      ),
+    ).addHeader(json)
+
+  private def deletePermission(permission: Permission, url: URL = asActor(URL.empty / "configuration" / "permissions")) =
+    Request.delete(url.addQueryParams(List("tenantId" -> tenant.toString, "permission" -> permission.toString)))
 
   def spec = suite("Granting roles")(
     suite("PATCH /users/roles")(
@@ -206,42 +294,42 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
                 List(AuditHook.ActorIdParam -> "not-a-user-id", AuditHook.ActorTenantParam -> actorTenant.toString),
               ),
               body = Body.fromString(UpdateUserRolesRequest(otherUser, tenant, Set(admin), Set.empty).toJson),
-            ).addHeader(Header.ContentType(MediaType.application.json)),
+            ).addHeader(json),
           )
         yield assertTrue(r.response.status == Status.Unauthorized, r.users.updateRoles.calls.isEmpty)
       },
-      test("a call by a client is counted by route, so that the calls that are not checked can be seen") {
-        def count(route: String) =
-          Metric.counter("central_role_change_by_client_total").tagged(Set(MetricLabel("route", route))).value.map(_.count)
-        for
-          before <- count("users_roles")
-          _ <- run(
-            Request(
-              method = Method.PATCH,
-              url = (URL.empty / "users" / "roles").addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc")),
-              body = Body.fromString(UpdateUserRolesRequest(otherUser, tenant, Set(admin), Set.empty).toJson),
-            ).addHeader(Header.ContentType(MediaType.application.json)),
-          )
-          after <- count("users_roles")
-        yield assertTrue(after == before + 1)
+      test("a user whose id equals the client the token was issued to is still a user, and is held to the ceiling") {
+        for r <- run(patchRoles(otherUser, add = Set(admin), url = asActor(URL.empty / "users" / "roles", clientId = Some(actorId.toString))))
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty, r.users.getRoles.calls.size == 1)
       },
-      test("a client credentials token, whose subject is the client, is not checked") {
-        val client = "loadgen-client"
+      test("a client is held to the permissions of its record: a role within them is given, one beyond is refused") {
         for
-          r <- run(
-            Request(
-              method = Method.PATCH,
-              url = (URL.empty / "users" / "roles").addQueryParams(
-                List(
-                  AuditHook.ActorIdParam -> client,
-                  AuditHook.ActorClientParam -> client,
-                  AuditHook.ActorTenantParam -> actorTenant.toString,
-                ),
-              ),
-              body = Body.fromString(UpdateUserRolesRequest(otherUser, tenant, Set(admin), Set.empty).toJson),
-            ).addHeader(Header.ContentType(MediaType.application.json)),
-          )
-        yield assertTrue(r.response.status == Status.Accepted, r.users.getRoles.calls.isEmpty)
+          within <- run(patchRoles(otherUser, add = Set(viewer), url = asClient(URL.empty / "users" / "roles", limitedClient)))
+          beyond <- run(patchRoles(otherUser, add = Set(admin), url = asClient(URL.empty / "users" / "roles", limitedClient)))
+        yield assertTrue(
+          within.response.status == Status.Accepted,
+          within.users.updateRoles.calls.size == 1,
+          beyond.response.status == Status.Forbidden,
+          beyond.users.updateRoles.calls.isEmpty,
+          beyond.body.contains("access:manage"),
+          within.users.getRoles.calls.isEmpty,
+        )
+      },
+      test("a client that holds access:escalate gives any role") {
+        for r <- run(patchRoles(otherUser, add = Set(admin), url = asClient(URL.empty / "users" / "roles", escalatingClient)))
+        yield assertTrue(r.response.status == Status.Accepted, r.users.updateRoles.calls.size == 1)
+      },
+      test("a client that no record names is refused, since what it holds cannot be known") {
+        for r <- run(patchRoles(otherUser, add = Set(viewer), url = asClient(URL.empty / "users" / "roles", "nobody")))
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty, r.body.contains("unknown"))
+      },
+      test("a user that holds access:escalate gives any role") {
+        for r <- run(patchRoles(otherUser, add = Set(admin)), userHolds = held + escalate)
+        yield assertTrue(r.response.status == Status.Accepted, r.users.updateRoles.calls.size == 1)
+      },
+      test("a user that holds access:escalate still does not change their own roles") {
+        for r <- run(patchRoles(actorId, add = Set(viewer)), userHolds = held + escalate)
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty)
       },
     ),
     suite("POST /configuration/roles")(
@@ -258,9 +346,19 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           !r.body.contains("users:read"),
         )
       },
-      test("a call by a client creates any role") {
-        for r <- run(createRole(Set(accessManage), url = (URL.empty / "configuration" / "roles").addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc"))))
-        yield assertTrue(r.response.status == Status.Created)
+      test("a client creates a role within the permissions of its record, not beyond them, and any with access:escalate") {
+        val url = URL.empty / "configuration" / "roles"
+        for
+          within <- run(createRole(Set(usersRead), url = asClient(url, limitedClient)))
+          beyond <- run(createRole(Set(accessManage), url = asClient(url, limitedClient)))
+          escalating <- run(createRole(Set(accessManage), url = asClient(url, escalatingClient)))
+        yield assertTrue(
+          within.response.status == Status.Created,
+          beyond.response.status == Status.Forbidden,
+          beyond.roleService.createRole.calls.isEmpty,
+          escalating.response.status == Status.Created,
+          escalating.roleService.createRole.calls.size == 1,
+        )
       },
     ),
     suite("PUT /configuration/roles")(
@@ -283,6 +381,37 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(updateRole(admin, add = Set(usersRead)))
         yield assertTrue(r.response.status == Status.Forbidden, r.roleService.updateRole.calls.isEmpty)
       },
+      test("permissions may not be taken from a role that holds more than the administrator") {
+        for r <- run(updateRole(admin, remove = Set(accessManage)))
+        yield assertTrue(r.response.status == Status.Forbidden, r.roleService.updateRole.calls.isEmpty, r.body.contains("access:manage"))
+      },
+      test("switching a role on or off is held to the same rule: a role beyond the administrator's is not theirs to activate") {
+        for
+          beyond <- run(updateRole(admin, active = Some(true)))
+          within <- run(updateRole(viewer, active = Some(true)))
+        yield assertTrue(
+          beyond.response.status == Status.Forbidden,
+          beyond.roleService.updateRole.calls.isEmpty,
+          within.response.status == Status.NoContent,
+          within.roleService.updateRole.calls.size == 1,
+        )
+      },
+      test("a role nobody has defined holds nothing, so it may be given what the administrator holds") {
+        for r <- run(updateRole(ghost, add = Set(usersRead)))
+        yield assertTrue(r.response.status == Status.NoContent, r.roleService.updateRole.calls.size == 1)
+      },
+      test("a client holds a role to the permissions of its record, and any with access:escalate") {
+        val url = URL.empty / "configuration" / "roles"
+        for
+          beyond <- run(updateRole(admin, add = Set(usersRead), url = asClient(url, limitedClient)))
+          escalating <- run(updateRole(admin, add = Set(usersRead), url = asClient(url, escalatingClient)))
+        yield assertTrue(
+          beyond.response.status == Status.Forbidden,
+          beyond.roleService.updateRole.calls.isEmpty,
+          escalating.response.status == Status.NoContent,
+          escalating.roleService.updateRole.calls.size == 1,
+        )
+      },
     ),
     suite("DELETE /configuration/roles")(
       test("a role the administrator covers may be deleted") {
@@ -293,15 +422,103 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(deleteRole(admin))
         yield assertTrue(r.response.status == Status.Forbidden, r.roleService.deleteRole.calls.isEmpty)
       },
-      test("a call by a client deletes any role") {
-        for r <- run(deleteRole(admin, url = (URL.empty / "configuration" / "roles").addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc"))))
-        yield assertTrue(r.response.status == Status.NoContent)
+      test("a client deletes a role only within the permissions of its record, any with access:escalate") {
+        val url = URL.empty / "configuration" / "roles"
+        for
+          beyond <- run(deleteRole(admin, url = asClient(url, limitedClient)))
+          within <- run(deleteRole(viewer, url = asClient(url, limitedClient)))
+          escalating <- run(deleteRole(admin, url = asClient(url, escalatingClient)))
+        yield assertTrue(
+          beyond.response.status == Status.Forbidden,
+          beyond.roleService.deleteRole.calls.isEmpty,
+          within.response.status == Status.NoContent,
+          escalating.response.status == Status.NoContent,
+        )
       },
     ),
-    suite("what an administrator holds")(
-      test("is asked of the roles in the tenant of their token, through the user's roles") {
+    suite("POST, PUT and DELETE /configuration/permissions")(
+      test("a permission is created with endpoints the administrator can already call") {
+        for r <- run(createPermission(Set(readUsers)))
+        yield assertTrue(r.response.status == Status.Created, r.permissions.createPermission.calls.size == 1)
+      },
+      test("a permission may not be created with an endpoint the administrator cannot call, and nothing is written") {
+        for r <- run(createPermission(Set(readUsers, writeRoles)))
+        yield assertTrue(
+          r.response.status == Status.Forbidden,
+          r.permissions.createPermission.calls.isEmpty,
+          r.body.contains(writeRoles.toString),
+          !r.body.contains(readUsers.toString),
+        )
+      },
+      test("what the administrator can call is what the permissions they hold open, asked in the tenant of their token") {
+        for r <- run(createPermission(Set(readUsers)))
+        yield assertTrue(r.permissions.getEndpointsForPermissions.calls == List((actorTenant, held)))
+      },
+      test("a permission is changed when it opens only endpoints the administrator can call, before and after") {
+        for
+          within <- run(updatePermission(usersRead, Some(Set(readUsers, writeUsers))))
+          description <- run(updatePermission(usersRead, None))
+        yield assertTrue(
+          within.response.status == Status.NoContent,
+          within.permissions.updatePermission.calls.size == 1,
+          description.response.status == Status.NoContent,
+        )
+      },
+      test("a permission may not be given an endpoint the administrator cannot call") {
+        for r <- run(updatePermission(usersRead, Some(Set(readUsers, writeRoles))))
+        yield assertTrue(r.response.status == Status.Forbidden, r.permissions.updatePermission.calls.isEmpty, r.body.contains(writeRoles.toString))
+      },
+      test("a permission that opens an endpoint the administrator cannot call may not be changed at all") {
+        for r <- run(updatePermission(accessManage, Some(Set(readUsers))))
+        yield assertTrue(r.response.status == Status.Forbidden, r.permissions.updatePermission.calls.isEmpty)
+      },
+      test("a permission is deleted only if it opens nothing the administrator cannot call") {
+        for
+          within <- run(deletePermission(usersRead))
+          beyond <- run(deletePermission(accessManage))
+        yield assertTrue(
+          within.response.status == Status.NoContent,
+          within.permissions.deletePermission.calls.size == 1,
+          beyond.response.status == Status.Forbidden,
+          beyond.permissions.deletePermission.calls.isEmpty,
+        )
+      },
+      test("a client is held to the endpoints of the permissions of its record, asked in the tenant of the record") {
+        val url = URL.empty / "configuration" / "permissions"
+        for
+          within <- run(createPermission(Set(readUsers), url = asClient(url, limitedClient)))
+          beyond <- run(createPermission(Set(writeRoles), url = asClient(url, limitedClient)))
+        yield assertTrue(
+          within.response.status == Status.Created,
+          beyond.response.status == Status.Forbidden,
+          beyond.permissions.createPermission.calls.isEmpty,
+          within.permissions.getEndpointsForPermissions.calls == List((clientTenant, held)),
+        )
+      },
+      test("a caller that holds access:escalate opens any endpoint, a user and a client alike") {
+        val url = URL.empty / "configuration" / "permissions"
+        for
+          user <- run(updatePermission(accessManage, Some(Set(writeRoles, writeUsers))), userHolds = held + escalate)
+          client <- run(createPermission(Set(writeRoles), url = asClient(url, escalatingClient)))
+        yield assertTrue(user.response.status == Status.NoContent, client.response.status == Status.Created)
+      },
+    ),
+    suite("what a caller holds")(
+      test("a user holds what their roles in the tenant of their token grant, and the role under change is read in the tenant of the request") {
         for r <- run(patchRoles(otherUser, add = Set(viewer)))
         yield assertTrue(
+          r.users.getRoles.calls == List((actorId, actorTenant)),
+          r.roleService.getActivePermissionsForRoles.calls == List((actorTenant, Set(support))),
+          r.roleService.findRole.calls == List((tenant, viewer)),
+        )
+      },
+      test("a request for another tenant reads its roles there, and what the administrator holds in their own") {
+        val elsewhere = TenantId("tenant-b")
+        for r <- run(patchRoles(otherUser, add = Set(admin), in = elsewhere))
+        yield assertTrue(
+          // the role is not defined in tenant-b: it grants nothing, so the change is accepted; the reads are the point
+          r.response.status == Status.Accepted,
+          r.roleService.findRole.calls == List((elsewhere, admin)),
           r.users.getRoles.calls == List((actorId, actorTenant)),
           r.roleService.getActivePermissionsForRoles.calls == List((actorTenant, Set(support))),
         )

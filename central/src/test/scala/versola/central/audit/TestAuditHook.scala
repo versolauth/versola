@@ -69,7 +69,7 @@ object TestAuditHook:
       Routes.fromIterable(
         routes.routes.map: route =>
           val key = (route.routePattern.method, route.routePattern.pathCodec.render)
-          declared.get(key).fold(route)(entry =>
+          declared.get(key).fold(throw IllegalStateException(s"the route ${key._1} ${key._2} is not declared by any controller: it would be served without the audit hook"))(entry =>
             AuditHook.wrap(AuditedRoute[Env1](route.asInstanceOf[Route[Env1, Throwable]], entry)).asInstanceOf[Route[Env1, Err]],
           ),
       )

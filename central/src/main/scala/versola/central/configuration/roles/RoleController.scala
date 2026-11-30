@@ -15,7 +15,7 @@ import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.{Cause, ZIO}
 
 object RoleController extends AuditedController:
-  type Env = Tracing & RoleService & ResourceService & UserService
+  type Env = Tracing & RoleService & ResourceService & RoleGrantGuard.Env
 
   def endpoints = List(
     createRoleEndpoint,

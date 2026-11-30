@@ -1,5 +1,8 @@
 package versola.central.configuration.roles
 
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.clients.OAuthClientService
+import versola.central.TestClients
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.audit.{AuditHook, TestAuditHook}
@@ -88,17 +91,20 @@ object RoleControllerSpec extends ZIOSpecDefault, ZIOStubs:
         service = stub[RoleService]
         edgeService = stub[EdgeService]
         resourceService = stub[ResourceService]
+        clients = stub[OAuthClientService]
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
             (RoleController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[RoleService](service) ++ tracing ++ ZEnvironment[CentralConfig](config) ++
                 ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](resourceService) ++
-                ZEnvironment[UserService](stub[UserService]) ++ TestAuditHook.silent,
+                ZEnvironment[UserService](stub[UserService]) ++ ZEnvironment[OAuthClientService](clients) ++
+                ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,
             ),
           ),
         )
         _ <- resourceService.verifySecret.succeedsWith(true)
+        _ <- clients.findClientFresh.succeedsWith(Some(TestClients.escalating("svc")))
         _ <- setup(service)
         response <- client.batched(
           request

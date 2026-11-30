@@ -4,6 +4,7 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.CentralConfig
 import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.clients.ApplicationType
@@ -475,6 +476,16 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         !holders("antifraud:read").contains("viewer"),
       )
     },
+    test("access:escalate opens no endpoint, is held by the administrator role only, and by the client that provisions a deployment") {
+      val escalate = RoleGrantGuard.EscalatePermission
+      def holders(permission: versola.central.configuration.permissions.Permission) =
+        BootstrapService.roleCatalog.collect { case (role, _, permissions) if permissions.contains(permission) => role.toString }.toSet
+      assertTrue(
+        BootstrapService.permissionCatalog.find(_._1 == escalate).exists(_._3.isEmpty),
+        holders(escalate) == Set("oauth-admin"),
+        BootstrapService.utilityClientPermissions.contains(escalate),
+      )
+    },
     test("every endpoint central serves to the console is told who the caller is by query parameters, and the service endpoints are not") {
       val params = BootstrapService.actorInjects.map(r => (r.target, r.name, r.expression))
       def injected(method: String, path: String) =
@@ -502,14 +513,17 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("POST", "/users/password/reset") == BootstrapService.actorInjects,
         BootstrapService.centralInjects("DELETE", "/configuration/clients") == BootstrapService.actorInjects,
         prod.contains("GET" -> "/users/audit"),
-        // the routes the role-grant guard trusts the actor parameters on are served, and so told who the caller is (`PATCH` of the challenge
-        // settings is not registered, so no administrator reaches it through edge; a direct caller is a service's and is not checked)
+        // the routes the role-grant guard reads the caller of are served, and so told who the caller is (`PATCH` of the challenge settings
+        // is not registered, so no administrator reaches it through edge)
         List(
           "PATCH" -> "/users/roles",
           "POST" -> "/configuration/roles",
           "PUT" -> "/configuration/roles",
           "DELETE" -> "/configuration/roles",
           "PUT" -> "/configuration/challenges/challenge-settings",
+          "POST" -> "/configuration/permissions",
+          "PUT" -> "/configuration/permissions",
+          "DELETE" -> "/configuration/permissions",
         ).forall(route => prod.contains(route) && injected(route._1, route._2) == params),
       )
     },

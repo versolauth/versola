@@ -46,7 +46,7 @@ import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
 import versola.central.configuration.metadata.ServerMetadataRepository
 import versola.central.configuration.permissions.{Permission, PermissionRepository}
 import versola.central.configuration.resources.{ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
-import versola.central.configuration.roles.{RoleId, RoleRepository}
+import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.scopes.{Claim, OAuthScopeRepository, ScopeToken}
 import versola.central.configuration.system.{SystemSettingsRecord, SystemSettingsRepository}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
@@ -657,6 +657,14 @@ object BootstrapService:
       serviceEndpointIds,
     ),
     (accountPermission, localized("Manage own account", "Управление своим аккаунтом"), accountEndpointIds),
+    (
+      RoleGrantGuard.EscalatePermission,
+      localized(
+        "Grant beyond one's own permissions: give roles and permissions the holder does not hold",
+        "Выдача сверх собственных прав: назначение ролей и прав, которых у владельца нет",
+      ),
+      Set.empty,
+    ),
   )
 
   private val allPermissions: List[Permission] = permissionCatalog.map(_._1)
@@ -1216,6 +1224,8 @@ object BootstrapService:
     Permission("tenants:read"),
     Permission("tenants:manage"),
     Permission("service:operate"),
+    // `loadgen provision` writes roles with permissions of the campaign that the client itself does not hold
+    RoleGrantGuard.EscalatePermission,
   )
 
   private def readResource(path: String): Task[String] =

@@ -2,6 +2,7 @@ package versola.central.configuration.permissions
 
 import versola.central.CentralConfig
 import versola.central.configuration.edges.EdgeId
+import versola.central.configuration.resources.ResourceEndpointId
 import versola.central.configuration.sync.{SyncEvent, SyncOps}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
 import versola.central.configuration.{CreatePermissionRequest, UpdatePermissionRequest}
@@ -17,6 +18,14 @@ trait PermissionService:
   ): Task[Vector[PermissionRecord]]
 
   def getPermissionsForSync(edgeId: Option[EdgeId]): Task[Vector[PermissionRecord]]
+
+  /** The endpoints the permissions of `tenantId` named in `permissions` open, as the cache last read them: what a holder of those
+    * permissions can call. */
+  def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]]
+
+  /** The permission as stored now, not as the cache last saw it: a decision about changing a permission is made on the endpoints it
+    * opens now. */
+  def findPermission(tenantId: TenantId, permission: Permission): Task[Option[PermissionRecord]]
 
   def createPermission(
       request: CreatePermissionRequest,
@@ -49,7 +58,7 @@ object PermissionService:
       permissionRepository: PermissionRepository,
       tenantRepository: TenantRepository,
   ) extends PermissionService:
-    export permissionRepository.deletePermission
+    export permissionRepository.{deletePermission, findPermission}
 
     override def getTenantPermissions(
         tenantId: TenantId,
@@ -61,6 +70,9 @@ object PermissionService:
           .filter(_.tenantId == tenantId)
           .slice(offset, limit.fold(records.size)(offset + _))
       }
+
+    override def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]] =
+      cache.get.map(_.filter(r => r.tenantId == tenantId && permissions.contains(r.id)).flatMap(_.endpointIds).toSet)
 
     override def getPermissionsForSync(edgeId: Option[EdgeId]): Task[Vector[PermissionRecord]] =
       edgeId match

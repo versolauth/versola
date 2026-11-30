@@ -1,5 +1,7 @@
 package versola.central.users
 
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.clients.OAuthClientService
 import io.opentelemetry.api
 import org.scalamock.stubs.ZIOStubs
 import versola.central.audit.{AuditCursor, AuditReportError, AuditReportService, ReportWindow, UserAuditReport}
@@ -55,6 +57,7 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
               ) ++ ZEnvironment[EnvName](
                 EnvName.Test("test"),
               ) ++
+              ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]) ++
               tracing,
           ),
         ),

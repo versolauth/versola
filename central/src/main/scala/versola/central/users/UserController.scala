@@ -17,7 +17,7 @@ import zio.telemetry.opentelemetry.tracing.Tracing
 import java.time.Instant
 
 object UserController extends AuditedController:
-  type Env = Tracing & CentralConfig & EdgeService & UserService & ResourceService & EnvName & AuditReportService & RoleService
+  type Env = Tracing & CentralConfig & EdgeService & UserService & ResourceService & EnvName & AuditReportService & RoleGrantGuard.Env
 
   def endpoints = List(
     findUsersEndpoint,

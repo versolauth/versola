@@ -7,6 +7,7 @@ import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleReposito
 import versola.central.users.UserService
 import versola.central.configuration.tenants.TenantId
 import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.util.Patch
 import versola.util.Patch.applyTo
 import versola.util.http.BadRequest
 import zio.ZIO
@@ -14,7 +15,7 @@ import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
 
 object OtpChallengeController extends AuditedController:
-  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & RoleRepository & RoleService & UserService
+  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & RoleRepository & RoleGrantGuard.Env
 
   def endpoints = List(
     getTemplatesEndpoint,
@@ -108,7 +109,8 @@ object OtpChallengeController extends AuditedController:
         _ <- Audit.changed(body, "tenantId")
         _ <- Audit.tenant(body.tenantId)
         existing <- service.getSettings(body.tenantId)
-        // the roles every new registration is given are held to the ceiling of whoever adds them, as a user's roles are
+        // The roles every new registration is given are held to the ceiling of whoever adds them, as a user's roles are. `existing` is
+        // read before the write: a change by another administrator in between is held to the same rule by their own call.
         _ <- RoleGrantGuard.checkDefaultRoles(body.tenantId, body.defaultRoles -- existing.fold(Set.empty[RoleId])(_.defaultRoles))
         mtlsCertificateHeader = body.mtlsCertificateHeader.applyTo(existing.flatMap(_.mtlsCertificateHeader))
         mtlsCertificateEncoding = body.mtlsCertificateEncoding.applyTo(existing.flatMap(_.mtlsCertificateEncoding))
@@ -191,9 +193,12 @@ object OtpChallengeController extends AuditedController:
         _ <- Audit.target(body.tenantId)
         _ <- Audit.changed(body, "tenantId")
         _ <- Audit.tenant(body.tenantId)
-        // the roles this patch adds to `defaultRoles`, if it names them and applies at all (what does not apply is the service's to refuse)
-        added <- body.defaultRoles.fold(ZIO.succeed(Option.empty[Set[RoleId]])): _ =>
-          service.getSettings(body.tenantId).map(_.flatMap(record => body.applyTo(record).toOption.map(_.defaultRoles -- record.defaultRoles)))
+        // The roles this patch adds to `defaultRoles`, from what the patch says and not from whether the rest of it applies: a patch that
+        // does not apply is the service's to refuse, and must not skip the check for the roles it names.
+        added <- body.defaultRoles match
+          case Some(Patch.Modified(roles)) =>
+            service.getSettings(body.tenantId).map(record => Some(roles -- record.fold(Set.empty[RoleId])(_.defaultRoles)))
+          case _ => ZIO.succeed(Option.empty[Set[RoleId]])
         _ <- ZIO.foreachDiscard(added)(RoleGrantGuard.checkDefaultRoles(body.tenantId, _))
         _ <- service.patchSettings(body)
       yield Response.status(Status.NoContent))
