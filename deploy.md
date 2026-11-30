@@ -899,6 +899,11 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   and, for a change, recorded as a denial with the reason `actor_required`. So a script that holds the central resource secret and calls
   central directly is refused; it goes through edge, which states who it is.
 
+  A change of roles, of a permission or of a tenant's `defaultRoles` is held to what the caller holds: a user's roles in the tenant of
+  their token, a client's permissions as its record lists them; nobody grants what they do not hold, and nobody changes their own roles.
+  `access:escalate` lifts that for its holder (the `oauth-admin` role and the `utils` client hold it). A client that provisions roles or
+  permissions beyond its own needs it; give it to no other.
+
   The `ip` of an `admin.*` row is the address edge found for the caller by its own `client-ip` setting (`socket`, the peer of the
   connection, or `forwarded`, the header named by `client-ip-header`), so it is only as right as that setting: with `socket` behind a
   proxy or load balancer it is the proxy's address. Edge sends none on its mutual-TLS listener, and none under `forwarded` when the

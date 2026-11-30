@@ -935,6 +935,8 @@ paths:
           description: The body is malformed, or the permission ID does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Permissions]
       summary: Update a permission
@@ -952,6 +954,8 @@ paths:
           description: The body is malformed, or the permission ID does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     delete:
       tags: [Permissions]
       summary: Delete a permission
@@ -970,6 +974,8 @@ paths:
           description: The `permission` query parameter does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/roles:
     get:
@@ -3739,15 +3745,18 @@ components:
       description: The credentials are missing, malformed or not accepted.
     RoleGrantRefused:
       description: |
-        The administrator behind the call may not make this change: nobody grants what they do not hold.
-        The text names the roles and permissions that are beyond them. Nothing is changed. A role can be
-        given or taken away from a user, created, changed or deleted only if it holds no permission the
-        administrator lacks (the permissions of their active roles in the tenant of their token), and a
-        user's own roles are not theirs to change. The roles added to a tenant's `defaultRoles` (which every new
-        registration is given) are held to the same rule; those already in it are not. The administrator is the
-        `actorId` and `actorTenantId` that edge adds to every call from the verified token (a call without a
-        valid actor is refused with `401` before this); a call whose `actorId` is its own client (a client
-        credentials token) is not checked, and is counted in `central_role_change_by_client_total`.
+        The caller may not make this change: nobody grants what they do not hold. The text names the roles and
+        permissions (or endpoints) that are beyond them. Nothing is changed. A role can be given or taken away
+        from a user, created, changed or deleted only if it holds no permission the caller lacks; a permission
+        can be created, changed or deleted only if the endpoints it opens, before and after, are endpoints the
+        caller can already call (those of the permissions it holds); a user's own roles are not theirs to change.
+        The roles added to a tenant's `defaultRoles` (which every new registration is given) are held to the same
+        rule; those already in it are not. What a user holds is the permissions of their active roles in the
+        tenant of their token; what a client holds is the permissions of its record. The caller is the
+        `actorId`, `actorTenantId` and `actorClientId` that edge adds to every call from the verified token (a
+        call without a valid actor is refused with `401` before this). A caller that holds `access:escalate` is
+        not held to this rule (a user still does not change their own roles). The same status answers a caller
+        whose tenant (a user's) or record (a client's) is unknown, since what it holds cannot then be known.
       content:
         text/plain:
           schema:
