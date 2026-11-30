@@ -3,7 +3,7 @@ package versola.users
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.CellId
-import versola.central.users.{FlipResult, MoveError, MovePhase, MoveReason, UserId, UserMove, UserMoveRepository}
+import versola.central.users.{CellDepartures, FlipResult, FormerCell, MoveError, MovePhase, MoveReason, UserId, UserMove, UserMoveRepository}
 import versola.util.postgres.BasicCodecs
 import zio.{Duration, Task, ZLayer}
 
@@ -20,10 +20,12 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   given DbCodec[MoveReason] =
     DbCodec.StringCodec.biMap(code => MoveReason.from(code).fold(message => throw IllegalStateException(message), identity), _.code)
   given DbCodec[UserMove] = DbCodec.derived
+  given DbCodec[FormerCell] = DbCodec.derived
 
   private case class Ends(fromCell: CellId, toCell: CellId) derives DbCodec
   private case class PhaseCount(phase: MovePhase, total: Long) derives DbCodec
   private case class CellCount(cell: CellId, total: Long) derives DbCodec
+  private case class DepartureRow(userId: UserId, leftAt: Instant) derives DbCodec
   private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
@@ -116,7 +118,30 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           else
             sql"""UPDATE user_moves SET phase = 'flipped', updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
                   WHERE user_id = $userId""".update.run()
+            // the user's audit history stays in the cell they left: the same transaction names that cell
+            sql"INSERT INTO user_former_cells (user_id, cell_id, left_at) VALUES ($userId, $from, $now)".update.run()
             FlipResult.Flipped
+
+  override def formerCells(userId: UserId, since: Instant, limit: Int): Task[Vector[FormerCell]] =
+    xa.connectMeasured("find-user-former-cells"):
+      sql"""SELECT cell_id, left_at FROM user_former_cells
+            WHERE user_id = $userId AND left_at >= $since ORDER BY left_at DESC, cell_id LIMIT $limit""".query[FormerCell].run()
+
+  override def departuresOf(cell: CellId, since: Instant, cap: Int): Task[Option[CellDepartures]] =
+    xa.connectMeasured("find-user-former-cell-departures"):
+      // newest first by the (cell_id, left_at) index, and no more than cap + 1 rows
+      val limit = cap + 1
+      val rows = sql"""SELECT user_id, left_at FROM user_former_cells
+                       WHERE cell_id = $cell AND left_at >= $since ORDER BY left_at DESC LIMIT $limit""".query[DepartureRow].run()
+      val counted = rows.take(cap)
+      counted.headOption.map(latest =>
+        CellDepartures(users = counted.map(_.userId).distinct.size.toLong, lastLeftAt = latest.leftAt, more = rows.size > cap),
+      )
+
+  override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
+    xa.connectMeasured("prune-user-former-cells"):
+      sql"""DELETE FROM user_former_cells WHERE ctid IN (
+              SELECT ctid FROM user_former_cells WHERE left_at < $before ORDER BY left_at LIMIT $limit)""".update.run()
 
   override def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]] =
     xa.connectMeasured("list-user-moves"):

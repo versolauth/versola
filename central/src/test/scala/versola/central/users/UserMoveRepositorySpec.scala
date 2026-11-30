@@ -339,6 +339,124 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           none == FlipResult.NotArrived,
         )
       },
+      test("the flip records the cell the user left, when, and a flip that does not happen records none") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- placed(env, u2, kz3)
+          _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.start(move(u3))
+          _ <- env.moves.flip(u1, later(10), later(10))
+          notInSource <- env.moves.flip(u2, later(11), later(11))
+          notArrived <- env.moves.flip(u3, later(12), later(12))
+          left <- env.moves.formerCells(u1, t0, 10)
+          leftBySecond <- env.moves.formerCells(u2, t0, 10)
+          leftByThird <- env.moves.formerCells(u3, t0, 10)
+        yield assertTrue(
+          notInSource == FlipResult.NotInSource,
+          notArrived == FlipResult.NotArrived,
+          left == Vector(FormerCell(kz1, later(10))),
+          leftBySecond.isEmpty,
+          leftByThird.isEmpty,
+        )
+      },
+      test("the former cells of a user are the departures at or after the instant asked, newest first, as many as asked") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(u1, later(10), later(10))
+          // the user goes back to the first cell and leaves it again: two departures of kz-1 and one of kz-2
+          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(10), later(10))
+          _ <- env.moves.start(move(u1, from = kz2, to = kz1, startedAt = later(20)))
+          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(20), later(20))
+          _ <- env.moves.arrived(u1, "digest-2", later(20), later(20), later(20))
+          _ <- env.moves.flip(u1, later(30), later(30))
+          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(30), later(30))
+          _ <- env.moves.start(move(u1, from = kz1, to = kz3, startedAt = later(40)))
+          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(40), later(40))
+          _ <- env.moves.arrived(u1, "digest-3", later(40), later(40), later(40))
+          _ <- env.moves.flip(u1, later(50), later(50))
+          all <- env.moves.formerCells(u1, t0, 10)
+          recent <- env.moves.formerCells(u1, later(30), 10)
+          bounded <- env.moves.formerCells(u1, t0, 2)
+          other <- env.moves.formerCells(u2, t0, 10)
+        yield assertTrue(
+          all == Vector(FormerCell(kz1, later(50)), FormerCell(kz2, later(30)), FormerCell(kz1, later(10))),
+          recent == Vector(FormerCell(kz1, later(50)), FormerCell(kz2, later(30))),
+          bounded == Vector(FormerCell(kz1, later(50)), FormerCell(kz2, later(30))),
+          other.isEmpty,
+        )
+      },
+      test("the departures of a cell are the users that left it since the instant, each once, with when the last one left, and no other cell's") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(u1, later(10), later(10))
+          _ <- placed(env, u2, kz1)
+          _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(u2, later(20), later(20))
+          // u1 goes back to kz-1 and leaves it again
+          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(20), later(20))
+          _ <- env.moves.start(move(u1, from = kz2, to = kz1, startedAt = later(30)))
+          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(30), later(30))
+          _ <- env.moves.arrived(u1, "digest-2", later(30), later(30), later(30))
+          _ <- env.moves.flip(u1, later(40), later(40))
+          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(40), later(40))
+          _ <- env.moves.start(move(u1, from = kz1, to = kz3, startedAt = later(50)))
+          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(50), later(50))
+          _ <- env.moves.arrived(u1, "digest-3", later(50), later(50), later(50))
+          _ <- env.moves.flip(u1, later(60), later(60))
+          cap = 100
+          all <- env.moves.departuresOf(kz1, t0, cap)
+          late <- env.moves.departuresOf(kz1, later(25), cap)
+          second <- env.moves.departuresOf(kz2, t0, cap)
+          none <- env.moves.departuresOf(kz1, later(100), cap)
+          nobody <- env.moves.departuresOf(kz3, t0, cap)
+        yield assertTrue(
+          // u1 left kz-1 twice and counts once; the departure at 10 is before the instant of `late` and the one of u2 too
+          all.contains(CellDepartures(users = 2, lastLeftAt = later(60), more = false)),
+          late.contains(CellDepartures(users = 1, lastLeftAt = later(60), more = false)),
+          second.contains(CellDepartures(users = 1, lastLeftAt = later(40), more = false)),
+          none.isEmpty,
+          nobody.isEmpty,
+        )
+      },
+      test("a read of the departures of a cell looks at no more than the cap, and says when there were more") {
+        val users = (1 to 5).toList.map(n => user(n))
+        for
+          _ <- ZIO.foreachDiscard(users.zipWithIndex): (id, n) =>
+            val at = later(10L + n)
+            placed(env, id, kz1) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(id, at, at)
+          within <- env.moves.departuresOf(kz1, t0, 5)
+          capped <- env.moves.departuresOf(kz1, t0, 3)
+          one <- env.moves.departuresOf(kz1, t0, 1)
+        yield assertTrue(
+          // exactly the cap is not more than the cap
+          within.contains(CellDepartures(users = 5, lastLeftAt = later(14), more = false)),
+          // the newest three are counted, and the answer says there were more
+          capped.contains(CellDepartures(users = 3, lastLeftAt = later(14), more = true)),
+          one.contains(CellDepartures(users = 1, lastLeftAt = later(14), more = true)),
+        )
+      },
+      test("pruning deletes the departures before the instant, the oldest first, as many as the limit, and keeps the rest") {
+        for
+          _ <- ZIO.foreachDiscard(List((u1, 10L), (u2, 20L), (u3, 30L))): (id, at) =>
+            placed(env, id, kz1) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(id, later(at), later(at))
+          first <- env.moves.pruneFormerCells(later(25), 1)
+          afterFirst <- env.moves.departuresOf(kz1, t0, 100)
+          second <- env.moves.pruneFormerCells(later(25), 5)
+          third <- env.moves.pruneFormerCells(later(25), 5)
+          kept <- env.moves.formerCells(u3, t0, 10)
+          gone <- env.moves.formerCells(u1, t0, 10)
+        yield assertTrue(
+          first == 1,
+          afterFirst.contains(CellDepartures(users = 2, lastLeftAt = later(30), more = false)),
+          second == 1,
+          third == 0,
+          kept == Vector(FormerCell(kz1, later(30))),
+          gone.isEmpty,
+        )
+      },
       test("only the unfinished moves that are due are claimed, oldest first, and each is leased") {
         for
           _ <- env.moves.start(move(u1, startedAt = t0))

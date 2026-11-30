@@ -526,6 +526,19 @@ export interface CellStatus extends Cell {
   /** The names of the settings (fingerprints) in which the cell differs from another cell of its partition that answered; empty or
    *  absent when it agrees with them or did not answer. */
   settingsDiffer?: string[];
+  /** What the cell still holds of the audit history of users that moved out of it: deleting the cell destroys it, so the console asks
+   *  first. Absent or null when no user left the cell inside the audit retention. */
+  auditHistory?: CellAuditHistory | null;
+}
+
+/** The audit log does not travel with a user: after a move it stays in the cell the user left, until the retention ends. */
+export interface CellAuditHistory {
+  /** How many users left the cell inside the retention (central looks at no more than 10 000 departures: with `more` there were more). */
+  users: number;
+  /** `users` is where central stopped reading, and there were more. */
+  more: boolean;
+  /** When the history of the last of them ends of itself. */
+  keptUntil: string;
 }
 
 export type CellRetirementState = 'running' | 'failed';

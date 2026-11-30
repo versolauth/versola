@@ -3185,6 +3185,12 @@ paths:
 
         `lost=true` is for a cell that is gone (nothing can be read from it): it is deleted at once. When there is an heir it is still recorded,
         so that carried tokens and sessions whose user went to the heir keep working; the rest end as with `force`.
+
+        The audit log stays in the cell a user left, and `GET /users/audit` reads it there for the audit retention. A cell that users moved out
+        of inside that time holds history that exists nowhere else, and deleting it destroys it before its time: the request is then refused with
+        `409 cell_holds_audit` (`users`, `more` when it is "at least", and `keptUntil`, the instant the history would have been kept until) unless it says `discardAudit=true`.
+        The same two numbers are `auditHistory` of the cell in `GET /configuration/topology`, so that a console can warn first. `lost=true` needs
+        no confirmation: nothing can be read from a cell that is gone. The audit row of a deletion that discarded history records how many users' ("at least" when `more`).
       operationId: deleteCell
       parameters:
         - name: cellId
@@ -3208,6 +3214,16 @@ paths:
             stand is taken down): it is deleted although the directory still places users in it, and nothing is handed over.
             Those users stay in the directory and cannot sign in until they are deleted. Not the way
             to retire a working cell. The cell still has to be `closed`.
+          schema:
+            type: boolean
+            default: false
+        - name: discardAudit
+          in: query
+          required: false
+          description: >-
+            `true` confirms that the audit history of the users that moved out of the cell is deleted with it (`auditHistory` of the cell in
+            `GET /configuration/topology`). Without it a cell that holds such history is not deleted: `409 cell_holds_audit`. Not implied by
+            `force`, and not needed with `lost=true` or when no user left the cell inside the audit retention.
           schema:
             type: boolean
             default: false
@@ -3252,7 +3268,8 @@ paths:
             of a cell that was deleted (for a registration), or, for the last cell of its partition, it still answers `moved` for refresh tokens or
             sessions of moved users (or did not answer in time) and `force` is not `true`. `lost=true` skips the directory, the moves
             and the tokens, not the state rule. Also `{"error": "cell_settings_differ", "settings": [...]}`: the heir is not configured as the cell is
-            (the names of the fingerprints, never their values).
+            (the names of the fingerprints, never their values); and `{"error": "cell_holds_audit", "users": 3, "more": false, "keptUntil": "..."}` (`CellHoldsAudit`):
+            users moved out of the cell inside the audit retention and the request does not say `discardAudit=true`.
         '503':
           description: '`{"error": "cell_unavailable"}`: the cell or the heir did not say what it is configured with.'
 
@@ -4278,8 +4295,18 @@ paths:
         first, and the list is in order across pages: the `nextCursor` of a page is the key of its last event, and the next page
         is what is strictly older, from both.
 
-        Auth may not answer (it is down, or an older release without the endpoint): the report is then central's rows alone, in
-        pages of their own, and `partial` is `["auth"]` on every page of it. A window or cursor auth refuses is `400`.
+        The audit log does not travel with a user that is moved between cells: what happened to them before a move is in the cell they left
+        until the retention ends. The report is read from the cell that holds the user and from every cell the user left inside the retention,
+        and is one list in order. A cell they left is asked for the part of the window up to the instant they left it (and five minutes, for
+        the difference of the clocks); `cells` names each cell read and the span it answers for. A user moved more often than five cells inside
+        the retention has the oldest cells left out (`olderCellsOmitted`). The summary of the first page is the sum of the cells': counts add up,
+        the first and last time widen, and the lists (the most used 50 addresses and user agents, the last 100 factors, 50 high-severity events)
+        are cut to the same bounds, so an address among the 50 of one cell and below them in the other has the count of the cell where it ranks.
+
+        A cell may not answer (it is down, an older release without the endpoint, an answer that cannot be read, or the cell was deleted): the
+        report goes on without it and says so in `cells` (`missing`), and the rest of the walk goes on without it too, on every page, rather than
+        with a hole in the middle. If it is the cell that holds the user, `partial` is `["auth"]` as well, and when nothing of auth is left the
+        report is central's rows, and those of the cells that answered. A window or cursor the cell that holds the user refuses is `400`.
 
         Asking is itself recorded (`admin.audit.queried`, with the user as target).
       operationId: getUserAuditReport
@@ -8413,6 +8440,8 @@ components:
               description: When the last of those tokens and sessions expires. Absent with `tokens`, or when there are none.
             retirement:
               $ref: '#/components/schemas/CellRetirement'
+            auditHistory:
+              $ref: '#/components/schemas/CellAuditHistory'
             drainBlocked:
               type: string
               enum: [no_open_cell, settings_differ, cell_unavailable]
@@ -8435,6 +8464,37 @@ components:
                 partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
                 compared.
           required: [users, moving, drainBlockedSettings, settingsDiffer]
+    CellAuditHistory:
+      type: object
+      description: >-
+        What a cell still holds of the audit history of users that moved out of it. The audit log does not travel with a user: what
+        happened to them in the cell before the move is in the cell's database until the audit retention ends, and only there. Deleting
+        the cell deletes it (`DELETE /configuration/cells` asks for `discardAudit=true`). Absent when no user left the cell inside the
+        retention.
+      properties:
+        users:
+          type: integer
+          format: int64
+          description: >-
+            How many users left the cell inside the audit retention (a user that left it twice counts once). A read looks at no more than
+            10 000 departures of the cell, newest first: with `more` this is "at least".
+        more:
+          type: boolean
+          description: There were more departures than a read looks at (10 000), so `users` is a lower bound.
+        keptUntil:
+          type: string
+          format: date-time
+          description: When the history of the last of them ends of itself (the last departure plus the retention).
+      required: [users, more, keptUntil]
+    CellHoldsAudit:
+      allOf:
+        - $ref: '#/components/schemas/CellAuditHistory'
+        - type: object
+          properties:
+            error:
+              type: string
+              enum: [cell_holds_audit]
+          required: [error]
     UserMovePhase:
       type: string
       enum: [leaving, exported, arrived, flipped, done, failed, abandoning]
@@ -9339,7 +9399,7 @@ components:
       required: [scope, userId]
     UserAuditReport:
       type: object
-      required: [userId, window, events, partial]
+      required: [userId, window, events, partial, cells, olderCellsOmitted]
       properties:
         userId: { $ref: '#/components/schemas/UserId' }
         window: { $ref: '#/components/schemas/AuditReportWindow' }
@@ -9349,7 +9409,8 @@ components:
             First page only. Auth's summary of the window as it answered it (`byKind`, `byClient`, `ips`, `userAgents`,
             `sessions`, `factors`, `high`, `countries`; the entries of `ips` and the events of `high` may carry a `country`; see auth's
             `GET /users/audit-summary?id=`), with `adminActions` added: what
-            administrators did to the user, newest first (at most 100). Without auth's part it holds `adminActions` alone.
+            administrators did to the user, newest first (at most 100). With several cells it is their sum (see above); `sessions` is a
+            pair of counts of events (sign-ins completed, sessions ended) and adds up exactly. Without auth's part it holds `adminActions` alone.
           additionalProperties: true
           properties:
             adminActions:
@@ -9369,8 +9430,58 @@ components:
             out. They are not paged: ask for a narrower window. The events are never cut: follow `nextCursor`.
         partial:
           type: array
-          description: "The services whose part is missing: `[\"auth\"]` when auth did not answer. Empty otherwise."
+          description: >-
+            The services whose part is missing: `["auth"]` when the cell that holds the user did not answer. A cell the user left that did
+            not answer is in `cells`. Empty otherwise.
           items: { type: string, enum: [auth] }
+        cells:
+          type: array
+          description: >-
+            The cells the report is read from, the one that holds the user first and then those they left, the latest departure first. The
+            same on every page of a walk, so that a part that went missing on the first page is named on the next.
+          items: { $ref: '#/components/schemas/AuditReportCell' }
+        olderCellsOmitted:
+          type: boolean
+          description: >-
+            The user left more cells inside the retention than a report reads (5). What happened before the oldest cell listed is not in
+            the report.
+    AuditReportCell:
+      type: object
+      required: [current, from, until, summaryMissing]
+      properties:
+        cell:
+          type: string
+          description: The id of the cell; absent for an installation with no cell (the `auth` central is configured with names none).
+        current:
+          type: boolean
+          description: The cell holds the user now.
+        leftAt:
+          type: string
+          format: date-time
+          description: When the user left the cell. Absent for the cell that holds the user.
+        from:
+          type: string
+          format: date-time
+          description: >-
+            The start of the span the cell answers for: the start of the window, or, for the cell that holds a user that moved, when they
+            arrived (the latest departure).
+        until:
+          type: string
+          format: date-time
+          description: >-
+            The end of that span: when the user left the cell (never past the end of the window), for the cell that holds the user the end of
+            the window.
+        missing:
+          type: string
+          enum: [unavailable, endpoint_missing, unreadable, cell_deleted]
+          description: >-
+            Why the events of the cell are not in the report, when they are not: it did not answer (`unavailable`: try again), it has no such
+            endpoint (`endpoint_missing`), its answer could not be read (`unreadable`), or it is not registered any more
+            (`cell_deleted`: its history is gone for good). Absent when its events are in the report.
+        summaryMissing:
+          type: boolean
+          description: >-
+            The cell's events are in the report and its summary is not (first page only): `summary` is of the other cells.
     AuditReportWindow:
       type: object
       required: [from, to, retentionFrom]
@@ -9380,7 +9491,9 @@ components:
         retentionFrom:
           type: string
           format: date-time
-          description: How far back the log reaches at all; nothing older is held.
+          description: >-
+            How far back the log reaches at all; nothing older is held. With several cells, the latest of the starts the cells that answered
+            reach back to: the history is complete from there.
     AuditAdminAction:
       type: object
       required: [at, kind, changed]

@@ -1,10 +1,12 @@
 package versola.central.users
 
-import versola.central.audit.CentralAudit
+import versola.central.audit.{AuditSources, CentralAudit}
 import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
+
+import java.time.Instant
 
 /** Background service that carries each move of a user between cells through its phases (versolauth/versola#1051, the driver of
   * #547 addendum 3.3). A move an instance has claimed is driven through its consecutive phases in the same pass, until a step fails, it has to
@@ -130,7 +132,10 @@ object UserMoveProcessor:
   ) extends UserMoveProcessor:
 
     override def start(): URIO[Scope, Unit] =
-      tick.repeat(Schedule.spaced(settings.pollInterval)).unit.forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
+      // one fiber for both loops: stopping it stops both
+      ZIO.collectAllParDiscard(
+        List(tick.repeat(Schedule.spaced(settings.pollInterval)), pruneFormerCells.repeat(Schedule.spaced(settings.formerCellsEvery))),
+      ).forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
 
     override def stop(): UIO[Unit] =
       fiberRef.get.flatMap(fiber => ZIO.foreachDiscard(fiber)(_.interrupt))
@@ -150,6 +155,19 @@ object UserMoveProcessor:
           )
           .withParallelism(settings.batchSize)
       yield due.nonEmpty).catchAllCause(cause => ZIO.logErrorCause("user_moves poll failed", cause).as(false))
+
+    /** Deletes the records of the cells users left once the departure is older than the audit retention: past it the user's audit history is
+      * gone from that cell, and the record has nothing left to point at. In batches, so no statement is long; a pass takes at most
+      * [[UserMoveSettings.MaxPruneBatches]] of them, and the table holds the departures of the last retention plus what one pass of that many
+      * batches has not yet reached. A failure is logged and the next pass tries again. */
+    private[users] def pruneFormerCells: UIO[Unit] =
+      def batches(before: Instant, left: Int): Task[Unit] =
+        if left == 0 then ZIO.unit
+        else
+          repo.pruneFormerCells(before, settings.formerCellsBatch).flatMap: deleted =>
+            if deleted >= settings.formerCellsBatch then batches(before, left - 1) else ZIO.unit
+      Clock.instant.flatMap(now => batches(now.minus(AuditSources.Retention), UserMoveSettings.MaxPruneBatches)).catchAllCause: cause =>
+        ZIO.logWarningCause("the records of the cells users left could not be pruned", cause)
 
     /** `central_user_moves{phase}`: how many moves are at each unfinished phase. A move that stays `flipped` is the alert. */
     private def report: UIO[Unit] =

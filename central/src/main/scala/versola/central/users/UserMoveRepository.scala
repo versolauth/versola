@@ -58,8 +58,21 @@ trait UserMoveRepository:
   def abandoned(userId: UserId, now: Instant): Task[Boolean]
 
   /** The flip, in one transaction: the directory row of the user is given to `move.toCell` only if it still names `move.fromCell`,
-    * and the move goes from `Arrived` to `Flipped` with it. Either both change or neither does. */
+    * and the move goes from `Arrived` to `Flipped` with it, and the cell the user left is recorded as left at `now` (see
+    * [[formerCells]]). Either all of it changes or none of it does. */
   def flip(userId: UserId, now: Instant, notBefore: Instant): Task[FlipResult]
+
+  /** The cells `userId` left at or after `since`, newest departure first, at most `limit` rows (one per departure: a user that left the
+    * same cell twice has two). What a move leaves in the source cell is the user's audit history, which stays there. */
+  def formerCells(userId: UserId, since: Instant, limit: Int): Task[Vector[FormerCell]]
+
+  /** The users that left `cell` at or after `since`: the departures are read newest first and at most `cap` + 1 of them, so the cost is bounded
+    * whatever a drain left behind. The number of distinct users among the first `cap` (a user that left twice counts once), the latest `left_at`,
+    * and whether more departures than `cap` were there (the number is then "at least"). `None` when nobody left the cell. */
+  def departuresOf(cell: CellId, since: Instant, cap: Int): Task[Option[CellDepartures]]
+
+  /** Deletes at most `limit` records of departures made before `before`, the oldest first. @return how many were deleted */
+  def pruneFormerCells(before: Instant, limit: Int): Task[Int]
 
   /** The moves, newest first, of `cell` (moves from it and moves to it) and of `phase`, the ones that are not asked for left
     * unfiltered. */
@@ -116,3 +129,13 @@ enum FlipResult:
 
   /** The move is not at `Arrived` any more (another instance flipped it, or it was abandoned): nothing changed. */
   case NotArrived
+
+/** A cell a user left, and when: the flip of the move that took them out of it. */
+case class FormerCell(cell: CellId, leftAt: Instant)
+
+/** What is left in a cell by the users that moved out of it: the number of users (at least that many when `more`), and when the last one left. */
+case class CellDepartures(users: Long, lastLeftAt: Instant, more: Boolean)
+
+object UserMoveRepository:
+  /** The most departures of one cell a read looks at: past it the number of users is "at least". */
+  val DepartureCap = 10000

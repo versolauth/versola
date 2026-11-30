@@ -520,4 +520,46 @@ object CellAuthClientSpec extends UnitSpecBase:
         env.configured.departuresSummary.calls.isEmpty,
       )
     },
+    test("the audit of a user is read from a cell the user left by the cell's name, never by the directory, and from no other auth") {
+      val env = Env()
+      val query = versola.central.audit.UserAuditEventsQuery(from = None, to = Some(Instant.parse("2026-11-03T08:35:00Z")), cursor = None, limit = 10)
+      val page = versola.central.audit.UserAuditEventsResponse(events = Nil, nextCursor = None, retentionFrom = Instant.parse("2026-10-28T00:00:00Z"))
+      for
+        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.ofCells(kz1).getUserAuditEvents.succeedsWith(page)
+        _ <- env.ofCells(kz1).getUserAuditSummary.succeedsWith(Json.Obj())
+        _ <- env.client.getUserAuditEventsOf(CellId("kz-1"), userId, query)
+        _ <- env.client.getUserAuditSummaryOf(CellId("kz-1"), userId, None, query.to)
+      yield assertTrue(
+        env.ofCells(kz1).getUserAuditEvents.calls == List((userId, query)),
+        env.ofCells(kz1).getUserAuditSummary.calls == List((userId, None, query.to)),
+        env.ofCells(kz2).getUserAuditEvents.calls.isEmpty,
+        env.configured.getUserAuditEvents.calls.isEmpty,
+        // the directory is not read: the cell was named
+        env.users.find.calls.isEmpty,
+      )
+    },
+    test("the audit of a cell that is not registered is not answered by the configured auth, which is another database: the call fails") {
+      val env = Env()
+      val query = versola.central.audit.UserAuditEventsQuery(from = None, to = None, cursor = None, limit = 10)
+      for
+        _ <- env.topology.getCells.succeedsWith(cells)
+        events <- env.client.getUserAuditEventsOf(CellId("kz-9"), userId, query).either
+        summary <- env.client.getUserAuditSummaryOf(CellId("kz-9"), userId, None, None).either
+      yield assertTrue(
+        events == Left(AuthClient.CellNotRegistered(CellId("kz-9"))),
+        summary == Left(AuthClient.CellNotRegistered(CellId("kz-9"))),
+        env.configured.getUserAuditEvents.calls.isEmpty,
+      )
+    },
+    test("the audit of the cell the configured auth is, while it is not registered, is the configured auth's") {
+      val env = Env()
+      val query = versola.central.audit.UserAuditEventsQuery(from = None, to = None, cursor = None, limit = 10)
+      val page = versola.central.audit.UserAuditEventsResponse(events = Nil, nextCursor = None, retentionFrom = Instant.parse("2026-10-28T00:00:00Z"))
+      for
+        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.configured.getUserAuditEvents.succeedsWith(page)
+        read <- env.client.getUserAuditEventsOf(CellId("local-1"), userId, query)
+      yield assertTrue(read == page, env.configured.getUserAuditEvents.calls == List((userId, query)))
+    },
   )

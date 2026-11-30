@@ -18,6 +18,8 @@ import zio.{Duration, ZLayer}
   * @param parkedFor the wait between two attempts of a step after the flip that the cell refuses for good (the target has no arrival
   *   to keep) once `maxAttempts` of them are spent: long, so that it is not hammered, and not never, so that a repaired cell completes it; also the wait of a retirement of a cell
   *   that failed `maxAttempts` batches in a row
+  * @param formerCellsEvery how often the records of the cells users left are pruned (they are kept for the audit retention, see [[versola.central.audit.AuditSources.Retention]])
+  * @param formerCellsBatch how many such records one delete removes; a pass repeats it while a batch is full, at most [[UserMoveSettings.MaxPruneBatches]] times
   * @param tombstoneBatch how many tombstones one batch of a retirement copies to the heir (1 to 1000: a cell refuses a batch of more, and the retirement then fails as `export_failed`)
   */
 case class UserMoveSettings(
@@ -31,7 +33,13 @@ case class UserMoveSettings(
     maxBackoff: Duration = Duration.fromSeconds(300),
     parkedFor: Duration = Duration.fromSeconds(21600),
     tombstoneBatch: Int = 500,
+    formerCellsEvery: Duration = Duration.fromSeconds(600),
+    formerCellsBatch: Int = 500,
 )
 
 object UserMoveSettings:
+  /** The batches one pruning pass of the records of former cells deletes at most, so that a long backlog is worked off over several passes
+    * and a pass never holds the instance. */
+  val MaxPruneBatches = 20
+
   val live: ZLayer[CentralConfig, Nothing, UserMoveSettings] = ZLayer.fromFunction((config: CentralConfig) => config.userMoves)

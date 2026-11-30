@@ -1531,7 +1531,7 @@ export async function fetchTopology(): Promise<Topology> {
   return {
     partitions: sortById(response.partitions),
     regions: sortById(response.regions),
-    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0 }))),
+    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null }))),
     retiredCells: response.retiredCells ?? [],
   };
 }
@@ -1577,9 +1577,15 @@ export async function updateCell(cell: Cell): Promise<void> {
  *  instead (`202`), the cell stays closed until it is done, and its id and heir are answered. */
 export async function deleteCell(
   cellId: string,
-  options: { lost?: boolean; force?: boolean; heir?: string } = {},
+  options: { lost?: boolean; force?: boolean; heir?: string; discardAudit?: boolean } = {},
 ): Promise<{ retirementId: string; heir: string } | null> {
-  const query = { cellId, ...(options.lost ? { lost: 'true' } : {}), ...(options.force ? { force: 'true' } : {}), ...(options.heir ? { heir: options.heir } : {}) };
+  const query = {
+    cellId,
+    ...(options.lost ? { lost: 'true' } : {}),
+    ...(options.force ? { force: 'true' } : {}),
+    ...(options.heir ? { heir: options.heir } : {}),
+    ...(options.discardAudit ? { discardAudit: 'true' } : {}),
+  };
   // `204` has no body; `202` has the retirement's.
   const answer = await request<{ retirementId: string; heir: string } | undefined>('/configuration/cells', { method: 'DELETE', query });
   return answer?.retirementId ? answer : null;

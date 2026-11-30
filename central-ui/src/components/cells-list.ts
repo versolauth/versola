@@ -5,6 +5,7 @@ import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formS
 import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region } from '../types';
 import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
+import { auditHistoryWarning, auditRefusalText, auditUsersText, holdsAuditHistory } from '../utils/cell-audit';
 import { formatDateTime, localZone } from '../utils/date-format';
 import { copyToClipboard } from '../utils/helpers';
 import { EMPTY_RECORD_ROUTE, dispatchRecordRoute, type RecordRoute } from '../utils/record-route';
@@ -114,6 +115,8 @@ export class VersolaCellsList extends LitElement {
   @state() private deleteFor: CellStatus | null = null;
   @state() private deleteHeir = '';
   @state() private deleteForce = false;
+  /** The operator confirmed that the audit history of the users that moved out of the cell is deleted with it. */
+  @state() private deleteAudit = false;
   @state() private deleteError = '';
   @state() private isDeleting = false;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -617,19 +620,27 @@ export class VersolaCellsList extends LitElement {
       this.deleteFor = cell;
       this.deleteHeir = '';
       this.deleteForce = false;
+      this.deleteAudit = false;
       this.deleteError = '';
       this.isDeleting = false;
       return;
     }
+    const audit = this.auditWarning(cell);
     const confirmed = await confirmDestructiveAction({
       title: 'Delete cell',
       messagePrefix: 'Delete cell ',
       messageSubject: cell.id,
-      messageSuffix: '? Its ID is in every value it issued, so it should never be registered again for another cell.',
+      messageSuffix: `? Its ID is in every value it issued, so it should never be registered again for another cell.${audit ? ` ${audit.text}` : ''}`,
       confirmLabel: 'Delete',
+      acknowledgement: audit?.acknowledgement,
     });
     if (!confirmed) return;
-    await this.deleteWith(cell, {});
+    await this.deleteWith(cell, audit ? { discardAudit: true } : {});
+  }
+
+  /** What deleting the cell destroys of the audit history of users that moved out of it, when it holds some. */
+  private auditWarning(cell: CellStatus) {
+    return cell.auditHistory && holdsAuditHistory(cell) ? auditHistoryWarning(cell.auditHistory, at => formatDateTime(at, localZone())) : null;
   }
 
   private closeDelete() {
@@ -643,7 +654,8 @@ export class VersolaCellsList extends LitElement {
     this.isDeleting = true;
     this.deleteError = '';
     try {
-      const retirement = await deleteCell(cell.id, this.deleteForce ? { force: true } : { heir: this.deleteHeir || undefined });
+      const confirmedAudit = this.deleteAudit && holdsAuditHistory(cell);
+      const retirement = await deleteCell(cell.id, { ...(this.deleteForce ? { force: true } : { heir: this.deleteHeir || undefined }), ...(confirmedAudit ? { discardAudit: true } : {}) });
       this.deleteFor = null;
       if (retirement === null) {
         this.cells = this.cells.filter(candidate => candidate.id !== cell.id);
@@ -654,7 +666,7 @@ export class VersolaCellsList extends LitElement {
       }
     } catch (error) {
       const details = (error as ApiError).details;
-      this.deleteError = rebalanceRefusalText(details) ?? retirementRefusalText(details) ?? deleteRefusal(error).message;
+      this.deleteError = rebalanceRefusalText(details) ?? retirementRefusalText(details) ?? auditRefusalText(details, at => formatDateTime(at, localZone())) ?? deleteRefusal(error).message;
     } finally {
       this.isDeleting = false;
     }
@@ -687,7 +699,7 @@ export class VersolaCellsList extends LitElement {
     await this.deleteWith(cell, { lost: true });
   }
 
-  private async deleteWith(cell: CellStatus, options: { lost?: boolean; force?: boolean }) {
+  private async deleteWith(cell: CellStatus, options: { lost?: boolean; force?: boolean; discardAudit?: boolean }) {
     this.actionError = '';
     try {
       await deleteCell(cell.id, options);
@@ -708,7 +720,7 @@ export class VersolaCellsList extends LitElement {
         if (forced) await this.deleteWith(cell, { ...options, force: true });
         return;
       }
-      this.actionError = refusal.message;
+      this.actionError = auditRefusalText((error as ApiError).details, at => formatDateTime(at, localZone())) ?? refusal.message;
     }
   }
 
@@ -904,6 +916,10 @@ export class VersolaCellsList extends LitElement {
         ${this.row('Moves in progress', html`${cell.moving}`)}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
         ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}
+        ${cell.auditHistory && holdsAuditHistory(cell)
+          ? this.row('Audit history of moved-out users', html`${auditUsersText(cell.auditHistory.users, cell.auditHistory.more)}<span class="muted"> · kept until ${formatDateTime(cell.auditHistory.keptUntil, localZone())}</span>
+            <div class="hint">What happened to these users in this cell before they moved out stays in its database, and their Activity tab reads it from here. Deleting the cell deletes it.</div>`)
+          : ''}
         ${this.canManage && !draining ? html`<versola-record-row .value=${html`<div class="progress-actions">
           <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Move users out of ${cell.id}`} ?disabled=${block !== ''} title=${block}
             @click=${() => this.openRebalance(cell)}>Move users out…</button></div>
@@ -944,6 +960,7 @@ export class VersolaCellsList extends LitElement {
     const cell = this.deleteFor;
     if (!cell) return '';
     const heirs = heirCandidates(cell, this.cells, this.regions);
+    const audit = this.auditWarning(cell);
     return html`
       <dialog class="modal" aria-labelledby="delete-title" @close=${() => this.closeDelete()}>
         <form @submit=${this.submitDelete} novalidate>
@@ -965,10 +982,18 @@ export class VersolaCellsList extends LitElement {
               Delete without handing over</label>
             <div class="hint" id="delete-force-hint">The cell is deleted now and nothing is handed to an heir: the refresh tokens and browser sessions of moved-out users become invalid, and the apps and browsers that hold them have to sign in again.</div>
           </div>
+          ${audit ? html`
+            <div class="banner warn" role="note"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${audit.title}</div><div>${audit.text}</div></div></div>
+            <div class="form-group">
+              <label class="check-row" for="delete-audit">
+                <input id="delete-audit" type="checkbox" .checked=${this.deleteAudit}
+                  @change=${(e: Event) => { this.deleteAudit = (e.target as HTMLInputElement).checked; }} />
+                ${audit.acknowledgement}</label>
+            </div>` : ''}
           ${this.deleteError ? html`<div class="editor-error" role="alert">${this.deleteError}</div>` : ''}
           <div class="modal-actions">
             <button type="button" class="btn btn-secondary" @click=${() => this.closeDelete()}>Cancel</button>
-            <button type="submit" class="btn ${this.deleteForce ? 'btn-danger' : 'btn-primary'}" ?disabled=${this.isDeleting}>${this.isDeleting ? 'Deleting…' : this.deleteForce ? 'Delete without handing over' : 'Delete and hand over'}</button>
+            <button type="submit" class="btn ${this.deleteForce ? 'btn-danger' : 'btn-primary'}" ?disabled=${this.isDeleting || (Boolean(audit) && !this.deleteAudit)}>${this.isDeleting ? 'Deleting…' : this.deleteForce ? 'Delete without handing over' : 'Delete and hand over'}</button>
           </div>
         </form>
       </dialog>`;

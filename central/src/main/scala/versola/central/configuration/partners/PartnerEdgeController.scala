@@ -509,7 +509,9 @@ object PartnerEdgeController extends Controller:
           limit = AuditPageSize,
         ))
         next =
-          Option.when(events.size == AuditPageSize)(events.last).map(last => AuditCursor.encode(AuditCursor(last.at, last.id, centralOnly = true)))
+          Option.when(events.size == AuditPageSize)(events.last).map(last =>
+            AuditCursor.encode(AuditCursor(at = last.at, id = last.id, current = None, former = Nil)),
+          )
       yield Response.json(PartnerAuditResponse(events.map(forPartner), next).toJson)
     }
 

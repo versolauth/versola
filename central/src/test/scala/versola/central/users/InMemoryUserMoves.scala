@@ -111,7 +111,34 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
         case Some(m) if !s.directory.get(userId).flatten.contains(m.fromCell) => (FlipResult.NotInSource, s)
         case Some(m) =>
           val flipped = m.copy(phase = MovePhase.Flipped, updatedAt = now, attempts = 0, error = None, notBefore = notBefore)
-          (FlipResult.Flipped, put(s, flipped).copy(directory = s.directory.updated(userId, Some(m.toCell))))
+          (
+            FlipResult.Flipped,
+            put(s, flipped).copy(
+              directory = s.directory.updated(userId, Some(m.toCell)),
+              former = s.former :+ ((userId, m.fromCell, now)),
+            ),
+          )
+
+  override def formerCells(userId: UserId, since: Instant, limit: Int): Task[Vector[FormerCell]] =
+    state.get.map(
+      _.former.filter((user, _, at) => user == userId && !at.isBefore(since))
+        .sortBy((_, cell, at) => (at, cell))(using Ordering[(Instant, String)].reverse)
+        .take(limit).map((_, cell, at) => FormerCell(cell = cell, leftAt = at)),
+    )
+
+  override def departuresOf(cell: CellId, since: Instant, cap: Int): Task[Option[CellDepartures]] =
+    state.get.map: s =>
+      val rows =
+        s.former.filter((_, from, at) => from == cell && !at.isBefore(since)).sortBy((_, _, at) => at)(using Ordering[Instant].reverse).take(cap + 1)
+      val counted = rows.take(cap)
+      counted.headOption.map((_, _, latest) =>
+        CellDepartures(users = counted.map((user, _, _) => user).distinct.size.toLong, lastLeftAt = latest, more = rows.size > cap),
+      )
+
+  override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
+    write: s =>
+      val doomed = s.former.filter((_, _, at) => at.isBefore(before)).sortBy((_, _, at) => at).take(limit)
+      (doomed.size, s.copy(former = s.former.diff(doomed)))
 
   override def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]] =
     state.get.map(
@@ -165,6 +192,7 @@ object InMemoryUserMoves:
       directory: Map[UserId, Option[CellId]],
       written: Map[UserId, Instant],
       pending: Set[UserId],
+      former: Vector[(UserId, CellId, Instant)],
   )
   private case class Crash(at: Int, applied: Boolean)
   private case class Faults(writes: Int, crash: Option[Crash], dead: Boolean)
@@ -177,6 +205,6 @@ object InMemoryUserMoves:
 
   def make: UIO[InMemoryUserMoves] =
     for
-      state <- Ref.make(State(Map.empty, Map.empty, Map.empty, Set.empty))
+      state <- Ref.make(State(Map.empty, Map.empty, Map.empty, Set.empty, Vector.empty))
       faults <- Ref.make(Faults(writes = 0, crash = None, dead = false))
     yield InMemoryUserMoves(state, faults)

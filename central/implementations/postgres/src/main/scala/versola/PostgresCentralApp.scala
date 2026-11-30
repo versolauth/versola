@@ -19,7 +19,7 @@ import versola.central.antifraud.{
   AntifraudStatusController,
   AntifraudStatusService,
 }
-import versola.central.audit.{AuditHook, AuditReportService, CentralAudit, CentralAuditRepository, CentralAuditTenants}
+import versola.central.audit.{AuditHook, AuditReportService, AuditSources, CentralAudit, CentralAuditRepository, CentralAuditTenants}
 import versola.central.configuration.challenges.{
   ChallengeSettingsRepository,
   ChallengeSettingsService,
@@ -232,6 +232,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuditEvents &
       AuditTenants &
       AuditReportService &
+      AuditSources &
       UserOutboxProcessor &
       UserMoveProcessor &
       CellDrain &
@@ -437,6 +438,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       CacheSyncService.live >++>
       PartnerClientService.live >++>
       PartnerService.live >++>
+      AuditSources.live >++>
       AuditReportService.live >++>
       DirectoryKey.live >++>
       UserService.live >++>

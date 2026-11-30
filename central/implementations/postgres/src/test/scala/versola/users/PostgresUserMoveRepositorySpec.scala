@@ -2,13 +2,15 @@ package versola.users
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
-import versola.central.users.{UserId, UserMoveRepositorySpec}
+import versola.central.configuration.topology.CellId
+import versola.central.users.{MovePhase, OutboxEvent, UserDirectoryRecord, UserId, UserMoveRepositorySpec}
 import versola.util.SecureRandom
 import versola.util.postgres.PostgresSpec
 import zio.*
 import zio.test.*
 
 import java.time.Instant
+import java.util.UUID
 
 object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec:
 
@@ -29,12 +31,54 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
   override def beforeEach(env: UserMoveRepositorySpec.Env) =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
       xa.connect(
-        sql"TRUNCATE TABLE user_moves, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
+        sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
       )
     }.unit
 
   override def implementationCases(env: UserMoveRepositorySpec.Env) =
     List(
+      test("the record of the cell the user left is written in the transaction of the flip: when it cannot be written, the flip does not happen") {
+        val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.users.create(
+            user = UserDirectoryRecord(user, Some(CellId("kz-1"))),
+            identifiers = Nil,
+            event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+            eventId = UUID.randomUUID(),
+          )
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
+                  VALUES ($user, 'kz-1', 'kz-2', 'arrived', now(), now(), 0, NULL, 'admin', now(), gen_random_uuid())""".update.run()
+          // a table that refuses every row, as one that is full or locked would
+          _ <- xa.connect(sql"ALTER TABLE user_former_cells ADD CONSTRAINT refuse_every_row CHECK (false)".update.run())
+          flip <- env.moves.flip(user, Instant.now(), Instant.now()).either
+          _ <- xa.connect(sql"ALTER TABLE user_former_cells DROP CONSTRAINT refuse_every_row".update.run())
+          directory <- env.users.find(user)
+          found <- env.moves.find(user)
+        yield assertTrue(
+          flip.isLeft,
+          directory.contains(UserDirectoryRecord(user, Some(CellId("kz-1")))),
+          found.map(_.phase).contains(MovePhase.Arrived),
+        )
+      },
+      test(
+        "the read of the departures of a cell is the newest rows of the (cell_id, left_at) index, at most cap + 1 of them, with no sort of the table",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // a drain left a row per moved user: twenty thousand, in a few cells
+          _ <- xa.connect:
+            sql"""INSERT INTO user_former_cells (user_id, cell_id, left_at)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-' || (n % 3), now() - (n || ' seconds')::interval
+                  FROM generate_series(1, 20000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_former_cells".update.run())
+          lines <- xa.connect:
+            sql"""EXPLAIN SELECT user_id, left_at FROM user_former_cells
+                  WHERE cell_id = 'kz-1' AND left_at >= now() - interval '7 days' ORDER BY left_at DESC LIMIT 10001""".query[String].run()
+          text = lines.mkString("\n")
+        yield assertTrue(text.contains("user_former_cells_cell_idx"), !text.contains("Sort"), !text.contains("Seq Scan on user_former_cells"))
+      },
       test("the queue query of the processor reads the first rows of the partial index of the unfinished moves, with no sort") {
         for
           xa <- ZIO.service[TransactorZIO]

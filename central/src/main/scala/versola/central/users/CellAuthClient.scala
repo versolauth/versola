@@ -189,6 +189,21 @@ final class CellAuthClient(
   override def getUserAuditSummary(userId: UserId, from: Option[Instant], to: Option[Instant]): IO[AuthAuditError | Throwable, Json.Obj] =
     of(userId).flatMap(_.getUserAuditSummary(userId, from, to))
 
+  override def getUserAuditEventsOf(
+      cell: CellId,
+      userId: UserId,
+      query: UserAuditEventsQuery,
+  ): IO[AuthAuditError | Throwable, UserAuditEventsResponse] =
+    ofCell(cell).flatMap(_.getUserAuditEvents(userId, query))
+
+  override def getUserAuditSummaryOf(
+      cell: CellId,
+      userId: UserId,
+      from: Option[Instant],
+      to: Option[Instant],
+  ): IO[AuthAuditError | Throwable, Json.Obj] =
+    ofCell(cell).flatMap(_.getUserAuditSummary(userId, from, to))
+
   override def checkAntifraudListEntry(entry: ListEntryCheck): IO[AntifraudListError | Throwable, CheckedListEntry] =
     configured.checkAntifraudListEntry(entry)
 

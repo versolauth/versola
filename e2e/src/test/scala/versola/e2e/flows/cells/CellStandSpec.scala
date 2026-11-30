@@ -364,6 +364,29 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     central.get("/configuration/topology").flatMap(_.items("cells")).flatMap: cells =>
       ZIO.fromOption(cells.find(_.str("id").contains(id))).orElseFail(RuntimeException(s"the topology has no cell $id"))
 
+  /** The audit report of a user, as central serves it (`GET /users/audit`): the first page, which holds all the events of a few sign-ins. */
+  private def auditOf(central: CentralApi, userId: java.util.UUID): Task[Json.Obj] =
+    central.get("/users/audit", "id" -> userId.toString, "limit" -> "200").flatMap: result =>
+      ZIO.fail(RuntimeException(s"central did not serve the audit report: ${result.status} ${result.body}")).unless(result.status == Status.Ok) *>
+        result.obj
+
+  /** The report once `ready` holds of it: a cell writes its audit events in the background, so the newest are in the report a moment after the call that made them. */
+  private def auditWhen(central: CentralApi, userId: java.util.UUID, what: String)(ready: Json.Obj => Boolean): Task[Json.Obj] =
+    auditOf(central, userId).repeat(Schedule.recurUntil[Json.Obj](ready) && Schedule.spaced(500.millis) && Schedule.recurs(40)).map(_._1).flatMap:
+      report =>
+        ZIO.fail(RuntimeException(s"the report never held $what: ${report.toJson}")).unless(ready(report)).as(report)
+
+  /** The cell of a report by its id. */
+  private def reportedCell(report: Json.Obj, id: String): Option[Json.Obj] = report.objs("cells").find(_.str("cell").contains(id))
+
+  /** The instants of a report's events of `kind`, newest first as the report has them. */
+  private def instantsOf(report: Json.Obj, kind: String): List[java.time.Instant] =
+    report.objs("events").filter(_.str("kind").contains(kind)).flatMap(_.str("at")).map(java.time.Instant.parse(_)).toList
+
+  private def newestFirst(report: Json.Obj): Boolean =
+    val all = report.objs("events").flatMap(_.str("at")).map(java.time.Instant.parse(_)).toList
+    all == all.sorted.reverse
+
   private def number(of: Json.Obj, name: String): Option[Long] =
     of.get(name).flatMap(_.asNumber).map(_.value.longValue)
 
@@ -1342,7 +1365,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           _ <- moved(central, two.userId.toString, s.second.id)
           _ <- d.closed
           answering <- cellOfTopology(central, id)
-          deleting <- central.delete("/configuration/cells", "cellId" -> id)
+          // Two users left the cell inside the audit retention: their history is in its database, which the deletion destroys, and says so.
+          deleting <- central.delete("/configuration/cells", "cellId" -> id, "discardAudit" -> "true")
           deletingBody <- deleting.obj
           // The retirement is carried out in the background: awaited, within a bound, until the cell is gone and the heir is recorded.
           topology <- central.get("/configuration/topology").flatMap(_.obj)
@@ -1469,6 +1493,121 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       yield assertTrue(before.status == Status.Ok).label(s"the session works before the move: ${before.status}") &&
         assertTrue(record.str("cell").contains(s.second.id)).label(s"the directory names cell 2: ${record.toJson}") &&
         assertTrue(profile.status == Status.Ok).label(s"the edge got userinfo from the user's new cell: ${profile.status} ${profile.body}")
+    },
+    // versolauth/versola#557: the audit log stays in the cell a user left, and the report reads it from there.
+    test("the audit of a user that was moved holds the events of the cell they left and of the one that holds them, in order, and names both cells") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        user <- loginUserOfSecond(s)
+        _ <- signInAt(s.second, s.loginClient, user)
+        record <- moved(central, user.userId.toString, s.first.id)
+        _ <- signInAt(s.first, s.loginClient, user)
+        report <- auditWhen(central, user.userId, "a sign-in of each cell")(r =>
+          reportedCell(r, s.second.id).flatMap(_.str("leftAt")).map(java.time.Instant.parse(_)).exists(left =>
+            instantsOf(r, "login.completed").exists(!_.isBefore(left)),
+          ),
+        )
+        former = reportedCell(report, s.second.id)
+        current = reportedCell(report, s.first.id)
+        leftAt = former.flatMap(_.str("leftAt")).map(java.time.Instant.parse(_))
+        logins = instantsOf(report, "login.completed")
+      yield assertTrue(record.str("cell").contains(s.first.id)).label(s"the user moved to cell 1: ${record.toJson}") &&
+        assertTrue(
+          current.exists(_.bool("current").contains(true)),
+          former.exists(_.bool("current").contains(false)),
+          leftAt.isDefined,
+          former.exists(_.get("missing").forall(_ == Json.Null)),
+          current.exists(_.get("missing").forall(_ == Json.Null)),
+          report.get("partial").contains(Json.Arr()),
+        ).label(s"the report names both cells, the one that holds the user and the one they left: ${report.objs("cells").map(_.toJson)}") &&
+        // events before the instant the user left cell 2 exist in cell 2's database alone: the user was never in cell 1 until then
+        assertTrue(
+          leftAt.exists(left => logins.exists(_.isBefore(left))),
+          leftAt.exists(left => logins.exists(!_.isBefore(left))),
+          newestFirst(report),
+        ).label(s"the events of both cells are in the report, newest first: $logins left ${leftAt}")
+    },
+    test("with the cell a user left not answering, the report is served with that part named missing, and complete again when the cell is back") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        user <- loginUserOfSecond(s)
+        _ <- signInAt(s.second, s.loginClient, user)
+        _ <- moved(central, user.userId.toString, s.first.id)
+        _ <- signInAt(s.first, s.loginClient, user)
+        whole <- auditWhen(central, user.userId, "a sign-in of each cell")(r =>
+          reportedCell(r, s.second.id).flatMap(_.str("leftAt")).map(java.time.Instant.parse(_)).exists(left =>
+            instantsOf(r, "login.completed").exists(!_.isBefore(left)),
+          ),
+        )
+        // cell 2 is the one the user left and the one this stand can stop; it is started again whatever happens
+        without <- (s.stopSecond *> auditOf(central, user.userId)).ensuring(s.startSecond.orDie)
+        again <- auditOf(central, user.userId)
+        missingBefore = reportedCell(without, s.second.id).flatMap(_.str("missing"))
+        loginsOf = (report: Json.Obj) => instantsOf(report, "login.completed").size
+      yield assertTrue(
+        missingBefore.contains("unavailable"),
+        reportedCell(without, s.first.id).exists(_.get("missing").forall(_ == Json.Null)),
+        // the part that is missing is not the cell that holds the user: `partial` keeps saying that one
+        without.get("partial").contains(Json.Arr()),
+        loginsOf(without) < loginsOf(whole),
+        loginsOf(without) >= 1,
+        newestFirst(without),
+      ).label(s"the report without cell 2: ${without.objs("cells").map(_.toJson)}, ${loginsOf(without)} of ${loginsOf(whole)} sign-ins") &&
+        assertTrue(
+          reportedCell(again, s.second.id).exists(_.get("missing").forall(_ == Json.Null)),
+          loginsOf(again) == loginsOf(whole),
+        ).label(s"the report is whole again with cell 2 back: ${loginsOf(again)} of ${loginsOf(whole)}")
+    },
+    test(
+      "a cell users moved out of holds their audit history: deleting it is refused with the number of users and until when, and goes through when the request says so, after which the report says the cell is gone",
+    ) {
+      ZIO.scoped:
+        for
+          s <- stand
+          central <- ZIO.service[CentralApi]
+          d <- s.doomed
+          id = d.cell.id
+          one <- loginUserOfCell(s, d.cell, d.takesUsers)
+          _ <- signInAt(d.cell, s.loginClient, one)
+          _ <- moved(central, one.userId.toString, s.first.id)
+          _ <- d.closed
+          listed <- cellOfTopology(central, id)
+          refused <- central.delete("/configuration/cells", "cellId" -> id)
+          refusedBody <- refused.obj
+          stillThere <- cellOfTopology(central, id)
+          before <- auditOf(central, one.userId)
+          deleting <- central.delete("/configuration/cells", "cellId" -> id, "discardAudit" -> "true")
+          // carried out in the background when the partition has an heir: awaited, within a bound, until the cell is gone
+          topology <- central.get("/configuration/topology").flatMap(_.obj)
+            .repeat(
+              Schedule.recurUntil[Json.Obj](topology => !topology.objs("cells").exists(_.str("id").contains(id))) &&
+                Schedule.spaced(500.millis) && Schedule.recurs(240),
+            ).map(_._1)
+          after <- auditOf(central, one.userId)
+          _ <- d.stop
+          history = listed.get("auditHistory").flatMap(_.asObject)
+        yield assertTrue(
+          // the stand's doomed cells share an id when the random numbers do, and the history of an earlier one's users is kept until it expires: at least this user
+          history.exists(h => number(h, "users").exists(_ >= 1L)),
+          history.exists(_.str("keptUntil").exists(until => java.time.Instant.parse(until).isAfter(java.time.Instant.now))),
+        ).label(s"the cells list tells the console what the cell holds before the request: ${listed.toJson}") &&
+          assertTrue(
+            refused.status == Status.Conflict,
+            refusedBody.str("error").contains("cell_holds_audit"),
+            number(refusedBody, "users") == history.flatMap(number(_, "users")),
+            refusedBody.str("keptUntil").isDefined,
+            stillThere.str("id").contains(id),
+          ).label(s"the deletion is refused with the numbers and the cell stays: ${refused.status} ${refused.body}") &&
+          assertTrue(reportedCell(before, id).exists(_.get("missing").forall(_ == Json.Null)))
+            .label(s"until then the report reads the cell: ${before.objs("cells").map(_.toJson)}") &&
+          assertTrue(deleting.status == Status.Accepted || deleting.status == Status.NoContent)
+            .label(s"the deletion goes through with the flag: ${deleting.status} ${deleting.body}") &&
+          assertTrue(!topology.objs("cells").exists(_.str("id").contains(id)))
+            .label("the cell is gone") &&
+          assertTrue(reportedCell(after, id).exists(_.str("missing").contains("cell_deleted")), after.get("partial").contains(Json.Arr()))
+            .label(s"the report says the history before the move was in the deleted cell: ${after.objs("cells").map(_.toJson)}")
     },
     test("a draining cell is emptied into the open cell of its partition, and a user of it signs in there") {
       for

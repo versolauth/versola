@@ -60,6 +60,8 @@ type CellDto = {
   settingsDiffer?: string[];
   /** The cell does not say what it is configured with: it is not opened, and no user is moved to or from it. */
   silent?: boolean;
+  /** The audit history of users that moved out of the cell, which only it holds: deleting it needs `discardAudit=true` (`409 cell_holds_audit` without). */
+  auditHistory?: { users: number; more: boolean; keptUntil: string } | null;
 };
 type CellRebalanceDto = {
   id: string; from: string; to?: string; count: number; moved: number; failed: number; remaining: number; state: 'running' | 'done' | 'stopped';
@@ -562,6 +564,9 @@ export type UserAuditMock = {
   summary?: Record<string, unknown>;
   partial?: string[];
   truncated?: boolean;
+  /** The cells the report says it was read from (`cells` of `GET /users/audit`); none when a central does not send them. */
+  cells?: Record<string, unknown>[];
+  olderCellsOmitted?: boolean;
   /** The start of retention the report says; defaults to seven days back. */
   retentionFrom?: string;
   /** Answers every report request with this status and `body`. */
@@ -1741,6 +1746,11 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         const others = cell ? state.cells.filter(other => other.id !== cell.id && !other.retirement && partitionOfCell(other) === partitionOfCell(cell)) : [];
         const wanted = url.searchParams.get('heir');
         const unfinished = state.moves.some(move => (move.from === cellId || move.to === cellId) && move.phase !== 'done' && move.phase !== 'failed');
+        // After the directory and the moves, before anything is deleted or recorded: the history that exists only in this cell is not destroyed unconfirmed.
+        if (cell && !lost && (cell.users ?? 0) === 0 && !unfinished && (cell.auditHistory?.users ?? 0) > 0 && url.searchParams.get('discardAudit') !== 'true') {
+          await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_holds_audit', ...cell.auditHistory }) });
+          return;
+        }
         if (cell && !lost && !force && others.length > 0 && (cell.users ?? 0) === 0 && !unfinished) {
           const heir = wanted ? others.find(other => other.id === wanted) : others.find(other => other.state === 'open') ?? others[0];
           if (!heir) {
@@ -2638,6 +2648,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         ...(inWindow.length > limit && last ? { nextCursor: btoa(`${at(last)}|${String(last.id)}`) } : {}),
         partial: audit.partial ?? [],
         ...(audit.truncated ? { truncated: true } : {}),
+        ...(audit.cells ? { cells: audit.cells, olderCellsOmitted: audit.olderCellsOmitted ?? false } : {}),
       }));
       return;
     }

@@ -1,6 +1,7 @@
 package versola.central.configuration.topology
 
 import versola.central.CentralConfig
+import versola.central.audit.AuditSources
 import versola.central.configuration.edges.{EdgeGroupKind, EdgeId, EdgeRecord, EdgeService, EdgeSigningKey}
 import versola.central.users.{
   AuthClient,
@@ -23,6 +24,7 @@ import zio.{Clock, IO, Task, URLayer, ZIO, ZLayer, durationInt}
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.security.cert.CertificateFactory
+import java.time.Instant
 import java.util.UUID
 import scala.util.Try
 
@@ -43,6 +45,14 @@ enum TopologyError(val message: String):
   /** The cell is to take users and did not say what it is configured with: `503 cell_unavailable`. */
   case CellUnavailable(cell: CellId) extends TopologyError(s"cell '$cell' did not answer what it is configured with")
 
+  /** The cell still holds the audit history of users that moved out of it, which deleting it destroys before its retention ends, and the
+    * request did not confirm that: `409 cell_holds_audit`. */
+  case AuditHistoryKept(history: CellAuditHistory)
+    extends TopologyError(
+      s"cell '${history.cell}' still holds the audit history of ${if history.more then "at least " else ""}${history.users} user(s) that moved out of it, kept until ${history.keptUntil}: " +
+        "discardAudit=true deletes it with the cell",
+    )
+
 /** Everything central knows of the topology, as the console and the sync read it in one piece.
   *
   * @param retired the cells that were deleted, each with the cell that answers for it now */
@@ -54,13 +64,22 @@ case class Topology(
     retired: Vector[RetiredCell],
 )
 
-/** What deleting a cell did. */
+/** The audit history that stays in a cell after users moved out of it (versolauth/versola#557): the cell's database is the only place it is,
+  * until its retention ends, and deleting the cell deletes it.
+  *
+  * @param users how many users left the cell within the audit retention; at least that many when `more` (a read looks at no more than [[UserMoveRepository.DepartureCap]] departures)
+  * @param keptUntil the instant the history of the last of them ends, when the cell's database no longer holds it anyway
+  */
+case class CellAuditHistory(cell: CellId, users: Long, more: Boolean, keptUntil: Instant)
+
+/** What deleting a cell did. `auditDiscarded` is the audit history the deletion destroyed, confirmed by the request; none when the
+  * cell held none. */
 enum CellDeletion:
   /** The cell is deleted. */
-  case Deleted
+  case Deleted(auditDiscarded: Option[CellAuditHistory])
 
   /** The cell stays, closed, while its answers are copied to `heir`; it is deleted when that is done. */
-  case Retiring(retirementId: UUID, heir: CellId)
+  case Retiring(retirementId: UUID, heir: CellId, auditDiscarded: Option[CellAuditHistory])
 
 /** What the cells' own state adds to their records in the topology answer (versolauth/versola#1051).
   *
@@ -69,6 +88,7 @@ enum CellDeletion:
   * @param departures what the cell says of its departures and of the refresh tokens and sessions it still answers `moved` for; `None` when it
   *   did not answer in time, which is not an error of the request
   * @param retirement the retirement of the cell under way, if there is one
+  * @param auditHistory what the cell still holds of the audit history of users that moved out of it; none when it holds none
   * @param drainBlocked why a draining cell cannot be emptied now ([[CellDrain.NoOpenCell]], [[CellDrain.SettingsDiffer]],
   *   [[CellDrain.CellUnavailable]])
   * @param drainBlockedSettings with [[CellDrain.SettingsDiffer]], the names of the settings the draining cell differs in from the open cells
@@ -83,6 +103,7 @@ case class CellStatus(
     drainBlockedSettings: List[String],
     settingsDiffer: List[String],
     retirement: Option[CellRetirement],
+    auditHistory: Option[CellAuditHistory],
 )
 
 /** Partitions, regions and cells, and the region of an edge site (#557). The rules of what may be stored live here:
@@ -126,9 +147,16 @@ trait TopologyService:
     *   a cell that is not registered, so their identifiers stay taken and nothing can sign them in until they are deleted. Never the way to
     *   retire a cell that works: that is moving its users out. The state rule holds either way.
     *
+    * A cell that users moved out of within the audit retention still holds their audit history, which stays in its database and nowhere else
+    * ([[AuditSources]]); deleting the cell destroys it. Without `discardAudit` that is refused ([[TopologyError.AuditHistoryKept]], with the number of
+    * users and the instant the history would have been kept until), with it the deletion goes on as it would. `lost` needs no confirmation: nothing
+    * can be read from a cell that is gone. No second check is made where a retirement deletes the cell: it starts only for a cell that holds no
+    * user and is part of no unfinished move, and a user can leave only a cell the directory places them in, so nobody can leave it while it waits and
+    * the history only shrinks (its departures expire).
+    *
     * With `force` or `lost` the heir is still recorded when there is one: what names the deleted cell is routed to it, so a token or session
     * carried to the heir with its user keeps working there. A cell that was deleted is never registered again. */
-  def deleteCell(id: CellId, lost: Boolean, force: Boolean, heir: Option[CellId]): IO[Throwable | TopologyError, CellDeletion]
+  def deleteCell(id: CellId, lost: Boolean, force: Boolean, heir: Option[CellId], discardAudit: Boolean): IO[Throwable | TopologyError, CellDeletion]
 
   /** Cancels the retirement `id`: the cell stays registered and closed, and what the heir was given stays there (it expires). */
   def cancelRetirement(id: UUID): IO[Throwable | TopologyError, Unit]
@@ -346,7 +374,13 @@ object TopologyService:
             ZIO.fail(TopologyError.Invalid(reason))
       yield ()
 
-    override def deleteCell(id: CellId, lost: Boolean, force: Boolean, heir: Option[CellId]): IO[Throwable | TopologyError, CellDeletion] =
+    override def deleteCell(
+        id: CellId,
+        lost: Boolean,
+        force: Boolean,
+        heir: Option[CellId],
+        discardAudit: Boolean,
+    ): IO[Throwable | TopologyError, CellDeletion] =
       for
         cells <- repository.getCells
         regions <- repository.getRegions
@@ -364,16 +398,20 @@ object TopologyService:
         _ <- ZIO.fail(TopologyError.Conflict(s"cell '$id' still holds $held user(s) in the directory: they are moved out first"))
           .when(held > 0)
         _ <- ZIO.unless(lost)(checkNoMoves(id))
+        // read after the two checks above: a user that left the cell before them is counted, and none can leave it after
+        history <- if lost then ZIO.none else auditHistoryOf(id)
+        _ <- ZIO.foreachDiscard(history)(kept => ZIO.fail(TopologyError.AuditHistoryKept(kept)).unless(discardAudit))
+        discarded = history
         chosen <- ZIO.fromEither(CellHeirs.choose(current, cells, regions, under.map(_.cellId).toSet, heir))
         // the heir is asked for what the cell is configured with only when something is copied to it
         deletion <-
-          if lost || force then deleteNow(id, chosen, lost)
+          if lost || force then deleteNow(id, chosen, lost, discarded)
           else
             chosen match
-              case Some(first) => startRetirement(current, heirsToTry(current, cells, regions, under, heir, first))
+              case Some(first) => startRetirement(current, heirsToTry(current, cells, regions, under, heir, first), discarded)
               case None =>
                 // the last cell of its partition: nobody takes over its answers, so it says whether it still has some
-                checkNothingAnswered(id) *> deleteNow(id, None, lost = false)
+                checkNothingAnswered(id) *> deleteNow(id, None, lost = false, discarded)
       yield deletion
 
     /** The heir asked for, or the cell [[CellHeirs.choose]] chose first and then the others in the order it prefers them: the first of them that
@@ -389,14 +427,19 @@ object TopologyService:
       if asked.isDefined then Vector(first)
       else first +: CellHeirs.candidates(cell, cells, regions, under.map(_.cellId).toSet).map(_.id).filterNot(_ == first)
 
-    private def deleteNow(id: CellId, heir: Option[CellId], lost: Boolean): IO[Throwable | TopologyError, CellDeletion] =
+    private def deleteNow(
+        id: CellId,
+        heir: Option[CellId],
+        lost: Boolean,
+        discarded: Option[CellAuditHistory],
+    ): IO[Throwable | TopologyError, CellDeletion] =
       for
         now <- Clock.instant
         result <- repository.retireCell(id, heir, retirement = None, lost = lost, now = now)
         _ <- retired(id, result)
         // its keys stop verifying at once
         _ <- registry.refreshNow
-      yield CellDeletion.Deleted
+      yield CellDeletion.Deleted(discarded)
 
     /** What the transaction that deletes a cell refused, as the refusal of the request. */
     private def retired(id: CellId, result: RetireResult): IO[TopologyError, Unit] = result match
@@ -413,7 +456,11 @@ object TopologyService:
 
     /** Records the retirement with the first of `heirs` that agrees with the cell in the settings a move depends on; none that does is the refusal
       * a move to it would have had. */
-    private def startRetirement(cell: CellRecord, heirs: Vector[CellId]): IO[Throwable | TopologyError, CellDeletion] =
+    private def startRetirement(
+        cell: CellRecord,
+        heirs: Vector[CellId],
+        discarded: Option[CellAuditHistory],
+    ): IO[Throwable | TopologyError, CellDeletion] =
       for
         agreed <- ZIO.foreach(heirs)(heir => fingerprints.check(Vector(cell.id, heir)).either.map(heir -> _))
         accepted <- ZIO.fromOption(agreed.collectFirst { case (heir, Right(_)) => heir }).orElse:
@@ -453,7 +500,7 @@ object TopologyService:
             ZIO.fail(TopologyError.Conflict(s"cell '${cell.id}' is the heir of a retirement that is under way: wait for it, or cancel it"))
           case RetirementStart.Gone =>
             ZIO.fail(TopologyError.Conflict(s"cell '${cell.id}' or its heir '$accepted' is not registered any more"))
-      yield CellDeletion.Retiring(id, accepted)
+      yield CellDeletion.Retiring(id, accepted, discarded)
 
     override def cancelRetirement(id: UUID): IO[Throwable | TopologyError, Unit] =
       retirements.cancel(id).someOrFail(TopologyError.Missing(s"retirement '$id' does not exist")).unit
@@ -461,6 +508,17 @@ object TopologyService:
     private def checkNoMoves(id: CellId): IO[Throwable | TopologyError, Unit] =
       moves.involvesUnfinished(id).flatMap: involved =>
         ZIO.fail(TopologyError.Conflict(s"cell '$id' is part of a move of a user that is not finished: wait for it")).when(involved).unit
+
+    /** What `cell` holds of the audit history of users that moved out of it, within the audit retention: one bounded read of that cell. */
+    private def auditHistoryOf(cell: CellId): Task[Option[CellAuditHistory]] =
+      Clock.instant.flatMap: now =>
+        moves.departuresOf(cell, now.minus(AuditSources.Retention), UserMoveRepository.DepartureCap).map(_.map: departures =>
+          CellAuditHistory(
+            cell = cell,
+            users = departures.users,
+            more = departures.more,
+            keptUntil = departures.lastLeftAt.plus(AuditSources.Retention),
+          ))
 
     /** A cell with no heir says it answers for nothing, or is deleted with `force`. */
     private def checkNothingAnswered(id: CellId): IO[Throwable | TopologyError, Unit] =
@@ -501,6 +559,7 @@ object TopologyService:
           for
             held <- users.countInCell(cell.id)
             summary <- summaryOf(cell.id)
+            history <- auditHistoryOf(cell.id)
             noOpen = CellDrain.blocked(cell, cells, regions)
             bySettings <-
               if noOpen.isDefined then ZIO.none
@@ -513,6 +572,7 @@ object TopologyService:
             drainBlockedSettings = bySettings.fold(Nil)(_._2),
             settingsDiffer = differing.getOrElse(cell.id, Nil),
             retirement = retiring.find(_.cellId == cell.id),
+            auditHistory = history,
           )
       yield statuses.toMap
 

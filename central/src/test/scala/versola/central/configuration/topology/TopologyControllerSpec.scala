@@ -129,6 +129,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
             retirement = None,
+            auditHistory = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString
@@ -160,6 +161,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 drainBlockedSettings = Nil,
                 settingsDiffer = Nil,
                 retirement = None,
+                auditHistory = None,
               ),
             ),
           ),
@@ -196,6 +198,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
             retirement = None,
+            auditHistory = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
@@ -269,6 +272,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 drainBlockedSettings = List("issuer"),
                 settingsDiffer = List("issuer", "password-hashing"),
                 retirement = None,
+                auditHistory = None,
               ),
             ),
           ),
@@ -299,36 +303,102 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a cell is deleted by its id",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None, false)))),
     ),
     testCase(
       description = "a cell said to be lost is deleted as lost, and any other value of the parameter is not that",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("lost", "true")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, true, false, None)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, true, false, None, false)))),
     ),
     testCase(
       description = "lost=yes is not lost=true: the cell is deleted only if it holds no user",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("lost", "yes")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None, false)))),
     ),
     testCase(
       description = "force=true is passed on, and any other value of the parameter is not that",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("force", "true")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, true, None)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, true, None, false)))),
     ),
     testCase(
       description = "force=1 is not force=true",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("force", "1")),
       expectedStatus = Status.NoContent,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted),
-      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None)))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None, false)))),
+    ),
+    testCase(
+      description = "discardAudit=true is passed on, and any other value of the parameter is not that",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("discardAudit", "true")),
+      expectedStatus = Status.NoContent,
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(Some(CellAuditHistory(
+        cell.id,
+        2,
+        more = false,
+        keptUntil = Instant.parse("2027-01-08T10:00:00Z"),
+      )))),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None, true)))),
+    ),
+    testCase(
+      description = "discardAudit=1 is not discardAudit=true",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("discardAudit", "1")),
+      expectedStatus = Status.NoContent,
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Deleted(None)),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.deleteCell.calls == List((cell.id, false, false, None, false)))),
+    ),
+    testCase(
+      description =
+        "a cell that holds the audit history of users that moved out is refused with 409 cell_holds_audit, the number of users and until when",
+      request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
+      expectedStatus = Status.Conflict,
+      setup = _.topology.deleteCell.failsWith(
+        TopologyError.AuditHistoryKept(CellAuditHistory(cell.id, 3, more = false, keptUntil = Instant.parse("2027-01-08T10:00:00Z"))),
+      ),
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(
+            body.fromJson[Json.Obj] == Right(
+              Json.Obj(
+                "error" -> Json.Str("cell_holds_audit"),
+                "users" -> Json.Num(3),
+                "more" -> Json.Bool(false),
+                "keptUntil" -> Json.Str("2027-01-08T10:00:00Z"),
+              ),
+            ),
+          ),
+        ),
+    ),
+    testCase(
+      description = "the topology tells the console what each cell still holds of the audit history of users that moved out",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty, Vector.empty)) *>
+          stubs.topology.cellStatuses.succeedsWith(
+            Map(
+              cell.id -> CellStatus(
+                users = 0,
+                moving = 0,
+                departures = None,
+                drainBlocked = None,
+                drainBlockedSettings = Nil,
+                settingsDiffer = Nil,
+                retirement = None,
+                auditHistory = Some(CellAuditHistory(cell.id, 3, more = false, keptUntil = Instant.parse("2027-01-08T10:00:00Z"))),
+              ),
+            ),
+          ),
+      verify = (response, _) =>
+        response.body.asString.map: body =>
+          val cells = body.fromJson[TopologyResponse].toOption.map(_.cells).getOrElse(Vector.empty)
+          assertTrue(cells.map(_.auditHistory) == Vector(Some(CellAuditHistoryResponse(3, false, Instant.parse("2027-01-08T10:00:00Z"))))),
     ),
     testCase(
       description = "a delete refused because of an unfinished move or the tokens a cell still answers for is 409",
@@ -341,12 +411,12 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         "a cell that has an heir is not deleted at once: 202 with the id of the retirement and the heir, and the heir asked for is passed on",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1").addQueryParam("heir", "kz-2")),
       expectedStatus = Status.Accepted,
-      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Retiring(retirementId, CellId("kz-2"))),
+      setup = _.topology.deleteCell.succeedsWith(CellDeletion.Retiring(retirementId, CellId("kz-2"), None)),
       verify = (response, stubs) =>
         response.body.asString.map(body =>
           assertTrue(
             body.fromJson[Json.Obj] == Right(Json.Obj("retirementId" -> Json.Str(retirementId.toString), "heir" -> Json.Str("kz-2"))),
-            stubs.topology.deleteCell.calls == List((cell.id, false, false, Some(CellId("kz-2")))),
+            stubs.topology.deleteCell.calls == List((cell.id, false, false, Some(CellId("kz-2")), false)),
           ),
         ),
     ),
@@ -444,6 +514,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                     updatedAt = Instant.parse("2026-11-29T10:05:00Z"),
                   ),
                 ),
+                auditHistory = None,
               ),
             ),
           ),

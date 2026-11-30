@@ -37,6 +37,8 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     nextCursor = Some("next"),
     partial = List("auth"),
     truncated = false,
+    cells = Nil,
+    olderCellsOmitted = false,
   )
 
   private def run(request: Request, service: AuditReportService, authorized: Boolean = true) =
@@ -64,7 +66,7 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     yield response
 
   private val base = URL.empty / "users" / "audit"
-  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, centralOnly = false)
+  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, current = None, former = Nil)
   private val cursorParam = AuditCursor.encode(cursor)
 
   def spec = suite("UserController: the audit report")(

@@ -122,6 +122,14 @@ trait AuthClient:
     * adds to it and does not read into it. */
   def getUserAuditSummary(userId: UserId, from: Option[Instant], to: Option[Instant]): IO[AuthAuditError | Throwable, Json.Obj]
 
+  /** [[getUserAuditEvents]] from the cell `cell` and not the one that holds the user: the cell a user left still holds what happened to
+    * them there. Never routed by the user and never answered by the configured `auth` unless the cell is the one that `auth` is; a cell that is not
+    * registered fails the call with [[AuthClient.CellNotRegistered]]. */
+  def getUserAuditEventsOf(cell: CellId, userId: UserId, query: UserAuditEventsQuery): IO[AuthAuditError | Throwable, UserAuditEventsResponse]
+
+  /** [[getUserAuditSummary]] from the cell `cell`, as [[getUserAuditEventsOf]] is. */
+  def getUserAuditSummaryOf(cell: CellId, userId: UserId, from: Option[Instant], to: Option[Instant]): IO[AuthAuditError | Throwable, Json.Obj]
+
   /** Central stores the antifraud lists and settings, and auth says whether an entry or the settings are valid before
     * they are stored: the rules of what is valid belong to the engine that enforces them, and auth has the key a phone is
     * hashed with. Its refusals are [[AntifraudListError]]s, not failures of the call.
@@ -760,6 +768,22 @@ object AuthClient:
         Some("limit" -> query.limit.toString),
       ).flatten
       auditAnswer[UserAuditEventsResponse](Request.get(auditEventsUrl.addQueryParams(("id" -> userId.toString) :: params)))
+
+    // One `auth` is addressed by the cell that holds it, so `cell` is not read: the cell is the `auth` at `base`.
+    override def getUserAuditEventsOf(
+        cell: CellId,
+        userId: UserId,
+        query: UserAuditEventsQuery,
+    ): IO[AuthAuditError | Throwable, UserAuditEventsResponse] =
+      getUserAuditEvents(userId, query)
+
+    override def getUserAuditSummaryOf(
+        cell: CellId,
+        userId: UserId,
+        from: Option[Instant],
+        to: Option[Instant],
+    ): IO[AuthAuditError | Throwable, Json.Obj] =
+      getUserAuditSummary(userId, from, to)
 
     override def getUserAuditSummary(userId: UserId, from: Option[Instant], to: Option[Instant]): IO[AuthAuditError | Throwable, Json.Obj] =
       val params = List(from.map("from" -> _.toString), to.map("to" -> _.toString)).flatten

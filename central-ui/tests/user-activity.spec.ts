@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import { loadAdminApp } from './fixtures';
 import type { MockConfigHarness, MockConfigState, RequestLog, UserAuditMock } from './mocks';
@@ -6,6 +7,9 @@ import {
   ACTIVITY_NOW,
   activityAudit,
   emptyActivityAudit,
+  movedActivityAudit,
+  movedActivityAuditWithout,
+  movedCells,
   pagedActivityAudit,
   partialActivityAudit,
   reuseEventId,
@@ -705,6 +709,64 @@ test.describe('states', () => {
     await expect.poll(() => reportRequests(api).length).toBe(before + 1);
   });
 
+  test('says which cells a user that moved is read from, until when, and shows no notice of a missing part', async ({ page }) => {
+    await openActivity(page, movedActivityAudit());
+    const notice = page.getByRole('status', { name: 'Cells of this user' });
+    await expect(notice).toContainText('This user moved between cells');
+    await expect(notice).toContainText('cell kz-1');
+    await expect(notice).toContainText('cell kz-2');
+    // 18:30 UTC is 23:30 in Almaty: the times are the page's zone
+    await expect(notice).toContainText('Until Nov 3, 23:30');
+    await expect(page.getByRole('status', { name: 'Missing history' })).toHaveCount(0);
+    // the timeline is the merged list
+    await expect(rows(page).first()).toBeVisible();
+  });
+
+  test('a user that never moved has no notice of cells', async ({ page }) => {
+    await openActivity(page, activityAudit({ cells: [{ cell: 'kz-2', current: true, from: '2026-10-28T09:50:00Z', until: ACTIVITY_NOW, summaryMissing: false }], olderCellsOmitted: false }));
+    await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
+    await expect(page.getByRole('status', { name: 'Cells of this user' })).toHaveCount(0);
+    await expect(page.getByRole('status', { name: 'Missing history' })).toHaveCount(0);
+  });
+
+  test('names the cell that did not answer, the span that is missing and why, keeps what came back and tries again', async ({ page }) => {
+    const api = await openActivity(page, movedActivityAuditWithout('unavailable'));
+    const banner = page.getByRole('status', { name: 'Missing history' });
+    await expect(banner).toContainText('Part of the history is missing');
+    await expect(banner).toContainText('Cell kz-1 did not answer');
+    await expect(banner).toContainText('the events before Nov 3, 23:30:00 are missing');
+    await expect(banner).toContainText('It may be back shortly');
+    await expect(rows(page).first()).toBeVisible();
+
+    const before = reportRequests(api).length;
+    await banner.getByRole('button', { name: 'Try again' }).click();
+    await expect.poll(() => reportRequests(api).length).toBe(before + 1);
+  });
+
+  test('says that the history of a deleted cell is gone for good, and does not offer to try again', async ({ page }) => {
+    await openActivity(page, movedActivityAuditWithout('cell_deleted'));
+    const banner = page.getByRole('status', { name: 'Missing history' });
+    await expect(banner).toContainText('Cell kz-1 was deleted');
+    await expect(banner).toContainText('gone for good');
+    await expect(banner.getByRole('button', { name: 'Try again' })).toHaveCount(0);
+  });
+
+  test('when the cell that holds the user did not answer, says what is missing and shows the history before the move', async ({ page }) => {
+    const audit = movedActivityAudit({ partial: ['auth'], cells: movedCells({}, { missing: 'unavailable' }) });
+    await openActivity(page, audit);
+    const banner = page.getByRole('status').filter({ hasText: 'Sign-in history is unavailable right now' });
+    await expect(banner).toContainText('The cell that holds this user did not answer');
+    await expect(banner).toContainText('since they moved there');
+    await expect(banner).not.toContainText('only administrator actions are shown');
+  });
+
+  test('says when the user moved through more cells than one report reads, and when the totals leave a cell out', async ({ page }) => {
+    await openActivity(page, movedActivityAudit({ olderCellsOmitted: true, cells: movedCells({ summaryMissing: true }) }));
+    const banner = page.getByRole('status', { name: 'Missing history' });
+    await expect(banner).toContainText('The totals above leave out cell kz-1');
+    await expect(banner).toContainText('more cells than one report reads');
+  });
+
   test('shows an error with Retry, and loads on Retry', async ({ page }) => {
     const api = await openActivity(page, { events: [], status: 500, body: 'audit store unavailable' });
     const error = timeline(page).getByRole('alert');
@@ -734,6 +796,22 @@ test.describe('layout', () => {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       expect(overflow).toBeLessThanOrEqual(0);
     });
+  }
+
+  for (const scheme of ['light', 'dark'] as const) {
+    for (const width of [1440, 1024]) {
+      test(`the notices of the cells of a user that moved fit and pass the accessibility checks in the ${scheme} theme at ${width}px`, async ({ page }) => {
+        await page.emulateMedia({ colorScheme: scheme });
+        await page.setViewportSize({ width, height: 900 });
+        await openActivity(page, movedActivityAuditWithout('unavailable', { olderCellsOmitted: true, cells: movedCells({ missing: 'unavailable' }, { missing: 'unavailable' }), partial: ['auth'] }));
+        await expect(page.getByRole('status', { name: 'Cells of this user' })).toBeVisible();
+        await expect(page.getByRole('status', { name: 'Missing history' })).toBeVisible();
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+        expect(overflow).toBeLessThanOrEqual(0);
+        const violations = (await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze()).violations.map(v => `${v.id}: ${v.help} (${v.nodes.length} nodes)`);
+        expect(violations).toEqual([]);
+      });
+    }
   }
 
   test('keeps a long unbroken value inside its cell', async ({ page }) => {

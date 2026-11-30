@@ -18,7 +18,7 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import type { MockConfigState } from './mocks';
-import { ACTIVITY_NOW, activityAudit, reuseEventId } from './user-activity-fixtures.ts';
+import { ACTIVITY_NOW, activityAudit, movedActivityAuditWithout, reuseEventId } from './user-activity-fixtures.ts';
 
 export type DocsTheme = 'dark' | 'light';
 type MockState = Partial<MockConfigState>;
@@ -490,6 +490,11 @@ const cellsClosedState: MockState = {
   moves: [],
   cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, state: 'closed', weight: 0, users: 0, tokens: 14, sessions: 6, tokensUntil: '2027-02-10T10:00:00Z' } : cell),
 };
+/** The same cell when users moved out of it inside the audit retention: their history is in its database and nowhere else. */
+const cellsAuditHistoryState: MockState = {
+  ...cellsClosedState,
+  cells: (cellsClosedState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, auditHistory: { users: 3, more: false, keptUntil: '2026-12-08T10:00:00Z' } } : cell),
+};
 /** The same cell once its deletion has been asked for: its answers are being copied to kz-1. */
 const cellsRetiringState: MockState = {
   ...cellsClosedState,
@@ -670,6 +675,8 @@ const userDevicesLoaded: Act = async page => {
 
 // The user's Activity page: the audit report of the shared fixture (example.com addresses), at its fixed "now".
 const userActivityState = (): MockState => ({ ...userClientsState(), userAudit: { [dana.id]: activityAudit() } });
+/** The same user after a move between cells, when the cell they left did not answer. */
+const userActivityMovedState = (): MockState => ({ ...userClientsState(), userAudit: { [dana.id]: movedActivityAuditWithout('unavailable') } });
 const userActivityLoaded: Act = async page => {
   await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'Timeline' }).locator('tr.event-row')).toHaveCount(10);
@@ -968,6 +975,16 @@ const consoleShots: DocsShot[] = [
       await expect(dialog).toContainText('these answers go to an heir');
       await expect(dialog.getByLabel('Heir (Optional)')).toContainText('Chosen automatically');
       await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeVisible();
+    },
+  },
+  {
+    name: 'console/cell-delete-audit', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsAuditHistoryState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await sidePanel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+      await expect(dialog.getByRole('note')).toContainText('The cell holds the audit history of users that moved out of it');
+      await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeDisabled();
     },
   },
   {
@@ -1366,6 +1383,14 @@ const consoleShots: DocsShot[] = [
   {
     name: 'entities/user-activity', kind: 'frame', fullPage: true, clock: ACTIVITY_NOW, path: `${userPath}&tab=activity`, state: userActivityState,
     before: userActivityLoaded,
+  },
+  {
+    name: 'entities/user-activity-cells', kind: 'frame', clock: ACTIVITY_NOW, path: `${userPath}&tab=activity`, state: userActivityMovedState,
+    before: async page => {
+      await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
+      await expect(page.getByRole('status', { name: 'Cells of this user' })).toBeVisible();
+      await expect(page.getByRole('status', { name: 'Missing history' })).toContainText('Cell kz-1 did not answer');
+    },
   },
   {
     name: 'entities/user-activity-event', kind: 'frame', clock: ACTIVITY_NOW, state: userActivityState,

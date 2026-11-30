@@ -4,6 +4,7 @@ import {
   attentionEvents,
   categoryOf,
   clientsOf,
+  currentMissingText,
   currentCursor,
   defaultView,
   describeEvent,
@@ -11,6 +12,7 @@ import {
   filterChips,
   filterEvents,
   hasActiveFilters,
+  historyNotice,
   NO_FILTERS,
   pageOf,
   pageRangeLabel,
@@ -19,12 +21,15 @@ import {
   parseUserAuditReport,
   popCursor,
   presetWindow,
+  problemNotice,
   pushCursor,
   resultOf,
   serializeActivityParams,
   summaryCards,
   type AuditEvent,
   type AuditSummary,
+  type ReportedCell,
+  type UserAuditReport,
 } from './user-audit';
 
 function event(overrides: Partial<AuditEvent> = {}): AuditEvent {
@@ -372,5 +377,109 @@ describe('the view in the URL', () => {
 
   it('leaves the defaults out of a link', () => {
     expect(serializeActivityParams(defaultView(now))).toEqual({ range: '7d', from: '2026-10-28T09:50:00Z', to: '2026-11-04T09:50:00Z' });
+  });
+});
+
+// ── the cells of a report ───────────────────────────────────────────────
+
+const span = { from: '2026-10-28T09:50:00Z', until: '2026-11-04T09:50:00Z' };
+const current = (overrides: Partial<ReportedCell> = {}): ReportedCell => ({ cell: 'kz-2', current: true, leftAt: null, ...span, from: '2026-11-03T18:30:00Z', missing: null, summaryMissing: false, ...overrides });
+const former = (overrides: Partial<ReportedCell> = {}): ReportedCell => ({ cell: 'kz-1', current: false, leftAt: '2026-11-03T18:30:00Z', ...span, until: '2026-11-03T18:30:00Z', missing: null, summaryMissing: false, ...overrides });
+const reportOf = (cells: ReportedCell[], overrides: Partial<UserAuditReport> = {}): UserAuditReport => ({
+  userId: 'u1', window: { from: span.from, to: span.until, retentionFrom: span.from }, summary: null, events: [], nextCursor: null, partial: [], truncated: false,
+  cells, olderCellsOmitted: false, ...overrides,
+});
+const time = (at: string) => `<${at.slice(5, 16)}>`;
+
+describe('parseUserAuditReport: the cells', () => {
+  const raw = {
+    userId: 'u1', window: { from: span.from, to: span.until, retentionFrom: span.from }, events: [], partial: [],
+    cells: [
+      { cell: 'kz-2', current: true, from: '2026-11-03T18:30:00Z', until: span.until },
+      { cell: 'kz-1', current: false, leftAt: '2026-11-03T18:30:00Z', from: span.from, until: '2026-11-03T18:30:00Z', missing: 'cell_deleted', summaryMissing: false },
+    ],
+    olderCellsOmitted: true,
+  };
+
+  it('reads the cells, the reason a part is missing and whether older cells were left out', () => {
+    const report = parseUserAuditReport(raw);
+    expect(report.cells.map(cell => [cell.cell, cell.current, cell.leftAt, cell.missing])).toEqual([['kz-2', true, null, null], ['kz-1', false, '2026-11-03T18:30:00Z', 'cell_deleted']]);
+    expect(report.olderCellsOmitted).toBe(true);
+  });
+
+  it('takes a report of a central that sends no cells as one with none, and a reason it does not know as no reason', () => {
+    expect(parseUserAuditReport({ ...raw, cells: undefined, olderCellsOmitted: undefined })).toMatchObject({ cells: [], olderCellsOmitted: false });
+    expect(parseUserAuditReport({ ...raw, cells: [{ ...raw.cells[1], missing: 'on_fire' }] }).cells[0].missing).toBeNull();
+  });
+
+  it('refuses a cell with no span', () => {
+    expect(() => parseUserAuditReport({ ...raw, cells: [{ cell: 'kz-1', current: false }] })).toThrow(/malformed/);
+  });
+});
+
+describe('historyNotice', () => {
+  it('says nothing for a user that never left a cell, or for a report with no cells', () => {
+    expect(historyNotice(reportOf([current({ from: span.from })]), time)).toBeNull();
+    expect(historyNotice(reportOf([]), time)).toBeNull();
+    expect(historyNotice(null, time)).toBeNull();
+  });
+
+  it('names each cell and until when the user was in it, the oldest first, and the cell that holds them since', () => {
+    const notice = historyNotice(reportOf([current({ cell: 'kz-3', from: '2026-11-03T20:00:00Z' }), former({ cell: 'kz-2', leftAt: '2026-11-03T20:00:00Z' }), former()]), time);
+    expect(notice?.title).toBe('This user moved between cells');
+    expect(notice?.lines).toEqual(['Until <11-03T18:30>: cell kz-1.', 'Until <11-03T20:00>: cell kz-2.', 'Since <11-03T20:00>: cell kz-3.']);
+  });
+
+  it('writes the cell of an installation with no cell id as "the cell"', () => {
+    expect(historyNotice(reportOf([current({ cell: null }), former({ cell: null })]), time)?.lines).toEqual(['Until <11-03T18:30>: the cell.', 'Since <11-03T18:30>: the cell.']);
+  });
+});
+
+describe('problemNotice', () => {
+  it('says nothing when every cell answered', () => {
+    expect(problemNotice(reportOf([current(), former()]), time)).toBeNull();
+    expect(problemNotice(null, time)).toBeNull();
+  });
+
+  it('names the cell, the span and why, and offers to try again for a cell that did not answer', () => {
+    const notice = problemNotice(reportOf([current(), former({ missing: 'unavailable' })]), time);
+    expect(notice?.title).toBe('Part of the history is missing');
+    expect(notice?.lines).toEqual(['Cell kz-1 did not answer, so the events before <11-03T18:30> are missing. It may be back shortly.']);
+    expect(notice?.retry).toBe(true);
+  });
+
+  it('says a deleted cell is gone for good, and does not offer to try again', () => {
+    const notice = problemNotice(reportOf([current(), former({ missing: 'cell_deleted' })]), time);
+    expect(notice?.lines).toEqual(['Cell kz-1 was deleted, so the events before <11-03T18:30> are gone for good.']);
+    expect(notice?.retry).toBe(false);
+  });
+
+  it('says why for a cell with no such endpoint and for an answer that cannot be read', () => {
+    expect(problemNotice(reportOf([current(), former({ missing: 'endpoint_missing' })]), time)).toMatchObject({ retry: false });
+    expect(problemNotice(reportOf([current(), former({ missing: 'endpoint_missing' })]), time)?.lines[0]).toContain('cannot serve its audit history');
+    expect(problemNotice(reportOf([current(), former({ missing: 'unreadable' })]), time)).toMatchObject({ retry: true });
+  });
+
+  it('names a cell whose totals are left out, and a history of cells older than a report reads', () => {
+    const notice = problemNotice(reportOf([current(), former({ summaryMissing: true })], { olderCellsOmitted: true }), time);
+    expect(notice?.lines).toEqual(['The totals above leave out cell kz-1.', 'The user moved through more cells than one report reads: what happened in the oldest of them is not included.']);
+    expect(notice?.retry).toBe(true);
+  });
+
+  it('leaves the cell that holds the user to the sign-in banner', () => {
+    expect(problemNotice(reportOf([current({ missing: 'unavailable' }), former()]), time)).toBeNull();
+  });
+});
+
+describe('currentMissingText', () => {
+  it('keeps the words of a user that never moved: only administrator actions are shown', () => {
+    expect(currentMissingText(reportOf([current({ from: span.from, missing: 'unreadable' })]))).toContain('only administrator actions are shown');
+    expect(currentMissingText(reportOf([]))).toContain('only administrator actions are shown');
+  });
+
+  it('says what is missing when the cells the user left answered: what happened since they moved', () => {
+    const text = currentMissingText(reportOf([current({ missing: 'unavailable' }), former()]));
+    expect(text).toContain('since they moved');
+    expect(text).toContain('history before the move are shown');
   });
 });

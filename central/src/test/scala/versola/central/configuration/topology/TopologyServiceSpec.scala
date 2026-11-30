@@ -3,9 +3,11 @@ package versola.central.configuration.topology
 import com.nimbusds.jose.jwk.gen.{ECKeyGenerator, RSAKeyGenerator}
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
+import versola.central.audit.AuditSources
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.users.{
   AuthClient,
+  CellDepartures,
   CellRetirement,
   CellRetirementRepository,
   FakeCellFingerprints,
@@ -95,8 +97,11 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         registeredEdges: Vector[EdgeRecord] = Vector.empty,
         retired: Vector[RetiredCell] = Vector.empty,
         retiring: Vector[CellRetirement] = Vector.empty,
+        departures: Map[CellId, CellDepartures] = Map.empty,
     ): UIO[Unit] =
-      repository.getRetiredCells.succeedsWith(retired) *> retirements.all.succeedsWith(retiring) *>
+      moves.departuresOf.returnsZIO(args => ZIO.succeed(departures.get(args._1))) *> repository.getRetiredCells.succeedsWith(
+        retired,
+      ) *> retirements.all.succeedsWith(retiring) *>
         repository.getPartitions.succeedsWith(Vector(kz)) *>
         repository.getRegions.succeedsWith(regions) *>
         repository.getCells.succeedsWith(cells) *>
@@ -240,10 +245,10 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- env.retirements.create.succeedsWith(RetirementStart.Started)
           _ <- env.random.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-7000-8000-0000000000c1"))
-          open <- env.service.deleteCell(cell.id, lost = false, force = false, heir = None).either
-          emptying <- env.service.deleteCell(draining.id, lost = false, force = false, heir = None).either
-          unknown <- env.service.deleteCell(CellId("kz-9"), lost = false, force = false, heir = None).either
-          _ <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None)
+          open <- env.service.deleteCell(cell.id, lost = false, force = false, heir = None, discardAudit = false).either
+          emptying <- env.service.deleteCell(draining.id, lost = false, force = false, heir = None, discardAudit = false).either
+          unknown <- env.service.deleteCell(CellId("kz-9"), lost = false, force = false, heir = None, discardAudit = false).either
+          _ <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false)
         yield assertTrue(
           conflict(open),
           conflict(emptying),
@@ -262,12 +267,167 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored(cells = Vector(closed))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
           _ <- env.users.countInCell.succeedsWith(3L)
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(
           conflict(result),
           result.left.exists(_.asInstanceOf[TopologyError].message.contains("3 user")),
           env.users.countInCell.calls == List(closed.id),
           env.repository.retireCell.calls.isEmpty,
+        )
+      },
+      suite("a cell that holds the audit history of users that moved out of it")(
+        test("is refused with the number of users and the instant the history is kept until, and nothing is deleted") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          val lastLeft = Instant.parse("2027-01-03T10:00:00Z")
+          for
+            _ <- TestClock.setTime(Instant.parse("2027-01-04T00:00:00Z"))
+            _ <- env.stored(cells = Vector(closed), departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = lastLeft, more = false)))
+            _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.moves.involvesUnfinished.succeedsWith(false)
+            _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+            plain <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+            forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
+          yield assertTrue(
+            plain == Left(TopologyError.AuditHistoryKept(CellAuditHistory(
+              closed.id,
+              3,
+              more = false,
+              keptUntil = lastLeft.plus(AuditSources.Retention),
+            ))),
+            // force is about the answers the cell keeps for moved tokens, not about this: it does not confirm
+            forced == plain,
+            env.repository.retireCell.calls.isEmpty,
+            // the departures are read for the audit retention that ends now
+            env.moves.departuresOf.calls.distinct == List((
+              closed.id,
+              Instant.parse("2027-01-04T00:00:00Z").minus(AuditSources.Retention),
+              UserMoveRepository.DepartureCap,
+            )),
+          )
+        },
+        test("is deleted when the request confirms, and says how many users' history went with it") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          for
+            _ <- env.stored(
+              cells = Vector(closed),
+              departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
+            )
+            _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.moves.involvesUnfinished.succeedsWith(false)
+            _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+            result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = true).either
+            forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = true).either
+          yield assertTrue(
+            result == Right(CellDeletion.Deleted(Some(CellAuditHistory(
+              closed.id,
+              3,
+              more = false,
+              keptUntil = Instant.parse("2027-01-03T10:00:00Z").plus(AuditSources.Retention),
+            )))),
+            forced == Right(CellDeletion.Deleted(Some(CellAuditHistory(
+              closed.id,
+              3,
+              more = false,
+              keptUntil = Instant.parse("2027-01-03T10:00:00Z").plus(AuditSources.Retention),
+            )))),
+            env.repository.retireCell.calls.size == 2,
+          )
+        },
+        test("does not hold a cell that is lost: nothing can be read from it, and nobody is asked") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          for
+            _ <- env.stored(
+              cells = Vector(closed),
+              departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
+            )
+            _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+            result <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false).either
+          yield assertTrue(result == Right(CellDeletion.Deleted(None)), env.moves.departuresOf.calls.isEmpty)
+        },
+        test("is not asked about when no user left a cell: the deletion goes on as it did") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          for
+            _ <- env.stored(
+              cells = Vector(closed),
+              departures = Map(CellId("kz-9") -> CellDepartures(users = 1, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
+            )
+            _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.moves.involvesUnfinished.succeedsWith(false)
+            _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+            result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          yield assertTrue(result == Right(CellDeletion.Deleted(None)))
+        },
+        test("is refused before a retirement is recorded, and recorded with the count when the request confirms") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          val open = cell.copy(id = CellId("kz-3"))
+          val retirementId = UUID.fromString("00000000-0000-7000-8000-0000000000aa")
+          for
+            _ <- env.stored(
+              cells = Vector(closed, open),
+              departures = Map(closed.id -> CellDepartures(users = 2, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
+            )
+            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.moves.involvesUnfinished.succeedsWith(false)
+            _ <- env.random.nextUUIDv7.succeedsWith(retirementId)
+            _ <- env.retirements.create.succeedsWith(RetirementStart.Started)
+            refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+            retiring <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = true).either
+          yield assertTrue(
+            refused.left.exists(_.isInstanceOf[TopologyError.AuditHistoryKept]),
+            retiring == Right(CellDeletion.Retiring(
+              retirementId,
+              open.id,
+              Some(CellAuditHistory(closed.id, 2, more = false, keptUntil = Instant.parse("2027-01-03T10:00:00Z").plus(AuditSources.Retention))),
+            )),
+            env.retirements.create.calls.size == 1,
+          )
+        },
+      ),
+      test("a cell with more departures than a read looks at says so: the number is at least, in the refusal and after the confirmation") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+        val lastLeft = Instant.parse("2027-01-03T10:00:00Z")
+        for
+          _ <- env.stored(
+            cells = Vector(closed),
+            departures = Map(closed.id -> CellDepartures(users = UserMoveRepository.DepartureCap, lastLeftAt = lastLeft, more = true)),
+          )
+          _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.moves.involvesUnfinished.succeedsWith(false)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          plain <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          confirmed <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = true).either
+          kept = CellAuditHistory(closed.id, UserMoveRepository.DepartureCap, more = true, keptUntil = lastLeft.plus(AuditSources.Retention))
+        yield assertTrue(
+          plain == Left(TopologyError.AuditHistoryKept(kept)),
+          plain.left.exists(_.asInstanceOf[TopologyError].message.contains("at least 10000 user")),
+          confirmed == Right(CellDeletion.Deleted(Some(kept))),
+        )
+      },
+      test("what a cell holds of the audit history of users that moved out is in its status") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+        val quiet = cell.copy(id = CellId("kz-3"))
+        val lastLeft = Instant.parse("2027-01-03T10:00:00Z")
+        for
+          _ <-
+            env.stored(cells = Vector(closed, quiet), departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = lastLeft, more = false)))
+          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(closed.id).auditHistory.contains(CellAuditHistory(closed.id, 3, more = false, keptUntil = lastLeft.plus(AuditSources.Retention))),
+          statuses(quiet.id).auditHistory.isEmpty,
         )
       },
       test("a cell with a move from or to it that is not finished is refused, and nothing is deleted") {
@@ -278,7 +438,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(true)
-          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
         yield assertTrue(
           conflict(result),
           env.moves.involvesUnfinished.calls == List(closed.id),
@@ -296,9 +456,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(4))
-          refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           afterRefusal = env.repository.retireCell.calls
-          _ <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None)
+          _ <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false)
         yield assertTrue(
           conflict(refused),
           refused.left.exists(_.asInstanceOf[TopologyError].message.contains("4 refresh token")),
@@ -315,9 +475,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.failsWith(new RuntimeException("connection refused"))
-          refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
-          lost <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None).either
+          refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
+          lost <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false).either
         yield assertTrue(conflict(refused), forced.isRight, lost.isRight, env.repository.retireCell.calls.map(_._1) == List(closed.id, closed.id))
       },
       test("a cell that is slow to answer is waited for no longer than the timeout and counts as not answering") {
@@ -328,7 +488,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.returnsZIO(_ => ZIO.never)
-          fiber <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either.fork
+          fiber <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either.fork
           _ <- TestClock.adjust(TopologyService.SummaryTimeout + 1.second)
           result <- fiber.join
         yield assertTrue(conflict(result))
@@ -341,8 +501,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored(cells = Vector(closed, draining))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
           _ <- env.users.countInCell.succeedsWith(3L)
-          emptying <- env.service.deleteCell(draining.id, lost = true, force = false, heir = None).either
-          _ <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None)
+          emptying <- env.service.deleteCell(draining.id, lost = true, force = false, heir = None, discardAudit = false).either
+          _ <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false)
         yield assertTrue(
           conflict(emptying),
           env.repository.retireCell.calls.map(_._1) == List(closed.id),
@@ -372,6 +532,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
             retirement = None,
+            auditHistory = None,
           ),
           // the cell that does not answer is not an error of the request, and a cell that is not draining is never "blocked"
           statuses(silent.id) == CellStatus(
@@ -382,6 +543,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             drainBlockedSettings = Nil,
             settingsDiffer = Nil,
             retirement = None,
+            auditHistory = None,
           ),
         )
       },
@@ -633,7 +795,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
-          _ <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None)
+          _ <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false)
           refreshed <- env.refreshed.get
         yield assertTrue(refreshed == 1)
       },
@@ -700,7 +862,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           for
             _ <- ready(env, Vector(closed, open))
             _ <- env.retirements.create.succeedsWith(start)
-            result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+            result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           yield result
         for
           retiring <- refused(RetirementStart.CellRetiring)
@@ -717,7 +879,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             _ <- env.users.countInCell.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.repository.retireCell.succeedsWith(result)
-            outcome <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
+            outcome <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
           yield outcome
         for
           heirRetiring <- refused(RetireResult.HeirRetiring)
@@ -730,11 +892,11 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open))
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           recorded = env.retirements.create.calls.head
           refreshed <- env.refreshed.get
         yield assertTrue(
-          result == Right(CellDeletion.Retiring(retirementId, open.id)),
+          result == Right(CellDeletion.Retiring(retirementId, open.id, None)),
           recorded.cellId == closed.id,
           recorded.heir == open.id,
           recorded.state == RetirementState.Running,
@@ -748,23 +910,26 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- ready(env, Vector(closed, other, draining, open, heavier))
-          toHeavy <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          toHeavy <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           _ <- ready(env, Vector(closed, other, draining))
-          toClosed <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          toClosed <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           _ <- ready(env, Vector(closed, draining))
-          toDraining <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          toDraining <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(
-          toHeavy == Right(CellDeletion.Retiring(retirementId, heavier.id)),
-          toClosed == Right(CellDeletion.Retiring(retirementId, other.id)),
-          toDraining == Right(CellDeletion.Retiring(retirementId, draining.id)),
+          toHeavy == Right(CellDeletion.Retiring(retirementId, heavier.id, None)),
+          toClosed == Right(CellDeletion.Retiring(retirementId, other.id, None)),
+          toDraining == Right(CellDeletion.Retiring(retirementId, draining.id, None)),
         )
       },
       test("the heir that is asked for is the one used, when it is another cell of the partition") {
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open, heavier))
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(open.id)).either
-        yield assertTrue(result == Right(CellDeletion.Retiring(retirementId, open.id)), env.retirements.create.calls.map(_.heir) == List(open.id))
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(open.id), discardAudit = false).either
+        yield assertTrue(
+          result == Right(CellDeletion.Retiring(retirementId, open.id, None)),
+          env.retirements.create.calls.map(_.heir) == List(open.id),
+        )
       },
       test(
         "an heir that is the cell itself, is not registered, is of another partition, or is being retired itself is refused, and nothing is recorded",
@@ -773,18 +938,18 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val elsewhere = cell.copy(id = CellId("uz-1"), regionId = RegionId("tashkent"))
         for
           _ <- ready(env, Vector(closed, open, other, elsewhere), retiring = Vector(under(other, open)))
-          itself <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(closed.id)).either
-          unknown <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(CellId("kz-9"))).either
-          retiringCell <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(other.id)).either
-          otherPartition <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(elsewhere.id)).either
+          itself <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(closed.id), discardAudit = false).either
+          unknown <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(CellId("kz-9")), discardAudit = false).either
+          retiringCell <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(other.id), discardAudit = false).either
+          otherPartition <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(elsewhere.id), discardAudit = false).either
         yield assertTrue(invalid(itself), invalid(unknown), conflict(retiringCell), invalid(otherPartition), env.retirements.create.calls.isEmpty)
       },
       test("a cell that is being retired is never chosen as an heir") {
         val env = new Env
         for
           _ <- ready(env, Vector(closed, other, open), retiring = Vector(under(other, open)))
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-        yield assertTrue(result == Right(CellDeletion.Retiring(retirementId, open.id)))
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+        yield assertTrue(result == Right(CellDeletion.Retiring(retirementId, open.id, None)))
       },
       test(
         "the heir has to agree with the cell in its settings, as a move does: a cell that differs or does not answer is refused, and the next one is tried",
@@ -794,12 +959,12 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- ready(env, Vector(closed, open, heavier))
           _ <- env.fingerprints.set(closed.id, Some(FakeCellFingerprints.of(Map("issuer" -> "aaaa"))))
           _ <- env.fingerprints.set(heavier.id, Some(FakeCellFingerprints.of(Map("issuer" -> "other"))))
-          next <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-          differs <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(heavier.id)).either
+          next <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          differs <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(heavier.id), discardAudit = false).either
           _ <- env.fingerprints.set(open.id, None)
-          unreachable <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(open.id)).either
+          unreachable <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(open.id), discardAudit = false).either
         yield assertTrue(
-          next == Right(CellDeletion.Retiring(retirementId, open.id)),
+          next == Right(CellDeletion.Retiring(retirementId, open.id, None)),
           differing(differs),
           unavailable(unreachable),
           env.retirements.create.calls.size == 1,
@@ -810,7 +975,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- ready(env, Vector(closed, open))
           _ <- env.fingerprints.set(open.id, Some(FakeCellFingerprints.of(Map("issuer" -> "other"))))
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(
           result.left.exists { case TopologyError.SettingsDiffer(names) => names == List("issuer"); case _ => false },
           env.retirements.create.calls.isEmpty,
@@ -821,20 +986,20 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- ready(env, Vector(closed, open))
           _ <- env.users.countInCell.succeedsWith(2L)
-          holds <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          holds <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           _ <- env.users.countInCell.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(true)
-          moving <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-          notClosed <- env.service.deleteCell(open.id, lost = false, force = false, heir = None).either
+          moving <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          notClosed <- env.service.deleteCell(open.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(conflict(holds), conflict(moving), conflict(notClosed), env.retirements.create.calls.isEmpty)
       },
       test("a cell with a retirement under way is not deleted, and neither is the heir of one") {
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open, other), retiring = Vector(under(closed, open)))
-          again <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
-          lost <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None).either
+          again <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
+          lost <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false).either
         yield assertTrue(conflict(again), conflict(forced), conflict(lost), env.repository.retireCell.calls.isEmpty)
       },
       test("the heir of a retirement under way is not deleted, whatever the flags say") {
@@ -842,20 +1007,20 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val heirClosed = open.copy(state = CellState.Closed)
         for
           _ <- ready(env, Vector(closed, heirClosed), retiring = Vector(under(closed, heirClosed)))
-          plain <- env.service.deleteCell(heirClosed.id, lost = false, force = false, heir = None).either
-          forced <- env.service.deleteCell(heirClosed.id, lost = false, force = true, heir = None).either
-          lost <- env.service.deleteCell(heirClosed.id, lost = true, force = false, heir = None).either
+          plain <- env.service.deleteCell(heirClosed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          forced <- env.service.deleteCell(heirClosed.id, lost = false, force = true, heir = None, discardAudit = false).either
+          lost <- env.service.deleteCell(heirClosed.id, lost = true, force = false, heir = None, discardAudit = false).either
         yield assertTrue(conflict(plain), conflict(forced), conflict(lost), env.repository.retireCell.calls.isEmpty)
       },
       test("force deletes at once without handing anything over, and still records the heir for what names the cell") {
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open))
-          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
           call = env.repository.retireCell.calls.head
           refreshed <- env.refreshed.get
         yield assertTrue(
-          result == Right(CellDeletion.Deleted),
+          result == Right(CellDeletion.Deleted(None)),
           call._1 == closed.id,
           call._2 == Some(open.id),
           call._3.isEmpty,
@@ -869,10 +1034,10 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open))
-          result <- env.service.deleteCell(closed.id, lost = true, force = false, heir = Some(open.id)).either
+          result <- env.service.deleteCell(closed.id, lost = true, force = false, heir = Some(open.id), discardAudit = false).either
           call = env.repository.retireCell.calls.head
         yield assertTrue(
-          result == Right(CellDeletion.Deleted),
+          result == Right(CellDeletion.Deleted(None)),
           call._2 == Some(open.id),
           call._4,
           env.users.countInCell.calls.isEmpty,
@@ -887,15 +1052,15 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- ready(env, Vector(closed))
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
-          empty <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
+          empty <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           _ <- env.auth.departuresSummary.succeedsWith(summary(0).copy(sessions = 3))
-          sessions <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None).either
-          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
+          sessions <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          forced <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
         yield assertTrue(
-          empty == Right(CellDeletion.Deleted),
+          empty == Right(CellDeletion.Deleted(None)),
           conflict(sessions),
           sessions.left.exists(_.asInstanceOf[TopologyError].message.contains("3 session")),
-          forced == Right(CellDeletion.Deleted),
+          forced == Right(CellDeletion.Deleted(None)),
           env.repository.retireCell.calls.map(_._2) == List(None, None),
           env.retirements.create.calls.isEmpty,
         )
@@ -904,7 +1069,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- ready(env, Vector(closed, cell.copy(id = CellId("uz-1"), regionId = RegionId("tashkent"))))
-          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(CellId("uz-1"))).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = Some(CellId("uz-1")), discardAudit = false).either
         yield assertTrue(invalid(result), env.repository.retireCell.calls.isEmpty)
       },
       test("what the transaction of the deletion refuses is a refusal of the request, and no cache is refreshed") {
@@ -912,7 +1077,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- ready(env, Vector(closed, open))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.HoldsUsers)
-          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None).either
+          result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
           refreshed <- env.refreshed.get
         yield assertTrue(conflict(result), refreshed == 0)
       },

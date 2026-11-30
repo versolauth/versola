@@ -105,6 +105,28 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       audit <- f.audit.get
     yield (move, directory, audit)
 
+  /** `users` users flipped at the same instant: each has left the source cell. */
+  private def flipped(f: Fixture, users: Int) =
+    ZIO.foreachDiscard(1 to users): n =>
+      val id = UserId(UUID.fromString(f"00000000-0000-0000-0000-$n%012d"))
+      for
+        now <- Clock.instant
+        _ <- f.moves.place(id, Some(source))
+        _ <- f.moves.start(newMove(MovePhase.Arrived, now).copy(userId = id, moveId = UUID.fromString(f"00000000-0000-7000-8000-$n%012d")))
+        _ <- f.moves.flip(id, now, now)
+      yield ()
+  private def small(f: Fixture, batch: Int) =
+    Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(fiber =>
+      UserMoveProcessor.Live(
+        settings.copy(formerCellsBatch = batch),
+        f.moves,
+        f.client,
+        RecordingAudit(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[AuditDraft])(using _))),
+        fiber,
+      ),
+    )
+  private def kept(f: Fixture) = f.moves.departuresOf(source, Instant.EPOCH, 1000).map(_.fold(0L)(_.users))
+
   def spec = suite("UserMoveProcessor")(
     suite("the phases in turn")(
       test("the source is told first and the rows are read at once: its answer means no write is in flight, so nothing is waited for") {
@@ -1056,6 +1078,60 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         second <- f.moves.claimDue(Instant.EPOCH, 10, settings.lease)
       yield assertTrue(first.size == 1, second.isEmpty)
     },
+    suite("the records of the cells users left")(
+      test("a record of a departure is kept for the audit retention and deleted after it") {
+        for
+          f <- fixture
+          _ <- TestClock.setTime(Instant.parse("2026-11-20T00:00:00Z"))
+          _ <- flipped(f, 1)
+          _ <- TestClock.adjust((7 * 24 * 3600 - 1).seconds)
+          _ <- f.processor.pruneFormerCells
+          within <- kept(f)
+          _ <- TestClock.adjust(2.seconds)
+          _ <- f.processor.pruneFormerCells
+          after <- kept(f)
+        yield assertTrue(within == 1L, after == 0L)
+      },
+      test("a pass deletes in batches until one is not full, and keeps what is not old enough") {
+        for
+          f <- fixture
+          processor <- small(f, batch = 2)
+          _ <- TestClock.setTime(Instant.parse("2026-11-20T00:00:00Z"))
+          _ <- flipped(f, 5)
+          _ <- TestClock.adjust(8.days)
+          _ <- flipped(f, 0)
+          _ <- processor.pruneFormerCells
+          left <- kept(f)
+        yield assertTrue(left == 0L)
+      },
+      test("a pass takes a bounded number of batches, so a long backlog is worked off over several passes") {
+        for
+          f <- fixture
+          processor <- small(f, batch = 1)
+          _ <- TestClock.setTime(Instant.parse("2026-11-20T00:00:00Z"))
+          _ <- flipped(f, UserMoveSettings.MaxPruneBatches + 5)
+          _ <- TestClock.adjust(8.days)
+          _ <- processor.pruneFormerCells
+          afterOne <- kept(f)
+          _ <- processor.pruneFormerCells
+          afterTwo <- kept(f)
+        yield assertTrue(afterOne == 5L, afterTwo == 0L)
+      },
+      test("a pruning that fails is logged and the next pass tries again, and the processor goes on") {
+        for
+          f <- fixture
+          _ <- TestClock.setTime(Instant.parse("2026-11-20T00:00:00Z"))
+          _ <- flipped(f, 1)
+          _ <- TestClock.adjust(8.days)
+          _ <- f.moves.crashAt(1, applied = false)
+          _ <- f.processor.pruneFormerCells
+          stuck <- kept(f)
+          _ <- f.moves.revive
+          _ <- f.processor.pruneFormerCells
+          done <- kept(f)
+        yield assertTrue(stuck == 1L, done == 0L)
+      },
+    ),
   ) @@ TestAspect.silentLogging @@
     // `central_user_move_redelivered_total` is one counter of the process: the case that reads it must be the only one that moves it meanwhile
     TestAspect.sequential

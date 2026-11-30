@@ -824,6 +824,148 @@ test('deleting without handing over is an explicit forced choice that says what 
   await expect(page.locator('versola-data-table').first()).not.toContainText('kz-3');
 });
 
+/** A closed cell that users moved out of: its audit history is in its database and nowhere else. */
+const withAuditHistory = (history = { users: 3, more: false, keptUntil: '2026-12-08T10:00:00Z' }) => ({
+  ...busy,
+  cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, auditHistory: history } : item),
+});
+
+test('a cell that holds the audit history of moved-out users says so in its record, with how many and until when', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: withAuditHistory() });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  const card = panel(page, 'kz-3').getByRole('region', { name: 'Users and moves' });
+  await expect(card).toContainText('Audit history of moved-out users');
+  await expect(card).toContainText('3 users');
+  await expect(card).toContainText('kept until');
+});
+
+test('deleting a cell that holds the audit history of moved-out users warns first and sends the confirmation only when it is given', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withAuditHistory() });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await expect(dialog.getByRole('note')).toContainText('The cell holds the audit history of users that moved out of it');
+  await expect(dialog.getByRole('note')).toContainText('3 users');
+  await expect(dialog.getByRole('note')).toContainText('would be kept until');
+  // nothing is sent until the history's deletion is confirmed
+  await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeDisabled();
+  expect(deleteCellRequests(api)).toHaveLength(0);
+  await dialog.getByRole('checkbox', { name: 'Delete the audit history of 3 users with the cell' }).check();
+  await dialog.getByLabel('Heir (Optional)').selectOption('kz-1');
+  await dialog.getByRole('button', { name: 'Delete and hand over' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', heir: 'kz-1', discardAudit: 'true' });
+  await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' })).toContainText('Retiring');
+});
+
+test('a history central read no further than its cap is told as "more than 10,000 users" in the record, the warning and the box, and the request carries the flag', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withAuditHistory({ users: 10000, more: true, keptUntil: '2026-12-08T10:00:00Z' }) });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await expect(panel(page, 'kz-3').getByRole('region', { name: 'Users and moves' })).toContainText('more than 10,000 users');
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await expect(dialog.getByRole('note')).toContainText('of more than 10,000 users before');
+  await dialog.getByRole('checkbox', { name: 'Delete the audit history of more than 10,000 users with the cell' }).check();
+  await dialog.getByRole('button', { name: 'Delete and hand over' }).click();
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', discardAudit: 'true' });
+});
+
+test('un-ticking the confirmation disables the delete again, and a cell with no audit history has neither the warning nor the flag', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withAuditHistory({ users: 1, more: false, keptUntil: '2026-12-08T10:00:00Z' }) });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  const box = dialog.getByRole('checkbox', { name: 'Delete the audit history of 1 user with the cell' });
+  await box.check();
+  await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeEnabled();
+  await box.uncheck();
+  await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeDisabled();
+  expect(deleteCellRequests(api)).toHaveLength(0);
+});
+
+test('forcing the delete does not stand in for the confirmation of the audit history, and both are sent when both are given', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: withAuditHistory() });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await dialog.getByRole('checkbox', { name: 'Delete without handing over' }).check();
+  await expect(dialog.getByRole('button', { name: 'Delete without handing over' })).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: /Delete the audit history/ }).check();
+  await dialog.getByRole('button', { name: 'Delete without handing over' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', force: 'true', discardAudit: 'true' });
+  await expect(page.locator('versola-data-table').first()).not.toContainText('kz-3');
+});
+
+test('a cell alone in its partition that holds audit history is deleted only after the confirmation, which the request carries', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: alone(withAuditHistory({ users: 2, more: false, keptUntil: '2026-12-08T10:00:00Z' })) });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell' });
+  await expect(dialog).toContainText('2 users');
+  await expect(dialog).toContainText('stored in its database and nowhere else');
+  await expect(dialog.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: 'Delete the audit history of 2 users with the cell' }).check();
+  await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', discardAudit: 'true' });
+  await expect(page.locator('versola-data-table').first()).not.toContainText('kz-3');
+});
+
+test('a lost cell needs no confirmation of the audit history: nothing can be read from it, and the request does not carry the flag', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...withAuditHistory(), cells: withAuditHistory().cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) } });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  await page.getByRole('button', { name: 'Delete as lost' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', lost: 'true' });
+});
+
+test('when central refuses for audit history the console did not know of, the dialog says so with the numbers and sends nothing more', async ({ page }) => {
+  // the console read the cell before the user moved out: central's refusal is the only thing that tells it
+  const api = await loadAdminApp(page, { path: cellsPath, state: busy });
+  await page.route('**/configuration/cells?*', route => route.request().method() === 'DELETE'
+    ? route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_holds_audit', users: 4, more: false, keptUntil: '2026-12-08T10:00:00Z' }) })
+    : route.fallback());
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+  await dialog.getByRole('button', { name: 'Delete and hand over' }).click();
+  await expect(dialog.getByRole('alert')).toContainText('4 users would be lost');
+  await expect(dialog.getByRole('alert')).toContainText('not confirmed');
+  // nothing was changed: the cell is still listed and the console did not retry on its own
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await expect(page.locator('versola-data-table').first()).toContainText('kz-3');
+  expect(deleteCellRequests(api)).toHaveLength(0);
+});
+
+for (const scheme of ['light', 'dark'] as const) {
+  for (const width of [1440, 1024]) {
+    test(`the audit warning in the delete dialog fits and passes the accessibility checks in the ${scheme} theme at ${width}px`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: scheme });
+      await page.setViewportSize({ width, height: 900 });
+      await loadAdminApp(page, { path: cellsPath, state: withAuditHistory() });
+      await page.getByRole('button', { name: 'Actions for kz-3' }).click();
+      await page.getByRole('menuitem', { name: 'Delete cell kz-3' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+      await expect(dialog.getByRole('note')).toBeVisible();
+      const box = await dialog.boundingBox();
+      expect(box && box.x >= 0 && box.x + box.width <= width).toBe(true);
+      expect(await axe(page)).toEqual([]);
+      await dialog.getByRole('checkbox', { name: /Delete the audit history/ }).check();
+      expect(await axe(page)).toEqual([]);
+    });
+  }
+}
+
 test('an heir that differs in settings or does not answer is refused in the dialog, and the cell stays', async ({ page }) => {
   await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, settingsDiffer: ['sessions-secret'] } : item) } });
 

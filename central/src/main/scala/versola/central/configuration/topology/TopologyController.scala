@@ -10,7 +10,7 @@ import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.ast.Json
 import zio.json.{EncoderOps, JsonCodec}
 import zio.schema.*
-import zio.{IO, ZIO}
+import zio.{IO, UIO, ZIO}
 
 import java.time.Instant
 import java.util.UUID
@@ -115,7 +115,8 @@ object TopologyController extends AuditedController:
     }
 
   /** Deletes a closed cell with no users. Answers `204` when it is gone, and `202` with `{"retirementId", "heir"}` when the partition has another
-    * cell and the cell's answers are being copied to it first (see [[TopologyService.deleteCell]]). */
+    * cell and the cell's answers are being copied to it first (see [[TopologyService.deleteCell]]). A cell that users moved out of within the audit
+    * retention holds their audit history, and is refused with `409 cell_holds_audit` unless the request says `discardAudit=true`. */
   val deleteCellEndpoint =
     (Method.DELETE / "configuration" / "cells").audited(Audit.change("cell", Audit.delete)) -> handler { (request: Request) =>
       for
@@ -126,16 +127,26 @@ object TopologyController extends AuditedController:
         lost = request.url.queryParams.getAll("lost").headOption.contains("true")
         // `force=true`: delete now, without handing the answers it keeps for moved users to an heir; those refresh tokens and sessions stop working.
         force = request.url.queryParams.getAll("force").headOption.contains("true")
+        // `discardAudit=true`: the audit history of the users that moved out of the cell is deleted with it.
+        discardAudit = request.url.queryParams.getAll("discardAudit").headOption.contains("true")
         _ <- Audit.target(cellId)
-        response <- ZIO.serviceWithZIO[TopologyService](_.deleteCell(cellId, lost, force, heir)).map:
-          case CellDeletion.Deleted => Response.status(Status.NoContent)
-          case CellDeletion.Retiring(retirementId, heir) =>
+        response <- ZIO.serviceWithZIO[TopologyService](_.deleteCell(cellId, lost, force, heir, discardAudit)).tap(discarded).map:
+          case CellDeletion.Deleted(_) => Response.status(Status.NoContent)
+          case CellDeletion.Retiring(retirementId, heir, _) =>
             Response.json(Json.Obj("retirementId" -> Json.Str(retirementId.toString), "heir" -> Json.Str(heir)).toJson).status(Status.Accepted)
         .catchAll:
           case error: TopologyError => refusal(error)
           case failure: Throwable => ZIO.fail(failure)
       yield response
     }
+
+  /** The audit row of a deletion that destroyed the audit history of users says so, and of how many: a count, never who. */
+  private def discarded(deletion: CellDeletion): UIO[Unit] =
+    val history = deletion match
+      case CellDeletion.Deleted(history) => history
+      case CellDeletion.Retiring(_, _, history) => history
+    ZIO.foreachDiscard(history): kept =>
+      Audit.note(s"audit history of ${if kept.more then "at least " else ""}${kept.users} user(s) discarded")
 
   /** Cancels a retirement: the cell stays registered and closed; what the heir was given stays there and expires. */
   val cancelRetirementEndpoint =
@@ -174,11 +185,22 @@ object TopologyController extends AuditedController:
       case _: TopologyError.Conflict => ("topology_conflict", Status.Conflict)
       case _: TopologyError.SettingsDiffer => ("cell_settings_differ", Status.Conflict)
       case _: TopologyError.CellUnavailable => ("cell_unavailable", Status.ServiceUnavailable)
+      case _: TopologyError.AuditHistoryKept => ("cell_holds_audit", Status.Conflict)
     val body = error match
       // the names of the settings, never their values
       case TopologyError.SettingsDiffer(settings) =>
         Response.json(Json.Obj("error" -> Json.Str(code), "settings" -> Json.Arr(settings.map(Json.Str(_))*)).toJson)
       case _: TopologyError.CellUnavailable => Response.json(Json.Obj("error" -> Json.Str(code)).toJson)
+      // how many users, and until when: what the operator confirms by sending the request again with `discardAudit=true`
+      case TopologyError.AuditHistoryKept(history) =>
+        Response.json(
+          Json.Obj(
+            "error" -> Json.Str(code),
+            "users" -> Json.Num(history.users),
+            "more" -> Json.Bool(history.more),
+            "keptUntil" -> Json.Str(history.keptUntil.toString),
+          ).toJson,
+        )
       case _ => Response.text(error.message)
     Observability.setError(code, Some(error.message)).as(body.status(status))
 
@@ -199,6 +221,7 @@ case class TopologyResponse(
   * @param sessions the same for browser sessions that moved with their users
   * @param tokensUntil when the last of those tokens and sessions expires; absent with `tokens`, or when there are none
   * @param retirement the retirement of the cell under way (its answers are being copied to an heir before it is deleted), if there is one
+  * @param auditHistory what the cell still holds of the audit history of users that moved out of it; absent when it holds none
   * @param drainBlocked set on a draining cell that no open cell of its partition can take users from: `no_open_cell`, `settings_differ`
   *   (the open cells are not configured as the cell is; the names are in `drainBlockedSettings`) or `cell_unavailable` (they did not answer)
   * @param drainBlockedSettings the names of the settings the draining cell differs in from the open cells, with `settings_differ`
@@ -223,7 +246,16 @@ case class CellResponse(
     drainBlockedSettings: List[String],
     settingsDiffer: List[String],
     retirement: Option[CellRetirementResponse],
+    auditHistory: Option[CellAuditHistoryResponse],
 ) derives Schema, JsonCodec
+
+/** What a cell still holds of the audit history of users that moved out of it: deleting the cell destroys it, so the console asks for a
+  * confirmation first (`discardAudit=true` on the deletion).
+  *
+  * @param users how many users left the cell within the audit retention; at least that many when `more`
+  * @param more more departures than one read looks at (10 000): `users` is a lower bound
+  * @param keptUntil when the history of the last of them ends of itself */
+case class CellAuditHistoryResponse(users: Long, more: Boolean, keptUntil: Instant) derives Schema, JsonCodec
 
 object CellResponse:
   def of(cell: CellRecord, status: Option[CellStatus]): CellResponse =
@@ -245,6 +277,9 @@ object CellResponse:
       drainBlockedSettings = status.fold(Nil)(_.drainBlockedSettings),
       settingsDiffer = status.fold(Nil)(_.settingsDiffer),
       retirement = status.flatMap(_.retirement).map(CellRetirementResponse.of),
+      auditHistory = status.flatMap(_.auditHistory).map(history =>
+        CellAuditHistoryResponse(users = history.users, more = history.more, keptUntil = history.keptUntil),
+      ),
     )
 
 case class SetEdgeRegionRequest(
