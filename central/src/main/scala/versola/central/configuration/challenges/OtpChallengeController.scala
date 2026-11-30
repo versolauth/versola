@@ -3,8 +3,7 @@ package versola.central.configuration.challenges
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
-import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleRepository, RoleService}
-import versola.central.users.UserService
+import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.tenants.TenantId
 import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
 import versola.util.Patch

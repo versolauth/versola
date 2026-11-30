@@ -3,9 +3,9 @@ package versola.central.configuration.roles
 import versola.central.audit.{AuditHook, CentralAudit}
 import versola.central.configuration.clients.{ClientId, OAuthClientService}
 import versola.central.configuration.permissions.{Permission, PermissionService}
-import versola.central.configuration.resources.ResourceEndpointId
+import versola.central.configuration.resources.{ResourceEndpointId, ResourceId, ResourceService}
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.{CreatePermissionRequest, CreateRoleRequest, UpdatePermissionRequest, UpdateRoleRequest}
+import versola.central.configuration.{CreatePermissionRequest, CreateResourceEndpointRequest, CreateRoleRequest, UpdatePermissionRequest, UpdateRoleRequest}
 import versola.central.users.{UpdateUserRolesRequest, UserId, UserService}
 import versola.util.http.Observability
 import versola.util.audit.AuditContext
@@ -34,13 +34,18 @@ import scala.util.control.NoStackTrace
   *  - the permissions of a client, which are what a token issued to the client itself may call, are granted by creating or updating
   *    the client: a client is created only with permissions the caller holds, and changed (given permissions, deleted, or handed a
   *    new credential: a rotated secret, an enrolment token) only if it holds nothing the caller does not hold, since whoever
-  *    obtains the credential of a client holds its permissions.
+  *    obtains the credential of a client holds its permissions;
+  *  - the endpoints a permission opens are the ones its ids stand for: a resource's endpoint keeps its method and path, and an id a
+  *    permission already names is not defined anew, unless the caller may escalate.
   *
   * ==What this covers, and what it does not==
   * The ceiling covers the routes that grant permissions (roles, a user's roles, `defaultRoles`, the endpoints of a permission, the
   * permissions of a client) and the credential routes of a client that holds permissions. It does not cover taking over a user
   * account (a password or factor reset by `users:manage`) nor the secrets of resources, edges and partners; those are separate
-  * decisions with their own rules.
+  * decisions with their own rules. Nor does it cover the other settings of an endpoint (`allow`, step-up, `inject`, rate limit) or the
+  * upstream of a resource: they tune checks on a route that is already open to the holders of its permission and belong to
+  * `resources:manage`; "no weaker than before" cannot be told of two expressions. The consequence is plain: a caller that holds `users:manage` (the seeded `support` and `security`
+  * roles) can take over a user, an escalator included, so against such a role the ceiling covers grants, not accounts.
   *
   * This is the rule Kubernetes applies to roles and bindings: a subject creates or binds a role only if it already holds every
   * permission in it, with an explicit exception, the `escalate` and `bind` verbs. The exception here is [[EscalatePermission]]: a
@@ -50,9 +55,11 @@ import scala.util.control.NoStackTrace
   * What a user holds is the permissions of their active roles in the tenant of their token, read from the role cache, as edge reads
   * them for the user's own calls: a role that has just lost a permission is held at its old width until the cache refreshes, which
   * is the same delay edge applies. What a client holds is the permissions of its record, read from the repository. The role (or
-  * permission) under change is read from the repository. A role no tenant has yet defined grants nothing and is not refused. The
-  * check and the write are two steps: another administrator who changes the same role in between is held to the same rule by their
-  * own call, so the window lets nothing through that either of them could not do alone.
+  * permission) under change is read from the repository. A role no tenant has yet defined grants nothing and is not refused when it is
+  * taken away or deleted; to give one is refused (see below). The check and the write are two steps: `RoleRepository.updateRole` locks
+  * the row, but two administrators who each add a different permission to the same role after both have read it leave it holding
+  * both. That is the union of two administrators' own powers, each within their own ceiling: no single caller ends up with more than
+  * they could grant alone.
   *
   * ==Tenants==
   * One set of administrators runs all tenants, so there is no rule that the tenant of the token is the tenant of the request. The
@@ -71,7 +78,7 @@ import scala.util.control.NoStackTrace
 object RoleGrantGuard:
 
   /** What the checks read. */
-  type Env = RoleService & UserService & OAuthClientService & PermissionService
+  type Env = RoleService & UserService & OAuthClientService & PermissionService & ResourceService
 
   /** A caller that holds this is not held to the ceiling (`escalate` of Kubernetes RBAC). It opens no endpoint: it is held only to
     * be checked for. */
@@ -89,7 +96,7 @@ object RoleGrantGuard:
     * denied). Used as `.catchSome(RoleGrantGuard.refused)` on the handler. */
   val refused: PartialFunction[Throwable, UIO[Response]] =
     case denied: Denied =>
-      Observability.setError("role_grant_refused", Some(denied.message)).as(Response.text(denied.message).status(Status.Forbidden))
+      Observability.setError("role_grant_refused", Some(denied.message.take(500))).as(Response.text(denied.message).status(Status.Forbidden))
 
   private val unknown = Denied("the caller is neither a client nor a user, so what they hold cannot be checked")
 
@@ -119,7 +126,7 @@ object RoleGrantGuard:
         case _ => ZIO.fail(unknown)
 
   /** What `needed` holds that `held` does not. */
-  def missing(held: Set[Permission], needed: Set[Permission]): Set[Permission] = needed -- held
+  private def missing(held: Set[Permission], needed: Set[Permission]): Set[Permission] = needed -- held
 
   private def describe(permissions: Set[Permission]): String = permissions.toList.sorted.mkString(", ")
 
@@ -134,14 +141,13 @@ object RoleGrantGuard:
       _ <- ZIO.fail(Denied("a user may not change their own roles")).when(caller.userId.contains(body.userId) && changed.nonEmpty)
       _ <- ZIO.unless(changed.isEmpty):
         ceiling(caller):
-          for
-            beyond <- beyondOf(caller.held, body.tenantId, changed)
-            _ <- ZIO.fail(
-              Denied(
-                "roles may be given or taken away only if they grant nothing the caller does not hold; " + describeBeyond(beyond),
-              ),
-            ).when(beyond.nonEmpty)
-          yield ()
+          refuseRoles(
+            caller.held,
+            body.tenantId,
+            changed = changed,
+            added = body.add,
+            rule = "roles may be given or taken away only if they grant nothing the caller does not hold",
+          )
     yield ()
 
   /** `POST /configuration/roles`: a role is created with permissions the caller holds. */
@@ -172,14 +178,13 @@ object RoleGrantGuard:
     else
       forCaller: caller =>
         ceiling(caller):
-          for
-            beyond <- beyondOf(caller.held, tenantId, added)
-            _ <- ZIO.fail(
-              Denied(
-                "roles given to every new registration only if they grant nothing the caller does not hold; " + describeBeyond(beyond),
-              ),
-            ).when(beyond.nonEmpty)
-          yield ()
+          refuseRoles(
+            caller.held,
+            tenantId,
+            changed = added,
+            added = added,
+            rule = "roles given to every new registration only if they grant nothing the caller does not hold",
+          )
 
   /** `POST /configuration/permissions`: a permission opens only endpoints the caller can call. */
   def checkPermissionCreate(body: CreatePermissionRequest): ZIO[Env, Throwable, Unit] = forCaller: caller =>
@@ -232,6 +237,35 @@ object RoleGrantGuard:
   private def currentClientPermissions(clientId: ClientId): ZIO[Env, Throwable, Set[Permission]] =
     ZIO.serviceWithZIO[OAuthClientService](_.findClientFresh(clientId)).map(_.fold(Set.empty[Permission])(_.permissions))
 
+  /** `PUT /configuration/resources`: permissions name endpoints by id, and an id is only a label, so the endpoint an id stands for is
+    * what a permission opens. A caller that may not escalate does not change the method or the path of an endpoint the resource
+    * already has, and does not define an id that a permission already names (an endpoint deleted in one request and defined again in
+    * the next would otherwise be re-pointed). */
+  def checkResourceUpdate(resourceId: ResourceId, requested: Vector[CreateResourceEndpointRequest]): ZIO[Env, Throwable, Unit] =
+    forCaller: caller =>
+      ceiling(caller):
+        for
+          existing <- ZIO.serviceWithZIO[ResourceService](_.findResource(resourceId))
+          stored = existing.fold(Map.empty[ResourceEndpointId, (String, String)])(
+            _.endpoints.map(e => e.id -> (e.method.toUpperCase, e.path.trim)).toMap,
+          )
+          repointed = requested.filter(r => stored.get(r.id).exists(_ != (r.method.toUpperCase, r.path.trim))).map(_.id)
+          fresh = requested.map(_.id).filterNot(stored.contains).toSet
+          named <- ZIO.serviceWithZIO[PermissionService](_.getNamedEndpoints(fresh))
+          _ <- ZIO.fail(
+            Denied(
+              "an endpoint of a resource keeps its method and path unless the caller may escalate; " +
+                s"changed: ${repointed.map(_.toString).sorted.mkString(", ")}",
+            ),
+          ).when(repointed.nonEmpty)
+          _ <- ZIO.fail(
+            Denied(
+              "an endpoint id that a permission already names is defined only by a caller that may escalate; " +
+                s"named: ${named.toList.map(_.toString).sorted.mkString(", ")}",
+            ),
+          ).when(named.nonEmpty)
+        yield ()
+
   /** The endpoints the permissions the caller holds open, in the tenant of their token (of the client's record). */
   private def reachable(caller: Caller): ZIO[Env, Throwable, Set[ResourceEndpointId]] =
     ZIO.serviceWithZIO[PermissionService](_.getEndpointsForPermissions(caller.tenantId, caller.held))
@@ -244,11 +278,22 @@ object RoleGrantGuard:
     val beyond = needed -- reach
     ZIO.fail(Denied(s"$rule; not callable: ${beyond.toList.map(_.toString).sorted.mkString(", ")}")).when(beyond.nonEmpty).unit
 
-  /** The roles among `ids` that hold permissions the caller does not, read from the repository, with those permissions. A role
-    * nobody has defined holds nothing. */
-  private def beyondOf(held: Set[Permission], tenantId: TenantId, ids: Set[RoleId]): ZIO[Env, Throwable, List[(RoleId, Set[Permission])]] =
-    ZIO.foreach(ids.toList)(id => ZIO.serviceWithZIO[RoleService](_.findRole(tenantId, id)).map(id -> _)).map: roles =>
-      roles.flatMap((id, role) => role.map(r => id -> missing(held, r.permissions))).filter(_._2.nonEmpty)
+  /** Refuses the roles in `changed` that hold permissions the caller does not, read from the repository, and a role in `added` that
+    * nobody has defined: what it would grant is not known now, and whoever defines it later would be granting it unchecked. A role
+    * that is taken away (in `changed` only) and is not defined grants nothing and is not refused. */
+  private def refuseRoles(
+      held: Set[Permission],
+      tenantId: TenantId,
+      changed: Set[RoleId],
+      added: Set[RoleId],
+      rule: String,
+  ): ZIO[Env, Throwable, Unit] =
+    ZIO.foreach(changed.toList.sorted)(id => ZIO.serviceWithZIO[RoleService](_.findRole(tenantId, id)).map(id -> _)).flatMap: roles =>
+      val undefined = roles.collect { case (id, None) if added.contains(id) => id }
+      val beyond = roles.flatMap((id, role) => role.map(r => id -> missing(held, r.permissions))).filter(_._2.nonEmpty)
+      val reasons =
+        undefined.map(id => s"role '$id' is not defined, so what it would grant cannot be checked") ++ Option.when(beyond.nonEmpty)(describeBeyond(beyond))
+      ZIO.fail(Denied(s"$rule; ${reasons.mkString("; ")}")).when(reasons.nonEmpty).unit
 
   private def describeBeyond(beyond: List[(RoleId, Set[Permission])]): String =
     beyond.sortBy(_._1).map((id, perms) => s"role '$id' grants ${describe(perms)}").mkString("; ")

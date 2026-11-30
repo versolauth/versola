@@ -107,10 +107,9 @@ object AuditHook:
     // client itself.
     val user = sub.flatMap(UserId.parse(_).toOption)
     val isClient = user.isEmpty && sub.exists(id => client.contains(ClientId(id)))
-    val admin = user
     val kind =
       if isClient then (CentralAudit.Actors.Client, sub)
-      else admin.fold((CentralAudit.Actors.Service, Option.empty[String]))(id => (CentralAudit.Actors.Admin, Some(id.toString)))
+      else user.fold((CentralAudit.Actors.Service, Option.empty[String]))(id => (CentralAudit.Actors.Admin, Some(id.toString)))
     val missing = if sub.isEmpty then Some("absent") else Option.when(kind._2.isEmpty)("invalid")
     val actor = Actor(
       actorType = kind._1,

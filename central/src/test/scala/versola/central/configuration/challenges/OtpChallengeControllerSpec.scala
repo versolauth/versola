@@ -111,6 +111,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       roleSetup: Stub[RoleRepository] => UIO[Unit] = _ => ZIO.unit,
       roleVerify: Stub[RoleRepository] => TestResult = _ => assertTrue(true),
       rolesVerify: Stub[RoleService] => TestResult = _ => assertTrue(true),
+      adminHolds: Set[Permission] = held,
   ) =
     test(description) {
       for
@@ -142,7 +143,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- setup(service)
         _ <- settingsSetup(challengeSettingsService)
         _ <- roleSetup(roleRepository)
-        _ <- rolesOfTenant(usersStub, roleServiceStub)
+        _ <- rolesOfTenant(usersStub, roleServiceStub, adminHolds)
         _ <- clientsStub.findClientFresh.returnsZIO(id => ZIO.succeed(clients.get(id)))
         requestWithAuth = request.headers.header(Header.Authorization) match
           case None => request.addHeader(TestAdminAuth.basicAuthHeader)
@@ -232,15 +233,17 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   /** `support` holds what the administrator holds, `oauth-admin` more. The answers are the ones of the tenant the real service would be
     * asked in: the administrator's roles and what they grant in the tenant of their token, a role in the tenant of the request. */
-  private def rolesOfTenant(users: Stub[UserService], roleService: Stub[RoleService]): UIO[Unit] =
+  private def rolesOfTenant(users: Stub[UserService], roleService: Stub[RoleService], adminHolds: Set[Permission]): UIO[Unit] =
     users.getRoles.returnsZIO((user, t) => ZIO.succeed(if user == administrator && t == actorTenant then List(supportRoleId) else Nil)) *>
       roleService.getActivePermissionsForRoles.returnsZIO((t, ids) =>
-        ZIO.succeed(if t == actorTenant && ids == Set(supportRoleId) then held else Set.empty),
+        ZIO.succeed(if t == actorTenant && ids == Set(supportRoleId) then adminHolds else Set.empty),
       ) *>
       roleService.findRole.returnsZIO { (t, id) =>
         ZIO.succeed(
           Option.when(t == tenantId)(
             Map(
+              // the role every registration is given by default exists in the tenant and grants nothing
+              ChallengeSettingsRecord.DefaultRoleId -> RoleRecord(ChallengeSettingsRecord.DefaultRoleId, tenantId, Map.empty, Set.empty, active = true),
               supportRoleId -> RoleRecord(supportRoleId, tenantId, Map.empty, held, active = true),
               adminRoleId -> RoleRecord(adminRoleId, tenantId, Map.empty, held + Permission("security:manage"), active = true),
             ).get(id),
@@ -556,7 +559,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         ZIO.succeed(assertTrue(upserts == 0)),
     ),
     controllerTestCase(
-      description = "PUT challenge-settings refuses a default role the tenant does not have while a credential can register",
+      description = "PUT challenge-settings answers a default role the tenant does not have with 400 for a caller that may escalate, while a credential can register",
       request = upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false)),
       expectedStatus = Status.BadRequest,
       settingsSetup = service =>
@@ -564,7 +567,26 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
           service.upsertSettings.succeedsWith(()),
       roleSetup = roles => roles.findRole.succeedsWith(None),
+      adminHolds = held + RoleGrantGuard.EscalatePermission,
       verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("does not exist in tenant"))),
+      settingsVerify = (_, service) =>
+        val upserts = service.upsertSettings.times
+        ZIO.succeed(assertTrue(upserts == 0)),
+    ),
+    controllerTestCase(
+      description = "PUT challenge-settings does not give a default role nobody has defined to a caller that may not escalate",
+      request = upsertWithProfile(
+        None,
+        defaultRoles = Set(ChallengeSettingsRecord.DefaultRoleId, RoleId("ghost")),
+        emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false),
+      ),
+      expectedStatus = Status.Forbidden,
+      settingsSetup = service =>
+        service.getSettings.succeedsWith(None) *>
+          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
+          service.upsertSettings.succeedsWith(()),
+      roleSetup = roles => roles.findRole.succeedsWith(None),
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("role 'ghost' is not defined"))),
       settingsVerify = (_, service) =>
         val upserts = service.upsertSettings.times
         ZIO.succeed(assertTrue(upserts == 0)),

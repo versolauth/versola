@@ -7,11 +7,11 @@ import versola.central.configuration.*
 import versola.central.configuration.clients.{ClientId, OAuthClientRecord, OAuthClientService}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionController, PermissionService}
-import versola.central.configuration.resources.{ResourceEndpointId, ResourceService}
+import versola.central.configuration.resources.{ResourceController, ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRecord, ResourceService}
 import versola.central.configuration.tenants.TenantId
 import versola.central.users.{UpdateUserRolesRequest, UserController, UserId, UserService}
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig, TestClients}
-import versola.util.EnvName
+import versola.util.{EnvName, SecurityService}
 import versola.util.http.Observability
 import zio.*
 import zio.http.*
@@ -93,7 +93,52 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       users: Stub[UserService],
       roleService: Stub[RoleService],
       permissions: Stub[PermissionService],
+      resourceService: Stub[ResourceService],
   )
+
+  private val centralResource = ResourceId("central")
+
+  private def endpointRecord(id: ResourceEndpointId, method: String, path: String) =
+    ResourceEndpointRecord(id, path, method, false, None, Vector.empty, None, None, None, None)
+
+  /** The resource the permissions point into: `readUsers` is `GET /users`, `writeRoles` is `POST /configuration/roles`. */
+  private val centralRecord = ResourceRecord(
+    tenantId = tenant,
+    resourceId = centralResource,
+    resource = ResourceUri("https://central.example"),
+    audience = Nil,
+    endpoints = Vector(endpointRecord(readUsers, "GET", "/users"), endpointRecord(writeRoles, "POST", "/configuration/roles")),
+    secret = None,
+    previousSecret = None,
+    audienceRateLimits = Nil,
+    partnerId = None,
+  )
+
+  /** The endpoint ids some permission already names, which includes ones the resource does not have (an id left behind by a deleted endpoint). */
+  private val namedEndpoints = Set(readUsers, writeUsers, writeRoles)
+  private val freshEndpoint = endpoint(7)
+
+  private def endpointRequest(id: ResourceEndpointId, method: String, path: String) =
+    CreateResourceEndpointRequest(id, path, method, false, None, Vector.empty, None, None, None, None)
+
+  private def updateResource(
+      create: Vector[CreateResourceEndpointRequest],
+      url: URL = asActor(URL.empty / "configuration" / "resources"),
+  ) =
+    Request(
+      method = Method.PUT,
+      url = url,
+      body = Body.fromString(
+        UpdateResourceRequest(
+          resourceId = centralResource,
+          resource = None,
+          audience = PatchAudience(add = Set.empty, remove = Set.empty),
+          deleteEndpoints = Set.empty,
+          createEndpoints = create,
+          audienceRateLimits = None,
+        ).toJson,
+      ),
+    ).addHeader(json)
 
   private def asActor(
       url: URL,
@@ -123,12 +168,12 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       tracing <- tracingLayer.build
       _ <- TestClient.addRoutes(
         Observability.handleErrors(
-          ((RoleController.routes ++ UserController.routes ++ PermissionController.routes) @@ TestAuditHook.middleware).provideEnvironment(
+          ((RoleController.routes ++ UserController.routes ++ PermissionController.routes ++ ResourceController.routes) @@ TestAuditHook.middleware).provideEnvironment(
             ZEnvironment[UserService](users) ++ ZEnvironment[RoleService](roleService) ++ ZEnvironment[ResourceService](resources) ++
               ZEnvironment[OAuthClientService](clientService) ++ ZEnvironment[PermissionService](permissionService) ++
               ZEnvironment[EdgeService](stub[EdgeService]) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++
               ZEnvironment[EnvName](EnvName.Test("test")) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++ tracing ++
-              TestAuditHook.silent,
+              ZEnvironment[SecurityService](stub[SecurityService]) ++ TestAuditHook.silent,
           ),
         ),
       )
@@ -153,9 +198,12 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       _ <- permissionService.createPermission.succeedsWith(())
       _ <- permissionService.updatePermission.succeedsWith(())
       _ <- permissionService.deletePermission.succeedsWith(())
+      _ <- permissionService.getNamedEndpoints.returnsZIO(ids => ZIO.succeed(ids.intersect(namedEndpoints)))
+      _ <- resources.findResource.returnsZIO(id => ZIO.succeed(if id == centralResource then Some(centralRecord) else None))
+      _ <- resources.updateResource.succeedsWith(Right(()))
       response <- client.batched(request.addHeader(Header.Accept(MediaType.application.json)).addHeader(TestAdminAuth.basicAuthHeader))
       body <- response.body.asString
-    yield Run(response, body, users, roleService, permissionService)).provideSomeLayer[Scope](TestClient.layer)
+    yield Run(response, body, users, roleService, permissionService, resources)).provideSomeLayer[Scope](TestClient.layer)
 
   private val json = Header.ContentType(MediaType.application.json)
 
@@ -273,8 +321,16 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(patchRoles(actorId))
         yield assertTrue(r.response.status == Status.Accepted)
       },
-      test("a role nobody has defined grants nothing and is not refused") {
+      test("a role nobody has defined is not given: what it would grant is not known, and whoever defines it later would grant it unchecked") {
         for r <- run(patchRoles(otherUser, add = Set(ghost)))
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.updateRoles.calls.isEmpty, r.body.contains(ghost.toString))
+      },
+      test("a role nobody has defined may be taken away: it grants nothing") {
+        for r <- run(patchRoles(otherUser, remove = Set(ghost)))
+        yield assertTrue(r.response.status == Status.Accepted, r.users.updateRoles.calls.size == 1)
+      },
+      test("a role nobody has defined is given by a caller that may escalate") {
+        for r <- run(patchRoles(otherUser, add = Set(ghost)), userHolds = held + escalate)
         yield assertTrue(r.response.status == Status.Accepted)
       },
       test("an administrator whose tenant edge did not name is refused, since what they hold cannot be known") {
@@ -503,6 +559,45 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(user.response.status == Status.NoContent, client.response.status == Status.Created)
       },
     ),
+    suite("PUT /configuration/resources")(
+      test("an endpoint that keeps its method and path, and a new endpoint id, are accepted") {
+        for r <- run(updateResource(Vector(endpointRequest(readUsers, "GET", "/users"), endpointRequest(freshEndpoint, "GET", "/reports"))))
+        yield assertTrue(r.response.status == Status.NoContent, r.resourceService.updateResource.calls.size == 1)
+      },
+      test("an endpoint id is not pointed at another path or method by a caller that may not escalate, and nothing is written") {
+        for
+          path <- run(updateResource(Vector(endpointRequest(readUsers, "GET", "/configuration/tenants"))))
+          method <- run(updateResource(Vector(endpointRequest(readUsers, "POST", "/users"))))
+        yield assertTrue(
+          path.response.status == Status.Forbidden,
+          method.response.status == Status.Forbidden,
+          path.resourceService.updateResource.calls.isEmpty,
+          method.resourceService.updateResource.calls.isEmpty,
+          path.body.contains(readUsers.toString),
+        )
+      },
+      test("a method that differs only in case is the same method") {
+        for r <- run(updateResource(Vector(endpointRequest(readUsers, "get", " /users "))))
+        yield assertTrue(r.response.status == Status.NoContent)
+      },
+      test("an endpoint id that a permission names and the resource does not have is not defined by a caller that may not escalate") {
+        // `writeUsers` is named by `users:manage` but the resource has no such endpoint: deleted earlier, it could be defined anew anywhere
+        for r <- run(updateResource(Vector(endpointRequest(writeUsers, "POST", "/configuration/tenants"))))
+        yield assertTrue(r.response.status == Status.Forbidden, r.resourceService.updateResource.calls.isEmpty, r.body.contains(writeUsers.toString))
+      },
+      test("a user that holds access:escalate points an endpoint wherever they like") {
+        for r <- run(updateResource(Vector(endpointRequest(readUsers, "POST", "/configuration/tenants"))), userHolds = held + escalate)
+        yield assertTrue(r.response.status == Status.NoContent, r.resourceService.updateResource.calls.size == 1)
+      },
+      test("a client is held to the same rule, and one that holds access:escalate is not") {
+        val url = asClient(URL.empty / "configuration" / "resources", _: String)
+        val repoint = Vector(endpointRequest(readUsers, "POST", "/configuration/tenants"))
+        for
+          limited <- run(updateResource(repoint, url(limitedClient)))
+          escalating <- run(updateResource(repoint, url(escalatingClient)))
+        yield assertTrue(limited.response.status == Status.Forbidden, escalating.response.status == Status.NoContent)
+      },
+    ),
     suite("what a caller holds")(
       test("a user holds what their roles in the tenant of their token grant, and the role under change is read in the tenant of the request") {
         for r <- run(patchRoles(otherUser, add = Set(viewer)))
@@ -514,9 +609,9 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("a request for another tenant reads its roles there, and what the administrator holds in their own") {
         val elsewhere = TenantId("tenant-b")
-        for r <- run(patchRoles(otherUser, add = Set(admin), in = elsewhere))
+        for r <- run(patchRoles(otherUser, remove = Set(admin), in = elsewhere))
         yield assertTrue(
-          // the role is not defined in tenant-b: it grants nothing, so the change is accepted; the reads are the point
+          // the role is not defined in tenant-b: taking it away grants nothing, so the change is accepted; the reads are the point
           r.response.status == Status.Accepted,
           r.roleService.findRole.calls == List((elsewhere, admin)),
           r.users.getRoles.calls == List((actorId, actorTenant)),

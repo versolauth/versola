@@ -23,6 +23,9 @@ trait PermissionService:
     * permissions can call. */
   def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]]
 
+  /** Which of `endpointIds` some permission of any tenant already names, as the cache last read them. */
+  def getNamedEndpoints(endpointIds: Set[ResourceEndpointId]): Task[Set[ResourceEndpointId]]
+
   /** The permission as stored now, not as the cache last saw it: a decision about changing a permission is made on the endpoints it
     * opens now. */
   def findPermission(tenantId: TenantId, permission: Permission): Task[Option[PermissionRecord]]
@@ -73,6 +76,9 @@ object PermissionService:
 
     override def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]] =
       cache.get.map(_.filter(r => r.tenantId == tenantId && permissions.contains(r.id)).flatMap(_.endpointIds).toSet)
+
+    override def getNamedEndpoints(endpointIds: Set[ResourceEndpointId]): Task[Set[ResourceEndpointId]] =
+      cache.get.map(_.flatMap(_.endpointIds).toSet.intersect(endpointIds))
 
     override def getPermissionsForSync(edgeId: Option[EdgeId]): Task[Vector[PermissionRecord]] =
       edgeId match

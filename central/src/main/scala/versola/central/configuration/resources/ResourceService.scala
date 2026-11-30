@@ -25,6 +25,9 @@ trait ResourceService:
 
   def getResourcesForSync(edgeId: Option[EdgeId]): Task[Vector[ResourceRecord]]
 
+  /** The resource as stored now, not as the cache last saw it: a decision about changing its endpoints is made on what they are now. */
+  def findResource(resourceId: ResourceId): Task[Option[ResourceRecord]]
+
   def verifySecret(provided: Secret): Task[Boolean]
 
   def createResource(request: CreateResourceRequest): Task[Either[ResourceValidationError, (ResourceId, Option[Secret])]]
@@ -122,6 +125,9 @@ object ResourceService:
         resources.find(_.resourceId == ResourceId("central")).exists: resource =>
           resource.secret.exists(MessageDigest.isEqual(provided, _)) ||
             resource.previousSecret.exists(MessageDigest.isEqual(provided, _))
+
+    override def findResource(resourceId: ResourceId): Task[Option[ResourceRecord]] =
+      resourceRepository.findResource(resourceId)
 
     override def createResource(request: CreateResourceRequest): Task[Either[ResourceValidationError, (ResourceId, Option[Secret])]] =
       if !ResourceId.isValid(request.resourceId) then ZIO.left(ResourceValidationError.InvalidResourceId)

@@ -2,6 +2,7 @@ package versola.central.configuration.resources
 
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.{
   CreateResourceRequest,
@@ -22,7 +23,7 @@ import zio.json.EncoderOps
 import zio.{RIO, Task, UIO, ZIO}
 
 object ResourceController extends AuditedController:
-  type Env = Tracing & ResourceService & CentralConfig & EdgeService & SecurityService
+  type Env = Tracing & ResourceService & CentralConfig & EdgeService & SecurityService & RoleGrantGuard.Env
 
   def endpoints = List(
     getAllResourcesEndpoint,
@@ -74,16 +75,17 @@ object ResourceController extends AuditedController:
   val updateResourceRoute =
     (Method.PUT / "configuration" / "resources").audited(Audit.change("resource", Audit.update)) -> handler {
       (request: Request) =>
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[ResourceService]
           body <- request.bodyAs[UpdateResourceRequest]
           _ <- Audit.target(body.resourceId)
           _ <- Audit.changed(body, "resourceId")
+          _ <- RoleGrantGuard.checkResourceUpdate(body.resourceId, body.createEndpoints)
           result <- service.updateResource(body).tap(refused)
         yield result match
           case Right(_) => Response.status(Status.NoContent)
-          case Left(error) => Response.status(Status.BadRequest)
+          case Left(error) => Response.status(Status.BadRequest)).catchSome(RoleGrantGuard.refused)
     }
 
   val rotateSecretEndpoint =
