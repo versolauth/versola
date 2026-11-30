@@ -17,7 +17,8 @@ import java.util.Base64
   *
   * The token is written the way auth stores it, as its SHA-256, so the spec holds a token it knows without reading
   * auth's log. The row is removed afterwards. Nothing here sets a permanent password; the spec relies on the staged
-  * stack's admin not having one (a permanent password makes auth refuse the token). It writes to the auth database
+  * stack's admin not having one (a permanent password makes auth refuse the token) and on its still holding its
+  * temporary password, which the token is tied to. It writes to the auth database
   * named by `E2E_DB_*`, which must be the throwaway stack's.
   */
 object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
@@ -66,7 +67,7 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
     * opened. A plain insert: if the admin already holds a `first_login` link (a stack that was just bootstrapped and
     * is not a throwaway one) the insert fails and the real link is left alone, instead of being replaced and then
     * deleted. */
-  private def issued(login: String, token: String, validFor: Long = 3600): ZIO[Scope, Throwable, Unit] =
+  private def issued(login: String, token: String, validFor: Long = 3600, passwordAge: Long = 0): ZIO[Scope, Throwable, Unit] =
     val hash = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8))
     val store = database { connection =>
       val now = Instant.now()
@@ -74,14 +75,15 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
         // The link belongs to the admin's temporary password and carries its `created_at`, as the bootstrap writes
         // them; `consumeLink` refuses a link whose password is gone or was replaced.
         """INSERT INTO one_time_links (user_id, purpose, token_hash, created_at, expires_at)
-          |SELECT u.id, 'first_login', ?, p.created_at, ?
+          |SELECT u.id, 'first_login', ?, p.created_at + make_interval(secs => ?), ?
           |FROM users u JOIN user_passwords p ON p.user_id = u.id AND p.expires_at IS NOT NULL
           |WHERE u.login = ?""".stripMargin,
       ).nn
       try
         statement.setBytes(1, hash)
-        statement.setTimestamp(2, Timestamp.from(now.plusSeconds(validFor)))
-        statement.setString(3, login)
+        statement.setLong(2, passwordAge)
+        statement.setTimestamp(3, Timestamp.from(now.plusSeconds(validFor)))
+        statement.setString(4, login)
         statement.executeUpdate()
       finally statement.close()
     }
@@ -126,6 +128,16 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
         result._1 != ConversationStep.AccessDenied,
         result._2 == plain,
       )
+    },
+    // `passwordAge` makes the link carry a `created_at` other than the temporary password's: what a replica of a
+    // previous release leaves behind when it replaces that password and knows nothing of the link.
+    test("a token issued for a temporary password that has since been replaced is an ordinary login") {
+      for
+        login <- System.env("E2E_LOGIN").map(_.getOrElse("admin"))
+        token <- newToken
+        plain <- stepAfterLogin()
+        replaced <- ZIO.scoped(issued(login = login, token = token, passwordAge = 1) *> stepAfterLogin("link_token" -> token))
+      yield assertTrue(replaced == plain)
     },
     test("an expired token is an ordinary login: the stored row is there, but its time is up") {
       for
