@@ -28,6 +28,8 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export class VersolaUsersList extends LitElement {
   @property({ type: String }) tenantId: string | null = null;
   @property({ type: Boolean }) canManage = false;
+  /** `users:credentials`: the identifiers, a passkey removed, a password reset. */
+  @property({ type: Boolean }) canChangeCredentials = false;
   /** Whether the generated password may be shown instead of delivered — non-prod only. */
   @property({ type: Boolean }) canRevealPassword = false;
   /** Whether the admin holds `audit:read`: the user's Activity tab. */
@@ -292,6 +294,7 @@ export class VersolaUsersList extends LitElement {
           .userId=${this.route.id}
           .tenantId=${this.tenantId}
           .canManage=${this.canManage}
+          .canChangeCredentials=${this.canChangeCredentials}
           .canRevealPassword=${this.canRevealPassword}
           .edit=${this.route.edit}
           .tab=${this.route.tab}

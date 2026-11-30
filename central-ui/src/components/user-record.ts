@@ -104,6 +104,8 @@ export class VersolaUserRecord extends LitElement {
   @property({ type: String }) userId = '';
   @property({ type: String }) tenantId: string | null = null;
   @property({ type: Boolean }) canManage = false;
+  /** Whether the admin may change how the user signs in (`users:credentials`): the identifiers, a passkey removed, a password reset. */
+  @property({ type: Boolean }) canChangeCredentials = false;
   /** Whether the generated password may be shown instead of delivered: non-prod only. */
   @property({ type: Boolean }) canRevealPassword = false;
   @property({ type: String }) edit: string | null = null;
@@ -802,7 +804,7 @@ export class VersolaUserRecord extends LitElement {
       void this.loadClientNames();
     }
 
-    if ((changed.has('edit') || changed.has('user') || changed.has('canManage')) && this.user) {
+    if ((changed.has('edit') || changed.has('user') || changed.has('canManage') || changed.has('canChangeCredentials')) && this.user) {
       this.syncEditor();
     }
   }
@@ -922,6 +924,7 @@ export class VersolaUserRecord extends LitElement {
   private get editGroup(): UserEditGroup | null {
     const group = EDIT_GROUPS.find(candidate => candidate === this.edit);
     if (!group || !this.canManage) return null;
+    if (group === 'identifiers' && !this.canChangeCredentials) return null;
     if (group === 'roles' && !this.tenantId) return null;
     return group;
   }
@@ -1224,6 +1227,7 @@ export class VersolaUserRecord extends LitElement {
 
   private editButton(group: UserEditGroup, disabled = false) {
     if (!this.canManage) return nothing;
+    if (group === 'identifiers' && !this.canChangeCredentials) return nothing;
     return html`<button type="button" class="btn btn-secondary btn-sm" aria-label=${`Edit ${group}`}
       ?disabled=${disabled} @click=${() => this.openEditor(group)}>Edit</button>`;
   }
@@ -1448,8 +1452,8 @@ export class VersolaUserRecord extends LitElement {
               ${this.canManage ? html`<div class="row-actions">
                 <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Rename passkey ${name}`}
                   ?disabled=${this.busy.has(`passkey:${passkey.id}`)} @click=${() => this.renamePasskeyOf(passkey)}>Rename</button>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Delete passkey ${name}`}
-                  ?disabled=${this.busy.has(`passkey:${passkey.id}`)} @click=${() => this.deletePasskeyOf(passkey)}>Delete…</button>
+                ${this.canChangeCredentials ? html`<button type="button" class="btn btn-secondary btn-sm" aria-label=${`Delete passkey ${name}`}
+                  ?disabled=${this.busy.has(`passkey:${passkey.id}`)} @click=${() => this.deletePasskeyOf(passkey)}>Delete…</button>` : nothing}
               </div>` : nothing}
             </div>`;
         });
@@ -1463,7 +1467,7 @@ export class VersolaUserRecord extends LitElement {
         <div class="record-label">Password</div>
         <div class="record-value">Managed by the user; a temporary one can be issued.
           ${this.passwordDone ? html`<div class="status-line" role="status">${this.revealed ? 'Temporary password issued.' : 'Temporary password sent.'}</div>` : nothing}</div>
-        ${this.canManage ? html`<div><button type="button" class="btn btn-secondary btn-sm"
+        ${this.canManage && this.canChangeCredentials ? html`<div><button type="button" class="btn btn-secondary btn-sm"
           ?disabled=${noTenant || this.busy.has('password')}
           title=${noTenant ? 'Select a tenant to reset the password' : ''}
           @click=${this.openResetPassword}>Reset password…</button></div>` : html`<div></div>`}
