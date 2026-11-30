@@ -193,8 +193,8 @@ services:
     # The port is the container's own DPORT (`$$` keeps compose from interpolating it), so a port a
     # generated compose.yml moves (vps) is followed, not probed at the wrong number. start_period covers
     # a cold start (JVM, pool, schema validation) so failures in it do not count; after it, 12 failed
-    # 5s probes mark central unhealthy and `docker compose up` stops with that named, instead of
-    # leaving auth and edge to wait on a central that is not coming.
+    # 5s probes mark central unhealthy, and auth and edge stop waiting for it (see `required: false`
+    # under auth's depends_on).
     healthcheck:
       test:
         - CMD
@@ -202,7 +202,7 @@ services:
         - -c
         - >-
           exec 3<>/dev/tcp/127.0.0.1/$${DPORT:-8091} &&
-          printf 'GET /readiness HTTP/1.0\r\n\r\n' >&3 &&
+          printf 'GET /readiness HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
           head -n 1 <&3 | grep -q ' 200 '
       start_period: 180s
       interval: 5s
@@ -277,13 +277,25 @@ services:
     # `docker compose up` starts it after central is serving, not merely started. What this does not
     # cover: after a host reboot the Docker daemon starts every container by its restart policy and
     # does not honour depends_on, so auth can still come up first. It then does not hang: its caches
-    # wait up to two minutes for central (/liveness answers, /readiness stays 503), and a startup
-    # that still fails exits (VersolaApp), so `restart: unless-stopped` starts it again (#378). One restart
-    # after a reboot is therefore expected. `versola up` additionally waits for central's /readiness
-    # itself before starting auth/edge.
+    # wait up to two minutes for central (/liveness answers, /readiness stays 503, #378). If central is
+    # still unreachable or answering 5xx, they start from the configuration snapshot of the last sync
+    # and keep retrying central in the background (#566; config_snapshot_age_seconds > 0 while the
+    # snapshot is served), so no restart. A node with no usable snapshot (never synced, or rows that
+    # stopped verifying after a key rotation), or one central refuses (a wrong sync key), exits
+    # (VersolaApp) and is started again by `restart: unless-stopped`. `versola up` additionally waits
+    # for central's /readiness itself before starting auth/edge.
+    # `required: false`: compose still waits while central is `starting`, but once it is `unhealthy`
+    # (no 200 by the end of start_period plus 12 probes, or 12 failed probes later -- /readiness only
+    # drops at shutdown, so a central too busy to answer within the probe's timeout) it warns and
+    # starts auth anyway, as it did before central had a healthcheck. Without it a `versola up` right
+    # after central recovers fails: the CLI sees /readiness 200 before Docker's next probe clears
+    # `unhealthy`, and compose refuses to start a dependant of an unhealthy service. Compose honours
+    # `required: false` for `service_healthy` from 2.20.2 (2.20.0/2.20.1 accept the key but still
+    # refuse); older Compose rejects this file.
     depends_on:
       central:
         condition: service_healthy
+        required: false
       mtls-init:
         condition: service_completed_successfully
     environment:
@@ -332,6 +344,7 @@ services:
     depends_on:
       central:
         condition: service_healthy
+        required: false
       mtls-init:
         condition: service_completed_successfully
     environment:
