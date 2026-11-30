@@ -1369,14 +1369,22 @@ The link is the one place the token is printed: it is in that log line (so also 
 `auth`'s logs, an `otel-exporter` log pipeline included) and in the request line of any reverse proxy
 in front of `edge`: **the nginx that `versola` runs on a vps logs the full request line, query string
 included**, so the token is in that proxy's access log until it is spent. `auth`'s own access log
-records query parameters only if listed in `logQuery`. Auth does not keep the raw token: the database
-holds its hash. The one exception is a client that requires **PAR** or a signed request object (JAR):
-there the token travels inside the pushed or signed request, and `pushed_authorization_requests`
-holds it until the request is consumed or expires. Without `first-login-url` no token is issued. The
+records query parameters only if listed in `logQuery`. Auth does not keep the raw token in
+`one_time_links`: that table holds its hash. A signed request object (JAR) carries the token as a
+claim. A request pushed through **PAR** carries it too, and `pushed_authorization_requests` holds the
+raw token until the request is consumed, or, for a request that never is, until the cleanup
+job removes the expired row (`request_uri` is usable for 60 seconds by default; the row stays until the
+next cleanup run after that). On a vps this is the normal path, not an exception: the console client
+authenticates with mTLS there and requires PAR, so every opening of the link stores the raw token in
+that table for that time. The table is `UNLOGGED`, so the token is not in WAL or in a base backup, but
+it is in a `pg_dump` taken meanwhile. Without `first-login-url` no token is issued. The
 links live in the `one_time_links` table, and the `cleanup.tables` entry in `auth.conf` removes expired
 rows (without it an expired row just stays until the next bootstrap, a password change or a purge
-replaces it). Spending a link writes a `login.step` audit row with the step `link_first_login` and the
-user, standing in for the password step; a token that was only presented, never spent, writes nothing.
+replaces it). A spent link whose login was created hands the audit a `login.step` event with the step
+`link_first_login` and the user, standing in for the password step (best-effort, like every audit
+event: a full audit queue can drop it). A token that was only presented,
+never spent, writes nothing, and neither does a link spent by a request that then failed before its
+login was created, or whose user is gone (that request ends in `access_denied`).
 
 Open the link yourself, in the browser you will sign in with. Do not paste it into chat or mail: a
 link preview that follows it spends the token, and you are left with an ordinary sign-in page. The

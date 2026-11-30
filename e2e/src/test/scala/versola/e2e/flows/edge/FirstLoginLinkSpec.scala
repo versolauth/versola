@@ -66,7 +66,7 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
     * opened. A plain insert: if the admin already holds a `first_login` link (a stack that was just bootstrapped and
     * is not a throwaway one) the insert fails and the real link is left alone, instead of being replaced and then
     * deleted. */
-  private def issued(login: String, token: String): ZIO[Scope, Throwable, Unit] =
+  private def issued(login: String, token: String, validFor: Long = 3600): ZIO[Scope, Throwable, Unit] =
     val hash = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8))
     val store = database { connection =>
       val now = Instant.now()
@@ -77,7 +77,7 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
       try
         statement.setBytes(1, hash)
         statement.setTimestamp(2, Timestamp.from(now))
-        statement.setTimestamp(3, Timestamp.from(now.plusSeconds(3600)))
+        statement.setTimestamp(3, Timestamp.from(now.plusSeconds(validFor)))
         statement.setString(4, login)
         statement.executeUpdate()
       finally statement.close()
@@ -112,7 +112,7 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
         plain <- stepAfterLogin()
         result <- ZIO.scoped:
           for
-            _ <- issued(login, token)
+            _ <- issued(login = login, token = token)
             first <- stepAfterLogin("link_token" -> token)
             second <- stepAfterLogin("link_token" -> token)
           yield (first, second)
@@ -124,4 +124,12 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
         result._2 == plain,
       )
     },
-  ) @@ TestAspect.withLiveClock @@ TestAspect.sequential
+    test("an expired token is an ordinary login: the stored row is there, but its time is up") {
+      for
+        login <- System.env("E2E_LOGIN").map(_.getOrElse("admin"))
+        token <- newToken
+        plain <- stepAfterLogin()
+        expired <- ZIO.scoped(issued(login = login, token = token, validFor = -60) *> stepAfterLogin("link_token" -> token))
+      yield assertTrue(expired == plain)
+    },
+  ) @@ TestAspect.withLiveClock @@ TestAspect.withLiveSystem @@ TestAspect.sequential

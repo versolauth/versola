@@ -311,6 +311,27 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
           !rows.head.details.toJson.toString.contains("the-token"),
         )
       },
+      test("a spent link stays on the audit trail when the step after it fails") {
+        val env = Env()
+        val adminId = versola.user.model.UserId(UUID.randomUUID())
+        for
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.passwordRepository.consumeLink.succeedsWith(Some(ConsumedLink(adminId, OneTimeLinkPurpose.FirstLogin)))
+          _ <- env.userRepository.find.succeedsWith(Some(UserRecord.empty(adminId)))
+          _ <- env.conversationRepository.create.succeedsWith(())
+          _ <- env.conversationRouter.advance.failsWith(RuntimeException("the next step could not be prepared"))
+          result <- env.service.authorize(baseRequest.copy(linkToken = Some("the-token"))).exit
+          rows <- env.audit.of(AuthAuditKinds.LoginStep)
+        yield assertTrue(
+          result.isFailure,
+          rows.size == 1,
+          rows.head.userId == Some(adminId),
+          rows.head.details.toJson.toString.contains("link_first_login"),
+        )
+      },
       test("a token whose user no longer exists is refused, not turned into a login with the password already passed") {
         val env = Env()
         val adminId = versola.user.model.UserId(UUID.randomUUID())
@@ -322,9 +343,12 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
           _ <- env.conversationRepository.create.succeedsWith(())
           result <- env.service.authorize(baseRequest.copy(linkToken = Some("the-token"))).flip
           created = env.conversationRepository.create.times
+          rows <- env.audit.of(AuthAuditKinds.LoginStep)
         yield assertTrue(
           result == Error.AccessDenied(clientId, redirectUri, baseRequest.state, responseMode = ResponseMode.Query),
           created == 0,
+          // no step is recorded as passed for a conversation that was never created
+          rows.isEmpty,
         )
       },
       test("an unknown, expired or spent token is an ordinary login, not an error") {
@@ -364,13 +388,44 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
       },
       test("an id_token_hint that does not verify fails the request before any token is read") {
         val env = Env()
-        // Only the unverifiable-hint case: a hint that verifies takes the (None, Some(userId)) branch, which never
-        // reads the token; that ordering is not pinned by a test here.
         for
           _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
           result <- env.service.authorize(baseRequest.copy(idTokenHint = Some("not-a-jwt"), linkToken = Some("t"))).exit
           spentTimes = env.passwordRepository.consumeLink.times
         yield assertTrue(result.isFailure, spentTimes == 0)
+      },
+      test("a verified id_token_hint names the user: the token is neither read nor spent, and no password step is passed") {
+        val env = Env()
+        val uuid = UUID.randomUUID()
+        val hintUserId = versola.user.model.UserId(UUID.randomUUID())
+        val header = new JWSHeader.Builder(JWSAlgorithm.RS256)
+          .keyID("test-key-id")
+          .`type`(JOSEObjectType.JWT)
+          .build()
+        val hintClaims = new JWTClaimsSet.Builder()
+          .subject(hintUserId.toString)
+          .audience(clientId.toString)
+          .issuer("https://versolauth.com")
+          .build()
+        val jwtToken = new SignedJWT(header, hintClaims)
+        jwtToken.sign(new RSASSASigner(TestEnvConfig.privateKey))
+        for
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.conversationRepository.create.succeedsWith(())
+          _ <- env.userRepository.find.succeedsWith(Some(UserRecord.empty(hintUserId)))
+          _ <- env.conversationRouter.advance.succeedsWith(())
+          _ <- env.service.authorize(baseRequest.copy(idTokenHint = Some(jwtToken.serialize()), linkToken = Some("t")))
+          spentTimes = env.passwordRepository.consumeLink.times
+          conversation = env.conversationRepository.create.calls.head._2
+        yield assertTrue(
+          spentTimes == 0,
+          conversation.userId == Some(hintUserId),
+          conversation.amr.isEmpty,
+          !conversation.needsPasswordChange,
+        )
       },
       test("prompt=none never spends the token") {
         val env = Env()

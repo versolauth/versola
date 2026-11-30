@@ -116,6 +116,11 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
   ): Task[List[SessionRecord]] =
     Clock.instant.flatMap: now =>
       xa.transactMeasured("create-temporary-password") {
+        // Same per-user lock as the bootstrap: without it, a bootstrap that committed its link after this
+        // transaction's DELETE of the links began would leave that link working beside this reset's password.
+        sql"SELECT 1 FROM pg_advisory_xact_lock(${PostgresPasswordRepository.PasswordHistoryLockNamespace}, hashtext(${userId.toString}))"
+          .query[Int].run()
+
         // Remove any existing temporary for this user (at most one temp at a time)
         sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
            """.update.run()
@@ -143,6 +148,9 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
 
   override def deleteTemporary(userId: UserId): Task[Unit] =
     xa.transactMeasured("delete-temporary-password") {
+      // Same per-user lock as the bootstrap, for the reason given in `createTemporary`.
+      sql"SELECT 1 FROM pg_advisory_xact_lock(${PostgresPasswordRepository.PasswordHistoryLockNamespace}, hashtext(${userId.toString}))"
+        .query[Int].run()
       sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
          """.update.run()
       sql"""DELETE FROM one_time_links WHERE user_id = $userId AND purpose = ${PostgresPasswordRepository.FirstLogin}""".update.run()

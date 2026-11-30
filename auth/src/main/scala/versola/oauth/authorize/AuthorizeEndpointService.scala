@@ -189,7 +189,10 @@ object AuthorizeEndpointService:
                   case None => ordinaryLogin
                   // A purpose is accepted here only together with its case: add both.
                   case Some(ConsumedLink(userId, purpose @ OneTimeLinkPurpose.FirstLogin)) =>
-                    auditLinkSpent(authId, userId, purpose) *> createConversation(
+                    // Audited once the conversation exists, before it advances: a token whose user is gone ends in
+                    // access_denied with no conversation to point at, while a spent link whose next step then
+                    // fails is still on the trail.
+                    createConversation(
                       authId,
                       request,
                       flow,
@@ -202,6 +205,7 @@ object AuthorizeEndpointService:
                       // passed password factor and then asks for some other user's identifier.
                       missingUser = MissingUserBehavior.Deny,
                       needsPasswordChange = true,
+                      afterCreate = auditLinkSpent(authId, userId, purpose),
                     )
 
           case (Some(SessionInfo(id, session)), _) =>
@@ -410,6 +414,7 @@ object AuthorizeEndpointService:
         priorSessionId: Option[MAC.Of[SessionId]] = None,
         priorSessionUserId: Option[UserId] = None,
         needsPasswordChange: Boolean = false,
+        afterCreate: UIO[Unit] = ZIO.unit,
     ): Task[AuthorizeResponse] =
       for
         userOpt <- knownUserId match
@@ -486,6 +491,7 @@ object AuthorizeEndpointService:
         )
         authConversationTtl <- configurationService.getAuthConversationTtl(request.clientId)
         _ <- conversationRepository.create(authId, conversation, authConversationTtl)
+        _ <- afterCreate
         _ <- AuthMetrics.conversationStarted(conversation)
         r = AuthorizeResponse.Initialize(authId)
         result <-

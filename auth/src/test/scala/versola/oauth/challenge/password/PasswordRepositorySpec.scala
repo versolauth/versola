@@ -364,6 +364,20 @@ trait PasswordRepositorySpec extends DatabaseSpecBase[PasswordRepositorySpec.Env
           afterDelete <- consume(env, token(2))
         yield assertTrue(afterReplace.isEmpty, afterDelete.isEmpty)
       },
+      // A reset racing the bootstrap that issues the first link (first start, or the previous credential expired):
+      // either the reset comes first and the bootstrap finds its temporary password and issues nothing, or the
+      // bootstrap comes first and the reset revokes its link. Never both credentials, never a link left working.
+      test("a reset racing the bootstrap never leaves the link working beside the reset's temporary password") {
+        val users = (1 to 20).toList.map(n => UserId(UUID(0xb0L, n.toLong)))
+        for
+          _ <- TestClock.setTime(baseInstant)
+          _ <- ZIO.foreachParDiscard(users.zipWithIndex): (userId, n) =>
+            bootstrap(env, userId, token(n + 1)) <&>
+              env.repository.createTemporary(userId, pass(2), salt(2), baseInstant.plusSeconds(3600), PasswordChangeEffect.Untouched)
+          rows <- ZIO.foreach(users)(env.repository.list)
+          spent <- ZIO.foreach(users.indices.toList)(n => consume(env, token(n + 1)))
+        yield assertTrue(rows.forall(_.size == 1), spent.forall(_.isEmpty))
+      },
       test("a spent link says what it was for") {
         for
           _ <- TestClock.setTime(baseInstant)
