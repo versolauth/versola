@@ -103,9 +103,11 @@ object AuditHook:
     val session = param(ActorSessionParam)
     val stated = param(ActorIpParam)
     val ip = stated.flatMap(IpAddress.literal)
-    // A client credentials token's subject is the client itself.
-    val isClient = sub.exists(id => client.contains(ClientId(id)))
-    val admin = sub.filterNot(_ => isClient).flatMap(UserId.parse(_).toOption)
+    // A subject that is a user id is a user, whatever client the token was issued to; a client credentials token's subject is the
+    // client itself.
+    val user = sub.flatMap(UserId.parse(_).toOption)
+    val isClient = user.isEmpty && sub.exists(id => client.contains(ClientId(id)))
+    val admin = user
     val kind =
       if isClient then (CentralAudit.Actors.Client, sub)
       else admin.fold((CentralAudit.Actors.Service, Option.empty[String]))(id => (CentralAudit.Actors.Admin, Some(id.toString)))
