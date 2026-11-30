@@ -902,7 +902,9 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   A change of roles, of a permission or of a tenant's `defaultRoles` is held to what the caller holds: a user's roles in the tenant of
   their token, a client's permissions as its record lists them; nobody grants what they do not hold, and nobody changes their own roles.
   `access:escalate` lifts that for its holder (the `oauth-admin` role and the `utils` client hold it). A client that provisions roles or
-  permissions beyond its own needs it; give it to no other.
+  permissions beyond its own needs it; give it to no other. A client's permissions are held to the same rule: a client is created with
+  permissions the caller holds, and changed, deleted, given a new secret or an enrolment token only if it holds nothing the caller does
+  not, so a provisioning client that creates clients beyond its own permissions needs `access:escalate` too.
 
   The `ip` of an `admin.*` row is the address edge found for the caller by its own `client-ip` setting (`socket`, the peer of the
   connection, or `forwarded`, the header named by `client-ip-header`), so it is only as right as that setting: with `socket` behind a

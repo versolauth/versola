@@ -6,6 +6,7 @@ import versola.central.configuration.clients.certificates.ClientCertificateServi
 import versola.central.configuration.clients.est.ClientEstService
 import versola.central.configuration.edges.{EdgeId, EdgeService}
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.tenants.TenantId
 import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
 import versola.util.http.Unauthorized
@@ -18,7 +19,8 @@ import zio.schema.*
 
 object ClientController extends AuditedController:
   type Env =
-    Tracing & OAuthClientService & ClientCertificateService & ClientEstService & ResourceService & CentralConfig & SecurityService & EdgeService
+    Tracing & OAuthClientService & ClientCertificateService & ClientEstService & ResourceService & CentralConfig & SecurityService & EdgeService &
+      RoleGrantGuard.Env
 
   def endpoints = List(
     getAllClientsEndpoint,
@@ -256,6 +258,7 @@ object ClientController extends AuditedController:
         _ <- Audit.tenant(create.tenantId)
         // a client of a partner is in the partner's audit feed as well
         _ <- ZIO.foreachDiscard(create.partnerId)(Audit.partner)
+        _ <- RoleGrantGuard.checkClientCreate(create.permissions)
         _ <- ZIO.when(create.frontChannelLogoutUri.isDefined && create.backChannelLogoutUri.isDefined):
           ZIO.fail(InvalidClientLogoutConfiguration(create.id))
         _ <- ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateKindRegistration(kind, create))(ZIO.fail(_))
@@ -278,6 +281,7 @@ object ClientController extends AuditedController:
         update = toRequest(body)
         _ <- Audit.target(update.clientId)
         _ <- Audit.changed(body, "clientId")
+        _ <- RoleGrantGuard.checkClientUpdate(update.clientId, update.permissions.add)
         _ <- ZIO.when(hasInvalidLogoutConfiguration(update)):
           ZIO.fail(InvalidClientLogoutConfiguration(update.clientId))
         current <- service.findClient(clientIdOf(body))
@@ -314,6 +318,7 @@ object ClientController extends AuditedController:
       error: Throwable | ClientAlreadyExists | InvalidClientLogoutConfiguration | InvalidConsentUri | InvalidRegistrationConfiguration,
   ): IO[Throwable, Response] =
     error match
+      case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
       case _: ClientAlreadyExists => ZIO.succeed(Response.status(Status.Conflict))
       case _: InvalidClientLogoutConfiguration =>
         ZIO.succeed:
@@ -378,10 +383,12 @@ object ClientController extends AuditedController:
         service <- ZIO.service[OAuthClientService]
         clientId <- request.url.queryZIO[ClientId]("clientId")
         _ <- Audit.target(clientId)
+        _ <- RoleGrantGuard.checkClientCredential(clientId, "given a new secret")
         newSecret <- service.rotateClientSecret(clientId)
         response = RotateSecretResponse(Base64Url.encode(newSecret))
       yield Response.json(response.toJson))
         .catchAll {
+          case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
           case error: ClientHasNoSecret => ZIO.succeed(secretlessClientConflict(error))
           case error: Throwable => ZIO.fail(error)
         }
@@ -409,11 +416,12 @@ object ClientController extends AuditedController:
   val deleteClientEndpoint =
     (Method.DELETE / "configuration" / "clients").audited(Audit.change("client", Audit.delete)) -> handler {
       (request: Request) =>
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[OAuthClientService]
           clientId <- request.url.queryZIO[ClientId]("clientId")
           _ <- Audit.target(clientId)
+          _ <- RoleGrantGuard.checkClientCredential(clientId, "deleted")
           _ <- service.deleteClient(clientId)
-        yield Response.status(Status.NoContent)
+        yield Response.status(Status.NoContent)).catchSome(RoleGrantGuard.refused)
     }

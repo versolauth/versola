@@ -332,6 +332,13 @@ object ClientControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private def webJson(body: String): String =
     body.fromJson[Json.Obj].map(obj => Json.Obj(obj.fields.filterNot(_._1 == "permissions")).toJson).getOrElse(body)
 
+  // the callers and targets of the permission ceiling: `limited` holds `users:read`, `peer` the same, `rich` also `users:write`
+  private val limited = versola.central.TestClients.holding("limited", tenantId, Set(readPermission))
+  private val peer = versola.central.TestClients.holding("peer", tenantId, Set(readPermission))
+  private val rich = versola.central.TestClients.holding("rich", tenantId, Set(readPermission, writePermission))
+  private val peerRecord = serviceRecord.copy(id = peer.id, permissions = peer.permissions)
+  private val richRecord = serviceRecord.copy(id = rich.id, permissions = rich.permissions)
+
   private def json(method: Method, kind: String, body: String): Request =
     Request(method = method, url = URL.empty / "configuration" / "clients" / kind, body = Body.fromString(body))
       .addHeader(Header.ContentType(MediaType.application.json))
@@ -395,6 +402,8 @@ object ClientControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus: Status,
       setup: Stub[OAuthClientService] => UIO[Unit] = _ => ZIO.unit,
       verify: (Response, Stub[OAuthClientService], SecurityService) => Task[TestResult] = (_, _, _) => ZIO.succeed(assertTrue(true)),
+      caller: String = "svc",
+      known: Map[ClientId, OAuthClientRecord] = Map.empty,
   ) =
     test(description) {
       for
@@ -409,22 +418,33 @@ object ClientControllerSpec extends ZIOSpecDefault, ZIOStubs:
         securityService = security.get[SecurityService]
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            ClientController.routes.provideEnvironment(
+            (ClientController.routes @@ versola.central.audit.TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[OAuthClientService](service) ++ certificates(service) ++ ZEnvironment[
                 versola.central.configuration.resources.ResourceService,
               ](resourceService) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
                 ZEnvironment[versola.central.configuration.edges.EdgeService](edgeService) ++
-                ZEnvironment[versola.central.configuration.clients.est.ClientEstService](estService),
+                ZEnvironment[versola.central.configuration.clients.est.ClientEstService](estService) ++
+                ZEnvironment[versola.central.configuration.roles.RoleService](stub[versola.central.configuration.roles.RoleService]) ++
+                ZEnvironment[versola.central.users.UserService](stub[versola.central.users.UserService]) ++
+                ZEnvironment[versola.central.configuration.permissions.PermissionService](stub[versola.central.configuration.permissions.PermissionService]) ++
+                versola.central.audit.TestAuditHook.silent,
             ),
           ),
         )
         _ <- service.verifySecret.succeedsWith(true)
+        _ <- service.findClientFresh.returnsZIO(id =>
+          ZIO.succeed(known.get(id).orElse(Option.when(id == ClientId("svc"))(versola.central.TestClients.escalating("svc")))),
+        )
         _ <- resourceService.verifySecret.succeedsWith(true)
         _ <- setup(service)
         requestWithAuth = request.headers.header(Header.Authorization) match
           case None => request.addHeader(TestAdminAuth.basicAuthHeader)
           case _ => request
-        response <- client.batched(requestWithAuth.addHeader(Header.Accept(MediaType.application.json)))
+        response <- client.batched(
+          requestWithAuth
+            .updateURL(_.addQueryParams(List(versola.central.audit.AuditHook.ActorIdParam -> caller, versola.central.audit.AuditHook.ActorClientParam -> caller)))
+            .addHeader(Header.Accept(MediaType.application.json)),
+        )
         verifyResult <- verify(response, service, securityService)
       yield assertTrue(response.status == expectedStatus) && verifyResult
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
@@ -1136,6 +1156,122 @@ object ClientControllerSpec extends ZIOSpecDefault, ZIOStubs:
       setup = service => service.findClient.succeedsWith(Some(serviceRecord)) *> service.updateClient.succeedsWith(()),
       verify = (_, service, _) =>
         ZIO.succeed(assertTrue(service.updateClient.calls.map(_._1.accessTokenTtl) == List(Some(600L)))),
+    ),
+    // The ceiling of the role-grant guard on the permissions of a client: a client token is what holds them.
+    controllerTestCase(
+      description = "a service client is registered with permissions the caller holds",
+      request = json(Method.POST, "service", createServiceRequest.copy(permissions = Set(readPermission)).toJson),
+      expectedStatus = Status.Created,
+      setup = _.registerClient.succeedsWith(RegisteredClient(Some(rotatedSecret), registeredAt, None)),
+      caller = "limited",
+      known = Map(limited.id -> limited),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.registerClient.calls.map(_._1.permissions) == List(Set(readPermission)))),
+    ),
+    controllerTestCase(
+      description = "a service client is not registered with a permission the caller does not hold, and nothing is written",
+      request = json(Method.POST, "service", createServiceRequest.copy(permissions = Set(readPermission, writePermission)).toJson),
+      expectedStatus = Status.Forbidden,
+      caller = "limited",
+      known = Map(limited.id -> limited),
+      verify = (response, service, _) =>
+        refusedWith(response, "users:write").map(_ && assertTrue(service.registerClient.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "a client is not registered with a permission by a caller that holds `access:escalate` for it: it is not held to the ceiling",
+      request = json(Method.POST, "service", createServiceRequest.copy(permissions = Set(readPermission, writePermission)).toJson),
+      expectedStatus = Status.Created,
+      setup = _.registerClient.succeedsWith(RegisteredClient(Some(rotatedSecret), registeredAt, None)),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.registerClient.calls.size == 1)),
+    ),
+    controllerTestCase(
+      description = "a client that is a caller is held to the permissions of its own record when it registers a client",
+      request = json(Method.POST, "service", createServiceRequest.copy(permissions = Set(writePermission)).toJson),
+      expectedStatus = Status.Forbidden,
+      caller = "limited",
+      known = Map(limited.id -> limited),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.registerClient.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "a service client may be given a permission the caller holds",
+      request = json(Method.PUT, "service", UpdateServiceClientRequest.of(peer.id).copy(permissions = PatchPermissions(Set(readPermission), Set.empty)).toJson),
+      expectedStatus = Status.NoContent,
+      setup = service => service.findClient.succeedsWith(Some(peerRecord)) *> service.updateClient.succeedsWith(()),
+      caller = "limited",
+      known = Map(limited.id -> limited, peer.id -> peer),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.updateClient.calls.size == 1)),
+    ),
+    controllerTestCase(
+      description = "a service client is not given a permission the caller does not hold",
+      request = json(Method.PUT, "service", UpdateServiceClientRequest.of(peer.id).copy(permissions = PatchPermissions(Set(writePermission), Set.empty)).toJson),
+      expectedStatus = Status.Forbidden,
+      setup = service => service.findClient.succeedsWith(Some(peerRecord)) *> service.updateClient.succeedsWith(()),
+      caller = "limited",
+      known = Map(limited.id -> limited, peer.id -> peer),
+      verify = (response, service, _) => refusedWith(response, "users:write").map(_ && assertTrue(service.updateClient.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "a service client that holds more than the caller is not changed, even when the change names no permission",
+      request = json(Method.PUT, "service", UpdateServiceClientRequest.of(rich.id).copy(accessTokenTtl = Some(600L)).toJson),
+      expectedStatus = Status.Forbidden,
+      setup = service => service.findClient.succeedsWith(Some(richRecord)) *> service.updateClient.succeedsWith(()),
+      caller = "limited",
+      known = Map(limited.id -> limited, rich.id -> rich),
+      verify = (response, service, _) => refusedWith(response, "users:write").map(_ && assertTrue(service.updateClient.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "the secret of a client that holds more than the caller is not rotated",
+      request = Request(
+        method = Method.POST,
+        url = (URL.empty / "configuration" / "clients" / "rotate-secret").addQueryParams(Map("clientId" -> rich.id.toString)),
+      ),
+      expectedStatus = Status.Forbidden,
+      setup = _.rotateClientSecret.succeedsWith(rotatedSecret),
+      caller = "limited",
+      known = Map(limited.id -> limited, rich.id -> rich),
+      verify = (response, service, _) => refusedWith(response, "users:write").map(_ && assertTrue(service.rotateClientSecret.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "the secret of a client that holds what the caller holds is rotated",
+      request = Request(
+        method = Method.POST,
+        url = (URL.empty / "configuration" / "clients" / "rotate-secret").addQueryParams(Map("clientId" -> peer.id.toString)),
+      ),
+      expectedStatus = Status.Ok,
+      setup = _.rotateClientSecret.succeedsWith(rotatedSecret),
+      caller = "limited",
+      known = Map(limited.id -> limited, peer.id -> peer),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.rotateClientSecret.calls == List(peer.id))),
+    ),
+    controllerTestCase(
+      description = "a client that holds more than the caller is not deleted",
+      request = Request(
+        method = Method.DELETE,
+        url = (URL.empty / "configuration" / "clients").addQueryParams(Map("clientId" -> rich.id.toString)),
+      ),
+      expectedStatus = Status.Forbidden,
+      setup = _.deleteClient.succeedsWith(()),
+      caller = "limited",
+      known = Map(limited.id -> limited, rich.id -> rich),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.deleteClient.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "a client that holds more than the caller is deleted by a caller that holds `access:escalate`",
+      request = Request(
+        method = Method.DELETE,
+        url = (URL.empty / "configuration" / "clients").addQueryParams(Map("clientId" -> rich.id.toString)),
+      ),
+      expectedStatus = Status.NoContent,
+      setup = _.deleteClient.succeedsWith(()),
+      known = Map(rich.id -> rich),
+      verify = (_, service, _) => ZIO.succeed(assertTrue(service.deleteClient.calls == List(rich.id))),
+    ),
+    controllerTestCase(
+      description = "a client nobody has registered is not refused by the guard: the route answers for it",
+      request = json(Method.PUT, "service", UpdateServiceClientRequest.of(ClientId("nobody")).copy(accessTokenTtl = Some(600L)).toJson),
+      expectedStatus = Status.NotFound,
+      setup = _.findClient.succeedsWith(None),
+      caller = "limited",
+      known = Map(limited.id -> limited),
     ),
     test("a native update request has no field for what the kind fixes, and cannot move the client's method") {
       val fixed = Set("certificateBoundAccessTokens", "requirePushedAuthorizationRequests", "requireSignedRequestObject", "authMethod", "jwks")

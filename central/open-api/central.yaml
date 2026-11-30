@@ -329,6 +329,8 @@ paths:
           description: Client deleted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/clients/web:
     post:
@@ -362,6 +364,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -388,6 +392,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -428,6 +434,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -454,6 +462,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -494,6 +504,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -520,6 +532,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -549,6 +563,8 @@ paths:
                 $ref: '#/components/schemas/RotateSecretResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/clients/previous-secret:
     delete:
@@ -598,6 +614,8 @@ paths:
                 $ref: '#/components/schemas/EstEnrollmentTokenResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '403':
           description: The client is not registered with `estEnrollment`, or does not exist.
         '400':
@@ -3749,7 +3767,10 @@ components:
         permissions (or endpoints) that are beyond them. Nothing is changed. A role can be given or taken away
         from a user, created, changed or deleted only if it holds no permission the caller lacks; a permission
         can be created, changed or deleted only if the endpoints it opens, before and after, are endpoints the
-        caller can already call (those of the permissions it holds); a user's own roles are not theirs to change.
+        caller can already call (those of the permissions it holds); a client is registered only with permissions
+        the caller holds, and is changed, deleted, given a new secret or an enrolment token only if it holds no
+        permission the caller lacks, since whoever has its credential holds them; a user's own roles are not
+        theirs to change.
         The roles added to a tenant's `defaultRoles` (which every new registration is given) are held to the same
         rule; those already in it are not. What a user holds is the permissions of their active roles in the
         tenant of their token; what a client holds is the permissions of its record. The caller is the

@@ -514,7 +514,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("DELETE", "/configuration/clients") == BootstrapService.actorInjects,
         prod.contains("GET" -> "/users/audit"),
         // the routes the role-grant guard reads the caller of are served, and so told who the caller is (`PATCH` of the challenge settings
-        // is not registered, so no administrator reaches it through edge)
+        // and the EST enrolment-token route are not registered, so no administrator reaches them through edge)
         List(
           "PATCH" -> "/users/roles",
           "POST" -> "/configuration/roles",
@@ -524,6 +524,14 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           "POST" -> "/configuration/permissions",
           "PUT" -> "/configuration/permissions",
           "DELETE" -> "/configuration/permissions",
+          "POST" -> "/configuration/clients/web",
+          "POST" -> "/configuration/clients/native",
+          "POST" -> "/configuration/clients/service",
+          "PUT" -> "/configuration/clients/web",
+          "PUT" -> "/configuration/clients/native",
+          "PUT" -> "/configuration/clients/service",
+          "POST" -> "/configuration/clients/rotate-secret",
+          "DELETE" -> "/configuration/clients",
         ).forall(route => prod.contains(route) && injected(route._1, route._2) == params),
       )
     },

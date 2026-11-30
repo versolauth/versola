@@ -30,7 +30,17 @@ import scala.util.control.NoStackTrace
   *    settings changed;
   *  - a permission is created, changed or deleted only if the endpoints it opens, before and after, are endpoints the caller can
   *    already call (the endpoints of the permissions the caller holds): changing what a permission opens changes what every holder
-  *    of it may do, which is granting.
+  *    of it may do, which is granting;
+  *  - the permissions of a client, which are what a token issued to the client itself may call, are granted by creating or updating
+  *    the client: a client is created only with permissions the caller holds, and changed (given permissions, deleted, or handed a
+  *    new credential: a rotated secret, an enrolment token) only if it holds nothing the caller does not hold, since whoever
+  *    obtains the credential of a client holds its permissions.
+  *
+  * ==What this covers, and what it does not==
+  * The ceiling covers the routes that grant permissions (roles, a user's roles, `defaultRoles`, the endpoints of a permission, the
+  * permissions of a client) and the credential routes of a client that holds permissions. It does not cover taking over a user
+  * account (a password or factor reset by `users:manage`) nor the secrets of resources, edges and partners; those are separate
+  * decisions with their own rules.
   *
   * This is the rule Kubernetes applies to roles and bindings: a subject creates or binds a role only if it already holds every
   * permission in it, with an explicit exception, the `escalate` and `bind` verbs. The exception here is [[EscalatePermission]]: a
@@ -194,6 +204,33 @@ object RoleGrantGuard:
         current <- currentEndpoints(tenantId, permission)
         _ <- refuseEndpoints(reach, current, "a permission may be deleted only if it opens nothing the caller cannot call")
       yield ()
+
+  /** `POST /configuration/clients/web|native|service`: a client is created only with permissions the caller holds. */
+  def checkClientCreate(permissions: Set[Permission]): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    ceiling(caller)(refuseBeyond(caller.held, permissions, "a client may be created only with permissions the caller holds"))
+
+  /** `PUT /configuration/clients/web|native|service`: the client holds nothing the caller does not, and is given only permissions the
+    * caller holds. A client nobody has registered is not refused here; the route answers for it. */
+  def checkClientUpdate(clientId: ClientId, added: Set[Permission]): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    ceiling(caller):
+      for
+        current <- currentClientPermissions(clientId)
+        _ <- refuseBeyond(caller.held, current, "a client may be changed only if it holds nothing the caller does not hold")
+        _ <- refuseBeyond(caller.held, added, "a client may be given only permissions the caller holds")
+      yield ()
+
+  /** The routes that delete a client or hand a credential for it to the caller (`DELETE /configuration/clients`, `POST
+    * /configuration/clients/rotate-secret`, `POST /configuration/clients/est/enrollment-tokens`): the client holds nothing the caller
+    * does not, since the credential carries its permissions. */
+  def checkClientCredential(clientId: ClientId, what: String): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    ceiling(caller):
+      currentClientPermissions(clientId).flatMap(current =>
+        refuseBeyond(caller.held, current, s"a client may be $what only if it holds nothing the caller does not hold"),
+      )
+
+  /** What the client holds now, read from the repository; a client nobody has registered holds nothing. */
+  private def currentClientPermissions(clientId: ClientId): ZIO[Env, Throwable, Set[Permission]] =
+    ZIO.serviceWithZIO[OAuthClientService](_.findClientFresh(clientId)).map(_.fold(Set.empty[Permission])(_.permissions))
 
   /** The endpoints the permissions the caller holds open, in the tenant of their token (of the client's record). */
   private def reachable(caller: Caller): ZIO[Env, Throwable, Set[ResourceEndpointId]] =
