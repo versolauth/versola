@@ -216,6 +216,13 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
               SELECT 1 FROM user_passwords p
               WHERE p.user_id = one_time_links.user_id AND p.expires_at IS NULL
             ))
+            -- A first-login link belongs to the temporary password it was issued with (`createBootstrapCredential`
+            -- writes both with the same `created_at`). A replica of the previous release, during a rolling upgrade,
+            -- replaces or deletes that password without knowing this table; the link must not outlive it.
+            AND (purpose <> ${PostgresPasswordRepository.FirstLogin} OR EXISTS (
+              SELECT 1 FROM user_passwords t
+              WHERE t.user_id = one_time_links.user_id AND t.expires_at IS NOT NULL AND t.created_at = one_time_links.created_at
+            ))
           RETURNING user_id, purpose
         """.query[(UserId, String)].run().headOption.flatMap: (userId, purpose) =>
           OneTimeLinkPurpose.fromValue(purpose).map(ConsumedLink(userId, _))

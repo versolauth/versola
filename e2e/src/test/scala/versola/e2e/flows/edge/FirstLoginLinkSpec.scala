@@ -71,19 +71,22 @@ object FirstLoginLinkSpec extends ZIOSpec[EdgeApi & OAuthClient]:
     val store = database { connection =>
       val now = Instant.now()
       val statement = connection.prepareStatement(
+        // The link belongs to the admin's temporary password and carries its `created_at`, as the bootstrap writes
+        // them; `consumeLink` refuses a link whose password is gone or was replaced.
         """INSERT INTO one_time_links (user_id, purpose, token_hash, created_at, expires_at)
-          |SELECT id, 'first_login', ?, ?, ? FROM users WHERE login = ?""".stripMargin,
+          |SELECT u.id, 'first_login', ?, p.created_at, ?
+          |FROM users u JOIN user_passwords p ON p.user_id = u.id AND p.expires_at IS NOT NULL
+          |WHERE u.login = ?""".stripMargin,
       ).nn
       try
         statement.setBytes(1, hash)
-        statement.setTimestamp(2, Timestamp.from(now))
-        statement.setTimestamp(3, Timestamp.from(now.plusSeconds(validFor)))
-        statement.setString(4, login)
+        statement.setTimestamp(2, Timestamp.from(now.plusSeconds(validFor)))
+        statement.setString(3, login)
         statement.executeUpdate()
       finally statement.close()
     }
     ZIO.acquireRelease(store)(_ => remove(hash).ignore).flatMap(updated =>
-      ZIO.fail(RuntimeException(s"expected to store a token for the user '$login', stored $updated"))
+      ZIO.fail(RuntimeException(s"expected to store a token for the user '$login' (it needs a temporary password to belong to), stored $updated"))
         .unless(updated == 1).unit,
     )
 

@@ -57,6 +57,25 @@ object PostgresPasswordRepositorySpec extends PostgresSpec, PasswordRepositorySp
           leftBehind <- xa.connect(sql"SELECT count(*) FROM one_time_links".query[Int].run().head)
         yield assertTrue(viaToken.isEmpty, leftBehind == 1)
       },
+      // What a replica of the previous release does to the temporary password (an administrator's Reset Password,
+      // or its cleanup): it touches `user_passwords` only and leaves the link behind.
+      test("a token is refused once the temporary password it was issued with was replaced or deleted by a release that did not know it") {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- TestClock.setTime(baseInstant)
+          _ <- bootstrap(env, userId1, token(1))
+          _ <- xa.connect(
+            sql"""UPDATE user_passwords SET created_at = created_at + interval '1 second', password = decode('02', 'hex')
+                  WHERE user_id = 'a1000000-0000-0000-0000-000000000001' AND expires_at IS NOT NULL""".update.run(),
+          )
+          afterReplace <- consume(env, token(1))
+          _ <- bootstrap(env, userId2, token(2))
+          _ <- xa.connect(
+            sql"DELETE FROM user_passwords WHERE user_id = 'a2000000-0000-0000-0000-000000000002'".update.run(),
+          )
+          afterDelete <- consume(env, token(2))
+        yield assertTrue(afterReplace.isEmpty, afterDelete.isEmpty)
+      },
       // A purpose is part of the schema, and an older release may meet a row a newer one wrote: it must neither
       // spend it nor treat it as the bootstrap link.
       test("a link of a purpose this release does not know is not spent, and the first-login deletes leave it alone") {
