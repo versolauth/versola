@@ -23,6 +23,9 @@ trait RoleService:
   /** What the roles grant at the edge, which ignores an inactive role: the permissions of the active ones among `roleIds`. */
   def getActivePermissionsForRoles(tenantId: TenantId, roleIds: Set[RoleId]): Task[Set[Permission]]
 
+  /** The tenants that have defined at least one role, as the cache last read them: where a user can hold a role. */
+  def getTenantsWithRoles: Task[Set[TenantId]]
+
   /** The role as stored now, not as the cache last read it: a decision about changing a role is made on its current permissions. */
   def findRole(tenantId: TenantId, id: RoleId): Task[Option[RoleRecord]]
 
@@ -94,6 +97,9 @@ object RoleService:
           .flatMap(_.permissions)
           .toSet,
       )
+
+    override def getTenantsWithRoles: Task[Set[TenantId]] =
+      cache.get.map(_.map(_.tenantId).toSet)
 
     override def findRole(tenantId: TenantId, id: RoleId): Task[Option[RoleRecord]] =
       roleRepository.findRole(tenantId, id)

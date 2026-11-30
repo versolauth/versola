@@ -38,14 +38,26 @@ import scala.util.control.NoStackTrace
   *  - the endpoints a permission opens are the ones its ids stand for: a resource's endpoint keeps its method and path, and an id a
   *    permission already names is not defined anew, unless the caller may escalate.
   *
+  *  - the credentials of a user (a password reset or set, the email, phone or login, a passkey deleted: the routes `users:credentials`
+  *    holds) are changed only if the user holds no admin-plane permission the caller lacks: whoever changes how a user proves who they
+  *    are becomes them, so a caller cannot take over an administrator. The admin-plane permissions are the ones that open an endpoint
+  *    of central's own resource (`central`); what the user holds is read in every tenant that has roles, since a role of any tenant
+  *    can name such a permission and edge keys the permission by name. A user with no roles, or with only the permissions of other
+  *    resources, is not protected: that is what lets support reset a customer's password. A user changing their own credentials
+  *    is not refused: it raises nobody's power.
+  *
   * ==What this covers, and what it does not==
   * The ceiling covers the routes that grant permissions (roles, a user's roles, `defaultRoles`, the endpoints of a permission, the
-  * permissions of a client) and the credential routes of a client that holds permissions. It does not cover taking over a user
-  * account (a password or factor reset by `users:manage`) nor the secrets of resources, edges and partners; those are separate
-  * decisions with their own rules. Nor does it cover the other settings of an endpoint (`allow`, step-up, `inject`, rate limit) or the
-  * upstream of a resource: they tune checks on a route that is already open to the holders of its permission and belong to
-  * `resources:manage`; "no weaker than before" cannot be told of two expressions. The consequence is plain: a caller that holds `users:manage` (the seeded `support` and `security`
-  * roles) can take over a user, an escalator included, so against such a role the ceiling covers grants, not accounts.
+  * permissions of a client), the credential routes of a client that holds permissions, and the credentials of a user who holds
+  * admin-plane permissions. It does not cover the credentials of a user who holds none (by design, see above), the secrets of
+  * resources, edges and partners, nor the other settings of an endpoint (`allow`, step-up, `inject`, rate limit) or the upstream of a
+  * resource: they tune checks on a route that is already open to the holders of its permission and belong to `resources:manage`;
+  * "no weaker than before" cannot be told of two expressions. Of the routes of `users:manage`, `PATCH /users/claims` is left out too:
+  * claims describe a user and no rule of central or edge reads them to let a call through.
+  *
+  * Permissions are compared by name everywhere above except here: a role of a customer's tenant may hold permissions of that
+  * customer's own resources, which the administrator who edits it need not hold; the credentials of a user are held to the permissions
+  * that reach central itself, which is the part an attacker would take.
   *
   * This is the rule Kubernetes applies to roles and bindings: a subject creates or binds a role only if it already holds every
   * permission in it, with an explicit exception, the `escalate` and `bind` verbs. The exception here is [[EscalatePermission]]: a
@@ -265,6 +277,36 @@ object RoleGrantGuard:
             ),
           ).when(named.nonEmpty)
         yield ()
+
+  /** `POST /users/password/reset`, `POST /users/password/set`, `PATCH /users`, `DELETE /users/passkeys`: the user whose credentials
+    * change holds no admin-plane permission, in any tenant, that the caller lacks. A failure to read the user's roles is the call's:
+    * nothing is written. */
+  def checkUserCredentials(userId: UserId): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    if caller.userId.contains(userId) then ZIO.unit
+    else
+      ceiling(caller):
+        for
+          adminPlane <- adminPlanePermissions
+          tenants <- ZIO.serviceWithZIO[RoleService](_.getTenantsWithRoles)
+          held <- ZIO.foreach(tenants.toList): tenant =>
+            for
+              roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenant))
+              permissions <- ZIO.serviceWithZIO[RoleService](_.getActivePermissionsForRoles(tenant, roleIds.toSet))
+            yield permissions
+          beyond = missing(caller.held, held.flatten.toSet.intersect(adminPlane))
+          _ <- ZIO.fail(
+            Denied(
+              "the credentials of a user may be changed only if the user holds no permission of the admin API that the caller does not hold; " +
+                s"not held: ${describe(beyond)}",
+            ),
+          ).when(beyond.nonEmpty)
+        yield ()
+
+  /** The permissions that open an endpoint of central's own resource. */
+  private def adminPlanePermissions: ZIO[Env, Throwable, Set[Permission]] =
+    ZIO.serviceWithZIO[ResourceService](_.getCentralEndpointIds).flatMap(ids =>
+      ZIO.serviceWithZIO[PermissionService](_.getPermissionsOpening(ids)),
+    )
 
   /** The endpoints the permissions the caller holds open, in the tenant of their token (of the client's record). */
   private def reachable(caller: Caller): ZIO[Env, Throwable, Set[ResourceEndpointId]] =

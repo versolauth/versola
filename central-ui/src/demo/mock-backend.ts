@@ -539,7 +539,7 @@ export const defaultMyPermissions: MyPermissionsDto = {
         'oauth:read', 'oauth:manage', 'oauth:secrets',
         'access:read', 'access:manage',
         'security:read', 'security:manage',
-        'users:read', 'users:manage',
+        'users:read', 'users:manage', 'users:credentials',
         'audit:read',
         'resources:read', 'resources:manage',
         'forms:read', 'forms:manage',

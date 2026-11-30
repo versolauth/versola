@@ -910,6 +910,10 @@ roles, forms and the admin user; anything configured by hand is gone. For a sing
   `users:manage` or `oauth:manage` without `access:escalate` can give only what it holds itself, and does not give a role that is not
   defined yet. Permissions name endpoints by id, so a resource's endpoint keeps its method and path for such a caller; the other
   settings of an endpoint (`allow`, step-up, `inject`) stay `resources:manage`'s.
+  How a user signs in (a password reset, the email, phone or login, a passkey removed) is `users:credentials`, not `users:manage`, and
+  is changed only for a user who holds no permission of the admin API that the caller lacks, so an administrator's account is not taken
+  over by whoever may reset passwords; a customer's is. The default `support` and `security` roles hold it; a custom role that held
+  `users:manage` and reset passwords must be given `users:credentials` after the upgrade (bootstrap does not add it to a custom role).
 
   The `ip` of an `admin.*` row is the address edge found for the caller by its own `client-ip` setting (`socket`, the peer of the
   connection, or `forwarded`, the header named by `client-ip-header`), so it is only as right as that setting: with `socket` behind a

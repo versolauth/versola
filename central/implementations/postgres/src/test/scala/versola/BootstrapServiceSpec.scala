@@ -476,6 +476,29 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         !holders("antifraud:read").contains("viewer"),
       )
     },
+    test("the routes that change how a user signs in are users:credentials, not users:manage, and the default roles that could call them still can") {
+      import versola.central.configuration.permissions.Permission
+      val credentials = Set(endpointId("PATCH", "/users"), endpointId("DELETE", "/users/passkeys"), endpointId("POST", "/users/password/reset"))
+      def grantedBy(permission: String) =
+        BootstrapService.permissionCatalog.find(_._1 == Permission(permission)).map(_._3).getOrElse(Set.empty)
+      def holders(permission: String) =
+        BootstrapService.roleCatalog.collect { case (role, _, permissions) if permissions.contains(Permission(permission)) => role.toString }.toSet
+      // what a role can call: the endpoints of the permissions it holds
+      def callable(role: String) =
+        BootstrapService.roleCatalog.collect { case (r, _, permissions) if r.toString == role => permissions }.flatten
+          .flatMap(permission => grantedBy(permission.toString)).toSet
+      assertTrue(
+        grantedBy("users:credentials") == credentials,
+        credentials.forall(!grantedBy("users:manage").contains(_)),
+        // the account's own claims, sessions and passkey names stay with users:manage, and so does creating and deleting a user
+        grantedBy("users:manage").contains(endpointId("POST", "/users")),
+        grantedBy("users:manage").contains(endpointId("PATCH", "/users/claims")),
+        grantedBy("users:manage").contains(endpointId("PATCH", "/users/passkeys")),
+        holders("users:credentials") == holders("users:manage"),
+        holders("users:credentials") == Set("oauth-admin", "security", "support"),
+        holders("users:manage").forall(role => credentials.subsetOf(callable(role))),
+      )
+    },
     test("access:escalate opens no endpoint, is held by the administrator role only, and by the client that provisions a deployment") {
       val escalate = RoleGrantGuard.EscalatePermission
       def holders(permission: versola.central.configuration.permissions.Permission) =
@@ -533,6 +556,9 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           "POST" -> "/configuration/clients/rotate-secret",
           "DELETE" -> "/configuration/clients",
           "PUT" -> "/configuration/resources",
+          "POST" -> "/users/password/reset",
+          "PATCH" -> "/users",
+          "DELETE" -> "/users/passkeys",
         ).forall(route => prod.contains(route) && injected(route._1, route._2) == params),
       )
     },

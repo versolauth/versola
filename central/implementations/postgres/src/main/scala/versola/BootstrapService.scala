@@ -462,16 +462,25 @@ object BootstrapService:
       localized("Manage users", "Управление пользователями"),
       Set(
         endpointId("POST", "/users"),
-        endpointId("PATCH", "/users"),
         endpointId("DELETE", "/users"),
         endpointId("PATCH", "/users/claims"),
         endpointId("PATCH", "/users/passkeys"),
-        endpointId("DELETE", "/users/passkeys"),
         endpointId("PATCH", "/users/roles"),
         endpointId("DELETE", "/users/sessions"),
         endpointId("DELETE", "/users/user-agents"),
         endpointId("DELETE", "/users/refresh-tokens"),
         endpointId("POST", "/users/limits/reset"),
+      ),
+    ),
+    (
+      Permission("users:credentials"),
+      localized(
+        "Change how a user signs in: password reset, email, phone, login, passkey removal",
+        "Изменение способов входа пользователя: сброс пароля, почта, телефон, логин, удаление ключей доступа",
+      ),
+      Set(
+        endpointId("PATCH", "/users"),
+        endpointId("DELETE", "/users/passkeys"),
         endpointId("POST", "/users/password/reset"),
       ),
     ),
@@ -685,6 +694,7 @@ object BootstrapService:
           "oauth:manage",
           "users:read",
           "users:manage",
+          "users:credentials",
           "access:read",
           "security:read",
           "resources:read",
@@ -696,7 +706,7 @@ object BootstrapService:
       (
         RoleId("support"),
         localized("Support Engineer", "Инженер поддержки"),
-        List("users:read", "users:manage", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
+        List("users:read", "users:manage", "users:credentials", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
       ),
       (
         RoleId("frontend-developer"),

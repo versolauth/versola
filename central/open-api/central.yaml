@@ -1233,6 +1233,8 @@ paths:
       responses:
         '202':
           description: Patch accepted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -1640,6 +1642,8 @@ paths:
       responses:
         '202':
           description: Deletion accepted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
 
@@ -1674,6 +1678,8 @@ paths:
                 $ref: '#/components/schemas/ResetPasswordResponse'
         '204':
           description: The password was delivered over `email` or `sms`.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '400':
@@ -1703,6 +1709,8 @@ paths:
       responses:
         '204':
           description: Password set.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -3786,6 +3794,10 @@ components:
         call without a valid actor is refused with `401` before this). A caller that holds `access:escalate` is
         not held to this rule (a user still does not change their own roles). The same status answers a caller
         whose tenant (a user's) or record (a client's) is unknown, since what it holds cannot then be known.
+        The credentials of a user (`users:credentials`: a password reset or set, the email, phone or login, a passkey
+        removed) are changed only if the user holds no permission of the admin API (one that opens an endpoint of
+        central itself, in any tenant) that the caller lacks; a user with none, and a user's own credentials, are not
+        refused.
       content:
         text/plain:
           schema:
