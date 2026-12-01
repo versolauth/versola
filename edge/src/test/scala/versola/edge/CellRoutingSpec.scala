@@ -263,6 +263,38 @@ object CellRoutingSpec extends ZIOSpecDefault:
           CellRouting.placeElsewhere(two.copy(cells = Vector(one, this.two.copy(state = EdgeCellState.Closed))), "kz-1", 0.0, Set.empty) == None,
         )
       },
+      test("a placement that needs a certificate is among the cells that can take one, and one that is already bound to a cell is not re-placed") {
+        val plain = cell("kz-1", "almaty")
+        val bound = secured("kz-2")
+        val noPins = bound.copy(id = "kz-3", trust = None)
+        val noListener = plain.copy(id = "kz-4", trust = cellPins)
+        val cells = topology.copy(cells = Vector(plain, bound, noPins, noListener))
+        val rolls = (0 until 100).map(_ / 100.0)
+        def placed(routing: CellRouting, on: CellTopology = cells) = rolls.map(route(routing, _, on).toOption.flatten.map(_.id)).toSet
+        assertTrue(
+          placed(CellRouting.PlacementWithMutualTls) == Set(Some("kz-2")),
+          // without the requirement every cell takes users, as before
+          placed(CellRouting.Placement) == Set(Some("kz-1"), Some("kz-2"), Some("kz-3"), Some("kz-4")),
+          // none qualifies: the same refusal as any placement that finds no cell
+          route(CellRouting.PlacementWithMutualTls, 0.0, cells.copy(cells = Vector(plain, noPins, noListener))) == Left(CellRoutingError.NoOpenCell),
+          route(
+            CellRouting.PlacementWithMutualTls,
+            0.0,
+            cells.copy(cells = Vector(bound.copy(state = EdgeCellState.Closed))),
+          ) == Left(CellRoutingError.NoOpenCell),
+          // a request bound to a cell by what it carries goes there, listener or not
+          route(CellRouting.ByValue("v1.kz-1.abc"), 0.0, cells).toOption.flatten.map(_.id) == Some("kz-1"),
+          // placed again after a cell did not serve, among the same cells
+          CellRouting.placeElsewhere(cells.takingMutualTls, "kz-2", 0.0, Set.empty) == None,
+          CellRouting.placeElsewhere(
+            cells.copy(cells = Vector(plain, bound, bound.copy(id = "kz-5"))).takingMutualTls,
+            "kz-2",
+            0.0,
+            Set.empty,
+          ).map(_.id) ==
+            Some("kz-5"),
+        )
+      },
       test("an edge in no region places among every open cell") {
         val anywhere = topology.copy(region = None, cells = Vector(three))
         assertTrue(route(CellRouting.Placement, 0.0, anywhere).toOption.flatten.map(_.id) == Some("kz-3"))
@@ -326,6 +358,16 @@ object CellRoutingSpec extends ZIOSpecDefault:
           afterValue.length == 4,
           aside == Set("kz-1"),
         )
+      },
+      test("a native pushed request is placed only at a cell that has a pinned mutual-TLS listener") {
+        val cells = topology.copy(cells = Vector(cell("kz-1", "almaty"), secured("kz-2")))
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <- serve(_ => Response.json(pushedJson).status(Status.Created))
+          client <- ZIO.service[Client]
+          pushed <- native(client, cells).par("app", certificateMaterial, form("scope" -> "openid"))
+          seen <- hosts.get
+        yield assertTrue(pushed.status == Status.Created, seen == List("kz-2-mtls"))
       },
       test("a native cell answering 503 with Retry-After is serving: not set aside, not placed again") {
         val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty))
@@ -637,6 +679,20 @@ object CellRoutingSpec extends ZIOSpecDefault:
           url <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
           seen <- hosts.get
         yield assertTrue(seen.reverse == List("kz-1", "kz-3"), url.queryParams.map.get("request_uri").exists(_.nonEmpty))
+      },
+      test("a pushed request of a client that authenticates with a certificate is placed only at a cell that can take it") {
+        val cells = topology.copy(cells = Vector(cell("kz-1", "almaty"), secured("kz-2")))
+        val byCertificate = pushClient.copy(credential = mutualTls)
+        for
+          _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
+          hosts <- serve(_ => Response.json(pushedJson).status(Status.Created))
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, okFiles, noIdentity, table(cells))
+          _ <- sso.authorizeUri(preset, byCertificate, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
+          withCertificate <- hosts.get
+          _ <- sso.authorizeUri(preset, pushClient, "challenge", State.fromBytes(Array.fill(16)(1.toByte)), Map.empty)
+          withSecret <- hosts.get
+        yield assertTrue(withCertificate == List("kz-2-mtls"), withSecret.reverse == List("kz-2-mtls", "kz-1"))
       },
       test("a pushed request placed at a cell that did not serve is placed once at another, and that cell is left out for the window") {
         val placed = topology.copy(cells = Vector(one, two, three.copy(state = EdgeCellState.Closed)))

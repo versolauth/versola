@@ -59,8 +59,18 @@ final class SmsBudget(settings: SmsBudget.Settings, repository: SmsBudgetReposit
     else if charge then
       // Decided on the counts with the code in them: the counts before it are one fewer.
       def closedBefore(counts: SmsCounts): Option[Reason] = closed(counts.copy(sent = counts.sent - 1), conversionBreaker, limit)
-      repository.charge(key, at, counts => !enforce || closedBefore(counts).isEmpty).map: charged =>
-        verdict(closedBefore(charged.counts), enforce)
+      def charged: Task[Verdict] =
+        repository.charge(key, at, counts => !enforce || closedBefore(counts).isEmpty).map: charged =>
+          verdict(closedBefore(charged.counts), enforce)
+      // A range that is closed already, and enforces, is what a pumping flood asks for: refused on a read without the lock, which may be a
+      // moment stale. That is safe, because it only ever refuses what the hour already closed; a code that could be kept is still
+      // decided under the lock. In shadow the code goes out and is counted, so it always takes the lock.
+      if enforce then
+        repository.counts(key, at).flatMap: counts =>
+          closed(counts, conversionBreaker, limit) match
+            case Some(reason) => ZIO.succeed(Verdict(Decision.Refused, Some(reason)))
+            case None => charged
+      else charged
     else repository.counts(key, at).map(counts => verdict(closed(counts, conversionBreaker, limit), enforce))
 
   private def verdict(reason: Option[Reason], enforce: Boolean): Verdict = reason match

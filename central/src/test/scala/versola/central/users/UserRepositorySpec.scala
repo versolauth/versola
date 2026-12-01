@@ -275,6 +275,16 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           heldBack <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
         yield assertTrue(claimed.map(_.attempts) == Vector(0), heldBack.isEmpty)
       },
+      test("deferEvent holds the event back without counting an attempt") {
+        for
+          _ <- create(env, userId1, email)
+          claimed <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(claimed)(record => env.repository.deferEvent(record.id, Duration.fromSeconds(60)))
+          heldBack <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(claimed)(record => env.repository.deferEvent(record.id, Duration.fromSeconds(0)))
+          due <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+        yield assertTrue(heldBack.isEmpty, due.map(_.attempts) == Vector(0))
+      },
       test("moveToDeadLetter takes the event out of the outbox for good") {
         for
           _ <- create(env, userId1, email)

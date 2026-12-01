@@ -321,7 +321,7 @@ object UserMoveProcessor:
       for
         // The source first: the directory still names it and the move can never flip any more, so the user is served again at once,
         // whatever the target does. The discard at the target is retried until it succeeds, and keeps nobody unavailable meanwhile.
-        _ <- at(Step.Cleanup, move)(unlessGone(client.cancelDeparture(move.fromCell, move.userId)))
+        _ <- at(Step.Cleanup, move)(unlessGone(client.cancelDeparture(move.fromCell, move.userId, move.moveId)))
         _ <- at(Step.Cleanup, move)(unlessGone(client.discardArrival(move.toCell, move.userId, move.moveId)))
         now <- Clock.instant
         // the source said it has no such user (its own answer, not a failure to ask it) on every attempt: when the claim is old enough

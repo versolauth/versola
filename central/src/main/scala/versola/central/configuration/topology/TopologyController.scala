@@ -37,8 +37,8 @@ object TopologyController extends AuditedController:
   /** The cells as an `auth` knows them (#1050): where each is, whether it takes new users, and the public keys it signs its calls
     * with, which are what a cell seals a sign-in for another with and opens one with. Internal: an `auth` of a registered cell
     * or the configured one, with its token; an edge is refused (its own list is `/edge/sync/cells`, which has no keys).
-    * Answered from the cells central holds in memory ([[CellRegistry]]), a change of which is seen at once on the replica that
-    * made it and at the next refresh on the others.
+    * Answered from the cells central holds in memory ([[CellRegistry]]), which every replica replaces when a change of them is
+    * announced (`cell_change`).
     */
   val cellsSyncEndpoint =
     (Method.GET / "configuration" / "cells" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>

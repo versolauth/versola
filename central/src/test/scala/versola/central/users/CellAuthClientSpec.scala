@@ -56,7 +56,7 @@ object CellAuthClientSpec extends UnitSpecBase:
 
   private val cells = Vector(cell("kz-1", "http://kz-1.internal:9003"), cell("kz-2", "http://kz-2.internal:9003"))
 
-  class Env:
+  class Env(own: String = "local-1"):
     val configured = stub[AuthClient]
     val ofCells = Map("http://kz-1.internal:9003" -> stub[AuthClient], "http://kz-2.internal:9003" -> stub[AuthClient])
     val asked: Ref[List[String]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(List.empty[String])(using u))
@@ -65,7 +65,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     val topology = stub[TopologyRepository]
     val client = CellAuthClient(
       configured = configured,
-      configuredCell = Some(CellId("local-1")),
+      configuredCell = Some(CellId(own)),
       at = (url: URL, cell: CellId) =>
         Unsafe.unsafe(u ?=> Runtime.default.unsafe.run(asked.update(_ :+ url.encode) *> audiences.update(_ :+ cell))(using summon, u).getOrThrow())
         ofCells(url.encode)
@@ -187,17 +187,25 @@ object CellAuthClientSpec extends UnitSpecBase:
         env.ofCells.values.forall(_.supersedeSession.calls.isEmpty),
       )
     },
-    test("the nudge to read the configuration goes to every cell, and to the configured auth when there is no cell") {
-      val env = Env()
+    test("the nudge to read the configuration goes to every cell, and to the configured auth unless it is one of the registered cells") {
+      def nudged(env: Env, registered: Vector[CellRecord]) =
+        for
+          _ <- ZIO.foreachDiscard(env.ofCells.values)(_.syncConfiguration().succeedsWith(()))
+          _ <- env.configured.syncConfiguration().succeedsWith(())
+          _ <- env.topology.getCells.succeedsWith(registered)
+          _ <- env.client.syncConfiguration()
+        yield (env.ofCells.values.map(_.syncConfiguration().calls.size).toList, env.configured.syncConfiguration().calls.size)
+      val kz1Only = Vector(cells.head)
       for
-        _ <- ZIO.foreachDiscard(env.ofCells.values)(_.syncConfiguration().succeedsWith(()))
-        _ <- env.configured.syncConfiguration().succeedsWith(())
-        _ <- env.topology.getCells.succeedsWith(cells)
-        _ <- env.client.syncConfiguration()
-        withCells = (env.ofCells.values.map(_.syncConfiguration().calls.size).toList, env.configured.syncConfiguration().calls.size)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
-        _ <- env.client.syncConfiguration()
-      yield assertTrue(withCells == (List(1, 1), 0), env.configured.syncConfiguration().calls.size == 1)
+        elsewhere <- nudged(Env("local-1"), kz1Only)
+        registered <- nudged(Env("kz-1"), kz1Only)
+        none <- nudged(Env("local-1"), Vector.empty)
+      yield assertTrue(
+        // the configured auth is not a registered cell, so it is reached as well as the cell
+        elsewhere == (List(1, 0), 1),
+        registered == (List(1, 0), 0),
+        none == (List(0, 0), 1),
+      )
     },
     test("the rule catalogue and the status of the configured auth stay with it") {
       val env = Env()
@@ -230,7 +238,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       )
     },
     test("a preview is asked of every cell and answers the sum of what they matched and saw, with the value of the first") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <-
@@ -244,7 +252,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       )
     },
     test("a preview of a value no cell has a column for is not counted, and one cell that counts it is enough") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <- env.ofCells(kz1).previewAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.1", Some(PreviewResponse(matched = None, total = 100))))
@@ -253,7 +261,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       yield assertTrue(uncounted.preview.contains(PreviewResponse(matched = None, total = 150)))
     },
     test("a preview fails when one cell cannot answer: a sum without it would understate what the entry does") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <-
@@ -263,7 +271,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       yield assertTrue(failed.left.exists(_.isInstanceOf[RuntimeException]))
     },
     test("a cell's refusal of an entry fails the preview with that refusal") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <- env.ofCells(kz1).previewAntifraudListEntry.failsWith(AntifraudListError.Invalid("not an IP address"))
@@ -283,7 +291,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       )
     },
     test("the hits of an entry are summed over the cells, with the latest time") {
-      val env = Env()
+      val env = Env("kz-1")
       val shared = UUID.fromString("00000000-0000-0000-0000-0000000000e1")
       val onlyInKz2 = UUID.fromString("00000000-0000-0000-0000-0000000000e2")
       val early = Instant.parse("2026-11-01T00:00:00Z")
@@ -301,7 +309,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       )
     },
     test("the hits of a cell that does not answer are left out, and the others are answered") {
-      val env = Env()
+      val env = Env("kz-1")
       val shared = UUID.fromString("00000000-0000-0000-0000-0000000000e1")
       val at = Instant.parse("2026-11-01T00:00:00Z")
       for
@@ -312,7 +320,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       yield assertTrue(hits == List(ListHits(id = shared, count = 3, lastAt = at)))
     } @@ TestAspect.silentLogging,
     test("the reset of the counters goes to every cell and answers the highest generation") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <- env.ofCells(kz1).resetAntifraudCounters.succeedsWith(ResetCountersResponse(5))
@@ -325,7 +333,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       )
     },
     test("the reset fails when one cell cannot be reached: the operator is not told it is done while a cell still counts") {
-      val env = Env()
+      val env = Env("kz-1")
       for
         _ <- env.topology.getCells.succeedsWith(cells)
         _ <- env.ofCells(kz1).resetAntifraudCounters.succeedsWith(ResetCountersResponse(5))
@@ -453,9 +461,10 @@ object CellAuthClientSpec extends UnitSpecBase:
         plain.count(_._1 == "kz-1.internal") == 2,
         plain.count(_._1 == "kz-2.internal") == 2,
         // the configured auth has no cell id: its audience is `auth`
-        plain.filter(_._1 == "localhost").map(_._2) == List((service, List("auth"))),
+        // (the deletion of a user of no cell and the nudge, which reaches the configured auth too: it is none of the cells)
+        plain.filter(_._1 == "localhost").map(_._2) == List((service, List("auth")), (service, List("auth"))),
         // with one, it is that
-        namedCalls.filter(_._1 == "localhost").map(_._2) == List((service, List("eu-1"))),
+        namedCalls.filter(_._1 == "localhost").map(_._2) == List((service, List("eu-1")), (service, List("eu-1"))),
       )
     },
     test("a call of a move goes to the cell it is addressed to, whatever cell the directory names for the user, and to no other") {

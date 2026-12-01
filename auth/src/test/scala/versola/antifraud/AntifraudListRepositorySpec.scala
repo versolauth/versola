@@ -521,6 +521,17 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
           hits <- repository.hits(List(old.id, renewed.id))
         yield assertTrue(wrote, active.map(_.id) == List(renewed.id), hits.isEmpty)
       },
+      test("a delta that re-adds a value under a new id replaces the expired entry the copy still keeps, with no removal sent") {
+        val stale = entry(value = "same", expiresAt = Some(at.minusSeconds(60)))
+        val other = entry(value = "other")
+        val renewed = entry(value = "same")
+        for
+          _ <- replace(List(stale, other), 1)
+          wrote <- repository.applyChanges(List(renewed), Nil, from = 1, to = 2)
+          active <- repository.loadActive(at)
+          version <- repository.version
+        yield assertTrue(wrote, active.map(_.id).toSet == Set(renewed.id, other.id), version == 2L)
+      },
       test("a row is written only when a copied field differs, by a whole copy and by a delta") {
         val staying = entry(value = "staying")
         val other = entry(value = "other")

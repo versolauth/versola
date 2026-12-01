@@ -197,6 +197,14 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
             WHERE id = $id""".update.run()
     .unit
 
+  override def deferEvent(id: UUID, delay: Duration): Task[Unit] =
+    val seconds = delay.toSeconds
+    xa.connectMeasured("defer-event"):
+      sql"""UPDATE user_outbox SET
+              next_attempt_at = NOW() + ($seconds || ' seconds')::interval
+            WHERE id = $id""".update.run()
+    .unit
+
   override def moveToDeadLetter(id: UUID, error: String): Task[Unit] =
     xa.transactMeasured("move-event-to-dead-letter"):
       sql"""INSERT INTO user_outbox_dead (id, user_id, event_type, payload, attempts, failed_at, error)

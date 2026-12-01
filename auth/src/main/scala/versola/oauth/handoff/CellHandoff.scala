@@ -97,6 +97,7 @@ object CellHandoff:
     case AnotherBrowser extends Refused("not the browser the sign-in was started in")
     case Replayed extends Refused("presented before")
     case Purpose extends Refused("sealed for another use than a handoff")
+    case Busy extends Refused("too many seals are being opened")
 
   /** What an authorization request asked for, as the parameters of `/authorize` it was made with or resolved to, with
     * the address typed as its `login_hint`. The home cell validates them as it validates any authorization request.
@@ -284,6 +285,7 @@ object CellHandoff:
       case CellEnvelope.Refused.Elsewhere => Refused.Elsewhere
       case CellEnvelope.Refused.NotACell => Refused.NotACell
       case CellEnvelope.Refused.WrongPurpose => Refused.Purpose
+      case CellEnvelope.Refused.Busy => Refused.Busy
 
     /** The session this sign-in replaces, as the home cell can name it: the one handed here with the sign-in, or this
       * cell's own, by its public id. A session that cannot be read is left out, and stays until it expires: the

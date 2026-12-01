@@ -3,6 +3,7 @@ package versola.antifraud
 import zio.{Task, ZIO}
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicInteger
 import scala.collection.mutable
 
 /** A [[SmsBudgetRepository]] in memory, for the specs of what uses it. It keeps what the contract says (see
@@ -16,6 +17,9 @@ final class InMemorySmsBudgetRepository extends SmsBudgetRepository:
 
   @volatile var failing: Boolean = false
 
+  /** How many times `charge` was called (it is the call that takes the range's lock in Postgres). */
+  val charges = AtomicInteger(0)
+
   private def failIfAsked[A](effect: => A): Task[A] =
     if failing then ZIO.fail(RuntimeException("the database is down")) else ZIO.attempt(synchronized(effect))
 
@@ -24,6 +28,7 @@ final class InMemorySmsBudgetRepository extends SmsBudgetRepository:
       .foldLeft(SmsCounts(0, 0))((total, counts) => SmsCounts(sent = total.sent + counts.sent, verified = total.verified + counts.verified))
 
   override def charge(range: SmsRange, at: Instant, keep: SmsCounts => Boolean): Task[SmsCharge] =
+    charges.incrementAndGet()
     failIfAsked:
       val minute = minuteOf(at)
       val own = rows.getOrElse((range, minute), SmsCounts(0, 0))

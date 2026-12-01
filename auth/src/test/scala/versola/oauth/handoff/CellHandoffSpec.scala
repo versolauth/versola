@@ -222,13 +222,13 @@ object CellHandoffSpec extends UnitSpecBase:
         first <- at(Some("kz-1"))
         third <- at(Some("kz-3"))
         ticket <- first.seal(record, Left(email), home)
-        // a cell that holds another key cannot read it: the cell inside is the one the key was chosen for
+        // the routing key in front names another cell, so nothing is decrypted
         elsewhere <- third.open(ticket).either
         // the key in front is a hint for the router: changing it does not change who can read the seal
         relabelled <- third.open(ticket.replace("v1.kz-2.", "v1.kz-3.")).either
         notACell <- at(None).flatMap(_.open(ticket).either)
       yield assertTrue(
-        elsewhere == Left(CellHandoff.Refused.Forged),
+        elsewhere == Left(CellHandoff.Refused.Elsewhere),
         relabelled == Left(CellHandoff.Refused.Forged),
         notACell == Left(CellHandoff.Refused.NotACell),
       )
@@ -253,7 +253,7 @@ object CellHandoffSpec extends UnitSpecBase:
         foreign == Left(CellHandoff.Refused.Forged),
         impersonated == Left(CellHandoff.Refused.Forged),
         garbage == Left(CellHandoff.Refused.Malformed),
-        shortCiphertext == Left(CellHandoff.Refused.Forged),
+        shortCiphertext == Left(CellHandoff.Refused.Malformed),
         bare.isLeft,
       )
     },
@@ -349,7 +349,7 @@ object CellHandoffSpec extends UnitSpecBase:
           third <- at(Some("kz-3"))
           ticket <- first.sealSubmission(record, home, cookie, None)
           elsewhere <- third.open(ticket).either
-        yield assertTrue(elsewhere == Left(CellHandoff.Refused.Forged))
+        yield assertTrue(elsewhere == Left(CellHandoff.Refused.Elsewhere))
       },
     ),
     // versolauth/versola#1050: each cell has a key of its own; nothing is shared between them.
@@ -703,7 +703,7 @@ object CellHandoffSpec extends UnitSpecBase:
           audienceOther <- forgedRegistration(audience = List("kz-3")).flatMap(second.openRegistration(_).either)
           payloadOther <- forgedRegistration(to = "kz-3").flatMap(second.openRegistration(_).either)
         yield assertTrue(
-          elsewhere == Left(CellHandoff.Refused.Forged),
+          elsewhere == Left(CellHandoff.Refused.Elsewhere),
           notACell == Left(CellHandoff.Refused.NotACell),
           audienceOther == Left(CellHandoff.Refused.Elsewhere),
           payloadOther == Left(CellHandoff.Refused.Elsewhere),

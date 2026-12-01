@@ -48,12 +48,8 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
     val repo = stub[CellRetirementRepository]
     val topology = stub[TopologyRepository]
     val client = stub[AuthClient]
-    val refreshed = Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(0))
-    val registry: CellRegistry = new CellRegistry:
-      override def all: UIO[Vector[CellRecord]] = ZIO.succeed(Vector.empty)
-      override def refreshNow: Task[Unit] = refreshed.update(_ + 1)
     def processor: UIO[CellRetirementProcessor.Live] =
-      Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(CellRetirementProcessor.Live(settings, repo, topology, registry, client, _))
+      Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(CellRetirementProcessor.Live(settings, repo, topology, client, _))
 
     /** The cell is closed and registered, the heir takes what it is given, and the store accepts what is written. */
     val ready: UIO[Unit] =
@@ -77,7 +73,6 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           case _ => ZIO.succeed(exported(None, 1))
         processor <- env.processor
         _ <- processor.drive(retirement)
-        refreshed <- env.refreshed.get
       yield assertTrue(
         env.client.exportTombstones.calls.map(call => (call._1, call._2, call._3, call._4, call._5)) == List(
           (from, id, heir, None, settings.tombstoneBatch),
@@ -94,7 +89,6 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         // each is stored only if the walk still stands where the batch was read from
         env.repo.advanced.calls.map(_._2) == List(None, Some("t:AQID"), Some("s:AQID")),
         env.topology.retireCell.calls.map(call => (call._1, call._2, call._3, call._4)) == List((from, Some(heir), Some(id), false)),
-        refreshed == 1,
         env.repo.failed.calls.isEmpty,
       )
     },
@@ -229,8 +223,7 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- processor.drive(retirement)
         _ <- env.topology.retireCell.succeedsWith(RetireResult.NoSuchCell)
         _ <- processor.drive(retirement)
-        refreshed <- env.refreshed.get
-      yield assertTrue(env.repo.failed.calls.isEmpty, refreshed == 0)
+      yield assertTrue(env.repo.failed.calls.isEmpty)
     },
     test("a deletion the transaction refuses is a failed attempt of the deletion: the cell holds users or a move again, or the heir is gone") {
       val env = Env()
@@ -244,10 +237,8 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- processor.drive(retirement)
         _ <- env.topology.retireCell.succeedsWith(RetireResult.HeirGone)
         _ <- processor.drive(retirement)
-        refreshed <- env.refreshed.get
       yield assertTrue(
         env.repo.failed.calls.map(_._3) == List(RetirementError.DeleteFailed, RetirementError.DeleteFailed, RetirementError.HeirUnavailable),
-        refreshed == 0,
       )
     },
     test("a cell that is not closed any more, or is not registered, is not deleted by the retirement") {

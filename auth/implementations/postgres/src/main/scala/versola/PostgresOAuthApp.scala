@@ -88,6 +88,7 @@ import versola.oauth.token.{AuthorizationCodeRepository, OAuthTokenService, Toke
 import versola.oauth.userinfo.{UserInfoController, UserInfoService}
 import versola.oauth.{PostgresAuthorizationCodeRepository, PostgresPushedAuthorizationRepository}
 import versola.user.move.{
+  PostgresDepartureNotifications,
   PostgresUserDepartureRepository,
   PostgresUserMoveRepository,
   TombstoneController,
@@ -436,6 +437,9 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       JwksService.live >++>
       AuthPropertyGenerator.live >++>
       // What every request about one user asks first: is the user leaving this cell, or gone from it.
+      // Told when a departure or a tombstone is written, over LISTEN/NOTIFY like the revocation list below, so that it is read from memory.
+      PostgresDepartureNotifications.live >++>
+      ZLayer.fromFunction((config: CoreConfig) => config.departuresOrDefault) >++>
       UserDepartures.live >++>
       SessionService.live >++>
       BackChannelDispatcher.live >++>

@@ -5,6 +5,7 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
 import versola.central.CentralConfig
+import versola.central.audit.AuditRoutes
 import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
@@ -595,6 +596,35 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("POST", "/configuration/cells/rebalance") == BootstrapService.actorInjects,
         BootstrapService.centralInjects("DELETE", "/configuration/cells/rebalances") == BootstrapService.actorInjects,
       )
+    },
+    test("cancelling a retirement is registered for the console with edges:manage and no other permission") {
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        BootstrapService.centralEndpoints(EnvName.Prod).contains("DELETE" -> "/configuration/cells/retirements"),
+        grantedBy("DELETE", "/configuration/cells/retirements") == List("edges:manage"),
+        BootstrapService.centralInjects("DELETE", "/configuration/cells/retirements") == BootstrapService.actorInjects,
+      )
+    },
+    test("every route central serves for an administrator is in the endpoint catalogue and in some permission, but the known gaps") {
+      // Routes served and documented that no permission names yet: a gap that predates this check. A route added without a catalogue entry
+      // fails here, and so does one of these that is catalogued, so that the list only shrinks.
+      val knownGaps = Set(
+        "POST" -> "/configuration/clients/est/enrollment-tokens",
+        "POST" -> "/configuration/clients/est/extend",
+        "POST" -> "/configuration/clients/est/revoke",
+        "GET" -> "/configuration/themes/variables",
+        "PATCH" -> "/configuration/challenges/challenge-settings",
+        "POST" -> "/users/password/set",
+      )
+      val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet
+      val served = PostgresCentralApp.adminEndpoints
+        .filterNot(_.entry == AuditRoutes.Entry.Internal)
+        .map(route => route.route.routePattern.method.render -> route.route.routePattern.pathCodec.render)
+      val catalogue = BootstrapService.centralEndpoints(EnvName.Test("dev")).toSet
+      val missing = served.filterNot(catalogue.contains)
+      val ungranted = served.filterNot((method, path) => granted.contains(endpointId(method, path)))
+      assertTrue(served.nonEmpty, missing.toSet == knownGaps, ungranted.toSet == knownGaps)
     },
     test("a deployment that registered the endpoints with older inject rules gets the current ones, and nothing but the inject rules is rewritten") {
       def record(method: String, path: String, inject: Vector[InjectRule], allow: Option[String] = None) =

@@ -108,7 +108,8 @@ object UserMoveController extends Controller:
         for
           _ <- authorizeInternal(request)
           userId <- request.url.queryZIO[UserId]("userId")
-          _ <- ZIO.serviceWithZIO[UserMoves](_.cancel(userId))
+          moveId <- request.url.queryZIO[UUID]("moveId")
+          _ <- ZIO.serviceWithZIO[UserMoves](_.cancel(userId, moveId))
         yield Response.status(Status.NoContent)
     }
 

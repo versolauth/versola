@@ -35,3 +35,17 @@ CREATE TABLE cells (
     -- The cell's share of new users among the open cells of its region.
     weight               INTEGER NOT NULL
 );
+
+-- cell_change — empty payload, reload all: every replica of central keeps the cells (their keys verify what an auth says) in memory, and
+-- applies this in place of a reload after its own write, so that a key removed here stops verifying on all of them.
+CREATE OR REPLACE FUNCTION notify_cell_change()
+RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_notify('cell_change', '');
+  RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER cells_notify
+AFTER INSERT OR UPDATE OR DELETE ON cells
+FOR EACH STATEMENT EXECUTE FUNCTION notify_cell_change();

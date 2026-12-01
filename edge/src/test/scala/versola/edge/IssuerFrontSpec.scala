@@ -11,10 +11,10 @@ import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
 
-import java.net.ConnectException
+import java.net.{ConnectException, InetAddress}
 import java.security.KeyPairGenerator
 import java.util.Base64
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 /** The pages of a sign-in served by edge (versolauth/versola#1044): which cell a browser's request is sent to by what
   * it carries, what is served and what is not, and what is passed on. */
@@ -43,7 +43,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
     gen.initialize(2048)
     gen.generateKeyPair().nn
 
-  private def config(mode: EdgeMode = EdgeMode.FirstParty) = EdgeConfig(
+  private def config(mode: EdgeMode = EdgeMode.FirstParty, pins: Set[String] = Set.empty) = EdgeConfig(
     id = EdgeId("edge-1"),
     keyId = "kid-1",
     privateKey = keyPair.getPrivate.nn,
@@ -54,7 +54,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
     central = EdgeConfig.CentralConfig(url = url("https://central.example")),
     versolaUrl = url("https://idp.example"),
     versolaInternalUrl = Some(url("http://auth.internal:9003/configured")),
-    versolaInternalTrustedCertificates = Set.empty,
+    versolaInternalTrustedCertificates = pins,
     edgeUrl = url("https://edge.example"),
     configurationCacheRefreshInterval = 5.minutes,
     mode = mode,
@@ -78,7 +78,13 @@ object IssuerFrontSpec extends ZIOSpecDefault:
 
   /** The same, with the table given so that a test reads what it learned, and the cells named in `unreachable` not answering at all
     * (the connection fails: nothing reaches them, so nothing is in `seen` for them). */
-  private def frontOf(cells: CellTable, mode: EdgeMode = EdgeMode.FirstParty, unreachable: Set[String])(answer: String => Response) =
+  private def frontOf(
+      cells: CellTable,
+      mode: EdgeMode = EdgeMode.FirstParty,
+      unreachable: Set[String],
+      pins: Set[String] = Set.empty,
+      trust: Set[String] => ClientSSLConfig = _ => ClientSSLConfig.Default,
+  )(answer: String => Response) =
     for
       seen <- Ref.make(List.empty[Request])
       _ <- TestClient.addRoutes(
@@ -86,9 +92,9 @@ object IssuerFrontSpec extends ZIOSpecDefault:
       )
       client <- ZIO.service[Client]
       tracing <- tracingLayer.build
-      environment = ZEnvironment[CellTable](cells) ++ ZEnvironment[IssuerFront.Upstream](
-        IssuerFront.Upstream(refusing(client, unreachable)),
-      ) ++ ZEnvironment[EdgeConfig](config(mode)) ++ tracing
+      edgeConfig = config(mode, pins)
+      upstream <- (ZLayer.succeed[Client](refusing(client, unreachable)) ++ ZLayer.succeed(edgeConfig) >>> IssuerFront.upstreamWith(trust)).build
+      environment = ZEnvironment[CellTable](cells) ++ upstream ++ ZEnvironment[EdgeConfig](edgeConfig) ++ tracing
       call = (request: Request) => IssuerFront.routes.sandbox.runZIO(request).provideEnvironment(environment ++ ZEnvironment(Scope.global))
     yield (seen, call, cells)
 
@@ -251,6 +257,92 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           answer == "page",
           response.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.x.y")),
         )
+      },
+      test("what the client wrote in the forwarding fields never reaches auth: with the caller known, auth sees edge's value alone") {
+        val forged = List(
+          "X-Forwarded-For" -> "198.51.100.9",
+          "X-Real-IP" -> "198.51.100.9",
+          "Forwarded" -> "for=198.51.100.9;proto=http;host=evil.example",
+          "X-Forwarded-Proto" -> "http",
+          "X-Forwarded-Host" -> "evil.example",
+          "x-forwarded-port" -> "80",
+        )
+        val withForged = forged.foldLeft(Request.get(url("https://idp.example/authorize")))((request, header) =>
+          request.addHeader(Header.Custom(header._1, header._2)),
+        )
+        for
+          (seen, call) <- front(topology)(_ => Response.ok)
+          _ <- call(withForged.copy(remoteAddress = Some(InetAddress.getByName("203.0.113.7"))))
+          sent <- seen.get.map(_.head)
+        yield assertTrue(
+          sent.headers.toList.filter(_.headerName.equalsIgnoreCase("X-Forwarded-For")).map(_.renderedValue) == List("203.0.113.7"),
+          sent.headers.toList.filter(_.headerName.equalsIgnoreCase("X-Real-IP")).map(_.renderedValue) == List("203.0.113.7"),
+          !sent.headers.toList.exists(header =>
+            List("forwarded", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-port").contains(header.headerName.toLowerCase),
+          ),
+        )
+      },
+      test("with the caller not known none of those fields is sent at all, not the client's") {
+        val forged = List(
+          "X-Forwarded-For" -> "198.51.100.9",
+          "X-Real-IP" -> "198.51.100.9",
+          "Forwarded" -> "for=198.51.100.9",
+          "X-Forwarded-Proto" -> "http",
+          "X-Forwarded-Host" -> "evil.example",
+        )
+        val withForged = forged.foldLeft(Request.get(url("https://idp.example/authorize")))((request, header) =>
+          request.addHeader(Header.Custom(header._1, header._2)),
+        )
+        for
+          (seen, call) <- front(topology)(_ => Response.ok)
+          _ <- call(withForged)
+          sent <- seen.get.map(_.head)
+        yield assertTrue(
+          !sent.headers.toList.exists(header =>
+            List("x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-proto", "x-forwarded-host").contains(header.headerName.toLowerCase),
+          ),
+        )
+      },
+      test("the connection-specific fields of the client are not passed on either, and the answer's forwarding fields are not relayed") {
+        for
+          (seen, call) <-
+            front(topology)(_ => Response.ok.addHeader(Header.Custom("X-Forwarded-For", "10.0.0.1")).addHeader(Header.Custom("X-Trace", "1")))
+          response <- call(
+            Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Proxy-Authorization", "Basic x")).addHeader(Header.Custom(
+              "X-Trace",
+              "1",
+            )),
+          )
+          sent <- seen.get.map(_.head)
+        yield assertTrue(
+          sent.headers.get("Proxy-Authorization").isEmpty,
+          sent.headers.get("X-Trace").contains("1"),
+          response.headers.get("X-Forwarded-For").isEmpty,
+          response.headers.get("X-Trace").contains("1"),
+        )
+      },
+      test("the trust of the configuration's pins is built once for the client of the configured auth, however many requests it makes") {
+        val built = AtomicInteger(0)
+        val trust = (pins: Set[String]) =>
+          built.incrementAndGet()
+          ClientSSLConfig.Default
+        for
+          (seen, call, _) <-
+            frontOf(table(CellTopology.empty), unreachable = Set.empty, pins = Set("/pins/a.pem", "/pins/b.pem"), trust = trust)(_ => Response.ok)
+          afterBuild = built.get
+          _ <- ZIO.foreachDiscard(1 to 3)(_ => call(Request.get(url("https://idp.example/authorize"))))
+          sent <- seen.get
+        yield assertTrue(afterBuild == 1, built.get == 1, sent.length == 3)
+      },
+      test("with no pin in the configuration nothing is built") {
+        val built = AtomicInteger(0)
+        val trust = (pins: Set[String]) =>
+          built.incrementAndGet()
+          ClientSSLConfig.Default
+        for
+          (_, call, _) <- frontOf(table(CellTopology.empty), unreachable = Set.empty, trust = trust)(_ => Response.ok)
+          _ <- call(Request.get(url("https://idp.example/authorize")))
+        yield assertTrue(built.get == 0)
       },
       test(
         "only the pages of a sign-in are served: the issuer's endpoints for clients and auth's internal routes are not found, and nothing is called",

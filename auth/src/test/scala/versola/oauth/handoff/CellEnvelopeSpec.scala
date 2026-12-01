@@ -1,11 +1,13 @@
 package versola.oauth.handoff
 
 import versola.auth.TestEnvConfig
-import versola.util.{RoutingKey, RsaKeyPair, SecureRandom, SecurityService, UnitSpecBase}
+import versola.util.{Base64, RoutingKey, RsaKeyPair, SecureRandom, SecurityService, UnitSpecBase}
 import zio.*
 import zio.test.*
 
 import java.nio.charset.StandardCharsets
+import java.security.PrivateKey
+import java.util.concurrent.atomic.AtomicInteger
 
 /** What one cell seals for another (versolauth/versola#1050, #1051): the bytes arrive only where they were sent, from the cell
   * that made them, for the use they were made for. The handoff's own rules are in `CellHandoffSpec`. */
@@ -29,6 +31,26 @@ object CellEnvelopeSpec extends UnitSpecBase:
     ZIO.service[SecurityService].map: security =>
       val pair = cell.flatMap(id => keys.get(id)).getOrElse(TestEnvConfig.authKeyPair)
       CellEnvelope.Impl(TestEnvConfig.withKeyPairOf(TestEnvConfig.coreConfig, pair).copy(cellId = cell), security, registry(known))
+
+  /** The real security service, but counting the private-key decryptions and holding each one until `gate` is opened. */
+  private class CountingSecurity(random: SecureRandom, semaphore: Semaphore, gate: Promise[Nothing, Unit])
+    extends SecurityService.Impl(random, semaphore):
+    val decryptions = AtomicInteger(0)
+
+    override def decryptRsaHybrid(data: Array[Byte], key: PrivateKey): Task[Array[Byte]] =
+      ZIO.succeed(decryptions.incrementAndGet()) *> gate.await *> super.decryptRsaHybrid(data, key)
+
+  private def counting(cell: RoutingKey.CellId, settings: Option[CellEnvelope.Settings] = None) =
+    for
+      random <- ZIO.service[SecureRandom]
+      semaphore <- Semaphore.make(1)
+      gate <- Promise.make[Nothing, Unit]
+      security = CountingSecurity(random, semaphore, gate)
+      config = TestEnvConfig.withKeyPairOf(TestEnvConfig.coreConfig, keys(cell)).copy(cellId = Some(cell), cellEnvelope = settings)
+    yield (CellEnvelope.Impl(config, security, registry()), security, gate)
+
+  /** What a stranger can present to `cell`: its routing key and bytes of a length a seal could have, that are none. */
+  private def garbageFor(cell: RoutingKey.CellId, length: Int = 300): String = RoutingKey.encode(cell, Base64.urlEncode(Array.fill(length)(7.toByte)))
 
   private val content = "a user, as a document".getBytes(StandardCharsets.UTF_8)
 
@@ -88,7 +110,45 @@ object CellEnvelopeSpec extends UnitSpecBase:
         // and one whose audience is another cell, though readable here, is refused as sealed for another
         stranger <- at(Some(three), known = keys + ("kz-3" -> TestEnvConfig.impostorKeyPair))
         wrongAudience <- stranger.seal(two, CellEnvelope.Purpose.UserMove, content).flatMap(second.open(CellEnvelope.Purpose.UserMove, _)).either
-      yield assertTrue(readByTheSealer == Left(CellEnvelope.Refused.Forged), wrongAudience == Left(CellEnvelope.Refused.Forged))
+      yield assertTrue(readByTheSealer == Left(CellEnvelope.Refused.Elsewhere), wrongAudience == Left(CellEnvelope.Refused.Forged))
+    },
+    test("a seal for another cell is refused before the private key is used, and so is one too short to be a seal") {
+      for
+        (opener, security, gate) <- counting(one)
+        _ <- gate.succeed(())
+        forAnother <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(two)).either
+        unrouted <- opener.open(CellEnvelope.Purpose.Handoff, Base64.urlEncode(Array.fill(300)(7.toByte))).either
+        // 256 bytes of the RSA modulus, and no room for the nonce and tag of the payload behind it
+        short <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 256 + 27)).either
+        empty <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 0)).either
+        reachable <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 256 + 28)).either
+      yield assertTrue(
+        forAnother == Left(CellEnvelope.Refused.Elsewhere),
+        unrouted == Left(CellEnvelope.Refused.Malformed),
+        short == Left(CellEnvelope.Refused.Malformed),
+        empty == Left(CellEnvelope.Refused.Malformed),
+        // the shortest that can be one goes on to the decryption, and fails there
+        reachable == Left(CellEnvelope.Refused.Forged),
+        security.decryptions.get == 1,
+      )
+    },
+    test("beyond the bound the decryption is not started and the answer is Busy at once; a seal is opened again when a place is free") {
+      for
+        (opener, security, gate) <- counting(one, Some(CellEnvelope.Settings(maxConcurrentOpenings = 2)))
+        first <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either.fork
+        second <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either.fork
+        _ <- ZIO.yieldNow.repeatUntilZIO(_ => ZIO.succeed(security.decryptions.get == 2))
+        flood <- ZIO.foreach(1 to 5)(_ => opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either)
+        started <- ZIO.succeed(security.decryptions.get)
+        _ <- gate.succeed(())
+        results <- first.join.zip(second.join)
+        afterwards <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either
+      yield assertTrue(
+        flood.forall(_ == Left(CellEnvelope.Refused.Busy)),
+        started == 2,
+        results == (Left(CellEnvelope.Refused.Forged), Left(CellEnvelope.Refused.Forged)),
+        afterwards == Left(CellEnvelope.Refused.Forged),
+      )
     },
     test("an envelope from a cell the opener does not know, or altered, or not one, is refused") {
       for

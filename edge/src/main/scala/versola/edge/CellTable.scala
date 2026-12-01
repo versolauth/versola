@@ -7,11 +7,15 @@ import zio.metrics.{Metric, MetricLabel}
 import zio.schema.codec.JsonCodec.zioJsonBinaryCodec
 import zio.{Clock, Duration, Ref, Scope, Task, UIO, Unsafe, ZIO, ZLayer, durationInt}
 
+import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.security.cert.{CertificateFactory, X509Certificate}
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
 
 /** Whether new users are placed in a cell (versolauth/versola#547). A cell in any state still serves the users it holds. */
 enum EdgeCellState:
@@ -32,7 +36,9 @@ final case class EdgeCell(
     trust: Option[ClientSSLConfig],
     state: EdgeCellState,
     weight: Int,
-)
+):
+  /** Whether a call that presents a certificate can be sent here: it goes to the mutual-TLS listener, which is authenticated by the cell's pins. */
+  def takesMutualTls: Boolean = mtlsUrl.isDefined && trust.isDefined
 
 /** The cells of the deployment and the region this edge is in. Empty for an installation that registered none: the edge
   * then reaches the one `auth` its configuration names, as it always did.
@@ -45,6 +51,10 @@ final case class CellTopology(cells: Vector[EdgeCell], region: Option[String], r
     * sent. One step, never more; an id that no cell has and no deleted cell had is none. */
   def resolve(id: String): Option[EdgeCell] =
     cells.find(_.id == id).orElse(retired.get(id).flatMap(heir => cells.find(_.id == heir)))
+
+  /** Only the cells that can take a call that presents a certificate: a mutual-TLS listener and the pins that authenticate it
+    * ([[EdgeCell.takesMutualTls]]). What a request that needs one is placed among. */
+  def takingMutualTls: CellTopology = copy(cells = cells.filter(_.takesMutualTls))
 
 object CellTopology:
   val empty: CellTopology = CellTopology(Vector.empty, None, Map.empty)
@@ -62,6 +72,14 @@ enum CellRouting:
   /** Nothing yet says where the user is (a new authorization request): an open cell of this edge's region, by weight,
     * among those that are not set aside ([[CellHealth]]). */
   case Placement
+
+  /** The same for a call that authenticates with a certificate (a native `/par`, a client registered for mutual TLS): only a cell that can
+    * take such a call ([[EdgeCell.takesMutualTls]]) is a candidate, so the weights are those among them. Where none can, the refusal is the
+    * same as for any placement. */
+  case PlacementWithMutualTls
+
+  /** Whether nothing yet says where the call goes, so that any cell that takes users may serve it. */
+  def isPlacement: Boolean = this == CellRouting.Placement || this == CellRouting.PlacementWithMutualTls
 
 /** Why the edge refuses a call before sending it. */
 sealed abstract class CellRoutingError(message: String) extends RuntimeException(message)
@@ -95,6 +113,7 @@ object CellRouting:
           RoutingKey.decode(presented).left.map(CellRoutingError.Malformed(_)).flatMap(decoded => named(topology, decoded.cell.map(identity[String])))
         case CellRouting.ByHeader(cell) => named(topology, cell)
         case CellRouting.Placement => place(topology, roll, aside).map(Some(_)).toRight(CellRoutingError.NoOpenCell)
+        case CellRouting.PlacementWithMutualTls => place(topology.takingMutualTls, roll, aside).map(Some(_)).toRight(CellRoutingError.NoOpenCell)
 
   private def named(topology: CellTopology, id: Option[String]): Either[CellRoutingError, Option[EdgeCell]] =
     id match
@@ -103,7 +122,8 @@ object CellRouting:
 
   /** Another cell for a request that was placed at `failed` and was not served there: placed again as a new request,
     * the cell that failed left out. `None` when no other cell takes users, in which case the answer stays the one the
-    * first cell gave. A cell that is itself set aside is still tried when it is the only one left: trying beats refusing. */
+    * first cell gave. A cell that is itself set aside is still tried when it is the only one left: trying beats refusing. A request that
+    * needs a certificate is placed again among `topology.takingMutualTls`, which is what the caller passes. */
   def placeElsewhere(topology: CellTopology, failed: String, roll: Double, aside: Set[String]): Option[EdgeCell] =
     place(topology.copy(cells = topology.cells.filterNot(_.id == failed)), roll, aside)
 
@@ -183,8 +203,24 @@ object CellsSyncClient:
         token <- centralSyncTokenService.getToken
         request = Request.get(CellsURL).addHeader(Header.Authorization.Bearer(token))
         body <- ZIO.scoped(centralSyncTokenService.syncRequest(httpClient, request).flatMap(_.bodyAs[CellsResponse]))
-        cells <- ZIO.foreach(body.cells.toVector)(toCell)
+        unusable <-
+          ZIO.foreach(body.cells.toVector)(cell => ZIO.attemptBlocking(CellsSyncClient.unusablePins(cell.trustedCertificates)).map(cell.id -> _))
+        refused = unusable.collect { case (id, true) => id }.toSet
+        _ <- warnOnChange(refused)
+        // Fail closed for such a cell: it is left out of the table, so nothing is sent to it (and a call that names it is an unknown cell), rather
+        // than reaching it with a trust that accepts whatever a certificate authority issued.
+        cells <- ZIO.foreach(body.cells.toVector.filterNot(cell => refused.contains(cell.id)))(toCell)
       yield CellTopology(cells, body.region, body.retired.map(row => row.id -> row.heir).toMap)
+
+    private val warned: Ref[Set[String]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Set.empty[String])(using u))
+
+    /** One warning each time the set of refused cells changes, not at every refresh and never per request. */
+    private def warnOnChange(refused: Set[String]): UIO[Unit] =
+      warned.getAndSet(refused).flatMap: before =>
+        ZIO.logWarning(
+          s"cells ${refused.toList.sorted.mkString(", ")} are not used: a pinned certificate is a certificate authority or cannot be read; " +
+            "a pin must be the leaf certificate the cell presents",
+        ).when(refused.nonEmpty && refused != before).unit
 
     private def toCell(cell: CellResponse): Task[EdgeCell] =
       for
@@ -216,6 +252,19 @@ object CellsSyncClient:
           path.toFile.nn.deleteOnExit()
           Files.write(path, bundle)
           ClientSSLConfig.FromCertFile(path.toString),
+      )
+
+  /** Whether a cell's pins cannot be used for its TLS: one is a certificate authority, which zio-http (it verifies no host name) would
+    * trust for any host it issued for, or one cannot be read, so that it cannot be checked. The same refusal as
+    * [[EdgeConfig.validated]] makes of the configuration's pins. */
+  private[edge] def unusablePins(pems: List[String]): Boolean =
+    val factory = CertificateFactory.getInstance("X.509").nn
+    pems.exists: pem =>
+      Try:
+        factory.generateCertificates(ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8))).nn.asScala.toList
+      .fold(
+        _ => true,
+        certificates => certificates.isEmpty || certificates.exists(_.asInstanceOf[X509Certificate].getBasicConstraints != -1),
       )
 
   private val pinFiles = ConcurrentHashMap[String, ClientSSLConfig]()

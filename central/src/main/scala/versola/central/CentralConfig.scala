@@ -54,7 +54,7 @@ case class CentralConfig(
       * say where to enrol. */
     publicUrls: Option[CentralConfig.PublicUrlsConfig] = None,
     /** How the moves of users between cells are driven (`user-moves { parallel, batch-size, poll-interval, max-attempts, retry-after,
-      * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
+      * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch, cell-status-ttl }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
     userMoves: UserMoveSettings = UserMoveSettings(),
 ):
   /** `client-certificates` only where it names a CA. A config with no such block still decodes to

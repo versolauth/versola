@@ -406,7 +406,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.depart.calls.size == settings.maxAttempts,
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("depart_failed"))),
           f.client.discardArrival.calls == List((target, userId, moveId)),
-          f.client.cancelDeparture.calls == List((source, userId)),
+          f.client.cancelDeparture.calls == List((source, userId, moveId)),
           // the user is where it was, and nothing was read or handed over
           directory.contains(source),
           f.client.exportDeparture.calls.isEmpty,
@@ -484,7 +484,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("depart_failed"))),
           f.client.discardArrival.calls.size == 2,
           // the source is told again with every repeat of the clean-up: the call is idempotent
-          f.client.cancelDeparture.calls == List((source, userId), (source, userId)),
+          f.client.cancelDeparture.calls == List((source, userId, moveId), (source, userId, moveId)),
           f.client.depart.calls.size == settings.maxAttempts,
         )
       },
@@ -582,7 +582,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("user_gone"))),
           directory.isEmpty,
           f.client.discardArrival.calls == List((target, userId, moveId)),
-          f.client.cancelDeparture.calls == List((source, userId)),
+          f.client.cancelDeparture.calls == List((source, userId, moveId)),
           f.client.completeDeparture.calls.isEmpty,
         )
       },
@@ -817,7 +817,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // no retry with a backoff: the departure was told once, and the user is served again
           f.client.depart.calls.size == 1,
           f.client.discardArrival.calls == List((target, userId, moveId)),
-          f.client.cancelDeparture.calls == List((source, userId)),
+          f.client.cancelDeparture.calls == List((source, userId, moveId)),
           directory.contains(source),
           f.client.keepArrival.calls.isEmpty,
           f.client.completeDeparture.calls.isEmpty,
@@ -966,7 +966,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           move.map(_.phase).contains(MovePhase.Failed),
           directory.contains(source),
           f.client.discardArrival.calls == List((target, userId, moveId)),
-          f.client.cancelDeparture.calls == List((source, userId)),
+          f.client.cancelDeparture.calls == List((source, userId, moveId)),
           // the loser flipped nothing, kept nothing, and dropped nothing at the source
           other.client.keepArrival.calls.isEmpty,
           other.client.completeDeparture.calls.isEmpty,

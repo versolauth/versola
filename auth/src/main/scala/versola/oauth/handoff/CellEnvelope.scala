@@ -6,6 +6,8 @@ import zio.json.ast.Json
 import zio.{Clock, Duration, IO, Task, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
+import java.security.interfaces.RSAPrivateKey
+import java.util.concurrent.atomic.AtomicInteger
 
 /** What one cell says to another, as bytes only that cell can read and only a cell the reader knows can have made
   * (versolauth/versola#1050, #1051).
@@ -74,6 +76,23 @@ object CellEnvelope:
     case NotACell extends Refused("this auth is not a cell", "not_a_cell")
     case WrongPurpose extends Refused("sealed for another use", "purpose")
 
+    /** `maxConcurrentOpenings` envelopes are being opened already: nothing is decrypted for this one, and the caller says so with
+      * `503`, not with a refusal of the envelope, which may be a good one. */
+    case Busy extends Refused("too many envelopes are being opened", "busy")
+
+  /** What a deployment sets (`cell-envelope` of the config).
+    *
+    * @param maxConcurrentOpenings envelopes decrypted at once. `/challenge/handoff` and `/challenge/registration` take an envelope from
+    *                              anybody, and the first thing done with it is an RSA private-key operation, so what is not admitted is
+    *                              answered at once and not queued, as a queue in front of a CPU-bound step is where a flood turns into
+    *                              latency for everyone (compare `Argon2Config`, which queues because its callers are authenticated).
+    *                              One RSA decryption takes about a millisecond, so the default leaves a good deal of room for real handoffs.
+    */
+  case class Settings(maxConcurrentOpenings: Int = 8)
+
+  /** The wrapped session key and the GCM nonce and tag around the payload: what a seal for a key of `rsaKeyBytes` is at least. */
+  private def minimumSealLength(rsaKeyBytes: Int): Int = rsaKeyBytes + 12 + 16
+
   val live: ZLayer[CoreConfig & SecurityService & CellRegistry, Nothing, CellEnvelope] =
     ZLayer.fromFunction(Impl(_, _, _))
 
@@ -96,6 +115,8 @@ object CellEnvelope:
   private case class Issuer(iss: String) derives JsonDecoder
 
   class Impl(config: CoreConfig, security: SecurityService, registry: CellRegistry) extends CellEnvelope:
+
+    private val openings = AtomicInteger(0)
 
     override def sealMade(to: RoutingKey.CellId, purpose: String, content: Task[Array[Byte]]): Task[String] =
       for
@@ -121,14 +142,26 @@ object CellEnvelope:
         ciphertext <- security.encryptRsaHybrid(jws.getBytes(StandardCharsets.UTF_8), recipient)
       yield RoutingKey.encode(to, Base64.urlEncode(ciphertext))
 
+    /** Runs the decryption if fewer than `maxConcurrentOpenings` are running, and refuses [[Refused.Busy]] at once if not. */
+    private def admitted[A](decryption: IO[Refused, A]): IO[Refused, A] =
+      val limit = config.cellEnvelopeOrDefault.maxConcurrentOpenings
+      ZIO.acquireReleaseWith(ZIO.succeed(openings.incrementAndGet()))(_ => ZIO.succeed(openings.decrementAndGet())): running =>
+        if running > limit then ZIO.fail(Refused.Busy) else decryption
+
     /** Everything that is not the cell's own key, the sealing cell's, the audience, the purpose, or the clock is an envelope
       * that was not made by a cell this one knows. */
     override def open(purpose: String, presented: String): IO[Refused, (String, Array[Byte])] =
       for
         own <- ZIO.fromOption(config.cellId).orElseFail(Refused.NotACell)
         decoded <- ZIO.fromEither(RoutingKey.decode(presented)).orElseFail(Refused.Malformed)
+        // Nothing sealed here is without the key of its cell, and what is for another cell is not this one's to decrypt: refused
+        // before the private key is used, since this is reached by anybody (the audience inside is checked again after the signature).
+        sealedFor <- ZIO.fromOption(decoded.cell).orElseFail(Refused.Malformed)
+        _ <- ZIO.fail(Refused.Elsewhere).unless(sealedFor == own)
         bytes <- ZIO.attempt(Base64.urlDecode(decoded.value)).orElseFail(Refused.Malformed)
-        opened <- security.decryptRsaHybrid(bytes, config.central.privateKey).orElseFail(Refused.Forged)
+        rsaKeyBytes <- ZIO.attempt(config.central.privateKey.asInstanceOf[RSAPrivateKey].getModulus.bitLength / 8).orElseFail(Refused.Forged)
+        _ <- ZIO.fail(Refused.Malformed).when(bytes.length < minimumSealLength(rsaKeyBytes))
+        opened <- admitted(security.decryptRsaHybrid(bytes, config.central.privateKey).orElseFail(Refused.Forged))
         jws = String(opened, StandardCharsets.UTF_8)
         // Read before it is verified, only to know whose key to verify it with: nothing else in it is believed until then.
         sealer <- JWT.parseClaims[Issuer](jws).orElseFail(Refused.Forged)

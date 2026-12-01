@@ -242,8 +242,12 @@ object UserService:
     private def enrich(record: Option[UserDirectoryRecord]): Task[Option[UserSearchRecord]] =
       ZIO.foreach(record): r =>
         for
-          // A cell does not answer for a user that is leaving it: the record is shown with its move and without what the cell holds.
-          held <- authClient.getUser(r.id).catchSome { case AuthClient.UserLeavingCell => ZIO.none }
+          // A cell does not answer for a user that is leaving it, and a cell removed as lost answers for nobody: the record
+          // is shown with its cell (and move) and without what the cell holds.
+          held <- authClient.getUser(r.id).catchSome {
+            case AuthClient.UserLeavingCell => ZIO.none
+            case _: AuthClient.CellNotRegistered => ZIO.none
+          }
           pending <- userRepository.pendingEvents(r.id)
           move <- moves.find(r.id)
         yield

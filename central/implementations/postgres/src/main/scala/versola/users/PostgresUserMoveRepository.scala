@@ -25,7 +25,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private case class Ends(fromCell: CellId, toCell: CellId) derives DbCodec
   private case class PhaseCount(phase: MovePhase, total: Long) derives DbCodec
   private case class CellCount(cell: CellId, total: Long) derives DbCodec
-  private case class DepartureRow(userId: UserId, leftAt: Instant) derives DbCodec
+  private case class DepartureCount(users: Long, latest: Option[Instant], rows: Long) derives DbCodec
   private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
@@ -129,14 +129,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   override def departuresOf(cell: CellId, since: Instant, cap: Int): Task[Option[CellDepartures]] =
     xa.connectMeasured("find-user-former-cell-departures"):
-      // newest first by the (cell_id, left_at) index, and no more than cap + 1 rows
+      // newest first by the (cell_id, left_at) index, and no more than cap + 1 rows, which are counted here and not sent to the service
       val limit = cap + 1
-      val rows = sql"""SELECT user_id, left_at FROM user_former_cells
-                       WHERE cell_id = $cell AND left_at >= $since ORDER BY left_at DESC LIMIT $limit""".query[DepartureRow].run()
-      val counted = rows.take(cap)
-      counted.headOption.map(latest =>
-        CellDepartures(users = counted.map(_.userId).distinct.size.toLong, lastLeftAt = latest.leftAt, more = rows.size > cap),
-      )
+      sql"""WITH newest AS (
+              SELECT user_id, left_at FROM user_former_cells
+              WHERE cell_id = $cell AND left_at >= $since ORDER BY left_at DESC LIMIT $limit
+            ), numbered AS (
+              SELECT user_id, left_at, ROW_NUMBER() OVER (ORDER BY left_at DESC) AS n FROM newest
+            )
+            SELECT COUNT(DISTINCT user_id) FILTER (WHERE n <= $cap), MAX(left_at), COUNT(*) FROM numbered"""
+        .query[DepartureCount].run().headOption.flatMap: counted =>
+          counted.latest.map(latest => CellDepartures(users = counted.users, lastLeftAt = latest, more = counted.rows > cap))
 
   override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
     xa.connectMeasured("prune-user-former-cells"):

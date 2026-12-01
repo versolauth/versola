@@ -15,4 +15,4 @@
 # directory is added. That is why edge is absent -- the seeder writes no edge table yet.
 
 auth/implementations/postgres/migrations 79b880ff63b2378afd7c1f969e1e3e43193dfe2675be7b153d3d6ac2ebb35cb1
-central/implementations/postgres/migrations 845cd91d2d66dd795c00895fcc9e289f7b5891354762ae20ac881ed537809304
+central/implementations/postgres/migrations 47343676af7580cd790a1c37f72bcc97850dbf6762eb71edee583119981e1b5e

@@ -1,6 +1,6 @@
 package versola.central.users
 
-import versola.central.configuration.topology.{CellRegistry, CellState, RetireResult, TopologyRepository}
+import versola.central.configuration.topology.{CellState, RetireResult, TopologyRepository}
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer}
 
@@ -12,7 +12,7 @@ import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, 
   *     number of tombstones copied. Repeated until the cell says the batch was the last.
   *  1. the deletion: the cell is deleted, with the heir recorded for it, in one transaction ([[TopologyRepository.retireCell]]) that checks again
   *     that the cell holds no user and is part of no unfinished move and that the retirement is still there (an operator may have cancelled it),
-  *     and the registry is refreshed, so that the keys of the cell stop verifying at once; the edges learn of it at their next sync.
+  *     and the change is notified (`cell_change`), so that the keys of the cell stop verifying; the edges learn of it at their next sync.
   *
   * Every step is idempotent and the cursor is stored only after the heir took the batch, so a crash between the two repeats the batch, which changes
   * nothing. The cursor is stored only if it still stands where the pass read it from: a pass that outlasts its lease finds another instance has gone
@@ -30,7 +30,7 @@ trait CellRetirementProcessor:
 
 object CellRetirementProcessor:
   val live: ZLayer[
-    UserMoveSettings & CellRetirementRepository & TopologyRepository & CellRegistry & AuthClient & Scope,
+    UserMoveSettings & CellRetirementRepository & TopologyRepository & AuthClient & Scope,
     Nothing,
     CellRetirementProcessor,
   ] =
@@ -41,10 +41,9 @@ object CellRetirementProcessor:
             settings <- ZIO.service[UserMoveSettings]
             retirements <- ZIO.service[CellRetirementRepository]
             topology <- ZIO.service[TopologyRepository]
-            registry <- ZIO.service[CellRegistry]
             client <- ZIO.service[AuthClient]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            processor: CellRetirementProcessor = Live(settings, retirements, topology, registry, client, fiberRef)
+            processor: CellRetirementProcessor = Live(settings, retirements, topology, client, fiberRef)
           yield processor,
       )(_.stop())
         // Outside `acquire` on purpose, as for the other processors: acquire is uninterruptible and so would be the fiber.
@@ -83,7 +82,6 @@ object CellRetirementProcessor:
       settings: UserMoveSettings,
       repo: CellRetirementRepository,
       topology: TopologyRepository,
-      registry: CellRegistry,
       client: AuthClient,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
   ) extends CellRetirementProcessor:
@@ -186,8 +184,7 @@ object CellRetirementProcessor:
         )
         _ <- result match
           case RetireResult.Retired =>
-            // its keys stop verifying at once
-            at(Step.Delete, retirement)(registry.refreshNow) *> finished.tagged(MetricLabel("outcome", "retired")).increment
+            finished.tagged(MetricLabel("outcome", "retired")).increment
           // cancelled, or deleted by another instance: nothing is left to do
           case RetireResult.NoSuchRetirement | RetireResult.NoSuchCell => ZIO.unit
           case RetireResult.HeirGone => ZIO.fail(StepFailed(Step.Delete, AuthClient.CellNotRegistered(retirement.heir), retirement))

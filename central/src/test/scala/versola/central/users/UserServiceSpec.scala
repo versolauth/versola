@@ -99,6 +99,19 @@ object UserServiceSpec extends UnitSpecBase:
         result.exists(_.email.isEmpty),
       )
     },
+    test("findById shows a user of a cell that was removed as lost with its cell and without held data, not as a failure") {
+      val env = Env()
+      for
+        _ <- env.userRepository.find.succeedsWith(Some(UserDirectoryRecord(userId, Some(CellId("kz-1")))))
+        _ <- env.authClient.getUser.failsWith(AuthClient.CellNotRegistered(CellId("kz-1")))
+        _ <- env.userRepository.pendingEvents.succeedsWith(Vector.empty)
+        result <- env.service.findById(userId)
+      yield assertTrue(
+        result.map(_.id).contains(userId),
+        result.flatMap(_.cell).contains(CellId("kz-1")),
+        result.exists(r => r.email.isEmpty && r.phone.isEmpty && r.login.isEmpty),
+      )
+    },
     test("findById returns None when user not found") {
       val env = Env()
       for

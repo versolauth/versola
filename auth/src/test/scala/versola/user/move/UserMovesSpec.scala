@@ -402,8 +402,8 @@ object UserMovesSpec extends UnitSpecBase:
         for
           _ <- cell.departures.cancel.succeedsWith(true)
           service <- cell.service
-          result <- service.cancel(userId).either
-        yield assertTrue(result.isRight)
+          result <- service.cancel(userId, moveOne).either
+        yield assertTrue(result.isRight, cell.departures.cancel.calls == List((userId, moveOne)))
       },
       test("is accepted for a user who is not leaving, and refused for one who has moved") {
         val none = Cell(Some(one))
@@ -413,9 +413,17 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- none.departures.find.succeedsWith(None)
           _ <- moved.departures.cancel.succeedsWith(false)
           _ <- moved.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Moved)))
-          accepted <- none.service.flatMap(_.cancel(userId)).either
-          refused <- moved.service.flatMap(_.cancel(userId)).either
+          accepted <- none.service.flatMap(_.cancel(userId, moveOne)).either
+          refused <- moved.service.flatMap(_.cancel(userId, moveOne)).either
         yield assertTrue(accepted.isRight, refused == Left(MoveError.UserMoved))
+      },
+      test("is accepted, and removes nothing, for a user whose row is of another move: a late cancel of an abandoned move") {
+        val newer = Cell(Some(one))
+        for
+          _ <- newer.departures.cancel.succeedsWith(false)
+          _ <- newer.departures.find.succeedsWith(Some(departure("kz-3", DepartureState.Leaving).copy(moveId = moveTwo)))
+          result <- newer.service.flatMap(_.cancel(userId, moveOne)).either
+        yield assertTrue(result.isRight, newer.departures.cancel.calls == List((userId, moveOne)))
       },
     ),
     suite("arrive")(

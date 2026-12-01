@@ -65,9 +65,15 @@ object AuthorizeEndpointController extends Controller:
   private def superseding(authId: AuthId, superseded: Option[SupersededSession]): ZIO[ConversationRouter, Throwable, Unit] =
     ZIO.foreachDiscard(superseded)(session => ZIO.serviceWithZIO[ConversationRouter](_.supersedes(authId, session)))
 
-  private def handoffRefused(refused: CellHandoff.Refused): UIO[Response] =
-    AuthMetrics.authorizeError("handoff_refused") *>
-      Observability.setError("handoff_refused", Some(refused.reason)).as(Response.badRequest)
+  private def handoffRefused(refused: CellHandoff.Refused): UIO[Response] = refused match
+    // Nothing was decrypted: the seal may be a good one, so it is not called refused, and the browser may try again.
+    case CellHandoff.Refused.Busy =>
+      AuthMetrics.authorizeError("handoff_refused") *>
+        Observability.setError("temporarily_unavailable", Some(refused.reason))
+          .as(Response.status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "1")))
+    case _ =>
+      AuthMetrics.authorizeError("handoff_refused") *>
+        Observability.setError("handoff_refused", Some(refused.reason)).as(Response.badRequest)
 
   /** What a seal's id is recorded under in the store of client assertions, which is a set of values taken once until they
     * expire and nothing more. No client id has a space, so no assertion of a client shares the name. */

@@ -68,7 +68,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           post("/users/departures", begun),
           Request.get(URL.decode(s"/users/departures/export?userId=$userId").toOption.get),
           post("/users/departures/complete", s"""{"userId":"$userId","moveId":"$move","digest":"d"}"""),
-          Request.delete(URL.decode(s"/users/departures?userId=$userId").toOption.get),
+          Request.delete(URL.decode(s"/users/departures?userId=$userId&moveId=$move").toOption.get),
           Request.get(URL.decode("/users/departures/summary").toOption.get),
           post("/users/arrivals", arrived),
           post("/users/arrivals/keep", s"""{"userId":"$userId","moveId":"$move"}"""),
@@ -194,7 +194,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
     suite("DELETE /users/departures")(
       test("is 204, and 409 user_moved for a user who has moved") {
         val service = stub[UserMoves]
-        val url = URL.decode(s"/users/departures?userId=$userId").toOption.get
+        val url = URL.decode(s"/users/departures?userId=$userId&moveId=$move").toOption.get
         for
           _ = service.cancel.returnsWith(ZIO.unit)
           done <- call(Request.delete(url), service)
@@ -202,6 +202,13 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           refused <- call(Request.delete(url), service)
           refusedBody <- body(refused)
         yield assertTrue(done.status == Status.NoContent, refused.status == Status.Conflict, refusedBody == """{"error":"user_moved"}""")
+      },
+      test("is refused without the move it cancels, and cancels nothing") {
+        val service = stub[UserMoves]
+        for
+          _ = service.cancel.returnsWith(ZIO.unit)
+          response <- call(Request.delete(URL.decode(s"/users/departures?userId=$userId").toOption.get), service)
+        yield assertTrue(response.status == Status.BadRequest, service.cancel.calls.isEmpty)
       },
     ),
     suite("GET /users/departures/summary")(

@@ -112,7 +112,7 @@ object NativeAuthClient:
         certificate: PrivateClientCertificate.Material,
         form: Form,
     ): Task[Relayed] =
-      routed(CellRouting.Placement)(post(_, "par", clientId, certificate, form, Headers.empty))
+      routed(CellRouting.PlacementWithMutualTls)(post(_, "par", clientId, certificate, form, Headers.empty))
 
     override def token(
         clientId: String,
@@ -158,11 +158,11 @@ object NativeAuthClient:
         first <- noted(initial)(call).either
         // A new request (`/par`) that the cell it was placed at did not serve is placed once more, at another cell: it has no state in the
         // cell yet, and the form is held whole.
-        placed = routing.contains(CellRouting.Placement)
+        placed = routing.exists(_.isPlacement)
         answer <- initial match
           case Some(failed) if placed && unserved(first) =>
             Random.nextDouble.flatMap: secondRoll =>
-              CellRouting.placeElsewhere(topology, failed.id, secondRoll, aside) match
+              CellRouting.placeElsewhere(topology.takingMutualTls, failed.id, secondRoll, aside) match
                 case Some(other) => cells.placementMoved(failed.id) *> noted(Some(other))(call).flatMap(afterMoved(topology, Some(other), call))
                 case None => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))
           case _ => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))

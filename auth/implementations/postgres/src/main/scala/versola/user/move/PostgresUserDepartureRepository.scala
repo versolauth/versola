@@ -48,15 +48,19 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
       // The exclusive side of the fence (see [[UserWriteFence]]): waits for every writer of the user's rows that holds the shared side, and
       // is held until this commits, so the row is visible to every writer that comes after.
       UserWriteFence.lockExclusively(userId)
-      sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
+      val written =
+        sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
             VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving.value}, $at)
             ON CONFLICT (user_id) DO NOTHING""".update.run() > 0
+      if written then PostgresUserDepartureRepository.notifyChanged()
+      written
     .catchSome:
       case failure if UserWriteFence.isLockTimeout(failure) => ZIO.fail(DepartureBusy)
 
-  override def cancel(userId: UserId): Task[Boolean] =
+  override def cancel(userId: UserId, moveId: UUID): Task[Boolean] =
     xa.connectMeasured("cancel-user-departure"):
-      sql"DELETE FROM user_departures WHERE user_id = $userId AND state = ${DepartureState.Leaving.value}".update.run() > 0
+      sql"""DELETE FROM user_departures
+            WHERE user_id = $userId AND move_id = $moveId AND state = ${DepartureState.Leaving.value}""".update.run() > 0
 
   override def findToken(token: MAC.Of[RefreshToken], clientId: ClientId): Task[Option[String]] =
     Clock.instant.flatMap: now =>
@@ -89,6 +93,14 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
               LIMIT 1""".query[(String, String)].run().headOption.map: (state, toCell) =>
           // A state this build does not know is not read as "not leaving".
           (DepartureState.parse(state).getOrElse(throw IllegalStateException("unknown departure state")), toCell)
+
+  override def snapshot: Task[DepartureSnapshot] =
+    Clock.instant.flatMap: now =>
+      xa.connectMeasured("user-departure-snapshot"):
+        val users = sql"""SELECT user_id FROM user_departures UNION SELECT user_id FROM departed_users WHERE expires_at > $now""".query[UserId].run()
+        val tokens = sql"SELECT EXISTS (SELECT 1 FROM departed_refresh_tokens WHERE expires_at > $now)".query[Boolean].run().head
+        val sessions = sql"SELECT EXISTS (SELECT 1 FROM departed_sessions WHERE expires_at > $now)".query[Boolean].run().head
+        DepartureSnapshot(users = users.toSet, tokens = tokens, sessions = sessions)
 
   override def summary(movedSince: Instant): Task[DepartureSummary] =
     Clock.instant.flatMap: now =>
@@ -223,6 +235,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
               WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ${row.userId})
                 AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_id = ${row.userId})
               ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""".update.run()
+      if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then PostgresUserDepartureRepository.notifyChanged()
 
   override def removeExpiredTombstones: Task[Int] =
     Clock.instant.flatMap: now =>
@@ -232,5 +245,15 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           sql"DELETE FROM departed_users WHERE expires_at <= $now".update.run()
 
 object PostgresUserDepartureRepository:
+  /** The channel a write of a departure row, or of a tombstone, notifies on; [[PostgresDepartureNotifications]] listens on it. */
+  val Channel = "user_departure"
+
+  /** In the transaction of the write: delivered when it commits, so that a reload which follows it reads the row. Only what adds a row is
+    * announced. A row that goes (a cancelled departure, an expired tombstone, a user that arrived) leaves the view holding more than it
+    * needs, which sends a request to the database and answers nothing wrongly; the next reload drops it. */
+  private[versola] def notifyChanged()(using DbCon): Unit =
+    sql"SELECT 1 FROM pg_notify($Channel, '')".query[Int].run()
+    ()
+
   def live: ZLayer[TransactorZIO, Nothing, UserDepartureRepository] =
     ZLayer.fromFunction(PostgresUserDepartureRepository(_))

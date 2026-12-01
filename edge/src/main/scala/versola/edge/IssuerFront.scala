@@ -30,10 +30,21 @@ import java.util.Base64
 object IssuerFront extends Controller:
   type Env = Tracing & CellTable & IssuerFront.Upstream & EdgeConfig
 
-  /** The client the cells are reached with: the application's own, held as a service of the routes. */
-  final case class Upstream(client: Client)
+  /** The clients the issuer's requests are made with, held as a service of the routes.
+    *
+    * @param client the application's own: a cell that pins nothing is reached with it, a cell that pins its certificates with it and those pins
+    * @param configured the one for the `auth` edge is configured with, which the operator's pins of the configuration authenticate; built once
+    */
+  final case class Upstream(client: Client, configured: Client)
 
-  val upstream: URLayer[Client, Upstream] = ZLayer.fromFunction(Upstream(_))
+  val upstream: URLayer[Client & EdgeConfig, Upstream] = upstreamWith(EdgeConfig.pinnedTrust)
+
+  /** [[upstream]] with the way the configuration's pins become a trust given, which is done once here and not for each request: with
+    * several pins it writes a bundle file, and a client with a new trust would not share connections. */
+  private[edge] def upstreamWith(trust: Set[String] => ClientSSLConfig): URLayer[Client & EdgeConfig, Upstream] =
+    ZLayer.fromFunction: (client: Client, config: EdgeConfig) =>
+      val pins = config.versolaInternalTrustedCertificates
+      Upstream(client = client, configured = if pins.isEmpty then client else client.ssl(trust(pins)))
 
   /** The route patterns served, which the address limit and the admission tiers name ([[AddressLimit]], [[EdgeAdmission]]). */
   val Authorize = "/authorize"
@@ -55,9 +66,6 @@ object IssuerFront extends Controller:
   private val HandoffParameter = "handoff"
   private val RegistrationParameter = "registration"
   private val RequestUriNamespace = "urn:ietf:params:oauth:request_uri:"
-
-  /** What the hop itself owns and is not passed on, in either direction. */
-  private val HopHeaders = Set("host", "content-length", "connection", "transfer-encoding", "keep-alive", "upgrade", "te", "trailer")
 
   /** What of a request says where it belongs.
     *
@@ -247,29 +255,26 @@ object IssuerFront extends Controller:
     ZIO.serviceWithZIO[Upstream]: upstream =>
       val base = cell.fold(config.internalUrl)(_.internalUrl)
       // A cell is authenticated by its own pins; the configured auth by those of the configuration, as edge's own calls are.
-      val pins = cell.fold(
-        Option.when(config.versolaInternalTrustedCertificates.nonEmpty)(EdgeConfig.pinnedTrust(config.versolaInternalTrustedCertificates)),
-      )(_.trust)
-      val client = pins.fold(upstream.client)(upstream.client.ssl)
+      val client = cell.fold(upstream.configured)(_.trust.fold(upstream.client)(upstream.client.ssl))
       val url = base.copy(path = base.path ++ request.url.path, queryParams = request.url.queryParams)
-      // The address of the caller as this edge knows it, in both headers `auth` may be told to read: the last value of
-      // `X-Forwarded-For` is the one a proxy wrote, so it is appended, and `X-Real-IP` is this hop's alone.
+      // The address of the caller as this edge knows it, which is all `auth` is told: what the client wrote in the forwarding fields is dropped
+      // ([[ProxyHeaders]]), and `X-Forwarded-For` and `X-Real-IP` carry that one address, so that whichever `auth` reads is edge's.
       val caller = ClientAddress.trustedLiteral(request, config.clientIp, config.clientIpHeader)
-      val passed = request.headers.toList.filterNot: header =>
-        val name = header.headerName.toLowerCase
-        // What a client sent as [[MovedReplay.Header]] is not passed on: only this edge says it will send the request again.
-        HopHeaders.contains(name) || name == "x-real-ip" || name == "x-forwarded-for" || name == "cookie" || name == MovedReplay.Header.toLowerCase
       // Edge's own session is not auth's to see, where the issuer's address and edge's are one.
       val cookies = request.cookies.filterNot(_.name == EdgeSessionCookie.name).map(cookie => s"${cookie.name}=${cookie.content}").mkString("; ")
-      val forwardedFor = (request.headers.get("X-Forwarded-For").toList ++ caller).mkString(", ")
-      val headers = Headers(passed)
+      val headers = ProxyHeaders.toUpstream(request.headers, caller)
+        .removeHeader(Header.Host)
+        .removeHeader(Header.ContentLength)
+        .removeHeader("trailer")
+        .removeHeader(Header.Cookie)
+        // What a client sent as [[MovedReplay.Header]] is not passed on: only this edge says it will send the request again.
+        .removeHeader(MovedReplay.Header)
         .addHeaders(Headers(Option.when(cookies.nonEmpty)(Header.Custom("Cookie", cookies)).toList))
-        .addHeaders(Headers(caller.map(Header.Custom("X-Real-IP", _)).toList))
-        .addHeaders(Headers(Option.when(forwardedFor.nonEmpty)(Header.Custom("X-Forwarded-For", forwardedFor)).toList))
         .addHeaders(Headers(Option.when(follow)(Header.Custom(MovedReplay.Header, MovedReplay.Value)).toList))
       val outgoing = Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
       ZIO.scoped(client.request(outgoing).flatMap(response => response.body.asChunk.map(relayed(response, _))))
 
   private def relayed(response: Response, body: Chunk[Byte]): Response =
-    val kept = response.headers.toList.filterNot(header => HopHeaders.contains(header.headerName.toLowerCase))
-    Response(status = response.status, headers = Headers(kept), body = Body.fromChunk(body))
+    // The body is held whole and sent again, so its length and trailers are not the cell's.
+    val kept = ProxyHeaders.toCaller(response.headers).removeHeader(Header.Host).removeHeader(Header.ContentLength).removeHeader("trailer")
+    Response(status = response.status, headers = kept, body = Body.fromChunk(body))

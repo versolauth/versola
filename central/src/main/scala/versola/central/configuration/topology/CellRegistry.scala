@@ -6,16 +6,17 @@ import zio.{Scope, Task, UIO, ZIO, ZLayer}
 
 /** The cells as central keeps them in memory (#1050): every call an `auth` makes is checked against the keys of the
   * registered cells, so the keys are read from here and not from the table on each call. Reads only; [[TopologyService]]
-  * writes, through the repository, and brings the change here at once ([[refreshNow]]). Other replicas of central see it at
-  * the next refresh, `configuration-cache-refresh-interval` -- the freshness an edge's key has in [[versola.central.configuration.edges.EdgeService]].
+  * writes, through the repository, and the write notifies (`cell_change`, from the table's trigger in the write's own transaction):
+  * every replica of central, the writer included, applies it here ([[sync]]), by [[versola.central.configuration.sync.CacheSyncService]]. The
+  * periodic refresh, `configuration-cache-refresh-interval`, only picks up a notification that was missed, as for the edges.
   * Kept apart from the service so that [[versola.central.authorizeInternal]] can read the keys without the service
   * depending on what registers users in turn.
   */
 trait CellRegistry:
   def all: UIO[Vector[CellRecord]]
 
-  /** Reloads the cache now rather than at the next refresh: for a write whose effect the next call must see. */
-  def refreshNow: Task[Unit]
+  /** Reloads the cache from the repository: what a `cell_change` notification asks for. */
+  def sync(): Task[Unit]
 
 object CellRegistry:
   val live: ZLayer[TopologyRepository & Scope & CentralConfig, Throwable, CellRegistry] =
@@ -31,4 +32,4 @@ object CellRegistry:
   class Impl(cache: ReloadingCache[Vector[CellRecord]], repository: TopologyRepository) extends CellRegistry:
     override def all: UIO[Vector[CellRecord]] = cache.get
 
-    override def refreshNow: Task[Unit] = repository.getCells.flatMap(cache.set)
+    override def sync(): Task[Unit] = repository.getCells.flatMap(cache.set)

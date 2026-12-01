@@ -24,7 +24,8 @@ import java.util.concurrent.ConcurrentHashMap
   *  - A user of any other cell that is not registered (one removed as lost) is in no database central can reach: a call about
   *    it fails with [[AuthClient.CellNotRegistered]] and is not sent to the configured `auth`, which never held the user. A
   *    deletion has nothing left to delete there and succeeds, so the directory can let the user go.
-  *  - The nudge to read the configuration again goes to every cell: each has its own caches.
+  *  - The nudge to read the configuration again goes to every cell, and to the configured `auth` unless it is one of them:
+  *    each has its own caches.
   *  - The antifraud policy is central's own and no cell is written to. A check of an entry or of the settings is
   *    answered by the configured `auth`; what an entry matched, how often it fired and a reset of the counters are each
   *    cell's own and go to every cell. The rule names and the status are those of the configured `auth`.
@@ -111,8 +112,8 @@ final class CellAuthClient(
   override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit] =
     registered(cell).flatMap(_.completeDeparture(cell, userId, moveId, digest, liveAt))
 
-  override def cancelDeparture(cell: CellId, userId: UserId): Task[Unit] =
-    registered(cell).flatMap(_.cancelDeparture(cell, userId))
+  override def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
+    registered(cell).flatMap(_.cancelDeparture(cell, userId, moveId))
 
   override def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
     registered(cell).flatMap(_.discardArrival(cell, userId, moveId))
@@ -260,11 +261,13 @@ final class CellAuthClient(
   private def reasonOf(error: Throwable): String =
     Option(error.getMessage).getOrElse(error.getClass.getSimpleName).take(200)
 
-  /** Every cell, and the configured `auth` when there is none. */
+  /** Every registered cell, and the configured `auth` unless it is one of them (it is when `configuredCell` is registered). */
   private def every: Task[Vector[AuthClient]] =
-    topology.getCells.flatMap(cells => ZIO.foreach(cells)(clientOf)).map(ofCells => if ofCells.isEmpty then Vector(configured) else ofCells)
+    topology.getCells.flatMap: cells =>
+      ZIO.foreach(cells)(clientOf).map: ofCells =>
+        if configuredCell.exists(own => cells.exists(_.id == own)) then ofCells else ofCells :+ this.configured
 
-  /** Every cell, and the configured `auth` when it is none of them. One that cannot be reached fails the call, as the
+  /** The nudge: [[every]]. One that cannot be reached fails the call, as the
     * one `auth` did: the caller asked for the configuration to be read now. */
   override def syncConfiguration(): Task[Unit] =
     every.flatMap(clients => ZIO.foreachParDiscard(clients)(_.syncConfiguration()))

@@ -6,6 +6,8 @@ import versola.util.postgres.PostgresSpec
 import zio.*
 import zio.test.*
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
 object PostgresSmsBudgetRepositorySpec extends PostgresSpec, SmsBudgetRepositorySpec:
 
   import SmsBudgetRepositorySpec.*
@@ -56,6 +58,29 @@ object PostgresSmsBudgetRepositorySpec extends PostgresSpec, SmsBudgetRepository
           after <- repository.counts(range, t0)
           next <- repository.charge(range, t0, _ => true)
         yield assertTrue(failed.isFailure, after == SmsCounts(0, 0), next.counts == SmsCounts(1, 0))
+      },
+      test(
+        "a charge waits for the range's lock no longer than the timeout and then fails with nothing counted, and a charge to another range is not held up",
+      ) {
+        val held = CountDownLatch(1)
+        // The lock of the range as `charge` takes it (the seed is that of the repository).
+        val holder = ZIO.serviceWithZIO[TransactorZIO]: xa =>
+          xa.transact:
+            sql"SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${range.tenantId}, hashtextextended(${range.prefix}, 7430006)))".query[Int].run()
+            held.countDown()
+            Thread.sleep(3000)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          impatient = PostgresSmsBudgetRepository(xa, statementTimeout = 500.millis)
+          fiber <- holder.fork
+          _ <- ZIO.attemptBlocking(held.await(10, TimeUnit.SECONDS))
+          started <- Clock.nanoTime
+          blocked <- impatient.charge(range, t0, _ => true).exit
+          waited <- Clock.nanoTime.map(end => (end - started).nanos)
+          other <- impatient.charge(range.copy(prefix = "4916"), t0, _ => true)
+          _ <- fiber.join
+          counts <- repository.counts(range, t0)
+        yield assertTrue(blocked.isFailure, waited < 2.seconds, other.kept, counts == SmsCounts(0, 0))
       },
       test("the table keeps its rows across a new repository over the same database: the budget is the database's, not an instance's") {
         for

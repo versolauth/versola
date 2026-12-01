@@ -24,13 +24,12 @@ class PostgresSmsBudgetRepository(xa: TransactorZIO, statementTimeout: Duration 
       val from = minute - WindowMinutes
       // One transaction, and in it the lock of the range first: a statement reads what was committed when it began, so the counts a
       // charge decides on have to be read after the one before it has left (a charge that waited for the lock reads a statement
-      // begun after it was given). The timeout is set in the same statement, for what follows.
-      sql"""
-        SELECT set_config('statement_timeout', $timeout, true),
-               pg_advisory_xact_lock(hashtextextended(${range.tenantId}, hashtextextended(${range.prefix}, $LockSeed)))
-      """.query[String].run()
-      // The hour is read first and the code is written only where it stays counted: a request to a closed range (what a flood is made
-      // of) reads and writes nothing.
+      // begun after it was given). The timeouts are set by a statement of their own, before the lock is asked for: in one statement with
+      // it they would not apply to its wait. A waiter holds a pool connection, so it gives up (and the step fails, with nothing sent) after the same time.
+      sql"SELECT set_config('statement_timeout', $timeout, true), set_config('lock_timeout', $timeout, true)".query[(String, String)].run()
+      sql"SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${range.tenantId}, hashtextextended(${range.prefix}, $LockSeed)))".query[Int].run()
+      // The hour is read first and the code is written only where it stays counted: a code to a closed range writes nothing. A closed
+      // range that enforces does not get here at all (see `SmsBudget.assess`), only one that is open on the last read, or in shadow.
       val (sent, verified) =
         sql"""
           SELECT COALESCE(SUM(sent), 0)::bigint, COALESCE(SUM(verified), 0)::bigint FROM af_sms_budget

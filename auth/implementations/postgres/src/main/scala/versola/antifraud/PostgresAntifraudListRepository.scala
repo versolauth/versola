@@ -61,6 +61,7 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
         if removed.nonEmpty then
           val ids = removed.toArray
           sql"DELETE FROM af_list_entry WHERE id = ANY($ids)".update.run()
+        evictSameValue(entries)
         upsert(entries)
         sql"UPDATE af_list_version SET version = $to WHERE id = 1".update.run()
         true
@@ -75,6 +76,24 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
 
   private def lockedCopy()(using DbCon): AntifraudListRepository.Copy =
     sql"SELECT version, full_copied_at FROM af_list_version WHERE id = 1 FOR UPDATE".query[CopyRow].run().head.toCopy
+
+  /** Central purges an expired entry without a version bump or a removal, while this copy keeps it for a day. If the value is
+    * added again, central gives it a new id and the delta carries no removal of the old one, which would hold the unique
+    * index the new row needs and fail every poll. A row of the same value under another id is therefore the old entry, and goes.
+    * One statement for the whole delta; the key is that of `af_list_entry_value_idx`. */
+  private def evictSameValue(entries: List[PolicyListEntry])(using DbCon): Unit =
+    if entries.nonEmpty then
+      val ids = entries.map(_.id).toArray
+      val types = entries.map(_.listType).toArray
+      val valueTypes = entries.map(_.valueType).toArray
+      val values = entries.map(_.value).toArray
+      val tenants = entries.map(_.tenantId.getOrElse("")).toArray
+      sql"""
+        DELETE FROM af_list_entry e
+        USING unnest($ids::uuid[], $types::text[], $valueTypes::text[], $values::text[], $tenants::text[]) AS i(id, type, value_type, value, tenant)
+        WHERE e.type = i.type AND e.value_type = i.value_type AND e.value = i.value AND COALESCE(e.tenant_id, '') = i.tenant
+          AND e.id <> i.id
+      """.update.run()
 
   /** An entry that is there keeps its hit counters, which are this cell's, and is written only when a copied field differs,
     * so that a whole copy that changes nothing writes nothing. Central refreshes an entry under the id it has, so the id is

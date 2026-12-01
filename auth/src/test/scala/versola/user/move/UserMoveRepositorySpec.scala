@@ -85,17 +85,24 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("a leaving departure is cancelled, and the user has none after") {
         for
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          cancelled <- env.departures.cancel(UserId(userOne))
-          again <- env.departures.cancel(UserId(userOne))
+          cancelled <- env.departures.cancel(UserId(userOne), moveOne)
+          again <- env.departures.cancel(UserId(userOne), moveOne)
           found <- env.departures.find(UserId(userOne))
         yield assertTrue(cancelled, !again, found.isEmpty)
+      },
+      test("a leaving departure of another move is not cancelled: a late cancel of an abandoned move leaves the newer one") {
+        for
+          _ <- env.departures.begin(UserId(userOne), "kz-3", moveTwo, now)
+          cancelled <- env.departures.cancel(UserId(userOne), moveOne)
+          found <- env.departures.find(UserId(userOne))
+        yield assertTrue(!cancelled, found.map(_.moveId).contains(moveTwo), found.map(_.state).contains(DepartureState.Leaving))
       },
       test("a moved departure is not cancelled") {
         for
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
           _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
-          cancelled <- env.departures.cancel(UserId(userOne))
+          cancelled <- env.departures.cancel(UserId(userOne), moveOne)
           found <- env.departures.find(UserId(userOne))
         yield assertTrue(!cancelled, found.map(_.state).contains(DepartureState.Moved))
       },
@@ -156,6 +163,23 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         yield assertTrue(
           empty == DepartureSummary(leaving = 0, moved = 0, tokens = 0, sessions = 0, recentUsers = 0, tokensUntil = None),
           summary == DepartureSummary(leaving = 1, moved = 1, tokens = 2, sessions = 2, recentUsers = 1, tokensUntil = Some(tokenExpiry)),
+        )
+      },
+      test(
+        "the snapshot holds the users with a departure and says whether tombstones of tokens and sessions exist, and nothing when there are none",
+      ) {
+        for
+          _ <- TestClock.setTime(now)
+          empty <- env.departures.snapshot
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          leaving <- env.departures.snapshot
+          _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
+          moved <- env.departures.snapshot
+        yield assertTrue(
+          empty == DepartureSnapshot(users = Set.empty, tokens = false, sessions = false),
+          leaving == DepartureSnapshot(users = Set(UserId(userOne)), tokens = false, sessions = false),
+          moved == DepartureSnapshot(users = Set(UserId(userOne)), tokens = true, sessions = true),
         )
       },
     )

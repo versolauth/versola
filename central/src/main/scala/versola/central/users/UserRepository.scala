@@ -85,6 +85,10 @@ trait UserRepository:
   /** Increment attempts and reschedule (overrides the lease set by [[claimDueEvents]]). */
   def rescheduleEvent(id: UUID, delay: Duration): Task[Unit]
 
+  /** Holds the event back for `delay` without counting an attempt: for an event that is waiting, not failing (its user is
+    * being moved). */
+  def deferEvent(id: UUID, delay: Duration): Task[Unit]
+
   /** Move a failed event to the dead letter table and delete it from the outbox.
     * @param id The event ID
     * @param error Error message describing why the event failed

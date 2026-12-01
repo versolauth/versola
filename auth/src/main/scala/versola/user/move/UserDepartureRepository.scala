@@ -23,8 +23,8 @@ trait UserDepartureRepository:
     * writers that hold it do not finish within a short timeout. */
   def begin(userId: UserId, toCell: String, moveId: UUID, at: Instant): IO[Throwable | DepartureBusy.type, Boolean]
 
-  /** Removes a `leaving` row; whether there was one. A `moved` row is not touched. */
-  def cancel(userId: UserId): Task[Boolean]
+  /** Removes the `leaving` row of the move `moveId`; whether there was one. A `moved` row, and the row of another move, are not touched. */
+  def cancel(userId: UserId, moveId: UUID): Task[Boolean]
 
   /** The cell a refresh token that moved with its user went to, while the token could still be used, when it was issued to
     * `clientId`: to any other client the token is not here. */
@@ -42,6 +42,9 @@ trait UserDepartureRepository:
     * (`moved` or `leaving`), and when there is none the tombstone of a user a retired cell handed over ([[Tombstones]]). A tombstone is never
     * stored for a user this cell holds, and a user that arrives removes theirs, so it cannot refuse a user that is here. */
   def findAway(userId: UserId): Task[Option[(DepartureState, String)]]
+
+  /** What [[UserDepartures]] keeps in memory to tell, without a read, that nothing here could refuse a request: see [[DepartureSnapshot]]. */
+  def snapshot: Task[DepartureSnapshot]
 
   /** @param movedSince the moved users since then are counted as `recentUsers` */
   def summary(movedSince: Instant): Task[DepartureSummary]
@@ -61,3 +64,8 @@ trait UserDepartureRepository:
 
   /** Removes what is left of tokens, sessions and users that have expired; how many rows in all. */
   def removeExpiredTombstones: Task[Int]
+
+/** The part of the tombstone tables a request is asked about, in a form that is held in memory: the users `findAway` could answer for (a
+  * `user_departures` row of any state, or a handed-over tombstone that has not expired), and whether any refresh token or browser session
+  * tombstone that has not expired exists. It is a superset of what the reads answer for: a user or kind that is not in it has no row to find. */
+case class DepartureSnapshot(users: Set[UserId], tokens: Boolean, sessions: Boolean)

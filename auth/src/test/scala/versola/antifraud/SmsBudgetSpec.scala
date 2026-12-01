@@ -89,6 +89,29 @@ object SmsBudgetSpec extends UnitSpecBase:
         counts <- repository.counts(SmsRange("tenant-a", "4915"), t0)
       yield assertTrue(answers.count(_ == Decision.Allowed) == 3, answers.drop(3).forall(_ == Decision.Refused), counts.sent == 3)
     },
+    test("a range that is closed and enforcing is refused without a charge, and an open one still charges") {
+      val repository = InMemorySmsBudgetRepository()
+      val budget = budgetOf(repository, sentPerHour = 2)
+      for
+        _ <- sendTo(budget, "4915", 2)
+        chargesWhileOpen = repository.charges.get
+        refused <- ZIO.foreach(1 to 5)(_ => budget.assess(tenant, "4915", t0, charge = true, conversionBreaker = true, enforce = true))
+        counts <- repository.counts(SmsRange("tenant-a", "4915"), t0)
+      yield assertTrue(
+        chargesWhileOpen == 2,
+        refused.forall(v => v.decision == Decision.Refused && v.reason.contains(SmsBudget.Reason.Cap)),
+        repository.charges.get == 2,
+        counts.sent == 2,
+      )
+    },
+    test("a closed range in shadow still charges, so the window holds what went out") {
+      val repository = InMemorySmsBudgetRepository()
+      val budget = budgetOf(repository, sentPerHour = 1)
+      for
+        _ <- ZIO.foreachDiscard(1 to 3)(_ => budget.assess(tenant, "4915", t0, charge = true, conversionBreaker = true, enforce = false))
+        counts <- repository.counts(SmsRange("tenant-a", "4915"), t0)
+      yield assertTrue(repository.charges.get == 3, counts.sent == 3)
+    },
     test("opens again as the hour moves on") {
       val budget = budgetOf(InMemorySmsBudgetRepository(), sentPerHour = 5)
       for

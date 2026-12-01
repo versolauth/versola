@@ -1,7 +1,7 @@
 package versola.edge
 
 import versola.edge.model.EdgeId
-import versola.util.Secret
+import versola.util.{Secret, TestCertificates}
 import zio.*
 import zio.http.*
 import zio.test.*
@@ -89,6 +89,26 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
         state <- served(s"""{"cells":[${cell("kz-1", state = "paused")}],"region":null,"retired":[]}""").exit
         address <- served(s"""{"cells":[${cell("kz-1", internalUrl = "not a url")}],"region":null,"retired":[]}""").exit
       yield assertTrue(state.isFailure, address.isFailure)
+    },
+    test("a cell whose pin is a leaf is kept with its trust, and one whose pin is a certificate authority or cannot be read is not used") {
+      val leaf = TestCertificates.generate().certificatePem
+      val authority = TestCertificates.generate(ca = true).certificatePem
+      def json(pem: String) = s"""["${pem.replace("\n", "\\n")}"]"""
+      for
+        (topology, _) <- served(
+          s"""{"cells":[${cell("kz-1", pins = json(leaf))},${cell("kz-2", pins = json(authority))},${cell("kz-3", pins = json(pem))},${cell(
+              "kz-4",
+              pins = json(s"$leaf\n$authority"),
+            )}],"region":null,"retired":[]}""",
+        )
+      yield assertTrue(
+        topology.cells.map(_.id) == Vector("kz-1"),
+        topology.cells.head.trust.isDefined,
+        !CellsSyncClient.unusablePins(List(leaf)),
+        CellsSyncClient.unusablePins(List(leaf, authority)),
+        CellsSyncClient.unusablePins(List(pem)),
+        !CellsSyncClient.unusablePins(Nil),
+      )
     },
     test("the pins of a cell become a trust file of this process's own, the same one for the same pins") {
       val first = CellsSyncClient.pinned(List(pem, otherPem))

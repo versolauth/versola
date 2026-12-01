@@ -19,11 +19,11 @@ import versola.central.users.{
 import versola.util.SecureRandom
 import zio.http.{Scheme, URL}
 import zio.json.ast.Json
-import zio.{Clock, IO, Task, URLayer, ZIO, ZLayer, durationInt}
+import zio.{Clock, IO, Ref, Task, URLayer, ZIO, ZLayer, durationInt}
 
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
-import java.security.cert.CertificateFactory
+import java.security.cert.{CertificateFactory, X509Certificate}
 import java.time.Instant
 import java.util.UUID
 import scala.util.Try
@@ -169,11 +169,32 @@ trait TopologyService:
 
 object TopologyService:
   val live: URLayer[
-    TopologyRepository & EdgeService & UserRepository & CentralConfig & CellRegistry & UserMoveRepository & AuthClient & CellFingerprints &
+    TopologyRepository & EdgeService & UserRepository & CentralConfig & UserMoveRepository & AuthClient & CellFingerprints &
       CellRetirementRepository & SecureRandom,
     TopologyService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _))
+    ZLayer.fromZIO:
+      Ref.make(Map.empty[CellId, HeldMemo]).flatMap: memo =>
+        for
+          repository <- ZIO.service[TopologyRepository]
+          edges <- ZIO.service[EdgeService]
+          users <- ZIO.service[UserRepository]
+          config <- ZIO.service[CentralConfig]
+          moves <- ZIO.service[UserMoveRepository]
+          auth <- ZIO.service[AuthClient]
+          fingerprints <- ZIO.service[CellFingerprints]
+          retirements <- ZIO.service[CellRetirementRepository]
+          secureRandom <- ZIO.service[SecureRandom]
+        yield Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, secureRandom, memo)
+
+  /** How many cells' statuses are worked out at once: each is a count, a read of the departures and a call to the cell. */
+  val StatusParallelism = 4
+
+  /** What a cell's status holds that costs a count, a read of its departures and a call to the cell, and when it was worked out. */
+  final case class HeldMemo(at: Instant, held: Held)
+
+  /** The users a cell holds, what it says of its departures, and the audit history of the users that left it. */
+  final case class Held(users: Long, departures: Option[AuthClient.DeparturesSummary], history: Option[CellAuditHistory])
 
   /** How long a cell is given to report its departures before the topology answer goes without them. */
   val SummaryTimeout = 3.seconds
@@ -194,6 +215,10 @@ object TopologyService:
       cell.mtlsUrl.flatMap(address("mtlsUrl", _, httpsOnly = true)),
       cell.trustedCertificates.zipWithIndex.collectFirst:
         case (pem, index) if !isCertificate(pem) => s"trustedCertificates[$index] is not a PEM certificate"
+      ,
+      // The connection to a cell does not verify host names, so a CA pinned here would accept any certificate it issued, for any host.
+      cell.trustedCertificates.zipWithIndex.collectFirst:
+        case (pem, index) if isCa(pem) => s"trustedCertificates[$index] is a CA certificate: pin the cell's own certificate, not an authority"
       ,
       Option.when(cell.trustedCertificates.distinct.size != cell.trustedCertificates.size)("trustedCertificates names a certificate twice"),
     ).flatten.headOption
@@ -255,21 +280,27 @@ object TopologyService:
       case _ if httpsOnly => Some(s"$name must be an absolute https URL")
       case _ => Some(s"$name must be an absolute http or https URL")
 
-  private def isCertificate(pem: String): Boolean =
-    pem.contains("-----BEGIN CERTIFICATE-----") &&
-      Try(CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)))).isSuccess
+  private def certificateOf(pem: String): Option[X509Certificate] =
+    Option.when(pem.contains("-----BEGIN CERTIFICATE-----")):
+      Try(CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(pem.getBytes(StandardCharsets.US_ASCII)))).toOption
+    .flatten.collect { case certificate: X509Certificate => certificate }
+
+  private def isCertificate(pem: String): Boolean = certificateOf(pem).isDefined
+
+  /** -1 is "not a CA" (`X509Certificate#getBasicConstraints`); anything else, `Int.MaxValue` for an unconstrained path included, is one. */
+  private def isCa(pem: String): Boolean = certificateOf(pem).exists(_.getBasicConstraints != -1)
 
   class Impl(
       repository: TopologyRepository,
       edges: EdgeService,
       users: UserRepository,
       config: CentralConfig,
-      registry: CellRegistry,
       moves: UserMoveRepository,
       auth: AuthClient,
       fingerprints: CellFingerprints,
       retirements: CellRetirementRepository,
       secureRandom: SecureRandom,
+      memo: Ref[Map[CellId, HeldMemo]],
   ) extends TopologyService:
     override def get: Task[Topology] =
       for
@@ -319,8 +350,6 @@ object TopologyService:
         _ <- checkKeys(record)
         created <- repository.createCell(record)
         _ <- ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists")).unless(created)
-        // seen by the next call of its auth, not at the next refresh
-        _ <- registry.refreshNow
       yield ()
 
     override def updateCell(record: CellRecord): IO[Throwable | TopologyError, Unit] =
@@ -343,7 +372,6 @@ object TopologyService:
         )
         updated <- repository.updateCell(record)
         _ <- ZIO.fail(TopologyError.Missing(s"cell '${record.id}' does not exist")).unless(updated)
-        _ <- registry.refreshNow
       yield ()
 
     /** A cell put into the open state by a change of an existing cell (never at creation: a cell is registered before its auth is started, so it cannot answer yet) answers what it is configured with, and agrees with every other cell of its partition that
@@ -437,8 +465,6 @@ object TopologyService:
         now <- Clock.instant
         result <- repository.retireCell(id, heir, retirement = None, lost = lost, now = now)
         _ <- retired(id, result)
-        // its keys stop verifying at once
-        _ <- registry.refreshNow
       yield CellDeletion.Deleted(discarded)
 
     /** What the transaction that deletes a cell refused, as the refusal of the request. */
@@ -555,26 +581,44 @@ object TopologyService:
         differing <- ZIO.foreach(cells.groupBy(cell => partitionOf.get(cell.regionId)).collect { case (Some(_), group) => group }.toVector)(group =>
           fingerprints.differences(group.map(_.id)),
         ).map(_.flatten.toMap)
-        statuses <- ZIO.foreachPar(cells): cell =>
+        statuses <- ZIO.withParallelism(TopologyService.StatusParallelism)(ZIO.foreachPar(cells): cell =>
           for
-            held <- users.countInCell(cell.id)
-            summary <- summaryOf(cell.id)
-            history <- auditHistoryOf(cell.id)
+            held <- heldOf(cell.id)
             noOpen = CellDrain.blocked(cell, cells, regions)
             bySettings <-
               if noOpen.isDefined then ZIO.none
               else CellDrain.blockedBySettings(cell, CellDrain.takers(CellDrain.candidates(cell, cells, regions)), fingerprints)
           yield cell.id -> CellStatus(
-            users = held,
+            users = held.users,
             moving = moving.getOrElse(cell.id, 0L),
-            departures = summary,
+            departures = held.departures,
             drainBlocked = noOpen.orElse(bySettings.map(_._1)),
             drainBlockedSettings = bySettings.fold(Nil)(_._2),
             settingsDiffer = differing.getOrElse(cell.id, Nil),
             retirement = retiring.find(_.cellId == cell.id),
-            auditHistory = history,
-          )
+            auditHistory = held.history,
+          ))
+        // a cell that is gone is not kept
+        _ <- memo.update(_.filter((id, _) => cells.exists(_.id == id)))
       yield statuses.toMap
+
+    /** The part of a cell's status that costs a count, a read of the departures and a call to the cell, as it was worked out within
+      * [[UserMoveSettings.cellStatusTtl]], so that a console that polls does not repeat it. Only the status is memoised: the checks of a deletion
+      * ([[deleteCell]]) read what they decide on themselves. */
+    private def heldOf(cell: CellId): Task[Held] =
+      for
+        now <- Clock.instant
+        known <- memo.get.map(_.get(cell).filter(entry => now.isBefore(entry.at.plus(config.userMoves.cellStatusTtl))))
+        held <- known.fold(
+          for
+            count <- users.countInCell(cell)
+            departures <- summaryOf(cell)
+            history <- auditHistoryOf(cell)
+            held = Held(users = count, departures = departures, history = history)
+            _ <- memo.update(_ + (cell -> HeldMemo(at = now, held = held)))
+          yield held,
+        )(entry => ZIO.succeed(entry.held))
+      yield held
 
     override def setEdgeRegion(edgeId: EdgeId, regionId: Option[RegionId]): IO[Throwable | TopologyError, Unit] =
       for

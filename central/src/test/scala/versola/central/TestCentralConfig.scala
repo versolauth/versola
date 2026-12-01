@@ -77,7 +77,7 @@ object TestCentralConfig:
   def registryOf(cells: CellRecord*): CellRegistry =
     new CellRegistry:
       override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells.toVector)
-      override def refreshNow: Task[Unit] = ZIO.unit
+      override def sync(): Task[Unit] = ZIO.unit
 
   /** A registered cell with these keys, in a region of its own. */
   def cellRecord(id: String, keyPairs: RsaKeyPair*): CellRecord =

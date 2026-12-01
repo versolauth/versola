@@ -180,8 +180,9 @@ trait AuthClient:
     * live at. */
   def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit]
 
-  /** `cell` serves the user again: the move was abandoned. Nothing to cancel is not a failure. */
-  def cancelDeparture(cell: CellId, userId: UserId): Task[Unit]
+  /** `cell` serves the user again: the move `moveId` was abandoned. Nothing to cancel is not a failure, and a `leaving` row of another move
+    * of the user (a newer one, which this call is late for) is left as it is. */
+  def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
 
   /** `cell` removes what the move `moveId` left of the user, if it is still pending there. Nothing there is not a failure. */
   def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
@@ -686,9 +687,13 @@ object AuthClient:
         Request(method = Method.POST, url = departuresUrl / "complete", body = Body.from(CompletePayload(userId, moveId, digest, liveAt))),
       )(_ => ZIO.unit)
 
-    override def cancelDeparture(cell: CellId, userId: UserId): Task[Unit] =
+    override def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
       moveCall(
-        Request(method = Method.DELETE, url = departuresUrl.addQueryParam("userId", userId.toString), body = Body.empty),
+        Request(
+          method = Method.DELETE,
+          url = departuresUrl.addQueryParam("userId", userId.toString).addQueryParam("moveId", moveId.toString),
+          body = Body.empty,
+        ),
         missingIsDone = true,
       )(_ => ZIO.unit)
 

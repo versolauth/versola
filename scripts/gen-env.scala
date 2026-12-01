@@ -2164,6 +2164,11 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |  max-concurrent = 12
        |  max-concurrent = $${?ARGON2_MAX_CONCURRENCY}
        |}
+       |# The bound on opening the envelopes another cell sealed (`/challenge/handoff`, `/challenge/registration`), which anybody can present
+       |# and whose first step is an RSA private-key decryption. Over the bound the answer is `503` at once, nothing queues. The default needs no block.
+       |# cell-envelope {
+       |#   max-concurrent-openings = 8
+       |# }
        |
        |jwt {
        |  issuer = "$authUrl"

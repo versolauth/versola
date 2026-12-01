@@ -40,7 +40,7 @@ trait UserMoves:
   def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): IO[Throwable | MoveError, Unit]
 
   /** The move was abandoned: the user is served again. Nothing to do for a user that is not leaving; a `moved` one is refused. */
-  def cancel(userId: UserId): IO[Throwable | MoveError, Unit]
+  def cancel(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit]
 
   def summary: Task[DepartureSummary]
 
@@ -245,16 +245,18 @@ object UserMoves:
           case Completed.NotLeaving => refuse(MoveError.NotLeaving)
       yield ()
 
-    override def cancel(userId: UserId): IO[Throwable | MoveError, Unit] =
+    override def cancel(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit] =
       for
         _ <- Observability.setUserId(userId.toString)
-        removed <- departures.cancel(userId)
+        removed <- departures.cancel(userId, moveId)
         _ <-
           if removed then ZIO.unit
           else
             departures.find(userId).flatMap:
-              case Some(_) => refuse(MoveError.UserMoved)
-              case None => ZIO.unit
+              // the user has moved: the move that was abandoned did complete
+              case Some(row) if row.moveId == moveId => refuse(MoveError.UserMoved)
+              // none, or the row of another move, which a late cancel of this one does not touch
+              case _ => ZIO.unit
       yield ()
 
     override def summary: Task[DepartureSummary] =

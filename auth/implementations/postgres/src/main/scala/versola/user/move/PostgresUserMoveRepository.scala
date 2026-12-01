@@ -291,6 +291,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                         moved_at = excluded.moved_at""".update.run()
             PostgresUserRepository.purge(userId)
             sql"UPDATE user_departures SET state = ${DepartureState.Moved.value}, at = $now WHERE user_id = $userId".update.run()
+            // The tombstones above are what a request with a token or a session cookie of the user is answered `moved` from.
+            if tokens.nonEmpty || sessions.nonEmpty then PostgresUserDepartureRepository.notifyChanged()
             Completed.Moved(
               toCell = toCell,
               tokens = tokens.sum,

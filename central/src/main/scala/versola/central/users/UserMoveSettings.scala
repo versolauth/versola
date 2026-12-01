@@ -21,6 +21,8 @@ import zio.{Duration, ZLayer}
   * @param formerCellsEvery how often the records of the cells users left are pruned (they are kept for the audit retention, see [[versola.central.audit.AuditSources.Retention]])
   * @param formerCellsBatch how many such records one delete removes; a pass repeats it while a batch is full, at most [[UserMoveSettings.MaxPruneBatches]] times
   * @param tombstoneBatch how many tombstones one batch of a retirement copies to the heir (1 to 1000: a cell refuses a batch of more, and the retirement then fails as `export_failed`)
+  * @param cellStatusTtl how long what the topology answer says of a cell that costs a count, a read and a call to the cell (its users, what it reports
+  *   of its departures, the audit history of the users that left it) is kept before it is worked out again; a deletion of a cell never reads it from here
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,
@@ -35,6 +37,7 @@ case class UserMoveSettings(
     tombstoneBatch: Int = 500,
     formerCellsEvery: Duration = Duration.fromSeconds(600),
     formerCellsBatch: Int = 500,
+    cellStatusTtl: Duration = Duration.fromSeconds(15),
 )
 
 object UserMoveSettings:

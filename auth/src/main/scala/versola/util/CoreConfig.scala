@@ -2,6 +2,8 @@ package versola.util
 
 import com.nimbusds.jose.jwk.{JWK, JWKSet, RSAKey}
 import org.apache.commons.codec.digest.Blake3
+import versola.oauth.handoff.CellEnvelope
+import versola.user.move.UserDepartures
 import versola.util.revocation.RevocationConfig
 import zio.Duration
 import zio.http.{Method, URL}
@@ -28,6 +30,10 @@ case class CoreConfig(
     limits: Option[versola.oauth.clientauth.ClientAuthThrottle.Settings] = None,
     // The in-memory list of revoked access tokens (#729); absent, the defaults of [[RevocationConfig]] apply.
     revocation: Option[RevocationConfig] = None,
+    // The bound on opening envelopes another cell sealed (`/challenge/handoff`, `/challenge/registration`); absent, the defaults of [[CellEnvelope.Settings]] apply.
+    cellEnvelope: Option[CellEnvelope.Settings] = None,
+    // How often the in-memory view of departures is read again whatever was announced; absent, the default of [[UserDepartures.Settings]] applies.
+    departures: Option[UserDepartures.Settings] = None,
     /** The cell this deployment is, when it is one of several (versolauth/versola#547 §6.2):
       * written at the front of the opaque values it issues and as the `cell` JOSE header of
       * the tokens and security event tokens it signs, so a router can find their home cell
@@ -43,6 +49,11 @@ case class CoreConfig(
   def argon2OrDefault: Argon2Config = argon2.getOrElse(Argon2Config.default)
 
   def revocationOrDefault: RevocationConfig = revocation.getOrElse(RevocationConfig())
+
+  def departuresOrDefault: UserDepartures.Settings = departures.getOrElse(UserDepartures.Settings())
+
+  def cellEnvelopeOrDefault: CellEnvelope.Settings =
+    cellEnvelope.getOrElse(CellEnvelope.Settings())
 
   /** The address this deployment answers `path` on, for whichever of its two listeners a
     * request arrived at -- RFC 9449 §4.3's `htu` is the one thing that has to know the

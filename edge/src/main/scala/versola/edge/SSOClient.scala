@@ -412,8 +412,13 @@ object SSOClient:
       * appended to the redirect.
       */
     private def push(params: List[(String, String)], client: OAuthClient): Task[URL] =
+      // A client that authenticates with a certificate is placed only at a cell that can take it, as its call goes to the cell's mutual-TLS listener.
+      val needsMutualTls = client.credential match
+        case ClientCredential.MutualTls(_) => true
+        case _ => false
+      val placement = if needsMutualTls then CellRouting.PlacementWithMutualTls else CellRouting.Placement
       for
-        initial <- pick(CellRouting.Placement)
+        initial <- pick(placement)
         pushed <- pushedAt(initial, params, client).catchSome:
           // placed at a cell that did not serve: once more, at another one, as a new request is placed
           case SSOClient.CellDidNotServe(failed, _) if initial.exists(_.id == failed) =>
@@ -421,7 +426,12 @@ object SSOClient:
               topology <- cells.current
               roll <- Random.nextDouble
               aside <- cells.aside
-              other = CellRouting.placeElsewhere(topology, failed, roll, aside)
+              other = CellRouting.placeElsewhere(
+                if needsMutualTls then topology.takingMutualTls else topology,
+                failed = failed,
+                roll = roll,
+                aside = aside,
+              )
               pushed <-
                 other.fold(pushedAt(initial, params, client))(target => cells.placementMoved(failed) *> pushedAt(Some(target), params, client))
             yield pushed
