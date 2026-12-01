@@ -7,6 +7,7 @@ import zio.test.*
 import java.io.{BufferedReader, InputStreamReader}
 import java.net.{ServerSocket, Socket, URLDecoder}
 import java.nio.charset.StandardCharsets
+import scala.util.Using
 
 /** The path edge matches is the path the resource receives: a real zio-http server (the one edge's routes run on) reads a raw request
   * target, [[ProxyPath]] reads the segments the route hands over, and a real client writes the same path to a socket that records the
@@ -21,25 +22,42 @@ object ProxyPathWireSpec extends ZIOSpecDefault:
     for
       socket <- ZIO.acquireRelease(ZIO.attempt(ServerSocket(0)))(socket => ZIO.attempt(socket.close()).ignore)
       lines <- Ref.make(Vector.empty[String])
-      _ <- ZIO.attemptBlocking:
-        val connection = socket.accept()
-        val requestLine = BufferedReader(InputStreamReader(connection.getInputStream, StandardCharsets.ISO_8859_1)).readLine()
-        Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(lines.update(_ :+ requestLine)).getOrThrow())
-        connection.getOutputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
-        connection.close()
-      .forever.ignore.forkDaemon
+      // Each connection is served on its own fiber: the client's pool may open connections it never uses (empty, idle or reset), and
+      // one of those must neither block the connection that carries the request nor end the accept loop. A connection without a
+      // request records nothing, so the assertions below still see exactly the requests that were sent. A connection's failure is
+      // only logged: a request that was not recorded and answered fails the test route, which `send` sees as a non-200.
+      // The loop ends when the scope closes the server socket and `accept` throws.
+      _ <- ZIO.attemptBlocking(socket.accept())
+        .flatMap(connection =>
+          ZIO.attemptBlocking(record(connection, lines))
+            .catchAllCause(ZIO.logWarningCause("a connection to the recording upstream failed", _))
+            .forkDaemon,
+        )
+        .forever.ignore.forkDaemon
     yield (socket.getLocalPort, lines)
+
+  private def record(connection: Socket, lines: Ref[Vector[String]]): Unit =
+    Using.resource(connection): connection =>
+      connection.setSoTimeout(30000)
+      val reader = BufferedReader(InputStreamReader(connection.getInputStream, StandardCharsets.ISO_8859_1))
+      // EOF before any byte: the client closed a connection it did not use.
+      Option(reader.readLine()).foreach: requestLine =>
+        Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(lines.update(_ :+ requestLine)).getOrThrow())
+        connection.getOutputStream.write(
+          "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1),
+        )
 
   private def send(port: Int, target: String): Task[Unit] =
     ZIO.attemptBlocking:
-      val socket = Socket("localhost", port)
-      socket.getOutputStream.write(s"GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
-      socket.getOutputStream.flush()
-      BufferedReader(InputStreamReader(socket.getInputStream, StandardCharsets.ISO_8859_1)).readLine()
-      socket.close()
+      Using.resource(Socket("localhost", port)): socket =>
+        socket.setSoTimeout(30000)
+        socket.getOutputStream.write(s"GET $target HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
+        socket.getOutputStream.flush()
+        val status = BufferedReader(InputStreamReader(socket.getInputStream, StandardCharsets.ISO_8859_1)).readLine()
+        require(status == "HTTP/1.1 200 OK", s"Expected a response from the test route, got $status")
 
-  /** What edge matched (`None`: refused, nothing sent) and the path the resource was sent, for one raw request target. */
-  private def through(target: String): ZIO[Client & Server, Throwable, (Option[Vector[String]], Option[String])] =
+  /** What edge matched and the upstream request lines for one raw request target. */
+  private def through(target: String): ZIO[Client & Server, Throwable, (Option[Vector[String]], Vector[String])] =
     ZIO.scoped:
       for
         (upstreamPort, lines) <- recordingUpstream
@@ -49,15 +67,15 @@ object ProxyPathWireSpec extends ZIOSpecDefault:
         routes = Routes(Method.GET / "resources" / string("id") / trailing -> handler { (_: String, rest: Path, _: Request) =>
           val segments = ProxyPath.segments(rest)
           matched.set(segments) *>
-            ZIO.foreachDiscard(segments)(_ => ZIO.scoped(client.request(Request.get(backend.addPath(rest)))).ignore)
+            ZIO.foreachDiscard(segments)(_ => ZIO.scoped(client.request(Request.get(backend.addPath(rest)))).orDie)
               .as(Response.ok)
         })
         edgePort <- Server.install(routes)
         _ <- send(edgePort, "/resources/users-api" + target)
         // the upstream is called inside the handler, before the answer to `send`
-        sent <- lines.get.map(_.headOption)
+        sent <- lines.get
         segments <- matched.get
-      yield (segments, sent.flatMap(_.split(' ').lift(1)))
+      yield (segments, sent)
 
   private def decoded(sent: String): Vector[String] =
     sent.stripPrefix(prefix).split('/').toVector.filter(_.nonEmpty).map(URLDecoder.decode(_, StandardCharsets.UTF_8))
@@ -90,7 +108,8 @@ object ProxyPathWireSpec extends ZIOSpecDefault:
   private val forwardedTests = forwarded.map: target =>
     test(target) {
       through(target).map: (matched, sent) =>
-        assertTrue(matched.isDefined, matched == sent.map(decoded))
+        val received = sent.headOption.flatMap(_.split(' ').lift(1)).map(decoded)
+        assertTrue(matched.isDefined, sent.size == 1, matched == received)
     }
 
   private val refusedTests = refused.map: target =>
