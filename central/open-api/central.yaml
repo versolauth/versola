@@ -258,6 +258,11 @@ paths:
     post:
       tags: [Tenants]
       summary: Create a tenant
+      description: |
+        Creates the tenant with its challenge settings, and with the built-in permissions and roles that the default tenant
+        has (a `read` and a `manage` permission per area of the admin API, the roles made of them, and the `user` role that
+        self-registered accounts get). A permission or role the tenant already has is left as it is, so calling this again
+        for an existing tenant finishes a creation that failed half way and undoes no change.
       operationId: createTenant
       requestBody:
         required: true

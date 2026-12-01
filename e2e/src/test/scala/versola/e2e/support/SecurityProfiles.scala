@@ -49,39 +49,8 @@ object SecurityProfiles:
         s"Could not create the suite tenant '${Fixtures.suiteTenant}' on the standard profile: ${created.status} ${created.body}",
       )).unless(created.status.isSuccess)
       _ <- awaitProfile(api, Fixtures.suiteTenant, "standard")
-      // A tenant is created with its settings and nothing else. `user` is what the registration
-      // flows grant -- a client naming a role that does not exist is refused -- and what the
-      // account-settings specs sign in as, so it carries the same self-service permission
-      // bootstrap gives it in `default`. The endpoints are copied from that permission rather
-      // than described again here; edge grants an endpoint by the id a permission names, so
-      // the name does not matter -- and it cannot be the seeded `auth-settings:manage`, which
-      // the API's own naming rule refuses (bootstrap writes it past that rule).
-      seededPermission = "auth-settings:manage"
-      accountPermission = "auth_settings:manage"
-      seeded <- api.get("/configuration/permissions", "tenantId" -> Fixtures.defaultTenant).flatMap(_.items("permissions"))
-      endpointIds = seeded.find(_.str("permission").contains(seededPermission)).map(_.strings("endpointIds")).getOrElse(Set.empty)
-      _ <- ZIO.fail(RuntimeException(s"'default' has no permission '$seededPermission' to copy the account endpoints from"))
-        .when(endpointIds.isEmpty)
-      permissions <- api.get("/configuration/permissions", "tenantId" -> Fixtures.suiteTenant).flatMap(_.items("permissions"))
-      _ <- ZIO.unless(permissions.exists(_.str("permission").contains(accountPermission))):
-        for
-          created <- api.post(
-            "/configuration/permissions",
-            Fixtures.permission(accountPermission, description = "Manage own account", endpointIds = endpointIds),
-          )
-          _ <- ZIO.fail(RuntimeException(s"Could not create permission '$accountPermission' in the suite tenant: ${created.status} ${created.body}"))
-            .unless(created.status.isSuccess)
-        yield ()
-      roles <- api.get("/configuration/roles", "tenantId" -> Fixtures.suiteTenant).flatMap(_.items("roles"))
-      _ <- ZIO.unless(roles.exists(_.str("id").contains("user"))):
-        for
-          role <- api.post(
-            "/configuration/roles",
-            Fixtures.role("user", description = "Self-registered user", permissions = Set(accountPermission)),
-          )
-          _ <- ZIO.fail(RuntimeException(s"Could not create role 'user' in the suite tenant: ${role.status} ${role.body}"))
-            .unless(role.status.isSuccess)
-        yield ()
+      // A tenant is created with the built-in permissions and roles, `user` among them: it is what the registration flows
+      // grant (a client naming a role that does not exist is refused) and what the account-settings specs sign in as.
       // Last, because the role `defaultRoles` names has to exist by now. Written once for both
       // reasons: a tenant is created with registration closed, and the suite's flows register
       // new users (a phone number registers by its region, an email by this policy).

@@ -6,7 +6,7 @@ import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.CentralConfig
-import versola.central.configuration.challenges.ChallengeSettingsService
+import versola.central.configuration.challenges.{ChallengeSettingsRecord, ChallengeSettingsService}
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
   AuthFactor,
@@ -97,6 +97,15 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
     CentralConfig.BootstrapConfig.UtilityClientSeed(ClientId("utils"), secret, publicKeyJwk)
 
   def spec = suite("BootstrapService")(
+    test("a tenant created later starts with the catalog that bootstrap writes: its permissions, its roles and the registration role") {
+      val access = BootstrapService.builtInAccess
+      assertTrue(
+        access.permissions == BootstrapService.permissionCatalog,
+        access.roles.map(_._1).toSet == BootstrapService.roleCatalog.map(_._1).toSet + ChallengeSettingsRecord.DefaultRoleId,
+        // every role is made of permissions the catalog defines, so a new tenant has none that names nothing
+        access.roles.flatMap(_._3).toSet.subsetOf(access.permissions.map(_._1).toSet),
+      )
+    },
     test("starts a tenant with an otp class that asks for a one-time code and a passkey class that asks for a passkey") {
       val settings = BootstrapService.defaultChallengeSettings(
         versola.central.configuration.tenants.TenantId("default"),

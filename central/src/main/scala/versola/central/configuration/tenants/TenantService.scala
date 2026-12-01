@@ -11,6 +11,8 @@ import versola.central.configuration.challenges.{
 }
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
+import versola.central.configuration.permissions.PermissionRepository
+import versola.central.configuration.roles.{BuiltInAccess, RoleRepository}
 import versola.central.configuration.{CreateTenantRequest, UpdateTenantRequest}
 import versola.util.ReloadingCache
 import versola.util.http.BadRequest
@@ -43,19 +45,27 @@ trait TenantService:
   def sync(): Task[Unit]
 
 object TenantService:
-  def live: ZLayer[TenantRepository & ChallengeSettingsService & JwksRepository & Scope & CentralConfig, Throwable, TenantService] =
+  def live: ZLayer[
+    TenantRepository & ChallengeSettingsService & JwksRepository & PermissionRepository & RoleRepository & BuiltInAccess & Scope &
+      CentralConfig,
+    Throwable,
+    TenantService,
+  ] =
     (ZLayer.fromZIO:
       ZIO.serviceWithZIO[CentralConfig](config =>
         ReloadingCache.make[Vector[TenantRecord]](config.configurationCacheRefreshInterval),
       )
     )
-      >>> ZLayer.fromFunction(Impl(_, _, _, _, _))
+      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _))
 
   class Impl(
       cache: ReloadingCache[Vector[TenantRecord]],
       tenantRepository: TenantRepository,
       challengeSettingsService: ChallengeSettingsService,
       jwksRepository: JwksRepository,
+      permissionRepository: PermissionRepository,
+      roleRepository: RoleRepository,
+      builtInAccess: BuiltInAccess,
       config: CentralConfig,
   ) extends TenantService:
     export tenantRepository.deleteTenant
@@ -101,6 +111,10 @@ object TenantService:
               "which cannot be changed after the tenant is created",
           ))
         _ <- tenantRepository.createTenant(request.id, request.description, request.edgeId.map(EdgeId(_)))
+        // The permissions and roles every tenant starts with, the one that self-registered accounts get among them (the
+        // tenant's `defaultRoles` below name it). Only what is missing is created: a call for a tenant that exists, which
+        // finishes a creation that failed half way, does not undo what an administrator changed there.
+        _ <- builtInAccess.seedMissing(request.id, permissionRepository, roleRepository)
         // A new tenant starts on the same key the rest of the deployment prefers. Left unset
         // it would instead fall back to auth's legacy configured key, quietly signing under
         // an algorithm nobody chose for it.

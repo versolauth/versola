@@ -46,7 +46,7 @@ import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
 import versola.central.configuration.metadata.ServerMetadataRepository
 import versola.central.configuration.permissions.{Permission, PermissionRepository}
 import versola.central.configuration.resources.{ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
-import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleRepository}
+import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.scopes.{Claim, OAuthScopeRepository, ScopeToken}
 import versola.central.configuration.system.{SystemSettingsRecord, SystemSettingsRepository}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
@@ -726,6 +726,14 @@ object BootstrapService:
       ),
     )
 
+  /** The role granted to self-registered users, with the access to their own account and nothing else. */
+  private[versola] val registrationRole: (RoleId, Map[String, String], List[Permission]) =
+    (ChallengeSettingsRecord.DefaultRoleId, localized("User", "Пользователь"), List(accountPermission))
+
+  /** What every tenant starts with: the default tenant gets it from bootstrap on every start (the registration role once),
+    * a tenant created later gets what it lacks when it is created. */
+  private[versola] val builtInAccess: BuiltInAccess = BuiltInAccess(permissionCatalog, roleCatalog :+ registrationRole)
+
   /** What the consent screen shows for each seeded scope, by token. */
   private[versola] def scopeDescriptions: Map[ScopeToken, Map[String, String]] =
     scopeCatalog.map(scope => scope.token -> scope.description).toMap
@@ -1366,12 +1374,8 @@ object BootstrapService:
       roleRepo.findRole(tenantId, ChallengeSettingsRecord.DefaultRoleId).flatMap:
         case Some(_) => ZIO.unit
         case None =>
-          roleRepo.upsertRole(
-            tenantId,
-            ChallengeSettingsRecord.DefaultRoleId,
-            localized("User", "Пользователь"),
-            List(accountPermission),
-          )
+          val (id, description, permissions) = BootstrapService.registrationRole
+          roleRepo.upsertRole(tenantId, id, description, permissions)
 
     private def seedOtpTemplates(tenantId: TenantId): Task[Unit] =
       ZIO.foreachDiscard(
