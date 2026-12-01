@@ -2,10 +2,12 @@ package versola.oauth.handoff
 
 import versola.oauth.authorize.model.ResponseTypeEntry
 import versola.oauth.client.model.{PassedFactorRecord, TenantId}
+import versola.oauth.clientauth.ClientAssertionRepository
 import versola.oauth.conversation.model.ConversationRecord
 import versola.oauth.session.SessionRepository
-import versola.oauth.session.model.SupersededSession
+import versola.oauth.session.model.{PublicSessionId, SupersededSession}
 import versola.user.given
+import versola.user.model.UserId
 import versola.util.{Base64, CoreConfig, Dpop, Email, Phone, RoutingKey, SecureRandom}
 import zio.http.{Path, URL}
 import zio.json.*
@@ -78,6 +80,19 @@ object CellHandoff:
   /** A cell this auth has no key for (not listed by central, or listed with none): nothing can be sealed for it. The caller
     * keeps its conversation, as for a directory that does not answer. */
   final case class NoKey(cell: String) extends RuntimeException(s"cell '$cell' has no key to seal a handoff for")
+
+  /** What this cell records, where the records of things seen once are kept, when it hands over a sign-in that replaces one of its
+    * own sessions: the session and its user. The cell where the sign-in finishes has the session ended through central, and this cell
+    * ends it on that request only when it has this record ([[handedSessionKey]]). Without it any cell could have any session of any
+    * user ended by naming it; with it, a session is ended only after its own cell gave it up. */
+  val HandedSessions = "cell-handed-session"
+
+  /** How long after a handoff the session it replaces may be ended on the word of another cell: the time a sign-in is given to
+    * finish in the cell it was handed to. Bounded by what the store of such records holds (`PostgresClientAssertionRepository`);
+    * a sign-in that takes longer leaves the session to expire, as one that cannot be ended for any other reason does. */
+  val HandedSessionLifetime: Duration = 15.minutes
+
+  def handedSessionKey(userId: UserId, sessionId: PublicSessionId): String = s"$userId:$sessionId"
 
   /** The parameter of `/challenge/handoff`. */
   val Parameter = "handoff"
@@ -210,12 +225,18 @@ object CellHandoff:
       Option.when(record.resources.nonEmpty)("resource" -> record.resources.map(identity[String])),
     ).flatten.toMap
 
-  val live: ZLayer[CoreConfig & CellEnvelope & SecureRandom & SessionRepository, Nothing, CellHandoff] =
-    ZLayer.fromFunction(Impl(_, _, _, _))
+  val live: ZLayer[CoreConfig & CellEnvelope & SecureRandom & SessionRepository & ClientAssertionRepository, Nothing, CellHandoff] =
+    ZLayer.fromFunction(Impl(_, _, _, _, _))
 
   /** The sign-in is sealed and opened by [[CellEnvelope]], for the purpose [[CellEnvelope.Purpose.Handoff]]; what is checked
     * here is what only a handoff has: the cell it names, the cell it is from, and its own expiry. */
-  class Impl(config: CoreConfig, envelope: CellEnvelope, random: SecureRandom, sessions: SessionRepository) extends CellHandoff:
+  class Impl(
+      config: CoreConfig,
+      envelope: CellEnvelope,
+      random: SecureRandom,
+      sessions: SessionRepository,
+      records: ClientAssertionRepository,
+  ) extends CellHandoff:
 
     override def seal(record: ConversationRecord, credential: Either[Email, Phone], to: RoutingKey.CellId): Task[String] =
       sealOf(record, params = paramsOf(record, Some(credential)), to = to, submission = None)
@@ -288,8 +309,8 @@ object CellHandoff:
       case CellEnvelope.Refused.Busy => Refused.Busy
 
     /** The session this sign-in replaces, as the home cell can name it: the one handed here with the sign-in, or this
-      * cell's own, by its public id. A session that cannot be read is left out, and stays until it expires: the
-      * sign-in is not refused for it. */
+      * cell's own, by its public id, recorded here as handed over ([[CellHandoff.HandedSessions]]) before it is named to another
+      * cell. A session that cannot be read or recorded is left out, and stays until it expires: the sign-in is not refused for it. */
     private def supersededBy(record: ConversationRecord): UIO[Option[SupersededSession]] =
       record.supersededSession match
         case handed @ Some(_) => ZIO.succeed(handed)
@@ -297,7 +318,18 @@ object CellHandoff:
           (record.priorSessionId, record.priorSessionUserId) match
             case (Some(id), Some(userId)) =>
               sessions.findSession(id)
-                .map(_.map(session => SupersededSession(userId = userId, sessionId = session.publicId)))
+                .flatMap(found =>
+                  ZIO.foreach(found): session =>
+                    Clock.instant
+                      .flatMap(now =>
+                        records.recordIfAbsent(
+                          clientId = HandedSessions,
+                          jti = handedSessionKey(userId, session.publicId),
+                          expiresAt = now.plus(HandedSessionLifetime),
+                        ),
+                      )
+                      .as(SupersededSession(userId = userId, sessionId = session.publicId)),
+                )
                 .catchAllCause(cause =>
                   ZIO.logWarningCause("Could not read the session a handed sign-in replaces; it is left to expire", cause).as(None),
                 )

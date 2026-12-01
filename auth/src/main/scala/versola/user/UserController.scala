@@ -11,7 +11,9 @@ import versola.oauth.challenge.password.PasswordService
 import versola.oauth.challenge.password.model.{PasswordChangeEffect, PasswordReuseError}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, TenantId}
+import versola.oauth.clientauth.ClientAssertionRepository
 import versola.oauth.conversation.limit.ChallengeThrottleRepository
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.logout.LogoutService
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.revoke.AccessTokenRevocationService
@@ -37,7 +39,7 @@ import scala.util.control.NoStackTrace
 object UserController extends Controller:
   type Env =
     Tracing & UserRepository & CoreConfig & LogoutService & SessionService & ChallengeThrottleRepository & PasskeyRepository & PasswordService &
-      AuditEvents & AuditReportService & OAuthConfigurationService & AccessTokenRevocationService & UserDepartures
+      AuditEvents & AuditReportService & OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository
 
   /** What an administrator did to an account, as central told auth: the actor is the administrator the call names (`actorId`) or the
     * `central` service, as noted in the request's context, the subject the user. `actor` says it is the service whatever the call names:
@@ -375,8 +377,18 @@ object UserController extends Controller:
         _ <- actedBy(actorId)
         // Why one session ends: an administrator's action, unless central says a sign-in in another cell replaced it.
         superseded = request.url.queryParams.getAll("cause").headOption.contains(RevocationCause.Superseded.code)
+        // Central says so on the word of the cell where that sign-in finished. It is taken only for a session this cell itself
+        // handed a sign-in over from (`CellHandoff.HandedSessions`): otherwise a cell could have any session ended by naming it.
+        handedOver <- ZIO
+          .foreach(sessionId.filter(_ => superseded)): publicId =>
+            ZIO.serviceWithZIO[ClientAssertionRepository](
+              _.isRecorded(clientId = CellHandoff.HandedSessions, jti = CellHandoff.handedSessionKey(userId, publicId)),
+            )
+          .map(_.getOrElse(true))
         response <- sessionId match
           case None => away(logoutService.invalidateAllSessions(userId, RevocationCause.AdminRevoked)).as(Response.status(Status.NoContent))
+          case Some(_) if !handedOver =>
+            Observability.setError("session_not_handed_over").as(Response.status(Status.NotFound))
           case Some(publicId) =>
             away(logoutService.invalidateSession(
               publicId,

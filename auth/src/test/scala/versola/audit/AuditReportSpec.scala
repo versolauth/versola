@@ -7,6 +7,7 @@ import versola.auth.TestEnvConfig
 import versola.oauth.challenge.passkey.PasskeyRepository
 import versola.oauth.challenge.password.PasswordService
 import versola.oauth.client.OAuthConfigurationService
+import versola.oauth.clientauth.ClientAssertionRepository
 import versola.oauth.conversation.limit.ChallengeThrottleRepository
 import versola.oauth.logout.LogoutService
 import versola.oauth.revoke.AccessTokenRevocationService
@@ -421,14 +422,15 @@ object AuditReportSpec extends ZIOSpecDefault, ZIOStubs:
   /** What the other routes of the controller need and the report never touches: a call of one of them would fail the test. */
   private val unused: ZEnvironment[
     UserRepository & LogoutService & SessionService & ChallengeThrottleRepository & PasskeyRepository & PasswordService & AuditEvents &
-      OAuthConfigurationService & AccessTokenRevocationService & UserDepartures,
+      OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository,
   ] =
     ZEnvironment[UserRepository](stub[UserRepository]) ++ ZEnvironment[LogoutService](stub[LogoutService]) ++
       ZEnvironment[SessionService](stub[SessionService]) ++ ZEnvironment[ChallengeThrottleRepository](stub[ChallengeThrottleRepository]) ++
       ZEnvironment[PasskeyRepository](stub[PasskeyRepository]) ++ ZEnvironment[PasswordService](stub[PasswordService]) ++
       ZEnvironment[AuditEvents](stub[AuditEvents]) ++ ZEnvironment[OAuthConfigurationService](stub[OAuthConfigurationService]) ++
       ZEnvironment[AccessTokenRevocationService](stub[AccessTokenRevocationService]) ++
-      ZEnvironment[UserDepartures](UserDepartures.none)
+      ZEnvironment[UserDepartures](UserDepartures.none) ++
+      ZEnvironment[ClientAssertionRepository](stub[ClientAssertionRepository])
 
   private val key: RsaKeyPair = TestEnvConfig.centralKeyPair
   private val wrongKey: RsaKeyPair = TestEnvConfig.impostorKeyPair

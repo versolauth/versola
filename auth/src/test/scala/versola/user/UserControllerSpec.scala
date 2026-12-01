@@ -9,7 +9,9 @@ import versola.oauth.challenge.password.model.PasswordChangeEffect
 import versola.oauth.challenge.password.{PasswordReset, PasswordService}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ApplicationType, AuthMethod, ClientId, OAuthClientRecord, ScopeToken, TenantId}
+import versola.oauth.clientauth.{ClientAssertionRepository, InMemoryClientAssertionRepository}
 import versola.oauth.conversation.limit.ChallengeThrottleRepository
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.logout.LogoutService
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.revoke.AccessTokenRevocationService
@@ -151,8 +153,22 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           ZEnvironment(users) ++ ZEnvironment(config) ++
             ZEnvironment(logout) ++ ZEnvironment(sessionsService) ++ ZEnvironment(throttle) ++ ZEnvironment(passkey) ++
             ZEnvironment(password) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++
-            ZEnvironment(configuration) ++ ZEnvironment(revocation) ++ ZEnvironment[UserDepartures](departures) ++ tracing,
+            ZEnvironment(configuration) ++ ZEnvironment(revocation) ++ ZEnvironment[ClientAssertionRepository](
+              handedSessions,
+            ) ++ ZEnvironment[UserDepartures](departures) ++ tracing,
         ),
+    )
+
+  /** The sessions this cell has handed a sign-in over from, as the controller finds them. */
+  private val handedSessions = InMemoryClientAssertionRepository.make
+
+  private def supersededRequest(userId: UserId, sessionId: String) =
+    Request(
+      method = Method.DELETE,
+      url = (URL.empty / "users" / "sessions")
+        .addQueryParam("userId", userId.toString)
+        .addQueryParam("sessionId", sessionId)
+        .addQueryParam("cause", "superseded"),
     )
 
   /** One call of an administrator, with an audit log of its own, so that cases running side by side do not read each other's events. */
@@ -466,7 +482,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++ ZEnvironment(noopPasswordSvc) ++
                   ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](reports) ++ ZEnvironment(noopConfiguration) ++
                   ZEnvironment(noopRevocation) ++
-                  ZEnvironment[UserDepartures](new UserDepartures:
+                  ZEnvironment[ClientAssertionRepository](handedSessions) ++ ZEnvironment[UserDepartures](new UserDepartures:
                     override def refuse(userId: UserId) = ZIO.fail(DepartureRefusal.Leaving)
                     override def refuseToken(
                         token: versola.util.MAC.Of[versola.oauth.model.RefreshToken],
@@ -1014,7 +1030,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     // versolauth/versola#1048: central ends the session a sign-in handed to another cell replaced.
-    test("DELETE /users/sessions with cause=superseded ends the session as superseded") {
+    test("DELETE /users/sessions with cause=superseded ends, as superseded, a session this cell handed a sign-in over from") {
       val logout = stub[LogoutService]
       val testUserId = UserId(UUID.fromString("f077fb08-9935-4a6d-8643-bf97c073bf0f"))
       for
@@ -1022,20 +1038,39 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         tracing <- NoopTracing.layer.build
         token <- validToken(secretKey)
         _ <- logout.invalidateSession.succeedsWith(true)
-        _ <- TestClient.addRoutes(routes(tracing, logout = logout))
-        resp <- client.batched(
-          Request(
-            method = Method.DELETE,
-            url = (URL.empty / "users" / "sessions")
-              .addQueryParam("userId", testUserId.toString)
-              .addQueryParam("sessionId", "c2lk")
-              .addQueryParam("cause", "superseded"),
-          ).addHeader(Header.Authorization.Bearer(token)),
+        _ <- handedSessions.recordIfAbsent(
+          clientId = CellHandoff.HandedSessions,
+          jti = CellHandoff.handedSessionKey(testUserId, PublicSessionId("c2lk")),
+          expiresAt = Instant.EPOCH,
         )
+        _ <- TestClient.addRoutes(routes(tracing, logout = logout))
+        resp <- client.batched(supersededRequest(testUserId, "c2lk").addHeader(Header.Authorization.Bearer(token)))
       yield assertTrue(
         resp.status == Status.NoContent,
         logout.invalidateSession.calls == List((PublicSessionId("c2lk"), testUserId, RevocationCause.Superseded)),
       )
+    },
+    // Without the record, a cell could have any session of any user ended by naming it to central.
+    test("DELETE /users/sessions with cause=superseded is 404 and ends nothing for a session this cell did not hand over") {
+      val logout = stub[LogoutService]
+      val testUserId = UserId(UUID.fromString("f077fb08-9935-4a6d-8643-bf97c073bf10"))
+      val another = UserId(UUID.fromString("f077fb08-9935-4a6d-8643-bf97c073bf11"))
+      for
+        client <- ZIO.service[Client]
+        tracing <- NoopTracing.layer.build
+        token <- validToken(secretKey)
+        _ <- logout.invalidateSession.succeedsWith(true)
+        // handed over: this session of another user, and another session of this user
+        _ <-
+          handedSessions.recordIfAbsent(CellHandoff.HandedSessions, CellHandoff.handedSessionKey(another, PublicSessionId("bm9uZQ")), Instant.EPOCH)
+        _ <- handedSessions.recordIfAbsent(
+          CellHandoff.HandedSessions,
+          CellHandoff.handedSessionKey(testUserId, PublicSessionId("b3RoZXI")),
+          Instant.EPOCH,
+        )
+        _ <- TestClient.addRoutes(routes(tracing, logout = logout))
+        resp <- client.batched(supersededRequest(testUserId, "bm9uZQ").addHeader(Header.Authorization.Bearer(token)))
+      yield assertTrue(resp.status == Status.NotFound, logout.invalidateSession.calls.isEmpty)
     },
     test("DELETE /users/sessions with a cause other than superseded ends the session as an administrator's action") {
       val logout = stub[LogoutService]
@@ -1326,7 +1361,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ZEnvironment(sessionService) ++
                   ZEnvironment(passwordSvc) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](
                     stub[AuditReportService],
-                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
+                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[ClientAssertionRepository](
+                    handedSessions,
+                  ) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
               ),
           ),
         )
@@ -1364,7 +1401,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ZEnvironment(sessionService) ++
                   ZEnvironment(passwordSvc) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](
                     stub[AuditReportService],
-                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
+                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[ClientAssertionRepository](
+                    handedSessions,
+                  ) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
               ),
           ),
         )
@@ -1401,7 +1440,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ZEnvironment(sessionService) ++
                   ZEnvironment(passwordSvc) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](
                     stub[AuditReportService],
-                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
+                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[ClientAssertionRepository](
+                    handedSessions,
+                  ) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
               ),
           ),
         )
@@ -1438,7 +1479,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ZEnvironment(sessionService) ++
                   ZEnvironment(passwordSvc) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](
                     stub[AuditReportService],
-                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
+                  ) ++ ZEnvironment(noopConfiguration) ++ ZEnvironment(noopRevocation) ++ ZEnvironment[ClientAssertionRepository](
+                    handedSessions,
+                  ) ++ ZEnvironment[UserDepartures](UserDepartures.none) ++ tracing,
               ),
           ),
         )

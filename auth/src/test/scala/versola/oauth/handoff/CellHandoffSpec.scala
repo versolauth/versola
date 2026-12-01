@@ -3,6 +3,7 @@ package versola.oauth.handoff
 import org.scalamock.stubs.Stub
 import versola.auth.TestEnvConfig
 import versola.oauth.client.model.{AuthMethodRef, PassedFactorRecord, TenantId}
+import versola.oauth.clientauth.{ClientAssertionRepository, InMemoryClientAssertionRepository}
 import versola.oauth.conversation.ConversationRouterSpec
 import versola.oauth.model.{Nonce, State}
 import versola.oauth.session.SessionRepository
@@ -89,13 +90,20 @@ object CellHandoffSpec extends UnitSpecBase:
       pair: Option[RsaKeyPair] = None,
       sessions: Stub[SessionRepository] = stub[SessionRepository],
       registry: CellRegistry = registryOf(),
+      records: ClientAssertionRepository = InMemoryClientAssertionRepository.make,
   ): URIO[SecurityService & SecureRandom, CellHandoff] =
     for
       security <- ZIO.service[SecurityService]
       random <- ZIO.service[SecureRandom]
       keys = pair.orElse(cell.flatMap(keyOf.get)).getOrElse(TestEnvConfig.authKeyPair)
       config = TestEnvConfig.withKeyPairOf(TestEnvConfig.coreConfig, keys).copy(cellId = cell.map(RoutingKey.CellId.parse(_).toOption.get))
-    yield CellHandoff.Impl(config, CellEnvelope.Impl(config, security, registry), random, sessions)
+    yield CellHandoff.Impl(
+      config = config,
+      envelope = CellEnvelope.Impl(config, security, registry),
+      random = random,
+      sessions = sessions,
+      records = records,
+    )
 
   /** A seal as a cell that does what it should not would make it: every part chosen by the caller, the signature made
     * properly under `signer` and the whole encrypted to `to`. */
@@ -527,18 +535,36 @@ object CellHandoffSpec extends UnitSpecBase:
     ),
     // versolauth/versola#1048: the session the browser had in the first cell travels in the seal.
     suite("the session the sign-in replaces")(
-      test("an address seal names the prior session of the first cell by its public id and its user") {
+      test("an address seal names the prior session of the first cell by its public id and its user, and the first cell records it as handed over") {
         val sessions = stub[SessionRepository]
+        val records = InMemoryClientAssertionRepository.make
+        val key = CellHandoff.handedSessionKey(userId, priorSession.publicId)
         for
           _ <- sessions.findSession.succeedsWith(Some(priorSession))
-          first <- at(Some("kz-1"), sessions = sessions)
+          first <- at(Some("kz-1"), sessions = sessions, records = records)
           second <- at(Some("kz-2"))
+          before <- records.isRecorded(CellHandoff.HandedSessions, key)
           payload <- first.seal(withPrior, Left(email), home).flatMap(second.open)
+          after <- records.isRecorded(CellHandoff.HandedSessions, key)
         yield assertTrue(
           payload.superseded == Some(SupersededSession(userId = userId, sessionId = priorSession.publicId)),
           sessions.findSession.calls.size == 1,
+          !before,
+          after,
         )
       },
+      test("a session that cannot be recorded as handed over is not named: it is left to expire, and the sign-in is sealed") {
+        val sessions = stub[SessionRepository]
+        val failing = new ClientAssertionRepository:
+          override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
+          override def isRecorded(clientId: String, jti: String) = ZIO.succeed(false)
+        for
+          _ <- sessions.findSession.succeedsWith(Some(priorSession))
+          first <- at(Some("kz-1"), sessions = sessions, records = failing)
+          second <- at(Some("kz-2"))
+          payload <- first.seal(withPrior, Left(email), home).flatMap(second.open)
+        yield assertTrue(payload.superseded.isEmpty)
+      } @@ TestAspect.silentLogging,
       test("a submission seal names it too") {
         val sessions = stub[SessionRepository]
         for
