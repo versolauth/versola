@@ -263,7 +263,8 @@ paths:
         has (a `read` and a `manage` permission per area of the admin API, the roles made of them, and the `user` role that
         self-registered accounts get). Calling this again for a tenant that has settings changes nothing there: it finishes
         only a creation that failed before the settings were written. Because the built-in roles hold every permission,
-        only a caller that may escalate (`access:escalate`) creates a tenant; any other answers 403.
+        only a caller that may escalate (`access:escalate`) creates a tenant; any other answers 403. The user named by
+        `adminUserId` is given the `oauth-admin` role in it.
       operationId: createTenant
       requestBody:
         required: true
@@ -4179,6 +4180,14 @@ components:
             The profile the tenant's clients are held to; `fapi2` when omitted. Settled here and
             never changed: the challenge-settings endpoint refuses any other value afterwards,
             and so does posting this tenant again with a different one.
+        adminUserId:
+          type: string
+          format: uuid
+          description: >-
+            The user who is given the `oauth-admin` role in the new tenant, so that someone can administer it.
+            Must be a user central knows; an unknown id answers 400 and no tenant is created. The role reaches
+            `auth` through the user outbox, like any assignment of a role.
+      required: [id, description, adminUserId]
       description: >-
         Takes no submission limits: every tenant is seeded with the recommended ones, so
         there is no caller-supplied rate-limit configuration to validate or fall back on.

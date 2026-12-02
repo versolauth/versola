@@ -7,4 +7,7 @@ package versola.e2e.support
 object E2EActor:
   val clientId: String = sys.env.getOrElse("E2E_PROVISIONER_CLIENT_ID", "utils")
 
+  /** The login of the administrator bootstrap seeds: the user the specs make the administrator of a tenant they create. */
+  val adminLogin: String = sys.env.getOrElse("E2E_ADMIN_LOGIN", "admin")
+
   val query: List[(String, String)] = List("actorId" -> clientId, "actorClientId" -> clientId)

@@ -898,7 +898,14 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
           return;
         }
 
+        const administrator = state.users.find(user => user.id === (payload as TenantDto & { adminUserId?: string }).adminUserId);
+        if (!administrator) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: `user '${(payload as TenantDto & { adminUserId?: string }).adminUserId}' is not known, so it cannot administer the tenant` });
+          return;
+        }
+
         state.tenants.push({ id: payload.id, description: payload.description, securityProfile: payload.securityProfile ?? 'fapi2' });
+        administrator.rolesByTenant = { ...(administrator.rolesByTenant ?? {}), [payload.id]: ['oauth-admin'] };
         state.clients[payload.id] = [];
         state.scopes[payload.id] = [];
         state.permissions[payload.id] = [];

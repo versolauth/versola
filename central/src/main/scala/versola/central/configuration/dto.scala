@@ -22,6 +22,7 @@ import versola.central.configuration.resources.{AudienceRateLimit, ResourceEndpo
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.scopes.{Claim, ClaimRecord, ScopeToken}
 import versola.central.configuration.tenants.TenantId
+import versola.central.users.UserId
 import versola.util.CertificateSubject
 import versola.util.http.DeclaredRateLimit
 import versola.util.theme.ThemeOverrides
@@ -363,6 +364,8 @@ case class CreateTenantRequest(
       * `ChallengeSettingsRecord.DefaultSecurityProfile`. Settled here and never changed:
       * the challenge-settings endpoint refuses any other value afterwards. */
     securityProfile: Option[SecurityProfile],
+    /** The user who is given the `oauth-admin` role in the new tenant: someone has to be able to administer it. */
+    adminUserId: UserId,
 ) derives Schema, JsonCodec
 
 case class UpdateTenantRequest(

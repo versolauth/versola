@@ -48,6 +48,17 @@ function proxyUrl(path: string): URL {
   return new URL(centralResourcePath(normalizedPath), normalizedBase);
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Which identifier a typed query is: an ID, a phone (starts with `+`), an email, else a login. */
+export function detectUserSearchField(query: string): UserSearchField {
+  const trimmed = query.trim();
+  if (UUID_RE.test(trimmed)) return 'id';
+  if (trimmed.startsWith('+')) return 'phone';
+  if (trimmed.includes('@')) return 'email';
+  return 'login';
+}
+
 export async function searchUsers(field: UserSearchField, query: string): Promise<User[]> {
   const trimmed = query.trim();
   if (!trimmed) return [];

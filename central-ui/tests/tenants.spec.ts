@@ -90,8 +90,16 @@ test('opens a tenant: profile and signing key come from the listing, no per-tena
   await expect(alpha.locator('.chip', { hasText: 'FAPI 2.0' })).toBeVisible();
 });
 
+const administrator = { id: '018f0f2a-1c7b-7000-8000-0000000000a1', login: 'ops-admin', claims: {} };
+
+async function chooseAdministrator(dialog: ReturnType<typeof panel>, login = 'ops-admin') {
+  await dialog.getByLabel('Administrator *').fill(login);
+  await dialog.getByRole('button', { name: 'Find user' }).click();
+  await dialog.getByRole('list', { name: 'Matching users' }).getByRole('button').first().click();
+}
+
 test('creates a tenant in the panel, selects it, opens it and refreshes the selector', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: tenantsPath, state: { edges } });
+  const api = await loadAdminApp(page, { path: tenantsPath, state: { edges, users: [administrator] } });
 
   await page.getByRole('button', { name: '+ Create Tenant' }).click();
   const dialog = panel(page, 'Create tenant');
@@ -100,10 +108,11 @@ test('creates a tenant in the panel, selects it, opens it and refreshes the sele
   // Clients are held to FAPI 2.0 unless the tenant is created as a standard one.
   await expect(dialog.getByRole('button', { name: /FAPI 2.0 \(recommended\)/ })).toHaveAttribute('aria-pressed', 'true');
   await dialog.getByLabel('Edge (Optional)').selectOption('edge-alpha');
+  await chooseAdministrator(dialog);
   await dialog.getByRole('button', { name: 'Create tenant', exact: true }).click();
 
   expect((await findRequest(api.requests, 'POST', '/configuration/tenants')).body).toEqual({
-    id: 'tenant-gamma', description: 'Gamma Workspace', edgeId: 'edge-alpha', securityProfile: 'fapi2',
+    id: 'tenant-gamma', description: 'Gamma Workspace', edgeId: 'edge-alpha', securityProfile: 'fapi2', adminUserId: administrator.id,
   });
   const created = panel(page, 'Gamma Workspace');
   await expect(created.getByRole('dialog')).toBeVisible();
@@ -119,18 +128,40 @@ test('creates a tenant in the panel, selects it, opens it and refreshes the sele
   await expect(page.locator('tenant-selector .dropdown').getByRole('button', { name: 'tenant-gamma' })).toBeVisible();
 });
 
+test('a tenant is not created until an administrator is chosen, and an unknown one is reported', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: tenantsPath, state: { users: [administrator] } });
+
+  await page.getByRole('button', { name: '+ Create Tenant' }).click();
+  const dialog = panel(page, 'Create tenant');
+  await dialog.getByLabel('Tenant ID *').fill('tenant-eps');
+  await dialog.getByLabel('Description *').fill('Epsilon Workspace');
+  await dialog.getByRole('button', { name: 'Create tenant', exact: true }).click();
+  await expect(dialog.getByRole('alert').filter({ hasText: 'Choose the user who will administer the tenant.' })).toBeVisible();
+  expect(api.requests.some(request => request.method === 'POST' && request.pathname === '/configuration/tenants')).toBeFalsy();
+
+  await dialog.getByLabel('Administrator *').fill('nobody');
+  await dialog.getByRole('button', { name: 'Find user' }).click();
+  await expect(dialog.getByRole('status')).toContainText('No user matches');
+
+  await chooseAdministrator(dialog);
+  await expect(dialog.getByRole('group', { name: 'Administrator' })).toContainText('ops-admin');
+  await dialog.getByRole('button', { name: 'Change' }).click();
+  await expect(dialog.getByLabel('Administrator *')).toBeVisible();
+});
+
 test('creates a standard tenant; the profile is Fixed afterwards', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: tenantsPath });
+  const api = await loadAdminApp(page, { path: tenantsPath, state: { users: [administrator] } });
 
   await page.getByRole('button', { name: '+ Create Tenant' }).click();
   const dialog = panel(page, 'Create tenant');
   await dialog.getByLabel('Tenant ID *').fill('tenant-delta');
   await dialog.getByLabel('Description *').fill('Delta Workspace');
   await dialog.getByRole('button', { name: /^Standard/ }).click();
+  await chooseAdministrator(dialog);
   await dialog.getByRole('button', { name: 'Create tenant', exact: true }).click();
 
   expect((await findRequest(api.requests, 'POST', '/configuration/tenants')).body).toEqual({
-    id: 'tenant-delta', description: 'Delta Workspace', edgeId: null, securityProfile: 'standard',
+    id: 'tenant-delta', description: 'Delta Workspace', edgeId: null, securityProfile: 'standard', adminUserId: administrator.id,
   });
   const created = panel(page, 'Delta Workspace');
   await expect(created.getByRole('region', { name: 'Fixed' })).toContainText('Standard');

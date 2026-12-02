@@ -442,6 +442,7 @@ object CampaignBlueprint:
       description = s"Loadgen campaign ($profile)",
       securityProfile = profile,
       edgeId = provision.edgeId,
+      adminUserId = provision.tenantAdminUserId,
     )
 
     CampaignBlueprint(

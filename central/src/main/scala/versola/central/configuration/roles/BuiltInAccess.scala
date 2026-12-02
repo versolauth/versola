@@ -39,4 +39,7 @@ final case class BuiltInAccess(
     yield ()
 
 object BuiltInAccess:
+  /** The role that holds every permission: the one whoever administers a tenant is given. */
+  val AdministratorRole: RoleId = RoleId("oauth-admin")
+
   val empty: BuiltInAccess = BuiltInAccess(Nil, Nil)

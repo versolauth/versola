@@ -16,6 +16,7 @@ import versola.central.configuration.permissions.{Permission, PermissionRecord, 
 import versola.central.configuration.resources.ResourceEndpointId
 import versola.central.configuration.roles.{BuiltInAccess, RoleId, RoleRecord, RoleRepository}
 import versola.central.configuration.{CreateTenantRequest, UpdateTenantRequest}
+import versola.central.users.UserId
 import versola.util.http.BadRequest
 import versola.util.{ReloadingCache, Secret}
 import zio.*
@@ -29,7 +30,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private val tenantRecord1 = TenantRecord(tenant1, "Tenant A", None)
   private val tenantRecord2 = TenantRecord(tenant2, "Tenant B", None)
 
-  private val createRequest = CreateTenantRequest(tenant1, "Tenant A", None, None)
+  private val createRequest = CreateTenantRequest(tenant1, "Tenant A", None, None, UserId(java.util.UUID.fromString("018f0f2a-1c7b-7000-8000-0000000000a1")))
 
   private def signableKey(kid: String, alg: String) = JwksRecord(
     kid = kid,
