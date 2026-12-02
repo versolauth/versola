@@ -109,6 +109,46 @@ object ConversationCookie:
     Blake3.initKeyedHash(key).update(data).doFinalize(mac)
     mac
 
+/** The seal of a sign-in or a registration one cell hands to another (`CellHandoff`): a short-lived cookie the first cell sets with
+  * the redirect that sends the browser on, and the home cell reads and expires. It replaces a URL parameter, which a seal of this size
+  * does not fit (a request line over 4096 is refused in front of the cells).
+  */
+object HandoffCookie:
+  /** `__Secure-` and not `__Host-`: the second fixes the path at `/`, and this cookie has no business on any path but `/challenge`
+    * (RFC 6265bis §4.1.3.1 for the first, which asks for `Secure` only). */
+  val name = "__Secure-SSO_HANDOFF"
+
+  /** Only the two routes that open a seal, and what an edge in front of them proxies under `/challenge`, see it. */
+  private val path = Path.root / "challenge"
+
+  /** `value` is what [[versola.oauth.handoff.CellHandoff.seal]] made, `v1.<cell it is for>.<jws>`: what is in front of the cells reads
+    * the routing key of it as it reads the other cookies'. `Max-Age` is the seal's own lifetime. `SameSite=Lax`: the browser is sent
+    * on by the answer to a request of this site, or by a top-level navigation from the client's, and the cookie goes with both. */
+  def apply(value: String, ttl: Duration): Cookie.Response =
+    Cookie.Response(
+      name = name,
+      content = value,
+      domain = None,
+      path = Some(path),
+      isSecure = true,
+      isHttpOnly = true,
+      maxAge = Some(ttl),
+      sameSite = Some(Cookie.SameSite.Lax),
+    )
+
+  /** Cookie that instructs the browser to drop the handoff cookie: the cell that opens a seal says so on every answer, taken or refused. */
+  def expired: Cookie.Response =
+    Cookie.Response(
+      name = name,
+      content = "",
+      domain = None,
+      path = Some(path),
+      isSecure = true,
+      isHttpOnly = true,
+      maxAge = Some(Duration.Zero),
+      sameSite = Some(Cookie.SameSite.Lax),
+    )
+
 /** The raw `User-Agent` header value seen when the device id was last (re)issued, plus
  *  the user it was bound to at that time and the parsed [[UserAgentDetails]].
  */

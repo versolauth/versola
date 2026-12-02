@@ -14,7 +14,12 @@ info:
     This reference covers the admin console surface. Central also exposes internal
     replication endpoints that are not part of this document:
 
-    * `/configuration/*/sync` (`GET /configuration/cells/sync` among them: the cells with their state, weight, region and public keys),
+    * `/configuration/*/sync` (`GET /configuration/cells/sync` among them: the cells with their state, weight, region, public keys and `handoffKeys`, the public EC P-256
+      JWKs (`kid`, `alg` `ES256`, `use` `sig`) a seal from that cell is verified with, for every caller that passes; and `handoffKey`
+      `{keyId, privateKey}`, present only when the caller is a registered cell that has a key: that cell's own private key, base64url of its
+      PKCS#8 bytes encrypted to the key the caller proved itself with, like every other secret of these answers. The `auth` central is configured with, when no
+      registered cell holds its key, gets no `handoffKey`, and no caller gets the private key of another cell. Central generates the pair when
+      the cell is created and removes it with the cell; the topology routes never show it),
       `/configuration/*/registry`, `/configuration/jwks/signing-keys/sync`
       and `POST /users/registrations`, `POST /users/lookup`, `POST /users/home`, `POST /users/sessions/superseded`, `GET /antifraud/policy/sync`
       and `GET /antifraud/policy/lists/sync` (with `since`, the version of the caller's copy, it answers the changes after that version, or the whole list when

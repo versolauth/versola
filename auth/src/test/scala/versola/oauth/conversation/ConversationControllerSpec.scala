@@ -170,7 +170,13 @@ object ConversationControllerSpec extends UnitSpecBase:
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
   /** A submit a page's script sent (`proof_inline`): the redirect comes back as data, or the challenge to answer. */
-  def scriptSubmitTestCase(description: String, result: ConversationResult.Render, expected: InlineStep, proofFields: (String, String)*)(using
+  def scriptSubmitTestCase(
+      description: String,
+      result: ConversationResult.Render,
+      expected: InlineStep,
+      setCookies: Option[List[String]],
+      proofFields: (String, String)*,
+  )(using
       loc: SourceLocation,
       trace: Trace,
   ) =
@@ -214,6 +220,8 @@ object ConversationControllerSpec extends UnitSpecBase:
         response.status == Status.Ok,
         response.header(Header.Location).isEmpty,
         body.fromJson[InlineStep] == Right(expected),
+        // what the answer sets is what a plain submit's would have set: the script's fetch keeps it, and the page then follows `next`
+        setCookies.forall(_ == response.headers(Header.SetCookie).map(_.renderedValue).toList),
       )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
@@ -303,7 +311,8 @@ object ConversationControllerSpec extends UnitSpecBase:
         response.status == Status.TemporaryRedirect,
         response.header(Header.Location).map(_.url.encode).contains(expectedLocation),
         response.header(Header.CacheControl).contains(Header.CacheControl.NoStore),
-        response.header(Header.SetCookie).isEmpty,
+        // the seal travels in the cookie, and the conversation cookie is left: the seal is bound to it
+        response.headers(Header.SetCookie).map(_.renderedValue).toList == List(HandoffLine),
         handoff.sealSubmission.calls == List((record, home, conversationCookie.value.head.content, passkeyRequest)),
         router.end.calls.map(_._2) == List(record),
         renderService.renderSubmit.calls.isEmpty,
@@ -419,7 +428,8 @@ object ConversationControllerSpec extends UnitSpecBase:
           expected.fold(
             location =>
               response.status == Status.SeeOther && response.header(Header.Location).map(_.url.encode).contains(location) &&
-                response.header(Header.CacheControl).contains(Header.CacheControl.NoStore) && response.header(Header.SetCookie).isEmpty,
+                response.header(Header.CacheControl).contains(Header.CacheControl.NoStore) &&
+                response.headers(Header.SetCookie).map(_.renderedValue).toList == List(HandoffLine),
             render => response.status == Status.SeeOther && renderService.renderSubmit.calls.map(_._1) == List(render),
           ),
           // a redirect is not rendered, and a refusal is
@@ -427,11 +437,24 @@ object ConversationControllerSpec extends UnitSpecBase:
         )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
+  /** The `Set-Cookie` line of a handoff the first cell sets, and of the conversation cookie it expires. */
+  private val HandoffLine =
+    "__Secure-SSO_HANDOFF=v1.kz-2.sealed; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax"
+  private val ConversationExpiredLine = Header.SetCookie(ConversationCookie.expired).renderedValue
+
   val spec = suite("ConversationController")(
     scriptSubmitTestCase(
       description = "a script's submit gets the redirect as data instead of a 303, and is told that a code was sent",
       result = conversationResult,
       expected = InlineStep(next = Some("/challenge"), challenge = None, otp = true),
+      setCookies = None,
+      ProofInput.InlineField -> "1",
+    ),
+    scriptSubmitTestCase(
+      description = "a script's submit of an address held by another cell gets the handoff as data, with the handoff cookie set on the same answer",
+      result = ConversationResult.Handoff("v1.kz-2.sealed"),
+      expected = InlineStep(next = Some("/challenge/handoff"), challenge = None, otp = false),
+      setCookies = Some(List(HandoffLine, ConversationExpiredLine)),
       ProofInput.InlineField -> "1",
     ),
     scriptSubmitTestCase(
@@ -448,12 +471,14 @@ object ConversationControllerSpec extends UnitSpecBase:
         ),
       ),
       expected = InlineStep(next = Some("/challenge"), challenge = None, otp = false),
+      setCookies = None,
       ProofInput.InlineField -> "1",
     ),
     scriptSubmitTestCase(
       description = "a script's submit that was asked for a proof gets the challenge to answer, and nothing else",
       result = ConversationResult.Challenged(Challenge("pow", "tok.en", 16, Map("seed" -> "abc", "difficulty" -> "16"))),
       expected = InlineStep(next = None, challenge = Some(InlineChallenge("pow", "tok.en", Map("seed" -> "abc", "difficulty" -> "16"))), otp = false),
+      setCookies = None,
       ProofInput.InlineField -> "1",
     ),
     successfulSubmitTestCase(
@@ -667,13 +692,13 @@ object ConversationControllerSpec extends UnitSpecBase:
         description = "is answered with a 307 to the home cell's handoff, with the seal made over the request's own conversation cookie",
         passkeyRequest = None,
         target = URL.empty / "challenge" / "login-password",
-        expectedLocation = "/challenge/handoff?handoff=v1.kz-2.sealed",
+        expectedLocation = "/challenge/handoff",
       ),
       sentOnTestCase(
         description = "carries the passkey request the result names, and the locale the form submitted",
         passkeyRequest = Some("""{"challenge":"c"}"""),
         target = (URL.empty / "challenge" / "login-password").addQueryParam("ui_locale", "ru"),
-        expectedLocation = "/challenge/handoff?handoff=v1.kz-2.sealed&ui_locale=ru",
+        expectedLocation = "/challenge/handoff?ui_locale=ru",
       ),
       notSentOnTestCase(
         description = "keeps its conversation and answers the step's service unavailable when the request is too large to seal",
@@ -701,7 +726,7 @@ object ConversationControllerSpec extends UnitSpecBase:
           "is answered with a 303 GET to the cell that takes it, the seal made over the request's own conversation cookie and the cookie left",
         seal = Right("v1.kz-2.sealed"),
         ended = true,
-        expected = Left("/challenge/registration?registration=v1.kz-2.sealed"),
+        expected = Left("/challenge/registration"),
       ),
       registrationTestCase(
         description = "keeps its conversation and answers the step's service unavailable when the request is too large to seal",

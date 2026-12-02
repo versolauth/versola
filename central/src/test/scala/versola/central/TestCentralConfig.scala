@@ -1,8 +1,8 @@
 package versola.central
 
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord}
-import versola.central.configuration.topology.{CellId, CellRecord, CellRegistry, CellState, RegionId}
-import versola.util.{Base64Url, JWT, RsaKeyPair, Secret}
+import versola.central.configuration.topology.{CellHandoffKey, CellId, CellRecord, CellRegistry, CellState, RegionId}
+import versola.util.{Base64Url, JWT, RsaKeyPair, Secret, SecurityService}
 import zio.durationInt
 import zio.http.{Header, URL}
 import zio.json.ast.Json
@@ -10,6 +10,8 @@ import zio.{Duration, Task, UIO, ZIO}
 
 import java.security.KeyPairGenerator
 import java.security.interfaces.{RSAPrivateKey, RSAPublicKey}
+import java.time.Instant
+import javax.crypto.spec.SecretKeySpec
 
 object TestCentralConfig:
   /** A fresh 2048-bit RSA key pair, the way an `auth`, an edge or central have their own. */
@@ -74,10 +76,37 @@ object TestCentralConfig:
   val noCells: CellRegistry = registryOf()
 
   /** A registry of exactly these cells, in memory. */
-  def registryOf(cells: CellRecord*): CellRegistry =
+  def registryOf(cells: CellRecord*): CellRegistry = registryWith(cells.toVector, Map.empty)
+
+  /** A registry of exactly these cells and the handoff keys of some of them. */
+  def registryWith(cells: Vector[CellRecord], keys: Map[CellId, CellHandoffKey]): CellRegistry =
     new CellRegistry:
-      override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells.toVector)
+      override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells)
+      override def handoffKeys: UIO[Map[CellId, CellHandoffKey]] = ZIO.succeed(keys)
       override def sync(): Task[Unit] = ZIO.unit
+
+  /** A handoff key for a cell, as a test that only needs the cell to exist writes one with it: the key id names the cell, which no real one does. */
+  def handoffKeyOf(cell: CellId): CellHandoffKey =
+    CellHandoffKey(
+      cellId = cell,
+      keyId = s"key-of-$cell",
+      publicKey = Json.Obj("kid" -> Json.Str(s"key-of-$cell")),
+      privateKey = Secret(s"private-half-of-$cell".getBytes),
+      createdAt = Instant.parse("2026-12-02T10:00:00Z"),
+    )
+
+  /** A handoff key as central stores it: a fresh EC pair, the private half encrypted at rest under `client-secrets-secret`. */
+  def storedHandoffKey(security: SecurityService, cell: CellId, keyId: String): Task[CellHandoffKey] =
+    for
+      pair <- security.generateEcKeyPair
+      encrypted <- security.encryptAes256(pair.privateKey.getEncoded, SecretKeySpec(config.clientSecretsSecret, "AES"))
+    yield CellHandoffKey(
+      cellId = cell,
+      keyId = keyId,
+      publicKey = pair.copy(keyId = keyId).toPublicJwk,
+      privateKey = Secret(encrypted),
+      createdAt = Instant.parse("2026-12-02T10:00:00Z"),
+    )
 
   /** A registered cell with these keys, in a region of its own. */
   def cellRecord(id: String, keyPairs: RsaKeyPair*): CellRecord =

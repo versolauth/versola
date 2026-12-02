@@ -26,19 +26,23 @@ trait TopologyRepository:
 
   def getCells: Task[Vector[CellRecord]]
 
-  /** @return `false` when a cell with this id already exists; it is left as it was. */
-  def createCell(record: CellRecord): Task[Boolean]
+  /** The handoff key of every cell that has one (the private half still encrypted at rest). */
+  def getHandoffKeys: Task[Vector[CellHandoffKey]]
+
+  /** Writes the cell and its handoff key in one transaction. @return `false` when a cell with this id already exists; it is left as it was,
+    * and so is its key. */
+  def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[Boolean]
 
   /** Replaces everything but the id and the region of the cell. @return `false` when there is no such cell. */
   def updateCell(record: CellRecord): Task[Boolean]
 
-  /** @return `false` when there was no such cell. */
+  /** Removes the cell and its handoff key in one transaction. @return `false` when there was no such cell. */
   def deleteCell(id: CellId): Task[Boolean]
 
   /** The cells that were deleted, each with the cell that answers for it now ([[RetiredCell]]). An id in it is never registered again. */
   def getRetiredCells: Task[Vector[RetiredCell]]
 
-  /** Deletes the cell and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
+  /** Deletes the cell, its handoff key and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
     *
     *  - `retirement` is the retirement the deletion completes: its row is removed with the cell, and a deletion whose retirement is gone
     *    (cancelled) is not made;

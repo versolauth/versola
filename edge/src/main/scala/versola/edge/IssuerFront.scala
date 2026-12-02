@@ -58,13 +58,15 @@ object IssuerFront extends Controller:
   private val SessionCookie = "__Host-SSO_SESSION"
   private val UserAgentCookie = "__Host-SSO_USER_AGENT_ID"
 
+  /** The seal of a sign-in handed from one cell to another (`CellHandoff`): `Path=/challenge`, so a browser sends it to nothing else.
+    * Its value is `v1.<cell it is for>.<seal>`, which is what routes the request to that cell. */
+  private val HandoffCookie = "__Secure-SSO_HANDOFF"
+
   /** The issuer's own cookies. Where the issuer's address is this edge's, a browser sends them with every request to
     * the host (their path is `/`), the ones edge proxies to a resource among them: they are the session of the person
     * at the issuer and the state of a sign-in, and an upstream that received them could use them there. Only the
     * issuer's pages are given them ([[routes]]); the proxy drops them. */
-  val IssuerCookies: Set[String] = Set(ConversationCookie, SessionCookie, UserAgentCookie)
-  private val HandoffParameter = "handoff"
-  private val RegistrationParameter = "registration"
+  val IssuerCookies: Set[String] = Set(ConversationCookie, SessionCookie, UserAgentCookie, HandoffCookie)
   private val RequestUriNamespace = "urn:ietf:params:oauth:request_uri:"
 
   /** What of a request says where it belongs.
@@ -75,13 +77,11 @@ object IssuerFront extends Controller:
     */
   private[edge] def routingOf(path: List[String], cookie: String => Option[String], query: String => Option[String]): CellRouting =
     path.headOption match
-      // A sign-in one cell hands to another names the cell it is for, and the cookie the browser still holds is the
-      // first cell's (versolauth/versola#1046).
-      case Some("challenge") if path == List("challenge", "handoff") =>
-        query(HandoffParameter).orElse(cookie(ConversationCookie)).fold(CellRouting.Placement)(CellRouting.ByValue(_))
-      // A verified registration one cell hands to the cell that takes users does the same, by its own parameter.
-      case Some("challenge") if path == List("challenge", "registration") =>
-        query(RegistrationParameter).orElse(cookie(ConversationCookie)).fold(CellRouting.Placement)(CellRouting.ByValue(_))
+      // A sign-in, a submission or a registration one cell hands to another is in a cookie that names the cell it is for, and the
+      // conversation cookie the browser still holds is the first cell's (versolauth/versola#1046). Without the handoff cookie (a refresh, after
+      // the cell it was for took it and expired it) the conversation cookie is that cell's own. Nothing in the query says where these go.
+      case Some("challenge") if path == List("challenge", "handoff") || path == List("challenge", "registration") =>
+        cookie(HandoffCookie).orElse(cookie(ConversationCookie)).fold(CellRouting.Placement)(CellRouting.ByValue(_))
       case Some("challenge") => cookie(ConversationCookie).fold(CellRouting.Placement)(CellRouting.ByValue(_))
       // The pushed request is in one cell and nowhere else, so it decides before the browser's session does.
       case Some("authorize") =>

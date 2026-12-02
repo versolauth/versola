@@ -5,7 +5,7 @@ import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PhoneRegion, ScopeToken}
 import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep, Error}
 import versola.oauth.handoff.CellHandoff
-import versola.oauth.model.ConversationCookie
+import versola.oauth.model.{ConversationCookie, HandoffCookie}
 import versola.user.model.Login
 import versola.util.http.{Controller, Observability}
 import versola.util.{ClientIp, CoreConfig, Email, FormDecoder, Phone, RoutingKey}
@@ -182,10 +182,15 @@ object ConversationController extends Controller:
     }
 
   /** The answer to a submission whose user another cell holds (versolauth/versola#1048): a `307`, which has the
-    * browser repeat the same POST, body and all, at the home cell, with the request sealed in the URL. Nothing of the
-    * submission is in the seal or the URL. The cookie stays: the seal is bound to it, and the home cell replaces it.
+    * browser repeat the same POST, body and all, at the home cell, with the request sealed in the handoff cookie. Nothing of the
+    * submission is in the seal. The conversation cookie stays: the seal is bound to it, and the home cell replaces it.
     *
-    * The seal is made first and the conversation ended after: a request too large to travel in a URL stays where it
+    * RFC 9700 §4.12 says an authorization server must not answer a request that may carry the user's credentials with a `307`,
+    * because the browser then sends the credentials to wherever it is redirected, which may be the client. The redirect here is to
+    * `/challenge/handoff` of the same origin and the same authorization server, which is where this cell's own steps are: nothing is
+    * disclosed to another party, and the repeat of the body is the point, as the person is not asked for it twice.
+    *
+    * The seal is made first and the conversation ended after: a request too large for a cookie stays where it
     * is, on the step's "service unavailable", and of two requests that submit the same thing at once the one that did
     * not end the conversation gets no redirect. */
   private def sendOn(
@@ -213,8 +218,9 @@ object ConversationController extends Controller:
             case true =>
               ZIO.succeed(
                 Response
-                  .redirect(UiLocales.withLocale(CellHandoff.location(ticket), uiLocale), isPermanent = false)
+                  .redirect(UiLocales.withLocale(CellHandoff.location, uiLocale), isPermanent = false)
                   .copy(status = Status.TemporaryRedirect)
+                  .addCookie(HandoffCookie(ticket, CellHandoff.Lifetime))
                   .addHeader(Header.CacheControl.NoStore),
               )
             case false =>
@@ -223,12 +229,12 @@ object ConversationController extends Controller:
     yield response
 
   /** The answer to the code that verified an address for a registration this cell does not take (versolauth/versola#1052): a `303`
-    * to the cell that does, with the verified registration sealed in the URL. A GET, and not the `307` that repeats a submission
+    * to the cell that does, with the verified registration sealed in the handoff cookie. A GET, and not the `307` that repeats a submission
     * as [[sendOn]] has it, because nothing of the code form is needed there: what it proved is in the seal. The cookie stays, as
     * there: the seal is bound to it, and the other cell replaces it.
     *
     * The seal is made first and the conversation ended after, as in [[sendOn]]. A cell with no key to seal for, or a request too
-    * large to travel in a URL, leaves the conversation where it is, on the step's "service unavailable". */
+    * large for a cookie, leaves the conversation where it is, on the step's "service unavailable". */
   private def sendRegistrationOn(
       request: Request,
       authId: AuthId,
@@ -253,7 +259,8 @@ object ConversationController extends Controller:
             case true =>
               ZIO.succeed(
                 Response
-                  .seeOther(UiLocales.withLocale(CellHandoff.registrationLocation(ticket), uiLocale))
+                  .seeOther(UiLocales.withLocale(CellHandoff.registrationLocation, uiLocale))
+                  .addCookie(HandoffCookie(ticket, CellHandoff.Lifetime))
                   .addHeader(Header.CacheControl.NoStore),
               )
             case false =>

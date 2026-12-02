@@ -18,9 +18,11 @@ object AuthorizeResponse:
 
   /** The address the request named (`login_hint`) belongs to a user of another cell: the conversation this cell started
     * for it is over, and the browser is sent to the home cell with the request sealed (`CellHandoff`,
-    * versolauth/versola#1046). */
+    * versolauth/versola#1046).
+    *
+    * @param seal the value of the handoff cookie ([[versola.oauth.model.HandoffCookie]]), which the answer sets */
   case class HandedOff(
-      location: URL,
+      seal: String,
   ) extends AuthorizeResponse
 
   /** The session cookie names a session that moved to another cell with its user (versolauth/versola#1051), or the user's move finished while

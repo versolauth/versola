@@ -22,6 +22,7 @@ object PostgresAntifraudCellLimitsRepositorySpec extends PostgresSpec, Antifraud
       xa <- ZIO.service[TransactorZIO]
       _ <- xa.connect:
         sql"DELETE FROM antifraud_cell_limits".update.run()
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id LIKE 'cell-limits-spec-%'".update.run()
         sql"DELETE FROM cells WHERE id LIKE 'cell-limits-spec-%'".update.run()
         sql"DELETE FROM regions WHERE id LIKE 'cell-limits-spec-%'".update.run()
         sql"DELETE FROM partitions WHERE id LIKE 'cell-limits-spec-%'".update.run()
@@ -38,7 +39,9 @@ object PostgresAntifraudCellLimitsRepositorySpec extends PostgresSpec, Antifraud
           xa <- ZIO.service[TransactorZIO]
           _ <- registered(env, first)
           _ <- env.repository.put(first.id, ipOnly, "alice", at)
-          _ <- xa.connect(sql"DELETE FROM cells WHERE id = ${first.id.toString}".update.run())
+          _ <- xa.connect:
+            sql"DELETE FROM cell_handoff_keys WHERE cell_id = ${first.id.toString}".update.run()
+            sql"DELETE FROM cells WHERE id = ${first.id.toString}".update.run()
           rows <- xa.connect(sql"SELECT COUNT(*) FROM antifraud_cell_limits".query[Long].run().head)
         yield assertTrue(rows == 0L)
       },

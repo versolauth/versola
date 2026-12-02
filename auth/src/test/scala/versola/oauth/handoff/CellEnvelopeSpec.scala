@@ -10,7 +10,7 @@ import java.security.PrivateKey
 import java.util.concurrent.atomic.AtomicInteger
 
 /** What one cell seals for another (versolauth/versola#1050, #1051): the bytes arrive only where they were sent, from the cell
-  * that made them, for the use they were made for. The handoff's own rules are in `CellHandoffSpec`. */
+  * that made them, for the use they were made for. What a sign-in handed to another cell is sealed in is `CellHandoff`, tested in `CellHandoffSpec`. */
 object CellEnvelopeSpec extends UnitSpecBase:
 
   private val one = RoutingKey.CellId.parse("kz-1").toOption.get
@@ -23,6 +23,8 @@ object CellEnvelopeSpec extends UnitSpecBase:
     new CellRegistry:
       override def keysOf(cell: String) = ZIO.succeed(known.get(cell).map(TestEnvConfig.publicKeysOf))
       override def encryptionKeyOf(cell: String) = ZIO.succeed(known.get(cell).map(_.publicKey))
+      override def handoffKeysOf(cell: String) = ZIO.none
+      override def ownHandoffKey = ZIO.none
       override def all = ZIO.succeed(Nil)
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
@@ -60,10 +62,10 @@ object CellEnvelopeSpec extends UnitSpecBase:
         first <- at(Some(one))
         second <- at(Some(two))
         move <- first.seal(two, CellEnvelope.Purpose.UserMove, content)
-        handoff <- first.seal(two, CellEnvelope.Purpose.Handoff, content)
+        tombstones <- first.seal(two, CellEnvelope.Purpose.Tombstones, content)
         movedBack <- second.seal(one, CellEnvelope.Purpose.UserMove, content).flatMap(first.open(CellEnvelope.Purpose.UserMove, _))
         opened <- second.open(CellEnvelope.Purpose.UserMove, move)
-        handed <- second.open(CellEnvelope.Purpose.Handoff, handoff)
+        handed <- second.open(CellEnvelope.Purpose.Tombstones, tombstones)
       yield assertTrue(
         opened._1 == "kz-1",
         String(opened._2, StandardCharsets.UTF_8) == "a user, as a document",
@@ -78,26 +80,17 @@ object CellEnvelopeSpec extends UnitSpecBase:
         first <- at(Some(one))
         second <- at(Some(two))
         move <- first.seal(two, CellEnvelope.Purpose.UserMove, content)
-        handoff <- first.seal(two, CellEnvelope.Purpose.Handoff, content)
-        moveAsHandoff <- second.open(CellEnvelope.Purpose.Handoff, move).either
-        handoffAsMove <- second.open(CellEnvelope.Purpose.UserMove, handoff).either
+        tombstones <- first.seal(two, CellEnvelope.Purpose.Tombstones, content)
+        moveAsTombstones <- second.open(CellEnvelope.Purpose.Tombstones, move).either
+        tombstonesAsMove <- second.open(CellEnvelope.Purpose.UserMove, tombstones).either
         unknown <- second.open("something-else", move).either
-        registration <- first.seal(two, CellEnvelope.Purpose.Registration, content)
-        registrationAsHandoff <- second.open(CellEnvelope.Purpose.Handoff, registration).either
-        registrationAsMove <- second.open(CellEnvelope.Purpose.UserMove, registration).either
-        handoffAsRegistration <- second.open(CellEnvelope.Purpose.Registration, handoff).either
-        moveAsRegistration <- second.open(CellEnvelope.Purpose.Registration, move).either
-        registrationOpened <- second.open(CellEnvelope.Purpose.Registration, registration).either
       yield assertTrue(
-        registrationAsHandoff == Left(CellEnvelope.Refused.WrongPurpose),
-        registrationAsMove == Left(CellEnvelope.Refused.WrongPurpose),
-        handoffAsRegistration == Left(CellEnvelope.Refused.WrongPurpose),
-        moveAsRegistration == Left(CellEnvelope.Refused.WrongPurpose),
-        registrationOpened.isRight,
-        CellEnvelope.Purpose.lifetimeOf(CellEnvelope.Purpose.Registration) == Some(1.minute),
-        moveAsHandoff == Left(CellEnvelope.Refused.WrongPurpose),
-        handoffAsMove == Left(CellEnvelope.Refused.WrongPurpose),
+        moveAsTombstones == Left(CellEnvelope.Refused.WrongPurpose),
+        tombstonesAsMove == Left(CellEnvelope.Refused.WrongPurpose),
         unknown == Left(CellEnvelope.Refused.WrongPurpose),
+        // a sign-in and a registration are not envelopes any more: they are sealed in a cookie (`CellHandoff`)
+        CellEnvelope.Purpose.lifetimeOf("handoff").isEmpty,
+        CellEnvelope.Purpose.lifetimeOf("registration").isEmpty,
       )
     },
     test("an envelope is opened only by the cell it was sealed for") {
@@ -116,12 +109,12 @@ object CellEnvelopeSpec extends UnitSpecBase:
       for
         (opener, security, gate) <- counting(one)
         _ <- gate.succeed(())
-        forAnother <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(two)).either
-        unrouted <- opener.open(CellEnvelope.Purpose.Handoff, Base64.urlEncode(Array.fill(300)(7.toByte))).either
+        forAnother <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(two)).either
+        unrouted <- opener.open(CellEnvelope.Purpose.UserMove, Base64.urlEncode(Array.fill(300)(7.toByte))).either
         // 256 bytes of the RSA modulus, and no room for the nonce and tag of the payload behind it
-        short <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 256 + 27)).either
-        empty <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 0)).either
-        reachable <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one, length = 256 + 28)).either
+        short <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one, length = 256 + 27)).either
+        empty <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one, length = 0)).either
+        reachable <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one, length = 256 + 28)).either
       yield assertTrue(
         forAnother == Left(CellEnvelope.Refused.Elsewhere),
         unrouted == Left(CellEnvelope.Refused.Malformed),
@@ -135,14 +128,14 @@ object CellEnvelopeSpec extends UnitSpecBase:
     test("beyond the bound the decryption is not started and the answer is Busy at once; a seal is opened again when a place is free") {
       for
         (opener, security, gate) <- counting(one, Some(CellEnvelope.Settings(maxConcurrentOpenings = 2)))
-        first <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either.fork
-        second <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either.fork
+        first <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one)).either.fork
+        second <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one)).either.fork
         _ <- ZIO.yieldNow.repeatUntilZIO(_ => ZIO.succeed(security.decryptions.get == 2))
-        flood <- ZIO.foreach(1 to 5)(_ => opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either)
+        flood <- ZIO.foreach(1 to 5)(_ => opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one)).either)
         started <- ZIO.succeed(security.decryptions.get)
         _ <- gate.succeed(())
         results <- first.join.zip(second.join)
-        afterwards <- opener.open(CellEnvelope.Purpose.Handoff, garbageFor(one)).either
+        afterwards <- opener.open(CellEnvelope.Purpose.UserMove, garbageFor(one)).either
       yield assertTrue(
         flood.forall(_ == Left(CellEnvelope.Refused.Busy)),
         started == 2,
@@ -172,13 +165,19 @@ object CellEnvelopeSpec extends UnitSpecBase:
         first <- at(Some(one))
         second <- at(Some(two))
         move <- first.seal(two, CellEnvelope.Purpose.UserMove, content)
-        handoff <- first.seal(two, CellEnvelope.Purpose.Handoff, content)
+        tombstones <- first.seal(two, CellEnvelope.Purpose.Tombstones, content)
         _ <- TestClock.adjust(2.minutes)
         movedLater <- second.open(CellEnvelope.Purpose.UserMove, move).either
-        handoffLater <- second.open(CellEnvelope.Purpose.Handoff, handoff).either
+        tombstonesLater <- second.open(CellEnvelope.Purpose.Tombstones, tombstones).either
         _ <- TestClock.adjust(10.minutes)
         movedMuchLater <- second.open(CellEnvelope.Purpose.UserMove, move).either
-      yield assertTrue(movedLater.isRight, handoffLater == Left(CellEnvelope.Refused.Expired), movedMuchLater == Left(CellEnvelope.Refused.Expired))
+        tombstonesMuchLater <- second.open(CellEnvelope.Purpose.Tombstones, tombstones).either
+      yield assertTrue(
+        movedLater.isRight,
+        tombstonesLater.isRight,
+        movedMuchLater == Left(CellEnvelope.Refused.Expired),
+        tombstonesMuchLater == Left(CellEnvelope.Refused.Expired),
+      )
     },
     test("nothing is sealed for a cell with no key, or by an auth that is no cell, or for a purpose that is not known") {
       for

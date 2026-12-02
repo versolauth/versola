@@ -10,6 +10,7 @@ import versola.util.Base64
 import versola.util.RoutingKey
 import versola.util.Secret
 import zio.*
+import zio.http.{Cookie, Header}
 import zio.json.*
 import zio.test.*
 
@@ -30,6 +31,40 @@ object CookiesSpec extends ZIOSpecDefault:
   )
 
   def spec = suite("CookiesSpec")(
+    suite("HandoffCookie")(
+      test(
+        "is `__Secure-` and not `__Host-`, on the path of the two routes that read it only, for the seal's lifetime, and cannot be read by a script",
+      ) {
+        val cookie = HandoffCookie("v1.kz-2.header.claims.signature", 1.minute)
+        assertTrue(
+          cookie.name == "__Secure-SSO_HANDOFF",
+          // the value is the seal with its routing key, as it is
+          cookie.content == "v1.kz-2.header.claims.signature",
+          cookie.path.map(_.encode) == Some("/challenge"),
+          cookie.domain.isEmpty,
+          cookie.isSecure,
+          cookie.isHttpOnly,
+          cookie.sameSite == Some(Cookie.SameSite.Lax),
+          cookie.maxAge == Some(1.minute),
+          // the exact line a first cell sets
+          Header.SetCookie(cookie).renderedValue ==
+            "__Secure-SSO_HANDOFF=v1.kz-2.header.claims.signature; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax",
+          // what is in front of the cells reads its routing key like the other cookies'
+          RoutingKey.decode(cookie.content).exists(_.cell.exists(_ == "kz-2")),
+        )
+      },
+      test("the cookie that drops it has the same name and path, and an age of nothing") {
+        val expired = HandoffCookie.expired
+        assertTrue(
+          expired.name == HandoffCookie.name,
+          expired.content.isEmpty,
+          expired.path.map(_.encode) == Some("/challenge"),
+          expired.maxAge == Some(Duration.Zero),
+          expired.isSecure,
+          Header.SetCookie(expired).renderedValue == "__Secure-SSO_HANDOFF=; Path=/challenge; Max-Age=0; Secure; HTTPOnly; SameSite=Lax",
+        )
+      },
+    ),
     suite("ConversationCookie")(
       test("responseCookie creates a secure cookie with valid signature") {
         val cookie = ConversationCookie(authId, clientId, "https://example.com/callback", None, None, useFragment = None)

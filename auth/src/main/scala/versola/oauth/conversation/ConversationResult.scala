@@ -52,8 +52,10 @@ object ConversationResult:
   ) extends Render
 
   /** The user of the address typed is held by another cell: the browser is sent there with the sign-in sealed
-    * (`CellHandoff`, versolauth/versola#1046). This cell's conversation is over. */
-  case class Handoff(location: URL) extends Render
+    * (`CellHandoff`, versolauth/versola#1046). This cell's conversation is over.
+    *
+    * @param seal the value of the handoff cookie ([[versola.oauth.model.HandoffCookie]]), which the answer sets */
+  case class Handoff(seal: String) extends Render
 
   /** What was submitted names a user another cell holds, and is to be checked there: the browser repeats the submission
     * in `home` (`CellHandoff`, versolauth/versola#1048). The controller that took the submission seals it, since the

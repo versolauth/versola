@@ -19,7 +19,7 @@ import versola.oauth.conversation.{
   PasskeyAssertionSubmission,
 }
 import versola.oauth.handoff.CellHandoff
-import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMethod, ConversationCookie, SessionCookie}
+import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMethod, ConversationCookie, HandoffCookie, SessionCookie}
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.{PublicSessionId, SessionId, SupersededSession}
 import versola.user.model.{Login, UserId}
@@ -89,6 +89,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       verifyAudit: List[AuditDraft] => TestResult = _ => assertCompletes,
       audit: CapturingAuditEvents = CapturingAuditEvents.shared(),
       verifyServices: Services => TestResult = _ => assertCompletes,
+      expiresHandoff: Boolean = false,
   ) =
     test(description) {
       for
@@ -128,8 +129,23 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         response <- client.batched(request)
         verifyResult <- verify(response)
         drafts <- audit.recorded
-      yield assertTrue(response.status == expectedStatus) && verifyResult && verifyAudit(drafts) && verifyServices(services)
+      yield assertTrue(response.status == expectedStatus) && verifyResult && verifyAudit(drafts) && verifyServices(services) &&
+        // a route that opens a seal says on every answer, taken or refused, that the cookie it came in is to be dropped
+        assertTrue(!expiresHandoff || response.headers(Header.SetCookie).map(_.renderedValue).toList.contains(ExpiredHandoffLine))
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
+
+  /** What the first cell put in the handoff cookie, and the line the home cell drops it with. */
+  private val sealedValue = "v1.kz-1.sealed"
+  private val ExpiredHandoffLine = "__Secure-SSO_HANDOFF=; Path=/challenge; Max-Age=0; Secure; HTTPOnly; SameSite=Lax"
+
+  private def withCookies(request: Request, handoff: Option[String], conversation: Option[String]): Request =
+    val all = handoff.map(Cookie.Request(HandoffCookie.name, _)).toList ++ conversation.map(Cookie.Request(ConversationCookie.name, _)).toList
+    NonEmptyChunk.fromIterableOption(all).fold(request)(cookies => request.addHeader(Header.Cookie(cookies)))
+
+  private def handoffGet(handoff: Option[String] = Some(sealedValue), conversation: Option[String] = None, query: String = "") =
+    withCookies(Request.get(URL.decode(s"/challenge/handoff$query").toOption.get), handoff, conversation)
+
+  private def opened[A](payload: A, jti: String) = CellHandoff.Opened(payload = payload, jti = jti, expiresAt = Instant.ofEpochSecond(1000L))
 
   private val handedCookie = "first-cells-conversation-cookie"
   private val handedTrace = ConcurrentLinkedQueue[String]()
@@ -140,14 +156,11 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     )
 
   private def submission(cookie: String, passkeyRequest: Option[String] = None) =
-    CellHandoff.Submission(id = "sub-1", cookie = CellHandoff.cookieDigest(cookie), passkeyRequest = passkeyRequest)
+    CellHandoff.Submission(cookie = CellHandoff.cookieDigest(cookie), passkeyRequest = passkeyRequest)
 
   private def payload(submission: Option[CellHandoff.Submission], superseded: Option[SupersededSession] = None) =
     CellHandoff.Payload(
       params = Map("client_id" -> List("test-client")),
-      from = "kz-2",
-      to = "kz-1",
-      expiresAt = 1000L,
       submission = submission,
       superseded = superseded,
     )
@@ -164,25 +177,27 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       expectedStatus: Status,
       form: Form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> "first-cells-csrf"),
       cookie: Option[String] = Some(handedCookie),
+      handoffCookie: Option[String] = Some(sealedValue),
       opened: Boolean = true,
       taken: Boolean = true,
       trace: ConcurrentLinkedQueue[String] = ConcurrentLinkedQueue[String](),
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
       verifyServices: Services => TestResult = _ => assertCompletes,
   ) =
-    val request = cookie.foldLeft(
-      Request.post(
-        (URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed"),
-        Body.fromURLEncodedForm(form),
-      ),
-    )((request, content) => request.addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(ConversationCookie.name, content)))))
+    val request = withCookies(
+      Request.post(URL.root / "challenge" / "handoff", Body.fromURLEncodedForm(form)),
+      handoff = handoffCookie,
+      conversation = cookie,
+    )
     controllerTestCase(
       description = description,
       request = request,
       expectedStatus = expectedStatus,
+      expiresHandoff = true,
       setup = services =>
         for
-          _ <- if opened then services.handoff.open.succeedsWith(payload) else services.handoff.open.failsWith(CellHandoff.Refused.Elsewhere)
+          _ <- if opened then services.handoff.open.succeedsWith(CellHandoff.Opened(payload, "sub-1", Instant.ofEpochSecond(1000L)))
+          else services.handoff.open.failsWith(CellHandoff.Refused.Elsewhere)
           _ <- services.assertions.recordIfAbsent.succeedsWith(taken)
           _ <- services.parser.validate.succeedsWith(baseRequest)
           _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
@@ -213,10 +228,6 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
   ) =
     CellHandoff.RegistrationPayload(
       params = Map("client_id" -> List("test-client")),
-      from = "kz-2",
-      to = "kz-1",
-      expiresAt = 1000L,
-      id = "reg-1",
       cookie = CellHandoff.cookieDigest(handedCookie),
       email = email,
       phone = phone,
@@ -236,22 +247,25 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       expectedStatus: Status,
       opened: Either[CellHandoff.Refused, CellHandoff.RegistrationPayload] = Right(registrationPayload()),
       cookie: Option[String] = Some(handedCookie),
+      handoffCookie: Option[String] = Some(sealedValue),
       taken: Boolean = true,
       validated: Either[Error, AuthorizeRequest] = Right(baseRequest),
       trace: ConcurrentLinkedQueue[String] = ConcurrentLinkedQueue[String](),
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
       verifyServices: Services => TestResult = _ => assertCompletes,
   ) =
-    val request = cookie.foldLeft(
-      Request.get((URL.root / "challenge" / "registration").addQueryParam(CellHandoff.RegistrationParameter, "v1.kz-1.sealed")),
-    )((request, content) => request.addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(ConversationCookie.name, content)))))
+    val request = withCookies(Request.get(URL.root / "challenge" / "registration"), handoff = handoffCookie, conversation = cookie)
     controllerTestCase(
       description = description,
       request = request,
       expectedStatus = expectedStatus,
+      expiresHandoff = true,
       setup = services =>
         for
-          _ <- opened.fold(services.handoff.openRegistration.failsWith(_), services.handoff.openRegistration.succeedsWith(_))
+          _ <- opened.fold(
+            services.handoff.openRegistration.failsWith(_),
+            payload => services.handoff.openRegistration.succeedsWith(CellHandoff.Opened(payload, "reg-1", Instant.ofEpochSecond(1000L))),
+          )
           _ <- services.assertions.recordIfAbsent.succeedsWith(taken)
           _ <- validated.fold(services.parser.validate.failsWith(_), services.parser.validate.succeedsWith(_))
           _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
@@ -400,22 +414,22 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           ),
       ),
       controllerTestCase(
-        description = "redirects to the home cell and sets no cookie when the hinted address belongs to a user of another cell",
+        description =
+          "redirects to the bare handoff path with the seal in the handoff cookie when the hinted address belongs to a user of another cell",
         request = Request.get(URL.root / "authorize"),
         expectedStatus = Status.SeeOther,
         setup = services =>
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
-            _ <- services.authService.authorize.succeedsWith(
-              AuthorizeResponse.HandedOff(URL.decode("/challenge/handoff?handoff=v1.kz-2.sealed").toOption.get),
-            )
+            _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff("v1.kz-2.sealed"))
           yield (),
         verify = resp =>
           ZIO.succeed(
             assertTrue(
-              resp.header(Header.Location).map(_.url.encode).contains("/challenge/handoff?handoff=v1.kz-2.sealed"),
-              resp.header(Header.SetCookie).isEmpty,
+              resp.header(Header.Location).map(_.url.encode).contains("/challenge/handoff"),
+              resp.headers(Header.SetCookie).map(_.renderedValue).toList ==
+                List("__Secure-SSO_HANDOFF=v1.kz-2.sealed; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax"),
             ),
           ),
       ),
@@ -438,20 +452,21 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       // versolauth/versola#1046: a sign-in another cell sealed for this one.
       controllerTestCase(
         description = "a handoff sealed for this cell is validated as an authorization request and starts the conversation here",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        request = handoffGet(),
         expectedStatus = Status.SeeOther,
         setup = services =>
           for
             _ <- services.handoff.open.succeedsWith(
-              CellHandoff.Payload(
-                params = Map("client_id" -> List("test-client"), "login_hint" -> List("user@example.com")),
-                from = "kz-2",
-                to = "kz-1",
-                expiresAt = 0L,
-                submission = None,
-                superseded = None,
+              opened(
+                CellHandoff.Payload(
+                  params = Map("client_id" -> List("test-client"), "login_hint" -> List("user@example.com")),
+                  submission = None,
+                  superseded = None,
+                ),
+                jti = "adr-1",
               ),
             )
+            _ <- services.assertions.recordIfAbsent.succeedsWith(true)
             _ <- services.parser.validate.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
             _ <- services.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId))
@@ -464,26 +479,34 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         // versolauth/versola#1052: it was sent here by a cell that has chosen, so the hinted address is not sent on by asking
         // central again.
         verifyServices = services =>
-          assertTrue(services.authService.authorizeHanded.calls == List(baseRequest), services.authService.authorize.calls.isEmpty),
+          assertTrue(
+            services.authService.authorizeHanded.calls == List(baseRequest),
+            services.authService.authorize.calls.isEmpty,
+            // the seal is taken once, under the id it carries, for as long as it could still be opened
+            services.assertions.recordIfAbsent.calls == List(("cell handoff", "adr-1", Instant.ofEpochSecond(1000L))),
+            services.handoff.open.calls == List(sealedValue),
+          ),
+        expiresHandoff = true,
       ),
       controllerTestCase(
-        description = "a handoff whose hinted address this cell is told to hand on is answered with the redirect it is given, and no cookie",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        description = "a handoff whose hinted address this cell is told to hand on is answered with the new handoff cookie, which it does not expire",
+        request = handoffGet(),
         expectedStatus = Status.SeeOther,
         setup = services =>
           for
-            _ <- services.handoff.open.succeedsWith(payload(submission = None, superseded = None))
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(true)
             _ <- services.parser.validate.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
-            _ <- services.authService.authorizeHanded.succeedsWith(
-              AuthorizeResponse.HandedOff(URL.decode("/challenge/handoff?handoff=v1.kz-3.sealed").toOption.get),
-            )
+            _ <- services.authService.authorizeHanded.succeedsWith(AuthorizeResponse.HandedOff("v1.kz-3.sealed"))
           yield (),
         verify = resp =>
           ZIO.succeed(
             assertTrue(
-              resp.header(Header.Location).map(_.url.encode).contains("/challenge/handoff?handoff=v1.kz-3.sealed"),
-              resp.header(Header.SetCookie).isEmpty,
+              resp.header(Header.Location).map(_.url.encode).contains("/challenge/handoff"),
+              // the one cookie the answer sets, for the third cell: expiring the one this cell was handed would drop it too
+              resp.headers(Header.SetCookie).map(_.renderedValue).toList ==
+                List("__Secure-SSO_HANDOFF=v1.kz-3.sealed; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax"),
             ),
           ),
       ),
@@ -501,11 +524,12 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       ),
       controllerTestCase(
         description = "a handoff that names the session the browser had in the first cell records it on the conversation it starts",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        request = handoffGet(),
         expectedStatus = Status.SeeOther,
         setup = services =>
           for
-            _ <- services.handoff.open.succeedsWith(payload(submission = None, superseded = Some(supersededSession)))
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = Some(supersededSession)), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(true)
             _ <- services.parser.validate.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
             _ <- services.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId))
@@ -515,11 +539,12 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       ),
       controllerTestCase(
         description = "a handoff that names no session records none",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        request = handoffGet(),
         expectedStatus = Status.SeeOther,
         setup = services =>
           for
-            _ <- services.handoff.open.succeedsWith(payload(submission = None, superseded = None))
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(true)
             _ <- services.parser.validate.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
             _ <- services.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId))
@@ -528,24 +553,95 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       ),
       controllerTestCase(
         description = "a handoff that is not this cell's to open is a 400 and starts nothing",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-2.sealed")),
+        request = handoffGet(handoff = Some("v1.kz-2.sealed")),
         expectedStatus = Status.BadRequest,
         setup = _.handoff.open.failsWith(CellHandoff.Refused.Elsewhere),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
       ),
       controllerTestCase(
         description = "a handoff whose parameters this cell does not accept is answered like any authorization request that does not parse",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        request = handoffGet(),
         expectedStatus = Status.BadRequest,
         setup = services =>
-          services.handoff.open.succeedsWith(CellHandoff.Payload(
-            params = Map.empty,
-            from = "kz-2",
-            to = "kz-1",
-            expiresAt = 0L,
-            submission = None,
-            superseded = None,
-          )) *>
+          services.handoff.open.succeedsWith(
+            opened(CellHandoff.Payload(params = Map.empty, submission = None, superseded = None), "adr-1"),
+          ) *>
             services.parser.validate.failsWith(Error.BadRequest),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
+      ),
+      // single use for the address seal too: the same id is taken once
+      controllerTestCase(
+        description = "refuses an address seal that was presented before, and starts nothing",
+        request = handoffGet(),
+        expectedStatus = Status.BadRequest,
+        setup = services =>
+          for
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = Some(supersededSession)), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(false)
+            _ <- services.parser.validate.succeedsWith(baseRequest)
+          yield (),
+        expiresHandoff = true,
+        verifyServices = services =>
+          assertTrue(
+            services.assertions.recordIfAbsent.calls == List(("cell handoff", "adr-1", Instant.ofEpochSecond(1000L))),
+            services.authService.authorizeHanded.calls.isEmpty,
+            services.router.supersedes.calls.isEmpty,
+          ),
+      ),
+      // the cookie is the only place the seal is read from
+      controllerTestCase(
+        description = "reads the seal from the handoff cookie only: a handoff parameter in the query is treated as no seal at all",
+        request = handoffGet(handoff = None, query = "?handoff=v1.kz-1.sealed&registration=v1.kz-1.sealed"),
+        expectedStatus = Status.BadRequest,
+        setup = _.handoff.open.failsWith(CellHandoff.Refused.Malformed),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List("")),
+      ),
+      controllerTestCase(
+        description = "ignores a handoff parameter in the query when the cookie is there: the cookie's value is what is opened",
+        request = handoffGet(query = "?handoff=v1.kz-1.from-the-query"),
+        expectedStatus = Status.BadRequest,
+        setup = _.handoff.open.failsWith(CellHandoff.Refused.Forged),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List(sealedValue)),
+      ),
+      // a refresh of the page the handoff was answered with: the first request took the seal and expired the cookie, the conversation cookie
+      // is the home cell's own
+      controllerTestCase(
+        description = "sends a request with no handoff cookie but with the conversation cookie to the conversation it belongs to, and opens nothing",
+        request = handoffGet(handoff = None, conversation = Some("home-cells-conversation")),
+        expectedStatus = Status.SeeOther,
+        verify = resp => ZIO.succeed(assertTrue(resp.header(Header.Location).map(_.url.encode).contains("/challenge"))),
+        expiresHandoff = true,
+        verifyServices = services =>
+          assertTrue(
+            services.handoff.open.calls.isEmpty,
+            services.assertions.recordIfAbsent.calls.isEmpty,
+            services.authService.authorizeHanded.calls.isEmpty,
+          ),
+      ),
+      controllerTestCase(
+        description = "refuses a request with no handoff cookie and no conversation cookie as malformed",
+        request = handoffGet(handoff = None),
+        expectedStatus = Status.BadRequest,
+        setup = _.handoff.open.failsWith(CellHandoff.Refused.Malformed),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List("")),
+      ),
+      controllerTestCase(
+        description = "a refresh with a handoff cookie still present opens it again, and a seal that was taken is replayed, not a second sign-in",
+        request = handoffGet(conversation = Some("home-cells-conversation")),
+        expectedStatus = Status.BadRequest,
+        setup = services =>
+          for
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(false)
+            _ <- services.parser.validate.succeedsWith(baseRequest)
+          yield (),
+        expiresHandoff = true,
+        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty),
       ),
       controllerTestCase(
         // The redirect carries the code the way the token endpoint reads it back: as the routed
@@ -737,6 +833,20 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty),
       ),
       handedTestCase(
+        description =
+          "reads the seal from the handoff cookie only: no cookie is no seal, whatever the query says, and a refresh is not answered with the conversation",
+        payload = payload(submission = Some(submission(cookie = handedCookie))),
+        handoffCookie = None,
+        opened = false,
+        expectedStatus = Status.BadRequest,
+        verifyServices = services =>
+          assertTrue(
+            services.handoff.open.calls == List(""),
+            services.assertions.recordIfAbsent.calls.isEmpty,
+            services.router.submitHanded.calls.isEmpty,
+          ),
+      ),
+      handedTestCase(
         description = "refuses a request that carries no conversation cookie",
         payload = payload(submission = Some(submission(cookie = handedCookie))),
         cookie = None,
@@ -847,6 +957,27 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           ),
       ),
       registeredTestCase(
+        description = "sends a request with no handoff cookie but with the conversation cookie to the conversation it belongs to, and opens nothing",
+        handoffCookie = None,
+        expectedStatus = Status.SeeOther,
+        verify = resp => ZIO.succeed(assertTrue(resp.header(Header.Location).map(_.url.encode).contains("/challenge"))),
+        verifyServices = services =>
+          assertTrue(
+            services.handoff.openRegistration.calls.isEmpty,
+            services.assertions.recordIfAbsent.calls.isEmpty,
+            services.authService.authorizeHanded.calls.isEmpty,
+            services.router.submitRegistered.calls.isEmpty,
+          ),
+      ),
+      registeredTestCase(
+        description = "refuses a request with no handoff cookie and no conversation cookie as malformed",
+        handoffCookie = None,
+        cookie = None,
+        opened = Left(CellHandoff.Refused.Malformed),
+        expectedStatus = Status.BadRequest,
+        verifyServices = services => assertTrue(services.handoff.openRegistration.calls == List("")),
+      ),
+      registeredTestCase(
         description = "records the session the browser had in the first cell before the registration is taken",
         opened = Right(registrationPayload(superseded = Some(supersededSession))),
         trace = ConcurrentLinkedQueue[String](),
@@ -926,11 +1057,13 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     suite("GET /challenge/handoff with a submission seal")(
       controllerTestCase(
         description = "is refused, since a GET has no submission to go with it",
-        request = Request.get((URL.root / "challenge" / "handoff").addQueryParam(CellHandoff.Parameter, "v1.kz-1.sealed")),
+        request = handoffGet(),
         expectedStatus = Status.BadRequest,
         setup = services =>
-          services.handoff.open.succeedsWith(payload(submission = Some(submission(cookie = handedCookie)))),
-        verifyAudit = _ => assertCompletes,
+          services.handoff.open.succeedsWith(opened(payload(submission = Some(submission(cookie = handedCookie))), "sub-1")),
+        expiresHandoff = true,
+        // refused before the id is taken: a seal that is no use here is not spent
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
       ),
     ),
   )

@@ -4,6 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.topology.{
+  CellHandoffKey,
   CellId,
   CellRecord,
   CellState,
@@ -35,6 +36,8 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
   given DbCodec[Instant] = DbCodec.InstantCodec
   given DbCodec[RetiredCell] = DbCodec.derived
   given DbCodec[CellRecord] = DbCodec.derived
+  given DbCodec[Json.Obj] = jsonCodec[Json.Obj]
+  given DbCodec[CellHandoffKey] = DbCodec.derived
 
   override def getPartitions: Task[Vector[PartitionRecord]] =
     xa.connectMeasured("get-partitions"):
@@ -66,14 +69,26 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         FROM cells ORDER BY id
       """.query[CellRecord].run()
 
-  override def createCell(record: CellRecord): Task[Boolean] =
-    xa.connectMeasured("create-cell"):
-      sql"""
+  override def getHandoffKeys: Task[Vector[CellHandoffKey]] =
+    xa.connectMeasured("get-cell-handoff-keys"):
+      sql"SELECT cell_id, key_id, public_key, private_key, created_at FROM cell_handoff_keys ORDER BY cell_id".query[CellHandoffKey].run()
+
+  override def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[Boolean] =
+    xa.transactMeasured("create-cell"):
+      val created =
+        sql"""
         INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
         VALUES (${record.id}, ${record.regionId}, ${record.internalUrl}, ${record.mtlsUrl}, ${record.trustedCertificates},
                 ${record.state}, ${record.weight}, ${record.publicKeys})
         ON CONFLICT (id) DO NOTHING
       """.update.run() > 0
+      // The key is written only with the cell it was made for: one that already exists keeps the key it has.
+      if created then
+        sql"""
+          INSERT INTO cell_handoff_keys (cell_id, key_id, public_key, private_key, created_at)
+          VALUES (${handoffKey.cellId}, ${handoffKey.keyId}, ${handoffKey.publicKey}, ${handoffKey.privateKey}, ${handoffKey.createdAt})
+        """.update.run()
+      created
 
   override def updateCell(record: CellRecord): Task[Boolean] =
     xa.connectMeasured("update-cell"):
@@ -86,7 +101,8 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
       """.update.run() > 0
 
   override def deleteCell(id: CellId): Task[Boolean] =
-    xa.connectMeasured("delete-cell"):
+    xa.transactMeasured("delete-cell"):
+      sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
       sql"DELETE FROM cells WHERE id = $id".update.run() > 0
 
   override def getRetiredCells: Task[Vector[RetiredCell]] =
@@ -114,6 +130,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
       then RetireResult.MoveInProgress
       else
         sql"DELETE FROM cell_retirements WHERE cell_id = $id".update.run()
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
         sql"DELETE FROM cells WHERE id = $id".update.run()
         heir.foreach: named =>
           // the rows that named the cell now name its heir, and the cell itself is recorded: the table has no chain

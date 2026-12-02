@@ -30,6 +30,8 @@ object TombstonesSpec extends UnitSpecBase:
     new CellRegistry:
       override def keysOf(cell: String) = ZIO.succeed(known.get(cell).map(TestEnvConfig.publicKeysOf))
       override def encryptionKeyOf(cell: String) = ZIO.succeed(known.get(cell).map(_.publicKey))
+      override def handoffKeysOf(cell: String) = ZIO.none
+      override def ownHandoffKey = ZIO.none
       override def all = ZIO.succeed(Nil)
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
@@ -206,31 +208,21 @@ object TombstonesSpec extends UnitSpecBase:
         )
       },
       test(
-        "refuses a seal made for another use, whoever made it, and the seal of tombstones is refused where a move, a handoff or a registration is expected",
+        "refuses a seal made for another use, whoever made it, and the seal of tombstones is refused where a move is expected",
       ) {
         val heir = Cell(Some(two))
         val first = Cell(Some(one))
         for
           move <- sealedBy(document().toJson, CellEnvelope.Purpose.UserMove)
-          handoff <- sealedBy(document().toJson, CellEnvelope.Purpose.Handoff)
-          registration <- sealedBy(document().toJson, CellEnvelope.Purpose.Registration)
           fromMove <- importing(heir, move)
-          fromHandoff <- importing(heir, handoff)
-          fromRegistration <- importing(heir, registration)
           tombstones <- sealedBy(document().toJson)
           security <- ZIO.service[SecurityService]
           config = TestEnvConfig.withKeyPairOf(TestEnvConfig.coreConfig, TestEnvConfig.anotherCellKeyPair).copy(cellId = Some(two))
           envelope = CellEnvelope.Impl(config, security, registry(keys))
           asMove <- envelope.open(CellEnvelope.Purpose.UserMove, tombstones).either
-          asHandoff <- envelope.open(CellEnvelope.Purpose.Handoff, tombstones).either
-          asRegistration <- envelope.open(CellEnvelope.Purpose.Registration, tombstones).either
         yield assertTrue(
           fromMove == Left(TombstoneError.Envelope(CellEnvelope.Refused.WrongPurpose)),
-          fromHandoff == Left(TombstoneError.Envelope(CellEnvelope.Refused.WrongPurpose)),
-          fromRegistration == Left(TombstoneError.Envelope(CellEnvelope.Refused.WrongPurpose)),
           asMove == Left(CellEnvelope.Refused.WrongPurpose),
-          asHandoff == Left(CellEnvelope.Refused.WrongPurpose),
-          asRegistration == Left(CellEnvelope.Refused.WrongPurpose),
           heir.departures.importTombstones.calls.isEmpty,
         )
       },

@@ -33,6 +33,7 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
       xa.connect:
         sql"TRUNCATE TABLE cell_retirements, user_moves, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run()
         sql"DELETE FROM retired_cells WHERE cell_id LIKE 'retire-spec-%'".update.run()
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id LIKE 'retire-spec-%'".update.run()
         sql"DELETE FROM cells WHERE id LIKE 'retire-spec-%'".update.run()
         sql"DELETE FROM regions WHERE id LIKE 'retire-spec-%'".update.run()
         sql"DELETE FROM partitions WHERE id LIKE 'retire-spec-%'".update.run()

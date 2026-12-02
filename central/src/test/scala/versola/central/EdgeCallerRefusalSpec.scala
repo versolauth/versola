@@ -13,7 +13,7 @@ import versola.central.configuration.roles.{RoleController, RoleService}
 import versola.central.configuration.topology.{CellRegistry, TopologyController, TopologyService}
 import versola.central.users.{RegisteredUserResponse, UserController, UserId, UserService}
 import versola.util.http.Observability
-import versola.util.{EnvName, JWT, RsaKeyPair}
+import versola.util.{EnvName, JWT, RsaKeyPair, SecurityService}
 import zio.*
 import zio.http.*
 import zio.json.ast.Json
@@ -126,6 +126,7 @@ object EdgeCallerRefusalSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TopologyService](stub[TopologyService]) ++
                 ZEnvironment[EdgeService](services.edges) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++
                 ZEnvironment[ResourceService](resourceService) ++
+                ZEnvironment[SecurityService](stub[SecurityService]) ++
                 ZEnvironment[CentralConfig](config) ++
                 ZEnvironment[EnvName](EnvName.Test("test")) ++
                 ZEnvironment[AuditReportService](stub[AuditReportService]) ++

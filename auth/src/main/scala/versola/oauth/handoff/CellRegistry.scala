@@ -1,6 +1,6 @@
 package versola.oauth.handoff
 
-import com.nimbusds.jose.jwk.{JWK, JWKSet, RSAKey}
+import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, JWKSet, RSAKey}
 import versola.util.{CacheSource, CoreConfig, JWT, ReloadingCache}
 import zio.json.EncoderOps
 import zio.{Clock, Duration, Ref, Scope, Task, UIO, ZIO, ZLayer, durationInt}
@@ -24,6 +24,14 @@ trait CellRegistry:
   /** The keys a seal from `cell` is verified with; none for a cell this auth does not know, or one with no usable key. */
   def keysOf(cell: String): UIO[Option[JWT.PublicKeys]]
 
+  /** The keys a handoff or registration seal from `cell` is verified with (ES256 keys with a `kid` and nothing else); none for a cell this
+    * auth does not know, or one that lists none usable. */
+  def handoffKeysOf(cell: String): UIO[Option[JWT.PublicKeys]]
+
+  /** The key this cell signs its seals with, and its `kid`; none for an auth that is no cell, or while central has not served one it can
+    * be read from. */
+  def ownHandoffKey: UIO[Option[CellSyncClient.OwnHandoffKey]]
+
   /** The key a seal for `cell` is encrypted to: the first of the keys central lists for it. */
   def encryptionKeyOf(cell: String): UIO[Option[RSAPublicKey]]
 
@@ -42,7 +50,11 @@ trait CellRegistry:
 object CellRegistry:
   val MissRefreshEvery: Duration = 5.seconds
 
-  private case class Entry(info: CellInfo, keys: Option[JWT.PublicKeys], encryption: Option[RSAPublicKey])
+  private case class Entry(info: CellInfo, keys: Option[JWT.PublicKeys], encryption: Option[RSAPublicKey], handoff: Option[JWT.PublicKeys])
+
+  /** What the cache holds: the cells, and this cell's own signing key. The key is in memory only: the stored snapshot is the body of
+    * central's answer, where it is still encrypted to this auth's key. */
+  private case class Known(entries: Map[String, Entry], own: Option[CellSyncClient.OwnHandoffKey])
 
   /** Only a public RSA key with a `kid` is a key of a cell: anything else in the list is left out rather than failing the
     * sync, which would blind this auth to every other cell. A key that is left out is never a key a seal is made for, or
@@ -52,11 +64,16 @@ object CellRegistry:
       Try(JWK.parse(json.toJson)).toOption.collect:
         case key: RSAKey if !key.isPrivate && Option(key.getKeyID).exists(_.nonEmpty) => key
     val usable = info.publicKeys.flatMap(parse(_).toList)
+    // The same rule for a seal's key: public, with a `kid`, and EC on P-256, the only curve ES256 signs on.
+    val handoff = info.handoffKeys.flatMap: json =>
+      Try(JWK.parse(json.toJson)).toOption.collect:
+        case key: ECKey if !key.isPrivate && key.getCurve == Curve.P_256 && Option(key.getKeyID).exists(_.nonEmpty) => key: JWK
     Entry(
       info = info,
       keys = Option.when(usable.nonEmpty)(JWT.PublicKeys(JWKSet(usable.map(key => key: JWK).asJava))),
       // The first of the list, and not the first that parses: which key to encrypt to is central's word.
       encryption = info.publicKeys.headOption.flatMap(parse).flatMap(key => Try(key.toRSAPublicKey).toOption),
+      handoff = Option.when(handoff.nonEmpty)(JWT.PublicKeys(JWKSet(handoff.asJava))),
     )
 
   val live: ZLayer[Scope & CoreConfig & CellSyncClient, Throwable, CellRegistry] =
@@ -71,12 +88,12 @@ object CellRegistry:
   def make(isCell: Boolean, source: CellSyncClient, config: CoreConfig): ZIO[Scope, Throwable, CellRegistry] =
     if !isCell then ZIO.succeed(Empty)
     else
-      val entries = new CacheSource[Map[String, Entry]]:
-        override def getAll: Task[Map[String, Entry]] =
-          source.getAll.map(_.map(info => info.id -> entryOf(info)).toMap)
+      val entries = new CacheSource[Known]:
+        override def getAll: Task[Known] =
+          source.getAll.map(cells => Known(cells.cells.map(info => info.id -> entryOf(info)).toMap, cells.handoffKey))
       for
-        cache <- ReloadingCache.make[Map[String, Entry]](config.configurationCacheRefreshInterval, fromSnapshot = true)
-          .provideSomeLayer[Scope](ZLayer.succeed[CacheSource[Map[String, Entry]]](entries))
+        cache <- ReloadingCache.make[Known](config.configurationCacheRefreshInterval, fromSnapshot = true)
+          .provideSomeLayer[Scope](ZLayer.succeed[CacheSource[Known]](entries))
         lastMiss <- Ref.make(Instant.EPOCH)
         // A reload that fails keeps what there is: the cells this auth knows stay known.
         reload = entries.getAll.flatMap(cache.set).catchAllCause(cause => ZIO.logWarningCause("could not read the cells from central", cause))
@@ -88,11 +105,13 @@ object CellRegistry:
   private object Empty extends CellRegistry:
     override def keysOf(cell: String): UIO[Option[JWT.PublicKeys]] = ZIO.none
     override def encryptionKeyOf(cell: String): UIO[Option[RSAPublicKey]] = ZIO.none
+    override def handoffKeysOf(cell: String): UIO[Option[JWT.PublicKeys]] = ZIO.none
+    override def ownHandoffKey: UIO[Option[CellSyncClient.OwnHandoffKey]] = ZIO.none
     override def all: UIO[List[CellInfo]] = ZIO.succeed(Nil)
     override def refresh: UIO[Unit] = ZIO.unit
     override def refreshAfterMiss: UIO[Unit] = ZIO.unit
 
-  private class Impl(cache: ReloadingCache[Map[String, Entry]], reload: UIO[Unit], lastMiss: Ref[Instant]) extends CellRegistry:
+  private class Impl(cache: ReloadingCache[Known], reload: UIO[Unit], lastMiss: Ref[Instant]) extends CellRegistry:
     override def refresh: UIO[Unit] = reload
 
     override def refreshAfterMiss: UIO[Unit] =
@@ -101,8 +120,12 @@ object CellRegistry:
           .modify(last => if Duration.fromInterval(last, now).compareTo(MissRefreshEvery) >= 0 then (true, now) else (false, last))
           .flatMap(due => reload.when(due).unit)
 
-    override def keysOf(cell: String): UIO[Option[JWT.PublicKeys]] = cache.get.map(_.get(cell).flatMap(_.keys))
+    override def keysOf(cell: String): UIO[Option[JWT.PublicKeys]] = cache.get.map(_.entries.get(cell).flatMap(_.keys))
 
-    override def encryptionKeyOf(cell: String): UIO[Option[RSAPublicKey]] = cache.get.map(_.get(cell).flatMap(_.encryption))
+    override def encryptionKeyOf(cell: String): UIO[Option[RSAPublicKey]] = cache.get.map(_.entries.get(cell).flatMap(_.encryption))
 
-    override def all: UIO[List[CellInfo]] = cache.get.map(_.values.map(_.info).toList.sortBy(_.id))
+    override def handoffKeysOf(cell: String): UIO[Option[JWT.PublicKeys]] = cache.get.map(_.entries.get(cell).flatMap(_.handoff))
+
+    override def ownHandoffKey: UIO[Option[CellSyncClient.OwnHandoffKey]] = cache.get.map(_.own)
+
+    override def all: UIO[List[CellInfo]] = cache.get.map(_.entries.values.map(_.info).toList.sortBy(_.id))

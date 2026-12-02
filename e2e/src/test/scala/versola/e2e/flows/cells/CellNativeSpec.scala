@@ -176,10 +176,16 @@ object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeF
         // The login typed is cell 2's: cell 1 has the browser repeat the submission there, and cell 2 finishes.
         typed <- front.submitLoginPassword(firstCookie, login, password, card.csrf)
         handedUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${typed.location}")).mapError(RuntimeException(_))
+        // What cell 1 sealed travels in a cookie the browser sends back with the repeated POST.
+        seal <- ZIO.fromOption(
+          typed.response.headers.getAll(Header.SetCookie).collectFirst {
+            case h if h.value.name == "__Secure-SSO_HANDOFF" && h.value.content.nonEmpty => h.value.content
+          },
+        ).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
         finished <- client.batched(
           Request.post(handedUrl, form("login" -> login, "password" -> password, "csrf" -> card.csrf))
             .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-            .addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie")),
+            .addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie; __Secure-SSO_HANDOFF=$seal")),
         )
         back <- ZIO.fromOption(finished.header(Header.Location).map(_.url))
           .orElseFail(RuntimeException(s"cell 2 did not finish the sign-in: ${finished.status}"))
@@ -210,7 +216,7 @@ object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeF
         refreshedHeader <- segment(refreshedTokens.accessToken, 0)
       yield assertTrue(started.request_uri.contains(s"v1.${s.first.id}."), firstCookie.startsWith(s"v1.${s.first.id}."))
         .label(s"the request was pushed to cell 1 and the sign-in started there: ${started.request_uri}") &&
-        assertTrue(typed.response.status == Status.TemporaryRedirect, typed.location.contains(s"handoff=v1.${s.second.id}."))
+        assertTrue(typed.response.status == Status.TemporaryRedirect, typed.location == "/challenge/handoff", seal.startsWith(s"v1.${s.second.id}."))
           .label(s"the submission was handed to cell 2: ${typed.response.status} ${typed.location}") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}.")).label(s"cell 2 issued the code: $code") &&
         assertTrue(header.str("cell").contains(s.second.id), claims.str("sub").contains(userId.toString))

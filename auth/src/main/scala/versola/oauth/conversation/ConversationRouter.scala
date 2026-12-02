@@ -661,7 +661,7 @@ object ConversationRouter:
                   case failure => ZIO.fail(failure)
                 },
                 // Gone whatever the browser does next: the sign-in continues in the other cell or not at all.
-                ticket => conversationRepository.delete(authId, conversation.version).as(ConversationResult.Handoff(CellHandoff.location(ticket))),
+                ticket => conversationRepository.delete(authId, conversation.version).as(ConversationResult.Handoff(ticket)),
               )
             case Right(None) => afterUnknownCredential(authId, conversation, credential, proof)
 

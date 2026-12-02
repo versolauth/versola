@@ -357,7 +357,7 @@ object AuthorizeEndpointService:
       // the first step of a conversation that is gone.
       def hinted(submitted: Task[(ConversationResult.Render, ConversationRecord)]): Task[AuthorizeResponse] =
         submitted.map:
-          case (ConversationResult.Handoff(location), _) => AuthorizeResponse.HandedOff(location)
+          case (ConversationResult.Handoff(seal), _) => AuthorizeResponse.HandedOff(seal)
           case _ => response
       def submit(authId: AuthId, submission: EmailSubmission | PhoneSubmission) =
         if handed then conversationRouter.submitHanded(authId, submission, None, uiLocales.flatMap(_.headOption), None)

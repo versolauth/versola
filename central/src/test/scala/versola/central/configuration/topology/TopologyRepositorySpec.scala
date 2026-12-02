@@ -2,9 +2,11 @@ package versola.central.configuration.topology
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.{EdgeGroup, EdgeId, EdgeRecord, EdgeRepository}
-import versola.util.DatabaseSpecBase
+import versola.util.{DatabaseSpecBase, Secret}
 import zio.json.ast.Json
 import zio.test.*
+
+import java.time.Instant
 
 trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env]:
   self: ZIOSpec[TransactorZIO] =>
@@ -20,6 +22,23 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
     "n" -> Json.Str(s"modulus-of-$kid"),
     "kid" -> Json.Str(kid),
     "kty" -> Json.Str("RSA"),
+  )
+
+  /** The members in the order Postgres gives a JSONB object back, as above. */
+  private def handoffKey(cell: CellId, keyId: String) = CellHandoffKey(
+    cellId = cell,
+    keyId = keyId,
+    publicKey = Json.Obj(
+      "x" -> Json.Str(s"x-of-$keyId"),
+      "y" -> Json.Str(s"y-of-$keyId"),
+      "alg" -> Json.Str("ES256"),
+      "crv" -> Json.Str("P-256"),
+      "kid" -> Json.Str(keyId),
+      "kty" -> Json.Str("EC"),
+      "use" -> Json.Str("sig"),
+    ),
+    privateKey = Secret(s"encrypted-private-half-of-$keyId".getBytes),
+    createdAt = Instant.parse("2026-12-02T10:00:00Z"),
   )
 
   val cell = CellRecord(
@@ -84,8 +103,8 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createRegion(astana)
-          created <- env.repository.createCell(cell)
-          again <- env.repository.createCell(cell.copy(weight = 1))
+          created <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-1"))
+          again <- env.repository.createCell(cell.copy(weight = 1), handoffKey(cell.id, "key-of-again"))
           stored <- env.repository.getCells
           updated <- env.repository.updateCell(changed)
           afterUpdate <- env.repository.getCells
@@ -106,7 +125,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
         for
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
-          _ <- env.repository.createCell(one)
+          _ <- env.repository.createCell(one, handoffKey(one.id, "key-of-keys"))
           first <- env.repository.getCells
           _ <- env.repository.updateCell(replacing)
           second <- env.repository.getCells
@@ -119,11 +138,60 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           third.filter(_.id == one.id).flatMap(_.publicKeys) == Vector(jwk("new")),
         )
       },
+      test("the handoff key is written with its cell and read back as it was; a second creation of the cell keeps the first key") {
+        val first = handoffKey(cell.id, "key-of-first")
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          created <- env.repository.createCell(cell, first)
+          again <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-second"))
+          keys <- env.repository.getHandoffKeys
+        yield assertTrue(
+          created,
+          !again,
+          keys.filter(_.cellId == cell.id).map(key => (key.keyId, key.publicKey, key.createdAt)) ==
+            Vector((first.keyId, first.publicKey, first.createdAt)),
+          // the private half is stored as it was given: central encrypts it before, and reads it back as it is
+          keys.filter(_.cellId == cell.id).map(key => new String(key.privateKey)) == Vector("encrypted-private-half-of-key-of-first"),
+        )
+      },
+      test("a cell and its key are written together: a key that cannot be written leaves no cell behind") {
+        val other = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("other-cell-key")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-shared"))
+          // a key id names one key
+          refused <- env.repository.createCell(other, handoffKey(other.id, "key-of-shared")).either
+          cells <- env.repository.getCells
+          keys <- env.repository.getHandoffKeys
+        yield assertTrue(refused.isLeft, !cells.exists(_.id == other.id), !keys.exists(_.cellId == other.id), keys.exists(_.cellId == cell.id))
+      },
+      test("deleting a cell removes its key, and so does retiring it") {
+        val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-deleted"))
+          _ <- env.repository.createCell(second, handoffKey(second.id, "key-of-retired"))
+          before <- env.repository.getHandoffKeys
+          _ <- env.repository.deleteCell(cell.id)
+          afterDelete <- env.repository.getHandoffKeys
+          retired <- env.repository.retireCell(second.id, heir = None, retirement = None, lost = true, now = Instant.parse("2026-12-02T10:00:00Z"))
+          afterRetire <- env.repository.getHandoffKeys
+        yield assertTrue(
+          before.filter(_.cellId.startsWith("topology-spec-")).map(_.keyId).toSet == Set("key-of-deleted", "key-of-retired"),
+          !afterDelete.exists(_.cellId == cell.id),
+          afterDelete.exists(_.cellId == second.id),
+          retired == RetireResult.Retired,
+          !afterRetire.exists(_.cellId.startsWith("topology-spec-")),
+        )
+      },
       test("a cell and a region are deleted once, and a deletion of what is not there says so") {
         for
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
-          _ <- env.repository.createCell(cell)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-1"))
           cellDeleted <- env.repository.deleteCell(cell.id)
           cellAgain <- env.repository.deleteCell(cell.id)
           regionDeleted <- env.repository.deleteRegion(almaty.id)

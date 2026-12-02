@@ -17,6 +17,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
   override def beforeEach(env: TopologyRepositorySpec.Env) =
     ZIO
       .serviceWithZIO[TransactorZIO](_.connect:
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM cells WHERE id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM edges WHERE id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM regions WHERE id LIKE 'topology-spec-%'".update.run()

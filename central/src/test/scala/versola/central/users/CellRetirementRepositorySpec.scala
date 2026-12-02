@@ -1,6 +1,7 @@
 package versola.central.users
 
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.central.TestCentralConfig
 import versola.central.configuration.topology.{
   CellId,
   CellRecord,
@@ -67,7 +68,9 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
     )
 
   protected def cells(env: CellRetirementRepositorySpec.Env, numbers: Int*) =
-    env.topology.createPartition(kz) *> env.topology.createRegion(region) *> ZIO.foreachDiscard(numbers)(n => env.topology.createCell(cell(n)))
+    env.topology.createPartition(kz) *> env.topology.createRegion(region) *> ZIO.foreachDiscard(numbers)(n =>
+      env.topology.createCell(cell(n), TestCentralConfig.handoffKeyOf(cell(n).id)),
+    )
 
   private def moveOf(user: UserId, from: CellId, to: CellId) =
     UserMove(

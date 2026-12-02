@@ -657,7 +657,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     test("answer with the redirect to the home cell when the login_hint belongs to a user of another cell") {
       val env = Env()
       val uuid = UUID.randomUUID()
-      val home = zio.http.URL.decode("/challenge/handoff?handoff=v1.kz-2.sealed").toOption.get
+      val home = "v1.kz-2.sealed"
       for
         _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
         _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))

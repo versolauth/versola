@@ -118,22 +118,84 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       if cell.id == s.second.id then s.whileOnlySecondTakesUsers(codeSubmitted(cell, setup, email))
       else codeSubmitted(cell, setup, email)
 
-  /** What a browser does with a redirect of the issuer: a GET at the address through edge, with the conversation cookie it
-    * holds, when it holds one. */
-  private def visited(location: String, cookie: Option[String]): ZIO[E2EConfig & Client, Throwable, Response] =
+  /** The cookie a cell hands a sign-in over with: set by the first cell, sent back by the browser to the redirect, expired by the home cell. */
+  private val HandoffCookie = "__Secure-SSO_HANDOFF"
+
+  /** What a browser sends to the issuer: the conversation cookie and the handoff cookie it holds, when it holds them. */
+  private def withCookies(request: Request, conversation: Option[String], handoff: Option[String]): Request =
+    val held = conversation.map(value => s"__Host-SSO_CONVERSATION=$value").toList ++ handoff.map(value => s"$HandoffCookie=$value").toList
+    if held.isEmpty then request else request.addHeader(Header.Custom("Cookie", held.mkString("; ")))
+
+  /** A GET at `location` through edge, with the cookies the browser holds. */
+  private def got(location: String, conversation: Option[String], handoff: Option[String]): ZIO[E2EConfig & Client, Throwable, Response] =
     for
       config <- ZIO.service[E2EConfig]
       client <- ZIO.service[Client]
       url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}$location")).mapError(RuntimeException(_))
-      request = Request.get(url)
-      response <- client.batched(cookie.fold(request)(content => request.addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$content"))))
+      response <- client.batched(withCookies(Request.get(url), conversation, handoff))
     yield response
+
+  /** What a browser does with a redirect of the issuer: a GET at the address through edge, with the conversation cookie it
+    * holds, when it holds one, and the handoff cookie the redirecting answer `from` set, when it set one. */
+  /** A `claims` request (OIDC Core §5.5) whose one value is `length` characters: what makes an authorization request large. */
+  private def largeClaims(length: Int): String =
+    s"""{"userinfo":{"email":{"value":"${"a" * length}"}}}"""
+
+  private def visited(from: Response, cookie: Option[String]): ZIO[E2EConfig & Client, Throwable, Response] =
+    got(from.location, cookie, handoffCookieOf(from))
 
   /** The conversation cookie a response sets, when it sets one. */
   private def conversationCookieOf(response: Response): Option[String] =
     response.headers.getAll(Header.SetCookie).collectFirst {
       case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
     }
+
+  /** The handoff cookie a response sets, when it sets one (the one expiring it has no value). */
+  private def handoffCookieOf(response: Response): Option[String] =
+    response.headers.getAll(Header.SetCookie).collectFirst {
+      case h if h.value.name == HandoffCookie && h.value.content.nonEmpty => h.value.content
+    }
+
+  /** The `Set-Cookie` lines of a response as the issuer wrote them. */
+  private def setCookieLines(response: Response): List[String] =
+    response.headers.toList.filter(_.headerName.equalsIgnoreCase("set-cookie")).map(_.renderedValue)
+
+  /** The attributes (lower case) of the line that sets the handoff cookie, and its value. */
+  private def handoffCookieLine(response: Response): Option[(String, List[String])] =
+    setCookieLines(response).find(_.startsWith(s"$HandoffCookie=")).map: line =>
+      val parts = line.split(';').toList.map(_.trim)
+      (parts.head.drop(HandoffCookie.length + 1), parts.tail.map(_.toLowerCase))
+
+  /** The answer drops the handoff cookie: the home cell does so on every answer of the two routes. */
+  private def handoffCookieExpired(response: Response): Boolean =
+    handoffCookieLine(response).exists((value, attributes) => value.isEmpty && attributes.contains("max-age=0"))
+
+  /** The first cell's answer carries the handoff cookie for `home`: a compact JWS behind the routing key, with the attributes it must have. */
+  private def handoffCookieIssued(response: Response, home: CellStand.Cell): TestResult =
+    val line = handoffCookieLine(response)
+    val prefix = s"v1.${home.id}."
+    val attributes = line.map(_._2).getOrElse(Nil)
+    assertTrue(
+      line.exists(_._1.startsWith(prefix)),
+    ).label(s"the handoff cookie's routing key names ${home.id}: ${line.map(_._1.take(prefix.length + 8))}") &&
+    assertTrue(line.exists(_._1.drop(prefix.length).split('.').length == 3)).label("and the value is a compact JWS") &&
+    assertTrue(
+      attributes.contains("path=/challenge"),
+      attributes.contains("httponly"),
+      attributes.contains("secure"),
+      attributes.contains("samesite=lax"),
+      attributes.contains("max-age=60"),
+    ).label(s"with Path=/challenge, HttpOnly, Secure, SameSite=Lax, Max-Age=60: $attributes")
+
+  /** The redirect of an answer is the bare path of `path`: nothing of the address and no seal in the URL. */
+  private def bareLocation(response: Response, path: String): TestResult =
+    val location = response.location
+    assertTrue(location == path || location.startsWith(s"$path?ui_locale=")).label(s"the location is the bare $path: $location") &&
+    assertTrue(
+      !location.contains("handoff="),
+      !location.contains("registration="),
+      !location.contains("v1."),
+    ).label(s"and carries no seal: $location")
 
   /** The address typed at `cell` on a new sign-in: the request, the cookie of its conversation, and the answer to the address. */
   private def typedAt(cell: CellStand.Cell, setup: Flows.Setup, email: String): Task[(AuthorizeResult, String, SubmitResult)] =
@@ -144,8 +206,17 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       typed <- cell.auth.submitEmail(cookie, email, card.csrf)
     yield (authorize, cookie, typed)
 
-  private def handedTo(cell: CellStand.Cell, answer: SubmitResult): Boolean =
-    answer.location.contains(s"/challenge/handoff?handoff=v1.${cell.id}.")
+  /** The answer sends the sign-in to `cell`: the handoff route and the cookie whose routing key names it. */
+  private def handedTo(cell: CellStand.Cell, answer: Response): Boolean =
+    answer.location.startsWith("/challenge/handoff") && handoffCookieOf(answer).exists(_.startsWith(s"v1.${cell.id}."))
+
+  /** The same for a registration handed to `cell`. */
+  private def registrationHandedTo(cell: CellStand.Cell, answer: Response): Boolean =
+    answer.location.startsWith("/challenge/registration") && handoffCookieOf(answer).exists(_.startsWith(s"v1.${cell.id}."))
+
+  /** What an answer shows of where it sends the browser, without the seal: the status, the location, the cell the routing key names. */
+  private def shapeOf(answer: SubmitResult): (Status, String, Option[String]) =
+    (answer.response.status, answer.location, handoffCookieOf(answer.response).map(_.split('.').take(2).mkString(".")))
 
   /** The conversation of `setup` at `cell` up to the code step's answer. An address nobody holds may be sent to another cell
     * than the one it was typed at, which a browser follows (versolauth/versola#1052): the code is then asked, and typed, there; and a
@@ -161,16 +232,16 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       browser <- front
       // Where the code is asked: here, or at the cell the address was sent to.
       (asked, held) <-
-        if typed.location.contains("/challenge/handoff?handoff=") then
-          visited(typed.location, None).flatMap: arrived =>
+        if handoffCookieOf(typed.response).isDefined then
+          visited(typed.response, None).flatMap: arrived =>
             ZIO.fromOption(conversationCookieOf(arrived)).orElseFail(RuntimeException(s"the handoff was not taken: ${arrived.status}"))
               .map(next => (browser.auth, next))
         else ZIO.succeed((cell.auth, cookie))
       otp <- asked.getChallenge(held).assertStep(ConversationStep.Otp)
       submitted <- asked.submitOtp(held, fixedOtp, otp.csrf)
       finished <-
-        if submitted.location.contains("/challenge/registration?registration=") then
-          visited(submitted.location, Some(held)).map(SubmitResult(_))
+        if submitted.location.startsWith("/challenge/registration") then
+          visited(submitted.response, Some(held)).map(SubmitResult(_))
         else ZIO.succeed(submitted)
     yield (authorize, finished)
 
@@ -250,15 +321,25 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     yield tokens
 
   /** What a browser does with the `307` a cell answers a submission with: the same POST, with the same form, at the
-    * address it names, through edge; `cookie` is the conversation cookie the browser holds, when it holds one. */
+    * address it names, through edge, with the handoff cookie that answer set; `cookie` is the conversation cookie the
+    * browser holds, when it holds one. */
   private def repeated(sentOn: SubmitResult, form: Map[String, String], cookie: Option[String]): ZIO[E2EConfig & Client, Throwable, SubmitResult] =
+    posted(sentOn.location, form, cookie, handoffCookieOf(sentOn.response))
+
+  /** A POST of `form` at `location` through edge, with the cookies the browser holds. */
+  private def posted(
+      location: String,
+      form: Map[String, String],
+      cookie: Option[String],
+      handoff: Option[String],
+  ): ZIO[E2EConfig & Client, Throwable, SubmitResult] =
     for
       config <- ZIO.service[E2EConfig]
       client <- ZIO.service[Client]
-      url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${sentOn.location}")).mapError(RuntimeException(_))
+      url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}$location")).mapError(RuntimeException(_))
       body = form.map((name, value) => s"${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}").mkString("&")
       request = Request.post(url, Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-      response <- client.batched(cookie.fold(request)(content => request.addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$content"))))
+      response <- client.batched(withCookies(request, cookie, handoff))
     yield SubmitResult(response)
 
   /** The first page of a sign-in with the login client through edge: placed in cell 1, on the credential card. */
@@ -339,7 +420,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     URL.decode(answer.location).toOption.flatMap(_.queryParams.getAll("error").headOption)
 
   private def sentTo(cell: CellStand.Cell, result: SubmitResult): Boolean =
-    result.response.status == Status.TemporaryRedirect && result.location.contains(s"/challenge/handoff?handoff=v1.${cell.id}.")
+    result.response.status == Status.TemporaryRedirect && handedTo(cell, result.response)
 
   /** Asks central to move the user to `cell` and waits, within a bound, until the move is done: central does it in the
     * background, a phase at a time, and the user's record names the cell and the move. */
@@ -454,7 +535,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         // Signing in again at cell 2 is the same user: the claim answered the same id.
         again <- register(s.second, setup, email)
         subAgain <- subject(again.tokens.accessToken)
-      yield assertTrue(atOther.location.contains(s"/challenge/handoff?handoff=v1.${s.second.id}."))
+      yield assertTrue(handedTo(s.second, atOther.response))
         .label(s"cell 1 does not go on with the sign-in but hands it to cell 2: ${atOther.response.status} ${atOther.location}") &&
         assertTrue(
           found.flatMap(_.str("id")) == Chunk.fromIterable(sub),
@@ -691,8 +772,6 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     test("a user of cell 2 whose sign-in was placed in cell 1 is handed to cell 2 once the address is typed, and finishes there") {
       for
         s <- stand
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
         front <- front
         setup <- s.nextRegistration
         email = setup.email.get
@@ -706,9 +785,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         // The address typed is not cell 1's: it asks the directory and sends the browser on with the sign-in sealed.
         typed <- front.auth.submitEmail(firstCookie, email, credential.csrf)
         handoff = typed.location
-        handoffUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}$handoff")).mapError(RuntimeException(_))
-        // The browser follows it, still holding cell 1's cookie: edge goes by the cell the handoff names.
-        taken <- client.batched(Request.get(handoffUrl).addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie")))
+        // The browser follows it with the handoff cookie, still holding cell 1's cookie: edge goes by the cell the handoff cookie names.
+        taken <- visited(typed.response, Some(firstCookie))
         secondCookie <- ZIO.fromOption(
           taken.headers.getAll(Header.SetCookie).collectFirst {
             case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
@@ -726,18 +804,104 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         ).success
         subAgain <- subject(tokens.accessToken)
       yield assertTrue(firstCookie.startsWith(s"v1.${s.first.id}.")).label(s"the sign-in was placed in cell 1: $firstCookie") &&
-        assertTrue(typed.response.status == Status.SeeOther, handoff.contains(s"/challenge/handoff?handoff=v1.${s.second.id}."))
+        assertTrue(typed.response.status == Status.SeeOther, handedTo(s.second, typed.response))
           .label(s"cell 1 hands the sign-in to cell 2: ${typed.response.status} $handoff") &&
-        assertTrue(!handoff.contains(email.takeWhile(_ != '@'))).label("the address is not readable in the handoff") &&
+        bareLocation(typed.response, "/challenge/handoff") &&
+        handoffCookieIssued(typed.response, s.second) &&
+        assertTrue(!handoff.contains(email.takeWhile(_ != '@'))).label("the address is not in the URL of the handoff") &&
+        assertTrue(handoffCookieExpired(taken)).label(s"cell 2 expires the handoff cookie on its answer: ${setCookieLines(taken).map(_.take(60))}") &&
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
           .label(s"the sign-in continues and finishes in cell 2: $secondCookie $code") &&
         assertTrue(subAgain == sub).label("as the user cell 2 holds, with the PKCE of the request that was placed in cell 1")
     },
+    test("a seal is taken once, a refresh after it goes back to the conversation, and the old shape in the URL is dead") {
+      for
+        s <- stand
+        front <- front
+        setup <- s.nextRegistration
+        email = setup.email.get
+        _ <- register(s.second, setup, email)
+        (_, firstCookie, typed) <- typedAt(front, setup, email)
+        seal <-
+          ZIO.fromOption(handoffCookieOf(typed.response)).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
+        taken <- visited(typed.response, Some(firstCookie))
+        secondCookie <- ZIO.fromOption(conversationCookieOf(taken)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${taken.status}"))
+        // The same seal a second time, from a browser that holds nothing else: it was spent.
+        replayed <- got(typed.location, None, Some(seal))
+        // A refresh of the page after the handoff was taken: the browser holds the conversation of cell 2 and no handoff cookie.
+        refreshed <- got(typed.location, Some(secondCookie), None)
+        refreshedRegistration <- got("/challenge/registration", Some(secondCookie), None)
+        // The seal of a sign-in that was not taken, in the places the old shape carried it.
+        (_, _, unspent) <- typedAt(front, setup, email)
+        fresh <- ZIO.fromOption(handoffCookieOf(unspent.response)).orElseFail(RuntimeException("cell 1 set no handoff cookie"))
+        queryOnly <- got(s"/challenge/handoff?handoff=$fresh", None, None)
+        queryWithConversation <- got(s"/challenge/handoff?handoff=$fresh", Some(secondCookie), None)
+        registrationQueryOnly <- got(s"/challenge/registration?registration=$fresh", None, None)
+        registrationQueryWithConversation <- got(s"/challenge/registration?registration=$fresh", Some(secondCookie), None)
+      yield assertTrue(handoffCookieExpired(taken)).label("the home cell expires the handoff cookie on the answer that takes it") &&
+        assertTrue(replayed.status == Status.BadRequest).label(s"a seal presented twice is refused: ${replayed.status}") &&
+        assertTrue(handoffCookieExpired(replayed)).label("and the refusal expires the cookie too") &&
+        assertTrue(refreshed.status == Status.SeeOther, refreshed.location == "/challenge")
+          .label(s"a refresh of the handoff page lands on the conversation: ${refreshed.status} ${refreshed.location}") &&
+        assertTrue(refreshedRegistration.status == Status.SeeOther, refreshedRegistration.location == "/challenge")
+          .label(s"the same for the registration page: ${refreshedRegistration.status} ${refreshedRegistration.location}") &&
+        assertTrue(queryOnly.status == Status.BadRequest).label(s"a seal in the query with no cookie is not taken: ${queryOnly.status}") &&
+        assertTrue(
+          queryWithConversation.status == Status.SeeOther,
+          queryWithConversation.location == "/challenge",
+          conversationCookieOf(queryWithConversation).isEmpty,
+        ).label(
+          s"with a conversation cookie only it is the fallback and starts nothing: ${queryWithConversation.status} ${queryWithConversation.location}",
+        ) &&
+        assertTrue(registrationQueryOnly.status == Status.BadRequest).label(s"the registration query is dead too: ${registrationQueryOnly.status}") &&
+        assertTrue(
+          registrationQueryWithConversation.status == Status.SeeOther,
+          registrationQueryWithConversation.location == "/challenge",
+          conversationCookieOf(registrationQueryWithConversation).isEmpty,
+        ).label(s"and the fallback starts nothing: ${registrationQueryWithConversation.status} ${registrationQueryWithConversation.location}")
+    },
+    test("a handoff with a large authorization request goes through edge and finishes, and one over the cap is not handed over") {
+      for
+        s <- stand
+        front <- front
+        setup <- s.nextRegistration
+        email = setup.email.get
+        _ <- register(s.second, setup, email)
+        // A `claims` request of about 1500 characters (`state` is held to 128): the handoff used to carry it in the URL, where a seal
+        // of that size was refused with 414.
+        authorize <- front.auth.authorize(
+          clientId = Some(setup.clientId),
+          redirectUri = Some(setup.redirectUri),
+          claims = Some(largeClaims(1500)),
+        ).assertChallengeRedirect
+        firstCookie = authorize.conversationCookie.get
+        card <- front.auth.getChallenge(firstCookie).assertStep(ConversationStep.Credential)
+        typed <- front.auth.submitEmail(firstCookie, email, card.csrf)
+        taken <- visited(typed.response, Some(firstCookie))
+        secondCookie <- ZIO.fromOption(conversationCookieOf(taken)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${taken.status}"))
+        otp <- front.auth.getChallenge(secondCookie).assertStep(ConversationStep.Otp)
+        code <- front.auth.submitOtp(secondCookie, fixedOtp, otp.csrf).flatMap(_.assertRedirect)
+        // Over the cap of a cookie (3400 characters of value): nothing is sent and the conversation stays.
+        large <- front.auth.authorize(
+          clientId = Some(setup.clientId),
+          redirectUri = Some(setup.redirectUri),
+          claims = Some(largeClaims(3000)),
+        ).assertChallengeRedirect
+        largeCookie = large.conversationCookie.get
+        largeCard <- front.auth.getChallenge(largeCookie).assertStep(ConversationStep.Credential)
+        refused <- front.auth.submitEmail(largeCookie, email, largeCard.csrf)
+        kept <- front.auth.getChallenge(largeCookie).assertStep(ConversationStep.Credential)
+      yield assertTrue(handedTo(s.second, typed.response), typed.response.status == Status.SeeOther)
+        .label(s"a request with claims of 1500 characters is handed to cell 2: ${typed.response.status} ${typed.location}") &&
+        bareLocation(typed.response, "/challenge/handoff") &&
+        assertTrue(code.startsWith(s"v1.${s.second.id}.")).label(s"and the sign-in finishes in cell 2: $code") &&
+        assertTrue(handoffCookieOf(refused.response).isEmpty, !refused.location.contains("/challenge/handoff"))
+          .label(s"claims of 3000 characters are not handed over: ${refused.response.status} ${refused.location}") &&
+        assertTrue(kept.csrf.nonEmpty).label("and the conversation of the first cell is still there to be used")
+    },
     test("a handed-over sign-in lands on the first factor of the client's flow: a password, where the flow asks for one first") {
       for
         s <- stand
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
         auth <- ZIO.service[OAuthClient]
         front <- front
         setup <- s.nextRegistration
@@ -754,8 +918,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         firstCookie = authorize.conversationCookie.get
         credential <- front.auth.getChallenge(firstCookie).assertStep(ConversationStep.Credential)
         typed <- front.auth.submitEmail(firstCookie, email, credential.csrf)
-        handoffUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${typed.location}")).mapError(RuntimeException(_))
-        taken <- client.batched(Request.get(handoffUrl).addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie")))
+        taken <- visited(typed.response, Some(firstCookie))
         secondCookie <- ZIO.fromOption(
           taken.headers.getAll(Header.SetCookie).collectFirst {
             case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
@@ -772,7 +935,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           redirectUri = Some(pw.redirectUri),
         ).success
         subAgain <- subject(tokens.accessToken)
-      yield assertTrue(firstCookie.startsWith(s"v1.${s.first.id}."), typed.location.contains(s"handoff=v1.${s.second.id}."))
+      yield assertTrue(firstCookie.startsWith(s"v1.${s.first.id}."), handedTo(s.second, typed.response))
         .label(s"placed in cell 1 and handed to cell 2: ${typed.location}") &&
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
           .label("the password was asked and checked in cell 2") &&
@@ -781,8 +944,6 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     test("a request with a login_hint of a user of cell 2, placed in cell 1, is answered with the redirect to cell 2 and goes on there") {
       for
         s <- stand
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
         front <- front
         setup <- s.nextRegistration
         email = setup.email.get
@@ -790,8 +951,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         sub <- subject(registered.tokens.accessToken)
         // No address is typed: the client names it. The request is placed in cell 1, which does not hold it.
         hinted <- front.auth.authorizeRaw(clientId = setup.clientId, redirectUri = setup.redirectUri, loginHint = Some(email))
-        handoffUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${hinted.location}")).mapError(RuntimeException(_))
-        taken <- client.batched(Request.get(handoffUrl))
+        taken <- visited(hinted.response, None)
         secondCookie <- ZIO.fromOption(
           taken.headers.getAll(Header.SetCookie).collectFirst {
             case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
@@ -807,8 +967,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           redirectUri = Some(setup.redirectUri),
         ).success
         subAgain <- subject(tokens.accessToken)
-      yield assertTrue(hinted.response.status == Status.SeeOther, hinted.location.contains(s"/challenge/handoff?handoff=v1.${s.second.id}."))
+      yield assertTrue(hinted.response.status == Status.SeeOther, handedTo(s.second, hinted.response))
         .label(s"cell 1 answers the request itself with the redirect to cell 2: ${hinted.response.status} ${hinted.location}") &&
+        bareLocation(hinted.response, "/challenge/handoff") &&
+        handoffCookieIssued(hinted.response, s.second) &&
+        assertTrue(handoffCookieExpired(taken)).label("cell 2 expires the handoff cookie on its answer") &&
         assertTrue(hinted.conversationCookie.isEmpty).label("and sets no cookie of a conversation that is over") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), subAgain == sub).label("the sign-in goes on and finishes in cell 2")
     },
@@ -817,8 +980,6 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     test("an address nobody holds is sent to the cell central names for it from either cell, and registers there; held or not looks the same") {
       for
         s <- stand
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
         front <- front
         setup <- s.nextRegistration
         emails <- ZIO.foreach(List.range(0, 12))(_ => CentralApi.email("placed"))
@@ -831,7 +992,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             typed <- cell.auth.submitEmail(cookie, email, card.csrf)
           yield (authorize, typed)
         cellFor = (asked: CellStand.Cell, other: CellStand.Cell, typed: SubmitResult) =>
-          if typed.location.contains(s"/challenge/handoff?handoff=v1.${other.id}.") then other.id else asked.id
+          if handedTo(other, typed.response) then other.id else asked.id
         result <- s.whileSecondTakesUsers:
           for
             // Every address, asked at both cells, before anybody holds it.
@@ -850,8 +1011,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             (email, _, _, _, _) <- ZIO.fromOption(placed.find(_._2 == s.second.id))
               .orElseFail(RuntimeException(s"none of ${emails.size} addresses was placed in cell 2: $placed"))
             (authorize, typed) <- typedAt(s.first, email)
-            handoffUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${typed.location}")).mapError(RuntimeException(_))
-            taken <- client.batched(Request.get(handoffUrl))
+            taken <- visited(typed.response, None)
             secondCookie <- ZIO.fromOption(
               taken.headers.getAll(Header.SetCookie).collectFirst {
                 case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
@@ -871,11 +1031,6 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             (_, again) <- typedAt(s.first, email)
           yield (placed, typed, code, registeredIn, again)
         (placed, typed, code, registeredIn, again) = result
-        shape = (answer: SubmitResult) =>
-          (
-            answer.response.status,
-            answer.location.takeWhile(_ != '=') + "=" + answer.location.dropWhile(_ != '=').drop(1).split('.').take(2).mkString("."),
-          )
       yield assertTrue(placed.forall((_, first, second, _, _) => first == second))
         .label(s"both cells name the same cell for an address: ${placed.map(p => (p._2, p._3))}") &&
         assertTrue(placed.map(_._2).toSet == Set(s.first.id, s.second.id)).label("and over a dozen addresses both cells are named") &&
@@ -883,8 +1038,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           .label("each answer is the same 303, whichever it is") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), registeredIn.contains(s.second.id))
           .label(s"the registration was made in the cell central named: $code") &&
-        assertTrue(shape(again) == shape(typed))
-          .label(s"held or not, cell 1 answers alike: ${shape(typed)} then ${shape(again)}")
+        assertTrue(shapeOf(again) == shapeOf(typed))
+          .label(s"held or not, cell 1 answers alike: ${shapeOf(typed)} then ${shapeOf(again)}")
     },
     // versolauth/versola#1052: a cell that does not take users is sent a held address and an unheld one alike, and a registration
     // that is verified there is made in a cell that does.
@@ -902,7 +1057,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           for
             // (a) the held address, typed in the open cell: sent to cell 2, which holds the user, and shown the code step.
             (_, _, heldTyped) <- typedAt(s.first, heldSetup, heldEmail)
-            heldArrived <- visited(heldTyped.location, None)
+            heldArrived <- visited(heldTyped.response, None)
             heldCookie <- ZIO.fromOption(
               conversationCookieOf(heldArrived),
             ).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${heldArrived.status}"))
@@ -913,17 +1068,17 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
                 for
                   email <- CentralApi.email("closed")
                   (authorize, _, typed) <- typedAt(s.first, setup, email)
-                yield (tries + 1, Option.when(handedTo(s.second, typed))((email, authorize, typed)))
+                yield (tries + 1, Option.when(handedTo(s.second, typed.response))((email, authorize, typed)))
             (tries, chosen) = found
             (email, authorize, typed) <- ZIO.fromOption(chosen)
               .orElseFail(RuntimeException(s"none of $tries unheld addresses was sent to the closed cell"))
-            arrived <- visited(typed.location, None)
+            arrived <- visited(typed.response, None)
             cookie <-
               ZIO.fromOption(conversationCookieOf(arrived)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${arrived.status}"))
             step <- front.auth.getChallenge(cookie).assertStep(ConversationStep.Otp)
             // The code is typed in the closed cell, which refuses to register and hands the verified registration to the open one.
             typedCode <- front.auth.submitOtp(cookie, fixedOtp, step.csrf)
-            registration <- visited(typedCode.location, Some(cookie))
+            registration <- visited(typedCode.response, Some(cookie))
             code <- SubmitResult(registration).assertRedirect
             tokens <- s.first.auth.token(
               code,
@@ -941,25 +1096,22 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             againStep <- s.first.auth.getChallenge(againCookie).assertStep(ConversationStep.Otp)
           yield (tries, heldTyped, heldStep, typed, step, typedCode, code, issuedBy, sub, inDirectory, atClosed, atOpen, againStep)
         (tries, heldTyped, heldStep, typed, step, typedCode, code, issuedBy, sub, inDirectory, atClosed, atOpen, againStep) = result
-        shape = (answer: SubmitResult) =>
-          (
-            answer.response.status,
-            answer.location.takeWhile(_ != '=') + "=" + answer.location.dropWhile(_ != '=').drop(1).split('.').take(2).mkString("."),
-          )
-      yield assertTrue(handedTo(s.second, heldTyped), handedTo(s.second, typed))
+      yield assertTrue(handedTo(s.second, heldTyped.response), handedTo(s.second, typed.response))
         .label(s"a held address and an unheld one are both sent to the closed cell (after $tries tries): ${heldTyped.location} ${typed.location}") &&
-        assertTrue(shape(heldTyped) == shape(typed))
-          .label(s"and the answer to either has the same shape: ${shape(heldTyped)} and ${shape(typed)}") &&
+        assertTrue(shapeOf(heldTyped) == shapeOf(typed))
+          .label(s"and the answer to either has the same shape: ${shapeOf(heldTyped)} and ${shapeOf(typed)}") &&
         assertTrue(heldStep.getClass == step.getClass).label("both are shown the code step") &&
-        assertTrue(typedCode.location.contains(s"/challenge/registration?registration=v1.${s.first.id}."))
+        assertTrue(registrationHandedTo(s.first, typedCode.response), typedCode.response.status == Status.SeeOther)
           .label(s"the code verified in the closed cell is handed to the open one: ${typedCode.response.status} ${typedCode.location}") &&
+        bareLocation(typedCode.response, "/challenge/registration") &&
+        handoffCookieIssued(typedCode.response, s.first) &&
         assertTrue(code.startsWith(s"v1.${s.first.id}."), issuedBy.contains(s.first.id))
           .label(s"the tokens are issued in the open cell: $code $issuedBy") &&
         assertTrue(inDirectory.flatMap(_.str("cell")) == Chunk(s.first.id), inDirectory.flatMap(_.str("id")) == Chunk.fromIterable(sub))
           .label(s"the directory says the user is the open cell's: $inDirectory") &&
         assertTrue(handedTo(
           s.first,
-          atClosed,
+          atClosed.response,
         )).label(s"a second sign-in with the address goes from the closed cell straight to the open one: ${atClosed.location}") &&
         assertTrue(!atOpen.location.contains("/challenge/handoff"), againStep.csrf.nonEmpty)
           .label(s"and in the open cell it stays and asks for the code: ${atOpen.location}")
@@ -989,6 +1141,12 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         again <- repeated(typed, form, Some(firstCookie))
       yield assertTrue(firstCookie.startsWith(s"v1.${s.first.id}.")).label(s"the sign-in was placed in cell 1: $firstCookie") &&
         assertTrue(sentTo(s.second, typed)).label(s"cell 1 has the browser repeat the POST at cell 2: ${typed.response.status} ${typed.location}") &&
+        bareLocation(typed.response, "/challenge/handoff") &&
+        handoffCookieIssued(typed.response, s.second) &&
+        assertTrue(
+          !setCookieLines(typed.response).exists(_.startsWith("__Host-SSO_CONVERSATION=")),
+        ).label("the conversation cookie of cell 1 is left alone: the seal is bound to it") &&
+        assertTrue(handoffCookieExpired(finished.response)).label("cell 2 expires the handoff cookie on its answer") &&
         assertTrue(!typed.location.contains(user.login), !typed.location.contains(user.password))
           .label("neither the login nor the password is in the address") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), subAgain == user.sub)
@@ -998,27 +1156,30 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     test("a submission handed over is refused without the cookie of the browser it was made in, and that does not spend it") {
       for
         s <- stand
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
         front <- front
         user <- loginUserOfSecond(s)
         (_, firstCookie, card) <- placed(front, s.loginClient)
         form = Map("login" -> user.login, "password" -> user.password, "csrf" -> card.csrf)
         typed <- front.auth.submitLoginPassword(firstCookie, user.login, user.password, card.csrf)
-        // Posted from somewhere that holds no conversation, and from a browser that holds another one.
+        // Posted with the handoff cookie from somewhere that holds no conversation, and from a browser that holds another one.
         bare <- repeated(typed, form, None)
         (_, otherCookie, _) <- placed(front, s.loginClient)
         other <- repeated(typed, form, Some(otherCookie))
-        // Followed as a link: there is no submission to check.
-        url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${typed.location}")).mapError(RuntimeException(_))
-        followed <- client.batched(Request.get(url).addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie")))
+        // Posted with no handoff cookie at all, with and without a conversation cookie.
+        unsealed <- posted(typed.location, form, Some(firstCookie), None)
+        nothing <- posted(typed.location, form, None, None)
+        // Followed as a link, without the handoff cookie: there is no submission to check, and the browser's own conversation goes on.
+        followed <- got(typed.location, Some(firstCookie), None)
         // The browser it was made in is still served.
         finished <- repeated(typed, form, Some(firstCookie))
         code <- finished.assertRedirect
       yield assertTrue(sentTo(s.second, typed)).label(s"handed to cell 2: ${typed.response.status} ${typed.location}") &&
         assertTrue(bare.response.status == Status.BadRequest).label(s"no cookie: ${bare.response.status}") &&
         assertTrue(other.response.status == Status.BadRequest).label(s"another conversation's cookie: ${other.response.status}") &&
-        assertTrue(followed.status == Status.BadRequest).label(s"a GET of it: ${followed.status}") &&
+        assertTrue(unsealed.response.status == Status.BadRequest).label(s"no handoff cookie: ${unsealed.response.status}") &&
+        assertTrue(nothing.response.status == Status.BadRequest).label(s"no cookie at all: ${nothing.response.status}") &&
+        assertTrue(followed.status == Status.SeeOther, followed.location == "/challenge")
+          .label(s"a GET of it with the conversation cookie only goes back to the conversation: ${followed.status} ${followed.location}") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}.")).label("and the refusals did not spend the seal")
     },
     test("a wrong password for a login of cell 2 and a login nobody holds end the same way: the credential card, no sign-in") {
@@ -1076,6 +1237,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s.second,
         submitted,
       )).label(s"cell 1 hands the assertion to cell 2: ${submitted.response.status} ${submitted.location}") &&
+        bareLocation(submitted.response, "/challenge/handoff") &&
+        handoffCookieIssued(submitted.response, s.second) &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), subAgain == user.sub).label(s"cell 2 signed its user in: $code") &&
         assertTrue(again.response.status == Status.BadRequest).label(s"the assertion is not good twice: ${again.response.status}")
     },

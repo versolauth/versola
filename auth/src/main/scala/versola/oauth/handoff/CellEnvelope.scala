@@ -15,15 +15,16 @@ import java.util.concurrent.atomic.AtomicInteger
   * The cell that seals signs a JWS with its own key (RS256) and encrypts it to the key of the cell it is for
   * ([[SecurityService.encryptRsaHybrid]]); the cell that opens decrypts it with its own private key, finds the sealing cell's
   * keys by the issuer the JWS names, and verifies. No key is shared between cells, so a cell cannot make an envelope in
-  * another's name or open one meant for another. The two things that use it, a sign-in handed to another cell
-  * ([[CellHandoff]]) and a user moved to another cell ([[versola.user.move.UserMoves]]), put their own content in it.
+  * another's name or open one meant for another. The two things that use it, a user moved to another cell
+  * ([[versola.user.move.UserMoves]]) and the tombstones of a retired cell ([[versola.user.move.Tombstones]]), put their own
+  * content in it. A sign-in handed to another cell travels differently: it is signed, not encrypted, and is in a cookie
+  * ([[CellHandoff]]).
   *
   * What an envelope is for is inside it ([[Purpose]]), signed with the rest, and checked by whoever opens it: an envelope
-  * made to carry a sign-in is refused where a user is expected, and the other way round, whoever made it.
+  * made to carry a moved user is refused where tombstones are expected, and the other way round, whoever made it.
   *
   * An envelope has no browser binding and no id of its own that is taken once: what makes it safe to act on is up to what it
-  * is for. A handoff adds both ([[CellHandoff.Submission]]); an exported user is acted on only on the word of central, whose
-  * token authorises the call that carries it.
+  * is for. A moved user is acted on only on the word of central, whose token authorises the call that carries it.
   */
 trait CellEnvelope:
   /** `bytes` for `to`, for the use `purpose` names ([[CellEnvelope.Purpose]]): the routing key of `to` in front of the
@@ -43,20 +44,13 @@ trait CellEnvelope:
 object CellEnvelope:
   /** What an envelope is for. Closed: a purpose that is not here is never sealed. */
   object Purpose:
-    val Handoff = "handoff"
     val UserMove = "user-move"
-
-    /** A registration a cell that does not take users hands, verified, to the cell that does ([[CellHandoff.RegistrationPayload]]). */
-    val Registration = "registration"
 
     /** The tombstones a cell that is being retired hands to its heir ([[versola.user.move.Tombstones]]). */
     val Tombstones = "tombstones"
 
-    /** How long an envelope of this purpose may be opened. A handoff is the browser's next request; a moved user is carried
-      * by central across its retries of a step, so it lives longer. */
+    /** How long an envelope of this purpose may be opened: a moved user is carried by central across its retries of a step. */
     def lifetimeOf(purpose: String): Option[Duration] = purpose match
-      case Handoff => Some(1.minute)
-      case Registration => Some(1.minute)
       case UserMove => Some(10.minutes)
       case Tombstones => Some(10.minutes)
       case _ => None
@@ -82,11 +76,10 @@ object CellEnvelope:
 
   /** What a deployment sets (`cell-envelope` of the config).
     *
-    * @param maxConcurrentOpenings envelopes decrypted at once. `/challenge/handoff` and `/challenge/registration` take an envelope from
-    *                              anybody, and the first thing done with it is an RSA private-key operation, so what is not admitted is
-    *                              answered at once and not queued, as a queue in front of a CPU-bound step is where a flood turns into
-    *                              latency for everyone (compare `Argon2Config`, which queues because its callers are authenticated).
-    *                              One RSA decryption takes about a millisecond, so the default leaves a good deal of room for real handoffs.
+    * @param maxConcurrentOpenings envelopes decrypted at once. The first thing done with an envelope is an RSA private-key operation,
+    *                              so what is not admitted is answered at once and not queued, as a queue in front of a CPU-bound step
+    *                              is where a flood turns into latency for everyone (compare `Argon2Config`, which queues because its
+    *                              callers are authenticated). One RSA decryption takes about a millisecond.
     */
   case class Settings(maxConcurrentOpenings: Int = 8)
 

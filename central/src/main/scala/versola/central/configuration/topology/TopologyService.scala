@@ -16,7 +16,7 @@ import versola.central.users.{
   UserMoveRepository,
   UserRepository,
 }
-import versola.util.SecureRandom
+import versola.util.{Secret, SecureRandom, SecurityService}
 import zio.http.{Scheme, URL}
 import zio.json.ast.Json
 import zio.{Clock, IO, Ref, Task, URLayer, ZIO, ZLayer, durationInt}
@@ -26,6 +26,7 @@ import java.nio.charset.StandardCharsets
 import java.security.cert.{CertificateFactory, X509Certificate}
 import java.time.Instant
 import java.util.UUID
+import javax.crypto.spec.SecretKeySpec
 import scala.util.Try
 
 /** Why a change to the topology was refused. */
@@ -170,7 +171,7 @@ trait TopologyService:
 object TopologyService:
   val live: URLayer[
     TopologyRepository & EdgeService & UserRepository & CentralConfig & UserMoveRepository & AuthClient & CellFingerprints &
-      CellRetirementRepository & SecureRandom,
+      CellRetirementRepository & SecureRandom & SecurityService,
     TopologyService,
   ] =
     ZLayer.fromZIO:
@@ -185,7 +186,8 @@ object TopologyService:
           fingerprints <- ZIO.service[CellFingerprints]
           retirements <- ZIO.service[CellRetirementRepository]
           secureRandom <- ZIO.service[SecureRandom]
-        yield Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, secureRandom, memo)
+          security <- ZIO.service[SecurityService]
+        yield Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, secureRandom, security, memo)
 
   /** How many cells' statuses are worked out at once: each is a count, a read of the departures and a call to the cell. */
   val StatusParallelism = 4
@@ -198,6 +200,9 @@ object TopologyService:
 
   /** How long a cell is given to report its departures before the topology answer goes without them. */
   val SummaryTimeout = 3.seconds
+
+  /** The length, in hex characters, of the id of a cell's handoff key: 128 bits. */
+  val HandoffKeyIdLength = 32
 
   /** How many keys a cell is registered with: the one it signs with, and a second while the first is being replaced. */
   val MaxCellKeys = 2
@@ -300,6 +305,7 @@ object TopologyService:
       fingerprints: CellFingerprints,
       retirements: CellRetirementRepository,
       secureRandom: SecureRandom,
+      security: SecurityService,
       memo: Ref[Map[CellId, HeldMemo]],
   ) extends TopologyService:
     override def get: Task[Topology] =
@@ -348,9 +354,27 @@ object TopologyService:
         _ <- ZIO.fail(TopologyError.Conflict(s"cell id '${record.id}' belongs to a cell that was deleted, or answers for one, and is not used again"))
           .when(retired.exists(row => row.cellId == record.id || row.heir == record.id))
         _ <- checkKeys(record)
-        created <- repository.createCell(record)
+        handoffKey <- newHandoffKey(record.id)
+        created <- repository.createCell(record, handoffKey)
         _ <- ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists")).unless(created)
       yield ()
+
+    /** The pair a cell seals a hand-over with (versolauth/versola#557): made here, written with the cell in one transaction, so that a cell
+      * never exists without a key. The id is random and has nothing of the cell in it; the private half is encrypted under
+      * `client-secrets-secret` before it goes anywhere, as the private signing keys of the tenants are. */
+    private def newHandoffKey(cell: CellId): Task[CellHandoffKey] =
+      for
+        pair <- security.generateEcKeyPair
+        keyId <- secureRandom.nextHex(TopologyService.HandoffKeyIdLength)
+        now <- Clock.instant
+        encrypted <- security.encryptAes256(pair.privateKey.getEncoded, SecretKeySpec(config.clientSecretsSecret, "AES"))
+      yield CellHandoffKey(
+        cellId = cell,
+        keyId = keyId,
+        publicKey = pair.copy(keyId = keyId).toPublicJwk,
+        privateKey = Secret(encrypted),
+        createdAt = now,
+      )
 
     override def updateCell(record: CellRecord): IO[Throwable | TopologyError, Unit] =
       for

@@ -1,13 +1,14 @@
 package versola.central.configuration.topology
 
+import com.nimbusds.jose.jwk.ECKey
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.configuration.resources.ResourceService
 import versola.central.users.{AuthClient, CellRetirement, RetiredCell, RetirementState}
 import versola.central.{TestAdminAuth, TestCentralConfig}
-import versola.util.JWT
 import versola.util.http.Observability
+import versola.util.{Base64, JWT, Secret, SecureRandom, SecurityService}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -16,6 +17,8 @@ import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
 
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.{KeyFactory, Signature}
 import java.time.Instant
 import java.util.UUID
 
@@ -52,6 +55,49 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       headers = Map("edge_id" -> "edge-1"),
     ),
   )
+
+  private val security: SecurityService =
+    runAny(ZIO.service[SecurityService].provide(SecureRandom.live, SecurityService.live))
+
+  private def runAny[A](effect: Task[A]): A = Unsafe.unsafe { unsafe ?=> Runtime.default.unsafe.run(effect).getOrThrowFiberFailure() }
+
+  /** A key as central stores it, made by an effect of another object: this one is being initialised while it runs, and an effect of its
+    * own would wait on the other thread for that to end. */
+  private def storedHandoffKey(cell: CellId, keyId: String): CellHandoffKey =
+    runAny(TestCentralConfig.storedHandoffKey(security, cell, keyId))
+
+  private val kz2Cell = CellRecord(
+    id = CellId("kz-2"),
+    regionId = almaty.id,
+    internalUrl = "http://auth-kz-2.internal:9003",
+    mtlsUrl = None,
+    trustedCertificates = Nil,
+    state = CellState.Open,
+    weight = 100,
+    publicKeys = List(TestCentralConfig.newKeyPair("kz-2-key").toPublicJwk),
+  )
+
+  private val kz1HandoffKey = storedHandoffKey(CellId("kz-1"), "handoff-kz-1")
+  private val kz2HandoffKey = storedHandoffKey(CellId("kz-2"), "handoff-kz-2")
+  private val handoffKeys = Map(kz1HandoffKey.cellId -> kz1HandoffKey, kz2HandoffKey.cellId -> kz2HandoffKey)
+
+  /** Whether the private key a sync answer carried (`handoffKey.privateKey`, encrypted to `rsa`) is the private half of `published`: it is
+    * decrypted with the cell's RSA key, and a signature made with it verifies under the public JWK. */
+  private def isPrivateHalfOf(transported: String, published: Json.Obj, rsa: versola.util.RsaKeyPair): Boolean =
+    runAny(
+      for
+        pkcs8 <- security.decryptRsaHybrid(Base64.urlDecode(transported), rsa.privateKey)
+        signed <- ZIO.attempt:
+          val signer = Signature.getInstance("SHA256withECDSA")
+          signer.initSign(KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(pkcs8)))
+          signer.update("seal".getBytes)
+          val signature = signer.sign()
+          val verifier = Signature.getInstance("SHA256withECDSA")
+          verifier.initVerify(ECKey.parse(published.toJson).toECPublicKey)
+          verifier.update("seal".getBytes)
+          verifier.verify(signature)
+      yield signed,
+    )
 
   private val cell = CellRecord(
     id = CellId("kz-1"),
@@ -93,6 +139,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
               ZEnvironment[TopologyService](stubs.topology) ++
                 ZEnvironment[EdgeService](stubs.edges) ++ ZEnvironment[CellRegistry](registry) ++
                 ZEnvironment[ResourceService](stubs.resources) ++
+                ZEnvironment[SecurityService](security) ++
                 ZEnvironment(TestCentralConfig.config) ++
                 tracing,
             ),
@@ -135,6 +182,8 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         for body <- response.body.asString
         yield assertTrue(
           body.fromJson[TopologyResponse] == Right(TopologyResponse(Vector(kz), Vector(almaty), Vector(CellResponse.of(cell, None)), Vector.empty)),
+          // the admin view shows nothing of the handoff keys
+          !body.toLowerCase.contains("handoff"),
         ),
     ),
     testCase(
@@ -582,11 +631,66 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   "weight" -> Json.Num(100),
                   "regionId" -> Json.Str("almaty"),
                   "publicKeys" -> Json.Arr(cellKey.toPublicJwk),
+                  "handoffKeys" -> Json.Arr(),
                 ),
               ),
             ),
           ),
         ),
+    ),
+    testCase(
+      description = "the configured auth, which is no registered cell, gets the public handoff keys of every cell and no private key",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(configuredAuthToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), handoffKeys),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          val published = parsed.get("cells").collect { case Json.Arr(rows) => rows.collect { case row: Json.Obj => row } }.get
+          assertTrue(
+            !parsed.fields.exists(_._1 == "handoffKey"),
+            published.map(_.get("handoffKeys")) == Chunk(
+              Some(Json.Arr(kz1HandoffKey.publicKey)),
+              Some(Json.Arr(kz2HandoffKey.publicKey)),
+            ),
+            // the private half is nowhere in the answer, in any form
+            !body.contains("privateKey"),
+          ),
+    ),
+    testCase(
+      description = "a cell's auth gets its own private handoff key, encrypted to its RSA key, and it is the pair of the public key published for it",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), handoffKeys),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          val own = parsed.get("handoffKey").collect { case obj: Json.Obj => obj }.get
+          val transported = own.get("privateKey").collect { case Json.Str(value) => value }.get
+          assertTrue(
+            own.get("keyId") == Some(Json.Str("handoff-kz-1")),
+            isPrivateHalfOf(transported, kz1HandoffKey.publicKey, cellKey),
+            // not the other cell's: what it carries signs under no key but its own
+            !isPrivateHalfOf(transported, kz2HandoffKey.publicKey, cellKey),
+            // the stored (at-rest) form is never what travels
+            !body.contains(Base64.urlEncode(kz1HandoffKey.privateKey)),
+          ),
+    ),
+    testCase(
+      description = "a cell with no handoff key is told of the keys that exist and gets no private key of its own",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), Map(kz2HandoffKey.cellId -> kz2HandoffKey)),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          assertTrue(!parsed.fields.exists(_._1 == "handoffKey"), body.contains("handoff-kz-2"), !body.contains("handoff-kz-1")),
     ),
     testCase(
       description = "an auth of a registered cell may read the cells",

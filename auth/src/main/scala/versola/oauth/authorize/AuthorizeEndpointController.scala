@@ -9,7 +9,7 @@ import versola.oauth.clientauth.ClientAssertionRepository
 import versola.oauth.conversation.model.AuthId
 import versola.oauth.conversation.{ConversationController, ConversationRenderService, ConversationRouter}
 import versola.oauth.handoff.CellHandoff
-import versola.oauth.model.{AuthorizationCode, ConversationCookie, SessionCookie}
+import versola.oauth.model.{AuthorizationCode, ConversationCookie, HandoffCookie, SessionCookie}
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.SupersededSession
 import versola.user.move.DepartureResponses
@@ -21,8 +21,6 @@ import zio.http.*
 import zio.json.*
 import zio.prelude.NonEmptySet
 import zio.telemetry.opentelemetry.tracing.Tracing
-
-import java.time.Instant
 
 object AuthorizeEndpointController extends Controller:
   type Env = Tracing & AuthorizeRequestParser & AuthorizeEndpointService & AuthorizationResponseService &
@@ -37,47 +35,69 @@ object AuthorizeEndpointController extends Controller:
     registeredRoute,
   )
 
+  /** The seal the browser presents: the handoff cookie and nothing else. A query parameter of the old name is ignored, as are all
+    * the others; no cookie is a seal that is not there, [[CellHandoff.Refused.Malformed]]. */
+  private def presented(request: Request): String =
+    request.cookie(HandoffCookie.name).map(_.content).getOrElse("")
+
+  /** Every answer of the routes that open a seal says the browser may drop the cookie it came with, taken or refused: a seal is used once,
+    * and there is nothing to be kept for the next request. Unless the answer itself sets a handoff cookie, for the cell it hands the
+    * sign-in on to: the browser takes the last line of a name, and that one must not be undone. */
+  private def expiring[R](answer: ZIO[R, Throwable, Response]): ZIO[R, Throwable, Response] =
+    answer.map: response =>
+      if response.headers(Header.SetCookie).exists(_.value.name == HandoffCookie.name) then response
+      else response.addCookie(HandoffCookie.expired)
+
   /** A sign-in another cell took and sealed for this one, because this cell holds the user of the address typed there
     * (`CellHandoff`, versolauth/versola#1046). The parameters inside are validated as those of any authorization
     * request and the request starts as at `/authorize`, with the address as the login hint. A seal that is not this
-    * cell's to open is a plain `400`: there is no client to tell, the browser arrived with nothing else. */
+    * cell's to open is a plain `400`: there is no client to tell, the browser arrived with nothing else.
+    *
+    * A request with no handoff cookie but with the conversation cookie is the browser asking again for a page this cell has already
+    * answered (a refresh, or back and forward): the first request took the seal, started the conversation the cookie is of, and
+    * expired the handoff cookie. It is sent on to that conversation's current step, `303 /challenge`, which is what the page the
+    * person was looking at is. Nothing is opened or started for it. */
   val handoffRoute: Route[Env, Throwable] =
     Method.GET / "challenge" / "handoff" -> handler { (request: Request) =>
-      ZIO.serviceWithZIO[CellHandoff](_.open(request.url.queryParams.getAll(CellHandoff.Parameter).headOption.getOrElse(""))).foldZIO(
-        handoffRefused,
-        payload =>
-          payload.submission match
-            // Made to be followed by the submission it was sealed with; a GET has none.
-            case Some(_) => handoffRefused(CellHandoff.Refused.Submission)
-            case None =>
-              answered:
-                ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
-                  .flatMap: authorizeRequest =>
-                    authorizeAnd(authorizeRequest, par = false, handed = true): (authId, started) =>
-                      superseding(authId, payload).as(started),
-      )
+      expiring:
+        if request.cookie(HandoffCookie.name).isEmpty && request.cookie(ConversationCookie.name).isDefined then
+          ZIO.succeed(Response.seeOther(URL.root / "challenge").addHeader(Header.CacheControl.NoStore))
+        else
+          ZIO.serviceWithZIO[CellHandoff](_.open(presented(request))).foldZIO(
+            handoffRefused,
+            opened =>
+              opened.payload.submission match
+                // Made to be followed by the submission it was sealed with; a GET has none.
+                case Some(_) => handoffRefused(CellHandoff.Refused.Submission)
+                case None =>
+                  answered:
+                    ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(opened.payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
+                      .flatMap: authorizeRequest =>
+                        // Taken once the request is known to be one this cell would start, and before anything is started for it.
+                        taken(HandedSubmissions, opened).flatMap:
+                          case false => handoffRefused(CellHandoff.Refused.Replayed)
+                          case true =>
+                            authorizeAnd(authorizeRequest, par = false, handed = true): (authId, started) =>
+                              superseding(authId, opened.payload.superseded).as(started),
+          )
     }
 
   /** The session the browser had in the first cell, written on the conversation started for the sign-in handed here. */
-  private def superseding(authId: AuthId, payload: CellHandoff.Payload): ZIO[ConversationRouter, Throwable, Unit] =
-    superseding(authId, payload.superseded)
-
   private def superseding(authId: AuthId, superseded: Option[SupersededSession]): ZIO[ConversationRouter, Throwable, Unit] =
     ZIO.foreachDiscard(superseded)(session => ZIO.serviceWithZIO[ConversationRouter](_.supersedes(authId, session)))
 
-  private def handoffRefused(refused: CellHandoff.Refused): UIO[Response] = refused match
-    // Nothing was decrypted: the seal may be a good one, so it is not called refused, and the browser may try again.
-    case CellHandoff.Refused.Busy =>
-      AuthMetrics.authorizeError("handoff_refused") *>
-        Observability.setError("temporarily_unavailable", Some(refused.reason))
-          .as(Response.status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "1")))
-    case _ =>
-      AuthMetrics.authorizeError("handoff_refused") *>
-        Observability.setError("handoff_refused", Some(refused.reason)).as(Response.badRequest)
+  private def handoffRefused(refused: CellHandoff.Refused): UIO[Response] =
+    AuthMetrics.authorizeError("handoff_refused") *>
+      Observability.setError("handoff_refused", Some(refused.reason)).as(Response.badRequest)
 
   /** What a seal's id is recorded under in the store of client assertions, which is a set of values taken once until they
-    * expire and nothing more. No client id has a space, so no assertion of a client shares the name. */
+    * expire and nothing more. No client id has a space, so no assertion of a client shares the name. A sign-in and a submission
+    * are both seals of the purpose `handoff`, and share it. */
   private val HandedSubmissions = "cell handoff"
+
+  /** Records the id of a seal that was opened, for as long as the seal could still be opened. `false` when it was recorded before. */
+  private def taken[A](namespace: String, opened: CellHandoff.Opened[A]): ZIO[ClientAssertionRepository, Throwable, Boolean] =
+    ZIO.serviceWithZIO[ClientAssertionRepository](_.recordIfAbsent(clientId = namespace, jti = opened.jti, expiresAt = opened.expiresAt))
 
   /** A login and password, or a passkey with no address typed, that another cell took for a user this cell holds
     * (`CellHandoff`, versolauth/versola#1048): the first cell answered the POST with a `307` here, and this is the
@@ -92,28 +112,27 @@ object AuthorizeEndpointController extends Controller:
     Method.POST / "challenge" / "handoff" -> handler { (request: Request) =>
       val opened =
         for
-          payload <- ZIO.serviceWithZIO[CellHandoff](_.open(request.url.queryParams.getAll(CellHandoff.Parameter).headOption.getOrElse("")))
-          submission <- ZIO.fromOption(payload.submission).orElseFail(CellHandoff.Refused.NotASubmission)
+          opened <- ZIO.serviceWithZIO[CellHandoff](_.open(presented(request)))
+          submission <- ZIO.fromOption(opened.payload.submission).orElseFail(CellHandoff.Refused.NotASubmission)
           _ <- ZIO.fail(CellHandoff.Refused.AnotherBrowser)
             .unless(request.cookie(ConversationCookie.name).exists(cookie => CellHandoff.sameCookie(submission, cookie.content)))
-        yield (payload, submission)
-      opened.foldZIO(
-        handoffRefused,
-        (payload, submission) =>
-          answered:
-            ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
-              .flatMap: authorizeRequest =>
-                // Taken once the request is known to be one this cell would start, and before anything is started for it.
-                ZIO.serviceWithZIO[ClientAssertionRepository](
-                  _.recordIfAbsent(clientId = HandedSubmissions, jti = submission.id, expiresAt = Instant.ofEpochSecond(payload.expiresAt)),
-                ).flatMap:
-                  case false => handoffRefused(CellHandoff.Refused.Replayed)
-                  case true =>
-                    authorizeAnd(authorizeRequest, par = false): (authId, started) =>
-                      (superseding(authId, payload) *>
-                        ConversationController.handed(request, authId, authorizeRequest.clientId, submission.passkeyRequest))
-                        .map(response => withStartedCookie(response, started)),
-      )
+        yield (opened, submission)
+      expiring:
+        opened.foldZIO(
+          handoffRefused,
+          (opened, submission) =>
+            answered:
+              ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(opened.payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
+                .flatMap: authorizeRequest =>
+                  // Taken once the request is known to be one this cell would start, and before anything is started for it.
+                  taken(HandedSubmissions, opened).flatMap:
+                    case false => handoffRefused(CellHandoff.Refused.Replayed)
+                    case true =>
+                      authorizeAnd(authorizeRequest, par = false): (authId, started) =>
+                        (superseding(authId, opened.payload.superseded) *>
+                          ConversationController.handed(request, authId, authorizeRequest.clientId, submission.passkeyRequest))
+                          .map(response => withStartedCookie(response, started)),
+        )
     }
 
   /** What a registration's seal is recorded under in the store of client assertions, apart from the submissions'. */
@@ -125,34 +144,37 @@ object AuthorizeEndpointController extends Controller:
     * sealed with; it is taken once. The authorization request inside is validated as any other and starts a conversation, in
     * which the credential step is already passed and the user is registered by the ordinary path
     * (`ConversationRouter.submitRegistered`).
+    *
+    * With no handoff cookie and the conversation cookie, as for [[handoffRoute]]: `303 /challenge`, the conversation this cell started
+    * when it took the seal.
     */
   val registeredRoute: Route[Env, Throwable] =
     Method.GET / "challenge" / "registration" -> handler { (request: Request) =>
       val opened =
         for
-          payload <- ZIO.serviceWithZIO[CellHandoff](
-            _.openRegistration(request.url.queryParams.getAll(CellHandoff.RegistrationParameter).headOption.getOrElse("")),
-          )
+          opened <- ZIO.serviceWithZIO[CellHandoff](_.openRegistration(presented(request)))
           _ <- ZIO.fail(CellHandoff.Refused.AnotherBrowser)
-            .unless(request.cookie(ConversationCookie.name).exists(cookie => CellHandoff.sameCookie(payload.cookie, cookie.content)))
-          registered <- ZIO.fromOption(payload.registered).orElseFail(CellHandoff.Refused.Forged)
-        yield (payload, registered)
-      opened.foldZIO(
-        handoffRefused,
-        (payload, registered) =>
-          answered:
-            ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
-              .flatMap: authorizeRequest =>
-                ZIO.serviceWithZIO[ClientAssertionRepository](
-                  _.recordIfAbsent(clientId = HandedRegistrations, jti = payload.id, expiresAt = Instant.ofEpochSecond(payload.expiresAt)),
-                ).flatMap:
-                  case false => handoffRefused(CellHandoff.Refused.Replayed)
-                  case true =>
-                    authorizeAnd(authorizeRequest, par = false, handed = true): (authId, started) =>
-                      (superseding(authId, payload.superseded) *>
-                        ConversationController.registered(request, authId, authorizeRequest.clientId, registered))
-                        .map(response => withStartedCookie(response, started)),
-      )
+            .unless(request.cookie(ConversationCookie.name).exists(cookie => CellHandoff.sameCookie(opened.payload.cookie, cookie.content)))
+          registered <- ZIO.fromOption(opened.payload.registered).orElseFail(CellHandoff.Refused.Forged)
+        yield (opened, registered)
+      expiring:
+        if request.cookie(HandoffCookie.name).isEmpty && request.cookie(ConversationCookie.name).isDefined then
+          ZIO.succeed(Response.seeOther(URL.root / "challenge").addHeader(Header.CacheControl.NoStore))
+        else
+          opened.foldZIO(
+            handoffRefused,
+            (opened, registered) =>
+              answered:
+                ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(opened.payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
+                  .flatMap: authorizeRequest =>
+                    taken(HandedRegistrations, opened).flatMap:
+                      case false => handoffRefused(CellHandoff.Refused.Replayed)
+                      case true =>
+                        authorizeAnd(authorizeRequest, par = false, handed = true): (authId, started) =>
+                          (superseding(authId, opened.payload.superseded) *>
+                            ConversationController.registered(request, authId, authorizeRequest.clientId, registered))
+                            .map(response => withStartedCookie(response, started)),
+          )
     }
 
   /** The cookie of the conversation this cell started, unless the answer already ends it. */
@@ -315,8 +337,8 @@ object AuthorizeEndpointController extends Controller:
           ).map(Response.seeOther)
 
         // No cookie: the conversation this cell started is over, the home cell starts its own.
-        case AuthorizeResponse.HandedOff(location) =>
-          ZIO.succeed(Response.seeOther(location))
+        case AuthorizeResponse.HandedOff(seal) =>
+          ZIO.succeed(Response.seeOther(CellHandoff.location).addCookie(HandoffCookie(seal, CellHandoff.Lifetime)))
 
         // The session cookie names a session that moved with its user (versolauth/versola#1051). The cookie is the secret this is answered for: no
         // request without a valid one is told where a user is. An edge in front sends the request again to the cell named, once. With none in

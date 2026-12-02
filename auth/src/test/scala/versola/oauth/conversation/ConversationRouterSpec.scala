@@ -1118,7 +1118,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           prepared = env.otpConversationService.prepareInitialOtp.times
           registrations = env.otpConversationService.startRegistration.times
         yield assertTrue(
-          result == ConversationResult.Handoff(CellHandoff.location("v1.kz-2.sealed")),
+          result == ConversationResult.Handoff("v1.kz-2.sealed"),
           sealedFor == List((Left(submission.email), home)),
           deleted == List(authId),
           prepared == 0,
@@ -1189,7 +1189,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           registrations == 0,
         )
       },
-      test("a cell keeps the conversation too when the sealed request is too large for a URL") {
+      test("a cell keeps the conversation too when the sealed request is too large for a cookie") {
         val env = Env(TestEnvConfig.cellCoreConfig)
         val home = RoutingKey.CellId.parse("kz-2").toOption.get
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
@@ -1287,8 +1287,8 @@ object ConversationRouterSpec extends UnitSpecBase:
           (heldResult, heldRecord, heldSealed, heldDeleted) = heldInY
           (nobodyResult, nobodyRecord, nobodySealed, nobodyDeleted) = nobodyHashY
         yield assertTrue(
-          heldResult == ConversationResult.Handoff(CellHandoff.location("v1.kz-2.AAAA")),
-          nobodyResult == ConversationResult.Handoff(CellHandoff.location("v1.kz-2.BBBB")),
+          heldResult == ConversationResult.Handoff("v1.kz-2.AAAA"),
+          nobodyResult == ConversationResult.Handoff("v1.kz-2.BBBB"),
           heldRecord == nobodyRecord,
           heldSealed == nobodySealed,
           heldDeleted == nobodyDeleted,

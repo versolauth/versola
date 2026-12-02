@@ -36,6 +36,8 @@ object UserMovesSpec extends UnitSpecBase:
     new CellRegistry:
       override def keysOf(cell: String) = ZIO.succeed(known.get(cell).map(TestEnvConfig.publicKeysOf))
       override def encryptionKeyOf(cell: String) = ZIO.succeed(known.get(cell).map(_.publicKey))
+      override def handoffKeysOf(cell: String) = ZIO.none
+      override def ownHandoffKey = ZIO.none
       override def all = ZIO.succeed(Nil)
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
@@ -496,9 +498,9 @@ object UserMovesSpec extends UnitSpecBase:
           result <- exported(first)
           // sealed for kz-2 and presented to kz-3
           elsewhere <- arriveOf(third, result.envelope)
-          // a handoff of kz-1 for kz-2: made by the same primitive, for another use
-          handoff <- envelopeOf(documentOne.toJson, CellEnvelope.Purpose.Handoff)
-          wrongUse <- arriveOf(second, handoff)
+          // tombstones of kz-1 for kz-2: made by the same primitive, for another use
+          tombstones <- envelopeOf(documentOne.toJson, CellEnvelope.Purpose.Tombstones)
+          wrongUse <- arriveOf(second, tombstones)
           garbage <- arriveOf(second, "not an envelope")
           _ <- TestClock.adjust(11.minutes)
           late <- arriveOf(second, result.envelope)

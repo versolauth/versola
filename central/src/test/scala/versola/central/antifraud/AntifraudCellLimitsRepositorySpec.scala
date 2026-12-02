@@ -1,6 +1,7 @@
 package versola.central.antifraud
 
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.central.TestCentralConfig
 import versola.central.configuration.topology.{
   CellId,
   CellRecord,
@@ -109,4 +110,6 @@ object AntifraudCellLimitsRepositorySpec:
 
   /** The cells exist (with the partition and the region they are in). */
   def registered(env: Env, cells: CellRecord*): Task[Unit] =
-    env.topology.createPartition(partition) *> env.topology.createRegion(region) *> ZIO.foreachDiscard(cells)(env.topology.createCell(_))
+    env.topology.createPartition(partition) *> env.topology.createRegion(region) *> ZIO.foreachDiscard(cells)(cell =>
+      env.topology.createCell(cell, TestCentralConfig.handoffKeyOf(cell.id)),
+    )

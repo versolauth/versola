@@ -1,7 +1,7 @@
 package versola.central.configuration.topology
 
 import com.nimbusds.jose.jwk.gen.{ECKeyGenerator, RSAKeyGenerator}
-import com.nimbusds.jose.jwk.{Curve, JWK}
+import com.nimbusds.jose.jwk.{Curve, ECKey, JWK}
 import org.scalamock.stubs.ZIOStubs
 import versola.central.audit.AuditSources
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
@@ -18,14 +18,17 @@ import versola.central.users.{
   UserRepository,
 }
 import versola.central.{CentralConfig, TestCentralConfig}
-import versola.util.{SecureRandom, TestCertificates}
+import versola.util.{Base64, SecureRandom, SecurityService, TestCertificates}
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
 import zio.test.*
 
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.{KeyFactory, SecureRandom as JSecureRandom, Signature}
 import java.time.Instant
-import java.util.UUID
+import java.util.{Arrays, UUID}
+import javax.crypto.spec.SecretKeySpec
 
 object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private val kz = PartitionRecord(PartitionId("kz"))
@@ -82,9 +85,25 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val retirements = stub[CellRetirementRepository]
     val random = stub[SecureRandom]
 
+    /** The real key generation and encryption: what a cell's key is made of is checked on the real thing. */
+    val security: SecurityService =
+      Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(ZIO.service[SecurityService].provide(SecureRandom.live, SecurityService.live)).getOrThrow())
+    private val realRandom: SecureRandom =
+      Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(ZIO.service[SecureRandom].provide(SecureRandom.live)).getOrThrow())
+
+    /** The stub for what a test says (the ids it expects), the real generator for the id of a key. */
+    private val randomOfService: SecureRandom = new SecureRandom:
+      override def nextBytes(length: Int) = random.nextBytes(length)
+      override def nextHex(length: Int) = realRandom.nextHex(length)
+      override def nextNumeric(length: Int) = random.nextNumeric(length)
+      override def nextAlphanumeric(length: Int) = random.nextAlphanumeric(length)
+      override def nextUUIDv7 = random.nextUUIDv7
+      override def setSeed(seed: Long) = random.setSeed(seed)
+      override def execute[A](fn: JSecureRandom => A) = random.execute(fn)
+
     val memo = Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(Map.empty[CellId, TopologyService.HeldMemo]))
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = TopologyService.Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, random, memo)
+    val service = TopologyService.Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, randomOfService, security, memo)
 
     def stored(
         regions: Vector[RegionRecord] = Vector(almaty, astana),
@@ -169,7 +188,66 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(true)
           _ <- env.service.createCell(cell)
-        yield assertTrue(env.repository.createCell.calls == List(cell))
+        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell))
+      },
+      test("creating a cell makes its handoff key: an ES256 pair, a random id, the private half encrypted at rest and written with the cell") {
+        val env = new Env
+        for
+          _ <- env.stored()
+          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.service.createCell(cell)
+          (record, key) = env.repository.createCell.calls.head
+          plain <- env.security.decryptAes256(key.privateKey, SecretKeySpec(TestCentralConfig.config.clientSecretsSecret, "AES"))
+          pair = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(plain))
+          published = ECKey.parse(key.publicKey.toJson)
+          signature = {
+            val signer = Signature.getInstance("SHA256withECDSA")
+            signer.initSign(pair)
+            signer.update("seal".getBytes)
+            signer.sign()
+          }
+          verifier = Signature.getInstance("SHA256withECDSA")
+          _ = verifier.initVerify(published.toECPublicKey)
+          _ = verifier.update("seal".getBytes)
+        yield assertTrue(
+          record == cell,
+          key.cellId == cell.id,
+          published.getCurve == Curve.P_256,
+          published.getKeyID == key.keyId,
+          published.getAlgorithm.getName == "ES256",
+          published.getKeyUse.identifier == "sig",
+          !published.isPrivate,
+          // the stored form is not the PKCS#8 itself, and the key id has nothing of the cell in it
+          !Arrays.equals(key.privateKey, plain),
+          key.keyId.length == TopologyService.HandoffKeyIdLength,
+          !key.keyId.contains(cell.id),
+          verifier.verify(signature),
+        )
+      },
+      test("two cells get different keys, with different ids") {
+        val env = new Env
+        val two = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
+        for
+          _ <- env.stored()
+          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.service.createCell(cell)
+          _ <- env.service.createCell(two)
+          keys = env.repository.createCell.calls.map(_._2)
+        yield assertTrue(
+          keys.map(_.cellId) == List(cell.id, two.id),
+          keys.map(_.keyId).distinct.size == 2,
+          keys.map(_.publicKey).distinct.size == 2,
+          keys.map(key => Base64.urlEncode(key.privateKey)).distinct.size == 2,
+        )
+      },
+      test("a cell refused for what it holds makes no key, and a cell that already exists is not given another") {
+        val env = new Env
+        for
+          _ <- env.stored()
+          refused <- env.service.createCell(cell.copy(weight = -1)).either
+          _ <- env.repository.createCell.succeedsWith(false)
+          exists <- env.service.createCell(cell).either
+        yield assertTrue(invalid(refused), conflict(exists), env.repository.createCell.calls.size == 1)
       },
       test("a cell is refused, and nothing is written, for each thing a record may not hold") {
         val env = new Env
@@ -209,7 +287,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(true)
           _ <- env.service.createCell(plain)
-        yield assertTrue(env.repository.createCell.calls == List(plain))
+        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(plain))
       },
       test("a cell that already exists is a conflict") {
         val env = new Env
@@ -742,7 +820,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.repository.createCell.succeedsWith(true)
           _ <- env.service.createCell(cell)
           _ <- env.service.createCell(two)
-        yield assertTrue(env.repository.createCell.calls == List(cell, two))
+        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell, two))
       },
       test("a cell is refused, and nothing is written, for each thing its keys may not be") {
         val env = new Env
@@ -775,7 +853,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           sameKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, "kz-2-key")))).either
           _ <- env.repository.createCell.succeedsWith(true)
           own <- env.service.createCell(cell).either
-        yield assertTrue(invalid(sameKey), invalid(sameKid), own.isRight, env.repository.createCell.calls == List(cell))
+        yield assertTrue(invalid(sameKey), invalid(sameKid), own.isRight, env.repository.createCell.calls.map(_._1) == List(cell))
       },
       test("a key of an edge is refused") {
         val env = new Env
@@ -803,7 +881,13 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           named <- another.service.createCell(sharing).either
           renamedKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, TestCentralConfig.authKeyPair.keyId)))).either
           itself <- itsCell.service.createCell(sharing).either
-        yield assertTrue(invalid(unnamed), invalid(named), invalid(renamedKid), itself.isRight, itsCell.repository.createCell.calls == List(sharing))
+        yield assertTrue(
+          invalid(unnamed),
+          invalid(named),
+          invalid(renamedKid),
+          itself.isRight,
+          itsCell.repository.createCell.calls.map(_._1) == List(sharing),
+        )
       },
       test("an update replaces the keys, and may keep the ones the cell has: they are not another cell's") {
         val env = new Env
@@ -1120,7 +1204,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.repository.createCell.succeedsWith(true)
           again <- env.service.createCell(cell).either
           fresh <- env.service.createCell(cell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
-        yield assertTrue(conflict(again), fresh.isRight, env.repository.createCell.calls.map(_.id) == List(CellId("kz-7")))
+        yield assertTrue(conflict(again), fresh.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-7")))
       },
       test("the id of a cell that answered for a deleted one is not registered again either, and one deleted with no heir row is") {
         val env = new Env
@@ -1129,7 +1213,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.repository.createCell.succeedsWith(true)
           heir <- env.service.createCell(cell.copy(id = CellId("kz-3"))).either
           freed <- env.service.createCell(cell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
-        yield assertTrue(conflict(heir), freed.isRight, env.repository.createCell.calls.map(_.id) == List(CellId("kz-4")))
+        yield assertTrue(conflict(heir), freed.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-4")))
       },
       test("a retirement is cancelled by its id, and one that is not there is missing") {
         val env = new Env
