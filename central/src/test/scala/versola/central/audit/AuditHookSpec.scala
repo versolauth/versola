@@ -52,6 +52,12 @@ object AuditHookSpec extends ZIOSpecDefault:
         .addQueryParam(AuditHook.ActorClientParam, client),
     )
 
+  /** A client credentials token: its subject is the client. */
+  private def asClient(request: Request, client: String = "svc-client"): Request =
+    request.updateURL(
+      _.addQueryParam(AuditHook.ActorIdParam, client).addQueryParam(AuditHook.ActorTenantParam, "default").addQueryParam(AuditHook.ActorClientParam, client),
+    )
+
   private def serve(
       routes: Routes[Any, Response],
       request: Request,
@@ -139,7 +145,7 @@ object AuditHookSpec extends ZIOSpecDefault:
         for
           (counter, run) <- ran
           (byAdmin, adminRecorded) <- serve(Routes(createClient -> run), asAdmin(bare))
-          (byClient, clientRecorded) <- serve(Routes(createClient -> run), asAdmin(bare, client = admin))
+          (byClient, clientRecorded) <- serve(Routes(createClient -> run), asClient(bare))
           (listed, _) <- serve(Routes(listClients -> run), asAdmin(Request.get(URL(Path.decode("/configuration/clients")))))
           runs <- counter.get
         yield assertTrue(
@@ -149,7 +155,7 @@ object AuditHookSpec extends ZIOSpecDefault:
           runs == 3,
           adminRecorded.head.draft.outcome == AuditOutcome.success,
           adminRecorded.head.draft.actor.contains((CentralAudit.Actors.Admin, Some(admin))),
-          clientRecorded.head.draft.actor.contains((CentralAudit.Actors.Client, Some(admin))),
+          clientRecorded.head.draft.actor.contains((CentralAudit.Actors.Client, Some("svc-client"))),
         )
       },
       test("a route declared internal is served without an actor: it has no administrator") {
@@ -367,7 +373,8 @@ object AuditHookSpec extends ZIOSpecDefault:
         absentAfter <- count("absent")
         (notAUserResponse, notAUser) <- serve(Routes(createClient -> ok()), bare.updateURL(_.addQueryParam(AuditHook.ActorIdParam, "someone")))
         invalidAfter <- count("invalid")
-        (_, clientRecorded) <- serve(Routes(createClient -> ok()), asAdmin(bare, client = admin))
+        (_, clientRecorded) <- serve(Routes(createClient -> ok()), asClient(bare))
+        (_, userAsClient) <- serve(Routes(createClient -> ok()), asAdmin(bare, client = admin))
         clientAfter <- count("invalid")
         (_, userAgent) <- serve(Routes(createClient -> ok()), asAdmin(bare).addHeader(Header.Custom("User-Agent", "Console/1")))
       yield assertTrue(
@@ -380,7 +387,9 @@ object AuditHookSpec extends ZIOSpecDefault:
         // an actor id that is no user id and no client is treated as absent, and counted as invalid
         notAUser.head.draft.actor.contains((CentralAudit.Actors.Service, None)),
         invalidAfter == invalidBefore + 1,
-        clientRecorded.head.draft.actor.contains((CentralAudit.Actors.Client, Some(admin))),
+        clientRecorded.head.draft.actor.contains((CentralAudit.Actors.Client, Some("svc-client"))),
+        // a subject that is a user id is a user, even when the token was issued to a client of that same name
+        userAsClient.head.draft.actor.contains((CentralAudit.Actors.Admin, Some(admin))),
         clientAfter == invalidAfter,
         userAgent.head.context.userAgent.contains("Console/1"),
       )

@@ -3,9 +3,10 @@ package versola.central.configuration.challenges
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
-import versola.central.configuration.roles.RoleRepository
+import versola.central.configuration.roles.{RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.tenants.TenantId
 import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.util.Patch
 import versola.util.Patch.applyTo
 import versola.util.http.BadRequest
 import zio.ZIO
@@ -13,7 +14,7 @@ import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
 
 object OtpChallengeController extends AuditedController:
-  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & RoleRepository
+  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & RoleRepository & RoleGrantGuard.Env
 
   def endpoints = List(
     getTemplatesEndpoint,
@@ -99,7 +100,7 @@ object OtpChallengeController extends AuditedController:
       Audit.update,
       Some("tenant"),
     )) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[ChallengeSettingsService]
         body <- request.bodyAs[UpsertChallengeSettingsRequest]
@@ -107,6 +108,9 @@ object OtpChallengeController extends AuditedController:
         _ <- Audit.changed(body, "tenantId")
         _ <- Audit.tenant(body.tenantId)
         existing <- service.getSettings(body.tenantId)
+        // The roles every new registration is given are held to the ceiling of whoever adds them, as a user's roles are. `existing` is
+        // read before the write: a change by another administrator in between is held to the same rule by their own call.
+        _ <- RoleGrantGuard.checkDefaultRoles(body.tenantId, body.defaultRoles -- existing.fold(Set.empty[RoleId])(_.defaultRoles))
         mtlsCertificateHeader = body.mtlsCertificateHeader.applyTo(existing.flatMap(_.mtlsCertificateHeader))
         mtlsCertificateEncoding = body.mtlsCertificateEncoding.applyTo(existing.flatMap(_.mtlsCertificateEncoding))
         clientAssertionMaxLifetimeSeconds = body.clientAssertionMaxLifetimeSeconds
@@ -169,7 +173,8 @@ object OtpChallengeController extends AuditedController:
             case error: ChallengeSettingsService.ValidationError => BadRequest(error.message)
             case other => other
           }
-      yield Response.status(Status.NoContent)
+      yield Response.status(Status.NoContent))
+        .catchSome(RoleGrantGuard.refused)
     }
 
   /** The merge patch of the record, see [[PatchChallengeSettingsRequest]]: the members named are replaced, the others
@@ -187,8 +192,16 @@ object OtpChallengeController extends AuditedController:
         _ <- Audit.target(body.tenantId)
         _ <- Audit.changed(body, "tenantId")
         _ <- Audit.tenant(body.tenantId)
+        // The roles this patch adds to `defaultRoles`, from what the patch says and not from whether the rest of it applies: a patch that
+        // does not apply is the service's to refuse, and must not skip the check for the roles it names.
+        added <- body.defaultRoles match
+          case Some(Patch.Modified(roles)) =>
+            service.getSettings(body.tenantId).map(record => Some(roles -- record.fold(Set.empty[RoleId])(_.defaultRoles)))
+          case _ => ZIO.succeed(Option.empty[Set[RoleId]])
+        _ <- ZIO.foreachDiscard(added)(RoleGrantGuard.checkDefaultRoles(body.tenantId, _))
         _ <- service.patchSettings(body)
       yield Response.status(Status.NoContent))
+        .catchSome(RoleGrantGuard.refused)
         .catchAll:
           case ChallengeSettingsService.SettingsNotFound(_) => ZIO.succeed(Response.status(Status.NotFound))
           case error: ChallengeSettingsService.ValidationError => ZIO.fail(BadRequest(error.message))

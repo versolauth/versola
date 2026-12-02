@@ -37,6 +37,35 @@ object TenantApiSpec extends CentralApiSpec:
         assertTrue(listed.exists(t => t.str("id").contains(id) && t.str("description").contains("billing department")))
           .label("the new tenant must appear in the listing with its description")
     },
+    test("a created tenant starts with the built-in permissions and roles, the role of self-registered accounts among them") {
+      for
+        central <- api
+        id <- CentralApi.id("e2e-tenant")
+        _ <- central.post(path, Fixtures.tenant(id))
+        roles <- central.get("/configuration/roles", "tenantId" -> id).flatMap(_.items("roles"))
+        permissions <- central.get("/configuration/permissions", "tenantId" -> id).flatMap(_.items("permissions"))
+        _ <- central.delete(path, "tenantId" -> id)
+        roleIds = roles.flatMap(_.str("id")).toSet
+        permissionIds = permissions.flatMap(_.str("permission")).toSet
+      yield assertTrue(
+        Set("oauth-admin", "security", "support", "frontend-developer", "auditor", "viewer", "user").subsetOf(roleIds),
+        Set("users:read", "users:manage", "users:credentials", "access:manage", "access:escalate", "auth-settings:manage")
+          .subsetOf(permissionIds),
+      ).label("a new tenant must hold what the default tenant is seeded with")
+    },
+    test("the administrator named when the tenant is created is given oauth-admin in it") {
+      for
+        central <- api
+        id <- CentralApi.id("e2e-tenant")
+        admin <- central.tenantAdminId
+        created <- central.post(path, Fixtures.tenant(id).add("adminUserId", Json.Str(admin)))
+        _ <- central.flushUserOutbox
+        roles <- eventually(central.get("/users/roles", "id" -> admin, "tenantId" -> id).flatMap(_.obj).map(_.strings("roles")))(_.contains("oauth-admin"))
+        unknown <- central.post(path, Fixtures.tenant(s"$id-x").add("adminUserId", Json.Str("018f0f2a-1c7b-7000-8000-00000000dead")))
+        _ <- central.delete(path, "tenantId" -> id)
+      yield assertTrue(created.status == Status.Created, roles.contains("oauth-admin"), unknown.status == Status.BadRequest)
+        .label("the chosen user holds oauth-admin in the new tenant, and an unknown user creates no tenant")
+    },
     test("a tenant is listed with the profile it was created on and the key its tokens are signed with") {
       for
         central <- api

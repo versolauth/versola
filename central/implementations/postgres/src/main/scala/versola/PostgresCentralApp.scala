@@ -356,6 +356,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       ClientCertificateService.live >++>
       ClientEstService.live >++>
       BootstrapService.live >++>
+      ZLayer.succeed(BootstrapService.builtInAccess) >++>
       TenantService.live >++>
       PermissionService.live >++>
       ResourceService.live >++>

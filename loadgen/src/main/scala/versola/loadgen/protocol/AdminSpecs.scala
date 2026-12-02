@@ -52,6 +52,8 @@ case class TenantSpec(
     description: String,
     securityProfile: String,
     edgeId: Option[String],
+    /** Who administers the tenant when it is created; needed only then. */
+    adminUserId: Option[String] = None,
 )
 
 /** One protected endpoint of a resource, relative to `/resources/{resourceId}` -- the part edge

@@ -12,7 +12,11 @@ import versola.central.configuration.challenges.{
   SubmissionLimits,
 }
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
+import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionRepository}
+import versola.central.configuration.resources.ResourceEndpointId
+import versola.central.configuration.roles.{BuiltInAccess, RoleId, RoleRecord, RoleRepository}
 import versola.central.configuration.{CreateTenantRequest, UpdateTenantRequest}
+import versola.central.users.UserId
 import versola.util.http.BadRequest
 import versola.util.{ReloadingCache, Secret}
 import zio.*
@@ -26,7 +30,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private val tenantRecord1 = TenantRecord(tenant1, "Tenant A", None)
   private val tenantRecord2 = TenantRecord(tenant2, "Tenant B", None)
 
-  private val createRequest = CreateTenantRequest(tenant1, "Tenant A", None, None)
+  private val createRequest = CreateTenantRequest(tenant1, "Tenant A", None, None, UserId(java.util.UUID.fromString("018f0f2a-1c7b-7000-8000-0000000000a1")))
 
   private def signableKey(kid: String, alg: String) = JwksRecord(
     kid = kid,
@@ -62,13 +66,24 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
     auditSettings = AuditSettings.default,
   )
 
-  class Env(initial: Vector[TenantRecord] = Vector.empty):
+  class Env(initial: Vector[TenantRecord] = Vector.empty, builtInAccess: BuiltInAccess = BuiltInAccess.empty):
     val cache = ReloadingCache(Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(initial)))
     val repository = stub[TenantRepository]
     val challengeSettingsService = stub[ChallengeSettingsService]
     val jwksRepository = stub[JwksRepository]
+    val permissionRepository = stub[PermissionRepository]
+    val roleRepository = stub[RoleRepository]
     val service =
-      TenantService.Impl(cache, repository, challengeSettingsService, jwksRepository, TestCentralConfig.config)
+      TenantService.Impl(
+        cache,
+        repository,
+        challengeSettingsService,
+        jwksRepository,
+        permissionRepository,
+        roleRepository,
+        builtInAccess,
+        TestCentralConfig.config,
+      )
 
   def spec = suite("TenantService")(
     test("getAllTenants returns cached tenants sorted by id") {
@@ -183,6 +198,64 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
         env.challengeSettingsService.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.standard),
       )
     },
+    test("createTenant gives the tenant the built-in permissions and roles, the registration role among them") {
+      val endpoint = ResourceEndpointId(java.util.UUID.fromString("00000000-0000-0000-0000-000000000001"))
+      val read = Permission("users:read")
+      val account = Permission("auth-settings:manage")
+      val catalog = BuiltInAccess(
+        permissions = List((read, Map("en" -> "View users"), Set(endpoint)), (account, Map("en" -> "Own account"), Set.empty)),
+        roles = List(
+          (RoleId("support"), Map("en" -> "Support"), List(read)),
+          (ChallengeSettingsRecord.DefaultRoleId, Map("en" -> "User"), List(account)),
+        ),
+      )
+      val env = new Env(builtInAccess = catalog)
+
+      for
+        _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
+        _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.permissionRepository.findPermission.succeedsWith(None)
+        _ <- env.permissionRepository.createPermission.succeedsWith(())
+        _ <- env.roleRepository.findRole.succeedsWith(None)
+        _ <- env.roleRepository.createRole.succeedsWith(())
+        _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
+        _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
+        _ <- env.service.createTenant(createRequest)
+      yield assertTrue(
+        env.permissionRepository.createPermission.calls ==
+          List((tenant1, read, Map("en" -> "View users"), Set(endpoint)), (tenant1, account, Map("en" -> "Own account"), Set.empty[ResourceEndpointId])),
+        env.roleRepository.createRole.calls ==
+          List(
+            (tenant1, RoleId("support"), Map("en" -> "Support"), List(read), true),
+            (tenant1, ChallengeSettingsRecord.DefaultRoleId, Map("en" -> "User"), List(account), true),
+          ),
+      )
+    },
+    test("createTenant leaves a built-in permission and role that the tenant already has as it is") {
+      val read = Permission("users:read")
+      val catalog = BuiltInAccess(
+        permissions = List((read, Map("en" -> "View users"), Set.empty)),
+        roles = List((RoleId("support"), Map("en" -> "Support"), List(read))),
+      )
+      val env = new Env(builtInAccess = catalog)
+      val permission = PermissionRecord(tenant1, read, Map("en" -> "edited"), Set.empty)
+      val role = RoleRecord(RoleId("support"), tenant1, Map("en" -> "edited"), Set.empty, active = false)
+
+      for
+        _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
+        _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.permissionRepository.findPermission.succeedsWith(Some(permission))
+        _ <- env.roleRepository.findRole.succeedsWith(Some(role))
+        _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
+        _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
+        _ <- env.service.createTenant(createRequest)
+      yield assertTrue(
+        env.permissionRepository.createPermission.calls.isEmpty,
+        env.permissionRepository.upsertPermission.calls.isEmpty,
+        env.roleRepository.createRole.calls.isEmpty,
+        env.roleRepository.upsertRole.calls.isEmpty,
+      )
+    },
     test("createTenant refuses a different profile for a tenant that already has settings, changing nothing") {
       val env = new Env()
 
@@ -216,17 +289,24 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     // A retry that finishes a half-made tenant names the profile again, or nothing at all.
-    test("createTenant keeps the profile of a tenant that already has settings when the request names none") {
-      val env = new Env()
+    test("createTenant for a tenant that already has settings leaves its settings, roles and permissions as they are") {
+      val read = Permission("users:read")
+      val catalog = BuiltInAccess(
+        permissions = List((read, Map("en" -> "View users"), Set.empty)),
+        roles = List((RoleId("support"), Map("en" -> "Support"), List(read))),
+      )
+      val env = new Env(builtInAccess = catalog)
 
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(Some(settingsOf(SecurityProfile.standard)))
         _ <- env.repository.createTenant.succeedsWith(())
-        _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
-        _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
       yield assertTrue(
-        env.challengeSettingsService.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.standard),
+        env.challengeSettingsService.upsertSettings.calls.isEmpty,
+        env.permissionRepository.createPermission.calls.isEmpty,
+        env.permissionRepository.upsertPermission.calls.isEmpty,
+        env.roleRepository.createRole.calls.isEmpty,
+        env.roleRepository.upsertRole.calls.isEmpty,
       )
     },
     test("getTenantSummaries reads each tenant's profile and signing key off the settings cache") {

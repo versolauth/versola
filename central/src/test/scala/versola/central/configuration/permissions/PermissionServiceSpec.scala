@@ -47,6 +47,48 @@ object PermissionServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val service = PermissionService.Impl(cache, repository, tenantRepository)
 
   def spec = suite("PermissionService")(
+    test("getEndpointsForPermissions is the endpoints of the named permissions in that tenant only, though another tenant has the same name") {
+      val sameNameElsewhere = PermissionRecord(otherTenantId, Permission("users:read"), Map.empty, Set(writeUpdateEndpointId))
+      val unheld = PermissionRecord(tenantId, Permission("users:write"), Map.empty, Set(readDetailEndpointId))
+      val env = new Env(Vector(tenantPermission, sameNameElsewhere, unheld))
+
+      for
+        mine <- env.service.getEndpointsForPermissions(tenantId, Set(Permission("users:read")))
+        theirs <- env.service.getEndpointsForPermissions(otherTenantId, Set(Permission("users:read")))
+        none <- env.service.getEndpointsForPermissions(tenantId, Set.empty)
+      yield assertTrue(mine == Set(readListEndpointId), theirs == Set(writeUpdateEndpointId), none.isEmpty)
+    },
+    test("getNamedEndpoints says which of the ids a permission of any tenant names") {
+      val env = new Env(Vector(tenantPermission, otherTenantPermission))
+
+      for
+        named <- env.service.getNamedEndpoints(Set(readListEndpointId, writeUpdateEndpointId, readManagedEndpointId))
+        nothing <- env.service.getNamedEndpoints(Set.empty)
+      yield assertTrue(named == Set(readListEndpointId, writeUpdateEndpointId), nothing.isEmpty)
+    },
+    test("getPermissionsOpening is the names, across tenants, of the permissions that open one of the endpoints") {
+      val sameNameElsewhere = PermissionRecord(otherTenantId, Permission("users:read"), Map.empty, Set(writeUpdateEndpointId))
+      val env = new Env(Vector(tenantPermission, otherTenantPermission, sameNameElsewhere))
+
+      for
+        byList <- env.service.getPermissionsOpening(Set(readListEndpointId))
+        byWrite <- env.service.getPermissionsOpening(Set(writeUpdateEndpointId))
+        byNone <- env.service.getPermissionsOpening(Set(readManagedEndpointId))
+      yield assertTrue(
+        byList == Set(Permission("users:read")),
+        byWrite == Set(Permission("users:read"), Permission("users:write")),
+        byNone.isEmpty,
+      )
+    },
+    test("findPermission reads the repository, not the cache") {
+      val stored = tenantPermission.copy(endpointIds = Set(readDetailEndpointId))
+      val env = new Env(Vector(tenantPermission))
+
+      for
+        _ <- env.repository.findPermission.succeedsWith(Some(stored))
+        found <- env.service.findPermission(tenantId, tenantPermission.id)
+      yield assertTrue(found == Some(stored), env.repository.findPermission.calls == List((tenantId, tenantPermission.id)))
+    },
     test("getTenantPermissions returns only tenant-specific permissions") {
       val env = new Env(Vector(tenantPermission, otherTenantPermission))
 

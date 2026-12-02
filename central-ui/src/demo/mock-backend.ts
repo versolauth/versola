@@ -539,7 +539,7 @@ export const defaultMyPermissions: MyPermissionsDto = {
         'oauth:read', 'oauth:manage', 'oauth:secrets',
         'access:read', 'access:manage',
         'security:read', 'security:manage',
-        'users:read', 'users:manage',
+        'users:read', 'users:manage', 'users:credentials',
         'audit:read',
         'resources:read', 'resources:manage',
         'forms:read', 'forms:manage',
@@ -898,7 +898,14 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
           return;
         }
 
+        const administrator = state.users.find(user => user.id === (payload as TenantDto & { adminUserId?: string }).adminUserId);
+        if (!administrator) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: `user '${(payload as TenantDto & { adminUserId?: string }).adminUserId}' is not known, so it cannot administer the tenant` });
+          return;
+        }
+
         state.tenants.push({ id: payload.id, description: payload.description, securityProfile: payload.securityProfile ?? 'fapi2' });
+        administrator.rolesByTenant = { ...(administrator.rolesByTenant ?? {}), [payload.id]: ['oauth-admin'] };
         state.clients[payload.id] = [];
         state.scopes[payload.id] = [];
         state.permissions[payload.id] = [];

@@ -200,7 +200,9 @@ PORT=9001 DPORT=9002 MPORT=9011 RUN_MIGRATIONS=true central/implementations/post
 PORT=9003 DPORT=9004 APORT=9007 MPORT=9008 RUN_MIGRATIONS=true auth/implementations/postgres/target/universal/stage/bin/auth-postgres-impl -Denv.path=auth/dev/env.conf
 PORT=9005 DPORT=9006 MPORT=8083 RUN_MIGRATIONS=true edge/implementations/postgres/target/universal/stage/bin/edge-postgres-impl -Denv.path=edge/dev/env.conf
 
-# 4. The tenant, the clients and the phone-OTP flow (once; central keeps them, so they survive an auth restart)
+# 4. The tenant, the clients and the phone-OTP flow (once; central keeps them, so they survive an auth restart).
+#    Central creates a tenant only for an administrator: name the bootstrap user, whose id is in the dev config
+export AF_TENANT_ADMIN_USER_ID=$(sed -n 's/^ *admin-user-id = "\(.*\)"/\1/p' auth/dev/env.conf)
 loadgen/target/universal/stage/bin/loadgen -Denv.path=loadgen/antifraud/provision.conf
 
 # 5. Now stop auth and start it again with the profile under test (env = prod, the SMS stub, the antifraud keys);

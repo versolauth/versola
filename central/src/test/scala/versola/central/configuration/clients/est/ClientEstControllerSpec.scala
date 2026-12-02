@@ -47,21 +47,37 @@ object ClientEstControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val authToken = Header.Authorization.Bearer(token())
 
-  private def call(estService: ClientEstService, request: Request): ZIO[Client & TestClient & Scope, Throwable, Response] =
+  private def call(
+      estService: ClientEstService,
+      request: Request,
+      caller: String = "svc",
+      known: Map[ClientId, versola.central.configuration.clients.OAuthClientRecord] = Map.empty,
+  ): ZIO[Client & TestClient & Scope, Throwable, Response] =
     for
       client <- ZIO.service[Client]
       tracing <- tracingLayer.build
       resources = stub[ResourceService]
+      clients = stub[versola.central.configuration.clients.OAuthClientService]
       _ <- resources.verifySecret.succeedsWith(true)
+      _ <- clients.findClientFresh.returnsZIO(id =>
+        ZIO.succeed(known.get(id).orElse(Option.when(id == ClientId("svc"))(versola.central.TestClients.escalating("svc")))),
+      )
       _ <- TestClient.addRoutes(
         Observability.handleErrors(
-          ClientEstController.routes.provideEnvironment(
+          (ClientEstController.routes @@ versola.central.audit.TestAuditHook.middleware).provideEnvironment(
             ZEnvironment[ClientEstService](estService) ++ ZEnvironment[ResourceService](resources) ++
-              ZEnvironment(TestCentralConfig.config) ++ ZEnvironment[EdgeService](stub[EdgeService]) ++ tracing,
+              ZEnvironment(TestCentralConfig.config) ++ ZEnvironment[EdgeService](stub[EdgeService]) ++ tracing ++
+              ZEnvironment[versola.central.configuration.clients.OAuthClientService](clients) ++
+              ZEnvironment[versola.central.configuration.roles.RoleService](stub[versola.central.configuration.roles.RoleService]) ++
+              ZEnvironment[versola.central.users.UserService](stub[versola.central.users.UserService]) ++
+              ZEnvironment[versola.central.configuration.permissions.PermissionService](stub[versola.central.configuration.permissions.PermissionService]) ++
+              versola.central.audit.TestAuditHook.silent,
           ),
         ),
       )
-      response <- client.batched(request)
+      response <- client.batched(
+        request.updateURL(_.addQueryParams(List(versola.central.audit.AuditHook.ActorIdParam -> caller, versola.central.audit.AuditHook.ActorClientParam -> caller))),
+      )
     yield response
 
   private def json(url: URL, body: String, auth: Option[Header.Authorization] = Some(authToken)) =
@@ -137,6 +153,32 @@ object ClientEstControllerSpec extends ZIOSpecDefault, ZIOStubs:
         )
         answer <- response.body.asJson[EstEnrollmentTokenResponse]
       yield assertTrue(response.status == Status.Created, answer == EstEnrollmentTokenResponse("TOKEN", endsAt, "CN=bank-a"))
+    },
+    test("an enrolment token is not issued for a client that holds more than the caller, and is for one that holds what the caller holds") {
+      val tenant = versola.central.configuration.tenants.TenantId("tenant-a")
+      val read = versola.central.configuration.permissions.Permission("users:read")
+      val write = versola.central.configuration.permissions.Permission("users:write")
+      val limited = versola.central.TestClients.holding("limited", tenant, Set(read))
+      val peer = versola.central.TestClients.holding("peer", tenant, Set(read))
+      val rich = versola.central.TestClients.holding("rich", tenant, Set(read, write))
+      val known = List(limited, peer, rich).map(c => c.id -> c).toMap
+      def request(id: String) =
+        Request.post(URL.root / "configuration" / "clients" / "est" / "enrollment-tokens" ++ QueryParams("clientId" -> id), Body.empty)
+          .addHeader(TestAdminAuth.basicAuthHeader)
+      val service = stub[ClientEstService]
+      for
+        _ <- service.issueEnrollmentToken.succeedsWith(ClientEstService.IssuedToken("TOKEN", endsAt, "CN=x"))
+        refused <- call(service, request("rich"), caller = "limited", known = known)
+        body <- refused.body.asString
+        refusedCalls = service.issueEnrollmentToken.calls.size
+        allowed <- call(service, request("peer"), caller = "limited", known = known)
+      yield assertTrue(
+        refused.status == Status.Forbidden,
+        body.contains("users:write"),
+        refusedCalls == 0,
+        allowed.status == Status.Created,
+        service.issueEnrollmentToken.calls.size == 1,
+      )
     },
     test("a validity that is not a number of hours is 400, not the default") {
       val service = stub[ClientEstService]

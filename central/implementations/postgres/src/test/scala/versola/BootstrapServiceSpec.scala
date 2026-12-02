@@ -4,8 +4,9 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.CentralConfig
-import versola.central.configuration.challenges.ChallengeSettingsService
+import versola.central.configuration.challenges.{ChallengeSettingsRecord, ChallengeSettingsService}
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
   AuthFactor,
@@ -96,6 +97,15 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
     CentralConfig.BootstrapConfig.UtilityClientSeed(ClientId("utils"), secret, publicKeyJwk)
 
   def spec = suite("BootstrapService")(
+    test("a tenant created later starts with the catalog that bootstrap writes: its permissions, its roles and the registration role") {
+      val access = BootstrapService.builtInAccess
+      assertTrue(
+        access.permissions == BootstrapService.permissionCatalog,
+        access.roles.map(_._1).toSet == BootstrapService.roleCatalog.map(_._1).toSet + ChallengeSettingsRecord.DefaultRoleId,
+        // every role is made of permissions the catalog defines, so a new tenant has none that names nothing
+        access.roles.flatMap(_._3).toSet.subsetOf(access.permissions.map(_._1).toSet),
+      )
+    },
     test("starts a tenant with an otp class that asks for a one-time code and a passkey class that asks for a passkey") {
       val settings = BootstrapService.defaultChallengeSettings(
         versola.central.configuration.tenants.TenantId("default"),
@@ -475,6 +485,39 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         !holders("antifraud:read").contains("viewer"),
       )
     },
+    test("the routes that change how a user signs in are users:credentials, not users:manage, and the default roles that could call them still can") {
+      import versola.central.configuration.permissions.Permission
+      val credentials = Set(endpointId("PATCH", "/users"), endpointId("DELETE", "/users/passkeys"), endpointId("POST", "/users/password/reset"))
+      def grantedBy(permission: String) =
+        BootstrapService.permissionCatalog.find(_._1 == Permission(permission)).map(_._3).getOrElse(Set.empty)
+      def holders(permission: String) =
+        BootstrapService.roleCatalog.collect { case (role, _, permissions) if permissions.contains(Permission(permission)) => role.toString }.toSet
+      // what a role can call: the endpoints of the permissions it holds
+      def callable(role: String) =
+        BootstrapService.roleCatalog.collect { case (r, _, permissions) if r.toString == role => permissions }.flatten
+          .flatMap(permission => grantedBy(permission.toString)).toSet
+      assertTrue(
+        grantedBy("users:credentials") == credentials,
+        credentials.forall(!grantedBy("users:manage").contains(_)),
+        // the account's own claims, sessions and passkey names stay with users:manage, and so does creating and deleting a user
+        grantedBy("users:manage").contains(endpointId("POST", "/users")),
+        grantedBy("users:manage").contains(endpointId("PATCH", "/users/claims")),
+        grantedBy("users:manage").contains(endpointId("PATCH", "/users/passkeys")),
+        holders("users:credentials") == holders("users:manage"),
+        holders("users:credentials") == Set("oauth-admin", "security", "support"),
+        holders("users:manage").forall(role => credentials.subsetOf(callable(role))),
+      )
+    },
+    test("access:escalate opens no endpoint, is held by the administrator role only, and by the client that provisions a deployment") {
+      val escalate = RoleGrantGuard.EscalatePermission
+      def holders(permission: versola.central.configuration.permissions.Permission) =
+        BootstrapService.roleCatalog.collect { case (role, _, permissions) if permissions.contains(permission) => role.toString }.toSet
+      assertTrue(
+        BootstrapService.permissionCatalog.find(_._1 == escalate).exists(_._3.isEmpty),
+        holders(escalate) == Set("oauth-admin"),
+        BootstrapService.utilityClientPermissions.contains(escalate),
+      )
+    },
     test("every endpoint central serves to the console is told who the caller is by query parameters, and the service endpoints are not") {
       val params = BootstrapService.actorInjects.map(r => (r.target, r.name, r.expression))
       def injected(method: String, path: String) =
@@ -502,6 +545,33 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("POST", "/users/password/reset") == BootstrapService.actorInjects,
         BootstrapService.centralInjects("DELETE", "/configuration/clients") == BootstrapService.actorInjects,
         prod.contains("GET" -> "/users/audit"),
+        // the routes the role-grant guard reads the caller of are served, and so told who the caller is (`PATCH` of the challenge settings
+        // and the EST enrolment-token route are not registered, so no administrator reaches them through edge)
+        List(
+          "PATCH" -> "/users/roles",
+          "POST" -> "/configuration/roles",
+          "PUT" -> "/configuration/roles",
+          "DELETE" -> "/configuration/roles",
+          "PUT" -> "/configuration/challenges/challenge-settings",
+          "POST" -> "/configuration/permissions",
+          "PUT" -> "/configuration/permissions",
+          "DELETE" -> "/configuration/permissions",
+          "POST" -> "/configuration/clients/web",
+          "POST" -> "/configuration/clients/native",
+          "POST" -> "/configuration/clients/service",
+          "PUT" -> "/configuration/clients/web",
+          "PUT" -> "/configuration/clients/native",
+          "PUT" -> "/configuration/clients/service",
+          "POST" -> "/configuration/clients/rotate-secret",
+          "DELETE" -> "/configuration/clients",
+          "PUT" -> "/configuration/resources",
+          "DELETE" -> "/configuration/resources",
+          "POST" -> "/users/password/reset",
+          "PATCH" -> "/users",
+          "DELETE" -> "/users/passkeys",
+          "DELETE" -> "/users",
+          "POST" -> "/users/limits/reset",
+        ).forall(route => prod.contains(route) && injected(route._1, route._2) == params),
       )
     },
     test(

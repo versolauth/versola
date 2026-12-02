@@ -2,13 +2,15 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
-import type { Edge, SecurityProfile, Tenant } from '../types';
+import type { Edge, SecurityProfile, Tenant, User } from '../types';
 import { createTenant, deleteTenant, fetchEdges, fetchTenants, updateTenant } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { copyToClipboard } from '../utils/helpers';
 import { EMPTY_RECORD_ROUTE, dispatchRecordRoute, type RecordRoute } from '../utils/record-route';
 import { confirmDiscardDraft } from '../utils/draft-guard';
 import { validateTenantId } from '../utils/validators';
+import { userLabel } from '../utils/user-display';
+import { detectUserSearchField, searchUsers } from '../utils/users-api';
 import { statusIcon } from './status-icon';
 import type { DataTableColumn, RowMenuItem, VersolaDataTable } from './data-table';
 import './content-header';
@@ -57,6 +59,12 @@ export class VersolaTenantsList extends LitElement {
   @state() private draftEdgeId = '';
   @state() private draftProfile: SecurityProfile = 'fapi2';
   @state() private formError = '';
+  /** The administrator of a tenant being created: the user who is given `oauth-admin` in it. */
+  @state() private draftAdmin: User | null = null;
+  @state() private adminQuery = '';
+  @state() private adminCandidates: User[] = [];
+  @state() private adminSearchMessage = '';
+  @state() private isSearchingAdmin = false;
   @state() private isSaving = false;
   @state() private submitted = false;
   @query('versola-data-table') private table?: VersolaDataTable<Tenant>;
@@ -100,6 +108,47 @@ export class VersolaTenantsList extends LitElement {
         font-family: var(--font-mono);
         font-size: var(--text-sm);
         overflow-wrap: anywhere;
+      }
+
+      .admin-search {
+        display: flex;
+        gap: var(--spacing-sm);
+        align-items: center;
+      }
+
+      .admin-chosen {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--spacing-sm);
+        align-items: center;
+      }
+
+      .admin-candidates {
+        list-style: none;
+        margin: var(--spacing-sm) 0 0;
+        padding: 0;
+        display: grid;
+        gap: var(--spacing-xs);
+      }
+
+      .admin-candidate {
+        display: flex;
+        width: 100%;
+        justify-content: space-between;
+        gap: var(--spacing-md);
+        padding: var(--spacing-sm) var(--spacing-md);
+        border: 1.5px solid var(--border-input);
+        border-radius: var(--radius-md);
+        background: var(--field);
+        color: var(--text-primary);
+        cursor: pointer;
+        font: inherit;
+        text-align: left;
+      }
+
+      .admin-candidate:hover,
+      .admin-candidate:focus-visible {
+        border-color: var(--accent);
       }
 
       .record-page .record-card {
@@ -183,7 +232,7 @@ export class VersolaTenantsList extends LitElement {
   private draftBaseline = '';
 
   private get draftSnapshot(): string {
-    return JSON.stringify([this.draftId, this.draftDescription, this.draftEdgeId, this.draftProfile]);
+    return JSON.stringify([this.draftId, this.draftDescription, this.draftEdgeId, this.draftProfile, this.draftAdmin?.id ?? '']);
   }
 
   /** Closing an editor with unsaved changes asks first; the draft is dropped only on a yes. */
@@ -204,6 +253,10 @@ export class VersolaTenantsList extends LitElement {
     this.draftDescription = tenant?.description ?? '';
     this.draftEdgeId = tenant?.edgeId ?? '';
     this.draftProfile = 'fapi2';
+    this.draftAdmin = null;
+    this.adminQuery = '';
+    this.adminCandidates = [];
+    this.adminSearchMessage = '';
     this.formError = '';
     this.submitted = false;
     this.isSaving = false;
@@ -218,6 +271,74 @@ export class VersolaTenantsList extends LitElement {
     return '';
   }
 
+  private get draftAdminError(): string {
+    return this.submitted && !this.draftAdmin ? 'Choose the user who will administer the tenant.' : '';
+  }
+
+  private async handleAdminSearch(event: Event) {
+    event.preventDefault();
+    const query = this.adminQuery.trim();
+    if (!query) return;
+    this.isSearchingAdmin = true;
+    this.adminSearchMessage = '';
+    try {
+      this.adminCandidates = await searchUsers(detectUserSearchField(query), query);
+      if (this.adminCandidates.length === 0) this.adminSearchMessage = 'No user matches. Search by login, email, phone (with +) or user ID.';
+    } catch (error) {
+      this.adminCandidates = [];
+      this.adminSearchMessage = error instanceof Error ? error.message : 'The search failed';
+    } finally {
+      this.isSearchingAdmin = false;
+    }
+  }
+
+  private chooseAdmin(user: User) {
+    this.draftAdmin = user;
+    this.adminCandidates = [];
+    this.adminSearchMessage = '';
+  }
+
+  private clearAdmin() {
+    this.draftAdmin = null;
+    this.adminQuery = '';
+  }
+
+  private renderAdminField() {
+    const error = this.draftAdminError;
+    if (this.draftAdmin) {
+      const user = this.draftAdmin;
+      return html`
+        <div class="form-group">
+          <div class="admin-chosen" role="group" aria-label="Administrator">
+            <span>${userLabel(user)}</span>
+            <span class="muted mono">${user.id}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click=${this.clearAdmin}>Change</button>
+          </div>
+        </div>`;
+    }
+    return html`
+      <div class="form-group">
+        <label for="tenant-admin-search">Administrator *</label>
+        <div class="admin-search">
+          <input type="text" id="tenant-admin-search" class="compact-input ${error ? 'input-error' : ''}" .value=${this.adminQuery}
+            aria-invalid=${error ? 'true' : nothing} placeholder="Login, email, phone or user ID"
+            @input=${(e: Event) => this.adminQuery = (e.target as HTMLInputElement).value}
+            @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') void this.handleAdminSearch(e); }} />
+          <button type="button" class="btn btn-secondary" ?disabled=${this.isSearchingAdmin || !this.adminQuery.trim()}
+            @click=${this.handleAdminSearch}>Find user</button>
+        </div>
+        ${error ? html`<div class="error-message" role="alert">${error}</div>` : ''}
+        ${this.adminSearchMessage ? html`<div class="hint" role="status">${this.adminSearchMessage}</div>` : ''}
+        ${this.adminCandidates.length ? html`
+          <ul class="admin-candidates" aria-label="Matching users">
+            ${this.adminCandidates.map(user => html`
+              <li><button type="button" class="admin-candidate" @click=${() => this.chooseAdmin(user)}>
+                <span>${userLabel(user)}</span><span class="muted mono">${user.id}</span>
+              </button></li>`)}
+          </ul>` : ''}
+      </div>`;
+  }
+
   private get draftDescriptionError(): string {
     return this.submitted && !this.draftDescription.trim() ? 'A description is required.' : '';
   }
@@ -228,7 +349,7 @@ export class VersolaTenantsList extends LitElement {
     this.submitted = true;
     const mode = this.editorMode;
     const group = this.editGroup;
-    if (mode === 'create' && this.draftIdError) return;
+    if (mode === 'create' && (this.draftIdError || !this.draftAdmin)) return;
     if ((mode === 'create' || group === 'general') && !this.draftDescription.trim()) return;
 
     const existing = this.openTenant;
@@ -243,7 +364,7 @@ export class VersolaTenantsList extends LitElement {
     this.formError = '';
     try {
       if (mode === 'create') {
-        await createTenant(id, description, edgeId, this.draftProfile);
+        await createTenant(id, description, edgeId, this.draftProfile, this.draftAdmin!.id);
         this.tenants = [...this.tenants, next].sort((a, b) => a.id.localeCompare(b.id));
         this.selectTenant(id);
         this.notifyTenantsUpdated();
@@ -492,6 +613,11 @@ export class VersolaTenantsList extends LitElement {
                 : html`<div class="hint" id="tenant-id-hint">Lowercase letters, digits and dashes, starting with a letter.</div>`}
             </div>
             ${this.renderDescriptionField()}
+          </div>
+          <div class="editor-box">
+            <h3>Administrator</h3>
+            <p class="editor-sub">The user who is given the <code>oauth-admin</code> role in this tenant. Only someone who may escalate creates a tenant.</p>
+            ${this.renderAdminField()}
           </div>
           <div class="editor-box">
             <h3>Security profile</h3>
