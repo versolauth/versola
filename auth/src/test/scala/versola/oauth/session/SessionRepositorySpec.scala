@@ -14,6 +14,7 @@ import versola.oauth.session.model.{
   UserAgentId,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, FencedWrites}
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
@@ -137,6 +138,13 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(withoutExpiry(found).contains(session1))
       },
+      test("findSessionOwner names the user of a session by its public id, and nobody for a public id this cell does not have") {
+        for
+          _ <- env.repository.create(sessionId1, session1, ttl, None, None)
+          owner <- env.repository.findSessionOwner(publicId1)
+          unknown <- env.repository.findSessionOwner(publicId2)
+        yield assertTrue(owner.contains(userId1), unknown.isEmpty)
+      },
       test("find returns None for non-existent session") {
         for
           found <- env.repository.findSession(sessionId1)
@@ -189,19 +197,19 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.isEmpty)
       },
-      test("prolongIdle slides idle expiry forward") {
+      test("touch slides idle expiry forward") {
         for
           _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
           _ <- TestClock.adjust(4.minutes)
-          _ <- env.repository.prolongIdle(sessionId1, 5.minutes)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, Some(5.minutes))
           _ <- TestClock.adjust(4.minutes)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(withoutExpiry(found).contains(session1))
       },
-      test("prolongIdle does not promote a session created without an idle window") {
+      test("touch does not promote a session created without an idle window") {
         for
           _ <- env.repository.create(sessionId1, session1, 1.hour, None, None)
-          _ <- env.repository.prolongIdle(sessionId1, 1.minute)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, Some(1.minute))
           _ <- TestClock.adjust(2.minutes)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(withoutExpiry(found).contains(session1))
@@ -468,12 +476,15 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
           _ <- env.repository.invalidate(sessionId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
         yield assertTrue(
           // The `sid` claim of an access token is the session's public id, and the entry ends
           // nothing the user's other sessions hold: `sid`, no issuance bound.
           entries.keySet == Set(RevocationKey.Sid(publicId1)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.expiresAt == now.plus(5.minutes)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.issuedBefore.isEmpty),
+          // the record names the session's user, so that it goes with them when they move to another cell
+          user.contains(userId1),
         )
       },
       test("a session's revocation lasts as long as the longest-lived client the session served") {
@@ -527,10 +538,12 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           none <- recorded(env)
           _ <- env.repository.invalidateByPublicId(publicId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
         yield assertTrue(
           none.isEmpty,
           entries.keySet == Set(RevocationKey.Sid(publicId1)),
           entries.get(RevocationKey.Sid(publicId1)).exists(_.expiresAt == now.plus(5.minutes)),
+          user.contains(userId1),
         )
       },
       test("invalidateByPublicIdForUser records the session of its owner, and nothing for another user's") {
@@ -542,7 +555,8 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           refused <- recorded(env)
           _ <- env.repository.invalidateByPublicIdForUser(publicId1, userId1, terms)
           entries <- recorded(env)
-        yield assertTrue(refused.isEmpty, entries.keySet == Set(RevocationKey.Sid(publicId1)))
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
+        yield assertTrue(refused.isEmpty, entries.keySet == Set(RevocationKey.Sid(publicId1)), user.contains(userId1))
       },
       test("invalidateByUserId records the user as revoked up to the instant their sessions ended") {
         for
@@ -551,7 +565,9 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           _ <- env.repository.invalidateByUserId(userId1, terms)
           entries <- recorded(env)
           entry = entries.get(RevocationKey.Sub(userId1.toString))
+          user <- env.revocationUser(RevocationKey.Sub(userId1.toString))
         yield assertTrue(
+          user.contains(userId1),
           // `sub`, bounded by issuance: a token the user obtains by logging in again afterwards is
           // issued after `issuedBefore` and must keep working.
           entries.keySet == Set(RevocationKey.Sub(userId1.toString)),
@@ -676,19 +692,46 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
           tokenAfter <- env.repository.findToken(atomicTokenId)
         yield assertTrue(tokenAfter.isEmpty)
       },
-      test("registerClient adds a client id to the session") {
+      test("touch adds a client id to the session") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1, clientId2)))
       },
-      test("registerClient is idempotent") {
+      test("touch registers a client once") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId1)
+          _ <- env.repository.touch(sessionId1, userId1, clientId1, None)
           found <- env.repository.findSession(sessionId1)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1)))
+      },
+      test("touch slides the idle expiry and registers the client in one call") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- TestClock.adjust(4.minutes)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, Some(5.minutes))
+          _ <- TestClock.adjust(4.minutes)
+          found <- env.repository.findSession(sessionId1)
+        yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId1, clientId2)))
+      },
+      test("touch writes nothing on a session of another user than the one it is made for") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- env.repository.touch(sessionId1, userId2, clientId2, Some(1.hour))
+          _ <- TestClock.adjust(6.minutes)
+          found <- env.repository.findSession(sessionId1)
+        // neither the client is registered nor the idle window slid: the session idled out as it would have
+        yield assertTrue(found.isEmpty)
+      },
+      test("touch does not bring an ended session back, nor register a client on it") {
+        for
+          _ <- env.repository.create(sessionId1, session1, 1.hour, Some(5.minutes), None)
+          _ <- env.repository.invalidate(sessionId1, terms)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, Some(1.hour))
+          found <- env.repository.findSession(sessionId1)
+          ended <- env.repository.findEndedByUserId(userId1)
+        yield assertTrue(found.isEmpty, ended.map(_.publicId) == List(publicId1))
       },
       // A conversation can outlive the session it started from (the session expired, or was ended
       // elsewhere). Both prior-session operations are guarded by `expires_at > now`, so completing
@@ -701,7 +744,7 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
         val rotated = session2.copy(userId = userId1, clients = List(ClientEntry(clientId1, Instant.EPOCH)))
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           _ <- env.repository.create(sessionId2, rotated, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId).toSet == Set(clientId1, clientId2)))
@@ -711,12 +754,83 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
       test("create does not carry over the prior session's client ids when another user signed in") {
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
-          _ <- env.repository.registerClient(sessionId1, clientId2)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
           _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId2)))
       },
+    ) ++ fenceTests(env)
+
+  /** What ends or makes a session, and the tokens and revocations that go with it, is behind the departure of the user (versolauth/versola#1051). */
+  private def fenceTests(env: SessionRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    val live = repo.create(sessionId1, session1, ttl, None, None)
+    val token = Clock.instant.flatMap(now =>
+      repo.createRefreshToken(
+        atomicTokenId,
+        None,
+        RefreshTokenRecord(
+          familyId = familyId1,
+          sessionId = sessionId1,
+          publicSessionId = publicId1,
+          userId = userId1,
+          clientId = clientId1,
+          audience = List.empty,
+          authorizationDetails = None,
+          scope = Set(ScopeToken("read")),
+          issuedAt = now,
+          expiresAt = now.plusSeconds(30.days.toSeconds),
+          requestedClaims = None,
+          uiLocales = None,
+          nonce = None,
+          amr = Set(AuthMethodRef.pwd),
+          authTime = now,
+          acr = None,
+          cnf = None,
+        ),
+        None,
+      ),
     )
+    val liveWithToken = live *> token
+    def state = repo.findSession(sessionId1).zip(repo.findToken(atomicTokenId)).zip(recorded(env))
+    def cases(label: String)(write: IO[Any, Any], snapshot: Task[Any] = state, arrange: IO[Any, Any] = liveWithToken) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
+    cases("create")(live, snapshot = repo.findSession(sessionId1), arrange = ZIO.unit) ++
+      cases("create that expires the prior session and its tokens")(
+        repo.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+      ) ++
+      cases("create that carries the prior session's tokens over")(
+        repo.create(
+          sessionId2,
+          session1.copy(publicId = publicId3),
+          ttl,
+          None,
+          Some(PriorSession.MigrateTokens(sessionId1, Set.empty, Instant.EPOCH, None)),
+        ),
+        snapshot = repo.findToken(atomicTokenId).map(_.map(record => (record.sessionId: Array[Byte]).toSeq)),
+      ) ++
+      // Another user signing in on the device ends the previous user's session and their tokens: the previous user's departure counts, not only the new one's
+      FencedWrites.cases("create for another user that expires the prior session of a user who is leaving or gone", env.departures, userId1)(
+        liveWithToken,
+        repo.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+        state,
+      ) ++
+      // The slide of the idle window and the registration of a client are writes of a row that travels with the user
+      cases("touch")(
+        repo.touch(sessionId1, userId1, clientId2, Some(5.minutes)),
+        snapshot = repo.findSession(sessionId1),
+        arrange = repo.create(sessionId1, session1, ttl, Some(1.minute), None),
+      ) ++
+      cases("invalidateByUserId")(repo.invalidateByUserId(userId1, terms)) ++
+      cases("invalidate")(repo.invalidate(sessionId1, terms)) ++
+      cases("invalidateByPublicId")(repo.invalidateByPublicId(publicId1, terms)) ++
+      cases("invalidateByPublicIdForUser")(repo.invalidateByPublicIdForUser(publicId1, userId1, terms))
 
 object SessionRepositorySpec:
-  case class Env(repository: SessionRepository, revocations: RevocationRepository)
+  case class Env(
+      repository: SessionRepository,
+      revocations: RevocationRepository,
+      // The user a stored revocation names, which no method of the trait returns: the storage's runner reads it.
+      revocationUser: RevocationKey => Task[Option[UserId]],
+      departures: DepartureFixtures,
+  )

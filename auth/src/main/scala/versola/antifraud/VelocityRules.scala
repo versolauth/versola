@@ -118,7 +118,9 @@ object VelocityRules:
           signal(keyType, window) -> (counters.count(keyType, key, window, at) + extra(keyType)).toString
     ctx.copy(signals = ctx.signals ++ counts)
 
-  /** The rules of the configured limits. Carry no state: the counts are in the context. */
+  /** The rules of the configured limits, each applied as it is: a count is the cell's own (a velocity counter is kept per cell), and so
+    * is the limit; a deployment that wants another limit in one cell gives that cell an override (see [[AntifraudTuning]]). Carry no
+    * state: the counts are in the context. */
   def rules(thresholds: Thresholds): List[AntifraudRule] =
     val limits =
       for
@@ -151,7 +153,7 @@ object VelocityRules:
     * counters are off. */
   def ruleSet(settings: VelocityCounters.Settings, tuning: AntifraudTuning): Antifraud.RuleSet =
     new Antifraud.RuleSet:
-      override def rules: UIO[List[AntifraudRule]] = ZIO.succeed(if settings.enabled then VelocityRules.rules(tuning.current.thresholds) else Nil)
+      override def rules: UIO[List[AntifraudRule]] =
+        if settings.enabled then ZIO.succeed(VelocityRules.rules(tuning.current.thresholds)) else ZIO.succeed(Nil)
 
-      override def rulesFor(ctx: AntifraudContext): UIO[List[AntifraudRule]] =
-        ZIO.succeed(if settings.enabled then VelocityRules.rules(tuning.current.thresholds) else Nil)
+      override def rulesFor(ctx: AntifraudContext): UIO[List[AntifraudRule]] = rules

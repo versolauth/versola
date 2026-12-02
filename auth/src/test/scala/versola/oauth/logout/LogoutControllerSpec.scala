@@ -11,8 +11,9 @@ import versola.oauth.model.{SessionCookie, State}
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.{ClientEntry, PublicSessionId, SessionId, SessionInfo, SessionRecord, UserAgentId}
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.UnitSpecBase
-import versola.util.http.{NoopTracing, Observability}
+import versola.util.http.{MovedReplay, NoopTracing, Observability}
 import versola.util.{Base64, MAC}
 import zio.*
 import zio.http.*
@@ -61,7 +62,7 @@ object LogoutControllerSpec extends UnitSpecBase:
       NonEmptyChunk(
         Cookie.Request(
           SessionCookie.name,
-          SessionCookie(id, 1.hour, TestEnvConfig.coreConfig.security.sessionCookieSecret).content,
+          SessionCookie(id, 1.hour, TestEnvConfig.coreConfig.security.sessionCookieSecret, cell = None).content,
         ),
       ),
     )
@@ -130,6 +131,10 @@ object LogoutControllerSpec extends UnitSpecBase:
         logoutService = stub[LogoutService]
         renderService = stub[ConversationRenderService]
         sessionService = stub[SessionService]
+        // What a test that is not about moved sessions does not set: no tombstone, and no cookie to hand over
+        _ <- sessionService.refuseMoved.succeedsWith(())
+        _ <- sessionService.refuseMovedSid.succeedsWith(())
+        _ <- sessionService.homeCookie.succeedsWith(None)
         tracing <- NoopTracing.layer.build
 
         _ <- TestClient.addRoutes(
@@ -153,6 +158,213 @@ object LogoutControllerSpec extends UnitSpecBase:
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
   val spec = suite("LogoutController")(
+    // versolauth/versola#1051: the session cookie names a session that moved to another cell with its user.
+    suite("a session that moved with its user")(
+      controllerTestCase(
+        description = "GET /logout is answered 421 moved with the cell when an edge in front will send it again, and nothing is rendered or ended",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()).addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.MisdirectedRequest,
+        setup = (_, _, sessionService) =>
+          sessionService.find.succeedsWith(None) *> sessionService.refuseMoved.failsWith(DepartureRefusal.Moved("kz-2")),
+        verify = (response, logoutService, renderService, sessionService) =>
+          response.body.asString.map(body =>
+            assertTrue(
+              body == """{"error":"moved","cell":"kz-2"}""",
+              response.headers.get(Header.CacheControl).isDefined,
+              response.headers.get(Header.SetCookie).isEmpty,
+              sessionService.refuseMoved.calls === List(rawSessionId),
+              renderService.renderLogout.calls.isEmpty,
+              logoutService.logout.calls.isEmpty,
+            ),
+          ),
+      ),
+      controllerTestCase(
+        description = "GET /logout with an id_token_hint and the cookie of a moved session is answered 421 moved the same way",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint()))
+          .addHeader(sessionCookieHeader()).addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.MisdirectedRequest,
+        setup = (_, _, sessionService) =>
+          sessionService.find.succeedsWith(None) *> sessionService.refuseMoved.failsWith(DepartureRefusal.Moved("kz-2")),
+        verify = (_, logoutService, renderService, _) =>
+          ZIO.succeed(assertTrue(renderService.renderLogout.calls.isEmpty, logoutService.logout.calls.isEmpty)),
+      ),
+      controllerTestCase(
+        description =
+          "GET /logout with no edge in front is the generic logout page, as for an unknown cookie: no tombstone is asked, and no 421 is answered",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.find.succeedsWith(None) *> sessionService.refuseMoved.failsWith(DepartureRefusal.Moved("kz-2")) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, logoutService, renderService, sessionService) =>
+          ZIO.succeed(assertTrue(
+            sessionService.refuseMoved.calls.isEmpty,
+            renderService.renderLogout.calls === List((Nil, None, None, None, None)),
+            logoutService.logout.calls.isEmpty,
+          )),
+      ),
+      controllerTestCase(
+        description = "GET /logout with the header and a cookie that names no moved session is the generic logout page, exactly as before",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()).addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.find.succeedsWith(None) *> sessionService.refuseMoved.succeedsWith(()) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, _, renderService, sessionService) =>
+          ZIO.succeed(assertTrue(sessionService.refuseMoved.calls === List(rawSessionId), renderService.renderLogout.calls.nonEmpty)),
+      ),
+      controllerTestCase(
+        description =
+          "no 421 is answered on the cookie to a request that presents no session cookie: a hint alone whose session is not a moved one ends a session here or nothing",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint()))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (logoutService, renderService, _) =>
+          logoutService.logout.succeedsWith(logoutResult) *> renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, _, _, sessionService) => ZIO.succeed(assertTrue(sessionService.refuseMoved.calls.isEmpty)),
+      ),
+      // The `id_token_hint` of the session that moved, and no cookie (versolauth/versola#557): the edge routes the request by the `sid` of the hint.
+      controllerTestCase(
+        description =
+          "GET /logout with only the id_token_hint of a session that moved is answered 421 moved with the cell when an edge in front will send it again",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint()))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.MisdirectedRequest,
+        setup = (_, _, sessionService) => sessionService.refuseMovedSid.failsWith(DepartureRefusal.Moved("kz-2")),
+        verify = (response, logoutService, renderService, sessionService) =>
+          response.body.asString.map(body =>
+            assertTrue(
+              body == """{"error":"moved","cell":"kz-2"}""",
+              response.headers.get(Header.CacheControl).isDefined,
+              sessionService.refuseMovedSid.calls === List(PublicSessionId(publicSessionId)),
+              sessionService.refuseMoved.calls.isEmpty,
+              renderService.renderLogout.calls.isEmpty,
+              logoutService.logout.calls.isEmpty,
+            ),
+          ),
+      ),
+      controllerTestCase(
+        description = "an id_token_hint alone with no edge in front is answered as before: the session is ended here, and no tombstone is asked",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint())),
+        expectedStatus = Status.Ok,
+        setup = (logoutService, renderService, sessionService) =>
+          sessionService.refuseMovedSid.failsWith(DepartureRefusal.Moved("kz-2")) *> logoutService.logout.succeedsWith(logoutResult) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, logoutService, _, sessionService) =>
+          ZIO.succeed(assertTrue(sessionService.refuseMovedSid.calls.isEmpty, logoutService.logout.calls.size == 1)),
+      ),
+      controllerTestCase(
+        description = "an id_token_hint alone whose sid is no moved session is answered as before, with an edge in front too",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint()))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (logoutService, renderService, sessionService) =>
+          sessionService.refuseMovedSid.succeedsWith(()) *> logoutService.logout.succeedsWith(logoutResult) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, logoutService, _, sessionService) =>
+          ZIO.succeed(assertTrue(sessionService.refuseMovedSid.calls.size == 1, logoutService.logout.calls.size == 1)),
+      ),
+      controllerTestCase(
+        description = "a lookup of the tombstones by sid that fails is a failure, not a session that is not there",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint()))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.InternalServerError,
+        setup = (_, _, sessionService) => sessionService.refuseMovedSid.failsWith(RuntimeException("db down")),
+      ),
+      controllerTestCase(
+        description = "an id_token_hint signed by a foreign key is dropped before any tombstone is asked: the generic logout page, no 421",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint(signingKey = foreignKey)))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.refuseMovedSid.failsWith(DepartureRefusal.Moved("kz-2")) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, logoutService, _, sessionService) =>
+          ZIO.succeed(assertTrue(sessionService.refuseMovedSid.calls.isEmpty, logoutService.logout.calls.isEmpty)),
+      ),
+      controllerTestCase(
+        description = "an id_token_hint of another issuer is dropped before any tombstone is asked, and gets exactly the answer it got before",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint(issuer = "https://other.example")))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.refuseMovedSid.failsWith(DepartureRefusal.Moved("kz-2")) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, logoutService, _, sessionService) =>
+          ZIO.succeed(assertTrue(sessionService.refuseMovedSid.calls.isEmpty, logoutService.logout.calls.isEmpty)),
+      ),
+      controllerTestCase(
+        description = "an id_token_hint that is not a token is dropped before any tombstone is asked",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", "not-a-token"))
+          .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.refuseMovedSid.failsWith(DepartureRefusal.Moved("kz-2")) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")),
+        verify = (_, _, _, sessionService) => ZIO.succeed(assertTrue(sessionService.refuseMovedSid.calls.isEmpty)),
+      ),
+      controllerTestCase(
+        description = "a session found here is not asked of the tombstones",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()).addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.find.succeedsWith(Some(sessionInfo)) *> renderService.renderLogoutConfirm.succeedsWith(
+            Response.text("<html>confirm</html>"),
+          ),
+        verify = (_, _, _, sessionService) => ZIO.succeed(assertTrue(sessionService.refuseMoved.calls.isEmpty)),
+      ),
+      controllerTestCase(
+        description = "a lookup of the tombstones that fails is a failure, not a session that is not there",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()).addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value)),
+        expectedStatus = Status.InternalServerError,
+        setup = (_, _, sessionService) =>
+          sessionService.find.succeedsWith(None) *> sessionService.refuseMoved.failsWith(RuntimeException("db down")),
+      ),
+      controllerTestCase(
+        description =
+          "the confirmation page of a session that moved here is given with the session under this cell's routing key, so that it posts here",
+        request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()),
+        expectedStatus = Status.Ok,
+        setup = (_, renderService, sessionService) =>
+          sessionService.find.succeedsWith(Some(sessionInfo)) *>
+            renderService.renderLogoutConfirm.succeedsWith(Response.text("<html>confirm</html>")) *>
+            sessionService.homeCookie.succeedsWith(
+              Some(SessionCookie(
+                rawSessionId,
+                1.hour,
+                TestEnvConfig.coreConfig.security.sessionCookieSecret,
+                cell = TestEnvConfig.cellCoreConfig.cellId,
+              )),
+            ),
+        verify = (response, _, _, sessionService) =>
+          ZIO.succeed(assertTrue(
+            response.headers(Header.SetCookie).map(_.value.name) == List(SessionCookie.name),
+            response.headers(Header.SetCookie).head.value.content.startsWith("v1.kz-1."),
+            sessionService.homeCookie.calls.size == 1,
+          )),
+      ),
+      controllerTestCase(
+        description = "a logout that ends the session expires the cookie and gives no other: one session cookie in the answer",
+        request = Request.get((URL.root / "logout").addQueryParam("id_token_hint", idTokenHint())).addHeader(sessionCookieHeader()),
+        expectedStatus = Status.Ok,
+        setup = (logoutService, renderService, sessionService) =>
+          sessionService.find.succeedsWith(Some(sessionInfo)) *> logoutService.logout.succeedsWith(logoutResult) *>
+            renderService.renderLogout.succeedsWith(Response.text("<html>logout</html>")) *>
+            sessionService.homeCookie.succeedsWith(
+              Some(SessionCookie(
+                rawSessionId,
+                1.hour,
+                TestEnvConfig.coreConfig.security.sessionCookieSecret,
+                cell = TestEnvConfig.cellCoreConfig.cellId,
+              )),
+            ),
+        verify = (response, _, _, _) =>
+          ZIO.succeed(assertTrue(
+            response.headers(Header.SetCookie).map(_.value.name) == List(SessionCookie.name),
+            response.headers(Header.SetCookie).head.value.maxAge.contains(Duration.Zero),
+          )),
+      ),
+    ),
     controllerTestCase(
       description = "GET /logout with only a session cookie renders the confirmation page instead of logging out",
       request = Request.get(URL.root / "logout").addHeader(sessionCookieHeader()),
@@ -224,6 +436,19 @@ object LogoutControllerSpec extends UnitSpecBase:
           response.headers.get(Header.SetCookie).exists { h =>
             h.renderedValue.contains(SessionCookie.name) && h.renderedValue.contains("Max-Age=0")
           },
+        )),
+    ),
+    controllerTestCase(
+      description = "POST /logout for a user who is leaving is 503 with Retry-After: the session and its cookie are left, nothing is rendered",
+      request = postWithCsrf(csrfToken(rawSessionId)),
+      expectedStatus = Status.ServiceUnavailable,
+      setup = (logoutService, _, sessionService) =>
+        sessionService.find.succeedsWith(Some(sessionInfo)) *> logoutService.logout.failsWith(DepartureRefusal.Leaving),
+      verify = (response, _, renderService, _) =>
+        ZIO.succeed(assertTrue(
+          response.headers.get("Retry-After").contains("2"),
+          renderService.renderLogout.calls.isEmpty,
+          response.headers.get(Header.SetCookie).isEmpty,
         )),
     ),
     controllerTestCase(

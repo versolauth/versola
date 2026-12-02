@@ -56,11 +56,14 @@ paths:
         - $ref: '#/components/parameters/UserAgent'
         - $ref: '#/components/parameters/SessionCookie'
         - $ref: '#/components/parameters/UserAgentCookie'
+        - $ref: '#/components/parameters/FollowMoved'
       responses:
         '303':
           $ref: '#/components/responses/SeeOther'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '421':
+          $ref: '#/components/responses/SessionMoved'
         '429':
           description: |
             This address has started too many authorization requests (600 a minute by default, burst 100; counted in shadow
@@ -82,6 +85,7 @@ paths:
         - $ref: '#/components/parameters/UserAgent'
         - $ref: '#/components/parameters/SessionCookie'
         - $ref: '#/components/parameters/UserAgentCookie'
+        - $ref: '#/components/parameters/FollowMoved'
       requestBody:
         required: true
         content:
@@ -93,6 +97,8 @@ paths:
           $ref: '#/components/responses/SeeOther'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '421':
+          $ref: '#/components/responses/SessionMoved'
         '429':
           description: |
             This address has started too many authorization requests (600 a minute by default, burst 100; counted in shadow
@@ -103,6 +109,17 @@ paths:
 
 components:
   parameters:
+    FollowMoved:
+      name: X-Versola-Follow-Moved
+      in: header
+      required: false
+      description: |
+        Sent by an edge in front of the cells on the first attempt of a request it will send again to the cell a `421 moved` names, and by
+        nothing else; an edge removes a value a client sent. See `SessionMoved`.
+      schema:
+        type: string
+        const: '1'
+
     ClientId:
       name: client_id
       in: query
@@ -454,7 +471,7 @@ components:
         type: string
 
     SessionCookie:
-      name: SSO_SESSION
+      name: __Host-SSO_SESSION
       in: cookie
       required: false
       description: |
@@ -465,7 +482,7 @@ components:
         type: string
 
     UserAgentCookie:
-      name: SSO_USER_AGENT_ID
+      name: __Host-SSO_USER_AGENT_ID
       in: cookie
       required: false
       description: Signed device identifier, used to recognise a returning browser.
@@ -539,13 +556,33 @@ components:
           enum: [query, fragment, jwt, query.jwt, fragment.jwt]
 
   responses:
+    SessionMoved:
+      description: |
+        The session cookie names a session that moved to another cell of the deployment with its user (an operator moves users between
+        cells, and their browser sessions go with them), and the request carries `X-Versola-Follow-Moved: 1`, which an edge in front of the
+        cells adds to the first attempt of a request it will send again. Answered only to a request that presents the session cookie
+        itself, which is the secret: no other request is told where a user lives. The body is exactly
+        `{"error":"moved","cell":"<cell id>"}`, never cached: the request was not served here, nothing was started or written, and the edge repeats it
+        once at the cell named, which holds the session and gives the browser the cookie under its own routing key.
+
+        A request without the header (no edge in front, or one the edge does not send again) is not answered this way: the cookie is read as no
+        session at all, and the request is a new sign-in, as for any unknown or expired cookie.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error, cell]
+            properties:
+              error: {type: string, const: moved}
+              cell: {type: string, description: The id of the cell that holds the session now.}
+
     SeeOther:
       description: |
         Every outcome is a redirect. There are three shapes:
 
         - **Authorized** — back to `redirect_uri` with `code`, `iss` (RFC 9207) and `state`, and
           `id_token` when `response_type=code id_token`.
-        - **Authentication required** — to `/challenge`, setting the `SSO_CONVERSATION`
+        - **Authentication required** — to `/challenge`, setting the `__Host-SSO_CONVERSATION`
           cookie that carries the pending authorization request.
         - **Failed** — back to `redirect_uri` with `error`, `error_description`, `error_uri`
           and `state`.
@@ -583,7 +620,7 @@ components:
               value: https://app.example.com/callback?error=invalid_request&error_description=Missing+required+parameter+-+code_challenge&state=af0ifjsldkj
         Set-Cookie:
           description: |
-            `SSO_CONVERSATION`, set only when redirecting to `/challenge`. Holds the pending
+            `__Host-SSO_CONVERSATION`, set only when redirecting to `/challenge`. Holds the pending
             authorization request and expires with the client's conversation TTL.
           schema:
             type: string

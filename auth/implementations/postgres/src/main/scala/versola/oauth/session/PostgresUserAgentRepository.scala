@@ -5,9 +5,12 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.model.UserAgentData
 import versola.oauth.session.model.{UserAgentDetails, UserAgentId, UserAgentRecord}
 import versola.user.model.UserId
+import versola.user.move.UserWriteFence.Held
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
-import zio.{Clock, Duration, Task, ZIO, ZLayer}
+import zio.{Clock, Duration, IO, Task, ZIO, ZLayer}
 
+import java.time.Instant
 import java.util.UUID
 
 class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository, BasicCodecs:
@@ -37,30 +40,48 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
             WHERE id = ANY($ids) AND expires_at > $now
           """.query[(UserAgentId, UserAgentDetails)].run().toMap
 
-  override def create(id: UserAgentId, data: UserAgentData, ttl: Duration): Task[Unit] =
-    val details = data.details
+  override def create(id: UserAgentId, data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      xa.connectMeasured("create-user-agent"):
-        sql"""
-          INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
-          VALUES (
-            $id, ${data.userId}, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
-            $now, ${now.plusSeconds(ttl.toSeconds)}
-          )
-          ON CONFLICT (id) DO NOTHING
-        """.update.run()
-    .unit
+      UserWriteFence.transactMeasured(xa, "create-user-agent")(data.userId):
+        insertRow(id, data, now, now.plusSeconds(ttl.toSeconds))
 
-  override def touch(id: UserAgentId, data: UserAgentData, ttl: Duration): Task[Boolean] =
+  /** The write of [[create]], which takes the fence of `data.userId` as an argument: only [[UserWriteFence.transactMeasured]] makes one. */
+  private def insertRow(id: UserAgentId, data: UserAgentData, now: Instant, expiresAt: Instant)(using DbCon, Held): Unit =
+    UserWriteFence.requireFor(data.userId)
     val details = data.details
-    Clock.instant.flatMap: now =>
-      xa.connectMeasured("touch-user-agent"):
-        sql"""
-          UPDATE user_agents
-          SET expires_at = ${now.plusSeconds(ttl.toSeconds)}, user_id = ${data.userId},
-              platform = ${details.platform}, os = ${details.os}, browser = ${details.browser}, version = ${details.version}
-          WHERE id = $id
-        """.update.run() > 0
+    sql"""
+      INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
+      VALUES (
+        $id, ${data.userId}, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
+        $now, $expiresAt
+      )
+      ON CONFLICT (id) DO NOTHING
+    """.update.run()
+    ()
+
+  override def touch(id: UserAgentId, data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, Boolean] =
+    // The row may be another user's (the device changed hands), who is not known until it is read: read first, and write under the fence of
+    // both, sorted by id (see [[UserWriteFence]]). A row that is gone has no owner, and is the update that finds nothing.
+    xa.connectMeasured("find-user-agent-owner"):
+      sql"SELECT user_id FROM user_agents WHERE id = $id".query[UserId].run().headOption
+    .flatMap: owner =>
+      Clock.instant.flatMap: now =>
+        UserWriteFence.transactMeasured(xa, "touch-user-agent")((data.userId :: owner.toList).distinct.map(identity[UUID])*):
+          slideRow(id, data, owner, now.plusSeconds(ttl.toSeconds))
+
+  /** The write of [[touch]]: `owner` is the row's user as it was read, and the update is made only while it still is, so that a row that
+    * changed hands in between (whose new owner this transaction holds no fence for) is not written. */
+  private def slideRow(id: UserAgentId, data: UserAgentData, owner: Option[UserId], expiresAt: Instant)(using DbCon, Held): Boolean =
+    UserWriteFence.requireFor(data.userId)
+    owner.foreach(previous => UserWriteFence.requireFor(previous))
+    val details = data.details
+    owner.exists: previous =>
+      sql"""
+        UPDATE user_agents
+        SET expires_at = $expiresAt, user_id = ${data.userId},
+            platform = ${details.platform}, os = ${details.os}, browser = ${details.browser}, version = ${details.version}
+        WHERE id = $id AND user_id = $previous
+      """.update.run() > 0
 
   override def findByUserId(userId: UserId): Task[List[UserAgentRecord]] =
     Clock.instant.flatMap: now =>
@@ -72,9 +93,9 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
           ORDER BY expires_at DESC
         """.query[UserAgentRecord].run().toList
 
-  override def forget(id: UserAgentId, userId: UserId): Task[Boolean] =
+  override def forget(id: UserAgentId, userId: UserId): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("forget-user-agent"):
+      UserWriteFence.transactMeasured(xa, "forget-user-agent")(userId):
         sql"""
           UPDATE refresh_tokens SET expires_at = $now
           WHERE expires_at > $now

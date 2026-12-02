@@ -6,6 +6,8 @@ export type ConfirmDialogOptions = {
   messageSuffix?: string;
   confirmLabel?: string;
   cancelLabel?: string;
+  /** A statement the operator ticks before the confirm button works: for what the action destroys beyond what the message says plainly. */
+  acknowledgement?: string;
 };
 
 const ACTIVE_DIALOG_ATTR = 'data-versola-confirm-dialog';
@@ -84,6 +86,25 @@ export function confirmDestructiveAction(options: ConfirmDialogOptions): Promise
           outline: 2px solid var(--focus-ring);
           outline-offset: 2px;
         }
+        .ack {
+          display: flex;
+          align-items: flex-start;
+          gap: 0.625rem;
+          margin-top: 1rem;
+          font-size: 0.875rem;
+          line-height: 1.45;
+          color: var(--text-primary);
+          cursor: pointer;
+        }
+        .ack input { flex: none; width: 1.125rem; height: 1.125rem; margin: 0.125rem 0 0; accent-color: var(--accent); }
+        .ack input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+        button:disabled {
+          background: var(--surface-inset);
+          border-color: var(--border-default);
+          color: var(--text-muted);
+          cursor: not-allowed;
+          transform: none;
+        }
         .cancel {
           background: transparent;
           border-color: var(--border-input);
@@ -112,6 +133,7 @@ export function confirmDestructiveAction(options: ConfirmDialogOptions): Promise
         <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message">
           <h2 id="confirm-title" class="title"></h2>
           <p id="confirm-message" class="message"></p>
+          <div class="ack-slot"></div>
           <div class="actions">
             <button type="button" class="cancel"></button>
             <button type="button" class="confirm"></button>
@@ -142,6 +164,16 @@ export function confirmDestructiveAction(options: ConfirmDialogOptions): Promise
     }
     cancelButton.textContent = options.cancelLabel ?? 'Cancel';
     confirmButton.textContent = options.confirmLabel ?? 'Delete';
+    if (options.acknowledgement) {
+      const ack = document.createElement('label');
+      ack.className = 'ack';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      ack.append(box, Object.assign(document.createElement('span'), { textContent: options.acknowledgement }));
+      (shadow.querySelector('.ack-slot') as HTMLDivElement).append(ack);
+      confirmButton.disabled = true;
+      box.addEventListener('change', () => { confirmButton.disabled = !box.checked; });
+    }
 
     const cleanup = (confirmed: boolean) => {
       document.removeEventListener('keydown', onKeydown);

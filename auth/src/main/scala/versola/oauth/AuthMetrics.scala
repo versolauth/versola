@@ -2,6 +2,7 @@ package versola.oauth
 
 import versola.oauth.authorize.model.AuthorizeResponse
 import versola.oauth.conversation.model.ConversationRecord
+import versola.user.move.DepartureRefusal
 import zio.UIO
 import zio.metrics.{Metric, MetricLabel}
 
@@ -15,17 +16,49 @@ object AuthMetrics:
   private val conversationStartedTotal = Metric.counter("auth_conversation_started_total")
   private val conversationCompletedTotal = Metric.counter("auth_conversation_completed_total")
   private val conversationStepTotal = Metric.counter("auth_conversation_step_total")
+  private val movedAnswersTotal = Metric.counter("auth_moved_answers_total")
+  private val movedOutChangedTotal = Metric.counter("auth_moved_out_changed_total")
+  private val moveRowsLeftOutTotal = Metric.counter("auth_move_rows_left_out_total")
   private val refreshTokenReboundTotal = Metric.counter("auth_refresh_token_rebound_total")
+  private val userWriteRefusedTotal = Metric.counter("auth_user_write_refused_total")
 
   /** A certificate-bound grant of a client registered by an edge-group name was bound to another certificate of its group
     * (RFC 8705 §7.1). Its rate is the rate at which sessions move between the edges of a group or meet a renewed certificate. */
   def refreshTokenRebound: UIO[Unit] =
     refreshTokenReboundTotal.increment
 
+  /** A request was answered `421 moved`: the user, or the refresh token, went to another cell (versolauth/versola#1051). `endpoint` is one
+    * of `token`, `userinfo`, `revoke`, `introspect`, `authorize`, `logout` (the last two for a session cookie). Its rate says how many clients still call the cell a user left. */
+  def movedAnswered(endpoint: String): UIO[Unit] =
+    movedAnswersTotal.tagged(label("endpoint", endpoint)).increment
+
+  /** A user's move was completed here although their rows had changed since the export that travelled: what was written in between
+    * did not move with them. Rare; any is worth looking at. */
+  def movedOutChanged: UIO[Unit] =
+    movedOutChangedTotal.increment
+
+  /** Rows of a user that did not travel with them (versolauth/versola#1051) because they could no longer be used where they were written,
+    * or the document was over its cap. `kind` is a `MoveShape.LeftOut.code`, a closed set. */
+  def rowsLeftOut(kind: String, count: Int): UIO[Unit] =
+    moveRowsLeftOutTotal.tagged(label("kind", kind)).incrementBy(count.toLong)
+
+  /** A write of a user's rows passed the check an endpoint makes first and was stopped by the one inside its transaction, because the move of
+    * the user began in between: the case the check inside the transaction exists for, so that its rate says how often it is what
+    * stopped a write. `state` is `leaving` or `moved`, as the departure of the user said. */
+  def userWriteRefused(refusal: DepartureRefusal): UIO[Unit] =
+    userWriteRefusedTotal.tagged(label(
+      "state",
+      refusal match
+        case DepartureRefusal.Leaving => "leaving"
+        case DepartureRefusal.Moved(_) => "moved",
+    )).increment
+
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match
       case _: AuthorizeResponse.Authorized => authorize("silent")
       case _: AuthorizeResponse.Initialize => authorize("interactive")
+      case _: AuthorizeResponse.HandedOff => authorize("handed_off")
+      case _: AuthorizeResponse.SessionMoved => authorize("session_moved")
 
   def authorizeError(reason: String): UIO[Unit] =
     authorize("error", Some(reason))

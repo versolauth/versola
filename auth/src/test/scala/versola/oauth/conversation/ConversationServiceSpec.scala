@@ -22,7 +22,8 @@ import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.*
-import versola.user.{UserRepository, UserService}
+import versola.user.move.DepartureRefusal
+import versola.user.{UserDirectory, UserRepository, UserService}
 import versola.util.*
 import versola.util.audit.AuditOutcome
 import zio.*
@@ -395,6 +396,39 @@ object ConversationServiceSpec extends UnitSpecBase:
           env.userService.register.calls.map(_._3) == List(roleIds),
         )
       },
+      test(
+        "reports the cell that takes the address when the directory refuses a registration made in a cell that takes no users, and writes nothing",
+      ) {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val taking = RoutingKey.CellId.parse("kz-2").toOption.get
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.CellNotTaking(taking))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+        yield assertTrue(result == RegistrationEntry.NotTaking(Some(taking)), env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("reports that no cell takes users when the directory says so, and writes nothing") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.NoCellTakesUsers)
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+        yield assertTrue(result == RegistrationEntry.NotTaking(None), env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("does not take another failure of the registration for a refusal: an owner in another cell, or a directory that is down, fails") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val elsewhere = RoutingKey.CellId.parse("kz-2").toOption.get
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserService.HomeCellElsewhere(elsewhere))
+          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email)).either
+          _ <- env.userService.register.failsWith(RuntimeException("central is down"))
+          down <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email)).either
+        yield assertTrue(held == Left(UserService.HomeCellElsewhere(elsewhere)), down.isLeft, env.conversationRepository.overwrite.calls.isEmpty)
+      },
       test("reports a write conflict when the conversation moved on") {
         val env = Env()
         val pending = registrationConversation.copy(registrationStep = Some(1))
@@ -672,6 +706,19 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(c == code) &&
             assertTrue(s == sessionId)
           case _ => assertTrue(false)
+      },
+      test(
+        "finish answers service unavailable, for a user leaving or gone, when the session is refused because the move began after the router's check",
+      ) {
+        val env = Env()
+        val record = consentedRecord.copy(userId = Some(userId))
+        for
+          _ <- issueCodeStubs(env)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.finish(authId, record)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.finish(authId, record)
+        yield assertTrue(leaving == ConversationResult.ServiceUnavailable, moved == ConversationResult.ServiceUnavailable)
       },
       test("the ID token of a hybrid flow reports the claims the conversation carries, verified ones included") {
         val env = Env()
@@ -962,6 +1009,19 @@ object ConversationServiceSpec extends UnitSpecBase:
           result <- env.service.finish(authId, record)
           decideTimes = env.consentService.decide.times
         yield assertTrue(result.isInstanceOf[ConversationResult.Complete], decideTimes == 0)
+      },
+      test(
+        "allowConsent answers service unavailable, and issues no code, when the grant is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        val record = conversationRecord.copy(userId = Some(userId))
+        val step = ConversationStep.Consent(requestedScope = requestedScope, allowPartial = false)
+        for
+          _ <- env.configService.get.succeedsWith(consentingClient)
+          _ = env.consentService.validateSubmission.returnsWith(Right(requestedScope))
+          _ <- env.consentService.grant.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.allowConsent(authId, record, step, requestedScope)
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.authorizationCodeRepository.create.calls.isEmpty)
       },
       test("allowConsent stores the grant and issues a code for the granted scope") {
         val env = Env()

@@ -6,8 +6,9 @@ import com.augustnagro.magnum.pg.{PgCodec, SqlArrayCodec}
 import versola.oauth.client.model.{ClientId, ScopeToken}
 import versola.oauth.consent.model.ConsentRecord
 import versola.user.model.UserId
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
-import zio.{Task, ZLayer}
+import zio.{IO, Task, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -31,8 +32,8 @@ class PostgresConsentRepository(xa: TransactorZIO) extends ConsentRepository, Ba
         .run()
         .headOption
 
-  override def upsert(record: ConsentRecord): Task[Unit] =
-    xa.connectMeasured("upsert-user-consent"):
+  override def upsert(record: ConsentRecord): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "upsert-user-consent")(record.userId):
       sql"""INSERT INTO user_consents (user_id, client_id, scope, granted_at, expires_at)
             VALUES (
               ${record.userId},
@@ -48,8 +49,8 @@ class PostgresConsentRepository(xa: TransactorZIO) extends ConsentRepository, Ba
         .update.run()
     .unit
 
-  override def delete(userId: UserId, clientId: ClientId): Task[Unit] =
-    xa.connectMeasured("delete-user-consent"):
+  override def delete(userId: UserId, clientId: ClientId): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "delete-user-consent")(userId):
       sql"""DELETE FROM user_consents WHERE user_id = $userId AND client_id = $clientId"""
         .update.run()
     .unit

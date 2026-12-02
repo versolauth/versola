@@ -6,7 +6,7 @@ import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.*
 import versola.oauth.consent.{ConsentDecision, ConsentService}
 import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep}
-import versola.oauth.conversation.{ConversationRepository, ConversationRouter, EmailSubmission, PhoneSubmission, ProofInput}
+import versola.oauth.conversation.{ConversationRepository, ConversationResult, ConversationRouter, EmailSubmission, PhoneSubmission, ProofInput}
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AuthorizationCode, AuthorizationCodeRecord}
 import versola.oauth.session.SessionService
@@ -15,22 +15,34 @@ import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.UserRepository
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.MAC
 import versola.util.http.Observability
-import versola.util.{AuthPropertyGenerator, Base64Url, CoreConfig, JWT, Secret, SecureRandom, SecurityService}
+import versola.util.{AuthPropertyGenerator, CoreConfig, JWT, Secret, SecureRandom, SecurityService}
 import zio.json.ast.Json
 import zio.json.{JsonDecoder, ast}
 import zio.prelude.{NonEmptyList, NonEmptySet}
 import zio.{Chunk, Clock, Task, UIO, ZIO, ZLayer, durationInt}
 
 import java.util.UUID
+import scala.util.control.NoStackTrace
 
 trait AuthorizeEndpointService:
 
   def authorize(request: AuthorizeRequest): Task[AuthorizeResponse]
 
+  /** A request that another cell handed to this one (`GET /challenge/handoff`, versolauth/versola#1052): it starts as at
+    * [[authorize]], and its login hint is answered in this cell, held or not, without asking central where the address
+    * goes: the cell that sent it has chosen already, and a second choice could differ (the weights may have changed
+    * between the two) and send the sign-in back. */
+  def authorizeHanded(request: AuthorizeRequest): Task[AuthorizeResponse]
+
 object AuthorizeEndpointService:
   private case class HintClaims(sub: UserId, aud: Option[Json], iss: Option[String]) derives JsonDecoder
+
+  /** The session this request is answered from moved to `cell` with its user (versolauth/versola#1051). Carries the answer out of the steps
+    * between, and is turned into [[AuthorizeResponse.SessionMoved]] by [[Impl.start]]. */
+  private final case class MovedAway(cell: String) extends RuntimeException(s"the session moved to cell $cell") with NoStackTrace
 
   /** What to do when a known identity (session- or id_token_hint-derived) no longer resolves to a user. */
   private enum MissingUserBehavior:
@@ -63,9 +75,18 @@ object AuthorizeEndpointService:
       consentService: ConsentService,
   ) extends AuthorizeEndpointService:
 
-    override def authorize(
-        request: AuthorizeRequest,
-    ): Task[AuthorizeResponse] =
+    override def authorize(request: AuthorizeRequest): Task[AuthorizeResponse] =
+      start(request, handed = false)
+
+    override def authorizeHanded(request: AuthorizeRequest): Task[AuthorizeResponse] =
+      start(request, handed = true)
+
+    private def start(request: AuthorizeRequest, handed: Boolean): Task[AuthorizeResponse] =
+      run(request, handed).catchSome:
+        // The session this request is answered from moved away with its user: nothing was started or written here.
+        case MovedAway(cell) => ZIO.succeed(AuthorizeResponse.SessionMoved(cell))
+
+    private def run(request: AuthorizeRequest, handed: Boolean): Task[AuthorizeResponse] =
       for
         // Generated upfront so every log line for this request carries auth.id, and so the same
         // id is used throughout (conversation record, cookie) rather than one being minted later
@@ -92,7 +113,17 @@ object AuthorizeEndpointService:
 
         sessionInfo <- request.sessionId match
           case None => ZIO.none
-          case Some(rawId) => sessionService.find(rawId)
+          // A cookie that names no live session here is asked of the tombstones of the sessions that moved away, so that the request can be sent
+          // to the cell the session went to; any other unknown or expired cookie is no session, as it always was.
+          case Some(rawId) =>
+            sessionService.find(rawId).flatMap:
+              case some @ Some(_) => ZIO.succeed(some)
+              case None =>
+                sessionService.refuseMoved(rawId).as(None).catchAll:
+                  case DepartureRefusal.Moved(cell) => ZIO.fail(MovedAway(cell))
+                  // A tombstone is never `leaving`; read as no session, as an unknown cookie is.
+                  case DepartureRefusal.Leaving => ZIO.none
+                  case failure: Throwable => ZIO.fail(failure)
         _ <- ZIO.foreachDiscard(sessionInfo)(info => Observability.setPriorSessionId(info.record.publicId))
         now <- Clock.instant
 
@@ -140,12 +171,13 @@ object AuthorizeEndpointService:
                   Map.empty,
                   knownUserId = Some(userId).filter(_ => leavesSomethingToVerify(flow)),
                   missingUser = MissingUserBehavior.Fallback,
+                  handed = handed,
                 )
 
           case (None, None) =>
             // ACR is voluntary (OIDC Core §3.1.2.1): without a known user we cannot verify
             // achievability, so we proceed with normal auth and omit the acr claim.
-            createConversation(authId, request, flow, registrationAvailable, uiLocales, Map.empty)
+            createConversation(authId, request, flow, registrationAvailable, uiLocales, Map.empty, handed = handed)
 
           case (Some(SessionInfo(id, session)), _) =>
             for
@@ -318,24 +350,23 @@ object AuthorizeEndpointService:
         request: AuthorizeRequest,
         uiLocales: Option[List[String]],
         csrfToken: String,
+        handed: Boolean,
     )(response: AuthorizeResponse): Task[AuthorizeResponse] =
+      // The hint is submitted as the address typed on the card would be. Where it belongs to a user of another cell the
+      // router has sealed the request and ended this conversation: the answer is then the redirect to that cell, not
+      // the first step of a conversation that is gone.
+      def hinted(submitted: Task[(ConversationResult.Render, ConversationRecord)]): Task[AuthorizeResponse] =
+        submitted.map:
+          case (ConversationResult.Handoff(seal), _) => AuthorizeResponse.HandedOff(seal)
+          case _ => response
+      def submit(authId: AuthId, submission: EmailSubmission | PhoneSubmission) =
+        if handed then conversationRouter.submitHanded(authId, submission, None, uiLocales.flatMap(_.headOption), None)
+        else conversationRouter.submit(authId, submission, uiLocales.flatMap(_.headOption), None)
       response match
         case AuthorizeResponse.Initialize(authId) =>
           request.loginHint match
-            case Some(Left(email)) =>
-              conversationRouter.submit(
-                authId,
-                EmailSubmission(email, ProofInput.NoScript, csrfToken),
-                uiLocales.flatMap(_.headOption),
-                None,
-              ).as(response)
-            case Some(Right(phone)) =>
-              conversationRouter.submit(
-                authId,
-                PhoneSubmission(phone, ProofInput.NoScript, csrfToken),
-                uiLocales.flatMap(_.headOption),
-                None,
-              ).as(response)
+            case Some(Left(email)) => hinted(submit(authId, EmailSubmission(email, ProofInput.NoScript, csrfToken)))
+            case Some(Right(phone)) => hinted(submit(authId, PhoneSubmission(phone, ProofInput.NoScript, csrfToken)))
             case None => ZIO.succeed(response)
         case _ => ZIO.succeed(response)
 
@@ -347,6 +378,7 @@ object AuthorizeEndpointService:
         uiLocales: Option[List[String]],
         amr: Map[PassedAuthFactor, PassedFactorRecord],
         applyHint: Boolean = true,
+        handed: Boolean = false,
         knownUserId: Option[UserId] = None,
         targetAcr: Option[Acr] = None,
         missingUser: MissingUserBehavior = MissingUserBehavior.Ignore,
@@ -435,7 +467,7 @@ object AuthorizeEndpointService:
           // step entirely and advance straight to the required challenges.
           if effectiveUserId.isDefined then
             conversationRouter.advance(authId, conversation).as(r)
-          else if applyHint then applyLoginHint(request, uiLocales, csrfToken)(r)
+          else if applyHint then applyLoginHint(request, uiLocales, csrfToken, handed)(r)
           else ZIO.succeed(r)
       yield result
 
@@ -457,8 +489,13 @@ object AuthorizeEndpointService:
         idleTtl <- ZIO.unless(grantedScope.contains(ScopeToken.OfflineAccess))(
           configurationService.getSessionIdleTtl(request.clientId),
         )
-        _ <- ZIO.foreachDiscard(idleTtl.flatten)(sessionService.prolongIdle(sessionInfo.id, _))
-        _ <- sessionService.registerClient(sessionInfo.id, request.clientId)
+        // One transaction under the fence of the session's user. A user who is leaving is asked to come back in a moment; one who left is sent
+        // where they went, as a cookie of a session that moved is.
+        _ <- sessionService.touch(sessionInfo, request.clientId, idleTtl.flatten).catchAll:
+          case DepartureRefusal.Moved(cell) => ZIO.fail(MovedAway(cell))
+          case DepartureRefusal.Leaving =>
+            ZIO.fail(Error.TemporarilyUnavailable(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode))
+          case failure: Throwable => ZIO.fail(failure)
         code <- authPropertyGenerator.nextAuthorizationCode
         accessToken <- authPropertyGenerator.nextAccessToken
         familyId <- authPropertyGenerator.nextRefreshTokenFamilyId
@@ -516,7 +553,7 @@ object AuthorizeEndpointService:
         // key's algorithm -- so the key has to be resolved before the hash, not alongside it.
         client <- configurationService.get(request.clientId)
         signingKey <- jwksService.signingKey(client.tenantId)
-        cHash = JWT.leftHalfHash(Base64Url.encode(code), signingKey.algorithm)
+        cHash = JWT.leftHalfHash(AuthorizationCode.present(code), signingKey.algorithm)
         // FAPI 1.0 Advanced §5.2.2-4: `s_hash` binds the id_token to the `state` it was
         // issued for, the same way `c_hash` binds it to the code. Absent when the request
         // carried no state, since there is then nothing to bind to.

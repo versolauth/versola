@@ -31,6 +31,7 @@ import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.{UserId, UserRecord}
+import versola.user.move.DepartureRefusal
 import versola.user.{UserRepository, UserService}
 import versola.util.audit.AuditOutcome
 import versola.util.{AuthPropertyGenerator, MAC, SecureRandom, SecurityService, UnitSpecBase}
@@ -375,6 +376,23 @@ object PasskeyConversationServiceSpec extends UnitSpecBase:
         yield assertTrue(
           result == ConversationResult.RenderStep(credentialStep.copy(passkeyRequest = None, passkeyFailed = true)),
           recordedSubjects == Set("ip:1.2.3.4", "cred-123"),
+        )
+      },
+      test(
+        "answer service unavailable, and count no failure against the credential, when the usage is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        val record = baseRecord.copy(step = credentialStep.copy(passkeyRequest = Some("req-state")))
+        for
+          _ <- env.webAuthnService.credentialIdFromResponse.succeedsWith(Some("cred-123"))
+          _ <- env.submissionLimiter.statusForSubjects.succeedsWith(LimitStatus.Allowed)
+          _ <- env.configService.getPasskeySettings.succeedsWith(Some(passkeySettings))
+          _ <- env.webAuthnService.finishAssertion.failsWith(versola.oauth.challenge.passkey.WebAuthnError.UserAway(DepartureRefusal.Leaving))
+          result <- env.service.finishPasskeyAssertion(authId, record, assertionResponse, None)
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          env.submissionLimiter.recordLimit.calls.isEmpty,
+          env.conversationRepository.overwrite.calls.isEmpty,
         )
       },
       test("deny, rather than offer another try, when a passkey-only assertion fails verification") {
@@ -1080,6 +1098,19 @@ object PasskeyConversationServiceSpec extends UnitSpecBase:
           _ <- env.userAgentRepository.create.succeedsWith(())
           result <- env.service.finishPasskeyEnroll(authId, recordWithUser, enrollStep, "resp", PasskeyName("my-passkey"))
         yield assertTrue(result == ConversationResult.StepPassed(recordWithUser))
+      },
+      test(
+        "answer service unavailable, not a failed enrollment, when the passkey is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        val recordWithUser = baseRecord.copy(userId = Some(userId))
+        val enrollStep = ConversationStep.PasskeyEnroll("reg-req", "{}")
+        for
+          _ <- env.configService.getPasskeySettings.succeedsWith(Some(passkeySettings))
+          _ <-
+            env.webAuthnService.finishRegistration.failsWith(versola.oauth.challenge.passkey.WebAuthnError.UserAway(DepartureRefusal.Moved("kz-2")))
+          result <- env.service.finishPasskeyEnroll(authId, recordWithUser, enrollStep, "resp", PasskeyName("my-passkey"))
+        yield assertTrue(result == ConversationResult.ServiceUnavailable)
       },
       test("re-render enroll step with enrollFailed flag when registration fails") {
         val env = Env()

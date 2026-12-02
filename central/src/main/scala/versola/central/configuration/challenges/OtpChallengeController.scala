@@ -5,7 +5,8 @@ import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.roles.RoleRepository
 import versola.central.configuration.tenants.TenantId
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.configuration.topology.CellRegistry
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import versola.util.Patch.applyTo
 import versola.util.http.BadRequest
 import zio.ZIO
@@ -13,7 +14,7 @@ import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
 
 object OtpChallengeController extends AuditedController:
-  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & RoleRepository
+  type Env = Tracing & OtpChallengeService & ChallengeSettingsService & ResourceService & CentralConfig & EdgeService & CellRegistry & RoleRepository
 
   def endpoints = List(
     getTemplatesEndpoint,
@@ -39,7 +40,7 @@ object OtpChallengeController extends AuditedController:
   val syncTemplatesEndpoint =
     (Method.GET / "configuration" / "challenges" / "otp-templates" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[OtpChallengeService]
         templates <- service.getSyncTemplates
       yield Response.json(GetOtpTemplatesResponse(templates).toJson)
@@ -87,7 +88,7 @@ object OtpChallengeController extends AuditedController:
   val syncChallengeSettingsEndpoint =
     (Method.GET / "configuration" / "challenges" / "challenge-settings" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[ChallengeSettingsService]
         settings <- service.getAllSettings
       yield Response.json(GetAllChallengeSettingsResponse(settings).toJson)

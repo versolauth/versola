@@ -4,6 +4,7 @@ import org.scalamock.stubs.ZIOStubs
 import versola.central.CentralConfig.UserOutboxConfig
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellId
 import versola.util.{Email, Patch, Phone}
 import zio.json.ast.Json
 import zio.test.*
@@ -51,6 +52,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(record))
         _ <- client.upsertUser.failsWith(new RuntimeException("Auth call failed: 500 boom"))
         _ <- repo.rescheduleEvent.succeedsWith(())
@@ -76,6 +78,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(record))
         _ <- client.upsertUser.succeedsWith(())
         _ <- repo.deleteEvent.succeedsWith(())
@@ -97,6 +100,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.returnsZIOOnCall:
           case 1 => ZIO.succeed(Vector(record))
           case 2 => ZIO.succeed(Vector.empty)
@@ -116,6 +120,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.returnsZIOOnCall:
           case 1 => ZIO.succeed(Vector(record))
           case 2 => ZIO.succeed(Vector.empty)
@@ -138,6 +143,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(record))
         _ <- client.upsertUser.failsWith(new RuntimeException("Auth unavailable"))
         _ <- repo.rescheduleEvent.succeedsWith(())
@@ -158,6 +164,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.failsWith(new RuntimeException("db unavailable"))
         fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
         semaphore <- Semaphore.make(1)
@@ -175,6 +182,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(failedRecord))
         _ <- client.upsertUser.failsWith(new RuntimeException("Permanent failure"))
         _ <- repo.moveToDeadLetter.failsWith(new RuntimeException("write failed"))
@@ -193,6 +201,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(record))
         _ <- client.upsertUser.failsWith(new RuntimeException("Auth call failed"))
         _ <- repo.rescheduleEvent.failsWith(new RuntimeException("write failed"))
@@ -211,6 +220,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(record))
         _ <- client.upsertUser.succeedsWith(())
         _ <- repo.deleteEvent.failsWith(new RuntimeException("delete failed"))
@@ -228,14 +238,18 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val tenantId = TenantId("tenant-a")
       val roleId = RoleId("admin")
       val rolesEvent = record.copy(event = OutboxEvent.UpdateUserRoles(userId, tenantId, Set(roleId), Set.empty))
-      val deleteEvent = record.copy(id = UUID.fromString("00000000-0000-0000-0000-000000000098"), event = OutboxEvent.DeleteUser(userId))
+      val deleteEvent = record.copy(
+        id = UUID.fromString("00000000-0000-0000-0000-000000000098"),
+        event = OutboxEvent.DeleteUser(userId = userId, cell = Some(CellId("kz-1"))),
+      )
       val repo = stub[UserRepository]
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(rolesEvent, deleteEvent))
         _ <- client.updateUserRoles.succeedsWith(())
-        _ <- client.deleteUser.succeedsWith(())
+        _ <- client.deleteUserOf.succeedsWith(())
         _ <- repo.deleteEvent.succeedsWith(())
 
         fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
@@ -244,7 +258,53 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- processor.processOnce
       yield assertTrue(
         client.updateUserRoles.calls == List((userId, tenantId, Set(roleId), Set.empty)),
-        client.deleteUser.calls == List(userId),
+        // Addressed to the cell the event names; the directory no longer says where the user was.
+        client.deleteUserOf.calls == List((Some(CellId("kz-1")), userId)),
+        client.deleteUser.calls.isEmpty,
+      )
+    },
+    test("dispatch of a DeleteUser of a user of no cell is addressed to no cell") {
+      val deleteEvent = record.copy(event = OutboxEvent.DeleteUser(userId = userId, cell = None))
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+
+      for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
+        _ <- repo.claimDueEvents.succeedsWith(Vector(deleteEvent))
+        _ <- client.deleteUserOf.succeedsWith(())
+        _ <- repo.deleteEvent.succeedsWith(())
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.processOnce
+      yield assertTrue(client.deleteUserOf.calls == List((None, userId)))
+    },
+    // versolauth/versola#1041
+    test("dispatch sends a PatchUser as a patch: what it names, and nothing of the identifiers it does not") {
+      val version = UUID.fromString("00000000-0000-0000-0000-000000000097")
+      val patch = OutboxEvent.PatchUser(
+        userId = userId,
+        version = version,
+        email = Some(Patch.Deleted),
+        phone = Some(Patch.Modified(Phone("+15551234567"))),
+        login = None,
+      )
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+
+      for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
+        _ <- repo.claimDueEvents.succeedsWith(Vector(record.copy(event = patch)))
+        _ <- client.patchUser.succeedsWith(())
+        _ <- repo.deleteEvent.succeedsWith(())
+
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.processOnce
+      yield assertTrue(
+        client.patchUser.calls == List((userId, version, Some(Patch.Deleted), Some(Patch.Modified(Phone("+15551234567"))), None)),
+        client.upsertUser.calls.isEmpty,
       )
     },
     test("start forks a background poll loop that runs after the initial delay") {
@@ -252,6 +312,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector.empty)
         fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
         semaphore <- Semaphore.make(1)
@@ -265,6 +326,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector.empty)
         fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
         semaphore <- Semaphore.make(1)
@@ -285,6 +347,7 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       val client = stub[AuthClient]
 
       for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         _ <- repo.claimDueEvents.succeedsWith(Vector(failedRecord))
         _ <- client.upsertUser.failsWith(new RuntimeException("Permanent failure"))
         _ <- repo.moveToDeadLetter.succeedsWith(())
@@ -304,5 +367,47 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           repo.deleteEvent.calls.isEmpty,
           error.isDefined,
         )
+    },
+    test("an event of a user who is being moved is deferred without counting an attempt and is not dead-lettered") {
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+      val atLimit = record.copy(attempts = config.maxAttempts - 1)
+
+      for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
+        _ <- repo.claimDueEvents.succeedsWith(Vector(atLimit))
+        _ <- client.upsertUser.failsWith(AuthClient.UserLeavingCell)
+        _ <- repo.deferEvent.succeedsWith(())
+
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.processOnce
+      yield assertTrue(
+        repo.deferEvent.calls == List((eventId, config.pollInterval)),
+        repo.rescheduleEvent.calls.isEmpty,
+        repo.moveToDeadLetter.calls.isEmpty,
+        repo.deleteEvent.calls.isEmpty,
+      )
+    },
+    test("a change queued for a user who was deleted meanwhile is delivered nowhere and removed") {
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+
+      for
+        _ <- repo.find.succeedsWith(None)
+        _ <- repo.claimDueEvents.succeedsWith(Vector(record))
+        _ <- repo.deleteEvent.succeedsWith(())
+
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.processOnce
+        logs <- ZTestLogger.logOutput
+      yield assertTrue(
+        client.upsertUser.calls.isEmpty,
+        repo.deleteEvent.calls == List(eventId),
+        logs.count(_.logLevel == zio.LogLevel.Warning) == 1,
+      )
     },
   )

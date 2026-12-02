@@ -4,15 +4,24 @@ import versola.oauth.client.model.TenantId
 import versola.oauth.revocation.RevocationTerms
 import versola.role.model.RoleId
 import versola.user.model.*
+import versola.user.move.DepartureRefusal
 import versola.util.{Email, Patch, Phone}
-import zio.Task
 import zio.json.ast.Json
+import zio.{IO, Task}
 
 import java.util.UUID
 
+/** What changes the rows of a user fails with [[DepartureRefusal]] when the user is leaving this cell or has left it (versolauth/versola#1051):
+  * the check is made inside the transaction that writes, under the lock the start of a move takes, so a write that is answered
+  * is a write that travels with the user, and one that is refused wrote nothing. The creation of an account is no such write
+  * (see [[register]]). */
 trait UserRepository:
   /** Atomically resolves or creates a registration account and grants its tenant roles. Central
     * has already claimed the credential and returned the canonical `userId` before this is called.
+    *
+    * Not behind the departure check: an account is created for a credential nobody holds, and no move can be in progress for
+    * an account that is not there. (A credential that is held already is not a registration, and a sign-in of a user who is leaving is
+    * refused before it reaches this.)
     *
     * The credential is always one a confirmed OTP was just sent to, so the account comes back with
     * its `email_verified` / `phone_number_verified` claim already set, in the same statement.
@@ -36,15 +45,27 @@ trait UserRepository:
       email: Option[Email],
       phone: Option[Phone],
       login: Option[Login],
-  ): Task[Unit]
+  ): IO[Throwable | DepartureRefusal, Unit]
 
-  def patchClaims(id: UserId, patch: Json.Obj): Task[Unit]
+  /** Changes the identifiers named and keeps the others: `None` keeps, `Patch.Deleted` removes, `Patch.Modified`
+    * replaces. Ordered by `version` like [[upsert]], so a change that arrives behind a newer one is ignored; a
+    * verified flag goes with the contact it was earned for. A no-op for an unknown id.
+    */
+  def patch(
+      id: UserId,
+      version: UUID,
+      email: Option[Patch[Email]],
+      phone: Option[Patch[Phone]],
+      login: Option[Patch[Login]],
+  ): IO[Throwable | DepartureRefusal, Unit]
+
+  def patchClaims(id: UserId, patch: Json.Obj): IO[Throwable | DepartureRefusal, Unit]
 
   /** Removes the account and every row keyed by it, in one transaction: sessions and their user
     * agents, refresh tokens, authorization codes, in-flight conversations, passkeys, passwords,
     * roles, consents, and the throttling records of the account's identifiers. A no-op for an
     * unknown id. */
-  def delete(id: UserId): Task[Unit]
+  def delete(id: UserId): IO[Throwable | DepartureRefusal, Unit]
 
   def findRolesByUserAndTenant(userId: UserId, tenantId: TenantId): Task[List[RoleId]]
 
@@ -66,7 +87,7 @@ trait UserRepository:
       add: Set[RoleId],
       remove: Set[RoleId],
       revocation: RevocationTerms,
-  ): Task[Unit]
+  ): IO[Throwable | DepartureRefusal, Unit]
 
   /** Marks the given credential as verified for this user by setting its `email_verified` /
     * `phone_number_verified` claim in `claims`, and returns the user's claims after the update.
@@ -76,4 +97,4 @@ trait UserRepository:
     * still matches the credential the OTP was sent to, so a concurrent upsert that
     * swapped in a different email/phone cannot accidentally get verified; `None` then.
     */
-  def markVerified(userId: UserId, credential: Either[Email, Phone]): Task[Option[Json.Obj]]
+  def markVerified(userId: UserId, credential: Either[Email, Phone]): IO[Throwable | DepartureRefusal, Option[Json.Obj]]

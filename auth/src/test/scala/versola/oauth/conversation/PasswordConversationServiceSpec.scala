@@ -30,6 +30,7 @@ import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.{Login, UserId, UserRecord}
+import versola.user.move.DepartureRefusal
 import versola.user.{UserRepository, UserService}
 import versola.util.audit.AuditOutcome
 import versola.util.{AuthPropertyGenerator, Email, MAC, Phone, SecureRandom, SecurityService, UnitSpecBase}
@@ -881,6 +882,20 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
             case ConversationResult.StepPassed(updated) =>
               !updated.needsPasswordChange && updated.amr.contains(PassedAuthFactor.password)
             case _ => false,
+        )
+      },
+      test(
+        "answers service unavailable, charges no failure and stores nothing, when the password is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        for
+          _ <- env.submissionLimiter.statusForSubjects.succeedsWith(LimitStatus.Allowed)
+          _ <- env.passwordService.setPassword.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.setNewPassword(passwordRecord, setPasswordStep, password, authId)
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          env.submissionLimiter.recordLimitAll.calls.isEmpty,
+          env.conversationRepository.overwrite.calls.isEmpty,
         )
       },
       test("reports a write conflict when the accepted password cannot be persisted") {

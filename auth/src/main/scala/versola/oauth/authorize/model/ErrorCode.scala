@@ -20,3 +20,4 @@ private[authorize] object ErrorCode:
   val InvalidRequestObject: ErrorCode = "invalid_request_object"
   val InvalidDpopProof: ErrorCode = "invalid_dpop_proof"
   val UseDpopNonce: ErrorCode = "use_dpop_nonce"
+  val TemporarilyUnavailable: ErrorCode = "temporarily_unavailable"

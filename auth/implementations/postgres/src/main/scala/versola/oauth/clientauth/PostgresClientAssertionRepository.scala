@@ -30,6 +30,16 @@ class PostgresClientAssertionRepository(xa: TransactorZIO) extends ClientAsserti
       """.query[Int].run()
         .nonEmpty
 
+  override def isRecorded(clientId: String, jti: String): Task[Boolean] =
+    xa.connectMeasured("find-client-assertion"):
+      // The slot is not known without the expiry the record was made with, so every slot is named: each is then one lookup by its
+      // key, where a query without the slot would read the whole ring.
+      sql"""
+        SELECT 1 FROM client_assertions
+        WHERE slot = ANY(${PostgresClientAssertionRepository.Slots}) AND digest = ${digestOf(clientId, jti)}
+        LIMIT 1
+      """.query[Int].run().nonEmpty
+
   /** Truncates the one slot that can no longer hold a valid assertion.
     *
     * The asymmetry `PostgresDpopProofRepository.evictStaleSlot` describes holds here too:
@@ -66,6 +76,8 @@ object PostgresClientAssertionRepository:
     */
   val SlotCount = 12
   val SlotWidth: Duration = 120.seconds
+
+  private val Slots: Array[Int] = Array.range(0, SlotCount)
 
   /** How far apart two instances' clocks may be before the ring stops being safe; see
     * `PostgresDpopProofRepository.MaxClockSkew`, which this matches. */

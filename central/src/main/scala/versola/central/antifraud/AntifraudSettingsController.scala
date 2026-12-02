@@ -29,7 +29,7 @@ import zio.json.ast.Json
 object AntifraudSettingsController extends AuditedController:
   type Env = Tracing & ResourceService & AntifraudSettingsService
 
-  def endpoints = List(getEndpoint, putEndpoint, patchEndpoint, deleteEndpoint)
+  def endpoints = List(getEndpoint, putEndpoint, patchEndpoint, deleteEndpoint, cellLimitsEndpoint, putCellLimitsEndpoint, deleteCellLimitsEndpoint)
 
   private def versioned(settings: VersionedAntifraudSettings): Response =
     Response.json(settings.toJson).addHeader(Header.Custom("ETag", EntityVersion.etag(settings.version)))
@@ -108,6 +108,43 @@ object AntifraudSettingsController extends AuditedController:
           response <- guarded(service.reset(body, expected).as(Response.status(Status.NoContent)))
         yield response
     }
+
+  /** The overrides of the cells' limits, every one there is (see [[AntifraudCellLimits]]). */
+  val cellLimitsEndpoint =
+    (Method.GET / "antifraud" / "settings" / "cells").audited(Audit.Unrecorded) -> handler { (request: Request) =>
+      for
+        _ <- authorizeBasic(request)
+        overrides <- ZIO.serviceWithZIO[AntifraudSettingsService](_.cellLimits)
+      yield Response.json(overrides.toJson)
+    }
+
+  /** Sets what a cell applies in place of the settings, for the limits that belong to a cell. The caller is in the body, where edge
+    * puts it. No version: the override of a cell is a declared desired state, and the audit log says who set it. */
+  val putCellLimitsEndpoint =
+    (Method.PUT / "antifraud" / "settings" / "cells").audited(Audit.change("antifraud-settings", Audit.update, targetType = Some("cell"))) ->
+      handler { (request: Request) =>
+        for
+          _ <- authorizeBasic(request)
+          body <- request.bodyAs[PutAntifraudCellLimitsRequest]
+          _ <- Audit.target(body.cellId)
+          _ <- Audit.changed(body.limits)
+          service <- ZIO.service[AntifraudSettingsService]
+          response <- guarded(service.putCellLimits(body).map(done => Response.json(done.toJson)))
+        yield response
+      }
+
+  /** Takes the override away: the cell applies the settings again. */
+  val deleteCellLimitsEndpoint =
+    (Method.DELETE / "antifraud" / "settings" / "cells").audited(Audit.change("antifraud-settings", Audit.delete, targetType = Some("cell"))) ->
+      handler { (request: Request) =>
+        for
+          _ <- authorizeBasic(request)
+          body <- request.bodyAs[DeleteAntifraudCellLimitsRequest]
+          _ <- Audit.target(body.cellId)
+          service <- ZIO.service[AntifraudSettingsService]
+          response <- guarded(service.deleteCellLimits(body).as(Response.status(Status.NoContent)))
+        yield response
+      }
 
   /** The version the request names, in `If-Match` or in the body; a header that is not a version is a bad request. */
   private def expectedVersion(request: Request, field: Option[Long]): IO[BadRequest, Option[Long]] =
