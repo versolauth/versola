@@ -288,17 +288,24 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     // A retry that finishes a half-made tenant names the profile again, or nothing at all.
-    test("createTenant keeps the profile of a tenant that already has settings when the request names none") {
-      val env = new Env()
+    test("createTenant for a tenant that already has settings leaves its settings, roles and permissions as they are") {
+      val read = Permission("users:read")
+      val catalog = BuiltInAccess(
+        permissions = List((read, Map("en" -> "View users"), Set.empty)),
+        roles = List((RoleId("support"), Map("en" -> "Support"), List(read))),
+      )
+      val env = new Env(builtInAccess = catalog)
 
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(Some(settingsOf(SecurityProfile.standard)))
         _ <- env.repository.createTenant.succeedsWith(())
-        _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
-        _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
       yield assertTrue(
-        env.challengeSettingsService.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.standard),
+        env.challengeSettingsService.upsertSettings.calls.isEmpty,
+        env.permissionRepository.createPermission.calls.isEmpty,
+        env.permissionRepository.upsertPermission.calls.isEmpty,
+        env.roleRepository.createRole.calls.isEmpty,
+        env.roleRepository.upsertRole.calls.isEmpty,
       )
     },
     test("getTenantSummaries reads each tenant's profile and signing key off the settings cache") {

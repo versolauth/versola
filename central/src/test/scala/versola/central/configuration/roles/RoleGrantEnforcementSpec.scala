@@ -47,6 +47,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
   private val admin = RoleId("oauth-admin")
   private val ghost = RoleId("ghost")
   private val customer = RoleId("customer")
+  /** A role that holds `access:escalate` and what the administrator holds: `access:escalate` opens no endpoint. */
+  private val operator = RoleId("operator")
   private val ordersRead = Permission("orders:read")
   /** Tenants that have defined roles besides the two of the requests, and one that has not. */
   private val third = TenantId("tenant-c")
@@ -64,6 +66,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
     viewer -> role(viewer, Set(usersRead)),
     admin -> role(admin, Set(usersManage, accessManage, securityManage)),
     customer -> role(customer, Set(ordersRead)),
+    operator -> role(operator, held + escalate),
   )
 
   private def endpoint(n: Int) = ResourceEndpointId(UUID.fromString(s"018f0f2a-1c7b-7000-8000-00000000e0$n$n"))
@@ -158,6 +161,27 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       ),
     ).addHeader(json)
 
+  private def createResource(
+      create: Vector[CreateResourceEndpointRequest],
+      url: URL = asActor(URL.empty / "configuration" / "resources"),
+  ) =
+    Request(
+      method = Method.POST,
+      url = url,
+      body = Body.fromString(
+        CreateResourceRequest(
+          tenantId = tenant,
+          resourceId = ResourceId("new-resource"),
+          resource = ResourceUri("https://new.example"),
+          audience = Nil,
+          endpoints = create,
+          internal = false,
+          audienceRateLimits = Nil,
+          partnerId = None,
+        ).toJson,
+      ),
+    ).addHeader(json)
+
   private def deleteResource(resourceId: ResourceId, url: URL = asActor(URL.empty / "configuration" / "resources")) =
     Request.delete(url.addQueryParams(List("resourceId" -> resourceId.toString)))
 
@@ -190,6 +214,8 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       targetRoles: Map[(UserId, TenantId), List[RoleId]] = Map.empty,
       centralEndpoints: Set[ResourceEndpointId] = centralRecord.endpoints.map(_.id).toSet,
       tenantsWithRoles: Set[TenantId] = Set(actorTenant, tenant),
+      /** What the permission service answers for the endpoints of the admin API; `None` reads it off the permissions. */
+      openersOfCentral: Option[Set[Permission]] = None,
   ): ZIO[Scope, Throwable, Run] =
     (for
       client <- ZIO.service[Client]
@@ -241,7 +267,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       _ <- permissionService.updatePermission.succeedsWith(())
       _ <- permissionService.deletePermission.succeedsWith(())
       _ <- permissionService.getPermissionsOpening.returnsZIO(ids =>
-        ZIO.succeed(permissionRecords.values.filter(_.endpointIds.exists(ids.contains)).map(_.id).toSet),
+        ZIO.succeed(openersOfCentral.getOrElse(permissionRecords.values.filter(_.endpointIds.exists(ids.contains)).map(_.id).toSet)),
       )
       _ <- permissionService.getNamedEndpoints.returnsZIO(ids => ZIO.succeed(ids.intersect(namedEndpoints)))
       _ <- resources.findResource.returnsZIO(id =>
@@ -249,6 +275,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       )
       _ <- resources.getCentralEndpointIds.succeedsWith(centralEndpoints)
       _ <- resources.updateResource.succeedsWith(Right(()))
+      _ <- resources.createResource.succeedsWith(Right((ResourceId("new-resource"), None)))
       _ <- resources.deleteResource.succeedsWith(())
       _ <- users.patch.succeedsWith(())
       _ <- users.patchClaims.succeedsWith(())
@@ -653,6 +680,19 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
         for r <- run(updateResource(Vector(endpointRequest(writeUsers, "POST", "/configuration/tenants"))))
         yield assertTrue(r.response.status == Status.Forbidden, r.resourceService.updateResource.calls.isEmpty, r.body.contains(writeUsers.toString))
       },
+      test("a new resource may not define an id that a permission names, unless the caller may escalate; a fresh id is fine") {
+        for
+          named <- run(createResource(Vector(endpointRequest(readUsers, "GET", "/anything"))))
+          fresh <- run(createResource(Vector(endpointRequest(freshEndpoint, "GET", "/reports"))))
+          escalator <- run(createResource(Vector(endpointRequest(readUsers, "GET", "/anything"))), userHolds = held + escalate)
+        yield assertTrue(
+          named.response.status == Status.Forbidden,
+          named.resourceService.createResource.calls.isEmpty,
+          named.body.contains(readUsers.toString),
+          fresh.response.status == Status.Created,
+          escalator.response.status == Status.Created,
+        )
+      },
       test("a user that holds access:escalate points an endpoint wherever they like") {
         for r <- run(updateResource(Vector(endpointRequest(readUsers, "POST", "/configuration/tenants"))), userHolds = held + escalate)
         yield assertTrue(r.response.status == Status.NoContent, r.resourceService.updateResource.calls.size == 1)
@@ -774,6 +814,14 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
             },
           ),
       ),
+      test("a user who holds access:escalate is an administrator, though the permission opens no endpoint: refused, and the permission is named") {
+        for r <- run(resetPassword(otherUser), targetRoles = Map((otherUser, tenant) -> List(operator)))
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.resetPassword.calls.isEmpty, r.body.contains("access:escalate"))
+      },
+      test("when no permission opens the endpoints of the admin API, the call is refused, not read as nobody being an administrator") {
+        for r <- run(resetPassword(otherUser), targetRoles = Map((otherUser, tenant) -> List(customer)), openersOfCentral = Some(Set.empty))
+        yield assertTrue(r.response.status == Status.Forbidden, r.users.resetPassword.calls.isEmpty)
+      },
       test("the roles of the target are read in every tenant that has roles: an admin role in the caller's tenant or in a third tenant refuses") {
         val tenants = Set(actorTenant, tenant, third)
         for

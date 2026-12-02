@@ -193,6 +193,13 @@ object RoleGrantGuard:
         _ <- refuseBeyond(caller.held, current, "a role may be deleted only if it holds nothing the caller does not hold")
       yield ()
 
+  /** `POST /configuration/tenants`: a new tenant is created with the built-in roles, the one that holds every permission among them,
+    * and a role's assignments live with the user in `auth`, where they outlast a tenant: whoever may create a tenant hands out what
+    * those roles grant to every account that was ever given a role of that name there. Only a caller that may escalate does that. */
+  def checkTenantCreate: ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    ZIO.fail(Denied("a tenant is created with the built-in roles, which hold every permission, so only a caller that may escalate creates one"))
+      .unless(caller.escalates).unit
+
   /** The challenge settings of a tenant: the roles that are added to `defaultRoles`, which every new registration is given, are
     * roles that grant nothing the caller does not hold. */
   def checkDefaultRoles(tenantId: TenantId, added: Set[RoleId]): ZIO[Env, Throwable, Unit] =
@@ -332,7 +339,8 @@ object RoleGrantGuard:
                 roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenant))
                 permissions <- ZIO.serviceWithZIO[RoleService](_.getActivePermissionsForRoles(tenant, roleIds.toSet))
               yield permissions
-          beyond = missing(caller.held, held.flatten.toSet.intersect(adminPlane))
+          // `access:escalate` opens no endpoint and so is in no admin-plane set, but whoever holds it is an administrator all the same
+          beyond = missing(caller.held, held.flatten.toSet.intersect(adminPlane + EscalatePermission))
           _ <- ZIO.fail(
             Denied(
               "the credentials of a user may be changed only if the user holds no permission of the admin API that the caller does not hold; " +
@@ -350,7 +358,10 @@ object RoleGrantGuard:
   private def adminPlanePermissions: ZIO[Env, Throwable, Set[Permission]] =
     ZIO.serviceWithZIO[ResourceService](_.getCentralEndpointIds).flatMap: ids =>
       if ids.isEmpty then ZIO.fail(Denied("the endpoints of the admin API are not known, so what a user holds of it cannot be checked"))
-      else ZIO.serviceWithZIO[PermissionService](_.getPermissionsOpening(ids))
+      else
+        ZIO.serviceWithZIO[PermissionService](_.getPermissionsOpening(ids)).filterOrFail(_.nonEmpty)(
+          Denied("no permission opens the endpoints of the admin API, so what a user holds of it cannot be checked"),
+        )
 
   /** The endpoints the permissions the caller holds open, in the tenant of their token (of the client's record). */
   private def reachable(caller: Caller): ZIO[Env, Throwable, Set[ResourceEndpointId]] =

@@ -3,6 +3,7 @@ package versola.central.configuration.tenants
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.authorizeBasic
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.{CreateTenantRequest, GetAllTenantsResponse, TenantResponse, UpdateTenantRequest}
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.{EncoderOps, JsonCodec}
@@ -10,7 +11,7 @@ import zio.schema.*
 import zio.{Cause, ZIO}
 
 object TenantController extends AuditedController:
-  type Env = Tracing & TenantService & ResourceService
+  type Env = Tracing & TenantService & ResourceService & RoleGrantGuard.Env
 
   def endpoints = List(
     getAllTenantsEndpoint,
@@ -38,13 +39,14 @@ object TenantController extends AuditedController:
 
   val createTenantEndpoint =
     (Method.POST / "configuration" / "tenants").audited(Audit.change("tenant", Audit.create)) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[TenantService]
         body <- request.bodyAs[CreateTenantRequest]
         _ <- Audit.target(body.id)
+        _ <- RoleGrantGuard.checkTenantCreate
         _ <- service.createTenant(body)
-      yield Response.status(Status.Created)
+      yield Response.status(Status.Created)).catchSome(RoleGrantGuard.refused)
     }
 
   val updateTenantEndpoint =

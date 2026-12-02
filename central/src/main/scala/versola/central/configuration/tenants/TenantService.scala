@@ -95,12 +95,10 @@ object TenantService:
         request: CreateTenantRequest,
     ): Task[Unit] =
       for
-        // The upsert below lets a retry finish a creation that failed half way, which also
-        // makes this call a way to re-seed a tenant that already exists. The profile is the one
-        // thing that must not move that way: it is fixed at creation, so a request that names a
-        // different one for a tenant that already has settings is refused, and one that names
-        // none keeps the one it has. The check is repeated by the write itself, which leaves a
-        // stored profile alone: a creation racing this one under another profile is refused there.
+        // A retry finishes a creation that failed half way (a tenant without settings). The profile is fixed at creation: a
+        // request that names a different one for a tenant that already has settings is refused, and one that names none keeps
+        // the one it has. The check is repeated by the write itself, which leaves a stored profile alone: a creation racing
+        // this one under another profile is refused there.
         existing <- challengeSettingsService.getSettings(request.id)
         profile = request.securityProfile
           .orElse(existing.map(_.securityProfile))
@@ -111,20 +109,24 @@ object TenantService:
               "which cannot be changed after the tenant is created",
           ))
         _ <- tenantRepository.createTenant(request.id, request.description, request.edgeId.map(EdgeId(_)))
-        // The permissions and roles every tenant starts with, the one that self-registered accounts get among them (the
-        // tenant's `defaultRoles` below name it). Only what is missing is created: a call for a tenant that exists, which
-        // finishes a creation that failed half way, does not undo what an administrator changed there.
-        _ <- builtInAccess.seedMissing(request.id, permissionRepository, roleRepository)
-        // A new tenant starts on the same key the rest of the deployment prefers. Left unset
-        // it would instead fall back to auth's legacy configured key, quietly signing under
-        // an algorithm nobody chose for it.
-        keys <- jwksRepository.getAll
-        _ <- challengeSettingsService.upsertSettings(
-          defaultChallengeSettings(request.id, SubmissionLimits.recommended)
-            .copy(signingKeyId = JwksRecord.preferredSigningKey(keys).map(_.kid), securityProfile = profile),
-        ).mapError:
-          case error: ChallengeSettingsService.ValidationError.SecurityProfileFixed => BadRequest(error.message)
-          case other => other
+        // A tenant that has settings exists: calling this again does not touch what an administrator changed there, neither the
+        // settings nor the roles and permissions. A creation that failed before its settings were written has none, and a call
+        // finishes it.
+        _ <- ZIO.when(existing.isEmpty):
+          for
+            // The permissions and roles every tenant starts with, the one that self-registered accounts get among them (the
+            // tenant's `defaultRoles` below name it).
+            _ <- builtInAccess.seedMissing(request.id, permissionRepository, roleRepository)
+            // A new tenant starts on the same key the rest of the deployment prefers. Left unset it would instead fall back to
+            // auth's legacy configured key, quietly signing under an algorithm nobody chose for it.
+            keys <- jwksRepository.getAll
+            _ <- challengeSettingsService.upsertSettings(
+              defaultChallengeSettings(request.id, SubmissionLimits.recommended)
+                .copy(signingKeyId = JwksRecord.preferredSigningKey(keys).map(_.kid), securityProfile = profile),
+            ).mapError:
+              case error: ChallengeSettingsService.ValidationError.SecurityProfileFixed => BadRequest(error.message)
+              case other => other
+          yield ()
       yield ()
 
     override def updateTenant(

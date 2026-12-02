@@ -261,8 +261,9 @@ paths:
       description: |
         Creates the tenant with its challenge settings, and with the built-in permissions and roles that the default tenant
         has (a `read` and a `manage` permission per area of the admin API, the roles made of them, and the `user` role that
-        self-registered accounts get). A permission or role the tenant already has is left as it is, so calling this again
-        for an existing tenant finishes a creation that failed half way and undoes no change.
+        self-registered accounts get). Calling this again for a tenant that has settings changes nothing there: it finishes
+        only a creation that failed before the settings were written. Because the built-in roles hold every permission,
+        only a caller that may escalate (`access:escalate`) creates a tenant; any other answers 403.
       operationId: createTenant
       requestBody:
         required: true
@@ -275,6 +276,8 @@ paths:
           description: Tenant created.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Tenants]
       summary: Update a tenant
@@ -796,6 +799,8 @@ paths:
           description: The resource or one of its endpoints is invalid. There is no body, the reason is in central's log.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Resources]
       summary: Update a resource

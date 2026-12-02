@@ -2,7 +2,13 @@ package versola.central.configuration.tenants
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.TestClients
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
+import versola.central.configuration.clients.{OAuthClientRecord, OAuthClientService}
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.roles.RoleService
+import versola.central.users.UserService
 import versola.central.configuration.challenges.SecurityProfile
 import versola.central.configuration.resources.ResourceService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
@@ -50,25 +56,31 @@ object TenantControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus: Status,
       setup: Stub[TenantService] => UIO[Unit] = _ => ZIO.unit,
       verify: (Response, Stub[TenantService]) => Task[TestResult] = (_, _) => ZIO.succeed(assertTrue(true)),
+      /** The client that calls: one that may escalate, unless the case says otherwise. */
+      caller: OAuthClientRecord = TestClients.escalating("svc"),
   ) =
     test(description) {
       for
         client <- ZIO.service[Client]
         service = stub[TenantService]
         resourceService = stub[ResourceService]
+        clients = stub[OAuthClientService]
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            TenantController.routes.provideEnvironment(
+            (TenantController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment(service) ++ tracing ++ ZEnvironment[CentralConfig](config) ++
-                ZEnvironment[ResourceService](resourceService),
+                ZEnvironment[ResourceService](resourceService) ++ ZEnvironment[RoleService](stub[RoleService]) ++
+                ZEnvironment[UserService](stub[UserService]) ++ ZEnvironment[OAuthClientService](clients) ++
+                ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,
             ),
           ),
         )
         _ <- resourceService.verifySecret.succeedsWith(true)
+        _ <- clients.findClientFresh.succeedsWith(Some(caller))
         _ <- setup(service)
         response <- client.batched(
-          request
+          request.updateURL(_.addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc")))
             .addHeader(Header.Accept(MediaType.application.json))
             .addHeader(TestAdminAuth.basicAuthHeader),
         )
@@ -94,6 +106,17 @@ object TenantControllerSpec extends ZIOSpecDefault, ZIOStubs:
             ),
           ),
         ),
+    ),
+    controllerTestCase(
+      description = "a tenant is not created by a caller that may not escalate: it is created with the built-in roles",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "configuration" / "tenants",
+        body = Body.fromString(createRequest.toJson),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Forbidden,
+      caller = TestClients.holding("svc", TenantId("default"), Set(versola.central.configuration.permissions.Permission("tenants:manage"))),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.createTenant.calls.isEmpty)),
     ),
     controllerTestCase(
       description = "create tenant",

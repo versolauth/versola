@@ -26,11 +26,16 @@ final case class BuiltInAccess(
       _ <- ZIO.foreachDiscard(permissions): (permission, description, endpoints) =>
         permissionRepo.findPermission(tenantId, permission).flatMap:
           case Some(_) => ZIO.unit
-          case None => permissionRepo.createPermission(tenantId, permission, description, endpoints)
+          // two creations of the same tenant at once: the one that loses the insert finds it there
+          case None => permissionRepo.createPermission(tenantId, permission, description, endpoints).catchAll(error =>
+            permissionRepo.findPermission(tenantId, permission).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
+          )
       _ <- ZIO.foreachDiscard(roles): (id, description, rolePermissions) =>
         roleRepo.findRole(tenantId, id).flatMap:
           case Some(_) => ZIO.unit
-          case None => roleRepo.createRole(tenantId, id, description, rolePermissions, active = true)
+          case None => roleRepo.createRole(tenantId, id, description, rolePermissions, active = true).catchAll(error =>
+            roleRepo.findRole(tenantId, id).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
+          )
     yield ()
 
 object BuiltInAccess:

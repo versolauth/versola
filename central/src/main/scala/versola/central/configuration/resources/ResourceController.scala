@@ -59,17 +59,19 @@ object ResourceController extends AuditedController:
       Audit.create,
       revealsSecret = true,
     )) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[ResourceService]
         body <- request.bodyAs[CreateResourceRequest]
         _ <- Audit.target(body.resourceId)
         _ <- Audit.tenant(body.tenantId)
+        // an endpoint id is what a permission names, so a new resource may not define one that a permission already names
+        _ <- RoleGrantGuard.checkResourceUpdate(body.resourceId, body.endpoints, Set.empty)
         result <- service.createResource(body).tap(refused)
       yield result match
         case Right((resourceId, secret)) =>
           Response.json(CreateResourceResponse(resourceId, secret.map(Base64Url.encode)).toJson).status(Status.Created)
-        case Left(error) => Response.status(Status.BadRequest)
+        case Left(error) => Response.status(Status.BadRequest)).catchSome(RoleGrantGuard.refused)
     }
 
   val updateResourceRoute =
