@@ -25,6 +25,10 @@ object TenantApiSpec extends CentralApiSpec:
   private def listed(central: CentralApi)(expect: Chunk[Json.Obj] => Boolean): Task[Chunk[Json.Obj]] =
     eventually(find(central))(expect)
 
+  private val expectedRoles = Set("oauth-admin", "security", "support", "frontend-developer", "auditor", "viewer", "user")
+  private val expectedPermissions =
+    Set("users:read", "users:manage", "users:credentials", "access:manage", "access:escalate", "auth-settings:manage")
+
   def spec = suite("Central API: tenants")(
     test("a created tenant is listed with the description it was given") {
       for
@@ -42,15 +46,19 @@ object TenantApiSpec extends CentralApiSpec:
         central <- api
         id <- CentralApi.id("e2e-tenant")
         _ <- central.post(path, Fixtures.tenant(id))
-        roles <- central.get("/configuration/roles", "tenantId" -> id).flatMap(_.items("roles"))
-        permissions <- central.get("/configuration/permissions", "tenantId" -> id).flatMap(_.items("permissions"))
+        // The listings are served from caches that refresh after the commit, so the built-ins show up a moment later
+        roles <- eventually(central.get("/configuration/roles", "tenantId" -> id).flatMap(_.items("roles")))(
+          rows => expectedRoles.subsetOf(rows.flatMap(_.str("id")).toSet),
+        )
+        permissions <- eventually(central.get("/configuration/permissions", "tenantId" -> id).flatMap(_.items("permissions")))(
+          rows => expectedPermissions.subsetOf(rows.flatMap(_.str("permission")).toSet),
+        )
         _ <- central.delete(path, "tenantId" -> id)
         roleIds = roles.flatMap(_.str("id")).toSet
         permissionIds = permissions.flatMap(_.str("permission")).toSet
       yield assertTrue(
-        Set("oauth-admin", "security", "support", "frontend-developer", "auditor", "viewer", "user").subsetOf(roleIds),
-        Set("users:read", "users:manage", "users:credentials", "access:manage", "access:escalate", "auth-settings:manage")
-          .subsetOf(permissionIds),
+        expectedRoles.subsetOf(roleIds),
+        expectedPermissions.subsetOf(permissionIds),
       ).label("a new tenant must hold what the default tenant is seeded with")
     },
     test("the administrator named when the tenant is created is given oauth-admin in it") {
