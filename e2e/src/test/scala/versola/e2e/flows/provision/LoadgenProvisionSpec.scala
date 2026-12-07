@@ -88,7 +88,9 @@ object LoadgenProvisionSpec extends ZIOSpec[Client & E2EConfig & EdgeApi & OAuth
         tenantId <- CentralApi.id("e2e-lg-fapi2")
         // Becomes part of a resource id, which central holds to `^[a-z][a-z0-9-]*$`.
         namespace = "lg" + tenantId.filter(_.isLetterOrDigit).toLowerCase.takeRight(10)
-        config = fapi2Provision(c, tenantId, namespace)
+        // Central creates a tenant only for an administrator: the one bootstrap seeded
+        adminId <- centralApi.tenantAdminId
+        config = fapi2Provision(c, tenantId, namespace).copy(tenantAdminUserId = Some(adminId))
         flows <- FlowResources.load
         blueprint = CampaignBlueprint(targets(c), config, flows)
         admin <- HttpAdminClient.make(client, targets(c), config)
