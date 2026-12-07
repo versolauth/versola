@@ -18,7 +18,7 @@
 import { expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import type { MockConfigState } from './mocks';
-import { ACTIVITY_NOW, activityAudit, reuseEventId } from './user-activity-fixtures.ts';
+import { ACTIVITY_NOW, activityAudit, movedActivityAuditWithout, reuseEventId } from './user-activity-fixtures.ts';
 
 export type DocsTheme = 'dark' | 'light';
 type MockState = Partial<MockConfigState>;
@@ -56,8 +56,8 @@ export type DocsShot = FrameShot | CropShot | LoginShot;
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const tenant = 'tenant-alpha';
 const standardTenants = [
-  { id: tenant, description: 'Alpha Workspace', edgeId: null, securityProfile: 'standard' as const },
-  { id: 'tenant-bravo', description: 'Bravo Workspace', edgeId: null },
+  { id: tenant, description: 'Alpha Workspace', edgeGroupId: null, securityProfile: 'standard' as const },
+  { id: 'tenant-bravo', description: 'Bravo Workspace', edgeGroupId: null },
 ];
 
 // ---------------------------------------------------------------------------------------------
@@ -450,12 +450,64 @@ export const realThemeCss: Act = async page => {
 // Global data
 
 const edgeTenants = [
-  { id: 'acme', description: 'Acme', edgeId: 'edge-default' },
-  { id: 'acme-fapi', description: 'Acme FAPI', edgeId: 'edge-default', securityProfile: 'fapi2' as const },
-  { id: 'default', description: 'Default', edgeId: 'edge-default' },
+  { id: 'acme', description: 'Acme', edgeGroupId: 'default' },
+  { id: 'acme-fapi', description: 'Acme FAPI', edgeGroupId: 'default', securityProfile: 'fapi2' as const },
+  { id: 'default', description: 'Default', edgeGroupId: 'default' },
 ];
 const edges = [{ id: 'edge-default', hasOldKey: false, requireDpopNonce: true, tenants: ['acme', 'acme-fapi', 'default'], clients: [] }];
 const edgesState: MockState = { tenants: edgeTenants, edges };
+/** A public RSA JWK of 2048 bits that is none of a real key. */
+const exampleKey = (kid: string) => ({ kty: 'RSA', kid, n: `${'q'.repeat(342 - kid.length)}${kid}`, e: 'AQAB' });
+const cellsState: MockState = {
+  tenants: edgeTenants,
+  partitions: [{ id: 'kz' }],
+  regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
+  cells: [
+    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240 },
+    { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, tokens: 12, sessions: 7, tokensUntil: '2026-12-01T10:00:00Z' },
+    { id: 'kz-3', regionId: 'astana', internalUrl: 'http://auth-kz-3.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-3-2026')], users: 9120 },
+  ],
+  moves: [
+    { userId: '0193c2e4-7b1a-7c3e-9f00-5a1d2b3c4d5e', from: 'kz-2', to: 'kz-1', phase: 'leaving', reason: 'drain', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:00:05Z', attempts: 0 },
+    { userId: '0193c2e4-7b1a-7c3e-9f00-5a1d2b3c4d5f', from: 'kz-2', to: 'kz-3', phase: 'flipped', reason: 'drain', startedAt: '2026-11-20T09:00:00Z', updatedAt: '2026-11-20T09:30:00Z', attempts: 2, error: 'complete_failed' },
+    { userId: '0193c2e4-7b1a-7c3e-9f00-5a1d2b3c4d60', from: 'kz-1', to: 'kz-3', phase: 'failed', reason: 'admin', startedAt: '2026-11-19T09:00:00Z', updatedAt: '2026-11-19T09:10:00Z', attempts: 5, error: 'target_has_user' },
+    { userId: '0193c2e4-7b1a-7c3e-9f00-5a1d2b3c4d61', from: 'kz-1', to: 'kz-3', phase: 'done', reason: 'admin', startedAt: '2026-11-18T09:00:00Z', updatedAt: '2026-11-18T09:10:00Z', attempts: 0 },
+  ],
+  edges: [
+    { id: 'edge-almaty', hasOldKey: false, requireDpopNonce: true, tenants: ['acme', 'acme-fapi', 'default'], clients: [], regionId: 'almaty' },
+    { id: 'edge-astana', hasOldKey: false, requireDpopNonce: true, tenants: ['acme', 'acme-fapi', 'default'], clients: [], regionId: 'astana' },
+  ],
+};
+
+// A cell that is not configured as the others of its partition are, and moving part of a cell that is under way.
+const cellsDifferState: MockState = {
+  ...cellsState,
+  cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, settingsDiffer: ['issuer', 'passwords-secret'] } : cell),
+};
+/** A closed cell with no users left in it, which is what a cell is when it is deleted: its answers for moved-out users go to an heir first. */
+const cellsClosedState: MockState = {
+  ...cellsState,
+  moves: [],
+  cells: (cellsState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, state: 'closed', weight: 0, users: 0, tokens: 14, sessions: 6, tokensUntil: '2027-02-10T10:00:00Z' } : cell),
+};
+/** The same cell when users moved out of it inside the audit retention: their history is in its database and nowhere else. */
+const cellsAuditHistoryState: MockState = {
+  ...cellsClosedState,
+  cells: (cellsClosedState.cells ?? []).map(cell => cell.id === 'kz-3' ? { ...cell, auditHistory: { users: 3, more: false, keptUntil: '2026-12-08T10:00:00Z' } } : cell),
+};
+/** The same cell once its deletion has been asked for: its answers are being copied to kz-1. */
+const cellsRetiringState: MockState = {
+  ...cellsClosedState,
+  cells: (cellsClosedState.cells ?? []).map(cell => cell.id === 'kz-3'
+    ? { ...cell, retirement: { id: '00000000-0000-7000-8000-000000000003', heir: 'kz-1', state: 'running', copied: 120, total: 400, failure: null, startedAt: '2026-11-29T10:00:00Z', updatedAt: '2026-11-29T10:01:00Z' } }
+    : cell),
+};
+const cellsRebalanceState: MockState = {
+  ...cellsState,
+  rebalances: [
+    { id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', to: 'kz-3', count: 500, moved: 180, failed: 2, remaining: 318, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:12:00Z' },
+  ],
+};
 
 const deliverySettingsState: MockState = {
   deliverySettings: {
@@ -486,7 +538,7 @@ const jwksState: MockState = {
 // The keys screen also shows who signs with a key, from the tenants' own settings.
 const keysState: MockState = {
   ...jwksState,
-  tenants: [{ id: tenant, description: 'Alpha Workspace', edgeId: null, securityProfile: 'fapi2' as const, signingKeyId: 'central-es256' }],
+  tenants: [{ id: tenant, description: 'Alpha Workspace', edgeGroupId: null, securityProfile: 'fapi2' as const, signingKeyId: 'central-es256' }],
 };
 
 const serverMetadata = {
@@ -598,6 +650,17 @@ const userLoaded: Act = async page => {
   await expect(page.getByRole('region', { name: 'Identifiers' })).toContainText('dana@example.com');
   await expect(page.getByRole('region', { name: 'Delete user' })).toBeVisible();
 };
+// Move to another cell: the dialog of the Security actions card, where the user record names its cell.
+const userMoveState = (): MockState => ({
+  ...userClientsState(),
+  partitions: [{ id: 'kz' }],
+  regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
+  cells: [
+    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')] },
+    { id: 'kz-2', regionId: 'astana', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-2-2026')] },
+  ],
+  userCells: { [dana.id]: 'kz-1' },
+});
 const userDevicesPath = `${userPath}&tab=devices`;
 // Devices: signed-in devices, apps with access and passkeys.
 const userDevicesLoaded: Act = async page => {
@@ -612,6 +675,8 @@ const userDevicesLoaded: Act = async page => {
 
 // The user's Activity page: the audit report of the shared fixture (example.com addresses), at its fixed "now".
 const userActivityState = (): MockState => ({ ...userClientsState(), userAudit: { [dana.id]: activityAudit() } });
+/** The same user after a move between cells, when the cell they left did not answer. */
+const userActivityMovedState = (): MockState => ({ ...userClientsState(), userAudit: { [dana.id]: movedActivityAuditWithout('unavailable') } });
 const userActivityLoaded: Act = async page => {
   await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'Timeline' }).locator('tr.event-row')).toHaveCount(10);
@@ -846,6 +911,132 @@ const consoleShots: DocsShot[] = [
   { name: 'console/client-wizard-service-2-basics', kind: 'frame', fullPage: true, path: clientsPath, state: { ...alpha, tenants: standardTenants }, before: serviceBasics },
   { name: 'console/client-wizard-service-3-signin', kind: 'frame', fullPage: true, path: clientsPath, state: { ...alpha, tenants: standardTenants }, before: servicePermissions },
   { name: 'console/client-wizard-service-4-review', kind: 'frame', fullPage: true, path: clientsPath, state: { ...alpha, tenants: standardTenants }, before: serviceReview },
+
+  // Cells
+  {
+    name: 'console/cells-list', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await expect(page.locator('versola-data-table').first().getByRole('columnheader')).toHaveText(['Cell', 'Region', 'State', 'Weight', 'Users', 'Moving', 'Address', 'Actions']);
+      await expect(page.getByRole('region', { name: 'Region almaty' })).toContainText('edge-almaty');
+      await expect(page.getByRole('region', { name: 'User moves' })).toContainText('Draining the cell');
+    },
+  },
+  {
+    name: 'console/cell-moves', kind: 'frame', fullPage: true, path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      const moves = page.getByRole('region', { name: 'User moves' });
+      await expect(moves.getByRole('row')).toHaveCount(5);
+      await expect(moves.getByRole('status')).toContainText('flipped but not complete');
+    },
+  },
+  {
+    name: 'console/cell-record', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Placement' })).toContainText('New users are placed here');
+      await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Public keys' })).toContainText('kz-1-2026');
+      await expect(sidePanel(page, 'kz-1').getByRole('region', { name: 'Users and moves' })).toContainText('Carried browser sessions');
+    },
+  },
+  {
+    name: 'console/cell-limits', kind: 'frame', path: '/?view=cells&tenant=default',
+    state: {
+      ...cellsState,
+      cellLimits: [{
+        cellId: 'kz-1',
+        limits: {
+          ip: { perMinute: 0, perTenMinutes: 0, perHour: 9, perDay: 0, weight: 20 },
+          smsLimits: { default: { sentPerHour: 40, minVolume: 0, minConversion: 0.1 }, byPrefix: {} },
+        },
+      }],
+    },
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      const limits = sidePanel(page, 'kz-1').getByRole('region', { name: 'Antifraud limits' });
+      await expect(limits).toContainText('Overrides the default limits');
+      await expect(limits).toContainText('9 per hour');
+      await limits.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: 'console/cell-drain', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+      await expect(sidePanel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Carried refresh tokens');
+      await expect(sidePanel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Carried browser sessions');
+    },
+  },
+  {
+    name: 'console/cell-delete-dialog', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsClosedState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await sidePanel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+      await expect(dialog).toContainText('these answers go to an heir');
+      await expect(dialog.getByLabel('Heir (Optional)')).toContainText('Chosen automatically');
+      await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeVisible();
+    },
+  },
+  {
+    name: 'console/cell-delete-audit', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsAuditHistoryState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await sidePanel(page, 'kz-3').getByRole('button', { name: 'Delete cell kz-3', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
+      await expect(dialog.getByRole('note')).toContainText('The cell holds the audit history of users that moved out of it');
+      await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeDisabled();
+    },
+  },
+  {
+    name: 'console/cell-retiring', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsRetiringState,
+    before: async page => {
+      const row = page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' });
+      await expect(row).toContainText('Retiring');
+      await expect(row).toContainText('To kz-1 · 120 of 400 copied');
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      const retirement = sidePanel(page, 'kz-3').getByRole('region', { name: 'Retirement' });
+      await expect(retirement).toContainText('120 of 400 copied');
+      await retirement.scrollIntoViewIfNeeded();
+    },
+  },
+  {
+    name: 'console/cell-rebalance-dialog', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+      await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Move users out of kz-1' });
+      await expect(dialog).toContainText('The cell holds 18240 users.');
+      await dialog.getByLabel('Number of users').fill('500');
+      await dialog.getByLabel('Target cell (Optional)').selectOption('kz-3');
+    },
+  },
+  {
+    name: 'console/cell-rebalance-progress', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsRebalanceState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      const progress = sidePanel(page, 'kz-1').getByRole('region', { name: 'Moving users out' });
+      await expect(progress).toContainText('Running');
+      await progress.getByRole('button', { name: 'Stop moving users out of kz-1' }).scrollIntoViewIfNeeded();
+      await expect(progress.getByRole('button', { name: 'Stop moving users out of kz-1' })).toBeVisible();
+    },
+  },
+  {
+    name: 'console/cell-settings-differ', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsDifferState,
+    before: async page => {
+      await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-3' })).toContainText('Settings differ');
+      await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+      await expect(sidePanel(page, 'kz-3').getByRole('status').filter({ hasText: 'Settings differ from the other cells' })).toContainText('the issuer, the password secret');
+    },
+  },
+  {
+    name: 'console/cell-form', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: '+ Register Cell' }).click();
+      await expect(sidePanelDialog(page, 'Register cell')).toBeVisible();
+      await expect(sidePanel(page, 'Register cell').getByLabel('Cell ID *')).toBeVisible();
+      await expect(sidePanel(page, 'Register cell').getByLabel('Public keys *')).toBeVisible();
+    },
+  },
 
   // Edges
   {
@@ -1178,6 +1369,13 @@ const consoleShots: DocsShot[] = [
   // Users
   { name: 'console/user-detail', kind: 'frame', fullPage: true, path: userPath, state: userClientsState, before: userLoaded },
   {
+    name: 'console/user-move', kind: 'frame', path: userPath, state: userMoveState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Move to another cell…' }).click();
+      await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByLabel('Target cell')).toBeVisible();
+    },
+  },
+  {
     name: 'entities/users-search-empty', kind: 'frame', path: `/?view=users&tenant=${tenant}`, state: alpha,
     before: async page => { await expect(page.getByRole('heading', { name: 'Search for a user', exact: true })).toBeVisible(); },
   },
@@ -1185,6 +1383,14 @@ const consoleShots: DocsShot[] = [
   {
     name: 'entities/user-activity', kind: 'frame', fullPage: true, clock: ACTIVITY_NOW, path: `${userPath}&tab=activity`, state: userActivityState,
     before: userActivityLoaded,
+  },
+  {
+    name: 'entities/user-activity-cells', kind: 'frame', clock: ACTIVITY_NOW, path: `${userPath}&tab=activity`, state: userActivityMovedState,
+    before: async page => {
+      await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
+      await expect(page.getByRole('status', { name: 'Cells of this user' })).toBeVisible();
+      await expect(page.getByRole('status', { name: 'Missing history' })).toContainText('Cell kz-1 did not answer');
+    },
   },
   {
     name: 'entities/user-activity-event', kind: 'frame', clock: ACTIVITY_NOW, state: userActivityState,
@@ -1363,7 +1569,7 @@ const consoleShots: DocsShot[] = [
   // Tenants
   {
     name: 'entities/tenants-list', kind: 'frame', path: `/?view=tenants&tenant=${tenant}`,
-    state: { ...alpha, tenants: [{ id: tenant, description: 'Alpha Workspace', edgeId: null }, { id: 'tenant-bravo', description: 'Bravo Workspace', edgeId: null }, { id: 'acme-prod', description: 'Acme production', edgeId: null, securityProfile: 'standard' }] },
+    state: { ...alpha, tenants: [{ id: tenant, description: 'Alpha Workspace', edgeGroupId: null }, { id: 'tenant-bravo', description: 'Bravo Workspace', edgeGroupId: null }, { id: 'acme-prod', description: 'Acme production', edgeGroupId: null, securityProfile: 'standard' }] },
     before: async page => {
       await expect(page.locator('versola-data-table').getByRole('button', { name: /^Open tenant/ })).toHaveCount(3);
     },

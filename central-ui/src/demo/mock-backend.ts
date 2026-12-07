@@ -47,8 +47,32 @@ function backendPath(pathname: string): string {
   return pathname.replace(/^\/central(?=\/|$)/, '');
 }
 
+type CellDto = {
+  id: string; regionId: string; internalUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
+  publicKeys?: Array<Record<string, unknown>>;
+  /** What the topology adds to a cell: the users the directory places in it, the carried refresh tokens it reports (0 when absent; `null`: it did not answer), a blocked drain. */
+  users?: number; tokens?: number | null; tokensUntil?: string;
+  /** The carried browser sessions it reports (0 when absent; `null`: it did not answer), and a retirement in progress or failed. */
+  sessions?: number | null; retirement?: { id: string; heir: string; state: 'running' | 'failed'; copied: number; total: number | null; failure: string | null; startedAt: string; updatedAt: string } | null; drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
+  /** With `settings_differ`: the names the draining cell differs in. */
+  drainBlockedSettings?: string[];
+  /** The names of the settings the cell differs in from another cell of its partition; it is not opened, and no user is moved to or from it, while there are any. */
+  settingsDiffer?: string[];
+  /** The cell does not say what it is configured with: it is not opened, and no user is moved to or from it. */
+  silent?: boolean;
+  /** The audit history of users that moved out of the cell, which only it holds: deleting it needs `discardAudit=true` (`409 cell_holds_audit` without). */
+  auditHistory?: { users: number; more: boolean; keptUntil: string } | null;
+};
+type CellRebalanceDto = {
+  id: string; from: string; to?: string; count: number; moved: number; failed: number; remaining: number; state: 'running' | 'done' | 'stopped';
+  startedAt: string; updatedAt: string;
+};
+type UserMoveDto = {
+  userId: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
+  startedAt: string; updatedAt: string; attempts: number; error?: string;
+};
 type SecurityProfileDto = 'standard' | 'fapi2';
-type TenantDto = { id: string; description: string; edgeId?: string | null; securityProfile?: SecurityProfileDto; signingKeyId?: string | null };
+type TenantDto = { id: string; description: string; edgeGroupId?: string | null; securityProfile?: SecurityProfileDto; signingKeyId?: string | null };
 type BackendAuthFactor = { type: string; required: boolean };
 type BackendAuthFlow = { primary: { credentials: string[]; inlinePassword: boolean; factors: BackendAuthFactor[] }; passkey?: { factors: BackendAuthFactor[] } | null; otpType: 'sms' | 'email' };
 type BackendConsentFlow = { allowPartial: boolean; rememberDuration: number | null };
@@ -85,6 +109,7 @@ export type EdgeDto = {
   id: string; hasOldKey?: boolean; requireDpopNonce?: boolean; overloadPolicy?: Record<string, unknown>; accessLogPolicy?: Record<string, unknown>;
   rateLimitPolicies?: Record<string, unknown>; policyRevisions?: Record<string, number>; tenants?: string[]; clients?: EdgeClientLinkDto[];
   // #549: the edge group and, for a partner edge, its partner and certificate. An edge seeded without a group is a first-party one of group `default`.
+  regionId?: string | null;
   groupId?: string; groupKind?: 'first_party' | 'partner'; partnerId?: string | null; partnerDisplayName?: string | null; partnerTenantId?: string | null; publicUrl?: string; certificateNotAfter?: string; lastRenewedAt?: string;
 };
 
@@ -413,7 +438,7 @@ const signingKeyOf = (state: MockConfigState, tenantId: string): string | null =
 const tenantResponse = (state: MockConfigState, tenant: TenantDto) => ({
   id: tenant.id,
   description: tenant.description,
-  edgeId: tenant.edgeId ?? null,
+  edgeGroupId: tenant.edgeGroupId ?? null,
   securityProfile: profileOf(state, tenant.id),
   signingKeyId: signingKeyOf(state, tenant.id),
 });
@@ -447,6 +472,19 @@ export type MockConfigState = {
   resources: Record<string, ResourceDto[]>;
   roles: Record<string, RoleDto[]>;
   edges: EdgeDto[];
+  /** Partitions, regions and cells (#557); the region of an edge is on the edge. */
+  partitions: Array<{ id: string }>;
+  regions: Array<{ id: string; partitionId: string }>;
+  cells: CellDto[];
+  /** The deleted cells and the heirs that answer for them. */
+  retiredCells: Array<{ cellId: string; heir: string; retiredAt: string }>;
+  /** The latest move of each user (`GET /users/moves`), and which cell the directory places each user in (what `POST /users/move` checks the target against). */
+  moves: UserMoveDto[];
+  userCells: Record<string, string>;
+  /** The rebalances of cells (`GET /configuration/cells/rebalances`), newest first. */
+  rebalances: CellRebalanceDto[];
+  /** Users whose per-user writes answer `409 user_moving`. */
+  movingUsers: string[];
   /** The partners of every tenant (#549) and their approval requests. */
   partners: PartnerDto[];
   partnerApprovals: PartnerApprovalDto[];
@@ -506,7 +544,17 @@ export type MockConfigState = {
   localeActivationMissing: Record<string, string[]>;
   serverMetadata: Record<string, unknown> | null;
   myPermissions: MyPermissionsDto;
+  /** The antifraud settings central stores (`GET /antifraud/settings`), as far as the limits of a cell go, and the override of each cell (`/antifraud/settings/cells`). */
+  antifraudSettings: AntifraudSettingsMock;
+  cellLimits: Array<{ cellId: string; limits: Record<string, unknown> }>;
+  /** Makes `PUT /antifraud/settings/cells` answer 400 with this message, as central does for limits auth refuses. */
+  cellLimitsRejection?: string;
 };
+
+type AntifraudSettingsMock = {
+  thresholds: Record<'phone' | 'ip' | 'device' | 'asn' | 'prefix', Record<string, number>> & { trustedDiscount: number };
+  smsLimits: { default: Record<string, number>; byPrefix: Record<string, Record<string, number>> };
+} & Record<string, unknown>;
 
 /** A user's audit report as the mock serves it: the events newest first (windowed, paged by cursor and cut to `limit` like the
  *  API), the summary of the first page, and switches for the cases a screen has to survive. */
@@ -516,6 +564,9 @@ export type UserAuditMock = {
   summary?: Record<string, unknown>;
   partial?: string[];
   truncated?: boolean;
+  /** The cells the report says it was read from (`cells` of `GET /users/audit`); none when a central does not send them. */
+  cells?: Record<string, unknown>[];
+  olderCellsOmitted?: boolean;
   /** The start of retention the report says; defaults to seven days back. */
   retentionFrom?: string;
   /** Answers every report request with this status and `body`. */
@@ -547,7 +598,8 @@ export const defaultMyPermissions: MyPermissionsDto = {
         'tenants:read', 'tenants:manage',
         'edges:read', 'edges:manage',
         'jwks:read', 'jwks:manage',
-        'partners:read', 'partners:manage'
+        'partners:read', 'partners:manage',
+        'antifraud:read', 'antifraud:operate'
       ]
     }
   },
@@ -556,10 +608,24 @@ export const defaultMyPermissions: MyPermissionsDto = {
 
 const defaultState: MockConfigState = {
   tenants: [
-    { id: 'tenant-alpha', description: 'Alpha Workspace', edgeId: null },
-    { id: 'tenant-bravo', description: 'Bravo Workspace', edgeId: null },
+    { id: 'tenant-alpha', description: 'Alpha Workspace', edgeGroupId: null },
+    { id: 'tenant-bravo', description: 'Bravo Workspace', edgeGroupId: null },
   ],
   myPermissions: defaultMyPermissions,
+  antifraudSettings: {
+    mode: 'enforce', challengeAt: 40, blockAt: 80, pow: { minDifficulty: 14, maxDifficulty: 18, scoreStep: 15 },
+    thresholds: {
+      phone: { perMinute: 0, perTenMinutes: 0, perHour: 5, perDay: 20, weight: 50 },
+      ip: { perMinute: 0, perTenMinutes: 0, perHour: 100, perDay: 0, weight: 20 },
+      device: { perMinute: 0, perTenMinutes: 0, perHour: 5, perDay: 0, weight: 60 },
+      asn: { perMinute: 0, perTenMinutes: 0, perHour: 0, perDay: 5000, weight: 20 },
+      prefix: { perMinute: 0, perTenMinutes: 0, perHour: 400, perDay: 0, weight: 30 },
+      trustedDiscount: 40,
+    },
+    smsLimits: { default: { sentPerHour: 200, minVolume: 50, minConversion: 0.1 }, byPrefix: { '7701': { sentPerHour: 80, minVolume: 0, minConversion: 0.1 } } },
+    ruleWeights: {}, shadowRules: [], version: 4,
+  },
+  cellLimits: [],
   clients: {
     'tenant-alpha': [{ id: 'alpha-web', clientName: { en: 'Alpha Web' }, redirectUris: ['https://alpha.example/callback'], scope: ['openid'], permissions: ['alpha:read'], secretRotation: false }],
     'tenant-bravo': [{ id: 'bravo-web', clientName: { en: 'Bravo Web' }, redirectUris: ['https://bravo.example/callback'], scope: ['email'], permissions: ['bravo:read'], secretRotation: false }],
@@ -581,6 +647,14 @@ const defaultState: MockConfigState = {
     'tenant-bravo': [{ id: 'bravo-admin', description: { en: 'Bravo admin' }, permissions: ['bravo:read'], active: true }],
   },
   edges: [],
+  partitions: [],
+  regions: [],
+  cells: [],
+  retiredCells: [],
+  moves: [],
+  rebalances: [],
+  userCells: {},
+  movingUsers: [],
   partners: [],
   partnerApprovals: [],
   authorizationPresets: {},
@@ -622,6 +696,14 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     permissions: clone({ ...defaultState.permissions, ...overrides.permissions }),
     resources: clone({ ...defaultState.resources, ...overrides.resources }),
     edges: clone(overrides.edges ?? defaultState.edges),
+    partitions: clone(overrides.partitions ?? defaultState.partitions),
+    regions: clone(overrides.regions ?? defaultState.regions),
+    cells: clone(overrides.cells ?? defaultState.cells),
+    retiredCells: clone(overrides.retiredCells ?? defaultState.retiredCells),
+    moves: clone(overrides.moves ?? defaultState.moves),
+    rebalances: clone(overrides.rebalances ?? defaultState.rebalances),
+    userCells: clone(overrides.userCells ?? defaultState.userCells),
+    movingUsers: clone(overrides.movingUsers ?? defaultState.movingUsers),
     partners: clone(overrides.partners ?? defaultState.partners),
     partnerApprovals: clone(overrides.partnerApprovals ?? defaultState.partnerApprovals),
     overloadRejection: overrides.overloadRejection,
@@ -659,6 +741,9 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     localeActivationMissing: clone(overrides.localeActivationMissing ?? defaultState.localeActivationMissing),
     serverMetadata: 'serverMetadata' in overrides ? clone(overrides.serverMetadata ?? null) : clone(defaultState.serverMetadata),
     myPermissions: clone(overrides.myPermissions ?? defaultState.myPermissions),
+    antifraudSettings: clone(overrides.antifraudSettings ?? defaultState.antifraudSettings),
+    cellLimits: clone(overrides.cellLimits ?? defaultState.cellLimits),
+    cellLimitsRejection: overrides.cellLimitsRejection,
   };
 }
 
@@ -917,7 +1002,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         }
 
         tenant.description = payload.description;
-        tenant.edgeId = payload.edgeId ?? null;
+        tenant.edgeGroupId = payload.edgeGroupId ?? null;
         await route.fulfill({ status: 204, body: '' });
         return;
       }
@@ -1484,6 +1569,14 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       }
     }
 
+    // The groups central knows: `default`, which every deployment has, and whichever groups the edges are in.
+    if (pathname === '/configuration/edge-groups' && method === 'GET') {
+      const groups = new Map<string, 'first_party' | 'partner'>([['default', 'first_party']]);
+      for (const edge of state.edges) groups.set(edge.groupId ?? 'default', edge.groupKind ?? 'first_party');
+      await route.fulfill(json({ groups: [...groups].map(([id, kind]) => ({ id, kind })) }));
+      return;
+    }
+
     if (pathname === '/configuration/edges') {
       if (method === 'GET') {
         await route.fulfill(json({ edges: state.edges.map(edge => {
@@ -1528,6 +1621,198 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 204, body: '' });
         return;
       }
+    }
+
+    // The topology (#557), with the rules central applies: a region needs its partition and is deleted only when empty, a cell
+    // needs its region and is deleted only when closed.
+    if (pathname === '/configuration/topology' && method === 'GET') {
+      const unfinished = (move: UserMoveDto) => move.phase !== 'done' && move.phase !== 'failed';
+      const cells = state.cells.map(({ tokens, sessions, ...cell }) => ({
+        ...cell,
+        ...(tokens === null ? {} : { tokens: tokens ?? 0 }),
+        ...(sessions === null ? {} : { sessions: sessions ?? 0 }),
+        retirement: cell.retirement ?? null,
+        users: cell.users ?? 0,
+        moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
+        settingsDiffer: cell.settingsDiffer ?? [],
+        drainBlockedSettings: cell.drainBlockedSettings ?? [],
+      }));
+      await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells: state.retiredCells }));
+      return;
+    }
+
+    if (pathname === '/configuration/partitions' && method === 'POST') {
+      const payload = body as { id: string };
+      if (state.partitions.some(partition => partition.id === payload.id)) {
+        await route.fulfill({ status: 409, contentType: 'text/plain', body: `partition '${payload.id}' already exists` });
+        return;
+      }
+      state.partitions = [...state.partitions, { id: payload.id }];
+      await route.fulfill({ status: 201, body: '' });
+      return;
+    }
+
+    if (pathname === '/configuration/regions') {
+      if (method === 'POST') {
+        const payload = body as { id: string; partitionId: string };
+        if (!state.partitions.some(partition => partition.id === payload.partitionId)) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: `partition '${payload.partitionId}' does not exist` });
+          return;
+        }
+        if (state.regions.some(region => region.id === payload.id)) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `region '${payload.id}' already exists` });
+          return;
+        }
+        state.regions = [...state.regions, { id: payload.id, partitionId: payload.partitionId }];
+        await route.fulfill({ status: 201, body: '' });
+        return;
+      }
+      if (method === 'DELETE') {
+        const regionId = url.searchParams.get('regionId');
+        const cells = state.cells.filter(cell => cell.regionId === regionId).map(cell => cell.id);
+        const edges = state.edges.filter(edge => edge.regionId === regionId).map(edge => edge.id);
+        if (cells.length || edges.length) {
+          const what = cells.length ? `cells in it: ${cells.join(', ')}` : `edges in it: ${edges.join(', ')}`;
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `region '${regionId}' still has ${what}` });
+          return;
+        }
+        state.regions = state.regions.filter(region => region.id !== regionId);
+        await route.fulfill({ status: 204, body: '' });
+        return;
+      }
+    }
+
+    if (pathname === '/configuration/cells') {
+      if (method === 'POST' || method === 'PUT') {
+        const payload = body as CellDto;
+        const existing = state.cells.find(cell => cell.id === payload.id);
+        const keys = payload.publicKeys ?? [];
+        if (keys.length < 1 || keys.length > 2) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: 'publicKeys must hold one or two keys' });
+          return;
+        }
+        if (keys.some(key => key.kty !== 'RSA' || !key.kid || ['d', 'p', 'q', 'dp', 'dq', 'qi'].some(member => member in key))) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: 'publicKeys[0] is not a public RSA JWK with a kid' });
+          return;
+        }
+        if (payload.weight < 0) {
+          await route.fulfill({ status: 400, contentType: 'text/plain', body: 'weight must not be negative' });
+          return;
+        }
+        if (method === 'POST' && existing) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${payload.id}' already exists` });
+          return;
+        }
+        if (method === 'PUT' && !existing) {
+          await route.fulfill({ status: 404, contentType: 'text/plain', body: `cell '${payload.id}' does not exist` });
+          return;
+        }
+        // A cell put into the open state has to answer what it is configured with and agree with the others of its partition.
+        if (payload.state !== 'closed' && existing?.retirement) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${payload.id}' is being retired and stays closed` });
+          return;
+        }
+        if (method === 'POST' && state.retiredCells.some(retired => retired.cellId === payload.id)) {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${payload.id}' was retired: its ID is not registered again` });
+          return;
+        }
+        if (payload.state === 'open' && existing?.state !== 'open') {
+          const candidate = existing ?? payload;
+          const refuseOpen = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+          if (candidate.silent) return refuseOpen(503, { error: 'cell_unavailable' });
+          if (candidate.settingsDiffer?.length) return refuseOpen(409, { error: 'cell_settings_differ', settings: candidate.settingsDiffer });
+        }
+        state.cells = method === 'POST' ? [...state.cells, payload] : state.cells.map(cell => cell.id === payload.id ? { ...cell, ...payload, regionId: cell.regionId } : cell);
+        await route.fulfill({ status: method === 'POST' ? 201 : 204, body: '' });
+        return;
+      }
+      if (method === 'DELETE') {
+        const cellId = url.searchParams.get('cellId');
+        const cell = state.cells.find(candidate => candidate.id === cellId);
+        if (cell && cell.state !== 'closed') {
+          await route.fulfill({ status: 409, contentType: 'text/plain', body: `cell '${cellId}' is ${cell.state}: only a closed cell is deleted` });
+          return;
+        }
+        // The refusals of central, in the order it applies them: users it still holds, a move not finished, refresh tokens it still answers for.
+        const lost = url.searchParams.get('lost') === 'true';
+        const force = url.searchParams.get('force') === 'true';
+        const refuse = (text: string) => route.fulfill({ status: 409, contentType: 'text/plain', body: text });
+        if (cell?.retirement) {
+          await refuse(`cell '${cellId}' is being retired`);
+          return;
+        }
+        // With another cell of the partition to hand the answers to, and neither `force` nor `lost`, a retirement starts and the cell stays.
+        const partitionOfCell = (candidate: CellDto) => state.regions.find(region => region.id === candidate.regionId)?.partitionId;
+        const others = cell ? state.cells.filter(other => other.id !== cell.id && !other.retirement && partitionOfCell(other) === partitionOfCell(cell)) : [];
+        const wanted = url.searchParams.get('heir');
+        const unfinished = state.moves.some(move => (move.from === cellId || move.to === cellId) && move.phase !== 'done' && move.phase !== 'failed');
+        // After the directory and the moves, before anything is deleted or recorded: the history that exists only in this cell is not destroyed unconfirmed.
+        if (cell && !lost && (cell.users ?? 0) === 0 && !unfinished && (cell.auditHistory?.users ?? 0) > 0 && url.searchParams.get('discardAudit') !== 'true') {
+          await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_holds_audit', ...cell.auditHistory }) });
+          return;
+        }
+        if (cell && !lost && !force && others.length > 0 && (cell.users ?? 0) === 0 && !unfinished) {
+          const heir = wanted ? others.find(other => other.id === wanted) : others.find(other => other.state === 'open') ?? others[0];
+          if (!heir) {
+            await refuse(`heir '${wanted}' is not a cell of the partition that can take the answers`);
+            return;
+          }
+          if (heir.settingsDiffer?.length) {
+            await route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'cell_settings_differ', settings: heir.settingsDiffer }) });
+            return;
+          }
+          if (heir.silent) {
+            await route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'cell_unavailable' }) });
+            return;
+          }
+          const now = new Date().toISOString();
+          const id = `00000000-0000-7000-8000-${String(state.cells.indexOf(cell) + 1).padStart(12, '0')}`;
+          cell.retirement = { id, heir: heir.id, state: 'running', copied: 0, total: (cell.tokens ?? 0) + (cell.sessions ?? 0), failure: null, startedAt: now, updatedAt: now };
+          await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ retirementId: id, heir: heir.id }) });
+          return;
+        }
+        if (cell && !lost && (cell.users ?? 0) > 0) {
+          await refuse(`cell '${cellId}' still holds ${cell.users} user(s) in the directory: they are moved out first`);
+          return;
+        }
+        if (cell && !lost && state.moves.some(move => (move.from === cellId || move.to === cellId) && move.phase !== 'done' && move.phase !== 'failed')) {
+          await refuse(`cell '${cellId}' is part of a move of a user that is not finished: wait for it`);
+          return;
+        }
+        if (cell && !lost && !force && cell.tokens === null) {
+          await refuse(`cell '${cellId}' did not say whether it still answers for refresh tokens of moved users: try again, or force=true`);
+          return;
+        }
+        if (cell && !lost && !force && (cell.tokens ?? 0) > 0) {
+          await refuse(`cell '${cellId}' still answers for ${cell.tokens} refresh token(s) of users moved out of it: force=true deletes it and makes them invalid`);
+          return;
+        }
+        state.cells = state.cells.filter(candidate => candidate.id !== cellId);
+        await route.fulfill({ status: 204, body: '' });
+        return;
+      }
+    }
+
+    if (pathname === '/configuration/cells/retirements' && method === 'DELETE') {
+      const cell = state.cells.find(candidate => candidate.retirement?.id === url.searchParams.get('id'));
+      if (!cell) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'there is no such retirement' });
+        return;
+      }
+      cell.retirement = null;
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    if (pathname === '/configuration/edges/region' && method === 'PUT') {
+      const edge = state.edges.find(candidate => candidate.id === url.searchParams.get('edgeId'));
+      if (!edge) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'No edge is registered under that id' });
+        return;
+      }
+      edge.regionId = (body as { regionId?: string | null }).regionId ?? null;
+      await route.fulfill({ status: 204, body: '' });
+      return;
     }
 
     if (pathname === '/configuration/edges/dpop' && method === 'PUT') {
@@ -2193,6 +2478,102 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       }
     }
 
+    // Moving part of a cell: the refusals of central in the order it applies them, as `{"error": code}`.
+    if (pathname === '/configuration/cells/rebalance' && method === 'POST') {
+      const payload = body as { from: string; to?: string; count: number };
+      const refuse = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+      if (!Number.isInteger(payload.count) || payload.count < 1) return refuse(400, { error: 'invalid_count' });
+      const from = state.cells.find(cell => cell.id === payload.from);
+      const to = payload.to ? state.cells.find(cell => cell.id === payload.to) : undefined;
+      if (!from || (payload.to && !to)) return refuse(404, { error: 'cell_unknown' });
+      if (payload.to === payload.from) return refuse(400, { error: 'same_cell' });
+      const partitionOf = (cell: CellDto) => state.regions.find(region => region.id === cell.regionId)?.partitionId;
+      if (to && partitionOf(to) !== partitionOf(from)) return refuse(400, { error: 'other_partition' });
+      if (from.state === 'draining') return refuse(409, { error: 'drain_running' });
+      const takers = state.cells.filter(cell => cell.id !== from.id && cell.state === 'open' && cell.weight > 0 && partitionOf(cell) === partitionOf(from));
+      if (to ? to.state !== 'open' : takers.length === 0) return refuse(409, { error: 'target_not_open' });
+      if (state.rebalances.some(rebalance => rebalance.from === from.id && rebalance.state === 'running')) return refuse(409, { error: 'rebalance_running' });
+      const targets = to ? [to] : takers;
+      if (from.silent || targets.every(target => target.silent)) return refuse(503, { error: 'cell_unavailable' });
+      const differing = [...new Set(targets.flatMap(target => [...(from.settingsDiffer ?? []), ...(target.settingsDiffer ?? [])]))].sort();
+      if (differing.length && targets.every(target => (target.settingsDiffer?.length ?? 0) > 0 || (from.settingsDiffer?.length ?? 0) > 0)) {
+        return refuse(409, { error: 'cell_settings_differ', settings: differing });
+      }
+      const now = new Date().toISOString();
+      const id = `00000000-0000-7000-8000-${String(state.rebalances.length + 1).padStart(12, '0')}`;
+      state.rebalances = [{ id, from: from.id, ...(to ? { to: to.id } : {}), count: payload.count, moved: 0, failed: 0, remaining: payload.count, state: 'running', startedAt: now, updatedAt: now },
+        ...state.rebalances];
+      await route.fulfill(json({ id }, 202));
+      return;
+    }
+
+    if (pathname === '/configuration/cells/rebalances' && method === 'GET') {
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      await route.fulfill(json({ rebalances: state.rebalances.slice(0, limit) }));
+      return;
+    }
+
+    if (pathname === '/configuration/cells/rebalances' && method === 'DELETE') {
+      const found = state.rebalances.find(rebalance => rebalance.id === url.searchParams.get('id'));
+      if (!found || found.state !== 'running') {
+        await route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'rebalance_not_running' }) });
+        return;
+      }
+      found.state = 'stopped';
+      found.updatedAt = new Date().toISOString();
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
+    await route.fulfill(json({ message: `No mock handler for ${method} ${pathname}` }, 404));
+  });
+
+  await page.route('**/antifraud/**', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const pathname = backendPath(url.pathname);
+    const method = request.method();
+    const body = readBody(request);
+
+    if (!pathname.startsWith('/antifraud/')) {
+      await route.fallback();
+      return;
+    }
+    requests.push({ method, pathname, searchParams: Object.fromEntries(url.searchParams.entries()), body });
+
+    if (pathname === '/antifraud/settings' && method === 'GET') {
+      await route.fulfill(json(state.antifraudSettings));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'GET') {
+      await route.fulfill(json({ cells: state.cellLimits }));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'PUT') {
+      const payload = body as { cellId: string; limits: Record<string, unknown> };
+      if (state.cellLimitsRejection) {
+        await route.fulfill({ status: 400, contentType: 'text/plain', body: state.cellLimitsRejection });
+        return;
+      }
+      if (!state.cells.some(cell => cell.id === payload.cellId)) {
+        await route.fulfill({ status: 400, contentType: 'text/plain', body: `cell '${payload.cellId}' is not registered` });
+        return;
+      }
+      state.cellLimits = [...state.cellLimits.filter(entry => entry.cellId !== payload.cellId), { cellId: payload.cellId, limits: payload.limits }];
+      await route.fulfill(json({ cellId: payload.cellId, limits: payload.limits }));
+      return;
+    }
+    if (pathname === '/antifraud/settings/cells' && method === 'DELETE') {
+      const payload = body as { cellId: string };
+      if (!state.cellLimits.some(entry => entry.cellId === payload.cellId)) {
+        await route.fulfill({ status: 404, body: '' });
+        return;
+      }
+      state.cellLimits = state.cellLimits.filter(entry => entry.cellId !== payload.cellId);
+      await route.fulfill({ status: 204, body: '' });
+      return;
+    }
+
     await route.fulfill(json({ message: `No mock handler for ${method} ${pathname}` }, 404));
   });
 
@@ -2215,13 +2596,22 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       body,
     });
 
-    const userToRecord = (user: UserDto) => ({
-      id: user.id,
-      ...(user.email !== undefined ? { email: user.email } : {}),
-      ...(user.phone !== undefined ? { phone: user.phone } : {}),
-      ...(user.login !== undefined ? { login: user.login } : {}),
-      claims: user.claims ?? {},
-    });
+    // The record as central answers it: the cell the directory places the user in (the new one from the flip on), the latest move,
+    // and no identifiers or claims while the old cell is not answering for the user.
+    const userToRecord = (user: UserDto) => {
+      const move = state.moves.find(candidate => candidate.userId === user.id) ?? null;
+      const cell = move && (move.phase === 'flipped' || move.phase === 'done') ? move.to : state.userCells[user.id] ?? null;
+      const leaving = move !== null && (move.phase === 'leaving' || move.phase === 'exported' || move.phase === 'arrived');
+      return {
+        id: user.id,
+        ...(!leaving && user.email !== undefined ? { email: user.email } : {}),
+        ...(!leaving && user.phone !== undefined ? { phone: user.phone } : {}),
+        ...(!leaving && user.login !== undefined ? { login: user.login } : {}),
+        claims: leaving ? {} : user.claims ?? {},
+        cell,
+        move,
+      };
+    };
 
     if (pathname === '/users/audit' && method === 'GET') {
       const audit = state.userAudit[url.searchParams.get('id') ?? ''] ?? { events: [] };
@@ -2258,8 +2648,18 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         ...(inWindow.length > limit && last ? { nextCursor: btoa(`${at(last)}|${String(last.id)}`) } : {}),
         partial: audit.partial ?? [],
         ...(audit.truncated ? { truncated: true } : {}),
+        ...(audit.cells ? { cells: audit.cells, olderCellsOmitted: audit.olderCellsOmitted ?? false } : {}),
       }));
       return;
+    }
+
+    // Per-user writes while the user has a move that is not finished (`409 user_moving`).
+    if (['/users', '/users/claims', '/users/roles'].includes(pathname) && method === 'PATCH') {
+      const userId = (body as { id?: string; userId?: string } | null)?.id ?? (body as { userId?: string } | null)?.userId;
+      if (userId && state.movingUsers.includes(userId)) {
+        await route.fulfill({ status: 409, contentType: 'text/plain', body: 'the user is being moved to another cell, try again when the move is over' });
+        return;
+      }
     }
 
     if (pathname === '/users') {
@@ -2340,6 +2740,42 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 202, body: '' });
         return;
       }
+    }
+
+    if (pathname === '/users/move' && method === 'POST') {
+      const payload = body as { userId: string; cell: string };
+      const refuse = (status: number, text: string) => route.fulfill({ status, contentType: 'text/plain', body: text });
+      if (!state.users.some(candidate => candidate.id === payload.userId)) return refuse(404, 'there is no such user');
+      if (state.moves.some(move => move.userId === payload.userId && move.phase !== 'done' && move.phase !== 'failed')) return refuse(409, 'a move of the user is in progress');
+      const from = state.userCells[payload.userId];
+      if (!from) return refuse(400, 'the user is in no cell');
+      const target = state.cells.find(cell => cell.id === payload.cell);
+      if (!target) return refuse(400, 'the target cell is not registered');
+      if (target.id === from) return refuse(400, 'the target cell is the cell the user is in');
+      const regionOf = (cellId: string) => state.regions.find(region => region.id === state.cells.find(cell => cell.id === cellId)?.regionId);
+      if (regionOf(from)?.partitionId !== regionOf(target.id)?.partitionId) return refuse(400, 'the target cell is in another partition');
+      if (target.state === 'draining') return refuse(400, 'the target cell is being drained');
+      const source = state.cells.find(cell => cell.id === from);
+      const refuseJson = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
+      if (source?.silent || target.silent) return refuseJson(503, { error: 'cell_unavailable' });
+      const differing = [...new Set([...(source?.settingsDiffer ?? []), ...(target.settingsDiffer ?? [])])].sort();
+      if (differing.length) return refuseJson(409, { error: 'cell_settings_differ', settings: differing });
+      const now = new Date().toISOString();
+      state.moves = [{ userId: payload.userId, from, to: target.id, phase: 'leaving', reason: 'admin', startedAt: now, updatedAt: now, attempts: 0 },
+        ...state.moves.filter(move => move.userId !== payload.userId)];
+      await route.fulfill({ status: 202, body: '' });
+      return;
+    }
+
+    if (pathname === '/users/moves' && method === 'GET') {
+      const cell = url.searchParams.get('cell');
+      const phase = url.searchParams.get('phase');
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      const moves = state.moves
+        .filter(move => (!cell || move.from === cell || move.to === cell) && (!phase || move.phase === phase))
+        .slice(0, limit);
+      await route.fulfill(json({ moves }));
+      return;
     }
 
     if (pathname === '/users/claims' && method === 'PATCH') {

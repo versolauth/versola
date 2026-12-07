@@ -45,9 +45,21 @@ import versola.oauth.userinfo.model.{ClaimRequest, RequestedClaims}
 import versola.role.model.RoleId
 import versola.user.UserRepository
 import versola.user.model.UserId
+import versola.user.move.{DepartureRefusal, RecordingDepartures, UserDepartures}
 import versola.util.Base64
 import versola.util.audit.{AuditEvents, AuditOutcome, AuditUnavailableException}
-import versola.util.{AuthPropertyGenerator, CoreConfig, EdgeIdentityNames, JsonSchemaValidator, MAC, Secret, SecurityService, TestCertificates}
+import versola.util.{
+  AuthPropertyGenerator,
+  CoreConfig,
+  EdgeIdentityNames,
+  JsonSchemaValidator,
+  MAC,
+  RoutingKey,
+  Secret,
+  SecureRandom,
+  SecurityService,
+  TestCertificates,
+}
 import zio.*
 import zio.http.URL
 import zio.json.*
@@ -56,6 +68,7 @@ import zio.metrics.Metric
 import zio.prelude.EqualOps
 import zio.test.*
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 
@@ -339,7 +352,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
       ).either
     yield result
 
-  class Env(val audit: CapturingAuditEvents = CapturingAuditEvents.shared()):
+  class Env(val audit: CapturingAuditEvents = CapturingAuditEvents.shared(), val departures: UserDepartures = UserDepartures.none):
     val authCodeRepo = stub[AuthorizationCodeRepository]
     val clientService = stub[OAuthConfigurationService]
     clientService.getResourcesForClient.returnsWith(ZIO.succeed(Nil))
@@ -352,6 +365,8 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val clientAuthentication =
       ClientAuthentication.Impl(clientService, stub[ClientAssertionService], TestEnvConfig.coreConfig, ClientAuthFailures.noop)
     val tokenRepo = stub[SessionRepository]
+    // no retired token has an owner unless a case says so
+    tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.none)
     val accessTokenRevocationService = stub[AccessTokenRevocationService]
     val securityService = stub[SecurityService]
     val propertyGenerator = stub[AuthPropertyGenerator]
@@ -368,9 +383,546 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
       schemaValidator,
       TestEnvConfig.coreConfig,
       audit,
+      departures,
     )
 
+  /** Real MAC and real generator under `config`: what a routing key changes is which bytes a
+    * token is keyed on, so a stubbed MAC would prove nothing about whether an old or a routed
+    * token is found. The repository stays a stub and records the MAC it was asked for.
+    */
+  class RoutedEnv(config: CoreConfig, departures: UserDepartures = UserDepartures.none):
+    val clientService = stub[OAuthConfigurationService]
+    clientService.getResourcesForClient.returnsWith(ZIO.succeed(Nil))
+    clientService.find.returnsWith(ZIO.none)
+    clientService.auditTokenRefresh.returnsWith(ZIO.succeed(false))
+    val clientAuthentication = ClientAuthentication.Impl(clientService, stub[ClientAssertionService], config, ClientAuthFailures.noop)
+    val tokenRepo = stub[SessionRepository]
+    tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.none)
+    val userRepo = stub[UserRepository]
+    val accessTokenRevocation = stub[AccessTokenRevocationService]
+
+    def build: UIO[(OAuthTokenService, SecurityService)] =
+      SecureRandom.live.build.flatMap { env =>
+        val secureRandom = env.get[SecureRandom]
+        Semaphore.make(1).map { hashingSemaphore =>
+          val securityService = SecurityService.Impl(secureRandom, hashingSemaphore)
+          val service = OAuthTokenService.Impl(
+            stub[AuthorizationCodeRepository],
+            clientService,
+            clientAuthentication,
+            tokenRepo,
+            accessTokenRevocation,
+            securityService,
+            AuthPropertyGenerator.Impl(secureRandom, config),
+            userRepo,
+            schemaValidator,
+            config,
+            CapturingAuditEvents.shared(),
+            departures,
+          )
+          (service, securityService)
+        }
+      }.provideLayer(Scope.default)
+
+    def liveToken(now: Instant): RefreshTokenRecord = RefreshTokenRecord(
+      familyId = familyId1,
+      sessionId = sessionId1,
+      publicSessionId = publicSessionId1,
+      userId = userId1,
+      clientId = clientId1,
+      audience = List.empty,
+      authorizationDetails = None,
+      scope = scope1,
+      issuedAt = now.minusSeconds(3600),
+      expiresAt = now.plusSeconds(testClient.refreshTokenTtl.toSeconds),
+      requestedClaims = None,
+      uiLocales = None,
+      nonce = None,
+      amr = amr1,
+      authTime = authTime1,
+      acr = None,
+      cnf = None,
+    )
+
+    def happyRefresh(now: Instant): UIO[Unit] =
+      for
+        _ <- clientService.verifySecret.succeedsWith(Some(testClient))
+        _ <- tokenRepo.findToken.succeedsWith(Some(liveToken(now)))
+        _ <- tokenRepo.createRefreshToken.succeedsWith(())
+        _ <- userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+      yield ()
+
+    def refresh(service: OAuthTokenService, presented: String): IO[Throwable | TokenEndpointError, IssuedTokens] =
+      for
+        token <- ZIO.fromEither(RefreshToken.fromPresented(presented)).mapError(RuntimeException(_))
+        result <- service.refreshAccessToken(
+          RefreshTokenRequest(token, None, None, None),
+          ClientIdWithSecret(clientId1, Some(clientSecret1)),
+          None,
+          None,
+          None,
+        )
+      yield result
+
+    /** A refresh of a grant bound to the key `jkt`, with a proof of it. */
+    def refreshBound(service: OAuthTokenService, presented: String, jkt: String): IO[Throwable | TokenEndpointError, IssuedTokens] =
+      for
+        token <- ZIO.fromEither(RefreshToken.fromPresented(presented)).mapError(RuntimeException(_))
+        result <- service.refreshAccessToken(
+          RefreshTokenRequest(token, None, None, None),
+          ClientIdWithSecret(clientId1, Some(clientSecret1)),
+          Some(jkt),
+          None,
+          None,
+        )
+      yield result
+
+  private val routedPrefix = s"v1.${TestEnvConfig.cellId}."
+
+  /** A cell that is not the one the spec's deployment is. */
+  private val otherCell = RoutingKey.CellId.parse("kz-2").toOption.get
+
   def spec = suite("OAuthTokenService")(
+    // versolauth/versola#547 §6.2: a refresh token is keyed on the whole string the client
+    // presents, routing key included; one issued before the deployment became a cell is
+    // keyed on its bare bytes, as it was stored, and still rotates into a routed successor.
+    suite("routing key")(
+      test("looks a routed token up by the MAC of the whole presented string and rotates it into a routed one") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val random = Array.fill(32)(4.toByte)
+        val presented = RefreshToken.present(RefreshToken.issue(Some(TestEnvConfig.cellId), random))
+        for
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, securityService) <- env.build
+          result <- env.refresh(service, presented)
+          lookedUp = env.tokenRepo.findToken.calls.head
+          storedUnder <-
+            securityService.mac(Secret(presented.getBytes(StandardCharsets.UTF_8)), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+          successor = result.refreshToken.map(RefreshToken.present)
+          successorStoredUnder <-
+            ZIO.foreach(result.refreshToken)(token => securityService.mac(Secret(token), TestEnvConfig.coreConfig.security.refreshTokensSecret))
+          created = env.tokenRepo.createRefreshToken.calls.head
+        yield assertTrue(
+          presented.startsWith(routedPrefix),
+          lookedUp.sameElements(storedUnder),
+          successor.exists(_.startsWith(routedPrefix)),
+          successorStoredUnder.exists(mac => created._1.sameElements(mac)),
+          created._2.exists(_.sameElements(storedUnder)),
+        )
+      },
+      test("still accepts a token issued before the deployment became a cell, keyed on its bare bytes") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val random = Array.fill(32)(4.toByte)
+        val presented = Base64.urlEncode(random)
+        for
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, securityService) <- env.build
+          result <- env.refresh(service, presented)
+          lookedUp = env.tokenRepo.findToken.calls.head
+          // What an auth without a cell id stored for this token when it issued it.
+          storedUnder <- securityService.mac(Secret(random), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+        yield assertTrue(
+          lookedUp.sameElements(storedUnder),
+          result.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
+        )
+      },
+      test("does not find a routed token presented without its routing key") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val random = Array.fill(32)(4.toByte)
+        val presented = RefreshToken.present(RefreshToken.issue(Some(TestEnvConfig.cellId), random))
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(None)
+          (service, securityService) <- env.build
+          result <- env.refresh(service, RoutingKey.strip(presented)).either
+          lookedUp = env.tokenRepo.findToken.calls.head
+          storedUnder <-
+            securityService.mac(Secret(presented.getBytes(StandardCharsets.UTF_8)), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+        yield assertTrue(
+          result == Left(TokenEndpointError.InvalidGrant.RefreshTokenNotFound),
+          !lookedUp.sameElements(storedUnder),
+        )
+      },
+      test("issues bare tokens and looks them up by their bare bytes when no cell is configured") {
+        val env = RoutedEnv(TestEnvConfig.coreConfig)
+        val random = Array.fill(32)(4.toByte)
+        val presented = Base64.urlEncode(random)
+        for
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, securityService) <- env.build
+          result <- env.refresh(service, presented)
+          lookedUp = env.tokenRepo.findToken.calls.head
+          storedUnder <- securityService.mac(Secret(random), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+        yield assertTrue(
+          lookedUp.sameElements(storedUnder),
+          result.refreshToken.map(RefreshToken.present).exists(token => !token.startsWith("v1.") && token.length == 43),
+        )
+      },
+    ),
+    // versolauth/versola#1051: a refresh token that arrived with its user from another cell is replaced once, at its first use here, by
+    // a token of this cell, whether or not it is bound; one of this cell is left as it is.
+    suite("a refresh token that came from another cell")(
+      test("a bound token is consumed as a rotation consumes one and replaced by a token of this cell that keeps its binding") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, securityService) <- env.build
+          result <- env.refreshBound(service, carried, jkt1)
+          presentedMac <- securityService.mac(Secret(carried.getBytes(StandardCharsets.UTF_8)), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+          created = env.tokenRepo.createRefreshToken.calls.head
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).exists(token => token.startsWith(routedPrefix) && token != carried),
+          // nothing is renewed in place: the old record is retired by the rotation, the new one joins its family
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+          env.tokenRepo.createRefreshToken.calls.length == 1,
+          created._2.exists(_.sameElements(presentedMac)),
+          created._3.cnf.contains(Cnf.dpop(jkt1)),
+          result.cnf.flatMap(_.jkt).contains(jkt1),
+        )
+      },
+      test("a bound token that carries no routing key, in a cell, is replaced too") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val bare = Base64.urlEncode(Array.fill(32)(9.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          result <- env.refreshBound(service, bare, jkt1)
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+          env.tokenRepo.createRefreshToken.calls.length == 1,
+        )
+      },
+      test("a bound token of this cell is not replaced: it is renewed in place, and the client keeps the string it holds") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val own = RefreshToken.present(RefreshToken.issue(Some(TestEnvConfig.cellId), Array.fill(32)(9.toByte)))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.renewBoundToken.succeedsWith(true)
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          result <- env.refreshBound(service, own, jkt1)
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).contains(own),
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+          env.tokenRepo.renewBoundToken.calls.length == 1,
+        )
+      },
+      test("a bound token is not replaced by a deployment that is no cell") {
+        val env = RoutedEnv(TestEnvConfig.coreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.renewBoundToken.succeedsWith(true)
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          result <- env.refreshBound(service, carried, jkt1)
+        yield assertTrue(result.refreshToken.map(RefreshToken.present).contains(carried), env.tokenRepo.createRefreshToken.calls.isEmpty)
+      },
+      test("a bearer token that came from another cell is replaced, and the old string is then refused as a consumed token is") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        for
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, securityService) <- env.build
+          first <- env.refresh(service, carried)
+          // the old record is retired: the second presentation finds none, and reads as a replay of a token rotated away
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId = userId1, familyId = familyId1)))
+          _ <- env.accessTokenRevocation.announceFamily.succeedsWith(())
+          second <- env.refresh(service, carried).either
+          presentedMac <- securityService.mac(Secret(carried.getBytes(StandardCharsets.UTF_8)), TestEnvConfig.coreConfig.security.refreshTokensSecret)
+        yield assertTrue(
+          first.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
+          second == Left(TokenEndpointError.InvalidGrant.RefreshTokenReplayed),
+          env.tokenRepo.revokeFamily.calls.head._1.sameElements(presentedMac),
+        )
+      },
+      test("a retry of a replacement under its idempotency key continues from the tip, and replaces again") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          // the first answer was lost: the record of the carried token is retired, and a token of this cell is its tip
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.findIdempotentRetry.succeedsWith(Some((tip, boundRecord(now, Some(Cnf.dpop(jkt1))))))
+          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          token <- ZIO.fromEither(RefreshToken.fromPresented(carried)).mapError(RuntimeException(_))
+          result <- service.refreshAccessToken(
+            RefreshTokenRequest(token, None, None, None),
+            ClientIdWithSecret(clientId1, Some(clientSecret1)),
+            Some(jkt1),
+            None,
+            Some("retry-key"),
+          )
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
+          env.tokenRepo.createRefreshToken.calls.head._2.exists(_.sameElements(tip)),
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+        )
+      },
+    ),
+    // versolauth/versola#1051: a user who is leaving is not served, and the token of one who moved is told where they went.
+    suite("a user who is leaving or has moved")(
+      test("a refresh token of a leaving user is refused as unavailable, and nothing is rotated or renewed") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.Leaving),
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+        )
+      },
+      test("a bound refresh token of a leaving user is refused as unavailable too") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          (service, _) <- env.build
+          result <- env.refreshBound(service, Base64.urlEncode(Array.fill(32)(9.toByte)), jkt1).either
+        yield assertTrue(result == Left(TokenEndpointError.Leaving), env.tokenRepo.renewBoundToken.calls.isEmpty)
+      },
+      test("a token this cell holds costs one read by user id and none by token; a user who is not leaving is served as before") {
+        for
+          departures <- RecordingDepartures.make(Map.empty, Some("kz-2"))
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte)))
+          asked <- departures.asked
+        yield assertTrue(result.refreshToken.isDefined, asked == List(s"user:$userId1"))
+      },
+      test("a token this cell holds no record of, presented for a user who moved, is answered moved and is not read as a replay") {
+        for
+          departures <- RecordingDepartures.make(Map.empty, Some("kz-2"))
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+          asked <- departures.asked
+        yield assertTrue(
+          result == Left(TokenEndpointError.Moved("kz-2")),
+          asked == List("token"),
+          env.tokenRepo.findIdempotentRetry.calls.isEmpty,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+        )
+      },
+      test("the tombstones are asked for with the client that presents the token: another client's is a token that does not exist") {
+        for
+          departures <- RecordingDepartures.make(Map.empty, None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(None)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+          askedFor <- departures.askedFor
+        yield assertTrue(result == Left(TokenEndpointError.InvalidGrant.RefreshTokenNotFound), askedFor == List(clientId1))
+      },
+      test(
+        "a rotation the repository refuses because the move began after the check is answered as the check answers it: unavailable, or moved with the cell",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map.empty, None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          now <- Clock.instant
+          _ <- env.happyRefresh(now)
+          (service, _) <- env.build
+          presented = Base64.urlEncode(Array.fill(32)(9.toByte))
+          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.refresh(service, presented).either
+          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.refresh(service, presented).either
+        yield assertTrue(leaving == Left(TokenEndpointError.Leaving), moved == Left(TokenEndpointError.Moved("kz-2")))
+      },
+      test("a renewal of a bound token the repository refuses because the move began after the check is answered the same way") {
+        val env = new Env
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
+          _ <- env.securityService.mac.succeedsWith(MAC(Array.fill(32)(11.toByte)))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken1)
+          request = RefreshTokenRequest(refreshToken1, None, None, None)
+          credentials = ClientIdWithSecret(clientId1, Some(clientSecret1))
+          _ <- env.tokenRepo.renewBoundToken.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.refreshAccessToken(request, credentials, Some(jkt1), None, None).either
+          _ <- env.tokenRepo.renewBoundToken.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.refreshAccessToken(request, credentials, Some(jkt1), None, None).either
+        yield assertTrue(leaving == Left(TokenEndpointError.Leaving), moved == Left(TokenEndpointError.Moved("kz-2")))
+      },
+      test(
+        "the revocation of the family of a replayed rotated-away token, refused because the move began after the check, is answered as the check answers it",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map.empty, None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
+          _ <- env.tokenRepo.revokeFamily.failsWith(DepartureRefusal.Leaving)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+        yield assertTrue(result == Left(TokenEndpointError.Leaving), env.accessTokenRevocation.announceFamily.calls.isEmpty)
+      },
+      test("a replayed rotated-away token of a leaving user revokes nothing: the caller is told to retry") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.Leaving),
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+          env.accessTokenRevocation.announceFamily.calls.isEmpty,
+        )
+      },
+      test("a token no one knows is invalid_grant as before, and costs the one read of the tombstones") {
+        for
+          departures <- RecordingDepartures.make(Map.empty, None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(None)
+          (service, _) <- env.build
+          result <- env.refresh(service, Base64.urlEncode(Array.fill(32)(9.toByte))).either
+          asked <- departures.asked
+        yield assertTrue(result == Left(TokenEndpointError.InvalidGrant.RefreshTokenNotFound), asked == List("token"))
+      },
+      test("a retry through a retired token of a leaving user is refused as unavailable") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None)
+          env = RoutedEnv(TestEnvConfig.cellCoreConfig, departures)
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.findIdempotentRetry.succeedsWith(Some((MAC(Array.fill(32)(21.toByte)), env.liveToken(now))))
+          (service, _) <- env.build
+          token <- ZIO.fromEither(RefreshToken.fromPresented(Base64.urlEncode(Array.fill(32)(9.toByte)))).mapError(RuntimeException(_))
+          result <- service
+            .refreshAccessToken(
+              RefreshTokenRequest(token, None, None, None),
+              ClientIdWithSecret(clientId1, Some(clientSecret1)),
+              None,
+              None,
+              Some("k"),
+            )
+            .either
+        yield assertTrue(result == Left(TokenEndpointError.Leaving), env.tokenRepo.createRefreshToken.calls.isEmpty)
+      },
+      test("a code of a leaving user is refused as unavailable before it is used, so the client may retry it") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Leaving), None)
+          env = new Env(departures = departures)
+          codeRecord = AuthorizationCodeRecord(
+            sessionId = sessionId1,
+            publicSessionId = publicSessionId1,
+            clientId = clientId1,
+            userId = userId1,
+            redirectUri = redirectUri1,
+            scope = scope1,
+            codeChallenge = None,
+            codeChallengeMethod = None,
+            requestedClaims = None,
+            uiLocales = None,
+            nonce = None,
+            accessToken = accessToken1,
+            familyId = familyId1,
+            amr = amr1,
+            authTime = authTime1,
+            acr = None,
+            resources = Nil,
+            authorizationDetails = None,
+            dpopJkt = None,
+          )
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.securityService.mac.succeedsWith(codeMac1)
+          _ <- env.authCodeRepo.find.succeedsWith(Some(codeRecord))
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, None),
+            ClientIdWithSecret(clientId1, Some(clientSecret1)),
+            None,
+            None,
+          ).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.Leaving),
+          env.authCodeRepo.markAsUsed.calls.isEmpty,
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+        )
+      },
+      test("a code of a user who moved is answered moved") {
+        for
+          departures <- RecordingDepartures.make(Map(userId1 -> DepartureRefusal.Moved("kz-2")), None)
+          env = new Env(departures = departures)
+          codeRecord = AuthorizationCodeRecord(
+            sessionId = sessionId1,
+            publicSessionId = publicSessionId1,
+            clientId = clientId1,
+            userId = userId1,
+            redirectUri = redirectUri1,
+            scope = scope1,
+            codeChallenge = None,
+            codeChallengeMethod = None,
+            requestedClaims = None,
+            uiLocales = None,
+            nonce = None,
+            accessToken = accessToken1,
+            familyId = familyId1,
+            amr = amr1,
+            authTime = authTime1,
+            acr = None,
+            resources = Nil,
+            authorizationDetails = None,
+            dpopJkt = None,
+          )
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.securityService.mac.succeedsWith(codeMac1)
+          _ <- env.authCodeRepo.find.succeedsWith(Some(codeRecord))
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, None),
+            ClientIdWithSecret(clientId1, Some(clientSecret1)),
+            None,
+            None,
+          ).either
+        yield assertTrue(result == Left(TokenEndpointError.Moved("kz-2")), env.authCodeRepo.markAsUsed.calls.isEmpty)
+      },
+    ),
     suite("exchangeAuthorizationCode")(
       test("successfully exchange code for tokens with offline_access") {
         val env = new Env
@@ -525,6 +1077,48 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           result <- env.service.exchangeAuthorizationCode(request, credentials, None, None)
         yield assertTrue(result.accessToken == accessToken1)
       },
+      test(
+        "a refresh token the repository refuses to issue because the move began after the check is answered as unavailable or moved, not as a lost rotation",
+      ) {
+        val env = new Env
+        val codeRecord = authorizationCodeRecord.copy(scope = scope1, codeChallenge = None, codeChallengeMethod = None)
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.securityService.mac.succeedsWith(codeMac1)
+          _ <- env.authCodeRepo.find.succeedsWith(Some(codeRecord))
+          _ <- env.authCodeRepo.markAsUsed.succeedsWith(Right(()))
+          _ <- env.authCodeRepo.delete.succeedsWith(())
+          _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken1)
+          _ <- env.propertyGenerator.nextRefreshToken.succeedsWith(refreshToken1)
+          _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
+          request = CodeExchangeRequest(authCode1, redirectUri1, None)
+          credentials = ClientIdWithSecret(clientId1, Some(clientSecret1))
+          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.exchangeAuthorizationCode(request, credentials, None, None).either
+          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.exchangeAuthorizationCode(request, credentials, None, None).either
+        yield assertTrue(leaving == Left(TokenEndpointError.Leaving), moved == Left(TokenEndpointError.Moved("kz-2")))
+      },
+      test(
+        "the revocation of the family of a replayed code, refused because the move began after the check, is answered as unavailable and pushes nothing",
+      ) {
+        val env = new Env
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.securityService.mac.succeedsWith(codeMac1)
+          _ <- env.authCodeRepo.find.succeedsWith(Some(authorizationCodeRecord.copy(codeChallenge = None, codeChallengeMethod = None)))
+          _ <- env.authCodeRepo.markAsUsed.succeedsWith(Left(familyId1))
+          _ <- env.tokenRepo.deleteByFamily.failsWith(DepartureRefusal.Leaving)
+          result <- env.service
+            .exchangeAuthorizationCode(
+              CodeExchangeRequest(authCode1, redirectUri1, None),
+              ClientIdWithSecret(clientId1, Some(clientSecret1)),
+              None,
+              None,
+            )
+            .either
+        yield assertTrue(result == Left(TokenEndpointError.Leaving), env.accessTokenRevocationService.announceFamily.calls.isEmpty)
+      },
       test("fail with PkceMismatch when a verifier is presented for a code that committed to no challenge") {
         val env = new Env
         val codeRecord = authorizationCodeRecord.copy(codeChallenge = None, codeChallengeMethod = None)
@@ -642,6 +1236,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
             List((testClient, familyId1, userId1.toString, now.plus(testClient.accessTokenTtl))),
           env.tokenRepo.deleteByFamily.calls == List((
             familyId1,
+            userId1,
             RevocationTerms(
               cause = RevocationCause.CodeReplay,
               ttl = testClient.accessTokenTtl,
@@ -1908,9 +2503,9 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
 
           _ <- env.service.refreshAccessToken(request, credentials, Some(jkt1), None, None)
         yield assertTrue(
-          // (mac, scope, cnf) is the whole signature: there is no expiry argument left to slide.
+          // (mac, user, scope, cnf) is the whole signature: there is no expiry argument left to slide.
           env.tokenRepo.renewBoundToken.calls.length == 1,
-          env.tokenRepo.renewBoundToken.calls.head._2.isEmpty,
+          env.tokenRepo.renewBoundToken.calls.head._3.isEmpty,
         )
       },
       test("a bound refresh is rejected when the repository finds the token expired or revoked since the read") {
@@ -1954,7 +2549,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.tokenRepo.renewBoundToken.calls.nonEmpty,
           // The request named no scope, so the grant is unchanged and the renewal carries
           // none: rewriting the stored value would cost a row version per refresh.
-          env.tokenRepo.renewBoundToken.calls.head._2.isEmpty,
+          env.tokenRepo.renewBoundToken.calls.head._3.isEmpty,
           result.refreshToken.contains(refreshToken1),
         )
       },
@@ -1979,7 +2574,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           result.scope == reducedScope,
           // Renewal is in place, so this row is the grant's only record: the narrowing has to
           // reach it or the next refresh hands back the scope just dropped.
-          env.tokenRepo.renewBoundToken.calls.head._2.contains(reducedScope),
+          env.tokenRepo.renewBoundToken.calls.head._3.contains(reducedScope),
           reducedScope != scope1,
         )
       },
@@ -2446,7 +3041,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // the access token is bound to the certificate that was presented (RFC 8705 §6.3)
           result.toOption.flatMap(_.cnf) == Some(Cnf.certificate(groupCertificate2.thumbprint)),
           // and so is the grant, by the statement that renews it in place
-          env.tokenRepo.renewBoundToken.calls.map(_._3) == List(Some(Cnf.certificate(groupCertificate2.thumbprint))),
+          env.tokenRepo.renewBoundToken.calls.map(_._4) == List(Some(Cnf.certificate(groupCertificate2.thumbprint))),
           env.tokenRepo.createRefreshToken.calls.isEmpty,
           result.toOption.flatMap(_.refreshToken).contains(refreshToken1),
           rebound.map(_.outcome) == List(AuditOutcome.success),
@@ -2499,7 +3094,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           rebound <- env.audit.of(AuthAuditKinds.TokenRebound)
         yield assertTrue(
           result.toOption.flatMap(_.cnf) == Some(Cnf.certificate(groupCertificate1.thumbprint)),
-          env.tokenRepo.renewBoundToken.calls.map(_._3) == List(Some(Cnf.certificate(groupCertificate1.thumbprint))),
+          env.tokenRepo.renewBoundToken.calls.map(_._4) == List(Some(Cnf.certificate(groupCertificate1.thumbprint))),
           rebound.map(_.details).collect { case d: AuthAuditDetails.TokenRebound => (d.previousThumbprint, d.thumbprint) } ==
             List((groupCertificate2.thumbprint, groupCertificate1.thumbprint)),
         )
@@ -2518,7 +3113,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           result.toOption.flatMap(_.cnf) == Some(Cnf.certificate(groupCertificate1.thumbprint)),
           // nothing to write: the row already carries this confirmation
-          env.tokenRepo.renewBoundToken.calls.map(_._3) == List(None),
+          env.tokenRepo.renewBoundToken.calls.map(_._4) == List(None),
           rebound.isEmpty,
         )
       },
@@ -2536,7 +3131,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           )
         yield assertTrue(
           result.isRight,
-          env.tokenRepo.renewBoundToken.calls.map(call => (call._2, call._3)) ==
+          env.tokenRepo.renewBoundToken.calls.map(call => (call._3, call._4)) ==
             List((Some(reducedScope), Some(Cnf.certificate(groupCertificate2.thumbprint)))),
         )
       },
@@ -2558,7 +3153,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           result.toOption.flatMap(_.cnf) == Some(Cnf.certificate(groupCertificate2.thumbprint)),
           // The access token names the new certificate, so the grant has to as well: the binding is written, the
           // scope is left as it was (no refresh token goes back to carry the narrowing), and the event is true.
-          env.tokenRepo.renewBoundToken.calls.map(call => (call._2, call._3)) ==
+          env.tokenRepo.renewBoundToken.calls.map(call => (call._3, call._4)) ==
             List((None, Some(Cnf.certificate(groupCertificate2.thumbprint)))),
           rebound.size == 1,
         )
@@ -2697,7 +3292,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           noProof == Left(TokenEndpointError.InvalidGrant.RefreshTokenKeyMismatch),
           wrongKey.tokenRepo.renewBoundToken.calls.isEmpty,
           accepted.toOption.flatMap(_.cnf) == Some(expected),
-          rightKey.tokenRepo.renewBoundToken.calls.map(_._3) == List(Some(expected)),
+          rightKey.tokenRepo.renewBoundToken.calls.map(_._4) == List(Some(expected)),
         )
       },
       test("a grant of the group client that was never bound to a certificate is not bound by refreshing it") {

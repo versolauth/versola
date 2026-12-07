@@ -1,5 +1,6 @@
 import { clientKindOf, type ClientKind } from './client-presets';
 import type { ThemeVariableCatalog } from './theme-variables';
+import type { AddressLimits, CellLimits, CellSettings, SmsLimits } from './cell-limits';
 import type { AudienceRateLimit, DeclaredRateLimit } from './declared-rate-limit';
 import type {
   AuthFlow,
@@ -21,6 +22,9 @@ import type {
   ClientEstState,
   CreatePartnerRequest,
   CreatedPartner,
+  Cell,
+  CellRebalance,
+  EdgeGroup,
   EdgeGroupKind,
   Partner,
   PartnerApproval,
@@ -44,6 +48,7 @@ import type {
   ServiceKey,
   SecurityProfile,
   Tenant,
+  Topology,
   ThemeOverrides,
   ThemePreset,
   ThemeRecord,
@@ -128,6 +133,7 @@ type ResourceResponseDto = { resourceId: string; resource: string; audience: str
 type EdgeResponseDto = {
   id: string; hasOldKey?: boolean; requireDpopNonce?: boolean; overloadPolicy?: OverloadPolicy | null; accessLogPolicy?: AccessLogPolicy | null;
   rateLimitPolicies?: RateLimitPolicies | null; policyRevisions?: Record<string, number>;
+  regionId?: string | null;
   groupId?: string; groupKind?: EdgeGroupKind; partnerId?: string | null; partnerDisplayName?: string | null; partnerTenantId?: string | null; publicUrl?: string; certificateNotAfter?: string; lastRenewedAt?: string;
 };
 type PartnersResponse = { partners: Partner[] };
@@ -136,7 +142,7 @@ type EdgesResponse = { edges: EdgeResponseDto[] };
 type ServiceKeyResponseDto = { keyId: string; privateKey: string };
 
 type TenantsResponse = {
-  tenants: Array<{ id: string; description: string; edgeId?: string | null; securityProfile: SecurityProfile; signingKeyId?: string | null }>;
+  tenants: Array<{ id: string; description: string; edgeGroupId?: string | null; securityProfile: SecurityProfile; signingKeyId?: string | null }>;
 };
 type PermissionsResponse = { permissions: Array<{ permission: string; description: LocalizedDescription; endpointIds: ResourceEndpointId[] }> };
 type ScopesResponse = { scopes: Array<{ scope: string; description: LocalizedDescription; claims: Array<{ claim: string; description: LocalizedDescription }> }> };
@@ -376,7 +382,7 @@ function invalidateAllRefData() {
 
 /** What central answered with, when it was JSON: a screen that can show more than the message
  * (the keys a locale is missing, the lines a JSON Schema fails on) reads it from `error.details`. */
-export type ApiError = Error & { status: number; details?: unknown };
+export type ApiError = Error & { status: number; details?: unknown; /** The body as central sent it, for the refusals that are plain text. */ bodyText?: string };
 
 function buildErrorMessage(status: number, bodyText: string): string {
   const trimmed = bodyText.trim();
@@ -499,6 +505,7 @@ async function request<T>(
       const error = new Error(buildErrorMessage(response.status, bodyText)) as ApiError;
       error.status = response.status;
       error.details = parseErrorDetails(bodyText);
+      error.bodyText = bodyText.trim();
       throw error;
     }
 
@@ -702,7 +709,7 @@ export async function fetchTenants(): Promise<Tenant[]> {
     id: tenant.id,
     name: tenant.description || tenant.id,
     description: tenant.description,
-    edgeId: tenant.edgeId ?? null,
+    edgeGroupId: tenant.edgeGroupId ?? null,
     securityProfile: tenant.securityProfile,
     signingKeyId: tenant.signingKeyId ?? null,
   })));
@@ -711,19 +718,19 @@ export async function fetchTenants(): Promise<Tenant[]> {
 export async function createTenant(
   id: string,
   description: string,
-  edgeId: string | null = null,
+  edgeGroupId: string | null = null,
   securityProfile: SecurityProfile = 'fapi2',
 ): Promise<void> {
   await requestVoid('/configuration/tenants', {
     method: 'POST',
-    body: { id, description, edgeId, securityProfile },
+    body: { id, description, edgeGroupId, securityProfile },
   });
 }
 
-export async function updateTenant(id: string, description: string, edgeId: string | null = null): Promise<void> {
+export async function updateTenant(id: string, description: string, edgeGroupId: string | null = null): Promise<void> {
   await requestVoid('/configuration/tenants', {
     method: 'PUT',
-    body: { id, description, edgeId },
+    body: { id, description, edgeGroupId },
   });
 }
 
@@ -1416,6 +1423,12 @@ export async function upsertServerMetadata(metadata: Record<string, unknown>): P
 }
 
 
+/** Every group of edges, the operator's own and the partners'. A tenant is served by one of the operator's own. */
+export async function fetchEdgeGroups(): Promise<EdgeGroup[]> {
+  const response = await request<{ groups: EdgeGroup[] }>('/configuration/edge-groups');
+  return sortById(response.groups);
+}
+
 export async function fetchEdges(): Promise<Edge[]> {
   const response = await request<EdgesResponse>('/configuration/edges');
   return sortById(response.edges.map(edge => ({
@@ -1435,6 +1448,7 @@ export async function fetchEdges(): Promise<Edge[]> {
     ...(edge.partnerDisplayName ? { partnerDisplayName: edge.partnerDisplayName } : {}),
     ...(edge.partnerTenantId ? { partnerTenantId: edge.partnerTenantId } : {}),
     ...(edge.publicUrl ? { publicUrl: edge.publicUrl } : {}),
+    regionId: edge.regionId ?? null,
     ...(edge.certificateNotAfter ? { certificateNotAfter: edge.certificateNotAfter } : {}),
     ...(edge.lastRenewedAt ? { lastRenewedAt: edge.lastRenewedAt } : {}),
   })));
@@ -1486,6 +1500,126 @@ export async function approvePartnerApproval(id: string, note: string, overrides
 
 export async function rejectPartnerApproval(id: string, note: string): Promise<void> {
   await requestVoid('/configuration/partners/approvals/reject', { method: 'POST', body: { id, note } });
+}
+
+/** The stored antifraud settings, as far as the limits of a cell go (`GET /antifraud/settings`): what every cell applies that has no override. */
+export async function fetchAntifraudCellSettings(): Promise<CellSettings> {
+  const settings = await request<{ thresholds: AddressLimits; smsLimits: SmsLimits }>('/antifraud/settings', { fresh: true });
+  return { ip: settings.thresholds.ip, asn: settings.thresholds.asn, prefix: settings.thresholds.prefix, smsLimits: settings.smsLimits };
+}
+
+/** The overrides of the cells' limits there are, by cell (`GET /antifraud/settings/cells`). */
+export async function fetchCellLimitOverrides(): Promise<Record<string, CellLimits>> {
+  const response = await request<{ cells: Array<{ cellId: string; limits: CellLimits }> }>('/antifraud/settings/cells', { fresh: true });
+  return Object.fromEntries(response.cells.map(entry => [entry.cellId, entry.limits]));
+}
+
+/** Sets what the cell applies in place of the settings; a refusal is a `400` whose text is in the error's `bodyText`. */
+export async function putCellLimits(cellId: string, limits: CellLimits): Promise<CellLimits> {
+  const answer = await request<{ cellId: string; limits: CellLimits }>('/antifraud/settings/cells', { method: 'PUT', body: { cellId, limits } });
+  return answer.limits;
+}
+
+/** Takes the override away: the cell applies the settings again. */
+export async function deleteCellLimits(cellId: string): Promise<void> {
+  await requestVoid('/antifraud/settings/cells', { method: 'DELETE', body: { cellId } });
+}
+
+/** Partitions, regions and cells in one read. */
+export async function fetchTopology(): Promise<Topology> {
+  const response = await request<Topology>('/configuration/topology');
+  return {
+    partitions: sortById(response.partitions),
+    regions: sortById(response.regions),
+    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null }))),
+    retiredCells: response.retiredCells ?? [],
+  };
+}
+
+export async function createPartition(id: string): Promise<void> {
+  await requestVoid('/configuration/partitions', { method: 'POST', body: { id } });
+}
+
+export async function createRegion(id: string, partitionId: string): Promise<void> {
+  await requestVoid('/configuration/regions', { method: 'POST', body: { id, partitionId } });
+}
+
+export async function deleteRegion(regionId: string): Promise<void> {
+  await requestVoid('/configuration/regions', { method: 'DELETE', query: { regionId } });
+}
+
+/** Only the record's own members go to central: a cell read from the topology also carries `users`, `moving` and the rest. */
+function cellRecord(cell: Cell): Cell {
+  return {
+    id: cell.id,
+    regionId: cell.regionId,
+    state: cell.state,
+    weight: cell.weight,
+    internalUrl: cell.internalUrl,
+    mtlsUrl: cell.mtlsUrl ?? null,
+    trustedCertificates: cell.trustedCertificates,
+    publicKeys: cell.publicKeys,
+  };
+}
+
+export async function createCell(cell: Cell): Promise<void> {
+  await requestVoid('/configuration/cells', { method: 'POST', body: cellRecord(cell) });
+}
+
+/** Replaces the addresses, the pins, the state, the weight and the keys (the whole set); the id and the region stay. */
+export async function updateCell(cell: Cell): Promise<void> {
+  await requestVoid('/configuration/cells', { method: 'PUT', body: cellRecord(cell) });
+}
+
+/** `lost`: the cell is gone for good with its users. `force`: delete now, without handing the answers for moved-out users over to an
+ *  heir: their refresh tokens and browser sessions become invalid. `heir`: the cell that takes those answers (central chooses one when
+ *  it is absent). Nothing is sent unless it is set. `null` when the cell was deleted at once (`204`); with an heir a retirement starts
+ *  instead (`202`), the cell stays closed until it is done, and its id and heir are answered. */
+export async function deleteCell(
+  cellId: string,
+  options: { lost?: boolean; force?: boolean; heir?: string; discardAudit?: boolean } = {},
+): Promise<{ retirementId: string; heir: string } | null> {
+  const query = {
+    cellId,
+    ...(options.lost ? { lost: 'true' } : {}),
+    ...(options.force ? { force: 'true' } : {}),
+    ...(options.heir ? { heir: options.heir } : {}),
+    ...(options.discardAudit ? { discardAudit: 'true' } : {}),
+  };
+  // `204` has no body; `202` has the retirement's.
+  const answer = await request<{ retirementId: string; heir: string } | undefined>('/configuration/cells', { method: 'DELETE', query });
+  return answer?.retirementId ? answer : null;
+}
+
+/** Cancels a retirement; the heir keeps what was copied, which expires. */
+export async function cancelCellRetirement(id: string): Promise<void> {
+  await requestVoid('/configuration/cells/retirements', { method: 'DELETE', query: { id } });
+}
+
+/** Moves `count` users out of `from` to `to`, or to the open cells of the partition by weight when there is none; answers the id of the
+ *  rebalance. The refusals are `{"error": code}` (the cells' settings in `settings`) and are in the error's `bodyText`. */
+export async function startCellRebalance(rebalance: { from: string; to?: string; count: number }): Promise<string> {
+  const answer = await request<{ id: string }>('/configuration/cells/rebalance', {
+    method: 'POST',
+    body: { from: rebalance.from, ...(rebalance.to ? { to: rebalance.to } : {}), count: rebalance.count },
+  });
+  return answer.id;
+}
+
+/** The rebalances, newest first. Read fresh: the progress is what is asked for. */
+export async function fetchCellRebalances(): Promise<CellRebalance[]> {
+  const response = await request<{ rebalances: CellRebalance[] }>('/configuration/cells/rebalances', { query: { limit: 100 }, fresh: true });
+  return response.rebalances;
+}
+
+/** Stops a running rebalance; the moves it has started finish. */
+export async function stopCellRebalance(id: string): Promise<void> {
+  await requestVoid('/configuration/cells/rebalances', { method: 'DELETE', query: { id } });
+}
+
+/** The region of one of the operator's own edges; `null` takes it out of any region. */
+export async function setEdgeRegion(edgeId: string, regionId: string | null): Promise<void> {
+  await requestVoid('/configuration/edges/region', { method: 'PUT', query: { edgeId }, body: regionId ? { regionId } : {} });
 }
 
 export async function setEdgeDpopNonce(edgeId: string, requireDpopNonce: boolean): Promise<void> {

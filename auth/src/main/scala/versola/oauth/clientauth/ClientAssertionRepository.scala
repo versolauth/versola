@@ -21,3 +21,9 @@ trait ClientAssertionRepository:
     *   false if it was already recorded -- a replay.
     */
   def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean]
+
+  /** Whether the pair is recorded: for a record that is a mark to be found later and not a guard against a second presentation
+    * (`CellHandoff.HandedSessions`). A record is found until the `expiresAt` it was recorded with at least, and for no longer than
+    * the storage keeps what has expired, so the answer is not an exact expiry and is not to be used as one.
+    */
+  def isRecorded(clientId: String, jti: String): Task[Boolean]

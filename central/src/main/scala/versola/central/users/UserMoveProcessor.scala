@@ -1,0 +1,401 @@
+package versola.central.users
+
+import versola.central.audit.{AuditSources, CentralAudit}
+import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
+import zio.json.ast.Json
+import zio.metrics.{Metric, MetricLabel}
+import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
+
+import java.time.Instant
+
+/** Background service that carries each move of a user between cells through its phases (versolauth/versola#1051, the driver of
+  * #547 addendum 3.3). A move an instance has claimed is driven through its consecutive phases in the same pass, until a step fails, it has to
+  * wait (`not_before`) or it is finished; how many run at once is configuration (`user-moves`, [[UserMoveSettings]]). The move has an id (`moveId`) that both cells are given, so that the arrival at the
+  * target belongs to this departure and to no other:
+  *
+  *  1. `leaving`: the source cell is told the user is leaving ([[AuthClient.depart]]). The answer means no write of the user's rows is
+  *     in flight and none will be accepted (the cell holds the user's lock exclusively while it marks the departure), so nothing is
+  *     waited for: the rows are read at once.
+  *  1. `exported` and `arrived`: the user's rows are read from the source as an envelope central cannot open, with its digest, and
+  *     handed to the target. The envelope is held in memory and only for as long as these two take, so a crash between them reads
+  *     it again. The digest delivered is stored.
+  *  1. before the flip, the source is asked again (with the `liveAt` the first export fixed) and its digest compared with the stored one.
+  *     With the source's fence a difference cannot happen: it is an alarm (an error in the log and
+  *     `central_user_move_redelivered_total`), and it is still delivered again (the target replaces what it holds of this move) and checked
+  *     again, [[UserMoveSettings.maxRedeliveries]] times at most; then the move is abandoned as `source_changed`.
+  *  1. the flip: the directory names the target, and the move is `flipped`, in one transaction ([[UserMoveRepository.flip]]).
+  *     From here the move is never rolled back.
+  *  1. `done`: the target is told to keep the arrival ([[AuthClient.keepArrival]]), then the source cell drops what it held
+  *     ([[AuthClient.completeDeparture]], with the digest of what the target was given, so that it can say when it dropped more).
+  *
+  * Every step is idempotent and a phase is stored only after the step succeeded, so a crash between the two resumes by repeating
+  * the step. A failure before the flip is retried `maxAttempts` times with a backoff and then abandoned; a source that keeps
+  * changing is abandoned at once. Abandoning is two writes, both guarded by the phase the instance saw: the move goes to `abandoning`
+  * (of two instances, one flipping and one abandoning, exactly one update succeeds), and only the instance whose update succeeded
+  * undoes the move (the source serves the user again, then the target discards the arrival), after which the move is `failed`. A move
+  * found `abandoning` by a later claim finishes the clean-up. A failure after the flip is retried without limit and never rolled
+  * back: the target holds the user and the directory names it. The one failure after the flip that repeating cannot change, the
+  * target having no arrival of the move to keep (`409 no_arrival`), is tried [[UserMoveSettings.maxAttempts]] times with the backoff
+  * and then parked: the move stays `flipped` with error `keep_failed` and is tried again every [[UserMoveSettings.parkedFor]], so
+  * that it shows in `GET /users/moves`, in `central_user_moves{phase="flipped"}` and in the cell's unfinished moves until an
+  * operator has looked at it; it is never `failed` (which means abandoned before the flip) and never `done`.
+  *
+  * No database transaction is open across a call to a cell. Safe to run on several instances: moves are leased by
+  * [[UserMoveRepository.claimDue]] (`FOR UPDATE SKIP LOCKED`), a step repeated by two instances is idempotent and a phase change is
+  * guarded by the phase the instance saw.
+  */
+trait UserMoveProcessor:
+  def start(): URIO[Scope, Unit]
+  def stop(): UIO[Unit]
+
+object UserMoveProcessor:
+  val live: ZLayer[UserMoveSettings & UserMoveRepository & AuthClient & AuditEvents & Scope, Nothing, UserMoveProcessor] =
+    ZLayer:
+      ZIO.acquireRelease(
+        acquire =
+          for
+            settings <- ZIO.service[UserMoveSettings]
+            moves <- ZIO.service[UserMoveRepository]
+            client <- ZIO.service[AuthClient]
+            audit <- ZIO.service[AuditEvents]
+            fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+            processor: UserMoveProcessor = Live(settings, moves, client, audit, fiberRef)
+          yield processor,
+      )(_.stop())
+        // Outside `acquire` on purpose, as for `UserOutboxProcessor`: acquire is uninterruptible and so would be the fiber.
+        .tap(_.start())
+
+  /** The steps of a move, which say what a failure was of. */
+  private[users] enum Step:
+    case Depart, Export, Arrive, Verify, Flip, Keep, Complete, Cleanup
+
+  /** The source's rows went on changing for longer than the move may chase them: not a failure of a call, and not retried. */
+  private[users] case object SourceChangedError extends RuntimeException("the user's rows at the source kept changing")
+
+  /** Another instance took the move over (it abandoned it, or finished the step) or the target says it discarded the arrival: this
+    * instance stops, and neither retries nor records anything, because what it would write is guarded by a phase that is gone. */
+  private[users] case object MoveTakenOver extends RuntimeException("the move is not at the phase this instance saw")
+
+  /** After the flip, the target cannot keep an arrival it has no record of (`409 no_arrival`, or `409 arrival_discarded`): repeating
+    * the call does not change that, so after [[UserMoveSettings.maxAttempts]] the move is parked ([[UserMoveSettings.parkedFor]]). */
+  private[users] def keepNeverSucceeds(failed: StepFailed): Boolean =
+    failed.step == Step.Keep && (failed.error match
+      case AuthClient.CellRefused(409, Some("no_arrival" | "arrival_discarded")) => true
+      case _ => false)
+
+  /** A step that failed, and why. `at` is the move as the stored row has it while the step runs: the phase a failure is counted against,
+    * which is not the one the pass began at when an earlier step of the same pass advanced the move. */
+  private[users] final case class StepFailed(step: Step, error: Throwable, at: UserMove)
+
+  /** The closed code a failed step is recorded under. */
+  private[users] def errorCode(failed: StepFailed): String =
+    (failed.step, failed.error) match
+      case (_, _: AuthClient.CellNotRegistered) => MoveError.CellUnavailable
+      case (_, SourceChangedError) => MoveError.SourceChanged
+      // only the cell's own word that it has no such user: a 404 of a proxy or of a route the cell does not have says nothing of the user
+      case (Step.Depart, AuthClient.CellRefused(404, Some("user_not_found"))) => MoveError.SourceLacksUser
+      case (Step.Depart, AuthClient.CellRefused(409, Some("departure_exists"))) => MoveError.DepartureExists
+      case (Step.Depart, AuthClient.CellRefused(503, Some("depart_busy"))) => MoveError.DepartBusy
+      case (Step.Arrive, AuthClient.CellRefused(409, _)) => MoveError.TargetHasUser
+      case (Step.Arrive, AuthClient.CellRefused(400 | 413, Some("invalid_document"))) => MoveError.InvalidDocument
+      case (Step.Arrive, AuthClient.CellRefused(400 | 413, _)) => MoveError.ArriveRejected
+      case (Step.Depart, _) => MoveError.DepartFailed
+      case (Step.Export | Step.Verify, _) => MoveError.ExportFailed
+      case (Step.Arrive, _) => MoveError.ArriveFailed
+      case (Step.Flip, _) => MoveError.FlipFailed
+      case (Step.Keep, _) => MoveError.KeepFailed
+      // what is left after the flip, and what is undone by an abandoned move, which keeps the code it was abandoned for
+      case (Step.Complete | Step.Cleanup, _) => MoveError.CompleteFailed
+
+  /** The most steps one pass takes of one move: a move has six phases, and a clean-up. */
+  private[users] val MaxStepsPerPass = 12
+
+  /** A claim the directory holds for a user the source says it has not is released only when it is older than this: a registration
+    * claims the address in central and creates the user in its cell a moment later, and must never be touched meanwhile. */
+  private[users] val ClaimSafetyAge: Duration = 1.hour
+
+  private val moves = Metric.gauge("central_user_moves")
+
+  /** Claims released because the cell the directory named had no user behind them. */
+  private val claimsReleased = Metric.counter("central_user_claims_released_total")
+  private val finished = Metric.counter("central_user_moves_finished_total")
+
+  /** The source's rows were not what the target was given although the source holds the user's lock: a broken invariant, to be alerted on. */
+  private val redelivered = Metric.counter("central_user_move_redelivered_total")
+
+  private[users] class Live(
+      settings: UserMoveSettings,
+      repo: UserMoveRepository,
+      client: AuthClient,
+      audit: AuditEvents,
+      fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
+  ) extends UserMoveProcessor:
+
+    override def start(): URIO[Scope, Unit] =
+      // one fiber for both loops: stopping it stops both
+      ZIO.collectAllParDiscard(
+        List(tick.repeat(Schedule.spaced(settings.pollInterval)), pruneFormerCells.repeat(Schedule.spaced(settings.formerCellsEvery))),
+      ).forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
+
+    override def stop(): UIO[Unit] =
+      fiberRef.get.flatMap(fiber => ZIO.foreachDiscard(fiber)(_.interrupt))
+
+    /** Everything that is due, until nothing is: a move that has just made progress is due again at once. */
+    private[users] def tick: UIO[Unit] =
+      processOnce.repeatWhile(identity) *> report
+
+    /** One pass over the moves that are due. @return whether there was any */
+    private[users] def processOnce: UIO[Boolean] =
+      (for
+        now <- Clock.instant
+        due <- repo.claimDue(now, settings.batchSize, settings.lease)
+        _ <- ZIO
+          .foreachParDiscard(due)(move =>
+            drive(move).catchAllCause(cause => ZIO.logErrorCause(s"user move ${move.userId} could not be worked on", cause)),
+          )
+          .withParallelism(settings.batchSize)
+      yield due.nonEmpty).catchAllCause(cause => ZIO.logErrorCause("user_moves poll failed", cause).as(false))
+
+    /** Deletes the records of the cells users left once the departure is older than the audit retention: past it the user's audit history is
+      * gone from that cell, and the record has nothing left to point at. In batches, so no statement is long; a pass takes at most
+      * [[UserMoveSettings.MaxPruneBatches]] of them, and the table holds the departures of the last retention plus what one pass of that many
+      * batches has not yet reached. A failure is logged and the next pass tries again. */
+    private[users] def pruneFormerCells: UIO[Unit] =
+      def batches(before: Instant, left: Int): Task[Unit] =
+        if left == 0 then ZIO.unit
+        else
+          repo.pruneFormerCells(before, settings.formerCellsBatch).flatMap: deleted =>
+            if deleted >= settings.formerCellsBatch then batches(before, left - 1) else ZIO.unit
+      Clock.instant.flatMap(now => batches(now.minus(AuditSources.Retention), UserMoveSettings.MaxPruneBatches)).catchAllCause: cause =>
+        ZIO.logWarningCause("the records of the cells users left could not be pruned", cause)
+
+    /** `central_user_moves{phase}`: how many moves are at each unfinished phase. A move that stays `flipped` is the alert. */
+    private def report: UIO[Unit] =
+      repo.countUnfinishedByPhase
+        .flatMap(counts =>
+          ZIO.foreachDiscard(MovePhase.unfinished)(phase =>
+            moves.tagged(MetricLabel("phase", phase.code)).set(counts.getOrElse(phase, 0L).toDouble),
+          ),
+        )
+        .catchAllCause(cause => ZIO.logWarningCause("user_moves gauge could not be read", cause))
+
+    /** A move this instance claimed, through its consecutive phases in the same pass: until a step fails, the move has to wait
+      * (`not_before` is in the future: a backoff, or the lease of another instance that took it) or it is finished. The lease and the
+      * guarded phase updates are the repository's, as when a pass was one step: an instance that finds the stored move changed under it
+      * simply ends here. At most [[MaxStepsPerPass]] steps, so that a move that does not progress cannot hold the instance. */
+    private[users] def drive(move: UserMove): Task[Unit] =
+      def next(current: UserMove, steps: Int): Task[Unit] =
+        for
+          _ <- step(current)
+          now <- Clock.instant
+          stored <- repo.find(current.userId)
+          // only a move this pass has just made progress on (its write set `not_before` to now) is carried on; one that failed
+          // (backoff), was taken over (the lease of the other) or finished is left
+          _ <- stored match
+            case Some(row) if steps < MaxStepsPerPass && row.phase.unfinished && !row.notBefore.isAfter(now) && row.moveId == current.moveId =>
+              next(row, steps + 1)
+            case _ => ZIO.unit
+        yield ()
+      next(move, 1)
+
+    /** One move through whatever its phase asks for now. [[private[users]]] so that a test can hand an instance a move as another
+      * instance saw it. */
+    private[users] def step(move: UserMove): Task[Unit] =
+      val run: IO[StepFailed, Unit] = move.phase match
+        case MovePhase.Abandoning => cleaningUp(move)
+        // the instance that gave up could not abandon the move, or died before it did
+        case phase if phase != MovePhase.Flipped && move.attempts >= settings.maxAttempts =>
+          abandon(move, move.error.getOrElse(MoveError.DepartFailed))
+        case MovePhase.Leaving if move.departedAt.isEmpty => departing(move)
+        case MovePhase.Leaving | MovePhase.Exported => exportAndArrive(move)
+        case MovePhase.Arrived => verifyAndFlip(move)
+        case MovePhase.Flipped => completing(move)
+        case MovePhase.Done | MovePhase.Failed => ZIO.unit
+      run.catchAll(failed => failure(failed))
+
+    private def at[A](step: Step, move: UserMove)(effect: Task[A]): IO[StepFailed, A] = effect.mapError(StepFailed(step, _, move))
+
+    /** The move as it is stored now is still at `phase` with this id: an instance that lost the move to another (one abandoned it
+      * while this one was about to deliver) stops before it delivers or keeps. What the target does with a discarded move id is
+      * the other half ([[MoveTakenOver]]). */
+    private def stillAt(step: Step, move: UserMove, phase: MovePhase): IO[StepFailed, Unit] =
+      at(step, move)(repo.find(move.userId)).flatMap: stored =>
+        ZIO.fail(StepFailed(step, MoveTakenOver, move)).unless(stored.exists(row => row.phase == phase && row.moveId == move.moveId)).unit
+
+    private def departing(move: UserMove): IO[StepFailed, Unit] =
+      for
+        _ <- at(Step.Depart, move)(client.depart(move.fromCell, move.userId, move.toCell, move.moveId))
+        now <- Clock.instant
+        // the source's answer means nothing is in flight: the rows are read now
+        _ <- at(Step.Depart, move)(repo.markDeparted(move.userId, now, notBefore = now))
+      yield ()
+
+    private def exportAndArrive(move: UserMove): IO[StepFailed, Unit] =
+      for
+        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, liveAt = None))
+        advanced <-
+          if move.phase == MovePhase.Leaving then advance(Step.Export, move, MovePhase.Leaving, MovePhase.Exported)
+          else ZIO.succeed(true)
+        // from here the stored row is `exported`, with no failed attempt of it
+        stored = move.copy(phase = MovePhase.Exported, attempts = if move.phase == MovePhase.Leaving then 0 else move.attempts)
+        _ <- ZIO.when(advanced):
+          for
+            // a delivery that is repeated (the first was refused) is checked like a redelivery; the first is guarded by `advance`
+            _ <- ZIO.when(move.phase == MovePhase.Exported)(stillAt(Step.Arrive, stored, MovePhase.Exported))
+            _ <- at(Step.Arrive, stored)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
+            now <- Clock.instant
+            _ <- at(Step.Arrive, stored)(repo.arrived(move.userId, exported.digest, exported.liveAt, now, notBefore = now))
+          yield ()
+      yield ()
+
+    private def advance(step: Step, move: UserMove, from: MovePhase, to: MovePhase): IO[StepFailed, Boolean] =
+      Clock.instant.flatMap(now => at(step, move)(repo.advance(move.userId, from, to, now, notBefore = now)))
+
+    /** The source is asked for the rows once more and, if they are not the ones the target was given, the target is given these,
+      * up to [[UserMoveSettings.maxRedeliveries]] times; then the directory is flipped. Nothing the source changes after this
+      * answer reaches the target: that is the residual window, which the source reports at its completion (the digest). */
+    private def verifyAndFlip(move: UserMove): IO[StepFailed, Unit] =
+      verify(move, delivered = move.digest, redeliveries = 0) *> flipping(move)
+
+    private def verify(move: UserMove, delivered: Option[String], redeliveries: Int): IO[StepFailed, Unit] =
+      for
+        current <- at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))
+        _ <-
+          if delivered.contains(current.digest) then ZIO.unit
+          else if redeliveries >= settings.maxRedeliveries then ZIO.fail(StepFailed(Step.Verify, SourceChangedError, move))
+          else
+            for
+              // The source holds the user's lock from the departure on, so its rows cannot have changed since the export: an alarm.
+              _ <- ZIO.logError(
+                s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: the source's rows changed after the departure (redelivery ${redeliveries + 1})",
+              )
+              _ <- redelivered.increment
+              _ <- stillAt(Step.Arrive, move, MovePhase.Arrived)
+              _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, current.envelope))
+              now <- Clock.instant
+              stored <- at(Step.Arrive, move)(repo.redelivered(move.userId, current.digest, now))
+              // not at `arrived` any more: another instance took the move over, and what it does is not undone from here
+              _ <- ZIO.when(stored)(verify(move, Some(current.digest), redeliveries + 1))
+            yield ()
+      yield ()
+
+    private def flipping(move: UserMove): IO[StepFailed, Unit] =
+      for
+        now <- Clock.instant
+        result <- at(Step.Flip, move)(repo.flip(move.userId, now, notBefore = now))
+        _ <- result match
+          case FlipResult.Flipped => ZIO.unit
+          // somebody else's change of the directory: nothing is rolled forward, and what the move did is undone
+          case FlipResult.NotInSource => abandon(move, MoveError.UserGone)
+          // another instance got here first
+          case FlipResult.NotArrived => ZIO.unit
+      yield ()
+
+    private def completing(move: UserMove): IO[StepFailed, Unit] =
+      for
+        _ <- stillAt(Step.Keep, move, MovePhase.Flipped)
+        _ <- at(Step.Keep, move)(unlessGone(client.keepArrival(move.toCell, move.userId, move.moveId)))
+        // an empty digest says nothing was recorded (the row of a move that did not go through `arrived`): the source then reports
+        // the rows as changed, which is the safe thing to say of rows nobody compared
+        digest = move.digest.getOrElse("")
+        // a move with no recorded delivery has no instant either, and no digest to compare: any instant says "changed"
+        liveAt <- move.liveAt.fold(Clock.instant)(ZIO.succeed(_))
+        _ <- at(Step.Complete, move)(unlessGone(client.completeDeparture(move.fromCell, move.userId, move.moveId, digest, liveAt)))
+        done <- advance(Step.Complete, move, MovePhase.Flipped, MovePhase.Done)
+        _ <- ZIO.when(done)(finished.tagged(MetricLabel("outcome", "done")).increment)
+      yield ()
+
+    /** Gives up a move that is before its flip: the move goes to `abandoning` (guarded by the phase this instance saw, which is
+      * never `flipped` or `done`), and only if that update was this instance's the move is undone: the target forgets the arrival,
+      * the source serves the user again, and the move is `failed`. An instance that lost the update, because another one flipped or
+      * abandoned the move first, changes nothing. */
+    private def abandon(move: UserMove, error: String): IO[StepFailed, Unit] =
+      for
+        now <- Clock.instant
+        won <- at(Step.Cleanup, move)(repo.beginAbandon(move.userId, move.phase, error, now, notBefore = now))
+        _ <- ZIO.when(won)(cleaningUp(move.copy(phase = MovePhase.Abandoning, error = Some(error))))
+      yield ()
+
+    /** The clean-up of an abandoned move, and the end of it. */
+    private def cleaningUp(move: UserMove): IO[StepFailed, Unit] =
+      for
+        // The source first: the directory still names it and the move can never flip any more, so the user is served again at once,
+        // whatever the target does. The discard at the target is retried until it succeeds, and keeps nobody unavailable meanwhile.
+        _ <- at(Step.Cleanup, move)(unlessGone(client.cancelDeparture(move.fromCell, move.userId, move.moveId)))
+        _ <- at(Step.Cleanup, move)(unlessGone(client.discardArrival(move.toCell, move.userId, move.moveId)))
+        now <- Clock.instant
+        // the source said it has no such user (its own answer, not a failure to ask it) on every attempt: when the claim is old enough
+        // to be no registration in flight, nothing is behind it, and the claim is released so that the cell can be emptied
+        released <-
+          if move.error.contains(MoveError.SourceLacksUser) then
+            at(Step.Cleanup, move)(repo.releaseClaim(move.userId, move.fromCell, now.minus(ClaimSafetyAge), now))
+          else ZIO.succeed(false)
+        _ <- ZIO.when(released)(claimReleased(move))
+        over <- if released then ZIO.succeed(true) else at(Step.Cleanup, move)(repo.abandoned(move.userId, now))
+        _ <- ZIO.when(over):
+          finished.tagged(MetricLabel("outcome", "failed")).increment *>
+            ZIO.logWarning(
+              s"user move ${move.userId} ${move.fromCell} -> ${move.toCell} was abandoned: ${move.error.getOrElse(MoveError.DepartFailed)}",
+            )
+      yield ()
+
+    /** The audit event of a released claim (`user.claim_released`, the system's) and its count. */
+    private def claimReleased(move: UserMove): UIO[Unit] =
+      claimsReleased.increment *>
+        audit.recordBestEffort(
+          AuditDraft(
+            kind = CentralAudit.UserClaimReleased,
+            outcome = AuditOutcome.success,
+            reason = None,
+            actor = Some((ActorType.system, None)),
+            userId = Some(move.userId),
+            target = Some(("user", move.userId.toString)),
+            details = new AuditDetails:
+              override def toJson: Json.Obj = Json.Obj("cell" -> Json.Str(move.fromCell)),
+          ),
+        )
+
+    /** A cell that is not registered any more (it was removed) holds nothing to undo or to drop: its part of a move is over. */
+    private def unlessGone(call: Task[Unit]): Task[Unit] =
+      call.catchSome { case _: AuthClient.CellNotRegistered => ZIO.unit }
+
+    /** A step failed: counted, scheduled again after a backoff, and abandoned when it was the last attempt before the flip, or at
+      * once when the source's rows will not hold still. The clean-up of an abandoned move, like a step after the flip, is retried
+      * without limit. */
+    private def failure(failed: StepFailed): Task[Unit] =
+      val move = failed.at
+      val attempts = move.attempts + 1
+      // `arrival_discarded` of the target says the move was abandoned (a flipped move is never discarded: that is a `keep` of
+      // [[keepNeverSucceeds]]); the instance that abandoned it cleans up
+      val abandonedElsewhere = failed.error == MoveTakenOver ||
+        (failed.step == Step.Arrive && (failed.error match
+          case AuthClient.CellRefused(409, Some("arrival_discarded")) => true
+          case _ => false))
+      val parked = keepNeverSucceeds(failed) && attempts >= settings.maxAttempts
+      val code = if failed.step == Step.Cleanup then move.error.getOrElse(errorCode(failed)) else errorCode(failed)
+      def cleanedUpLater(abandoned: IO[StepFailed, Unit]): Task[Unit] = abandoned.catchAll(failure)
+      if abandonedElsewhere then ZIO.unit
+      else if failed.error == SourceChangedError then
+        ZIO.logWarning(
+          s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: the source changed ${settings.maxRedeliveries + 1} times in a row",
+        ) *>
+          cleanedUpLater(abandon(move, code))
+      else
+        for
+          now <- Clock.instant
+          _ <- ZIO.logWarningCause(
+            s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: ${failed.step} failed (attempt $attempts, $code)",
+            Cause.fail(failed.error),
+          )
+          _ <-
+            repo.retry(move.userId, move.phase, attempts, code, now, notBefore = now.plus(if parked then settings.parkedFor else backoff(attempts)))
+          // the last attempt before the flip: the move is given up now rather than at the next claim
+          _ <- ZIO.when(beforeFlip(move.phase) && attempts >= settings.maxAttempts):
+            cleanedUpLater(abandon(move.copy(attempts = attempts), code))
+        yield ()
+
+    private def beforeFlip(phase: MovePhase): Boolean =
+      phase == MovePhase.Leaving || phase == MovePhase.Exported || phase == MovePhase.Arrived
+
+    private def backoff(attempts: Int): Duration =
+      Duration.fromSeconds(math.min(math.pow(2.0, attempts.toDouble).toLong, settings.maxBackoff.toSeconds))

@@ -21,6 +21,9 @@ object CentralAuditSpec extends ZIOSpecDefault:
           catalog.isKnown(CentralAudit.AdminSecretRevealed),
           catalog.isKnown(CentralAudit.AdminAuditQueried),
           catalog.isKnown(CentralAudit.SystemBootstrap),
+          // a claim released for a user no cell has: the system's, and not an administrator's call
+          catalog.isKnown(CentralAudit.UserClaimReleased),
+          CentralAudit.adminResource(CentralAudit.UserClaimReleased).isEmpty,
           CentralAudit.adminResource(CentralAudit.AdminUserViewed).isEmpty,
           // a kind made of what a request carries is never known: a metric label made of it stays bounded
           !catalog.isKnown(AuditKind("admin.made-up.create")),

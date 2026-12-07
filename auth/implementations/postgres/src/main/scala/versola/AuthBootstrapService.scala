@@ -1,6 +1,5 @@
 package versola
 
-import versola.antifraud.{AntifraudSettingsRepository, Tuning}
 import versola.oauth.challenge.password.PasswordRepository
 import versola.oauth.challenge.password.model.PasswordChangeEffect
 import versola.oauth.client.model.TenantId
@@ -8,6 +7,7 @@ import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.role.model.RoleId
 import versola.user.UserRepository
 import versola.user.model.{Login, UserId}
+import versola.user.move.DepartureRefusal
 import versola.util.SequentialLayers.*
 import versola.util.{CoreConfig, EnvName, Phone, Salt, Secret, SecureRandom, SecurityService}
 import zio.{Clock, Task, ZIO, ZLayer}
@@ -29,17 +29,16 @@ object AuthBootstrapService:
     Option.when(envName.isTest)(NonProdAdminPhone)
 
   val live: ZLayer[
-    UserRepository & PasswordRepository & AntifraudSettingsRepository & SecurityService & SecureRandom & CoreConfig & EnvName,
+    UserRepository & PasswordRepository & SecurityService & SecureRandom & CoreConfig & EnvName,
     Throwable,
     AuthBootstrapService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _)) >++>
+    ZLayer.fromFunction(Impl(_, _, _, _, _, _)) >++>
       ZLayer(ZIO.serviceWithZIO[AuthBootstrapService](_.bootstrap))
 
   private class Impl(
       userRepo: UserRepository,
       passwordRepo: PasswordRepository,
-      antifraudSettings: AntifraudSettingsRepository,
       securityService: SecurityService,
       secureRandom: SecureRandom,
       config: CoreConfig,
@@ -47,15 +46,11 @@ object AuthBootstrapService:
   ) extends AuthBootstrapService:
 
     def bootstrap: Task[Unit] =
-      seedAntifraudSettings *> bootstrapAdmin
-
-    /** The first row of the antifraud settings, everything off, unless an operator has saved one already. */
-    private val seedAntifraudSettings: Task[Unit] =
-      Clock.instant.flatMap(antifraudSettings.seed(Tuning.off, "bootstrap", _)).unit
+      bootstrapAdmin
 
     private def bootstrapAdmin: Task[Unit] =
       ZIO.foreachDiscard(config.bootstrap): cfg =>
-        for
+        (for
           _ <- ZIO.logInfo(s"Bootstrapping admin user '${cfg.login}'...")
           existing <- userRepo.findByLogin(Login(cfg.login))
           userId <- existing match
@@ -95,4 +90,8 @@ object AuthBootstrapService:
               _ <- passwordRepo.createTemporary(userId, Secret(hash), salt, expiresAt, change = PasswordChangeEffect.Untouched)
               _ <- ZIO.logInfo(s"Set temporary bootstrap password for admin user '${cfg.login}'")
             yield ()
-        yield ()
+        yield ()).catchAll:
+          // The startup is no write of a user that is being moved: an admin who is leaving this cell or has left it is left as it is, here.
+          case _: DepartureRefusal =>
+            ZIO.logWarning(s"Admin user '${cfg.login}' is leaving this cell or has left it; the bootstrap does not change it")
+          case failure: Throwable => ZIO.fail(failure)

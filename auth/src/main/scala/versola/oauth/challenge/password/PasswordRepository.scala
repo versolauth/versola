@@ -5,11 +5,14 @@ import versola.oauth.challenge.password.model.{PasswordChangeEffect, PasswordHis
 import versola.oauth.revocation.RevocationTerms
 import versola.oauth.session.model.SessionRecord
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.{Salt, Secret}
 import zio.{IO, Task}
 
 import java.time.Instant
 
+/** What stores a password fails with [[DepartureRefusal]] when the user is leaving this cell or has left it, and writes nothing (see
+  * [[versola.user.UserRepository]]). */
 trait PasswordRepository:
   def list(userId: UserId): Task[Vector[PasswordRecord]]
 
@@ -32,7 +35,7 @@ trait PasswordRepository:
       numDifferent: Int,
       expectedHead: Option[Long],
       change: PasswordChangeEffect,
-  ): IO[Throwable | PasswordReuseError | PasswordHistoryChanged.type, List[SessionRecord]]
+  ): IO[Throwable | DepartureRefusal | PasswordReuseError | PasswordHistoryChanged.type, List[SessionRecord]]
 
   /** Creates a temporary password (not counted in history, not checked for reuse).
     * Deletes any existing temporary passwords for the user before inserting.
@@ -47,7 +50,7 @@ trait PasswordRepository:
       salt: Salt,
       expiresAt: Instant,
       change: PasswordChangeEffect,
-  ): Task[List[SessionRecord]]
+  ): IO[Throwable | DepartureRefusal, List[SessionRecord]]
 
   /** Deletes all temporary passwords for the user. */
-  def deleteTemporary(userId: UserId): Task[Unit]
+  def deleteTemporary(userId: UserId): IO[Throwable | DepartureRefusal, Unit]

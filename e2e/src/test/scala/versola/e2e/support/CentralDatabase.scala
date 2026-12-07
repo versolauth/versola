@@ -62,6 +62,28 @@ object CentralDatabase:
         .unless(updated == 1)
     yield ()
 
+  /** Forgets that the cells `ids` were deleted (`retired_cells`). Central never registers the id of a deleted cell again, and a deletion
+    * of a cell that is gone (`lost=true`) records the cell that answers for it; the stand registers its cells before every spec and
+    * removes them after it, as the same cells, which is what that rule exists to prevent in a deployment. So what the stand's own removal
+    * recorded is taken out here, after it, and the rule is left as it is for everything else. */
+  def forgetRetiredCells(ids: List[String]): Task[Unit] =
+    for
+      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
+      user <- env("E2E_CENTRAL_DB_USER", "dev")
+      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
+      _ <- ZIO.attemptBlocking:
+        val connection = DriverManager.getConnection(url, user, password).nn
+        try
+          val statement = connection.prepareStatement("DELETE FROM retired_cells WHERE cell_id = ANY (?) OR heir = ANY (?)").nn
+          try
+            val array = connection.createArrayOf("text", ids.toArray[AnyRef]).nn
+            statement.setArray(1, array)
+            statement.setArray(2, array)
+            statement.executeUpdate()
+          finally statement.close()
+        finally connection.close()
+    yield ()
+
   /** A row of central's audit log (`central_audit_event`), as stored. */
   case class AuditRow(
       kind: String,

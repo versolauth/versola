@@ -60,9 +60,13 @@ object AntifraudEventsSpec extends UnitSpecBase:
   /** The service's role owns the table. */
   private val owned = TableOwnership(owner = "auth", role = "auth", mayAlter = true)
 
-  private case class Env(repository: Stub[AntifraudEventRepository], configService: Stub[OAuthConfigurationService])
+  private case class Env(
+      repository: Stub[AntifraudEventRepository],
+      configService: Stub[OAuthConfigurationService],
+      budget: InMemorySmsBudgetRepository,
+  )
 
-  private def env: Env = Env(stub[AntifraudEventRepository], stub[OAuthConfigurationService])
+  private def env: Env = Env(stub[AntifraudEventRepository], stub[OAuthConfigurationService], InMemorySmsBudgetRepository())
 
   private def build(
       e: Env,
@@ -87,6 +91,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
       events <- AntifraudEvents.liveWith(sizing).build.map(_.get[AntifraudEvents])
     yield events).provideSome[Scope](
       ZLayer.succeed[AntifraudEventRepository](e.repository),
+      ZLayer.succeed[SmsBudgetRepository](e.budget),
       ZLayer.succeed(settings),
       ZLayer.succeed(config),
       ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -300,6 +305,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
           _ <- e.repository.pruneStats.succeedsWith(())
           events <- AntifraudEvents.liveWith(smallSizing).build.map(_.get[AntifraudEvents]).provideSome[Scope](
             ZLayer.succeed[AntifraudEventRepository](e.repository),
+            ZLayer.succeed[SmsBudgetRepository](e.budget),
             ZLayer.succeed(small),
             ZLayer.succeed(TestEnvConfig.coreConfig),
             ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -360,6 +366,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             _ <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -396,6 +403,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             _ <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -504,6 +512,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             events <- AntifraudEvents.liveWith(smallSizing).build.map(_.get[AntifraudEvents]).provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -541,6 +550,89 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- events.releaseSms(clientId, phone, t0)
             afterRelease <- events.allowSms(clientId, phone, t0, charge = false).map(_ != SmsBudget.Decision.Refused)
           yield assertTrue(first, second, !third, !readOnly, otherRange, afterRelease)
+      },
+      test("instances of a cell over one database apply one budget, and a new instance starts with what the budget holds") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 3, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            one <- build(e, small, tuning = limited)
+            other <- build(e, small, tuning = limited)
+            _ <- one.allowSms(clientId, phone, t0, charge = true)
+            _ <- other.allowSms(clientId, phone, t0, charge = true)
+            _ <- one.allowSms(clientId, phone, t0, charge = true)
+            fourth <- other.allowSms(clientId, phone, t0, charge = true)
+            restarted <- build(e, small, tuning = limited)
+            afterRestart <- restarted.allowSms(clientId, phone, t0, charge = false)
+          yield assertTrue(fourth == SmsBudget.Decision.Refused, afterRestart == SmsBudget.Decision.Refused)
+      },
+      test("where the database cannot be asked a code is not allowed: the step fails, whether it charges or only checks, and nothing is counted") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 3, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ = e.budget.failing = true
+            charged <- events.allowSms(clientId, phone, t0, charge = true).exit
+            checked <- events.allowSms(clientId, phone, t0, charge = false).exit
+            _ = e.budget.failing = false
+            counts <- e.budget.counts(SmsRange("default", "4915"), t0)
+          yield assertTrue(charged.isFailure, checked.isFailure, counts.sent == 0)
+      },
+      test("a verification or a give-back that cannot be written does not fail its request: it is counted, and the budget keeps the safer count") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 2, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        val failed = Metric.counter("antifraud_sms_budget_failed_total")
+        def count(what: String) = failed.tagged(Set(MetricLabel("what", what))).value.map(_.count)
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            verifyBefore <- count("verify")
+            releaseBefore <- count("release")
+            _ = e.budget.failing = true
+            _ <- events.releaseSms(clientId, phone, t0)
+            _ <- events.record(event(outcome = AntifraudOutcome.verified).copy(destPrefix = Some("4915"), tenantId = Some(TenantId("default"))))
+            _ = e.budget.failing = false
+            verifyAfter <- count("verify")
+            releaseAfter <- count("release")
+            closed <- events.allowSms(clientId, phone, t0, charge = false)
+          yield assertTrue(verifyAfter == verifyBefore + 1, releaseAfter == releaseBefore + 1, closed == SmsBudget.Decision.Refused)
+      },
+      test("what is past the hour is deleted every ten minutes, and the hour is kept") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 100, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- TestClock.setTime(t0)
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            before = e.budget.size
+            _ <- TestClock.adjust(10.minutes)
+            keptInTheHour = e.budget.size
+            _ <- TestClock.adjust(70.minutes)
+          yield assertTrue(before == 1, keptInTheHour == 1, e.budget.size == 0)
       },
       test("the conversion is only looked at where registration is closed for the number; the hourly limit applies everywhere") {
         val germany = PhoneRegion(region = "DE", dialCode = "+49", length = 11, regex = ".*", registration = true)
@@ -622,6 +714,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             events <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -715,9 +808,10 @@ object AntifraudEventsSpec extends UnitSpecBase:
           yield assertTrue(shadowed == Decision(DecisionAction.Allow, 0, List(Antifraud.ErrorRule), DecisionAction.Challenge))
       },
       test("a number whose range the budget would close is allowed in shadow, counted as refused, and the code is counted as sent") {
-        val e = env
         val limited = SmsLimits(default = SmsLimit(sentPerHour = 2, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty)
+        // Each run has a database of its own: the budget is the database's, and a run's sends would be in the next one's hour.
         def run(mode: TuningMode) =
+          val e = env
           ZIO.scoped:
             for
               _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))

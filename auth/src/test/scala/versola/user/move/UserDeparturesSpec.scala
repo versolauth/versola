@@ -1,0 +1,275 @@
+package versola.user.move
+
+import org.scalamock.stubs.Stub
+import versola.oauth.AuthMetrics
+import versola.oauth.client.model.ClientId
+import versola.oauth.session.model.PublicSessionId
+import versola.user.model.UserId
+import versola.user.move.UserMoveRepositorySpec.{appClient, mac, moveOne, now, otherClient, userOne}
+import versola.util.UnitSpecBase
+import zio.*
+import zio.metrics.{Metric, MetricLabel}
+import zio.stream.ZStream
+import zio.test.*
+
+/** The guard every request about one user asks (versolauth/versola#1051): one read by user id, and a refusal that says which. */
+object UserDeparturesSpec extends UnitSpecBase:
+
+  private val userId = UserId(userOne)
+
+  private val otherUser = UserId(java.util.UUID.fromString("00000000-0000-0000-0000-0000000000a2"))
+
+  /** A notification feed that says nothing and does not end. */
+  private val silent: DepartureNotifications = new DepartureNotifications:
+    override def notifications = ZStream.never
+
+  /** The service as the layer builds it, over a view that cannot be loaded: every request is answered from the repository, as it was
+    * before there was a view. */
+  private def departures(repository: Stub[UserDepartureRepository]): ZIO[Scope, Nothing, UserDepartures] =
+    for
+      _ <- repository.snapshot.failsWith(RuntimeException("not loaded"))
+      built <- UserDepartures.live.build.map(_.get[UserDepartures]).provideSome[Scope](
+        ZLayer.succeed(repository),
+        ZLayer.succeed(silent),
+        ZLayer.succeed(UserDepartures.Settings()),
+      )
+    yield built
+
+  /** The view as it has been loaded from `snapshot`. */
+  private def viewed(repository: Stub[UserDepartureRepository], snapshot: DepartureSnapshot) =
+    for
+      _ <- repository.snapshot.succeedsWith(snapshot)
+      service <- UserDepartures.make(repository, UserDepartures.Settings())
+      _ <- service.reload
+    yield service
+
+  private def reads(repository: Stub[UserDepartureRepository]) =
+    repository.findAway.calls.size + repository.findToken.calls.size + repository.findSession.calls.size +
+      repository.findSessionByPublicId.calls.size
+
+  private def askAll(service: UserDepartures, user: UserId) =
+    service.refuse(user).either.zip(service.refuseToken(mac(1), appClient).either).zip(service.refuseSession(mac(2)).either)
+      .zip(service.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either)
+
+  def spec = suite("UserDepartures")(
+    test("a user with no departure is served, at the cost of one read by user id") {
+      val repository = stub[UserDepartureRepository]
+      for
+        _ <- repository.findAway.succeedsWith(None)
+        service <- departures(repository)
+        result <- service.refuse(userId).either
+      yield assertTrue(result.isRight, repository.findAway.calls == List(userId), repository.findToken.calls.isEmpty)
+    },
+    test("a leaving user is refused as leaving, and one who moved as moved, with the cell") {
+      val leaving = stub[UserDepartureRepository]
+      val moved = stub[UserDepartureRepository]
+      for
+        _ <-
+          leaving.findAway.succeedsWith(Some((DepartureState.Leaving, "kz-2")))
+        _ <- moved.findAway.succeedsWith(Some((DepartureState.Moved, "kz-2")))
+        first <- departures(leaving).flatMap(_.refuse(userId).either)
+        second <- departures(moved).flatMap(_.refuse(userId).either)
+      yield assertTrue(first == Left(DepartureRefusal.Leaving), second == Left(DepartureRefusal.Moved("kz-2")))
+    },
+    test("a view that has nothing in it serves every question without a read") {
+      val repository = stub[UserDepartureRepository]
+      for
+        service <- viewed(repository, DepartureSnapshot(users = Set.empty, tokens = false, sessions = false))
+        answers <- askAll(service, userId)
+      yield assertTrue(answers == (Right(()), Right(()), Right(()), Right(())), reads(repository) == 0)
+    },
+    test("a user in the view is asked of the repository and refused as before, and another user is served without a read") {
+      val repository = stub[UserDepartureRepository]
+      for
+        service <- viewed(repository, DepartureSnapshot(users = Set(userId), tokens = false, sessions = false))
+        _ <- repository.findAway.succeedsWith(Some((DepartureState.Leaving, "kz-2")))
+        leaving <- service.refuse(userId).either
+        other <- service.refuse(otherUser).either
+      yield assertTrue(leaving == Left(DepartureRefusal.Leaving), other.isRight, repository.findAway.calls == List(userId))
+    },
+    test("tokens and sessions are asked of the repository only while a tombstone of that kind exists") {
+      val tokens = stub[UserDepartureRepository]
+      val sessions = stub[UserDepartureRepository]
+      for
+        _ <- tokens.findToken.succeedsWith(Some("kz-2"))
+        _ <- sessions.findSession.succeedsWith(Some("kz-2"))
+        _ <- sessions.findSessionByPublicId.succeedsWith(None)
+        withTokens <- viewed(tokens, DepartureSnapshot(users = Set.empty, tokens = true, sessions = false))
+        withSessions <- viewed(sessions, DepartureSnapshot(users = Set.empty, tokens = false, sessions = true))
+        token <- withTokens.refuseToken(mac(1), appClient).either
+        sessionOfTokens <- withTokens.refuseSession(mac(2)).either
+        session <- withSessions.refuseSession(mac(2)).either
+        publicSession <- withSessions.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either
+        tokenOfSessions <- withSessions.refuseToken(mac(1), appClient).either
+      yield assertTrue(
+        token == Left(DepartureRefusal.Moved("kz-2")),
+        sessionOfTokens.isRight,
+        session == Left(DepartureRefusal.Moved("kz-2")),
+        publicSession.isRight,
+        tokenOfSessions.isRight,
+        tokens.findSession.calls.isEmpty,
+        sessions.findToken.calls.isEmpty,
+        sessions.findSessionByPublicId.calls.size == 1,
+      )
+    },
+    test("before the first load, and after a load that failed, every question is read from the repository") {
+      val repository = stub[UserDepartureRepository]
+      for
+        _ <- repository.snapshot.failsWith(RuntimeException("db down"))
+        _ <- repository.findAway.succeedsWith(None)
+        _ <- repository.findToken.succeedsWith(None)
+        _ <- repository.findSession.succeedsWith(None)
+        _ <- repository.findSessionByPublicId.succeedsWith(None)
+        service <- UserDepartures.make(repository, UserDepartures.Settings())
+        beforeLoad <- askAll(service, userId)
+        readsBefore = reads(repository)
+        _ <- service.reload
+        afterFailure <- askAll(service, userId)
+      yield assertTrue(
+        beforeLoad == (Right(()), Right(()), Right(()), Right(())),
+        afterFailure == beforeLoad,
+        readsBefore == 4,
+        reads(repository) == 8,
+      )
+    },
+    test("a view that was loaded is not believed after a reload fails, nor once three intervals have passed without one") {
+      val repository = stub[UserDepartureRepository]
+      for
+        state <- Ref.make[Either[Throwable, DepartureSnapshot]](Right(DepartureSnapshot(users = Set.empty, tokens = false, sessions = false)))
+        _ <- repository.snapshot.returnsZIOWith(state.get.flatMap(ZIO.fromEither(_)))
+        _ <- repository.findAway.succeedsWith(None)
+        service <- UserDepartures.make(repository, UserDepartures.Settings(reloadInterval = 10.seconds))
+        _ <- service.reload
+        believed <- service.refuse(userId)
+        readsWhileBelieved = reads(repository)
+        _ <- TestClock.adjust(31.seconds)
+        _ <- service.refuse(userId)
+        readsWhenOld = reads(repository)
+        _ <- service.reload
+        _ <- service.refuse(userId)
+        readsReloaded = reads(repository)
+        _ <- state.set(Left(RuntimeException("db down")))
+        _ <- service.reload
+        _ <- service.refuse(userId)
+      yield assertTrue(
+        believed == (),
+        readsWhileBelieved == 0,
+        readsWhenOld == 1,
+        readsReloaded == 1,
+        reads(repository) == 2,
+      )
+    },
+    test("a write that is announced makes the view not believed at once, and the reload that follows brings it back with the new row") {
+      val repository = stub[UserDepartureRepository]
+      for
+        state <- Ref.make(DepartureSnapshot(users = Set.empty, tokens = false, sessions = false))
+        feed <- Queue.unbounded[DepartureEvent]
+        notifications = new DepartureNotifications:
+          override def notifications = ZStream.fromQueue(feed)
+        _ <- repository.snapshot.returnsZIOWith(state.get)
+        _ <- repository.findAway.succeedsWith(Some((DepartureState.Leaving, "kz-2")))
+        service <- UserDepartures.make(repository, UserDepartures.Settings())
+        _ <- service.reload
+        _ <- service.consume(notifications).fork
+        before <- service.refuse(userId).either
+        // the departure is written, announced, and the view is read again
+        _ <- state.set(DepartureSnapshot(users = Set(userId), tokens = false, sessions = false))
+        _ <- feed.offer(DepartureEvent.Changed)
+        // awaited: the view believes again, which is when a user that is in it is the only one read from the repository
+        refused <- ZIO.yieldNow.zipRight(service.refuse(userId).either).repeatUntil(_ == Left(DepartureRefusal.Leaving))
+        believedAgain <- (ZIO.yieldNow *>
+          ZIO.succeed(reads(repository)).flatMap(count => service.refuse(otherUser).either.as(reads(repository) == count))).repeatUntil(identity)
+      yield assertTrue(before.isRight, refused == Left(DepartureRefusal.Leaving), believedAgain)
+    },
+    test("a notification feed that fails leaves the view not believed") {
+      val repository = stub[UserDepartureRepository]
+      val failing = new DepartureNotifications:
+        override def notifications = ZStream.fail(RuntimeException("listener down"))
+      for
+        _ <- repository.findAway.succeedsWith(None)
+        service <- viewed(repository, DepartureSnapshot(users = Set.empty, tokens = false, sessions = false))
+        _ <- service.consume(failing).fork
+        _ <- ZIO.yieldNow.repeatUntilZIO(_ => service.refuse(userId).either.as(reads(repository)).map(_ > 0))
+      yield assertTrue(reads(repository) > 0)
+    },
+    test("a read that fails is a failure, not a user who is served") {
+      val repository = stub[UserDepartureRepository]
+      val failure = RuntimeException("db down")
+      for
+        _ <- repository.findAway.failsWith(failure)
+        result <- departures(repository).flatMap(_.refuse(userId).either)
+      yield assertTrue(result == Left(failure))
+    },
+    test("a token of a user who moved is refused as moved, with the cell; one that is not is served") {
+      val moved = stub[UserDepartureRepository]
+      val unknown = stub[UserDepartureRepository]
+      for
+        _ <- moved.findToken.succeedsWith(Some("kz-2"))
+        _ <- unknown.findToken.succeedsWith(None)
+        first <- departures(moved).flatMap(_.refuseToken(mac(1), appClient).either)
+        second <- departures(unknown).flatMap(_.refuseToken(mac(1), appClient).either)
+      yield assertTrue(first == Left(DepartureRefusal.Moved("kz-2")), second.isRight, moved.findAway.calls.isEmpty)
+    },
+    test("a session named by its public id is refused as moved, with the cell, when a tombstone of it is here; one that is not is served") {
+      val moved = stub[UserDepartureRepository]
+      val unknown = stub[UserDepartureRepository]
+      for
+        _ <- moved.findSessionByPublicId.succeedsWith(Some("kz-2"))
+        _ <- unknown.findSessionByPublicId.succeedsWith(None)
+        first <- departures(moved).flatMap(_.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either)
+        second <- departures(unknown).flatMap(_.refuseSessionOf(PublicSessionId("v1.kz-1.sid")).either)
+      yield assertTrue(first == Left(DepartureRefusal.Moved("kz-2")), second.isRight, moved.findAway.calls.isEmpty)
+    },
+    test("a user a retired cell handed over is refused as moved, with the cell, through the same one read") {
+      val repository = stub[UserDepartureRepository]
+      for
+        _ <- repository.findAway.succeedsWith(Some((DepartureState.Moved, "kz-3")))
+        result <- departures(repository).flatMap(_.refuse(userId).either)
+      yield assertTrue(result == Left(DepartureRefusal.Moved("kz-3")), repository.findAway.calls == List(userId), repository.find.calls.isEmpty)
+    },
+    test("a token is asked for with the client that presents it, and a tombstone of another client is not found") {
+      val repository = stub[UserDepartureRepository]
+      for
+        _ <- repository.findToken.succeedsWith(None)
+        result <- departures(repository).flatMap(_.refuseToken(mac(1), otherClient).either)
+      yield assertTrue(result.isRight, repository.findToken.calls.map(_._2) == List(otherClient))
+    },
+    test("the tombstones of expired tokens and the stale arrivals are removed in the background, and a failed run is tried again") {
+      val repository = stub[UserDepartureRepository]
+      val moves = stub[UserMoveRepository]
+      for
+        _ <- moves.removeStaleArrivals.succeedsWith(0)
+        _ <- repository.removeExpiredTombstones.failsWith(RuntimeException("db down"))
+        _ <- repository.removeExpiredTombstones.succeedsWith(0)
+        _ <- ZIO.scoped(UserMoves.live.build.provideSome[Scope](
+          ZLayer.succeed(versola.auth.TestEnvConfig.coreConfig),
+          ZLayer.succeed(stub[versola.user.UserRepository]),
+          ZLayer.succeed(repository),
+          ZLayer.succeed(moves),
+          ZLayer.succeed(stub[versola.oauth.handoff.CellEnvelope]),
+          ZLayer.succeed(stub[versola.oauth.client.OAuthConfigurationService]),
+          ZLayer.succeed[versola.util.audit.AuditEvents](versola.util.audit.AuditEvents.noop),
+        ) *> (ZIO.yieldNow *> TestClock.adjust(UserMoves.CleanupEvery + 1.second) *> ZIO.yieldNow *> TestClock.adjust(UserMoves.CleanupEvery)))
+      yield assertTrue(
+        repository.removeExpiredTombstones.calls.size >= 2,
+        moves.removeStaleArrivals.calls.nonEmpty,
+        // the cut-off is a day before the run (the test clock is within hours of its epoch), not the run's own time
+        moves.removeStaleArrivals.calls.forall(cutOff => cutOff.isBefore(java.time.Instant.EPOCH)),
+      )
+    },
+    test("an answer of moved is counted by the endpoint that gave it, and by no other label") {
+      def counted(endpoint: String) = Metric.counter("auth_moved_answers_total").tagged(Set(MetricLabel("endpoint", endpoint))).value
+      for
+        before <- ZIO.foreach(List("token", "userinfo", "revoke", "introspect"))(endpoint => counted(endpoint).map(endpoint -> _.count)).map(_.toMap)
+        _ <- AuthMetrics.movedAnswered("token")
+        _ <- AuthMetrics.movedAnswered("token")
+        _ <- AuthMetrics.movedAnswered("revoke")
+        after <- ZIO.foreach(List("token", "userinfo", "revoke", "introspect"))(endpoint => counted(endpoint).map(endpoint -> _.count)).map(_.toMap)
+      yield assertTrue(
+        after("token") - before("token") == 2.0,
+        after("revoke") - before("revoke") == 1.0,
+        after("userinfo") == before("userinfo"),
+        after("introspect") == before("introspect"),
+      )
+    },
+  )

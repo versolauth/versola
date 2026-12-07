@@ -91,20 +91,25 @@ object UserOutboxProcessor:
       send(record.event)
         .foldCauseZIO(
           cause =>
-            val nextAttempt = record.attempts + 1
-            val recover =
-              if nextAttempt >= config.maxAttempts then
-                val errorMsg = cause.squash.getMessage
-                ZIO.logErrorCause(
-                  s"Outbox ${record.id} exceeded max attempts (${config.maxAttempts}). Moving to dead letter. Event: ${record.event}",
-                  cause,
-                ) *>
-                  repo.moveToDeadLetter(record.id, errorMsg).catchAllCause(c => ZIO.logErrorCause("moveToDeadLetter failed", c))
-              else
-                val delay = backoff(nextAttempt)
-                ZIO.logWarningCause(s"Outbox ${record.id} dispatch failed (attempt $nextAttempt). Event: ${record.event}", cause) *>
-                  repo.rescheduleEvent(record.id, delay).catchAllCause(c => ZIO.logErrorCause("reschedule failed", c))
-            recover.as(false)
+            // The user is being moved to another cell: a wait, not a failure. It does not count as an attempt, so a long move
+            // cannot dead-letter the event; the delay keeps it from being polled in a loop.
+            if cause.failureOption.contains(AuthClient.UserLeavingCell) then
+              repo.deferEvent(record.id, config.pollInterval).catchAllCause(c => ZIO.logErrorCause("defer failed", c)).as(false)
+            else
+              val nextAttempt = record.attempts + 1
+              val recover =
+                if nextAttempt >= config.maxAttempts then
+                  val errorMsg = cause.squash.getMessage
+                  ZIO.logErrorCause(
+                    s"Outbox ${record.id} exceeded max attempts (${config.maxAttempts}). Moving to dead letter. Event: ${record.event}",
+                    cause,
+                  ) *>
+                    repo.moveToDeadLetter(record.id, errorMsg).catchAllCause(c => ZIO.logErrorCause("moveToDeadLetter failed", c))
+                else
+                  val delay = backoff(nextAttempt)
+                  ZIO.logWarningCause(s"Outbox ${record.id} dispatch failed (attempt $nextAttempt). Event: ${record.event}", cause) *>
+                    repo.rescheduleEvent(record.id, delay).catchAllCause(c => ZIO.logErrorCause("reschedule failed", c))
+              recover.as(false)
           ,
           _ =>
             repo.deleteEvent(record.id).foldCauseZIO(
@@ -115,12 +120,20 @@ object UserOutboxProcessor:
 
     private def dispatch(event: OutboxEvent): ZIO[Any, Throwable, Unit] =
       event match
-        case e: OutboxEvent.UpsertUser => client.upsertUser(e.userId, e.version, e.email, e.phone, e.login)
-        case e: OutboxEvent.UpdateUserRoles => client.updateUserRoles(e.userId, e.tenantId, e.add, e.remove)
-        case e: OutboxEvent.DeleteUser => client.deleteUser(e.userId)
+        case e: OutboxEvent.UpsertUser => ifUserExists(e.userId)(client.upsertUser(e.userId, e.version, e.email, e.phone, e.login))
+        case e: OutboxEvent.PatchUser => ifUserExists(e.userId)(client.patchUser(e.userId, e.version, e.email, e.phone, e.login))
+        case e: OutboxEvent.UpdateUserRoles => ifUserExists(e.userId)(client.updateUserRoles(e.userId, e.tenantId, e.add, e.remove))
+        case e: OutboxEvent.DeleteUser => client.deleteUserOf(e.cell, e.userId)
+
+    /** A change for a user the directory no longer has was queued before the user was deleted. Which `auth` held the user is not
+      * known any more, and sending it to the configured one would create the user there, so it is dropped. */
+    private def ifUserExists(userId: UserId)(deliver: Task[Unit]): Task[Unit] =
+      repo.find(userId).flatMap:
+        case Some(_) => deliver
+        case None => ZIO.logWarning(s"Outbox event for user $userId dropped: the user is no longer in the directory")
 
     private def dispatchWithRetry(event: OutboxEvent): Task[Unit] =
-      dispatch(event).retry(flushRetrySchedule)
+      dispatch(event).retry(flushRetrySchedule.whileInput((error: Throwable) => error != AuthClient.UserLeavingCell))
 
     private def backoff(attempts: Int): Duration =
       val seconds = math.min(math.pow(2.0, attempts).toLong, config.maxBackoff.toSeconds)

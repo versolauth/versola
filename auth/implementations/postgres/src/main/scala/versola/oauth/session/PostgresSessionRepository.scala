@@ -35,6 +35,8 @@ import versola.oauth.session.model.{
 }
 import versola.oauth.userinfo.model.RequestedClaims
 import versola.user.model.UserId
+import versola.user.move.UserWriteFence.Held
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.MAC
 import versola.util.postgres.BasicCodecs
 import versola.util.revocation.{Revocation, RevocationKey}
@@ -95,11 +97,30 @@ class PostgresSessionRepository(xa: TransactorZIO)
       ttl: Duration,
       idleTtl: Option[Duration],
       priorSession: Option[PriorSession],
-  ): Task[Unit] =
+  ): IO[Throwable | DepartureRefusal, Unit] =
+    // The prior session's tokens are ended or carried over here too, and they are the rows of the prior session's user, who is another one when a
+    // different user signs in on the device: both fences are taken (sorted by id, see [[UserWriteFence]]). The owner is read first, and a prior
+    // session that is gone has none.
+    val priorOwner: Task[Option[UserId]] = priorSession match
+      case None => ZIO.none
+      case Some(prior) =>
+        xa.connectMeasured("find-prior-session-owner"):
+          sql"SELECT user_id FROM sso_sessions WHERE id = ${prior.id}".query[UserId].run().headOption
+    priorOwner.flatMap: owner =>
+      createFenced(id, session, ttl, idleTtl, priorSession, (session.userId :: owner.toList).distinct)
+
+  private def createFenced(
+      id: MAC.Of[SessionId],
+      session: SessionRecord,
+      ttl: Duration,
+      idleTtl: Option[Duration],
+      priorSession: Option[PriorSession],
+      users: List[UserId],
+  ): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
       val idleExpiresAt = idleTtl.map(t => now.plusSeconds(t.toSeconds))
       val priorId = priorSession.map(_.id)
-      xa.transactMeasured("create-session"):
+      UserWriteFence.transactMeasured(xa, "create-session")(users*):
         // The new session continues the same browser session as the prior one (step-up,
         // idle-slide re-issue): carry over the RPs already registered on it so none of them
         // miss a later logout notification because of the rotation. Only when the same user is
@@ -156,26 +177,27 @@ class PostgresSessionRepository(xa: TransactorZIO)
             AND (idle_expires_at IS NULL OR idle_expires_at > $now)
         """.query[SessionRecord].run().headOption
 
-  override def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit] =
+  override def touch(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      val newEntry = List(ClientEntry(clientId, now))
-      xa.connectMeasured("register-session-client"):
-        sql"""
-          UPDATE sso_sessions
-          SET clients = clients || $newEntry::jsonb
-          WHERE id = $id AND NOT (clients @> jsonb_build_array(jsonb_build_object('clientId', $clientId)))
-        """.update.run()
-      .unit
+      UserWriteFence.transactMeasured(xa, "touch-session")(userId):
+        touchRow(id, userId, clientId, idleTtl.map(ttl => now.plusSeconds(ttl.toSeconds)), now)
 
-  override def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit] =
-    Clock.instant.flatMap: now =>
-      xa.connectMeasured("prolong-idle"):
-        sql"""
-          UPDATE sso_sessions
-          SET idle_expires_at = ${now.plusSeconds(idleTtl.toSeconds)}
-          WHERE id = $id AND idle_expires_at IS NOT NULL
-        """.update.run()
-      .unit
+  /** The one write of [[touch]]. It takes the fence the caller holds as an argument, which only [[UserWriteFence.transactMeasured]] makes, so
+    * that a write of a travelling session without the fence does not compile; and it names the user, so that it cannot touch another's row. */
+  private def touchRow(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleExpiresAt: Option[Instant], now: Instant)(using
+      DbCon,
+      Held,
+  ): Unit =
+    UserWriteFence.requireFor(userId)
+    val joined = List(ClientEntry(clientId, now))
+    sql"""
+      UPDATE sso_sessions
+      SET idle_expires_at = CASE WHEN idle_expires_at IS NOT NULL AND $idleExpiresAt::timestamptz IS NOT NULL
+                                 THEN $idleExpiresAt::timestamptz ELSE idle_expires_at END,
+          clients = CASE WHEN clients @> jsonb_build_array(jsonb_build_object('clientId', $clientId)) THEN clients ELSE clients || $joined::jsonb END
+      WHERE id = $id AND user_id = $userId AND expires_at > $now
+    """.update.run()
+    ()
 
   override def findByUserId(userId: UserId): Task[List[StoredSession]] =
     for
@@ -213,15 +235,16 @@ class PostgresSessionRepository(xa: TransactorZIO)
     * session's, so a token can still be live long after its session expired on its own, and
     * force-logout has to revoke those too, not only the ones under a still-active session.
     */
-  override def invalidateByUserId(userId: UserId, revocation: RevocationTerms): Task[List[SessionRecord]] =
+  override def invalidateByUserId(userId: UserId, revocation: RevocationTerms): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("invalidate-sessions-by-user"):
+      UserWriteFence.transactMeasured(xa, "invalidate-sessions-by-user")(userId):
         endAllSessions(userId, now, revocation)
 
   /** The statements of [[invalidateByUserId]] on the caller's connection, so that a change which has to sign the
     * user out everywhere (an administrator's password reset) runs them in its own transaction: the change and
     * the sessions ending commit together or not at all. Returns the sessions ended. */
-  private[versola] def endAllSessions(userId: UserId, now: Instant, revocation: RevocationTerms)(using DbCon): List[SessionRecord] =
+  private[versola] def endAllSessions(userId: UserId, now: Instant, revocation: RevocationTerms)(using DbCon, Held): List[SessionRecord] =
+    UserWriteFence.requireFor(userId)
     // Bounded at this call's own `now`, the instant the sessions end: a token the user obtains by
     // logging in again afterwards is issued after it and keeps working.
     PostgresAuthRevocationRepository.upsertUser(userId, now, revocation)
@@ -243,9 +266,9 @@ class PostgresSessionRepository(xa: TransactorZIO)
       userId: UserId,
       clientId: ClientId,
       revocation: RevocationTerms,
-  ): Task[List[RefreshTokenFamilyId]] =
+  ): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("revoke-refresh-tokens-by-user-and-client"):
+      UserWriteFence.transactMeasured(xa, "revoke-refresh-tokens-by-user-and-client")(userId):
         def liveFamilies: Set[RefreshTokenFamilyId] =
           sql"""
             SELECT DISTINCT family_id FROM refresh_tokens
@@ -280,7 +303,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
           else revokeLocked(locked ++ toLock, ended ++ expired, roundsLeft - 1)
 
         val families = revokeLocked(Set.empty, Set.empty, roundsLeft = PostgresSessionRepository.MaxRevokeRounds).toList.sortBy(identity[String])
-        revokeFamiliesTokens(families, now, revocation)
+        revokeFamiliesTokens(userId, families, now, revocation)
         families
 
   /** What a user's own password change does when they ask to be signed out elsewhere: ends every session of
@@ -296,7 +319,8 @@ class PostgresSessionRepository(xa: TransactorZIO)
       keep: PublicSessionId,
       now: Instant,
       revocation: RevocationTerms,
-  )(using DbCon): List[SessionRecord] =
+  )(using DbCon, Held): List[SessionRecord] =
+    UserWriteFence.requireFor(userId)
     val ended = sql"""
       UPDATE sso_sessions
       SET expires_at = $now
@@ -313,7 +337,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       UPDATE refresh_tokens SET expires_at = $now
       WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
     """.update.run()
-    revokeSessions(ended, now, revocation)
+    revokeSessions(userId, ended, now, revocation)
     ended
 
   override def findRefreshTokensByUserId(userId: UserId): Task[List[RefreshTokenRecord]] =
@@ -330,18 +354,25 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[RefreshTokenRecord].run().toList
 
   /** The `sid` claim of an access token is the session's public id, which is what the row names. */
-  private def revokeSession(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
+  private def revokeSession(publicId: PublicSessionId, userId: UserId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
       DbCon,
+      Held,
   ): Unit =
-    PostgresAuthRevocationRepository.upsert(sessionRevocation(publicId, clients, now, revocation), revocation.cause, revocation.tenantId)
+    PostgresAuthRevocationRepository.upsertForUser(
+      sessionRevocation(publicId, clients, now, revocation),
+      revocation.cause,
+      revocation.tenantId,
+      userId,
+    )
     ()
 
   /** [[revokeSession]] for every session ended at once, in one batch. */
-  private def revokeSessions(ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
+  private def revokeSessions(userId: UserId, ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon, Held): Unit =
     PostgresAuthRevocationRepository.upsertAll(
       ended.map(record => sessionRevocation(record.publicId, record.clients, now, revocation)),
       revocation.cause,
       revocation.tenantId,
+      userId,
     )
 
   private def sessionRevocation(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms): Revocation =
@@ -352,9 +383,23 @@ class PostgresSessionRepository(xa: TransactorZIO)
       issuedBefore = None,
     )
 
-  override def invalidate(id: MAC.Of[SessionId], revocation: RevocationTerms): Task[Option[SessionRecord]] =
+  override def invalidate(id: MAC.Of[SessionId], revocation: RevocationTerms): IO[Throwable | DepartureRefusal, Option[SessionRecord]] =
+    // The user is not known until the session is read: the owner is looked up first, by the session or, for one already swept, by a token
+    // issued under it, and the write is made under the fence of that user. Nothing found is nothing to end.
+    xa.connectMeasured("find-session-owner-by-id"):
+      sql"""SELECT user_id FROM sso_sessions WHERE id = $id
+            UNION ALL SELECT user_id FROM refresh_tokens WHERE session_id = $id LIMIT 1""".query[UserId].run().headOption
+    .flatMap:
+      case None => ZIO.none
+      case Some(owner) => invalidateAs(owner, id, revocation)
+
+  private def invalidateAs(
+      owner: UserId,
+      id: MAC.Of[SessionId],
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Option[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("invalidate-session"):
+      UserWriteFence.transactMeasured(xa, "invalidate-session")(owner):
         val session = sql"""
           UPDATE sso_sessions
           SET expires_at = $now
@@ -366,15 +411,27 @@ class PostgresSessionRepository(xa: TransactorZIO)
         sql"""
           UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id
         """.update.run()
-        session.foreach(record => revokeSession(record.publicId, record.clients, now, revocation))
+        session.foreach(record => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
         session
 
   override def invalidateByPublicId(
       publicId: PublicSessionId,
       revocation: RevocationTerms,
-  ): Task[Option[(MAC.Of[SessionId], SessionRecord)]] =
+  ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]] =
+    // The user is not known until the session is read: looked up first, and the write is made under the fence of that user.
+    xa.connectMeasured("find-session-owner-by-public-id"):
+      sql"SELECT user_id FROM sso_sessions WHERE public_id = $publicId".query[UserId].run().headOption
+    .flatMap:
+      case None => ZIO.none
+      case Some(owner) => invalidateByPublicIdAs(owner, publicId, revocation)
+
+  private def invalidateByPublicIdAs(
+      owner: UserId,
+      publicId: PublicSessionId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("invalidate-session-by-public-id"):
+      UserWriteFence.transactMeasured(xa, "invalidate-session-by-public-id")(owner):
         val session = sql"""
           UPDATE sso_sessions
           SET expires_at = $now
@@ -383,13 +440,17 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[(MAC, SessionRecord)].run().headOption
         session.foreach { case (id, record) =>
           sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(record.publicId, record.clients, now, revocation)
+          revokeSession(record.publicId, record.userId, record.clients, now, revocation)
         }
         session
 
-  override def invalidateByPublicIdForUser(publicId: PublicSessionId, userId: UserId, revocation: RevocationTerms): Task[Boolean] =
+  override def invalidateByPublicIdForUser(
+      publicId: PublicSessionId,
+      userId: UserId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("invalidate-session-by-public-id-for-user"):
+      UserWriteFence.transactMeasured(xa, "invalidate-session-by-public-id-for-user")(userId):
         val sessionId = sql"""
           UPDATE sso_sessions
           SET expires_at = $now
@@ -398,7 +459,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[(MAC, List[ClientEntry])].run().headOption
         sessionId.foreach: (id, clients) =>
           sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(publicId, clients, now, revocation)
+          revokeSession(publicId, userId, clients, now, revocation)
         sessionId.isDefined
 
   // ── refresh token methods ─────────────────────────────────────────────────
@@ -451,9 +512,9 @@ class PostgresSessionRepository(xa: TransactorZIO)
       previous: Option[MAC.Of[RefreshToken]],
       record: RefreshTokenRecord,
       idempotencyKey: Option[MAC],
-  ): IO[Throwable | RefreshAlreadyExchanged, Unit] =
+  ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("create-refresh-token") {
+      UserWriteFence.transactMeasured(xa, "create-refresh-token")(record.userId) {
         previous match
           case None =>
             // A fresh chain: the family starts here, under the id the caller generated for it.
@@ -561,9 +622,18 @@ class PostgresSessionRepository(xa: TransactorZIO)
       }.catchSome {
         case PostgresSessionRepository.RotationLost =>
           ZIO.fail(RefreshAlreadyExchanged())
-        case e if PostgresSessionRepository.isSerializationOrUniqueViolationFailure(e) =>
+        case e: Throwable if PostgresSessionRepository.isSerializationOrUniqueViolationFailure(e) =>
           ZIO.fail(RefreshAlreadyExchanged())
       }
+
+  override def findSessionOwner(publicId: PublicSessionId): Task[Option[UserId]] =
+    xa.connectMeasured("find-session-owner"):
+      sql"SELECT user_id FROM sso_sessions WHERE public_id = $publicId".query[UserId].run().headOption
+
+  override def findRetiredTokenOwner(token: MAC.Of[RefreshToken], clientId: ClientId): Task[Option[UserId]] =
+    xa.connectMeasured("find-retired-refresh-token-owner"):
+      sql"SELECT user_id FROM refresh_tokens WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL"
+        .query[UserId].run().headOption
 
   override def findToken(token: MAC.Of[RefreshToken]): Task[Option[RefreshTokenRecord]] =
     for
@@ -622,13 +692,24 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   /** `fam:<family>` is written under the same lock and in the same transaction as the expiry, so a
     * family cannot end without the record that its access tokens must stop being accepted too. */
-  private def revokeFamilyTokens(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
-    PostgresAuthRevocationRepository.upsert(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId)
+  private def revokeFamilyTokens(family: RefreshTokenFamilyId, userId: UserId, now: Instant, revocation: RevocationTerms)(using
+      DbCon,
+      Held,
+  ): Unit =
+    PostgresAuthRevocationRepository.upsertForUser(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId, userId)
     ()
 
   /** [[revokeFamilyTokens]] for every family ended at once, in one batch. */
-  private def revokeFamiliesTokens(families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using DbCon): Unit =
-    PostgresAuthRevocationRepository.upsertAll(families.map(familyRevocation(_, now, revocation)), revocation.cause, revocation.tenantId)
+  private def revokeFamiliesTokens(userId: UserId, families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using
+      DbCon,
+      Held,
+  ): Unit =
+    PostgresAuthRevocationRepository.upsertAll(
+      families.map(familyRevocation(_, now, revocation)),
+      revocation.cause,
+      revocation.tenantId,
+      userId,
+    )
 
   private def familyRevocation(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms): Revocation =
     Revocation(
@@ -641,9 +722,24 @@ class PostgresSessionRepository(xa: TransactorZIO)
       token: MAC.Of[RefreshToken],
       clientId: ClientId,
       revocation: RevocationTerms,
-  ): Task[Option[RevokedFamily]] =
+  ): IO[Throwable | DepartureRefusal, Option[RevokedFamily]] =
+    // The user is the one of the retired token, which never changes: read first so that the fence of the user is taken before the family's lock
+    // (see [[UserWriteFence]]), and nothing found is nothing to revoke.
+    xa.connectMeasured("find-retired-refresh-token-owner-for-revoke"):
+      sql"SELECT user_id FROM refresh_tokens WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL"
+        .query[UserId].run().headOption
+    .flatMap:
+      case None => ZIO.none
+      case Some(owner) => revokeFamilyAs(owner, token, clientId, revocation)
+
+  private def revokeFamilyAs(
+      owner: UserId,
+      token: MAC.Of[RefreshToken],
+      clientId: ClientId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Option[RevokedFamily]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("revoke-refresh-token-family") {
+      UserWriteFence.transactMeasured(xa, "revoke-refresh-token-family")(owner) {
         // Taken before the family is even read, so everything below runs on a snapshot no
         // rotation of this family can still be about to change: one in flight either commits
         // first -- and has its freshly inserted successor expired by the update below -- or
@@ -663,7 +759,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
               SET expires_at = $now
               WHERE family_id = $family AND expires_at > $now
             """.update.run()
-            revokeFamilyTokens(family, now, revocation)
+            revokeFamilyTokens(family, userId, now, revocation)
 
             // The access tokens the family issued are not enumerated, because they cannot be:
             // the rows name no token, and a generation that has rotated away or been swept
@@ -674,67 +770,76 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   override def renewBoundToken(
       token: MAC.Of[RefreshToken],
+      userId: UserId,
       scope: Option[Set[ScopeToken]],
       cnf: Option[Cnf],
-  ): Task[Boolean] =
+  ): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      xa.connectMeasured("renew-bound-refresh-token"):
-        // A sender-constrained token is not rotated: a copy of it is inert without the private
-        // key, so there is no chain to advance and no predecessor to retire. Its expiry is
-        // fixed at issuance and is not written here -- extending it on every use was the
-        // single largest source of WAL for a bound grant, and never HOT.
-        //
-        // `scope` is carried only when this refresh narrowed the grant: this row is the
-        // grant's only record, so a narrowing that is not persisted here is one the next
-        // refresh silently undoes. A refresh that named no scope leaves the stored value
-        // already correct, so nothing is written at all.
-        //
-        // Both branches still test `rotated_at IS NULL AND expires_at > now`: revocation works
-        // by setting `expires_at` to now, so the row the caller read a moment ago may have been
-        // revoked since. The writing branch gets that from its WHERE clause (a concurrent
-        // revocation holds the row lock, and the UPDATE re-evaluates the predicate after it).
-        // The read-only branch repeats the check as a plain SELECT, deliberately not
-        // FOR SHARE/FOR UPDATE, which would dirty the page and WAL-log a lock. What remains is
-        // the instant between this read and the response, which no check can close and which
-        // only affects an access token that is short-lived and denied by family on revocation.
-        //
-        // `cnf` is carried only when this refresh re-bound the grant to another certificate (a
-        // client registered by an edge-group name, RFC 8705 §7.1). It is written by the same
-        // statement, under the same predicate, so a grant revoked since the read is not re-bound.
-        // Not compared with the thumbprint the caller read: two edges of a group refreshing at once
-        // both authenticate the client, the later write stands, and failing the earlier one would
-        // end a session for a race neither edge can avoid.
-        (scope, cnf) match
-          case (Some(narrowed), Some(rebound)) =>
-            sql"""
+      // Only a refresh that writes is behind the fence of the user; the one that changes no row is a read, as before.
+      if scope.isEmpty && cnf.isEmpty then
+        xa.connectMeasured("renew-bound-refresh-token"):
+          sql"""
+            SELECT 1 FROM refresh_tokens
+            WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
+          """.query[Int].run().nonEmpty
+      else
+        UserWriteFence.transactMeasured(xa, "renew-bound-refresh-token")(userId):
+          // A sender-constrained token is not rotated: a copy of it is inert without the private
+          // key, so there is no chain to advance and no predecessor to retire. Its expiry is
+          // fixed at issuance and is not written here -- extending it on every use was the
+          // single largest source of WAL for a bound grant, and never HOT.
+          //
+          // `scope` is carried only when this refresh narrowed the grant: this row is the
+          // grant's only record, so a narrowing that is not persisted here is one the next
+          // refresh silently undoes. A refresh that named no scope leaves the stored value
+          // already correct, so nothing is written at all.
+          //
+          // Both branches still test `rotated_at IS NULL AND expires_at > now`: revocation works
+          // by setting `expires_at` to now, so the row the caller read a moment ago may have been
+          // revoked since. The writing branch gets that from its WHERE clause (a concurrent
+          // revocation holds the row lock, and the UPDATE re-evaluates the predicate after it).
+          // The read-only branch repeats the check as a plain SELECT, deliberately not
+          // FOR SHARE/FOR UPDATE, which would dirty the page and WAL-log a lock. What remains is
+          // the instant between this read and the response, which no check can close and which
+          // only affects an access token that is short-lived and denied by family on revocation.
+          //
+          // `cnf` is carried only when this refresh re-bound the grant to another certificate (a
+          // client registered by an edge-group name, RFC 8705 §7.1). It is written by the same
+          // statement, under the same predicate, so a grant revoked since the read is not re-bound.
+          // Not compared with the thumbprint the caller read: two edges of a group refreshing at once
+          // both authenticate the client, the later write stands, and failing the earlier one would
+          // end a session for a race neither edge can avoid.
+          (scope, cnf) match
+            case (Some(narrowed), Some(rebound)) =>
+              sql"""
               UPDATE refresh_tokens
               SET scope = $narrowed, cnf = $rebound
               WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
             """.update.run() > 0
 
-          case (Some(narrowed), None) =>
-            sql"""
+            case (Some(narrowed), None) =>
+              sql"""
               UPDATE refresh_tokens
               SET scope = $narrowed
               WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
             """.update.run() > 0
 
-          case (None, Some(rebound)) =>
-            sql"""
+            case (None, Some(rebound)) =>
+              sql"""
               UPDATE refresh_tokens
               SET cnf = $rebound
               WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
             """.update.run() > 0
 
-          case (None, None) =>
-            sql"""
-              SELECT 1 FROM refresh_tokens
-              WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
-            """.query[Int].run().nonEmpty
+            case (None, None) => false // unreachable: a refresh that changes nothing is the read above
 
-  override def deleteByFamily(familyId: RefreshTokenFamilyId, revocation: RevocationTerms): Task[Unit] =
+  override def deleteByFamily(
+      familyId: RefreshTokenFamilyId,
+      userId: UserId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("delete-refresh-token-family"):
+      UserWriteFence.transactMeasured(xa, "delete-refresh-token-family")(userId):
         // The same lock rotation takes, for the same reason `revokeFamily` takes it: without
         // it this update only expires the rows its snapshot can see, and an exchange or
         // rotation committing afterward leaves the family a live member. That member outlives
@@ -745,7 +850,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
           UPDATE refresh_tokens SET expires_at = $now
           WHERE family_id = $familyId AND expires_at > $now
         """.update.run()
-        revokeFamilyTokens(familyId, now, revocation)
+        revokeFamilyTokens(familyId, userId, now, revocation)
       .unit
 
 object PostgresSessionRepository:

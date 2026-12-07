@@ -1,0 +1,144 @@
+package versola.users
+
+import com.augustnagro.magnum.magzio.TransactorZIO
+import com.augustnagro.magnum.sql
+import versola.central.configuration.topology.CellId
+import versola.central.users.{MovePhase, OutboxEvent, UserDirectoryRecord, UserId, UserMoveRepositorySpec}
+import versola.util.SecureRandom
+import versola.util.postgres.PostgresSpec
+import zio.*
+import zio.test.*
+
+import java.time.Instant
+import java.util.UUID
+
+object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec:
+
+  override lazy val environment =
+    ZLayer:
+      for
+        xa <- ZIO.service[TransactorZIO]
+        secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
+      yield UserMoveRepositorySpec.Env(
+        moves = PostgresUserMoveRepository(xa),
+        users = PostgresUserRepository(xa, secureRandom),
+        rebalances = PostgresCellRebalanceRepository(xa),
+        fixtures = new UserMoveRepositorySpec.Fixtures:
+          override def claimWrittenAt(user: UserId, at: Instant): Task[Unit] =
+            xa.connect(sql"UPDATE user_directory SET created_at = $at WHERE user_id = $user".update.run()).unit,
+      )
+
+  override def beforeEach(env: UserMoveRepositorySpec.Env) =
+    ZIO.serviceWithZIO[TransactorZIO] { xa =>
+      xa.connect(
+        sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
+      )
+    }.unit
+
+  override def implementationCases(env: UserMoveRepositorySpec.Env) =
+    List(
+      test("the record of the cell the user left is written in the transaction of the flip: when it cannot be written, the flip does not happen") {
+        val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.users.create(
+            user = UserDirectoryRecord(user, Some(CellId("kz-1"))),
+            identifiers = Nil,
+            event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+            eventId = UUID.randomUUID(),
+          )
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
+                  VALUES ($user, 'kz-1', 'kz-2', 'arrived', now(), now(), 0, NULL, 'admin', now(), gen_random_uuid())""".update.run()
+          // a table that refuses every row, as one that is full or locked would
+          _ <- xa.connect(sql"ALTER TABLE user_former_cells ADD CONSTRAINT refuse_every_row CHECK (false)".update.run())
+          flip <- env.moves.flip(user, Instant.now(), Instant.now()).either
+          _ <- xa.connect(sql"ALTER TABLE user_former_cells DROP CONSTRAINT refuse_every_row".update.run())
+          directory <- env.users.find(user)
+          found <- env.moves.find(user)
+        yield assertTrue(
+          flip.isLeft,
+          directory.contains(UserDirectoryRecord(user, Some(CellId("kz-1")))),
+          found.map(_.phase).contains(MovePhase.Arrived),
+        )
+      },
+      test(
+        "the read of the departures of a cell is the newest rows of the (cell_id, left_at) index, at most cap + 1 of them, with no sort of the table",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // a drain left a row per moved user: twenty thousand, in a few cells
+          _ <- xa.connect:
+            sql"""INSERT INTO user_former_cells (user_id, cell_id, left_at)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-' || (n % 3), now() - (n || ' seconds')::interval
+                  FROM generate_series(1, 20000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_former_cells".update.run())
+          lines <- xa.connect:
+            sql"""EXPLAIN SELECT user_id, left_at FROM user_former_cells
+                  WHERE cell_id = 'kz-1' AND left_at >= now() - interval '7 days' ORDER BY left_at DESC LIMIT 10001""".query[String].run()
+          text = lines.mkString("\n")
+        yield assertTrue(text.contains("user_former_cells_cell_idx"), !text.contains("Sort"), !text.contains("Seq Scan on user_former_cells"))
+      },
+      test("the queue query of the processor reads the first rows of the partial index of the unfinished moves, with no sort") {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // a few thousand moves, most of them finished as after a drain, the rest due at different times
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-1', 'kz-2',
+                         CASE WHEN n % 20 = 0 THEN 'leaving' ELSE 'done' END, now(), now(), 0, NULL, 'drain',
+                         now() - (n || ' seconds')::interval, ('00000000-0000-7000-9000-' || lpad(n::text, 12, '0'))::uuid
+                  FROM generate_series(1, 5000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_moves".update.run())
+          lines <- xa.connect:
+            sql"""EXPLAIN UPDATE user_moves SET not_before = now() + interval '60 seconds'
+                  WHERE user_id IN (
+                    SELECT user_id FROM user_moves
+                    WHERE phase NOT IN ('done', 'failed') AND not_before <= now()
+                    ORDER BY not_before, started_at, user_id
+                    LIMIT 16
+                    FOR UPDATE SKIP LOCKED
+                  )""".query[String].run()
+          text = lines.mkString("\n")
+        yield assertTrue(
+          // asserted on the text of the plan: the partial index is the one used, and there is no Sort node (and no scan of the table's rows in its order)
+          text.contains("user_moves_due_idx"),
+          !text.contains("Sort"),
+          !text.contains("Seq Scan on user_moves"),
+        )
+      },
+      test("the drain's pick of a user of a cell reads the first entries of the (cell, user) index of the directory, with no sort") {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- xa.connect:
+            sql"""INSERT INTO user_directory (user_id, cell_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-' || (n % 10)
+                  FROM generate_series(1, 6000) AS n""".update.run()
+          // some of them moved before, as after earlier drains
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-1', 'kz-2', 'done', now(), now(), 0, NULL, 'drain', now(),
+                         ('00000000-0000-7000-9000-' || lpad(n::text, 12, '0'))::uuid
+                  FROM generate_series(1, 6000, 7) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          _ <- xa.connect(sql"ANALYZE user_moves".update.run())
+          drain <- xa.connect:
+            sql"""EXPLAIN SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
+                  WHERE d.cell_id = 'kz-1'
+                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= now()))
+                  ORDER BY d.user_id LIMIT 1""".query[String].run()
+          rebalance <- xa.connect:
+            sql"""EXPLAIN SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
+                  WHERE d.cell_id = 'kz-1' AND (d.cell_id, d.user_id) >= ('kz-1', '00000000-0000-7000-8000-000000003000'::uuid)
+                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= now()))
+                  ORDER BY d.user_id LIMIT 1""".query[String].run()
+          range <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id = 'kz-1' ORDER BY user_id DESC LIMIT 1""".query[String].run()
+          texts = List(drain, rebalance, range).map(_.mkString("\n"))
+        yield assertTrue(
+          texts.forall(_.contains("user_directory_cell_idx")),
+          texts.forall(!_.contains("Sort")),
+          texts.forall(!_.contains("Seq Scan on user_directory")),
+        )
+      },
+    )

@@ -16,17 +16,25 @@ import versola.oauth.session.model.{
   StoredSession,
 }
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.MAC
 import zio.*
 
 import java.time.Instant
 
+/** What changes a session, ends one, or issues a refresh token writes rows that travel with the user, and fails with [[DepartureRefusal]]
+  * when the user is leaving this cell or has left it: the check is made inside the transaction, under the lock the start of a move
+  * takes, and nothing is written (see [[versola.user.UserRepository]]). A browser session travels with its user (versolauth/versola#1051), so
+  * every write of one is behind it: its creation, ending, the slide of its idle expiry and the registration of a client on it. */
 trait SessionRepository:
   /** Creates a new session in a single transaction.
    *  When `priorSession` is provided the INSERT and prior-session handling are atomic.
    *  [[PriorSession.Invalidate]] expires the prior session and all its refresh tokens.
    *  [[PriorSession.MigrateTokens]] expires the prior session but re-parents its refresh
    *  tokens to the new session with updated auth context.
+   *
+   *  Always behind the check for `session.userId`, with or without a prior session: a session made for a user that is leaving would
+   *  be purged with the rest, or, made after the purge, left behind in the cell the user has gone from.
    */
   def create(
       id: MAC.Of[SessionId],
@@ -34,16 +42,22 @@ trait SessionRepository:
       ttl: Duration,
       idleTtl: Option[Duration],
       priorSession: Option[PriorSession],
-  ): Task[Unit]
+  ): IO[Throwable | DepartureRefusal, Unit]
 
   def findSession(id: MAC.Of[SessionId]): Task[Option[SessionRecord]]
 
-  /** Slide the idle expiry of an online session forward. No-op for sessions created without an idle window. */
-  def prolongIdle(id: MAC.Of[SessionId], idleTtl: Duration): Task[Unit]
+  /** The user a session belongs to, by the id that travels in logout hints and front-channel URIs; none for a session that is not
+    * here. Asked before a logout ends it, so that a user who is leaving this cell is not touched (versolauth/versola#1051). */
+  def findSessionOwner(publicId: PublicSessionId): Task[Option[UserId]]
 
-  /** Registers a relying party as logged-in on this session, so it can be notified on
-   *  front/back-channel logout. Idempotent: a no-op if the client is already registered. */
-  def registerClient(id: MAC.Of[SessionId], clientId: ClientId): Task[Unit]
+  /** What a silent authorization writes on the session it is answered from, in one transaction under the fence of `userId` (the session's
+    * user, as the caller read it): slides the idle expiry forward by `idleTtl` when it is given (a no-op for a session created without an
+    * idle window), and registers `clientId` as logged in on it, so that it can be notified on front/back-channel logout (idempotent: a no-op
+    * if the client is already registered). Nothing of a session of another user, or of one that has ended, is written.
+    *
+    * One transaction and not two statements, so the fence costs one lock and one read of `user_departures` for both writes. Fails with
+    * [[DepartureRefusal]], writing nothing, when the user is leaving this cell or has left it. */
+  def touch(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit]
 
   /** The user's live sessions, newest first, each with its idle expiry. */
   def findByUserId(
@@ -79,7 +93,7 @@ trait SessionRepository:
   def invalidateByUserId(
       userId: UserId,
       revocation: RevocationTerms,
-  ): Task[List[SessionRecord]]
+  ): IO[Throwable | DepartureRefusal, List[SessionRecord]]
 
   /** Expires in place every live refresh token `clientId` holds for the user -- the client's
     * offline access, revoked by an administrator. Sessions are left alone: the user stays
@@ -93,19 +107,23 @@ trait SessionRepository:
       userId: UserId,
       clientId: ClientId,
       revocation: RevocationTerms,
-  ): Task[List[RefreshTokenFamilyId]]
+  ): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]]
 
   /** The three ways of ending one session below record `sid:<its public id>` in the same
     * transaction, and only when a session was actually ended: ending one that is gone already
     * says nothing new about the tokens issued under it. */
-  def invalidate(id: MAC.Of[SessionId], revocation: RevocationTerms): Task[Option[SessionRecord]]
+  def invalidate(id: MAC.Of[SessionId], revocation: RevocationTerms): IO[Throwable | DepartureRefusal, Option[SessionRecord]]
 
   def invalidateByPublicId(
       publicId: PublicSessionId,
       revocation: RevocationTerms,
-  ): Task[Option[(MAC.Of[SessionId], SessionRecord)]]
+  ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]]
 
-  def invalidateByPublicIdForUser(publicId: PublicSessionId, userId: UserId, revocation: RevocationTerms): Task[Boolean]
+  def invalidateByPublicIdForUser(
+      publicId: PublicSessionId,
+      userId: UserId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Boolean]
 
   /** Issues `refreshToken`. With `previous` set this is a rotation: the presented token is
     * retired in place and the new one joins its family, both under the family's advisory
@@ -127,7 +145,7 @@ trait SessionRepository:
       previous: Option[MAC.Of[RefreshToken]],
       record: RefreshTokenRecord,
       idempotencyKey: Option[MAC],
-  ): IO[Throwable | RefreshAlreadyExchanged, Unit]
+  ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit]
 
   /** Resolves a repeat of an exchange that already happened, for a client that never received
     * its response. Returns the family's live tip, with its id, so the caller can continue the
@@ -153,6 +171,11 @@ trait SessionRepository:
 
   def findToken(token: MAC.Of[RefreshToken]): Task[Option[RefreshTokenRecord]]
 
+  /** The user a retired (rotated away) token of `clientId` belongs to, as [[revokeFamily]] would find the family of; none when
+    * the token is not a retired one of that client. Asked before a replay revokes the family, so that a user who is leaving this
+    * cell is not touched (versolauth/versola#1051). */
+  def findRetiredTokenOwner(token: MAC.Of[RefreshToken], clientId: ClientId): Task[Option[UserId]]
+
   /** Revokes the whole rotation family of an already-retired `token`, i.e. one presented
     * after it was exchanged for its successor. That is a proven leak -- to whoever stole it,
     * or back to its rightful owner after a thief's exchange won the race -- so no member of
@@ -172,7 +195,7 @@ trait SessionRepository:
       token: MAC.Of[RefreshToken],
       clientId: ClientId,
       revocation: RevocationTerms,
-  ): Task[Option[RevokedFamily]]
+  ): IO[Throwable | DepartureRefusal, Option[RevokedFamily]]
 
   /** Refreshes a sender-constrained (DPoP-bound) token in place: narrows `scope` to what this
     * refresh was granted, without rotating. The expiry is fixed at issuance and is never
@@ -194,15 +217,19 @@ trait SessionRepository:
     * §7.1; `OAuthTokenService` decides it, this only stores what it is given). `None` leaves the
     * stored confirmation alone, which is every other refresh.
     *
+    * `userId` is the user of the token, which the caller has read with it: a refresh that writes is behind the check for that user, and
+    * one that writes nothing (no narrowing, no re-binding) is not, as it changes no row.
+    *
     * Returns false when the token is gone, expired or retired. That is checked on every call,
     * including the one that writes nothing, because revocation works by setting `expires_at`
     * to now: the caller's earlier read can be stale by the time it gets here.
     */
   def renewBoundToken(
       token: MAC.Of[RefreshToken],
+      userId: UserId,
       scope: Option[Set[ScopeToken]],
       cnf: Option[Cnf],
-  ): Task[Boolean]
+  ): IO[Throwable | DepartureRefusal, Boolean]
 
   /** Revokes the chain the first exchange of a replayed authorization code started, named by
     * the family the code committed to. Nothing beyond the code row is needed to find it, which
@@ -211,6 +238,11 @@ trait SessionRepository:
     *
     * Also what a client's `/revoke` of a refresh token ends: every row of the family, retired
     * generations included, since any of them could be the one in the wrong hands. Records
-    * `fam:<family>` in the same transaction.
+    * `fam:<family>` in the same transaction, naming `userId`, the user of the family, so that the record
+    * travels with the user when they move to another cell.
     */
-  def deleteByFamily(familyId: RefreshTokenFamilyId, revocation: RevocationTerms): Task[Unit]
+  def deleteByFamily(
+      familyId: RefreshTokenFamilyId,
+      userId: UserId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Unit]

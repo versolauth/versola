@@ -31,6 +31,7 @@ object PostgresCacheSyncRepository:
   private val notificationChannels = List(
     "tenant_change",
     "edge_change",
+    "cell_change",
     "jwks_change",
     "client_change",
     "partner_change",
@@ -89,6 +90,9 @@ object PostgresCacheSyncRepository:
 
       case "edge_change" =>
         SyncEvent.EdgesUpdated
+
+      case "cell_change" =>
+        SyncEvent.CellsUpdated
 
       case "jwks_change" =>
         SyncEvent.JwksUpdated

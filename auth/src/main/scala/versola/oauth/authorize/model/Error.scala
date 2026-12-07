@@ -258,6 +258,14 @@ private[authorize] object Error:
       errorUri = Some("https://datatracker.ietf.org/doc/html/rfc9101#section-10.5"),
     )
 
+  /** RFC 6749 §4.1.2.1: the user whose session answers this request is on their way to another cell (versolauth/versola#1051), and what the
+    * request would write on the session is refused for the few seconds the move takes. The client is told to try again. */
+  case class TemporarilyUnavailable(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
+      error = ErrorCode.TemporarilyUnavailable,
+      errorDescription = "The server is temporarily unable to handle the request",
+      errorUri = Some("https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1"),
+    )
+
   /** RFC 9126 §6.2: the client registered that it pushes its requests, and this one arrived
     * at `/authorize` without a `request_uri`. */
   case class PushedAuthorizationRequired(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(

@@ -23,6 +23,21 @@ trait ClientAssertionRepositorySpec extends DatabaseSpecBase[ClientAssertionRepo
         for fresh <- env.repository.recordIfAbsent("client-1", "jti-1", exp)
         yield assertTrue(fresh)
       },
+      test("finds a recorded pair, and neither a pair never recorded nor the same jti under another client") {
+        for
+          before <- env.repository.isRecorded("client-1", "jti-1")
+          _ <- env.repository.recordIfAbsent("client-1", "jti-1", exp)
+          found <- env.repository.isRecorded("client-1", "jti-1")
+          otherJti <- env.repository.isRecorded("client-1", "jti-2")
+          otherClient <- env.repository.isRecorded("client-2", "jti-1")
+        yield assertTrue(!before, found, !otherJti, !otherClient)
+      },
+      test("finds a pair whatever expiry it was recorded with") {
+        for
+          _ <- ZIO.foreachDiscard(0 until 12)(n => env.repository.recordIfAbsent("client-1", s"jti-$n", exp.plusSeconds(n * 120L)))
+          found <- ZIO.foreach(0 until 12)(n => env.repository.isRecorded("client-1", s"jti-$n"))
+        yield assertTrue(found.forall(identity))
+      },
       test("reports a replay for the same pair recorded twice") {
         for
           first <- env.repository.recordIfAbsent("client-1", "jti-1", exp)

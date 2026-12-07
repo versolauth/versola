@@ -5,6 +5,7 @@ import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
 import versola.central.CentralConfig
+import versola.central.audit.AuditRoutes
 import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
@@ -18,6 +19,7 @@ import versola.central.configuration.clients.{
   OAuthClientRecord,
   OAuthClientService,
 }
+import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId}
 import versola.central.configuration.forms.FormPreviews
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.themes.{ThemeRecord, ThemeRepository}
@@ -96,6 +98,22 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
     CentralConfig.BootstrapConfig.UtilityClientSeed(ClientId("utils"), secret, publicKeyJwk)
 
   def spec = suite("BootstrapService")(
+    // #557: a tenant is served by a group of edges; bootstrap links the default tenant to the group of the seeded edge.
+    test("links the default tenant to the group the seeded edge is in, so that it syncs central-admin") {
+      assertTrue(
+        BootstrapService.groupToLink(current = None, seededEdgeGroup = Some(EdgeGroup.DefaultId)) == Some(EdgeGroup.DefaultId),
+        BootstrapService.groupToLink(current = None, seededEdgeGroup = Some(EdgeGroupId("almaty"))) == Some(EdgeGroupId("almaty")),
+      )
+    },
+    test("leaves the group a tenant already names alone on every later start, the default one and an operator's own alike") {
+      assertTrue(
+        BootstrapService.groupToLink(current = Some(EdgeGroup.DefaultId), seededEdgeGroup = Some(EdgeGroupId("almaty"))).isEmpty,
+        BootstrapService.groupToLink(current = Some(EdgeGroupId("almaty")), seededEdgeGroup = Some(EdgeGroup.DefaultId)).isEmpty,
+      )
+    },
+    test("links nothing in a deployment that seeds no edge: no edge would serve the tenant through the group") {
+      assertTrue(BootstrapService.groupToLink(current = None, seededEdgeGroup = None).isEmpty)
+    },
     test("starts a tenant with an otp class that asks for a one-time code and a passkey class that asks for a passkey") {
       val settings = BootstrapService.defaultChallengeSettings(
         versola.central.configuration.tenants.TenantId("default"),
@@ -355,7 +373,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects(method, path).filterNot(_.name.startsWith("actor")).map(r => (r.target, r.name, r.expression))
       val user = (method: String) => (if method == "GET" then InjectTarget.query else InjectTarget.body, "userId", "token.sub")
       assertTrue(
-        antifraud.size == 17,
+        antifraud.size == 20,
         antifraud.toSet == Set(
           "GET" -> "/antifraud/lists",
           "POST" -> "/antifraud/lists",
@@ -371,6 +389,9 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           "PUT" -> "/antifraud/settings",
           "PATCH" -> "/antifraud/settings",
           "DELETE" -> "/antifraud/settings",
+          "GET" -> "/antifraud/settings/cells",
+          "PUT" -> "/antifraud/settings/cells",
+          "DELETE" -> "/antifraud/settings/cells",
           "POST" -> "/antifraud/counters/reset",
           "GET" -> "/antifraud/rules",
           "GET" -> "/antifraud/status",
@@ -382,10 +403,13 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         injected("PUT", "/antifraud/settings") == Vector(user("PUT")),
         injected("PATCH", "/antifraud/settings") == Vector(user("PATCH")),
         injected("DELETE", "/antifraud/settings") == Vector(user("DELETE")),
+        injected("PUT", "/antifraud/settings/cells") == Vector(user("PUT")),
+        injected("DELETE", "/antifraud/settings/cells") == Vector(user("DELETE")),
         injected("POST", "/antifraud/counters/reset") == Vector(user("POST")),
         injected("GET", "/antifraud/global/lists").isEmpty,
         injected("GET", "/antifraud/global/lists/audit").isEmpty,
         injected("GET", "/antifraud/settings").isEmpty,
+        injected("GET", "/antifraud/settings/cells").isEmpty,
         injected("GET", "/antifraud/rules").isEmpty,
         injected("GET", "/antifraud/status").isEmpty,
         injected("GET", "/users").isEmpty,
@@ -444,12 +468,15 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           id("PUT", "/antifraud/settings"),
           id("PATCH", "/antifraud/settings"),
           id("DELETE", "/antifraud/settings"),
+          id("PUT", "/antifraud/settings/cells"),
+          id("DELETE", "/antifraud/settings/cells"),
           id("POST", "/antifraud/counters/reset"),
         ),
         read == Set(
           id("GET", "/antifraud/lists"),
           id("GET", "/antifraud/lists/audit"),
           id("GET", "/antifraud/settings"),
+          id("GET", "/antifraud/settings/cells"),
           id("GET", "/antifraud/rules"),
           id("GET", "/antifraud/status"),
         ),
@@ -523,6 +550,81 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         // an endpoint segment by segment, not by prefix)
         BootstrapService.permissionCatalog.filter(_._3.contains(endpointId("GET", "/users/audit"))).map(_._1.toString) == List("audit:read"),
       )
+    },
+    test("moving a user is registered for the console: the write with users:manage and the list with users:read, and with no other permission") {
+      def endpoints(permission: String) =
+        BootstrapService.permissionCatalog.find(
+          _._1 == versola.central.configuration.permissions.Permission(permission),
+        ).map(_._3).getOrElse(Set.empty)
+      val prod = BootstrapService.centralEndpoints(EnvName.Prod)
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        prod.contains("POST" -> "/users/move"),
+        prod.contains("GET" -> "/users/moves"),
+        endpoints("users:manage").contains(endpointId("POST", "/users/move")),
+        endpoints("users:read").contains(endpointId("GET", "/users/moves")),
+        // a read does not move anybody, and a write is not granted by the right to look
+        !endpoints("users:read").contains(endpointId("POST", "/users/move")),
+        !endpoints("users:manage").contains(endpointId("GET", "/users/moves")),
+        grantedBy("POST", "/users/move") == List("users:manage"),
+        grantedBy("GET", "/users/moves") == List("users:read"),
+        // told who the administrator is, as every other route of the console, so that the audit row names them
+        BootstrapService.centralInjects("POST", "/users/move") == BootstrapService.actorInjects,
+        BootstrapService.centralInjects("GET", "/users/moves") == BootstrapService.actorInjects,
+      )
+    },
+    test(
+      "moving part of a cell is registered for the console: the write and the stop with edges:manage, the list with edges:read, and with no other permission",
+    ) {
+      def endpoints(permission: String) =
+        BootstrapService.permissionCatalog.find(
+          _._1 == versola.central.configuration.permissions.Permission(permission),
+        ).map(_._3).getOrElse(Set.empty)
+      val prod = BootstrapService.centralEndpoints(EnvName.Prod)
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        prod.contains("POST" -> "/configuration/cells/rebalance"),
+        prod.contains("GET" -> "/configuration/cells/rebalances"),
+        prod.contains("DELETE" -> "/configuration/cells/rebalances"),
+        grantedBy("POST", "/configuration/cells/rebalance") == List("edges:manage"),
+        grantedBy("DELETE", "/configuration/cells/rebalances") == List("edges:manage"),
+        grantedBy("GET", "/configuration/cells/rebalances") == List("edges:read"),
+        !endpoints("edges:read").contains(endpointId("POST", "/configuration/cells/rebalance")),
+        !endpoints("edges:read").contains(endpointId("DELETE", "/configuration/cells/rebalances")),
+        BootstrapService.centralInjects("POST", "/configuration/cells/rebalance") == BootstrapService.actorInjects,
+        BootstrapService.centralInjects("DELETE", "/configuration/cells/rebalances") == BootstrapService.actorInjects,
+      )
+    },
+    test("cancelling a retirement is registered for the console with edges:manage and no other permission") {
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        BootstrapService.centralEndpoints(EnvName.Prod).contains("DELETE" -> "/configuration/cells/retirements"),
+        grantedBy("DELETE", "/configuration/cells/retirements") == List("edges:manage"),
+        BootstrapService.centralInjects("DELETE", "/configuration/cells/retirements") == BootstrapService.actorInjects,
+      )
+    },
+    test("every route central serves for an administrator is in the endpoint catalogue and in some permission, but the known gaps") {
+      // Routes served and documented that no permission names yet: a gap that predates this check. A route added without a catalogue entry
+      // fails here, and so does one of these that is catalogued, so that the list only shrinks.
+      val knownGaps = Set(
+        "POST" -> "/configuration/clients/est/enrollment-tokens",
+        "POST" -> "/configuration/clients/est/extend",
+        "POST" -> "/configuration/clients/est/revoke",
+        "GET" -> "/configuration/themes/variables",
+        "PATCH" -> "/configuration/challenges/challenge-settings",
+        "POST" -> "/users/password/set",
+      )
+      val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet
+      val served = PostgresCentralApp.adminEndpoints
+        .filterNot(_.entry == AuditRoutes.Entry.Internal)
+        .map(route => route.route.routePattern.method.render -> route.route.routePattern.pathCodec.render)
+      val catalogue = BootstrapService.centralEndpoints(EnvName.Test("dev")).toSet
+      val missing = served.filterNot(catalogue.contains)
+      val ungranted = served.filterNot((method, path) => granted.contains(endpointId(method, path)))
+      assertTrue(served.nonEmpty, missing.toSet == knownGaps, ungranted.toSet == knownGaps)
     },
     test("a deployment that registered the endpoints with older inject rules gets the current ones, and nothing but the inject rules is rewritten") {
       def record(method: String, path: String, inject: Vector[InjectRule], allow: Option[String] = None) =

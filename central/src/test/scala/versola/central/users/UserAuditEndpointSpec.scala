@@ -5,6 +5,7 @@ import org.scalamock.stubs.ZIOStubs
 import versola.central.audit.{AuditCursor, AuditReportError, AuditReportService, ReportWindow, UserAuditReport}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.topology.CellRegistry
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.Base64Url
 import versola.util.http.Observability
@@ -36,6 +37,8 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     nextCursor = Some("next"),
     partial = List("auth"),
     truncated = false,
+    cells = Nil,
+    olderCellsOmitted = false,
   )
 
   private def run(request: Request, service: AuditReportService, authorized: Boolean = true) =
@@ -49,7 +52,9 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
         Observability.handleErrors(
           UserController.routes.provideEnvironment(
             ZEnvironment[AuditReportService](service) ++ ZEnvironment[ResourceService](resources) ++ ZEnvironment[UserService](users) ++
-              ZEnvironment[EdgeService](edge) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++ ZEnvironment[EnvName](
+              ZEnvironment[EdgeService](edge) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[CentralConfig](
+                TestCentralConfig.config,
+              ) ++ ZEnvironment[EnvName](
                 EnvName.Test("test"),
               ) ++
               tracing,
@@ -61,7 +66,7 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     yield response
 
   private val base = URL.empty / "users" / "audit"
-  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, centralOnly = false)
+  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, current = None, former = Nil)
   private val cursorParam = AuditCursor.encode(cursor)
 
   def spec = suite("UserController: the audit report")(
