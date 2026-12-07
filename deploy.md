@@ -90,9 +90,10 @@ For a **fresh** server; routine releases are [3](#3-releases-and-recovery).
 
 **Prerequisites**
 
-- Docker and the Compose plugin (Debian: Docker CE from Docker's apt repository — `docker.io` has no
-  Compose plugin; add the deploy user to the `docker` group). `versola doctor --target vps` checks
-  them, plus memory and disk.
+- Docker and the Compose plugin, Docker Compose 2.20.2 or later (Debian: Docker CE from Docker's apt
+  repository — `docker.io` has no Compose plugin; add the deploy user to the `docker` group).
+  `versola doctor --target vps` checks that they are there, plus memory and disk; it prints the
+  Compose version but does not check the minimum (`docker compose version --short`).
 - PostgreSQL 18: either the managed cluster and the CA file that signed its certificate, or, in
   [bundled mode](#bundled-postgres), nothing: the bundle runs the database in a container.
 - A DNS record for the `--auth-url` host pointing at the host's public IP **before `versola up`**
@@ -2144,7 +2145,12 @@ Connection refused on 443 (`--proxy external`: nothing on `2821`) → `versola-p
 They wait up to two minutes for `central` (`/liveness` 200, `/readiness` 503 meanwhile); a failed
 startup exits so `restart: unless-stopped` retries it. If one stays unready, confirm `central` is
 ready, then `docker restart versola-auth` (or `-edge`). Don't restart all three by hand at once —
-`versola up` orders them.
+`versola up` orders them. After a host reboot the Docker daemon starts every container at once and
+ignores `depends_on`; an `auth` or `edge` that has synced before and finds `central` unreachable or
+answering 5xx then starts from its configuration snapshot (`config_snapshot_age_seconds` > 0 while
+it is served) without a restart. A restart (`RestartCount` > 0) means it had no usable snapshot,
+`central` refused it (a wrong sync key), or it failed for another reason: its log keeps the
+first run's output (`docker logs versola-auth`, or `-edge`); read why it exited before treating it as harmless.
 
 ### 6.6 Tag not found on `docker pull` / `configure`
 
