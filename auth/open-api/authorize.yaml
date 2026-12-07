@@ -46,6 +46,7 @@ paths:
         - $ref: '#/components/parameters/UiLocales'
         - $ref: '#/components/parameters/Claims'
         - $ref: '#/components/parameters/LoginHint'
+        - $ref: '#/components/parameters/OneTimeLink'
         - $ref: '#/components/parameters/IdTokenHint'
         - $ref: '#/components/parameters/Resource'
         - $ref: '#/components/parameters/AuthorizationDetails'
@@ -302,6 +303,28 @@ components:
         type: string
       example: user@example.com
 
+    OneTimeLink:
+      name: link_token
+      in: query
+      required: false
+      description: |
+        The token of a one-time link (a Versola extension, not an OIDC parameter). The token is 256
+        random bits, stored only as a hash, and spent by the first request that presents it; the
+        purpose stored with it decides what happens. The only purpose today is `first_login`, the
+        bootstrap admin's link: auth prints it once, when it creates the admin's temporary password,
+        and it is valid for the same 24 hours. With a valid `first_login` token, and only when the
+        request carries no session, no `id_token_hint` and no `prompt=none`, the login starts for that user with the
+        password step already passed and goes on to the remaining factors and the "set a permanent
+        password" step.
+        A token that is unknown, expired, already spent or repeated is ignored: the request is an
+        ordinary login and nothing in the response says that a token was presented. The token is
+        never stored on the conversation. A signed request object (JAR) carries it as a claim. A
+        request pushed through `/par` is stored, token included, until its `request_uri` is used or
+        its expired row is cleaned up; a client that requires PAR (edge's console client on a vps)
+        always pushes. Edge passes it on from its `/login/{presetId}`.
+      schema:
+        type: string
+
     IdTokenHint:
       name: id_token_hint
       in: query
@@ -530,6 +553,9 @@ components:
         dpop_jkt:
           type: string
           pattern: '^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$'
+        link_token:
+          type: string
+          description: The token of a one-time link; see the `link_token` query parameter.
         request_uri:
           type: string
         request:

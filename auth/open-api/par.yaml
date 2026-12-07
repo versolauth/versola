@@ -186,6 +186,12 @@ components:
           type: string
         id_token_hint:
           type: string
+        link_token:
+          type: string
+          description: |
+            The token of a one-time link, as at `/authorize` (see its `link_token` parameter). It is
+            stored with the pushed request, as given, until the `request_uri` is used or the expired
+            row is cleaned up; edge's console client on a vps pushes it this way.
         response_mode:
           type: string
           enum: [query, fragment, jwt, query.jwt, fragment.jwt]
