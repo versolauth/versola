@@ -3,6 +3,9 @@ package versola.central.configuration.tenants
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.authorizeBasic
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard}
+import versola.central.users.{UpdateUserRolesRequest, UserService}
+import versola.util.http.BadRequest
 import versola.central.configuration.{CreateTenantRequest, GetAllTenantsResponse, TenantResponse, UpdateTenantRequest}
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.{EncoderOps, JsonCodec}
@@ -10,7 +13,7 @@ import zio.schema.*
 import zio.{Cause, ZIO}
 
 object TenantController extends AuditedController:
-  type Env = Tracing & TenantService & ResourceService
+  type Env = Tracing & TenantService & ResourceService & RoleGrantGuard.Env
 
   def endpoints = List(
     getAllTenantsEndpoint,
@@ -38,13 +41,19 @@ object TenantController extends AuditedController:
 
   val createTenantEndpoint =
     (Method.POST / "configuration" / "tenants").audited(Audit.change("tenant", Audit.create)) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[TenantService]
         body <- request.bodyAs[CreateTenantRequest]
         _ <- Audit.target(body.id)
+        _ <- RoleGrantGuard.checkTenantCreate
+        users <- ZIO.service[UserService]
+        // The administrator is chosen before the tenant exists, so a mistaken id leaves nothing behind
+        _ <- users.findById(body.adminUserId).someOrFail(BadRequest(s"user '${body.adminUserId}' is not known, so it cannot administer the tenant"))
         _ <- service.createTenant(body)
-      yield Response.status(Status.Created)
+        // Given the role the tenant was just created with; it reaches `auth` through the user outbox, like any assignment of a role
+        _ <- users.updateRoles(UpdateUserRolesRequest(body.adminUserId, body.id, add = Set(BuiltInAccess.AdministratorRole), remove = Set.empty))
+      yield Response.status(Status.Created)).catchSome(RoleGrantGuard.refused)
     }
 
   val updateTenantEndpoint =

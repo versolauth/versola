@@ -579,6 +579,14 @@ const searchUser = (login: string, name: string): Act => async page => {
   await expect(page.getByRole('row').filter({ hasText: name }).first()).toBeVisible();
 };
 
+// The tenant form asks for the user who will hold `oauth-admin` in the new tenant.
+async function chooseTenantAdministrator(dialog: ReturnType<typeof sidePanel>, login = 'dana') {
+  await dialog.getByLabel('Administrator *').fill(login);
+  await dialog.getByRole('button', { name: 'Find user' }).click();
+  await dialog.getByRole('list', { name: 'Matching users' }).getByRole('button').first().click();
+  await expect(dialog.getByRole('group', { name: 'Administrator' })).toBeVisible();
+}
+
 const userPath = `/?view=users&tenant=${tenant}&id=${dana.id}`;
 const userClientsState = (): MockState => ({
   ...alpha,
@@ -1375,6 +1383,7 @@ const consoleShots: DocsShot[] = [
       const dialog = sidePanel(page, 'Create tenant');
       await dialog.getByLabel('Tenant ID *').fill('acme-prod');
       await dialog.getByLabel('Description *').fill('Acme production');
+      await chooseTenantAdministrator(dialog);
       await expect(dialog.getByRole('button', { name: /FAPI 2\.0/ })).toHaveAttribute('aria-pressed', 'true');
     },
   },
@@ -1385,6 +1394,7 @@ const consoleShots: DocsShot[] = [
       const dialog = sidePanel(page, 'Create tenant');
       await dialog.getByLabel('Tenant ID *').fill('acme-prod');
       await dialog.getByLabel('Description *').fill('Acme production');
+      await chooseTenantAdministrator(dialog);
       await dialog.getByRole('button', { name: /^Standard/ }).click();
       await expect(dialog.getByText('Also admits client secrets, RS256 keys and public native clients.')).toBeVisible();
     },
@@ -1403,6 +1413,7 @@ const consoleShots: DocsShot[] = [
       const dialog = sidePanel(page, 'Create tenant');
       await dialog.getByLabel('Tenant ID *').fill('acme-prod');
       await dialog.getByLabel('Description *').fill('Acme production');
+      await chooseTenantAdministrator(dialog);
       await expect(dialog.getByLabel('Tenant ID *')).toHaveValue('acme-prod');
     },
   },

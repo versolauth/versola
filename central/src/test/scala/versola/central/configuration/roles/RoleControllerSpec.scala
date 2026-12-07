@@ -1,12 +1,17 @@
 package versola.central.configuration.roles
 
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.clients.OAuthClientService
+import versola.central.TestClients
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.permissions.Permission
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
+import versola.central.users.UserService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
 import zio.*
@@ -86,19 +91,24 @@ object RoleControllerSpec extends ZIOSpecDefault, ZIOStubs:
         service = stub[RoleService]
         edgeService = stub[EdgeService]
         resourceService = stub[ResourceService]
+        clients = stub[OAuthClientService]
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            RoleController.routes.provideEnvironment(
+            (RoleController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[RoleService](service) ++ tracing ++ ZEnvironment[CentralConfig](config) ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](resourceService),
+                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](resourceService) ++
+                ZEnvironment[UserService](stub[UserService]) ++ ZEnvironment[OAuthClientService](clients) ++
+                ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,
             ),
           ),
         )
         _ <- resourceService.verifySecret.succeedsWith(true)
+        _ <- clients.findClientFresh.succeedsWith(Some(TestClients.escalating("svc")))
         _ <- setup(service)
         response <- client.batched(
           request
+            .updateURL(_.addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc")))
             .addHeader(Header.Accept(MediaType.application.json))
             .addHeader(TestAdminAuth.basicAuthHeader),
         )

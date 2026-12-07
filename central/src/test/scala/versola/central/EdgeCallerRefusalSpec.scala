@@ -1,5 +1,7 @@
 package versola.central
 
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.clients.OAuthClientService
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.audit.AuditReportService
@@ -126,6 +128,7 @@ object EdgeCallerRefusalSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[CentralConfig](config) ++
                 ZEnvironment[EnvName](EnvName.Test("test")) ++
                 ZEnvironment[AuditReportService](stub[AuditReportService]) ++
+                ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]) ++
                 tracing,
             ),
           ),

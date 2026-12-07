@@ -46,7 +46,7 @@ import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
 import versola.central.configuration.metadata.ServerMetadataRepository
 import versola.central.configuration.permissions.{Permission, PermissionRepository}
 import versola.central.configuration.resources.{ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
-import versola.central.configuration.roles.{RoleId, RoleRepository}
+import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.scopes.{Claim, OAuthScopeRepository, ScopeToken}
 import versola.central.configuration.system.{SystemSettingsRecord, SystemSettingsRepository}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
@@ -462,16 +462,25 @@ object BootstrapService:
       localized("Manage users", "Управление пользователями"),
       Set(
         endpointId("POST", "/users"),
-        endpointId("PATCH", "/users"),
         endpointId("DELETE", "/users"),
         endpointId("PATCH", "/users/claims"),
         endpointId("PATCH", "/users/passkeys"),
-        endpointId("DELETE", "/users/passkeys"),
         endpointId("PATCH", "/users/roles"),
         endpointId("DELETE", "/users/sessions"),
         endpointId("DELETE", "/users/user-agents"),
         endpointId("DELETE", "/users/refresh-tokens"),
         endpointId("POST", "/users/limits/reset"),
+      ),
+    ),
+    (
+      Permission("users:credentials"),
+      localized(
+        "Change how a user signs in: password reset, email, phone, login, passkey removal",
+        "Изменение способов входа пользователя: сброс пароля, почта, телефон, логин, удаление ключей доступа",
+      ),
+      Set(
+        endpointId("PATCH", "/users"),
+        endpointId("DELETE", "/users/passkeys"),
         endpointId("POST", "/users/password/reset"),
       ),
     ),
@@ -657,6 +666,14 @@ object BootstrapService:
       serviceEndpointIds,
     ),
     (accountPermission, localized("Manage own account", "Управление своим аккаунтом"), accountEndpointIds),
+    (
+      RoleGrantGuard.EscalatePermission,
+      localized(
+        "Grant beyond one's own permissions: give roles and permissions the holder does not hold",
+        "Выдача сверх собственных прав: назначение ролей и прав, которых у владельца нет",
+      ),
+      Set.empty,
+    ),
   )
 
   private val allPermissions: List[Permission] = permissionCatalog.map(_._1)
@@ -677,6 +694,7 @@ object BootstrapService:
           "oauth:manage",
           "users:read",
           "users:manage",
+          "users:credentials",
           "access:read",
           "security:read",
           "resources:read",
@@ -688,7 +706,7 @@ object BootstrapService:
       (
         RoleId("support"),
         localized("Support Engineer", "Инженер поддержки"),
-        List("users:read", "users:manage", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
+        List("users:read", "users:manage", "users:credentials", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
       ),
       (
         RoleId("frontend-developer"),
@@ -707,6 +725,14 @@ object BootstrapService:
         readOnly.filter(p => p != "users:read" && p != "antifraud:read" && p != "audit:read") :+ accountPermission,
       ),
     )
+
+  /** The role granted to self-registered users, with the access to their own account and nothing else. */
+  private[versola] val registrationRole: (RoleId, Map[String, String], List[Permission]) =
+    (ChallengeSettingsRecord.DefaultRoleId, localized("User", "Пользователь"), List(accountPermission))
+
+  /** What every tenant starts with: the default tenant gets it from bootstrap on every start (the registration role once),
+    * a tenant created later gets what it lacks when it is created. */
+  private[versola] val builtInAccess: BuiltInAccess = BuiltInAccess(permissionCatalog, roleCatalog :+ registrationRole)
 
   /** What the consent screen shows for each seeded scope, by token. */
   private[versola] def scopeDescriptions: Map[ScopeToken, Map[String, String]] =
@@ -1216,6 +1242,8 @@ object BootstrapService:
     Permission("tenants:read"),
     Permission("tenants:manage"),
     Permission("service:operate"),
+    // `loadgen provision` writes roles with permissions of the campaign that the client itself does not hold
+    RoleGrantGuard.EscalatePermission,
   )
 
   private def readResource(path: String): Task[String] =
@@ -1346,12 +1374,8 @@ object BootstrapService:
       roleRepo.findRole(tenantId, ChallengeSettingsRecord.DefaultRoleId).flatMap:
         case Some(_) => ZIO.unit
         case None =>
-          roleRepo.upsertRole(
-            tenantId,
-            ChallengeSettingsRecord.DefaultRoleId,
-            localized("User", "Пользователь"),
-            List(accountPermission),
-          )
+          val (id, description, permissions) = BootstrapService.registrationRole
+          roleRepo.upsertRole(tenantId, id, description, permissions)
 
     private def seedOtpTemplates(tenantId: TenantId): Task[Unit] =
       ZIO.foreachDiscard(

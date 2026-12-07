@@ -45,14 +45,21 @@ final class HttpAdminClient(
       edge = spec.edgeId.orElse(tenants.get(DefaultTenantId).flatMap(_.edgeId))
       _ <- tenants.get(spec.tenantId) match
         case None =>
-          val body = CreateTenantBody(
-            id = spec.tenantId,
-            description = spec.description,
-            edgeId = edge,
-            securityProfile = spec.securityProfile,
-          )
-          send(Method.POST, central("configuration", "tenants"), Some(body.toJson))
-            .flatMap(expectSuccess("createTenant", _))
+          for
+            admin <- ZIO.fromOption(spec.adminUserId).orElseFail(RuntimeException(
+              s"Tenant '${spec.tenantId}' does not exist and central creates a tenant only for an administrator: " +
+                "set provision.tenant-admin-user-id to the id of a user in central's index",
+            ))
+            body = CreateTenantBody(
+              id = spec.tenantId,
+              description = spec.description,
+              edgeId = edge,
+              securityProfile = spec.securityProfile,
+              adminUserId = admin,
+            )
+            _ <- send(Method.POST, central("configuration", "tenants"), Some(body.toJson))
+              .flatMap(expectSuccess("createTenant", _))
+          yield ()
         case Some(existing) =>
           // Only moved when the campaign names the edge: a tenant someone else bound is theirs.
           ZIO.when(spec.edgeId.exists(wanted => !existing.edgeId.contains(wanted))):
@@ -1010,7 +1017,13 @@ object HttpAdminClient:
       mtlsCertificateEncoding: Option[String],
   ) derives JsonEncoder
 
-  private case class CreateTenantBody(id: String, description: String, edgeId: Option[String], securityProfile: String)
+  private case class CreateTenantBody(
+      id: String,
+      description: String,
+      edgeId: Option[String],
+      securityProfile: String,
+      adminUserId: String,
+  )
     derives JsonEncoder
 
   private case class UpdateTenantBody(id: String, description: String, edgeId: Option[String]) derives JsonEncoder

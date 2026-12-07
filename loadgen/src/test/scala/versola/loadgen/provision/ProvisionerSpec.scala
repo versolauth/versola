@@ -39,6 +39,20 @@ object ProvisionerSpec extends ZIOSpecDefault:
     TypesafeConfigProvider.fromHoconString(hocon).kebabCase.load(deriveConfig[LoadgenConfig])
 
   def spec = suite("Provisioner")(
+    test("a tenant that does not exist is created for the administrator the config names, and not without one") {
+      for
+        (admin, fake) <- fakeAdmin
+        _ <- Provisioner.run(admin, blueprint)
+        state <- fake.snapshot
+        (withoutAdmin, fakeWithout) <- fakeAdminFor(ProvisionFixtures.provision.copy(tenantAdminUserId = None))
+        failure <- Provisioner.run(withoutAdmin, blueprintOf(ProvisionFixtures.provision.copy(tenantAdminUserId = None))).exit
+        stateWithout <- fakeWithout.snapshot
+      yield assertTrue(
+        state.callsTo(Method.POST, "/configuration/tenants").exists(_.body.contains("018f0f2a-1c7b-7000-8000-0000000000a1")),
+        failure.isFailure,
+        stateWithout.callsTo(Method.POST, "/configuration/tenants").isEmpty,
+      )
+    },
     // A tenant's profile is fixed when it is created, and `default` is created on fapi2: a standard
     // campaign needs a tenant of its own, which `provision` creates on the profile it is run for,
     // bound to the edge `default` is -- an edge only receives the tenants assigned to it.

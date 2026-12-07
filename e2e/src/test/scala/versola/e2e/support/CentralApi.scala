@@ -107,7 +107,18 @@ final class CentralApi(
       case (ClientEndpoints.Path, flat: Json.Obj) =>
         val (kindPath, typed) = ClientEndpoints.registration(flat)
         send(Method.POST, kindPath, query, Some(typed.toJson))
+      case ("/configuration/tenants", tenant: Json.Obj) if !tenant.fields.exists(_._1 == "adminUserId") =>
+        // A tenant is created for an administrator; a spec that does not care makes it the one bootstrap seeded
+        tenantAdminId.flatMap: id =>
+          send(Method.POST, path, query, Some(Json.Obj(tenant.fields :+ ("adminUserId" -> Json.Str(id))).toJson))
       case _ => send(Method.POST, path, query, Some(body.toJson))
+
+  /** The id of the administrator bootstrap seeded (`E2EActor.adminLogin`). */
+  def tenantAdminId: Task[String] =
+    get("/users", "login" -> E2EActor.adminLogin)
+      .flatMap(_.items("users"))
+      .map(_.headOption.flatMap(_.str("id")))
+      .someOrFail(RuntimeException(s"No user '${E2EActor.adminLogin}' to make the administrator of a tenant"))
 
   def postEmpty(path: String, query: (String, String)*): Task[ApiResult] =
     send(Method.POST, path, query, None)

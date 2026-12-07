@@ -131,6 +131,7 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
       |  provisioner-client-id = utils
       |  provisioner-secret = "cHJvdmlzaW9uZXItc2VjcmV0"
       |  mobile-redirect-uri = "https://app.versola.test/callback"
+      |  tenant-admin-user-id = "018f0f2a-1c7b-7000-8000-0000000000a1"
       |  resources {
       |    core-uri   = "http://mockapi-core:8100"
       |    pay-uri    = "http://mockapi-pay:8100"
