@@ -11,7 +11,7 @@ import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.ast.Json
 import zio.json.{EncoderOps, JsonCodec}
 import zio.schema.*
-import zio.{IO, UIO, ZIO}
+import zio.{Clock, IO, UIO, ZIO}
 
 import java.time.Instant
 import java.util.{Arrays, UUID}
@@ -32,6 +32,7 @@ object TopologyController extends AuditedController:
     updateCellEndpoint,
     deleteCellEndpoint,
     cancelRetirementEndpoint,
+    rotateHandoffKeyEndpoint,
     setEdgeRegionEndpoint,
     cellsSyncEndpoint,
   )
@@ -42,10 +43,12 @@ object TopologyController extends AuditedController:
     * Answered from the cells central holds in memory ([[CellRegistry]]), which every replica replaces when a change of them is
     * announced (`cell_change`).
     *
-    * Each cell carries the public half of the key it seals a hand-over with (`handoffKeys`); every caller that passes the check gets them
-    * for every cell. The answer also carries, as `handoffKey`, the private half of the caller's own key, and only when the caller is a
-    * registered cell that has one: decrypted from its storage and encrypted again to the key the caller proved itself with
-    * ([[SecretTransport]]). The configured `auth`, which is no registered cell, gets none, and no caller gets another cell's.
+    * Each cell carries the public half of every key it seals a hand-over with (`handoffKeys`, in the order they begin to sign: one, and two while
+    * a key is being replaced, the new one published before it signs and the old one after it stopped); every caller that passes the check gets
+    * them for every cell. The answer also carries, as `handoffKey`, the private half of the key the caller's own cell signs with at the moment
+    * of the request, by central's clock, and only when the caller is a registered cell that has a key in force: decrypted from its storage and
+    * encrypted again to the key the caller proved itself with ([[SecretTransport]]). The configured `auth`, which is no registered cell, gets
+    * none, and no caller gets another cell's.
     */
   val cellsSyncEndpoint =
     (Method.GET / "configuration" / "cells" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
@@ -54,7 +57,8 @@ object TopologyController extends AuditedController:
         registry <- ZIO.service[CellRegistry]
         cells <- registry.all
         keys <- registry.handoffKeys
-        own <- caller.cellId.flatMap(keys.get) match
+        now <- Clock.instant
+        own <- caller.cellId.flatMap(cell => keys.get(cell).flatMap(CellHandoffKey.signing(_, now))) match
           case Some(key) => ownKey(caller, key).map(Some(_))
           case None => ZIO.none
       yield Response.json(AuthCellsSyncResponse.of(cells, keys, own).toJson)
@@ -182,6 +186,25 @@ object TopologyController extends AuditedController:
         yield response
       }
 
+  /** Replaces the handoff key of a cell at once (see [[TopologyService.rotateHandoffKey]]): the one for a key that may have leaked. Answers
+    * `200 {"keyId"}` with the id of the new key, never the key; `404` when the cell does not exist. The audit row says that the key was replaced
+    * and names the new key's id. */
+  val rotateHandoffKeyEndpoint =
+    (Method.POST / "configuration" / "cells" / "handoff-key" / "rotate").audited(Audit.change("cell", Audit.action("rotate-handoff-key"))) ->
+      handler { (request: Request) =>
+        for
+          _ <- authorizeBasic(request)
+          body <- request.bodyAs[RotateHandoffKeyRequest]
+          _ <- Audit.target(body.cellId)
+          response <- ZIO.serviceWithZIO[TopologyService](_.rotateHandoffKey(body.cellId))
+            .tap(key => Audit.note(s"handoff key replaced, new key id ${key.keyId}"))
+            .map(key => Response.json(RotateHandoffKeyResponse(key.keyId).toJson))
+            .catchAll:
+              case error: TopologyError => refusal(error)
+              case failure: Throwable => ZIO.fail(failure)
+        yield response
+      }
+
   /** Where one of the operator's own edge sites is. A body with no `regionId` takes the edge out of any region. */
   val setEdgeRegionEndpoint =
     (Method.PUT / "configuration" / "edges" / "region").audited(Audit.change("edge", Audit.action("region"))) -> handler {
@@ -305,6 +328,11 @@ object CellResponse:
       ),
     )
 
+case class RotateHandoffKeyRequest(cellId: CellId) derives Schema, JsonCodec
+
+/** @param keyId the id (the `kid`) of the new key, which signs from the moment of the answer; the key itself is never returned */
+case class RotateHandoffKeyResponse(keyId: String) derives Schema, JsonCodec
+
 case class SetEdgeRegionRequest(
     regionId: Option[RegionId],
 ) derives Schema, JsonCodec
@@ -357,7 +385,7 @@ object CellsSyncResponse:
 
 /** A cell as an `auth` is told of it (`GET /configuration/cells/sync`, #1050): the state, the weight and the region, the public
   * RSA JWKs its `auth` signs its calls with and the public EC JWKs a seal from the cell is verified with (`handoffKeys`: a list, so that a
-  * key can be replaced with an overlap; one now, none for a cell that has no key). No address and no certificate: an `auth` does not call another. */
+  * key can be replaced with an overlap; one now, two while a key is being replaced, none for a cell that has no key). No address and no certificate: an `auth` does not call another. */
 case class AuthCellRecord(
     id: CellId,
     state: CellState,
@@ -378,7 +406,7 @@ case class AuthCellsSyncResponse(
 ) derives JsonCodec
 
 object AuthCellsSyncResponse:
-  def of(cells: Vector[CellRecord], keys: Map[CellId, CellHandoffKey], handoffKey: Option[HandoffKeyResponse]): AuthCellsSyncResponse =
+  def of(cells: Vector[CellRecord], keys: Map[CellId, Vector[CellHandoffKey]], handoffKey: Option[HandoffKeyResponse]): AuthCellsSyncResponse =
     AuthCellsSyncResponse(
       cells = cells.map(cell =>
         AuthCellRecord(
@@ -387,7 +415,7 @@ object AuthCellsSyncResponse:
           weight = cell.weight,
           regionId = cell.regionId,
           publicKeys = cell.publicKeys,
-          handoffKeys = keys.get(cell.id).map(_.publicKey).toList,
+          handoffKeys = keys.getOrElse(cell.id, Vector.empty).map(_.publicKey).toList,
         ),
       ),
       handoffKey = handoffKey,

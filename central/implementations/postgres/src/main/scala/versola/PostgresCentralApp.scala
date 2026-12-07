@@ -80,7 +80,15 @@ import versola.central.configuration.sync.{CacheSyncRepository, CacheSyncService
 import versola.central.configuration.system.{SystemSettingsController, SystemSettingsRepository, SystemSettingsService}
 import versola.central.configuration.tenants.{TenantController, TenantRepository, TenantService}
 import versola.central.configuration.themes.{ThemeController, ThemeRepository, ThemeService}
-import versola.central.configuration.topology.{CellId, CellRegistry, TopologyController, TopologyRepository, TopologyService}
+import versola.central.configuration.topology.{
+  CellId,
+  CellRegistry,
+  HandoffKeyProcessor,
+  HandoffKeySettings,
+  TopologyController,
+  TopologyRepository,
+  TopologyService,
+}
 import versola.central.users.{
   AuthClient,
   CellDrain,
@@ -218,6 +226,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       UserMoveService &
       CellRebalanceService &
       UserMoveSettings &
+      HandoffKeySettings &
       AntifraudListRepository &
       AntifraudSettingsRepository &
       AntifraudCellLimitsRepository &
@@ -235,6 +244,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuditSources &
       UserOutboxProcessor &
       UserMoveProcessor &
+      HandoffKeyProcessor &
       CellDrain &
       CellRetirementProcessor &
       ClientCertificateIssuanceRepository &
@@ -425,6 +435,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       // before the topology: it asks the cells what they report of their departures
       AuthClient.routed >++>
       UserMoveSettings.live >++>
+      HandoffKeySettings.live >++>
       CellFingerprints.live >++>
       TopologyService.live >++>
       EdgeIdentityService.live >++>
@@ -451,6 +462,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AntifraudStatusService.live >++>
       UserOutboxProcessor.live >++>
       UserMoveProcessor.live >++>
+      HandoffKeyProcessor.live >++>
       CellDrain.live >++>
       CellRetirementProcessor.live >++>
       // Renews the certificates central issued, for as long as it runs. A no-op where

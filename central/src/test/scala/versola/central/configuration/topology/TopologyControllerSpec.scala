@@ -3,10 +3,12 @@ package versola.central.configuration.topology
 import com.nimbusds.jose.jwk.ECKey
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.audit.AuditHook
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.configuration.resources.ResourceService
 import versola.central.users.{AuthClient, CellRetirement, RetiredCell, RetirementState}
 import versola.central.{TestAdminAuth, TestCentralConfig}
+import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome, AuditTenants, AuditUnavailable}
 import versola.util.http.Observability
 import versola.util.{Base64, JWT, Secret, SecureRandom, SecurityService}
 import zio.*
@@ -79,7 +81,12 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val kz1HandoffKey = storedHandoffKey(CellId("kz-1"), "handoff-kz-1")
   private val kz2HandoffKey = storedHandoffKey(CellId("kz-2"), "handoff-kz-2")
-  private val handoffKeys = Map(kz1HandoffKey.cellId -> kz1HandoffKey, kz2HandoffKey.cellId -> kz2HandoffKey)
+
+  /** The key that replaces `kz1HandoffKey`: published already, signs from fifteen minutes after the epoch, which is where a test's clock starts. */
+  private val kz1NextKey =
+    runAny(TestCentralConfig.storedHandoffKey(security, CellId("kz-1"), "handoff-kz-1-next", Instant.EPOCH.plusSeconds(15 * 60)))
+  private val pendingKeys = Map(kz1HandoffKey.cellId -> Vector(kz1HandoffKey, kz1NextKey), kz2HandoffKey.cellId -> Vector(kz2HandoffKey))
+  private val handoffKeys = Map(kz1HandoffKey.cellId -> Vector(kz1HandoffKey), kz2HandoffKey.cellId -> Vector(kz2HandoffKey))
 
   /** Whether the private key a sync answer carried (`handoffKey.privateKey`, encrypted to `rsa`) is the private half of `published`: it is
     * decrypted with the cell's RSA key, and a signature made with it verifies under the public JWK. */
@@ -160,6 +167,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val retirementId = UUID.fromString("00000000-0000-7000-8000-0000000000c1")
   private val cells = URL.root / "configuration" / "cells"
   private val syncUrl = cells / "sync"
+  private val rotateUrl = cells / "handoff-key" / "rotate"
 
   def spec = suite("topology endpoints")(
     testCase(
@@ -612,6 +620,48 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (_, stubs) =>
         ZIO.succeed(assertTrue(stubs.topology.createCell.calls.map(_.publicKeys) == List(List(cellKey.toPublicJwk)))),
     ),
+    // `POST /configuration/cells/handoff-key/rotate`: the key of a cell replaced at once
+    testCase(
+      description = "rotating the key of a cell answers the id of the new key, and nothing of the key itself",
+      request = json(Method.POST, rotateUrl, """{"cellId":"kz-1"}"""),
+      expectedStatus = Status.Ok,
+      setup = _.topology.rotateHandoffKey.succeedsWith(kz1NextKey),
+      verify = (response, stubs) =>
+        for body <- response.body.asString
+        yield assertTrue(
+          body.fromJson[Json] == Right(Json.Obj("keyId" -> Json.Str("handoff-kz-1-next"))),
+          stubs.topology.rotateHandoffKey.calls == List(CellId("kz-1")),
+          !body.contains("privateKey"),
+          !body.contains(Base64.urlEncode(kz1NextKey.privateKey)),
+        ),
+    ),
+    testCase(
+      description = "rotating the key of a cell that does not exist is a 404, and says so in the error context",
+      request = json(Method.POST, rotateUrl, """{"cellId":"kz-9"}"""),
+      expectedStatus = Status.NotFound,
+      setup = _.topology.rotateHandoffKey.failsWith(TopologyError.Missing("cell 'kz-9' does not exist")),
+    ),
+    testCase(
+      description = "the key of a cell is rotated by an administrator only: the call of a cell's auth, and a call with no credential, change nothing",
+      request = json(Method.POST, rotateUrl, """{"cellId":"kz-1"}""").addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryOf(cell),
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.rotateHandoffKey.calls.isEmpty)),
+    ),
+    testCase(
+      description = "rotating with no credential at all changes nothing",
+      request = json(Method.POST, rotateUrl, """{"cellId":"kz-1"}"""),
+      authorized = false,
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.rotateHandoffKey.calls.isEmpty)),
+    ),
+    testCase(
+      description = "a rotation with no cell id is a bad request and changes nothing",
+      request = json(Method.POST, rotateUrl, """{}"""),
+      expectedStatus = Status.BadRequest,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.rotateHandoffKey.calls.isEmpty)),
+    ),
     // `GET /configuration/cells/sync`: the cells as an auth knows them (#1050)
     testCase(
       description = "the cells an auth is told of: id, state, weight, region and public keys, and nothing of addresses or pins",
@@ -681,10 +731,66 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
           ),
     ),
     testCase(
+      description = "while a key is being replaced both keys are published, and the cell is handed the one it signs with before the new one's time",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), pendingKeys),
+      expectedStatus = Status.Ok,
+      setup = _ => TestClock.setTime(Instant.EPOCH.plusSeconds(14 * 60)),
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          val own = parsed.get("handoffKey").collect { case obj: Json.Obj => obj }.get
+          val transported = own.get("privateKey").collect { case Json.Str(value) => value }.get
+          val published = parsed.get("cells").collect { case Json.Arr(rows) => rows.collect { case row: Json.Obj => row } }.get
+          assertTrue(
+            published.map(_.get("handoffKeys")) == Chunk(
+              Some(Json.Arr(kz1HandoffKey.publicKey, kz1NextKey.publicKey)),
+              Some(Json.Arr(kz2HandoffKey.publicKey)),
+            ),
+            own.get("keyId") == Some(Json.Str("handoff-kz-1")),
+            isPrivateHalfOf(transported, kz1HandoffKey.publicKey, cellKey),
+            !isPrivateHalfOf(transported, kz1NextKey.publicKey, cellKey),
+          ),
+    ),
+    testCase(
+      description = "from the new key's time the cell is handed the new key, and the old one is still published; never another cell's",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), pendingKeys),
+      expectedStatus = Status.Ok,
+      setup = _ => TestClock.setTime(Instant.EPOCH.plusSeconds(15 * 60)),
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          val own = parsed.get("handoffKey").collect { case obj: Json.Obj => obj }.get
+          val transported = own.get("privateKey").collect { case Json.Str(value) => value }.get
+          val published = parsed.get("cells").collect { case Json.Arr(rows) => rows.collect { case row: Json.Obj => row } }.get
+          assertTrue(
+            published.map(_.get("handoffKeys")).head == Some(Json.Arr(kz1HandoffKey.publicKey, kz1NextKey.publicKey)),
+            own.get("keyId") == Some(Json.Str("handoff-kz-1-next")),
+            isPrivateHalfOf(transported, kz1NextKey.publicKey, cellKey),
+            !isPrivateHalfOf(transported, kz1HandoffKey.publicKey, cellKey),
+            !isPrivateHalfOf(transported, kz2HandoffKey.publicKey, cellKey),
+          ),
+    ),
+    testCase(
+      description = "a cell whose only key is not yet in force is handed no private key, and its public key is published",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell), Map(cell.id -> Vector(kz1NextKey))),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield assertTrue(!body.contains("\"handoffKey\""), body.contains("handoff-kz-1-next")),
+    ),
+    testCase(
       description = "a cell with no handoff key is told of the keys that exist and gets no private key of its own",
       request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
       authorized = false,
-      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), Map(kz2HandoffKey.cellId -> kz2HandoffKey)),
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), Map(kz2HandoffKey.cellId -> Vector(kz2HandoffKey))),
       expectedStatus = Status.Ok,
       verify = (response, _) =>
         for body <- response.body.asString
@@ -717,4 +823,41 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = Request.get(syncUrl),
       expectedStatus = Status.Unauthorized,
     ),
+    test("the audit row of a rotation is a change of the cell that says the key was replaced and names the new key's id, with no key material") {
+      val stubs = Stubs(stub[TopologyService], stub[EdgeService], stub[ResourceService])
+      val capture = (seen: Ref[List[AuditDraft]]) =>
+        new AuditEvents:
+          override def record(draft: AuditDraft): IO[AuditUnavailable.type, Unit] = recordBestEffort(draft)
+          override def recordBestEffort(draft: AuditDraft): UIO[Unit] = seen.update(_ :+ draft)
+      for
+        seen <- Ref.make(List.empty[AuditDraft])
+        client <- ZIO.service[Client]
+        tracing <- tracingLayer.build
+        _ <- stubs.topology.rotateHandoffKey.succeedsWith(kz1NextKey)
+        _ <- stubs.resources.verifySecret.succeedsWith(true)
+        _ <- TestClient.addRoutes(
+          Observability.handleErrors(
+            Routes(AuditHook.wrap(TopologyController.rotateHandoffKeyEndpoint)).provideEnvironment(
+              ZEnvironment[TopologyService](stubs.topology) ++ ZEnvironment[EdgeService](stubs.edges) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[ResourceService](stubs.resources) ++
+                ZEnvironment[SecurityService](security) ++ ZEnvironment(TestCentralConfig.config) ++
+                ZEnvironment[AuditEvents](capture(seen)) ++ ZEnvironment[AuditTenants](AuditTenants.none) ++ tracing,
+            ),
+          ),
+        )
+        request = json(Method.POST, rotateUrl.addQueryParam(AuditHook.ActorIdParam, "00000000-0000-0000-0000-0000000000f1"), """{"cellId":"kz-1"}""")
+          .addHeader(TestAdminAuth.basicAuthHeader)
+        response <- client.batched(request)
+        drafts <- seen.get
+        rendered = drafts.map(_.details.toJson.toJson).mkString
+      yield assertTrue(
+        response.status == Status.Ok,
+        drafts.map(_.kind.value) == List("admin.cell.action:rotate-handoff-key"),
+        drafts.head.outcome == AuditOutcome.success,
+        drafts.head.target.contains(("cell", "kz-1")),
+        drafts.head.details.toJson.get("note") == Some(Json.Str("handoff key replaced, new key id handoff-kz-1-next")),
+        !rendered.contains("privateKey"),
+        !rendered.contains(Base64.urlEncode(kz1NextKey.privateKey)),
+      )
+    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
   )

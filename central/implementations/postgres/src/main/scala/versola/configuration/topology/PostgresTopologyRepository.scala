@@ -18,7 +18,7 @@ import versola.central.configuration.topology.{
 import versola.central.users.RetiredCell
 import versola.util.postgres.BasicCodecs
 import zio.json.ast.Json
-import zio.{Task, ZLayer}
+import zio.{Duration, Task, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
 import java.util.UUID
@@ -69,9 +69,51 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         FROM cells ORDER BY id
       """.query[CellRecord].run()
 
+  private val HandoffKeyColumns = SqlLiteral("cell_id, key_id, public_key, private_key, sign_from, created_at")
+
   override def getHandoffKeys: Task[Vector[CellHandoffKey]] =
     xa.connectMeasured("get-cell-handoff-keys"):
-      sql"SELECT cell_id, key_id, public_key, private_key, created_at FROM cell_handoff_keys ORDER BY cell_id".query[CellHandoffKey].run()
+      sql"SELECT $HandoffKeyColumns FROM cell_handoff_keys ORDER BY cell_id, sign_from, key_id".query[CellHandoffKey].run()
+
+  override def getHandoffKeysOf(cell: CellId): Task[Vector[CellHandoffKey]] =
+    xa.connectMeasured("get-cell-handoff-keys-of"):
+      sql"SELECT $HandoffKeyColumns FROM cell_handoff_keys WHERE cell_id = $cell ORDER BY sign_from, key_id".query[CellHandoffKey].run()
+
+  /** The lock of a cell's keys is the lock of its row: the same for the scheduled rotation, the rotation on request and whatever else changes the
+    * cell's keys. A replica that has to wait longer than [[HandoffKeyLockTimeout]] fails and is tried again at its next tick. @return whether the row exists */
+  private def lockCell(cell: CellId)(using DbCon): Boolean =
+    sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresTopologyRepository.HandoffKeyLockTimeout.toMillis.toString)}".update.run()
+    sql"SELECT id FROM cells WHERE id = $cell FOR UPDATE".query[String].run().nonEmpty
+
+  private def insertHandoffKey(key: CellHandoffKey)(using DbCon): Unit =
+    sql"""
+      INSERT INTO cell_handoff_keys (cell_id, key_id, public_key, private_key, sign_from, created_at)
+      VALUES (${key.cellId}, ${key.keyId}, ${key.publicKey}, ${key.privateKey}, ${key.signFrom}, ${key.createdAt})
+    """.update.run()
+
+  override def addHandoffKey(key: CellHandoffKey, due: Vector[CellHandoffKey] => Boolean): Task[Boolean] =
+    xa.transactMeasured("add-cell-handoff-key"):
+      // read after the lock: what a replica that waited for another sees is the other's key, which is what makes it refuse
+      lockCell(key.cellId) && {
+        val current = sql"SELECT $HandoffKeyColumns FROM cell_handoff_keys WHERE cell_id = ${key.cellId} ORDER BY sign_from, key_id"
+          .query[CellHandoffKey].run()
+        due(current) && { insertHandoffKey(key); true }
+      }
+
+  override def replaceHandoffKeys(key: CellHandoffKey): Task[Boolean] =
+    xa.transactMeasured("replace-cell-handoff-keys"):
+      lockCell(key.cellId) && {
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id = ${key.cellId}".update.run()
+        insertHandoffKey(key)
+        true
+      }
+
+  override def deleteHandoffKeys(keyIds: Vector[String]): Task[Unit] =
+    // Nothing to delete is no statement: the table announces every statement that touches it, even one that deletes no row.
+    ZIO.unless(keyIds.isEmpty)(
+      xa.transactMeasured("delete-cell-handoff-keys"):
+        keyIds.foreach(keyId => sql"DELETE FROM cell_handoff_keys WHERE key_id = $keyId".update.run()),
+    ).unit
 
   override def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[Boolean] =
     xa.transactMeasured("create-cell"):
@@ -83,11 +125,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         ON CONFLICT (id) DO NOTHING
       """.update.run() > 0
       // The key is written only with the cell it was made for: one that already exists keeps the key it has.
-      if created then
-        sql"""
-          INSERT INTO cell_handoff_keys (cell_id, key_id, public_key, private_key, created_at)
-          VALUES (${handoffKey.cellId}, ${handoffKey.keyId}, ${handoffKey.publicKey}, ${handoffKey.privateKey}, ${handoffKey.createdAt})
-        """.update.run()
+      if created then insertHandoffKey(handoffKey)
       created
 
   override def updateCell(record: CellRecord): Task[Boolean] =
@@ -148,5 +186,8 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
       sql"UPDATE edges SET region_id = $regionId WHERE id = $edgeId".update.run() > 0
 
 object PostgresTopologyRepository:
+  /** How long a replica waits for another that holds the lock of a cell's keys before it gives up and tries again at its next tick. */
+  val HandoffKeyLockTimeout: Duration = 3.seconds
+
   def live: ZLayer[TransactorZIO, Nothing, TopologyRepository] =
     ZLayer.fromFunction(PostgresTopologyRepository(_))

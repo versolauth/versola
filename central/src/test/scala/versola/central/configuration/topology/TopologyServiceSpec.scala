@@ -103,7 +103,28 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
 
     val memo = Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(Map.empty[CellId, TopologyService.HeldMemo]))
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = TopologyService.Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, randomOfService, security, memo)
+
+    /** The registry as the notification of a write leaves it: it holds the keys the repository was asked to put in place of a cell's. */
+    val registry: CellRegistry = new CellRegistry:
+      override def all: UIO[Vector[CellRecord]] = ZIO.succeed(Vector.empty)
+      override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] =
+        ZIO.succeed(repository.replaceHandoffKeys.calls.map(key => key.cellId -> Vector(key)).toMap)
+      override def sync(): Task[Unit] = ZIO.unit
+
+    val service = TopologyService.Impl(
+      repository = repository,
+      edges = edges,
+      users = users,
+      config = config,
+      moves = moves,
+      auth = auth,
+      fingerprints = fingerprints,
+      retirements = retirements,
+      secureRandom = randomOfService,
+      security = security,
+      registry = registry,
+      memo = memo,
+    )
 
     def stored(
         regions: Vector[RegionRecord] = Vector(almaty, astana),
@@ -219,10 +240,50 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           !published.isPrivate,
           // the stored form is not the PKCS#8 itself, and the key id has nothing of the cell in it
           !Arrays.equals(key.privateKey, plain),
-          key.keyId.length == TopologyService.HandoffKeyIdLength,
+          key.keyId.length == CellHandoffKey.IdLength,
+          // the first key of a cell signs at once
+          key.signFrom == key.createdAt,
           !key.keyId.contains(cell.id),
           verifier.verify(signature),
         )
+      },
+      test("rotating a cell's key on request makes a key that signs from now and replaces every other key of the cell at once") {
+        val env = new Env
+        val now = Instant.parse("2026-12-10T10:00:00Z")
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.repository.replaceHandoffKeys.succeedsWith(true)
+          _ <- env.auth.syncConfiguration().succeedsWith(())
+          key <- env.service.rotateHandoffKey(cell.id)
+          written = env.repository.replaceHandoffKeys.calls.head
+          plain <- env.security.decryptAes256(written.privateKey, SecretKeySpec(TestCentralConfig.config.clientSecretsSecret, "AES"))
+        yield assertTrue(
+          env.repository.replaceHandoffKeys.calls.size == 1,
+          key == written,
+          written.cellId == cell.id,
+          written.signFrom == now,
+          written.keyId.length == CellHandoffKey.IdLength,
+          ECKey.parse(written.publicKey.toJson).getKeyID == written.keyId,
+          // encrypted at rest, as the key made with the cell
+          !Arrays.equals(written.privateKey, plain),
+          // the cells are told to read the cells now: the cell signs with the new key at once, not at its next interval
+          env.auth.syncConfiguration().calls.size == 1,
+        )
+      },
+      test("a key is replaced on request even when the cells cannot be told: they read it at their next interval") {
+        val env = new Env
+        for
+          _ <- env.repository.replaceHandoffKeys.succeedsWith(true)
+          _ <- env.auth.syncConfiguration().failsWith(RuntimeException("down"))
+          result <- env.service.rotateHandoffKey(cell.id).either
+        yield assertTrue(result.isRight, env.repository.replaceHandoffKeys.calls.size == 1, env.auth.syncConfiguration().calls.size == 1)
+      } @@ TestAspect.silentLogging,
+      test("rotating the key of a cell that does not exist is refused as missing") {
+        val env = new Env
+        for
+          _ <- env.repository.replaceHandoffKeys.succeedsWith(false)
+          result <- env.service.rotateHandoffKey(CellId("kz-9")).either
+        yield assertTrue(missing(result), env.auth.syncConfiguration().calls.isEmpty)
       },
       test("two cells get different keys, with different ids") {
         val env = new Env

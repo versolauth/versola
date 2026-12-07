@@ -15,11 +15,15 @@ info:
     replication endpoints that are not part of this document:
 
     * `/configuration/*/sync` (`GET /configuration/cells/sync` among them: the cells with their state, weight, region, public keys and `handoffKeys`, the public EC P-256
-      JWKs (`kid`, `alg` `ES256`, `use` `sig`) a seal from that cell is verified with, for every caller that passes; and `handoffKey`
-      `{keyId, privateKey}`, present only when the caller is a registered cell that has a key: that cell's own private key, base64url of its
-      PKCS#8 bytes encrypted to the key the caller proved itself with, like every other secret of these answers. The `auth` central is configured with, when no
-      registered cell holds its key, gets no `handoffKey`, and no caller gets the private key of another cell. Central generates the pair when
-      the cell is created and removes it with the cell; the topology routes never show it),
+      JWKs (`kid`, `alg` `ES256`, `use` `sig`) a seal from that cell is verified with, for every caller that passes: one key, and two while a
+      key is being replaced (the new one is published `handoff-keys.publish-for` before it signs, the old one `handoff-keys.keep-for` after it
+      stopped), in the order they begin to sign; and `handoffKey` `{keyId, privateKey}`, present only when the caller is a registered cell that
+      has a key in force: the key that cell signs with at the moment of the request (central's clock), the one of `handoffKeys` with the greatest
+      start of signing that has begun, its private key as base64url of its PKCS#8 bytes encrypted to the key the caller proved itself with,
+      like every other secret of these answers. The `auth` central is configured with, when no
+      registered cell holds its key, gets no `handoffKey`, and no caller gets the private key of another cell. Central generates the first pair when
+      the cell is created, replaces it on a schedule (`handoff-keys` of central's configuration) or on request
+      (`POST /configuration/cells/handoff-key/rotate`), and removes the keys with the cell; the topology routes never show them),
       `/configuration/*/registry`, `/configuration/jwks/signing-keys/sync`
       and `POST /users/registrations`, `POST /users/lookup`, `POST /users/home`, `POST /users/sessions/superseded`, `GET /antifraud/policy/sync`
       and `GET /antifraud/policy/lists/sync` (with `since`, the version of the caller's copy, it answers the changes after that version, or the whole list when
@@ -3303,6 +3307,40 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: There is no such retirement.
+
+  /configuration/cells/handoff-key/rotate:
+    post:
+      tags: [Topology]
+      summary: Replace the handoff key of a cell at once
+      description: >-
+        For a key that may have leaked. A cell seals a sign-in it hands to another cell with a key central made for it, and central
+        replaces that key on a schedule (`rotate-every`, keeping the old one published for `keep-for`, which is not the leak procedure). This
+        route makes a new key that signs from now and deletes every other key of the cell in the same transaction: a seal signed with the old key
+        is refused from then on, by every cell that reads the cells from central (at the latest at its next read, `configuration-cache-refresh-interval`).
+        The cell's own `auth` also learns of the new key at its next read, and until then signs seals with the old one, which are refused:
+        a sign-in handed over during that time (at most one `configuration-cache-refresh-interval`) has to be started again. A cell that has no key
+        (one registered before keys existed) is given one. The new key is never returned, and is not shown by any admin route; the audit log records
+        the change of the cell (`action:rotate-handoff-key`) with a note that names the new key's id.
+      operationId: rotateCellHandoffKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RotateHandoffKeyRequest'
+      responses:
+        '200':
+          description: The key is replaced.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RotateHandoffKeyResponse'
+        '400':
+          description: 'The body is not an object with a `cellId`.'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: There is no such cell.
 
   /configuration/cells/rebalance:
     post:
@@ -8673,6 +8711,21 @@ components:
           oneOf:
             - $ref: '#/components/schemas/TopologyId'
             - type: 'null'
+    RotateHandoffKeyRequest:
+      type: object
+      required: [cellId]
+      properties:
+        cellId:
+          $ref: '#/components/schemas/TopologyId'
+    RotateHandoffKeyResponse:
+      type: object
+      required: [keyId]
+      properties:
+        keyId:
+          type: string
+          description: >-
+            The id (the `kid` of its public JWK in `handoffKeys`) of the new key, which signs from the moment of the answer. The key itself is
+            never returned.
     GetEdgeGroupsResponse:
       type: object
       properties:

@@ -160,6 +160,12 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
   private def setCookieLines(response: Response): List[String] =
     response.headers.toList.filter(_.headerName.equalsIgnoreCase("set-cookie")).map(_.renderedValue)
 
+  /** The `kid` in the header of the seal in a handoff cookie value (`v1.<cell>.<jws>`). */
+  private def kidOf(cookieValue: String): Option[String] =
+    cookieValue.split("\\.", 3).lift(2).flatMap(_.split('.').headOption)
+      .flatMap(header => String(Base64.getUrlDecoder.decode(header), "UTF-8").fromJson[Json.Obj].toOption)
+      .flatMap(_.str("kid"))
+
   /** The attributes (lower case) of the line that sets the handoff cookie, and its value. */
   private def handoffCookieLine(response: Response): Option[(String, List[String])] =
     setCookieLines(response).find(_.startsWith(s"$HandoffCookie=")).map: line =>
@@ -813,6 +819,59 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
           .label(s"the sign-in continues and finishes in cell 2: $secondCookie $code") &&
         assertTrue(subAgain == sub).label("as the user cell 2 holds, with the PKCE of the request that was placed in cell 1")
+    },
+    // The key a cell seals a hand-over with is replaced on request (versolauth/versola#557): central makes a new one, deletes the old at once, and
+    // the cells learn of it from their next read of the cells. The stand's one nudge (`/service/configuration/sync`) reaches every cell, so cell 2 reads
+    // the new key with cell 1 and is not made to miss it: that path (an unknown `kid`, one read, then the seal opens) is held by the unit specs
+    // `CellHandoffSpec` and `CellRegistrySpec` in `auth`.
+    test(
+      "a cell's handoff key replaced on request: its next seal names the new key and is taken by the other cell, and a seal of the old key is not",
+    ) {
+      for
+        s <- stand
+        front <- front
+        central <- ZIO.service[CentralApi]
+        setup <- s.nextRegistration
+        email = setup.email.get
+        // The user exists in cell 2.
+        registered <- register(s.second, setup, email)
+        sub <- subject(registered.tokens.accessToken)
+        // A sign-in handed over under the key cell 1 has now: which key signed the seal is in its header, and the seal is kept unspent.
+        (_, _, before) <- typedAt(front, setup, email)
+        oldSeal <-
+          ZIO.fromOption(handoffCookieOf(before.response)).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${before.response.status}"))
+        rotated <- central.post("/configuration/cells/handoff-key/rotate", Json.Obj("cellId" -> Json.Str(s.first.id)))
+        newKeyId <- rotated.obj.map(_.str("keyId"))
+        // Awaited by the nudge, not by sleeping: cell 1 reads the key central now names for it.
+        _ <- s.first.auth.syncConfiguration()
+        (authorize, firstCookie, typed) <- typedAt(front, setup, email)
+        newSeal <-
+          ZIO.fromOption(handoffCookieOf(typed.response)).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
+        taken <- visited(typed.response, Some(firstCookie))
+        secondCookie <- ZIO.fromOption(conversationCookieOf(taken)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${taken.status}"))
+        otp <- front.auth.getChallenge(secondCookie).assertStep(ConversationStep.Otp)
+        code <- front.auth.submitOtp(secondCookie, fixedOtp, otp.csrf).flatMap(_.assertRedirect)
+        tokens <- s.second.auth.token(
+          code,
+          authorize.verifier,
+          clientId = Some(setup.clientId),
+          clientSecret = Some(setup.clientSecret),
+          redirectUri = Some(setup.redirectUri),
+        ).success
+        subAgain <- subject(tokens.accessToken)
+        // The seal made under the old key, kept from before: the key is gone from the cells' lists, so it is not taken.
+        refused <- got(before.location, None, Some(oldSeal))
+      yield assertTrue(rotated.status == Status.Ok).label(s"central replaces the key: ${rotated.status} ${rotated.body}") &&
+        assertTrue(
+          newKeyId.exists(_.nonEmpty),
+          !rotated.body.contains("privateKey"),
+        ).label(s"and answers the id of the new key only: ${rotated.body}") &&
+        assertTrue(kidOf(oldSeal).exists(_.nonEmpty), kidOf(newSeal) == newKeyId, kidOf(oldSeal) != kidOf(newSeal))
+          .label(s"the kid in the header of the seal changed: ${kidOf(oldSeal)} then ${kidOf(newSeal)}, central named $newKeyId") &&
+        assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
+          .label(s"cell 2 takes the seal made under the new key and the sign-in finishes there: $secondCookie $code") &&
+        assertTrue(subAgain == sub).label("as the user cell 2 holds") &&
+        assertTrue(refused.status == Status.BadRequest).label(s"a seal made under the replaced key is refused: ${refused.status}")
     },
     test("a seal is taken once, a refresh after it goes back to the conversation, and the old shape in the URL is dead") {
       for

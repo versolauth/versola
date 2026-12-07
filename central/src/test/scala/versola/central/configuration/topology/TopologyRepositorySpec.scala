@@ -7,6 +7,8 @@ import zio.json.ast.Json
 import zio.test.*
 
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.collection.mutable.ListBuffer
 
 trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env]:
   self: ZIOSpec[TransactorZIO] =>
@@ -25,7 +27,9 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
   )
 
   /** The members in the order Postgres gives a JSONB object back, as above. */
-  private def handoffKey(cell: CellId, keyId: String) = CellHandoffKey(
+  val created = Instant.parse("2026-12-02T10:00:00Z")
+
+  def handoffKey(cell: CellId, keyId: String, signFrom: Instant = created) = CellHandoffKey(
     cellId = cell,
     keyId = keyId,
     publicKey = Json.Obj(
@@ -38,7 +42,8 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
       "use" -> Json.Str("sig"),
     ),
     privateKey = Secret(s"encrypted-private-half-of-$keyId".getBytes),
-    createdAt = Instant.parse("2026-12-02T10:00:00Z"),
+    signFrom = signFrom,
+    createdAt = created,
   )
 
   val cell = CellRecord(
@@ -149,8 +154,8 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
         yield assertTrue(
           created,
           !again,
-          keys.filter(_.cellId == cell.id).map(key => (key.keyId, key.publicKey, key.createdAt)) ==
-            Vector((first.keyId, first.publicKey, first.createdAt)),
+          keys.filter(_.cellId == cell.id).map(key => (key.keyId, key.publicKey, key.signFrom, key.createdAt)) ==
+            Vector((first.keyId, first.publicKey, first.signFrom, first.createdAt)),
           // the private half is stored as it was given: central encrypts it before, and reads it back as it is
           keys.filter(_.cellId == cell.id).map(key => new String(key.privateKey)) == Vector("encrypted-private-half-of-key-of-first"),
         )
@@ -166,6 +171,120 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           cells <- env.repository.getCells
           keys <- env.repository.getHandoffKeys
         yield assertTrue(refused.isLeft, !cells.exists(_.id == other.id), !keys.exists(_.cellId == other.id), keys.exists(_.cellId == cell.id))
+      },
+      test("a cell may have several keys: they are read by the instant they sign from, and each cell's own are not mixed with the others'") {
+        val other = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("other-cell-key")))
+        val later = created.plusSeconds(900)
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          _ <- env.repository.createCell(other, handoffKey(other.id, "key-of-other"))
+          added <- env.repository.addHandoffKey(handoffKey(cell.id, "key-later", later), _ => true)
+          // written out of order: what is read is ordered by `sign_from`
+          earlier <- env.repository.addHandoffKey(handoffKey(cell.id, "key-earlier", created.minusSeconds(60)), _ => true)
+          ofCell <- env.repository.getHandoffKeysOf(cell.id)
+          ofOther <- env.repository.getHandoffKeysOf(other.id)
+          ofNone <- env.repository.getHandoffKeysOf(CellId("topology-spec-none"))
+          all <- env.repository.getHandoffKeys
+        yield assertTrue(
+          added,
+          earlier,
+          ofCell.map(_.keyId) == Vector("key-earlier", "key-first", "key-later"),
+          ofCell.map(_.signFrom) == Vector(created.minusSeconds(60), created, later),
+          ofOther.map(_.keyId) == Vector("key-of-other"),
+          ofNone.isEmpty,
+          all.filter(_.cellId.startsWith("topology-spec-")).map(_.keyId).toSet == Set("key-earlier", "key-first", "key-later", "key-of-other"),
+        )
+      },
+      test("a key is added only if the cell's keys, read under the lock, say so; what it was asked is the keys the cell has now") {
+        val seen = ListBuffer.empty[Vector[String]]
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          refused <- env.repository.addHandoffKey(handoffKey(cell.id, "key-refused"), keys => { seen += keys.map(_.keyId); false })
+          afterRefusal <- env.repository.getHandoffKeysOf(cell.id)
+          accepted <-
+            env.repository.addHandoffKey(handoffKey(cell.id, "key-second", created.plusSeconds(900)), keys => { seen += keys.map(_.keyId); true })
+          // a second attempt that was decided on the keys before the first one: it is asked again, and refuses
+          stale <- env.repository.addHandoffKey(handoffKey(cell.id, "key-stale", created.plusSeconds(901)), keys => keys.size < 2)
+          afterAll <- env.repository.getHandoffKeysOf(cell.id)
+        yield assertTrue(
+          !refused,
+          afterRefusal.map(_.keyId) == Vector("key-first"),
+          accepted,
+          !stale,
+          seen.toList == List(Vector("key-first"), Vector("key-first")),
+          afterAll.map(_.keyId) == Vector("key-first", "key-second"),
+        )
+      },
+      test("a key is not added to a cell that is gone, and the question is not asked") {
+        val asked = AtomicBoolean(false)
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          added <- env.repository.addHandoffKey(handoffKey(CellId("topology-spec-none"), "key-orphan"), _ => { asked.set(true); true })
+          replaced <- env.repository.replaceHandoffKeys(handoffKey(CellId("topology-spec-none"), "key-orphan"))
+          keys <- env.repository.getHandoffKeys
+        yield assertTrue(!added, !asked.get, !replaced, !keys.exists(_.keyId == "key-orphan"))
+      },
+      test("replacing the keys of a cell leaves it with the new key alone, and touches no other cell") {
+        val other = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("other-cell-key")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          _ <- env.repository.createCell(other, handoffKey(other.id, "key-of-other"))
+          _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-pending", created.plusSeconds(900)), _ => true)
+          replaced <- env.repository.replaceHandoffKeys(handoffKey(cell.id, "key-new", created.plusSeconds(3600)))
+          ofCell <- env.repository.getHandoffKeysOf(cell.id)
+          ofOther <- env.repository.getHandoffKeysOf(other.id)
+        yield assertTrue(
+          replaced,
+          ofCell.map(_.keyId) == Vector("key-new"),
+          ofCell.map(_.signFrom) == Vector(created.plusSeconds(3600)),
+          ofOther.map(_.keyId) == Vector("key-of-other"),
+        )
+      },
+      test("keys are deleted by their ids: the ones named go, the others stay, a key that is gone is no error, and naming none does nothing") {
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-second", created.plusSeconds(900)), _ => true)
+          _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-third", created.plusSeconds(1800)), _ => true)
+          _ <- env.repository.deleteHandoffKeys(Vector.empty)
+          untouched <- env.repository.getHandoffKeysOf(cell.id)
+          _ <- env.repository.deleteHandoffKeys(Vector("key-first", "key-nowhere"))
+          afterFirst <- env.repository.getHandoffKeysOf(cell.id)
+          _ <- env.repository.deleteHandoffKeys(Vector("key-first"))
+          again <- env.repository.getHandoffKeysOf(cell.id)
+        yield assertTrue(
+          untouched.map(_.keyId) == Vector("key-first", "key-second", "key-third"),
+          afterFirst.map(_.keyId) == Vector("key-second", "key-third"),
+          again.map(_.keyId) == afterFirst.map(_.keyId),
+        )
+      },
+      test("deleting or retiring a cell removes all of its keys, however many it has") {
+        val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          _ <- env.repository.createCell(second, handoffKey(second.id, "key-of-second"))
+          _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-pending", created.plusSeconds(900)), _ => true)
+          _ <- env.repository.addHandoffKey(handoffKey(second.id, "key-pending-2", created.plusSeconds(900)), _ => true)
+          _ <- env.repository.deleteCell(cell.id)
+          afterDelete <- env.repository.getHandoffKeys
+          retired <- env.repository.retireCell(second.id, heir = None, retirement = None, lost = true, now = created)
+          afterRetire <- env.repository.getHandoffKeys
+        yield assertTrue(
+          !afterDelete.exists(_.cellId == cell.id),
+          afterDelete.filter(_.cellId == second.id).map(_.keyId) == Vector("key-of-second", "key-pending-2"),
+          retired == RetireResult.Retired,
+          !afterRetire.exists(_.cellId.startsWith("topology-spec-")),
+        )
       },
       test("deleting a cell removes its key, and so does retiring it") {
         val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))

@@ -78,11 +78,11 @@ object TestCentralConfig:
   /** A registry of exactly these cells, in memory. */
   def registryOf(cells: CellRecord*): CellRegistry = registryWith(cells.toVector, Map.empty)
 
-  /** A registry of exactly these cells and the handoff keys of some of them. */
-  def registryWith(cells: Vector[CellRecord], keys: Map[CellId, CellHandoffKey]): CellRegistry =
+  /** A registry of exactly these cells and the handoff keys of some of them (all the keys of a cell, as the registry holds them). */
+  def registryWith(cells: Vector[CellRecord], keys: Map[CellId, Vector[CellHandoffKey]]): CellRegistry =
     new CellRegistry:
       override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells)
-      override def handoffKeys: UIO[Map[CellId, CellHandoffKey]] = ZIO.succeed(keys)
+      override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = ZIO.succeed(keys)
       override def sync(): Task[Unit] = ZIO.unit
 
   /** A handoff key for a cell, as a test that only needs the cell to exist writes one with it: the key id names the cell, which no real one does. */
@@ -92,11 +92,13 @@ object TestCentralConfig:
       keyId = s"key-of-$cell",
       publicKey = Json.Obj("kid" -> Json.Str(s"key-of-$cell")),
       privateKey = Secret(s"private-half-of-$cell".getBytes),
+      signFrom = Instant.parse("2026-12-02T10:00:00Z"),
       createdAt = Instant.parse("2026-12-02T10:00:00Z"),
     )
 
-  /** A handoff key as central stores it: a fresh EC pair, the private half encrypted at rest under `client-secrets-secret`. */
-  def storedHandoffKey(security: SecurityService, cell: CellId, keyId: String): Task[CellHandoffKey] =
+  /** A handoff key as central stores it: a fresh EC pair, the private half encrypted at rest under `client-secrets-secret`. It signs from
+    * `signFrom`: the epoch, which is the instant of a test's clock, unless a case is about the time. */
+  def storedHandoffKey(security: SecurityService, cell: CellId, keyId: String, signFrom: Instant = Instant.EPOCH): Task[CellHandoffKey] =
     for
       pair <- security.generateEcKeyPair
       encrypted <- security.encryptAes256(pair.privateKey.getEncoded, SecretKeySpec(config.clientSecretsSecret, "AES"))
@@ -105,6 +107,7 @@ object TestCentralConfig:
       keyId = keyId,
       publicKey = pair.copy(keyId = keyId).toPublicJwk,
       privateKey = Secret(encrypted),
+      signFrom = signFrom,
       createdAt = Instant.parse("2026-12-02T10:00:00Z"),
     )
 

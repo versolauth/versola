@@ -103,6 +103,32 @@ object CellHandoffSpec extends UnitSpecBase:
       override def refresh = ZIO.unit
       override def refreshAfterMiss = refreshed.update(_ + 1) *> known.set(listed) *> own.set(lateOwn)
 
+  private val kz1Old = generate("2026-12-10_10-00-01-0000b1")
+  private val kz1New = generate("2026-12-10_10-15-01-0000b2")
+
+  /** What central answers one cell with while kz-1's key is replaced: `published` are kz-1's public keys, `signing` the one it names as kz-1's
+    * own at the moment of the read (only to kz-1). `reads` counts the reads of this cell. */
+  private def centralFor(cell: String, published: Ref[List[EcKeyPair]], signing: Ref[EcKeyPair], reads: Ref[Int]): CellSyncClient =
+    new CellSyncClient:
+      override def getAll =
+        for
+          keys <- published.get
+          own <- signing.get
+          _ <- reads.update(_ + 1)
+        yield CellSyncClient.Cells(
+          cells = Vector(
+            CellInfo("kz-1", "open", 100, "kz", Nil, keys.map(_.toPublicJwk)),
+            CellInfo("kz-2", "open", 100, "kz", Nil, List(listed("kz-2").toPublicJwk)),
+          ),
+          handoffKey = Option.when(cell == "kz-1")(CellSyncClient.OwnHandoffKey(own.keyId, own.privateKey)),
+        )
+
+  /** The `kid` in the header of the seal in a cookie value (`v1.<cell>.<jws>`). */
+  private def kidOf(ticket: String): Option[String] =
+    RoutingKey.strip(ticket).split('.').headOption
+      .flatMap(header => new String(Base64.urlDecode(header), StandardCharsets.UTF_8).fromJson[Json.Obj].toOption)
+      .flatMap(_.get("kid")).flatMap(_.asString)
+
   /** The cell `cell`, under its own key; one that is none for `None`. `pair` puts another key in its place; `registry` replaces the
     * registry (which has this cell's key by default). */
   private def at(
@@ -588,6 +614,94 @@ object CellHandoffSpec extends UnitSpecBase:
           plain <- at(None)
           result <- plain.seal(record, Left(email), home).either
         yield assertTrue(result.isLeft, !result.left.exists(_.isInstanceOf[CellHandoff.NoKey]))
+      },
+    ),
+    // The key of a cell is replaced with an overlap (versolauth/versola#557): the new key is published before it signs and the old one after
+    // it stopped, and the cell's instances and its verifiers read the cells at their own times.
+    suite("a cell's key is replaced")(
+      test(
+        "the seals of both keys verify through the overlap, whichever instance signs and whenever a verifier read the cells, and the old key's end is the end of its seals",
+      ) {
+        ZIO.scoped:
+          for
+            published <- Ref.make(List(kz1Old))
+            signing <- Ref.make(kz1Old)
+            readsA <- Ref.make(0)
+            readsB <- Ref.make(0)
+            readsHome <- Ref.make(0)
+            readsLate <- Ref.make(0)
+            // two instances of kz-1, the home cell, and an instance of the home cell that has not read anything since the old key alone was published
+            registryA <-
+              CellRegistry.make(isCell = true, source = centralFor("kz-1", published, signing, readsA), config = TestEnvConfig.cellCoreConfig)
+            registryB <-
+              CellRegistry.make(isCell = true, source = centralFor("kz-1", published, signing, readsB), config = TestEnvConfig.cellCoreConfig)
+            registryHome <-
+              CellRegistry.make(isCell = true, source = centralFor("kz-2", published, signing, readsHome), config = TestEnvConfig.cellCoreConfig)
+            registryLate <-
+              CellRegistry.make(isCell = true, source = centralFor("kz-2", published, signing, readsLate), config = TestEnvConfig.cellCoreConfig)
+            instanceA <- at(Some("kz-1"), registry = Some(registryA))
+            instanceB <- at(Some("kz-1"), registry = Some(registryB))
+            opener <- at(Some("kz-2"), registry = Some(registryHome))
+            late <- at(Some("kz-2"), registry = Some(registryLate))
+            // the old key alone
+            first <- instanceA.seal(record, Left(email), home)
+            _ <- opener.open(first)
+            // the new key is published: a verifier that read it opens what is still signed with the old key
+            _ <- published.set(List(kz1Old, kz1New))
+            _ <- registryHome.refresh
+            beforeSwitch <- instanceA.seal(record, Left(email), home)
+            _ <- opener.open(beforeSwitch)
+            // the switch: instance A reads the cells and signs with the new key, instance B has not yet, and still signs with the old one
+            _ <- signing.set(kz1New)
+            _ <- registryA.refresh
+            fromA <- instanceA.seal(record, Left(email), home)
+            fromB <- instanceB.seal(record, Left(email), home)
+            openedA <- opener.open(fromA).either
+            openedB <- opener.open(fromB).either
+            // the verifier that knows only the old key reads the cells once, because of the key id it has not seen, and then opens it
+            _ <- TestClock.adjust(10.seconds)
+            readsBefore <- readsLate.get
+            openedLate <- late.open(fromA).either
+            readsAfter <- readsLate.get
+            // the old key is retired: its seals are refused, the new key's are not
+            _ <- published.set(List(kz1New))
+            _ <- registryHome.refresh
+            _ <- registryB.refresh
+            newFromB <- instanceB.seal(record, Left(email), home)
+            afterRetire <- opener.open(newFromB).either
+            oldAfterRetire <- opener.open(fromB).either
+          yield assertTrue(
+            kidOf(first).contains(kz1Old.keyId),
+            kidOf(beforeSwitch).contains(kz1Old.keyId),
+            kidOf(fromA).contains(kz1New.keyId),
+            kidOf(fromB).contains(kz1Old.keyId),
+            openedA.isRight,
+            openedB.isRight,
+            openedLate.isRight,
+            readsAfter == readsBefore + 1,
+            kidOf(newFromB).contains(kz1New.keyId),
+            afterRetire.isRight,
+            oldAfterRetire == Left(CellHandoff.Refused.Forged),
+          )
+      },
+      test("a cell signs with the key central names at its next read, and with the old one until then") {
+        ZIO.scoped:
+          for
+            published <- Ref.make(List(kz1Old, kz1New))
+            signing <- Ref.make(kz1Old)
+            reads <- Ref.make(0)
+            registry <-
+              CellRegistry.make(isCell = true, source = centralFor("kz-1", published, signing, reads), config = TestEnvConfig.cellCoreConfig)
+            before <- registry.ownHandoffKey
+            _ <- signing.set(kz1New)
+            stillOld <- registry.ownHandoffKey
+            _ <- registry.refresh
+            after <- registry.ownHandoffKey
+          yield assertTrue(
+            before.map(_.keyId).contains(kz1Old.keyId),
+            stillOld.map(_.keyId).contains(kz1Old.keyId),
+            after.map(_.keyId).contains(kz1New.keyId),
+          )
       },
     ),
     // The size of the cookie value, so that growth is seen. Measured with a realistic clock and key ids (26 characters, as central makes them).

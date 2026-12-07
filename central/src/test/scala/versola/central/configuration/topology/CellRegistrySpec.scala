@@ -38,6 +38,7 @@ object CellRegistrySpec extends UnitSpecBase:
         keyId = s"key-of-${cell.id}",
         publicKey = Json.Obj("kid" -> Json.Str(s"key-of-${cell.id}")),
         privateKey = Secret("sealed".getBytes),
+        signFrom = Instant.parse("2026-12-02T10:00:00Z"),
         createdAt = Instant.parse("2026-12-02T10:00:00Z"),
       )
       val repository = stub[TopologyRepository]
@@ -61,7 +62,7 @@ object CellRegistrySpec extends UnitSpecBase:
         yield assertTrue(
           before.keySet == Set(kz1.id),
           after.keySet == Set(kz1.id, kz2.id),
-          after(kz2.id).keyId == "key-of-kz-2",
+          after(kz2.id).map(_.keyId) == Vector("key-of-kz-2"),
           // reading the registry does not read the repository again
           repository.getCells.calls.size == reads._1,
           repository.getHandoffKeys.calls.size == reads._2,

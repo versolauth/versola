@@ -3,7 +3,7 @@ package versola.central
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.{EdgeId, EdgeSigningKey}
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.topology.CellId
+import versola.central.configuration.topology.{CellId, HandoffKeySettings}
 import versola.central.users.UserMoveSettings
 import versola.util.Secret
 import zio.http.URL
@@ -56,6 +56,9 @@ case class CentralConfig(
     /** How the moves of users between cells are driven (`user-moves { parallel, batch-size, poll-interval, max-attempts, retry-after,
       * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch, cell-status-ttl }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
     userMoves: UserMoveSettings = UserMoveSettings(),
+    /** How the handoff keys of the cells are rotated (`handoff-keys { rotate-every, publish-for, keep-for, check-every }`); absent, or any key
+      * absent, is the default of [[HandoffKeySettings]]. A value outside its limits is refused at start ([[CentralConfig.validated]]). */
+    handoffKeys: HandoffKeySettings = HandoffKeySettings(),
 ):
   /** `client-certificates` only where it names a CA. A config with no such block still decodes to
     * `Some(defaults)` -- every field has a default, so an absent block parses -- and must read as
@@ -80,6 +83,7 @@ object CentralConfig:
           .map((key, index) => EdgeSigningKey.validate(key, s"auth.public-keys[$index]"))
           .collectFirst { case Left(reason) => reason }
         val problem = invalid
+          .orElse(HandoffKeySettings.problem(config.handoffKeys))
           .orElse(Option.when(kids.distinct.size != kids.size)("auth.public-keys names a kid twice"))
           .orElse(Option.when(prints.distinct.size != prints.size)("auth.public-keys names a key twice"))
         ZIO.foreachDiscard(problem)(reason => ZIO.fail(IllegalArgumentException(reason))).as(config)

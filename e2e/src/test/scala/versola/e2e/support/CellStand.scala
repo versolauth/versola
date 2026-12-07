@@ -90,7 +90,7 @@ object CellStand:
   val SecondCellId = "local-2"
 
   /** How many registration setups are made up front. */
-  val Setups = 32
+  val Setups = 34
 
   /** A client as a spec uses it at `/authorize` and `/token`. */
   final case class RegisteredClient(clientId: String, clientSecret: String, redirectUri: String)
