@@ -44,6 +44,10 @@ object MutualTlsCipherSuitesSpec extends ZIOSpec[E2EConfig & Client]:
   private val cbcSuite = "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"
   private val gcmSuite = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
 
+  /** How the JDK words the two failures that are told apart below; if a JDK changes the text, this is the one place to edit. */
+  private val handshakeFailureAlert = "Received fatal alert: handshake_failure"
+  private val protocolNotAvailable = "No appropriate protocol"
+
   /** What one handshake attempt with one suite came to. */
   private enum Probe:
     /** The server answered `handshake_failure`: it shares no suite with the client. */
@@ -119,8 +123,10 @@ object MutualTlsCipherSuitesSpec extends ZIOSpec[E2EConfig & Client]:
       context
 
   /** The TLS 1.2 suites this JVM supports: everything but the TLS 1.3 ones and the signalling pseudo-suites. */
-  private def clientSuites(trusted: String): Task[List[String]] =
-    sslContext(trusted, AtomicBoolean(false)).map: context =>
+  private def clientSuites: Task[List[String]] =
+    ZIO.attempt:
+      val context = SSLContext.getInstance("TLSv1.2")
+      context.init(null, null, null)
       context.getSocketFactory.getSupportedCipherSuites.toList
         .filter(_.startsWith("TLS_"))
         .filterNot(suite => suite.startsWith("TLS_AES_") || suite.startsWith("TLS_CHACHA20_") || suite.contains("SCSV"))
@@ -153,9 +159,9 @@ object MutualTlsCipherSuitesSpec extends ZIOSpec[E2EConfig & Client]:
             .either.flatMap:
               case _ if certificateSeen.get => ZIO.succeed(Probe.Agreed)
               case Right(_) => ZIO.succeed(Probe.Agreed)
-              case Left(error: SSLHandshakeException) if Option(error.getMessage).exists(_.contains("Received fatal alert: handshake_failure")) =>
+              case Left(error: SSLHandshakeException) if Option(error.getMessage).exists(_.contains(handshakeFailureAlert)) =>
                 ZIO.succeed(Probe.Refused)
-              case Left(error: SSLHandshakeException) if Option(error.getMessage).exists(_.contains("No appropriate protocol")) =>
+              case Left(error: SSLHandshakeException) if Option(error.getMessage).exists(_.contains(protocolNotAvailable)) =>
                 ZIO.succeed(Probe.NotOffered)
               case Left(error) => ZIO.fail(error)
       yield classified
@@ -193,13 +199,15 @@ object MutualTlsCipherSuitesSpec extends ZIOSpec[E2EConfig & Client]:
               s"${listener.label} ${target.host}:${target.port}, $gcmSuite: expected the suite to be taken (the server then asks for the client certificate), got $outcome",
             )
         },
-        // The static-RSA suites (TLS_RSA_*) are in Netty's default list and out of RFC 9325 §4.2; the JDK disables them by
-        // default from 24 on (CI runs 25, the images 27), so on an older JDK this test would name them.
+        // This pins more than the policy promises: `TlsCipherPolicy` removes AES-CBC and leaves the rest of Netty's default list,
+        // which today holds only the four suites of RFC 9325 §4.2 once the JDK has dropped the static-RSA ones (from 24 on; CI runs
+        // 25, the images 27). A Netty or JDK update that adds a suite (ChaCha20, DHE) fails this test without the policy having
+        // regressed: whoever updates them decides whether the suite is acceptable and then adds it to `recommended`, or removes it.
         test("every TLS 1.2 suite this JVM supports is refused or one of the four of RFC 9325 §4.2") {
           for
             config <- ZIO.service[E2EConfig]
             target <- resolve(config, listener)
-            suites <- clientSuites(target.trusted)
+            suites <- clientSuites
             outcomes <- ZIO.foreach(suites)(suite => probe(target, suite).map(suite -> _))
             agreed = outcomes.collect { case (suite, Probe.Agreed) => suite }
           yield assertTrue(outcomes.contains(cbcSuite -> Probe.Refused), agreed.contains(gcmSuite))
