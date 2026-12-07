@@ -200,8 +200,8 @@ object MutualTlsCipherSuitesSpec extends ZIOSpec[E2EConfig & Client]:
             )
         },
         // This pins more than the policy promises: `TlsCipherPolicy` removes AES-CBC and leaves the rest of Netty's default list,
-        // which today holds only the four suites of RFC 9325 §4.2 once the JDK has dropped the static-RSA ones (from 24 on; CI runs
-        // 25, the images 27). A Netty or JDK update that adds a suite (ChaCha20, DHE) fails this test without the policy having
+        // which today holds only the four suites of RFC 9325 §4.2 on the JDK the services run on (static-RSA suites are off by default
+        // from JDK 24 on; the images run 27, while the CI job runs everything after `scala-cli-setup` on JDK 17). A Netty or JDK update that adds a suite (ChaCha20, DHE) fails this test without the policy having
         // regressed: whoever updates them decides whether the suite is acceptable and then adds it to `recommended`, or removes it.
         test("every TLS 1.2 suite this JVM supports is refused or one of the four of RFC 9325 §4.2") {
           for
