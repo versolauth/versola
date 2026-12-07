@@ -176,7 +176,9 @@ object StaleConnectionSpec extends ZIOSpecDefault:
             first <- get(client, server.port)
             _ <- ZIO.sleep(2.seconds)
             second <- get(client, server.port)
-          yield assertTrue(first == Right("ok"), second == Right("ok"), server.connections.get == 2)
+          // At least a second connection: how many the client opens while it finds the first one closed depends on how soon the
+          // FIN reaches it (it was 3 on a loaded Linux runner), which is not what the test is about -- that the request succeeds.
+          yield assertTrue(first == Right("ok"), second == Right("ok"), server.connections.get >= 2)
       },
       test("closed by the client's own idle timeout: the next request opens a new connection and succeeds") {
         ZIO.scoped:
