@@ -3,11 +3,12 @@ import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
 import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region } from '../types';
-import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
+import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, rotateCellHandoffKey, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { auditHistoryWarning, auditRefusalText, auditUsersText, holdsAuditHistory } from '../utils/cell-audit';
 import { formatDateTime, localZone } from '../utils/date-format';
 import { copyToClipboard } from '../utils/helpers';
+import { NO_HANDOFF_KEY_TEXT, handoffKeyText, replaceKeyDialog } from '../utils/handoff-key';
 import { EMPTY_RECORD_ROUTE, dispatchRecordRoute, type RecordRoute } from '../utils/record-route';
 import { confirmDiscardDraft } from '../utils/draft-guard';
 import { statusIcon } from './status-icon';
@@ -119,6 +120,10 @@ export class VersolaCellsList extends LitElement {
   @state() private deleteAudit = false;
   @state() private deleteError = '';
   @state() private isDeleting = false;
+  /** The cell whose handoff key is being replaced: the button is disabled and a second click sends nothing until the answer. */
+  @state() private replacingKeyOf: string | null = null;
+  /** What the last replacement of a handoff key came to, shown in the card of that cell. */
+  @state() private keyFeedback: { cellId: string; kind: 'ok' | 'error'; text: string } | null = null;
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   @query('versola-data-table') private table?: VersolaDataTable<CellStatus>;
   private draftKey = '';
@@ -232,6 +237,11 @@ export class VersolaCellsList extends LitElement {
         justify-content: flex-end;
         gap: var(--spacing-sm);
         margin-top: var(--spacing-lg);
+      }
+
+      .key-id {
+        overflow-wrap: anywhere;
+        word-break: break-all;
       }
 
       .progress-actions {
@@ -686,6 +696,35 @@ export class VersolaCellsList extends LitElement {
     } catch { /* the next poll reads it again */ }
   }
 
+  /** Replaces the handoff key of the cell at once, after a confirmation that says what it costs. */
+  private async handleReplaceKey(cell: CellStatus) {
+    if (this.replacingKeyOf) return;
+    const dialog = replaceKeyDialog(!!cell.handoffKey);
+    const confirmed = await confirmDestructiveAction({
+      title: dialog.title,
+      messagePrefix: dialog.messagePrefix,
+      messageSubject: cell.id,
+      messageSuffix: dialog.messageSuffix,
+      confirmLabel: dialog.confirmLabel,
+    });
+    if (!confirmed || this.replacingKeyOf) return;
+    this.replacingKeyOf = cell.id;
+    this.keyFeedback = null;
+    try {
+      const keyId = await rotateCellHandoffKey(cell.id);
+      this.cells = this.cells.map(candidate => candidate.id === cell.id ? { ...candidate, handoffKey: { keyId, since: new Date().toISOString() } } : candidate);
+      this.keyFeedback = { cellId: cell.id, kind: 'ok', text: `The handoff key of ${cell.id} was replaced. The new key signs from now.` };
+      // Read back what central says: the time it gives is the one the row shows.
+      try {
+        this.cells = (await fetchTopology()).cells;
+      } catch { /* the poll or the next read shows it */ }
+    } catch (error) {
+      this.keyFeedback = { cellId: cell.id, kind: 'error', text: error instanceof Error ? error.message : 'Failed to replace the handoff key' };
+    } finally {
+      this.replacingKeyOf = null;
+    }
+  }
+
   /** The cell is gone for good with its users: central deletes it although the directory still places users in it. */
   private async handleDeleteLostCell(cell: CellStatus) {
     const confirmed = await confirmDestructiveAction({
@@ -1035,6 +1074,25 @@ export class VersolaCellsList extends LitElement {
       </dialog>`;
   }
 
+  /** Which key the cell signs the sign-ins it hands to another cell with (facts only: the key is never shown) and the way to replace it at once. */
+  private renderHandoffKeyCard(cell: CellStatus) {
+    const text = handoffKeyText(cell.handoffKey, at => formatDateTime(at, localZone()));
+    const feedback = this.keyFeedback?.cellId === cell.id ? this.keyFeedback : null;
+    const replacing = this.replacingKeyOf === cell.id;
+    return html`
+      <versola-record-card heading="Sign-in handoff" subheading="The key this cell signs a sign-in with when it hands the person to another cell. Central makes it and replaces it by itself." .body=${html`
+        ${feedback?.kind === 'ok' ? html`<div class="banner ok" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('check')}${feedback.text}</div></div></div>` : ''}
+        ${feedback?.kind === 'error' ? html`<div class="banner warn" role="alert"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${feedback.text}</div></div></div>` : ''}
+        ${this.row('Sign-in handoff key', text && cell.handoffKey
+          ? html`${text.since}${text.next ? html`<div class="hint">${text.next}</div>` : ''}<div class="hint">Key ID <span class="mono key-id">${cell.handoffKey.keyId}</span></div>`
+          : html`<span class="muted">${NO_HANDOFF_KEY_TEXT}</span>`)}
+        ${this.canManage ? html`<versola-record-row .value=${html`<div class="progress-actions">
+          <button type="button" class="btn btn-secondary btn-sm" aria-label=${`${cell.handoffKey ? 'Replace' : 'Create'} key for cell ${cell.id}`} ?disabled=${replacing} aria-busy=${replacing ? 'true' : 'false'}
+            @click=${() => this.handleReplaceKey(cell)}>${replacing ? 'Replacing…' : cell.handoffKey ? 'Replace key' : 'Create key'}</button></div>
+          <div class="hint">${cell.handoffKey ? 'For a key that may have leaked. The previous key stops being accepted at once.' : 'Gives the cell its first key.'}</div>`}></versola-record-row>` : ''}
+      `}></versola-record-card>`;
+  }
+
   private renderGroups(cell: CellStatus) {
     const state = STATES.find(option => option.id === cell.state)!;
     return html`
@@ -1056,6 +1114,8 @@ export class VersolaCellsList extends LitElement {
           ? html`<div class="tag-list">${cell.trustedCertificates.map((_, index) => html`<span class="tag">Certificate ${index + 1}</span>`)}</div>`
           : html`<span class="muted">None: the endpoints are not pinned</span>`)}
       `} @edit=${() => dispatchRecordRoute(this, { edit: 'addresses', create: false })}></versola-record-card>
+
+      ${this.renderHandoffKeyCard(cell)}
 
       <versola-record-card heading="Public keys" subheading="The keys the cell's auth signs its calls to central with." ?editable=${this.canManage} .body=${html`
         ${cell.publicKeys.length ? cell.publicKeys.map((key, index) => this.row(index === 0 ? 'Key 1 (encrypted to)' : `Key ${index + 1}`,

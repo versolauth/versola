@@ -81,10 +81,14 @@ object TopologyController extends AuditedController:
         _ <- authorizeBasic(request)
         topology <- ZIO.serviceWithZIO[TopologyService](_.get)
         statuses <- ZIO.serviceWithZIO[TopologyService](_.cellStatuses)
+        keys <- ZIO.serviceWithZIO[CellRegistry](_.handoffKeys)
+        now <- Clock.instant
         response = TopologyResponse(
           partitions = topology.partitions,
           regions = topology.regions,
-          cells = topology.cells.map(cell => CellResponse.of(cell, statuses.get(cell.id))),
+          cells = topology.cells.map(cell =>
+            CellResponse.of(cell = cell, status = statuses.get(cell.id), handoffKey = HandoffKeyStatus.of(keys.getOrElse(cell.id, Vector.empty), now)),
+          ),
           retiredCells = topology.retired,
         )
       yield Response.json(response.toJson)
@@ -273,6 +277,7 @@ case class TopologyResponse(
   * @param drainBlockedSettings the names of the settings the draining cell differs in from the open cells, with `settings_differ`
   * @param settingsDiffer the names of the settings in which the cell differs from another cell of its partition that answered; empty
   *   when it agrees with them
+  * @param handoffKey which key the cell signs a hand-over with, from central's memory; absent for a cell that has none in force. Never the key
   */
 case class CellResponse(
     id: CellId,
@@ -293,7 +298,25 @@ case class CellResponse(
     settingsDiffer: List[String],
     retirement: Option[CellRetirementResponse],
     auditHistory: Option[CellAuditHistoryResponse],
+    handoffKey: Option[HandoffKeyStatus],
 ) derives Schema, JsonCodec
+
+/** What an operator needs to know of the handoff key of a cell, and nothing of the key: neither the public JWK nor the private half.
+  *
+  * @param keyId the id (the `kid`) of the key the cell signs with now
+  * @param since when it began to sign (`sign_from`)
+  * @param next when a replacement that is already published begins to sign; absent when none waits */
+case class HandoffKeyStatus(keyId: String, since: Instant, next: Option[Instant]) derives Schema, JsonCodec
+
+object HandoffKeyStatus:
+  /** From all the keys of one cell at `now`, by the rules of [[CellHandoffKey]]: the key in force, and the first key whose time has not come. */
+  def of(keys: Vector[CellHandoffKey], now: Instant): Option[HandoffKeyStatus] =
+    CellHandoffKey.signing(keys, now).map: signing =>
+      HandoffKeyStatus(
+        keyId = signing.keyId,
+        since = signing.signFrom,
+        next = keys.filter(_.signFrom.isAfter(now)).minByOption(_.signFrom).map(_.signFrom),
+      )
 
 /** What a cell still holds of the audit history of users that moved out of it: deleting the cell destroys it, so the console asks for a
   * confirmation first (`discardAudit=true` on the deletion).
@@ -304,7 +327,7 @@ case class CellResponse(
 case class CellAuditHistoryResponse(users: Long, more: Boolean, keptUntil: Instant) derives Schema, JsonCodec
 
 object CellResponse:
-  def of(cell: CellRecord, status: Option[CellStatus]): CellResponse =
+  def of(cell: CellRecord, status: Option[CellStatus], handoffKey: Option[HandoffKeyStatus]): CellResponse =
     CellResponse(
       id = cell.id,
       regionId = cell.regionId,
@@ -326,6 +349,7 @@ object CellResponse:
       auditHistory = status.flatMap(_.auditHistory).map(history =>
         CellAuditHistoryResponse(users = history.users, more = history.more, keptUntil = history.keptUntil),
       ),
+      handoffKey = handoffKey,
     )
 
 case class RotateHandoffKeyRequest(cellId: CellId) derives Schema, JsonCodec

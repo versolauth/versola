@@ -463,9 +463,9 @@ const cellsState: MockState = {
   partitions: [{ id: 'kz' }],
   regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
   cells: [
-    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240 },
-    { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, tokens: 12, sessions: 7, tokensUntil: '2026-12-01T10:00:00Z' },
-    { id: 'kz-3', regionId: 'astana', internalUrl: 'http://auth-kz-3.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-3-2026')], users: 9120 },
+    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240, handoffKey: { keyId: '4f9c1e07a3b25d86c0e1f7a9d2b43856', since: '2026-11-20T10:00:00Z', next: '2026-12-20T09:45:00Z' } },
+    { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, handoffKey: { keyId: '9a2d7b41c6e083f5a1d94c2e7b60f318', since: '2026-11-12T08:30:00Z' }, tokens: 12, sessions: 7, tokensUntil: '2026-12-01T10:00:00Z' },
+    { id: 'kz-3', regionId: 'astana', internalUrl: 'http://auth-kz-3.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-3-2026')], users: 9120, handoffKey: { keyId: 'c7e5a09d3f1b4268e0a7d513c9f2b684', since: '2026-11-25T14:10:00Z' } },
   ],
   moves: [
     { userId: '0193c2e4-7b1a-7c3e-9f00-5a1d2b3c4d5e', from: 'kz-2', to: 'kz-1', phase: 'leaving', reason: 'drain', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:00:05Z', attempts: 0 },
@@ -985,6 +985,19 @@ const consoleShots: DocsShot[] = [
       const dialog = page.getByRole('dialog', { name: 'Delete cell kz-3' });
       await expect(dialog.getByRole('note')).toContainText('The cell holds the audit history of users that moved out of it');
       await expect(dialog.getByRole('button', { name: 'Delete and hand over' })).toBeDisabled();
+    },
+  },
+  {
+    name: 'console/cell-replace-key', kind: 'frame', path: '/?view=cells&tenant=default', state: cellsState,
+    before: async page => {
+      await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+      const card = sidePanel(page, 'kz-1').getByRole('region', { name: 'Sign-in handoff' });
+      await expect(card).toContainText('In use since Nov 20, 2026');
+      await expect(card).toContainText('Replaced automatically at Dec 20, 2026');
+      await card.getByRole('button', { name: 'Replace key for cell kz-1' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Replace handoff key' });
+      await expect(dialog).toContainText('the previous one stops being accepted at once');
+      await expect(dialog.getByRole('button', { name: 'Replace key' })).toBeVisible();
     },
   },
   {

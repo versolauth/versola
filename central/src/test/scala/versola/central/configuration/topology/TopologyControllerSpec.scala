@@ -161,6 +161,14 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(response.status == expectedStatus) && result
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
+  /** Whether any object in the JSON, at any depth, has a member with one of these names. */
+  private def hasMemberNamed(body: String, names: Set[String]): Boolean =
+    def walk(json: Json): Boolean = json match
+      case Json.Obj(fields) => fields.exists((name, value) => names.contains(name) || walk(value))
+      case Json.Arr(elements) => elements.exists(walk)
+      case _ => false
+    walk(body.fromJson[Json].toOption.get)
+
   private def json(method: Method, url: URL, body: String) =
     Request(method = method, url = url, body = Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.json))
 
@@ -189,10 +197,54 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (response, _) =>
         for body <- response.body.asString
         yield assertTrue(
-          body.fromJson[TopologyResponse] == Right(TopologyResponse(Vector(kz), Vector(almaty), Vector(CellResponse.of(cell, None)), Vector.empty)),
-          // the admin view shows nothing of the handoff keys
-          !body.toLowerCase.contains("handoff"),
+          body.fromJson[TopologyResponse] == Right(TopologyResponse(
+            Vector(kz),
+            Vector(almaty),
+            Vector(CellResponse.of(cell = cell, status = None, handoffKey = None)),
+            Vector.empty,
+          )),
+          // a cell with no key says nothing of one
+          !body.contains("handoffKey"),
         ),
+    ),
+    testCase(
+      description = "a cell says which key it signs with and since when, and when a published replacement starts to sign, and nothing of the key",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), pendingKeys),
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell, kz2Cell), Map.empty, Vector.empty)) *>
+          stubs.topology.cellStatuses.succeedsWith(Map.empty),
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val cells = body.fromJson[Json.Obj].toOption.get.fields.collectFirst { case ("cells", Json.Arr(cells)) =>
+            cells.collect { case obj: Json.Obj => obj }
+          }.get
+          def handoffKey(index: Int) = cells(index).get("handoffKey").collect { case obj: Json.Obj => obj }.get
+          assertTrue(
+            handoffKey(0) == Json.Obj(
+              "keyId" -> Json.Str("handoff-kz-1"),
+              "since" -> Json.Str("1970-01-01T00:00:00Z"),
+              "next" -> Json.Str("1970-01-01T00:15:00Z"),
+            ),
+            handoffKey(1) == Json.Obj("keyId" -> Json.Str("handoff-kz-2"), "since" -> Json.Str("1970-01-01T00:00:00Z")),
+            // nothing of any handoff key but its id and times: not the JWK members, not the private half, not the id of a key that is not in force
+            !hasMemberNamed(body, Set("x", "y", "d", "privateKey", "publicKey", "publicJwk", "jwk")),
+            !body.contains(kz1HandoffKey.publicKey.get("x").flatMap(_.asString).get),
+            !body.contains(kz1HandoffKey.publicKey.get("y").flatMap(_.asString).get),
+            !body.contains(Base64.urlEncode(kz1HandoffKey.privateKey)),
+          ),
+    ),
+    testCase(
+      description = "a published key whose time has not come is not the key a cell signs with: a cell with only that has none in force",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      registry = TestCentralConfig.registryWith(Vector(cell), Map(cell.id -> Vector(kz1NextKey))),
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(Topology(Vector(kz), Vector(almaty), Vector(cell), Map.empty, Vector.empty)) *>
+          stubs.topology.cellStatuses.succeedsWith(Map.empty),
+      verify = (response, _) => response.body.asString.map(body => assertTrue(!body.contains("handoffKey"), !body.contains("handoff-kz-1-next"))),
     ),
     testCase(
       description = "each cell carries its users, its unfinished moves, and what it reports of its refresh tokens",

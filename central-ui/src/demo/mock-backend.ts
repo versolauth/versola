@@ -58,6 +58,8 @@ type CellDto = {
   drainBlockedSettings?: string[];
   /** The names of the settings the cell differs in from another cell of its partition; it is not opened, and no user is moved to or from it, while there are any. */
   settingsDiffer?: string[];
+  /** The key the cell signs a hand-over with, as the topology says it (never the key). */
+  handoffKey?: { keyId: string; since: string; next?: string } | null;
   /** The cell does not say what it is configured with: it is not opened, and no user is moved to or from it. */
   silent?: boolean;
   /** The audit history of users that moved out of the cell, which only it holds: deleting it needs `discardAudit=true` (`409 cell_holds_audit` without). */
@@ -1791,6 +1793,20 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 204, body: '' });
         return;
       }
+    }
+
+    // The key of a cell replaced at once: the new one signs from now, every earlier one (a waiting replacement too) is gone.
+    if (pathname === '/configuration/cells/handoff-key/rotate' && method === 'POST') {
+      const cell = state.cells.find(candidate => candidate.id === (body as { cellId?: string }).cellId);
+      if (!cell) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: `cell '${(body as { cellId?: string }).cellId}' does not exist` });
+        return;
+      }
+      const generation = Number(/-(\d+)$/.exec(cell.handoffKey?.keyId ?? '')?.[1] ?? 0) + 1;
+      const keyId = `${cell.id}-handoff-${generation}`;
+      cell.handoffKey = { keyId, since: new Date().toISOString() };
+      await route.fulfill(json({ keyId }));
+      return;
     }
 
     if (pathname === '/configuration/cells/retirements' && method === 'DELETE') {

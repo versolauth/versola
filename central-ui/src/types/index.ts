@@ -529,6 +529,18 @@ export interface CellStatus extends Cell {
   /** What the cell still holds of the audit history of users that moved out of it: deleting the cell destroys it, so the console asks
    *  first. Absent or null when no user left the cell inside the audit retention. */
   auditHistory?: CellAuditHistory | null;
+  /** The key the cell signs the sign-ins it hands to another cell with, as central says it: its id, since when, and when a replacement
+   *  that is already published takes over. Never the key. Absent for a cell with no key. */
+  handoffKey?: CellHandoffKey | null;
+}
+
+/** The facts about a cell's handoff key (`handoffKey` of `GET /configuration/topology`). */
+export interface CellHandoffKey {
+  keyId: string;
+  /** When the cell began to sign with it (ISO instant). */
+  since: string;
+  /** When a published replacement begins to sign; absent when none waits. */
+  next?: string;
 }
 
 /** The audit log does not travel with a user: after a move it stays in the cell the user left, until the retention ends. */

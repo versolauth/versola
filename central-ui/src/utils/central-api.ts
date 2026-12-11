@@ -1531,7 +1531,7 @@ export async function fetchTopology(): Promise<Topology> {
   return {
     partitions: sortById(response.partitions),
     regions: sortById(response.regions),
-    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null }))),
+    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null, handoffKey: cell.handoffKey ?? null }))),
     retiredCells: response.retiredCells ?? [],
   };
 }
@@ -1589,6 +1589,13 @@ export async function deleteCell(
   // `204` has no body; `202` has the retirement's.
   const answer = await request<{ retirementId: string; heir: string } | undefined>('/configuration/cells', { method: 'DELETE', query });
   return answer?.retirementId ? answer : null;
+}
+
+/** Replaces the handoff key of a cell at once (`edges:manage`): the new key signs from now and the previous one is no longer accepted.
+ *  Answers the id of the new key, never the key. */
+export async function rotateCellHandoffKey(cellId: string): Promise<string> {
+  const answer = await request<{ keyId: string }>('/configuration/cells/handoff-key/rotate', { method: 'POST', body: { cellId } });
+  return answer.keyId;
 }
 
 /** Cancels a retirement; the heir keeps what was copied, which expires. */

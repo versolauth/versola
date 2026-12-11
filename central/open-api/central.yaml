@@ -23,7 +23,7 @@ info:
       like every other secret of these answers. The `auth` central is configured with, when no
       registered cell holds its key, gets no `handoffKey`, and no caller gets the private key of another cell. Central generates the first pair when
       the cell is created, replaces it on a schedule (`handoff-keys` of central's configuration) or on request
-      (`POST /configuration/cells/handoff-key/rotate`), and removes the keys with the cell; the topology routes never show them),
+      (`POST /configuration/cells/handoff-key/rotate`), and removes the keys with the cell; `GET /configuration/topology` says which key a cell signs with and since when, and no admin route shows a key),
       `/configuration/*/registry`, `/configuration/jwks/signing-keys/sync`
       and `POST /users/registrations`, `POST /users/lookup`, `POST /users/home`, `POST /users/sessions/superseded`, `GET /antifraud/policy/sync`
       and `GET /antifraud/policy/lists/sync` (with `since`, the version of the caller's copy, it answers the changes after that version, or the whole list when
@@ -8485,6 +8485,8 @@ components:
               $ref: '#/components/schemas/CellRetirement'
             auditHistory:
               $ref: '#/components/schemas/CellAuditHistory'
+            handoffKey:
+              $ref: '#/components/schemas/CellHandoffKeyStatus'
             drainBlocked:
               type: string
               enum: [no_open_cell, settings_differ, cell_unavailable]
@@ -8507,6 +8509,26 @@ components:
                 partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
                 compared.
           required: [users, moving, drainBlockedSettings, settingsDiffer]
+    CellHandoffKeyStatus:
+      type: object
+      description: >-
+        Which key a cell signs the sign-ins it hands over to another cell with, as central holds it in memory. Facts only: neither the public
+        JWK nor the private half is ever in the answer. Absent for a cell with no key in force. Central replaces the key every `handoff-keys.rotate-every`
+        and at once on request (`POST /configuration/cells/handoff-key/rotate`).
+      properties:
+        keyId:
+          type: string
+          description: The id (the `kid`) of the key the cell signs with now.
+        since:
+          type: string
+          format: date-time
+          description: When the cell began to sign with it (`sign_from`).
+        next:
+          type: string
+          format: date-time
+          description: >-
+            When a replacement that is already published begins to sign. Absent when none waits.
+      required: [keyId, since]
     CellAuditHistory:
       type: object
       description: >-
