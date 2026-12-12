@@ -8,7 +8,8 @@ import versola.util.postgres.{NotificationEvent, PostgresNotificationListener, P
 import zio.*
 import zio.test.*
 
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySpec:
 
@@ -31,15 +32,27 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
     List(
       test("two instances that both found a cell due add one key between them: the one that waited for the lock asks again, and finds the other's") {
         for
+          xa <- ZIO.service[TransactorZIO]
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first", created))
-          // the keys the cell has are read, and the answer given, while the lock is held: the other attempt is at the lock by then
+          // The attempt that gets the lock reads the keys and gives its answer to `due` while it holds it, and does not return from it until the other attempt is
+          // waiting for that lock (the database says so), so the other cannot have read the keys before this one's key is there. The wait is bounded, and so
+          // is the lock timeout of the other attempt: nothing here hangs.
+          first = AtomicBoolean(true)
+          otherIsWaiting = CountDownLatch(1)
           due = (keys: Vector[CellHandoffKey]) =>
-            Thread.sleep(300)
+            if first.getAndSet(false) then otherIsWaiting.await(10, TimeUnit.SECONDS)
             keys.size == 1
+          waiting = xa.connect:
+            sql"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT id FROM cells WHERE id = % FOR UPDATE'"
+              .query[Int].run().head
+          release = waiting.repeat(Schedule.recurUntil[Int](_ > 0) && Schedule.spaced(20.millis)).timeout(10.seconds) *>
+            ZIO.succeed(otherIsWaiting.countDown())
+          releaser <- release.fork
           results <- env.repository.addHandoffKey(handoffKey(cell.id, "key-a", created.plusSeconds(900)), due)
             .zipPar(env.repository.addHandoffKey(handoffKey(cell.id, "key-b", created.plusSeconds(901)), due))
+          _ <- releaser.join
           keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(
           Set(results._1, results._2) == Set(true, false),
@@ -54,15 +67,18 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first", created))
           holding = CountDownLatch(1)
-          // another transaction holds the cell's row for longer than the lock timeout
+          released = CountDownLatch(1)
+          // another transaction holds the cell's row until the attempt below has given up, which is after the lock timeout (the wait for the release is
+          // only a bound, so a failed test does not leave the lock held)
           holder <- xa.transact {
             sql"SELECT id FROM cells WHERE id = ${cell.id.toString} FOR UPDATE".query[String].run()
             holding.countDown()
-            Thread.sleep(PostgresTopologyRepository.HandoffKeyLockTimeout.toMillis + 1500)
+            released.await(30, TimeUnit.SECONDS)
           }.fork
           _ <- ZIO.attemptBlocking(holding.await())
-          // gives up at the lock timeout, which is shorter than the time the lock is held for
+          // gives up at the lock timeout, with the lock still held
           refused <- env.repository.addHandoffKey(handoffKey(cell.id, "key-waiting", created.plusSeconds(900)), _ => true).either
+            .ensuring(ZIO.succeed(released.countDown()))
           _ <- holder.join
           keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(refused.isLeft, keys.map(_.keyId) == Vector("key-first"))

@@ -162,6 +162,59 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       case h if h.value.name == HandoffCookie && h.value.content.nonEmpty => h.value.content
     }
 
+  /** The device cookie a response sets, when it sets one. */
+  private def deviceCookieOf(response: Response): Option[String] =
+    response.headers.getAll(Header.SetCookie).collectFirst {
+      case h if h.value.name == "__Host-SSO_USER_AGENT_ID" && h.value.content.nonEmpty => h.value.content
+    }
+
+  /** Cell 2's diagnostics listener, which `CellStand` starts it on (as `CellOutageSpec` has it). */
+  private val SecondMetrics = "http://localhost:9052/metrics"
+
+  /** `auth_handoff_refused_total{reason}` of both cells of the stand, from their diagnostics endpoints: what was refused, by the reason it is
+    * counted under, whichever cell the seal was for. A line of the exposition is `name{labels} value timestamp`, so the value is the first
+    * number after the labels; a counter that was never incremented has no line and counts as 0. */
+  private def refusedHandoffs(front: CellStand.Cell, reason: String): ZIO[E2EConfig, Throwable, Double] =
+    def of(url: String): Task[Double] =
+      for
+        response <- front.auth.probe(Method.GET, url)
+        body <- response.body.asString
+        _ <- ZIO.fail(RuntimeException(s"$url answered ${response.status}")).unless(response.status.isSuccess)
+      yield body.linesIterator
+        .filter(line => line.startsWith("auth_handoff_refused_total") && line.contains(s"""reason="$reason""""))
+        .flatMap(line => line.drop(line.lastIndexOf('}') + 1).trim.split(' ').headOption.flatMap(_.toDoubleOption))
+        .sum
+    for
+      config <- ZIO.service[E2EConfig]
+      first <- of(s"${config.authDiagnosticsUrl}/metrics")
+      second <- of(SecondMetrics)
+    yield first + second
+
+  /** The same once it has moved from `before`: the diagnostics endpoint serves a snapshot the service publishes on an interval, so a count is
+    * read a moment after the request it counts. Awaited with a bound; what comes back is the count then, for the caller to compare exactly. */
+  private def refusedHandoffsAfter(front: CellStand.Cell, reason: String, before: Double): ZIO[E2EConfig, Throwable, Double] =
+    refusedHandoffs(front, reason)
+      .repeat(Schedule.recurUntil[Double](_ > before) && Schedule.spaced(250.millis) && Schedule.recurs(60))
+      .map(_._1)
+
+  /** The answer is the page of a sign-in that cannot go on, with the status every such page has (the step is in the config the page carries), and the handoff
+    * cookie is dropped. `ofClient`: the seal was opened, so the client it names is known and the page offers the way back to it (the redirect
+    * to the client with `login_required`); otherwise it is the generic page, with nothing of a client. */
+  private def expiredPage(response: Response, ofClient: Boolean): Task[TestResult] =
+    response.body.asString.map: body =>
+      assertTrue(response.status == Status.Ok, body.contains("conversation-expired"))
+        .label(s"the expired page: ${response.status} ${body.take(60)}") &&
+        assertTrue(
+          body.contains("login_required") == ofClient,
+        ).label(s"with the way back to the client only where the client is known ($ofClient)") &&
+        assertTrue(handoffCookieExpired(response)).label("and the handoff cookie is dropped")
+
+  /** The refusal that has nothing to show: no page, no body. */
+  private def bareRefusal(response: Response): Task[TestResult] =
+    response.body.asString.map: body =>
+      assertTrue(response.status == Status.BadRequest, body.isEmpty).label(s"a bare refusal: ${response.status} '${body.take(40)}'") &&
+        assertTrue(handoffCookieExpired(response)).label("and the handoff cookie is dropped")
+
   /** The `Set-Cookie` lines of a response as the issuer wrote them. */
   private def setCookieLines(response: Response): List[String] =
     response.headers.toList.filter(_.headerName.equalsIgnoreCase("set-cookie")).map(_.renderedValue)
@@ -353,6 +406,65 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       request = Request.post(url, Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
       response <- client.batched(withCookies(request, cookie, handoff))
     yield SubmitResult(response)
+
+  /** What a browser sends besides its cookies, about as much as a desktop Chrome does: part of the header budget the cookies share. */
+  private val BrowserHeaders: List[(String, String)] = List(
+    "User-Agent" -> "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept" -> "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
+    "Accept-Language" -> "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7,kk;q=0.6",
+    "Accept-Encoding" -> "gzip, deflate, br, zstd",
+    "Origin" -> "https://auth.example.test",
+    "Referer" -> "https://auth.example.test/challenge?ui_locale=ru",
+    "sec-ch-ua" -> "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+    "sec-ch-ua-mobile" -> "?0",
+    "sec-ch-ua-platform" -> "\"macOS\"",
+    "Sec-Fetch-Site" -> "same-origin",
+    "Sec-Fetch-Mode" -> "navigate",
+    "Sec-Fetch-Dest" -> "document",
+    "Upgrade-Insecure-Requests" -> "1",
+  )
+
+  /** A POST of `form` at `location` through edge with the browser's own cookies as one `Cookie` header and the headers a browser adds to them. */
+  private def postedAsBrowser(
+      location: String,
+      form: Map[String, String],
+      cookies: List[(String, String)],
+  ): ZIO[E2EConfig & Client, Throwable, SubmitResult] =
+    for
+      config <- ZIO.service[E2EConfig]
+      client <- ZIO.service[Client]
+      url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}$location")).mapError(RuntimeException(_))
+      body = form.map((name, value) => s"${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}").mkString("&")
+      request = Request.post(url, Body.fromString(body))
+        .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
+        .addHeaders(zio.http.Headers(BrowserHeaders.map((name, value) => Header.Custom(name, value))))
+        .addHeader(Header.Custom("Cookie", cookies.map((name, value) => s"$name=$value").mkString("; ")))
+      response <- client.batched(request)
+    yield SubmitResult(response)
+
+  /** The sign-in of `user` typed at cell 1 with the largest `claims` request, in steps of 50 characters down from `from`, whose seal fits the cookie: the
+    * conversation cookie of cell 1, the card, the answer and the seal the answer set. A request too large to be sealed leaves the conversation where it
+    * is and sets no handoff cookie ([[CellHandoff.MaxLength]]). */
+  private def nearTheCap(
+      front: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      user: LoginUser,
+      from: Int,
+  ): Task[(String, ChallengeResult, SubmitResult, String)] =
+    for
+      authorize <- front.auth.authorize(
+        clientId = Some(client.clientId),
+        redirectUri = Some(client.redirectUri),
+        claims = Some(largeClaims(from)),
+      ).assertChallengeRedirect
+      cookie = authorize.conversationCookie.get
+      card <- front.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+      typed <- front.auth.submitLoginPassword(cookie, user.login, user.password, card.csrf)
+      found <- handoffCookieOf(typed.response) match
+        case Some(seal) => ZIO.succeed((cookie, card, typed, seal))
+        case None if from > 500 => nearTheCap(front, client, user, from - 50)
+        case None => ZIO.fail(RuntimeException(s"no request was handed over, down to 500 characters of claims: ${typed.response.status}"))
+    yield found
 
   /** The first page of a sign-in with the login client through edge: placed in cell 1, on the credential card. */
   private def placed(front: CellStand.Cell, client: CellStand.RegisteredClient): Task[(AuthorizeResult, String, ChallengeResult)] =
@@ -874,8 +986,15 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           redirectUri = Some(setup.redirectUri),
         ).success
         subAgain <- subject(tokens.accessToken)
-        // The seal made under the old key, kept from before: the key is gone from the cells' lists, so it is not taken.
+        // The seal made under the old key, kept from before: the key is gone from the cells' lists, so it is not taken. Cell 2 counts why it refused
+        // it: `forged` (a signature none of the keys it knows made), and not `expired`, which a seal that waited too long would be. The seal is a
+        // minute long and was made before the key was replaced, which is within the poll above and the sign-in after it.
+        forgedBefore <- refusedHandoffs(front, "forged")
+        expiredBefore <- refusedHandoffs(front, "expired")
         refused <- got(before.location, None, Some(oldSeal))
+        forgedAfter <- refusedHandoffsAfter(front, "forged", forgedBefore)
+        expiredAfter <- refusedHandoffs(front, "expired")
+        refusedBare <- bareRefusal(refused)
       yield assertTrue(rotated.status == Status.Ok).label(s"central replaces the key: ${rotated.status} ${rotated.body}") &&
         assertTrue(
           newKeyId.exists(_.nonEmpty),
@@ -888,7 +1007,9 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
           .label(s"cell 2 takes the seal made under the new key and the sign-in finishes there: $secondCookie $code") &&
         assertTrue(subAgain == sub).label("as the user cell 2 holds") &&
-        assertTrue(refused.status == Status.BadRequest).label(s"a seal made under the replaced key is refused: ${refused.status}")
+        refusedBare.label("a seal made under the replaced key is refused, and with no page: nothing is shown for a seal that is not a cell's") &&
+        assertTrue(forgedAfter == forgedBefore + 1, expiredAfter == expiredBefore)
+          .label(s"as forged, and not as expired: forged $forgedBefore to $forgedAfter, expired $expiredBefore to $expiredAfter")
     },
     test("a seal is taken once, a refresh after it goes back to the conversation, and the old shape in the URL is dead") {
       for
@@ -903,7 +1024,10 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         taken <- visited(typed.response, Some(firstCookie))
         secondCookie <- ZIO.fromOption(conversationCookieOf(taken)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${taken.status}"))
         // The same seal a second time, from a browser that holds nothing else: it was spent.
+        replayedBefore <- refusedHandoffs(front, "replayed")
         replayed <- got(typed.location, None, Some(seal))
+        replayedAfter <- refusedHandoffsAfter(front, "replayed", replayedBefore)
+        replayedPage <- expiredPage(replayed, ofClient = true)
         // A refresh of the page after the handoff was taken: the browser holds the conversation of cell 2 and no handoff cookie.
         refreshed <- got(typed.location, Some(secondCookie), None)
         refreshedRegistration <- got("/challenge/registration", Some(secondCookie), None)
@@ -915,13 +1039,17 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         registrationQueryOnly <- got(s"/challenge/registration?registration=$fresh", None, None)
         registrationQueryWithConversation <- got(s"/challenge/registration?registration=$fresh", Some(secondCookie), None)
       yield assertTrue(handoffCookieExpired(taken)).label("the home cell expires the handoff cookie on the answer that takes it") &&
-        assertTrue(replayed.status == Status.BadRequest).label(s"a seal presented twice is refused: ${replayed.status}") &&
-        assertTrue(handoffCookieExpired(replayed)).label("and the refusal expires the cookie too") &&
+        replayedPage.label(
+          "a seal presented twice is refused with the page of a sign-in that cannot go on, as the browser has no conversation to go back to",
+        ) &&
+        assertTrue(replayedAfter == replayedBefore + 1).label(s"and counted as replayed: $replayedBefore to $replayedAfter") &&
         assertTrue(refreshed.status == Status.SeeOther, refreshed.location == "/challenge")
           .label(s"a refresh of the handoff page lands on the conversation: ${refreshed.status} ${refreshed.location}") &&
         assertTrue(refreshedRegistration.status == Status.SeeOther, refreshedRegistration.location == "/challenge")
           .label(s"the same for the registration page: ${refreshedRegistration.status} ${refreshedRegistration.location}") &&
-        assertTrue(queryOnly.status == Status.BadRequest).label(s"a seal in the query with no cookie is not taken: ${queryOnly.status}") &&
+        assertTrue(
+          queryOnly.status == Status.BadRequest,
+        ).label(s"a seal in the query with no cookie is not taken, and is no sign-in to show a page for: ${queryOnly.status}") &&
         assertTrue(
           queryWithConversation.status == Status.SeeOther,
           queryWithConversation.location == "/challenge",
@@ -974,6 +1102,48 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(handoffCookieOf(refused.response).isEmpty, !refused.location.contains("/challenge/handoff"))
           .label(s"claims of 3000 characters are not handed over: ${refused.response.status} ${refused.location}") &&
         assertTrue(kept.csrf.nonEmpty).label("and the conversation of the first cell is still there to be used")
+    },
+    // The home cell is sent the handoff cookie (up to 3400 characters) with every other cookie the browser holds for the issuer, and edge and auth read a request
+    // header block of at most 8192 bytes (zio-http's default). A browser that holds a session in cell 1, its device cookie and an edge session is the worst the
+    // stand can make: if the seal near the cap is not taken, the sizes are in the label and no limit is raised for it.
+    test("a submission handed over with a seal near the cap, from a browser that holds its other cookies too, is taken through edge") {
+      for
+        s <- stand
+        front <- front
+        // A browser with a session in cell 1: its cookie, the device cookie that sign-in gave it, and an edge session made of a token of it.
+        first <- s.nextRegistration
+        (authorized, signedIn) <- submitCode(s.first, first, first.email.get)
+        session <- ZIO.fromOption(signedIn.sessionCookie).orElseFail(RuntimeException("cell 1 set no session cookie"))
+        firstCode <- signedIn.assertRedirect
+        held <- s.first.auth.token(
+          firstCode,
+          authorized.verifier,
+          clientId = Some(first.clientId),
+          clientSecret = Some(first.clientSecret),
+          redirectUri = Some(first.redirectUri),
+        ).success
+        device <- ZIO.fromOption(deviceCookieOf(signedIn.response)).orElseFail(RuntimeException("cell 1 set no device cookie"))
+        user <- loginUserOfSecond(s)
+        (firstCookie, card, typed, seal) <- nearTheCap(front, s.loginClient, user, from = 2400)
+        cookies = List(
+          "__Host-SSO_CONVERSATION" -> firstCookie,
+          HandoffCookie -> seal,
+          "__Host-SSO_SESSION" -> session,
+          "__Host-SSO_USER_AGENT_ID" -> device,
+          "EDGE_SESSION" -> s"e2e-cell-stand:${held.accessToken}",
+        )
+        sizes = cookies.map((name, value) => s"$name=${name.length + 1 + value.length}").mkString(", ")
+        headerBytes = cookies.map((name, value) => name.length + 1 + value.length).sum + 2 * (cookies.size - 1) +
+          BrowserHeaders.map((name, value) => name.length + 2 + value.length + 2).sum
+        form = Map("login" -> user.login, "password" -> user.password, "csrf" -> card.csrf)
+        finished <- postedAsBrowser(typed.location, form, cookies)
+        code <- finished.assertRedirect
+      yield assertTrue(sentTo(s.second, typed)).label(s"handed to cell 2: ${typed.response.status} ${typed.location}") &&
+        assertTrue(seal.length >= 3150, seal.length <= 3400).label(s"the seal is close to the cap: ${seal.length} of 3400 characters") &&
+        assertTrue(code.startsWith(s"v1.${s.second.id}."))
+          .label(
+            s"cell 2 took it and finished the sign-in, with about $headerBytes bytes of cookies and browser headers (cookie sizes: $sizes): ${finished.response.status}",
+          )
     },
     test("a handed-over sign-in lands on the first factor of the client's flow: a password, where the flow asks for one first") {
       for
@@ -1215,6 +1385,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         subAgain <- subject(tokens.accessToken)
         // The same request a second time: the seal was taken.
         again <- repeated(typed, form, Some(firstCookie))
+        againPage <- expiredPage(again.response, ofClient = true)
       yield assertTrue(firstCookie.startsWith(s"v1.${s.first.id}.")).label(s"the sign-in was placed in cell 1: $firstCookie") &&
         assertTrue(sentTo(s.second, typed)).label(s"cell 1 has the browser repeat the POST at cell 2: ${typed.response.status} ${typed.location}") &&
         bareLocation(typed.response, "/challenge/handoff") &&
@@ -1227,7 +1398,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           .label("neither the login nor the password is in the address") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), subAgain == user.sub)
           .label(s"cell 2 signed its user in, with the PKCE of the request placed in cell 1: $code") &&
-        assertTrue(again.response.status == Status.BadRequest).label(s"a seal is taken once: ${again.response.status}")
+        againPage.label("a seal is taken once: the second time is the page of a sign-in that cannot go on")
     },
     test("a submission handed over is refused without the cookie of the browser it was made in, and that does not spend it") {
       for
@@ -1249,11 +1420,16 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         // The browser it was made in is still served.
         finished <- repeated(typed, form, Some(firstCookie))
         code <- finished.assertRedirect
+        barePage <- expiredPage(bare.response, ofClient = true)
+        otherPage <- expiredPage(other.response, ofClient = true)
+        unsealedRefusal <- bareRefusal(unsealed.response)
+        nothingRefusal <- bareRefusal(nothing.response)
       yield assertTrue(sentTo(s.second, typed)).label(s"handed to cell 2: ${typed.response.status} ${typed.location}") &&
-        assertTrue(bare.response.status == Status.BadRequest).label(s"no cookie: ${bare.response.status}") &&
-        assertTrue(other.response.status == Status.BadRequest).label(s"another conversation's cookie: ${other.response.status}") &&
-        assertTrue(unsealed.response.status == Status.BadRequest).label(s"no handoff cookie: ${unsealed.response.status}") &&
-        assertTrue(nothing.response.status == Status.BadRequest).label(s"no cookie at all: ${nothing.response.status}") &&
+        // An honest browser that lost the first cell's cookie gets the page (the seal was opened, so its client is known); no seal at all is no sign-in.
+        barePage.label("no cookie") &&
+        otherPage.label("another conversation's cookie") &&
+        unsealedRefusal.label("no handoff cookie") &&
+        nothingRefusal.label("no cookie at all") &&
         assertTrue(followed.status == Status.SeeOther, followed.location == "/challenge")
           .label(s"a GET of it with the conversation cookie only goes back to the conversation: ${followed.status} ${followed.location}") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}.")).label("and the refusals did not spend the seal")
@@ -1309,6 +1485,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         subAgain <- subject(tokens.accessToken)
         // The assertion a second time, as somebody who captured the request would send it.
         again <- repeated(submitted, form, Some(firstCookie))
+        againPage <- expiredPage(again.response, ofClient = true)
       yield assertTrue(sentTo(
         s.second,
         submitted,
@@ -1316,7 +1493,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         bareLocation(submitted.response, "/challenge/handoff") &&
         handoffCookieIssued(submitted.response, s.second) &&
         assertTrue(code.startsWith(s"v1.${s.second.id}."), subAgain == user.sub).label(s"cell 2 signed its user in: $code") &&
-        assertTrue(again.response.status == Status.BadRequest).label(s"the assertion is not good twice: ${again.response.status}")
+        againPage.label("the assertion is not good twice: the second time is the page of a sign-in that cannot go on")
     },
     test("a sign-in handed to cell 2 ends the session the browser had in cell 1 once it has finished there, and not before") {
       for

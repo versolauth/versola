@@ -1357,6 +1357,24 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           assertTrue(!body.contains("\"client\":")) &&
           assertTrue(body.contains(""""localeNames":{"en":"English"}"""))
       },
+      test("renders the expired page of a sign-in nothing is known of: no client is looked up and no way back to one is offered") {
+        val env = Env()
+        val expiredForm = formRecord.copy(
+          id = "conversation-expired",
+          localizations = Map("en" -> Map("page_title" -> "Conversation expired", "title" -> "Expired")),
+        )
+        for
+          _ <- env.configuration.getTheme.succeedsWith(Some(theme))
+          _ <- env.configuration.getForm.succeedsWith(Some(expiredForm))
+          _ <- env.configuration.getLocales.succeedsWith(locales)
+          response <- env.service.renderExpiredUnknown(None)
+          body <- response.body.asString
+        yield assertTrue(response.status == Status.Ok) &&
+          assertTrue(body.contains("conversation-expired")) &&
+          assertTrue(!body.contains("login_required")) &&
+          assertTrue(!body.contains("redirectUri")) &&
+          assertTrue(env.configuration.find.calls.isEmpty, env.configuration.getTenantLogo.calls.isEmpty)
+      },
       test("renders the expired page in the locale the user chose, not the tenant default") {
         val env = Env()
         val expiredForm = formRecord.copy(

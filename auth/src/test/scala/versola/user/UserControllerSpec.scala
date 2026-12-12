@@ -146,6 +146,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       configuration: OAuthConfigurationService = noopConfiguration,
       revocation: AccessTokenRevocationService = noopRevocation,
       departures: UserDepartures = UserDepartures.none,
+      handed: ClientAssertionRepository = handedSessions,
   ) =
     Observability.handleErrors(
       UserController.routes
@@ -154,7 +155,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
             ZEnvironment(logout) ++ ZEnvironment(sessionsService) ++ ZEnvironment(throttle) ++ ZEnvironment(passkey) ++
             ZEnvironment(password) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++
             ZEnvironment(configuration) ++ ZEnvironment(revocation) ++ ZEnvironment[ClientAssertionRepository](
-              handedSessions,
+              handed,
             ) ++ ZEnvironment[UserDepartures](departures) ++ tracing,
         ),
     )
@@ -1071,6 +1072,27 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- TestClient.addRoutes(routes(tracing, logout = logout))
         resp <- client.batched(supersededRequest(testUserId, "bm9uZQ").addHeader(Header.Authorization.Bearer(token)))
       yield assertTrue(resp.status == Status.NotFound, logout.invalidateSession.calls.isEmpty)
+    },
+    // The record is what lets a cell be told to end a session: when it cannot be read, nothing is known, and nothing is ended (not a 404, which says the
+    // session is not this cell's to end, and not a 204, which says it was).
+    test("DELETE /users/sessions with cause=superseded fails, and ends nothing, when the record of the handed-over sessions cannot be read") {
+      val logout = stub[LogoutService]
+      val testUserId = UserId(UUID.fromString("f077fb08-9935-4a6d-8643-bf97c073bf12"))
+      val unreadable = new ClientAssertionRepository:
+        override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("no connection"))
+        override def isRecorded(clientId: String, jti: String) = ZIO.fail(RuntimeException("no connection"))
+      for
+        client <- ZIO.service[Client]
+        tracing <- NoopTracing.layer.build
+        token <- validToken(secretKey)
+        _ <- logout.invalidateSession.succeedsWith(true)
+        _ <- TestClient.addRoutes(routes(tracing, logout = logout, handed = unreadable))
+        resp <- client.batched(supersededRequest(testUserId, "c2lk").addHeader(Header.Authorization.Bearer(token)))
+      yield assertTrue(
+        resp.status == Status.InternalServerError,
+        logout.invalidateSession.calls.isEmpty,
+        logout.invalidateAllSessions.calls.isEmpty,
+      )
     },
     test("DELETE /users/sessions with a cause other than superseded ends the session as an administrator's action") {
       val logout = stub[LogoutService]

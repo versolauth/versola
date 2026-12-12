@@ -2069,6 +2069,10 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |# letters, digits and hyphens (`kz-1`). Leave unset on a single-cell deployment.
        |$cellIdLine
        |
+       |# How often a cell reads the cells and its own handoff key from central: a replaced key reaches every
+       |# instance of every cell within this. Between 5 seconds and 5 minutes.
+       |# cells-refresh-interval = "15 seconds"
+       |
        |# otel-exporter = "http://localhost:4317"
        |
        |bootstrap {

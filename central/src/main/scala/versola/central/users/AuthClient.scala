@@ -112,7 +112,10 @@ trait AuthClient:
 
   def setPassword(userId: UserId, password: String): Task[Unit]
 
-  /** Forces auth to reload all configuration caches from central (non-prod only). */
+  /** Forces auth to reload all configuration caches from central, through `POST /service/configuration/sync`, which `auth` serves outside
+    * production only: in production it answers `404` and this fails. A caller in production code must therefore treat it as a request that may
+    * be refused and not rely on it for anything the reload does not happen without (auth reloads on its own interval); the one that is left is
+    * `PartnerService` (suspending and resuming a partner), which logs the failure and reports the change as not yet synced. */
   def syncConfiguration(): Task[Unit]
 
   /** A page of the user's audit events from auth, newest first (`GET /users/audit-events?id=`). */

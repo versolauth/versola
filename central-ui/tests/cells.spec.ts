@@ -7,6 +7,8 @@ import { findRequest, loadAdminApp, sidePanel, sidePanelDialog } from './fixture
  * editors, what may be deleted, adding a region with its partition, placing edge sites in a region, the read-only
  * console and a refusal of central shown where it happened.
  */
+/** The times in the key card are read in the browser's zone: pinned, so the suite gives the same on a Mac and in a UTC container. */
+test.use({ locale: 'en-US', timezoneId: 'UTC' });
 const cellsPath = '/?view=cells';
 const pem = '-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUexample\n-----END CERTIFICATE-----';
 /** A public RSA JWK of 2048 bits (342 base64url characters of modulus) that is none of a real key. */
@@ -1237,7 +1239,7 @@ test('a cell shows which key it signs a sign-in with and since when, and the key
   await openKey(page);
 
   const card = keyCard(page);
-  await expect(card.getByText('Sign-in handoff key', { exact: true })).toBeVisible();
+  await expect(card.getByText('Key', { exact: true })).toBeVisible();
   await expect(card).toContainText('In use since Dec 1, 2026');
   await expect(card).toContainText('a1b2c3-1');
   await expect(card).not.toContainText('Replaced automatically');

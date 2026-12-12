@@ -37,6 +37,10 @@ trait ConversationRenderService:
       uiLocales: Option[List[String]],
   ): Task[Response]
 
+  /** The same page for a sign-in of which nothing is known (a handoff that could not be opened, with no conversation of this browser's
+    * to tell the client): no client's theme and no way back to a client, which would be made up. */
+  def renderExpiredUnknown(uiLocales: Option[List[String]]): Task[Response]
+
   def renderServiceUnavailable(
       clientId: ClientId,
       redirectUri: String,
@@ -316,11 +320,14 @@ object ConversationRenderService:
     ): Task[Response] =
       returnUri(clientId, redirectUri, state, "login_required", responseMode).flatMap: uri =>
         renderTerminal(
-          clientId,
+          Some(clientId),
           "conversation-expired",
           StepView.ConversationExpired(uri),
           uiLocales,
         )
+
+    override def renderExpiredUnknown(uiLocales: Option[List[String]]): Task[Response] =
+      renderTerminal(None, "conversation-expired", StepView.ConversationExpired(None), uiLocales)
 
     override def renderServiceUnavailable(
         clientId: ClientId,
@@ -331,7 +338,7 @@ object ConversationRenderService:
     ): Task[Response] =
       returnUri(clientId, redirectUri, state, "temporarily_unavailable", responseMode).flatMap: uri =>
         renderTerminal(
-          clientId,
+          Some(clientId),
           "service-unavailable",
           StepView.ServiceUnavailable(uri),
           uiLocales,
@@ -354,9 +361,9 @@ object ConversationRenderService:
           val params = List("error" -> error, "iss" -> config.jwt.issuer) ++ state.map("state" -> _)
           responseService.redirect(clientId, url, responseMode, params).map(uri => Some(uri.encode))
 
-    private def renderTerminal(clientId: ClientId, formId: String, step: StepView, uiLocales: Option[List[String]]): Task[Response] =
+    private def renderTerminal(clientId: Option[ClientId], formId: String, step: StepView, uiLocales: Option[List[String]]): Task[Response] =
       for
-        client <- configuration.find(clientId)
+        client <- ZIO.foreach(clientId)(configuration.find).map(_.flatten)
         themeId = client.map(_.theme).getOrElse(ThemeDefault)
         css <- themeCss(themeId, client.flatMap(_.themeOverrides))
         logo <- tenantLogo(client)

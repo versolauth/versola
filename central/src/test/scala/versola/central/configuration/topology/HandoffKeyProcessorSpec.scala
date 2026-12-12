@@ -56,6 +56,8 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         else
           keys.modify: all =>
             if due(all.filter(_.cellId == key.cellId)) then (true, all :+ key) else (false, all)
+      // what the replacement on request does to the table (`TopologyRepository.replaceHandoffKeys`): every key of the cell goes and the new one is the only one
+      _ <- repository.replaceHandoffKeys.returnsZIO(key => keys.modify(all => (true, all.filterNot(_.cellId == key.cellId) :+ key)))
       _ <- repository.deleteHandoffKeys.returnsZIO(ids => keys.update(_.filterNot(key => ids.contains(key.keyId))))
     yield Fixture(
       repository = repository,
@@ -101,6 +103,41 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- f.processor.tick.repeatN(4)
         keys <- f.keys.get
       yield assertTrue(keys.size == 2, f.repository.addHandoffKey.calls.size == 1)
+    },
+    test(
+      "a key replaced on request while a scheduled one is waiting for its time: the waiting one goes with the rest, the new one signs, and none is made at the next tick",
+    ) {
+      for
+        f <- fixture(Vector(firstKey(kz1)))
+        _ <- TestClock.setTime(begun.plus(31.days))
+        _ <- f.processor.tick
+        waiting <- f.keys.get
+        now <- Clock.instant
+        // the replacement on request, as `TopologyService.rotateHandoffKey` makes its key
+        replacement <- CellHandoffKey.generate(
+          cell = kz1,
+          signFrom = now.minus(CellHandoffKey.NowSkew),
+          security = security,
+          secureRandom = random,
+          clientSecretsSecret = TestCentralConfig.config.clientSecretsSecret,
+        )
+        replaced <- f.repository.replaceHandoffKeys(replacement)
+        afterReplacement <- f.keys.get
+        // the schedule runs again before the waiting key's time, and long after it would have been due again
+        _ <- f.processor.tick
+        _ <- TestClock.adjust(settings.publishFor.plusSeconds(1))
+        _ <- f.processor.tick
+        later <- f.keys.get
+        signing = CellHandoffKey.signing(later, now.plus(settings.publishFor).plusSeconds(1))
+      yield assertTrue(
+        waiting.size == 2,
+        replaced,
+        afterReplacement.map(_.keyId) == Vector(replacement.keyId),
+        !afterReplacement.exists(key => waiting.drop(1).map(_.keyId).contains(key.keyId)),
+        later.map(_.keyId) == Vector(replacement.keyId),
+        signing.map(_.keyId) == Some(replacement.keyId),
+        f.repository.addHandoffKey.calls.size == 1,
+      )
     },
     test("two instances that both found the cell due make one key between them") {
       for

@@ -1099,7 +1099,7 @@ export class VersolaCellsList extends LitElement {
       <versola-record-card heading="Sign-in handoff" subheading="The key this cell signs a sign-in with when it hands the person to another cell. Central makes it and replaces it on a schedule." .body=${html`
         ${feedback?.kind === 'ok' ? html`<div class="banner ok" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('check')}${feedback.text}</div></div></div>` : ''}
         ${feedback?.kind === 'error' ? html`<div class="banner warn" role="alert"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${feedback.text}</div></div></div>` : ''}
-        ${this.row('Sign-in handoff key', text && cell.handoffKey
+        ${this.row('Key', text && cell.handoffKey
           ? html`${text.since}${text.next ? html`<div class="hint">${text.next}</div>` : ''}<div class="hint">Key ID <span class="mono key-id">${cell.handoffKey.keyId}</span></div>`
           : html`<span class="muted">${NO_HANDOFF_KEY_TEXT}</span>`)}
         ${this.canManage ? html`<versola-record-row .value=${html`<div class="progress-actions">

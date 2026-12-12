@@ -28,6 +28,8 @@ import versola.util.http.{MovedReplay, NoopTracing, Observability}
 import versola.util.{Email, Phone, UnitSpecBase}
 import zio.*
 import zio.http.*
+import zio.logging.LogFilter
+import zio.logging.LogFormat.{cause, label, level, line, logAnnotation, quoted, space}
 import zio.prelude.NonEmptySet
 import zio.test.*
 
@@ -90,6 +92,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       audit: CapturingAuditEvents = CapturingAuditEvents.shared(),
       verifyServices: Services => TestResult = _ => assertCompletes,
       expiresHandoff: Boolean = false,
+      verifyLogs: List[String] => TestResult = _ => assertCompletes,
   ) =
     test(description) {
       for
@@ -105,34 +108,78 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         responseService = AuthorizationResponseService.Impl(config, configService, TestEnvConfig.jwksService)
         tracing <- NoopTracing.layer.build
         services = Services(parser, authService, configService, handoff, assertions, router, renderService, sessions)
+        // the page of a sign-in that cannot go on, as the renderer answers it: the marker says which data it was made of
+        _ <- renderService.renderExpired.succeedsWith(Response.text(ExpiredKnownPage))
+        _ <- renderService.renderExpiredUnknown.succeedsWith(Response.text(ExpiredUnknownPage))
         _ <- TestClient.addRoutes(
-          Observability.handleErrors(
-            AuthorizeEndpointController.routes
-              .provideEnvironment(
-                ZEnvironment(parser) ++
-                  ZEnvironment(authService) ++
-                  ZEnvironment(configService) ++
-                  ZEnvironment[AuthorizationResponseService](responseService) ++
-                  ZEnvironment(config) ++
-                  ZEnvironment[AuditEvents](audit) ++
-                  ZEnvironment[ClientAuthFailures](ImmediateClientAuthFailures(audit)) ++
-                  ZEnvironment[CellHandoff](handoff) ++
-                  ZEnvironment(assertions) ++
-                  ZEnvironment(router) ++
-                  ZEnvironment(renderService) ++
-                  ZEnvironment(sessions) ++
-                  tracing,
-              ),
-          ),
+          Observability.middleware(Observability.handleErrors(AuthorizeEndpointController.routes))
+            .provideEnvironment(
+              ZEnvironment(parser) ++
+                ZEnvironment(authService) ++
+                ZEnvironment(configService) ++
+                ZEnvironment[AuthorizationResponseService](responseService) ++
+                ZEnvironment(config) ++
+                ZEnvironment[AuditEvents](audit) ++
+                ZEnvironment[ClientAuthFailures](ImmediateClientAuthFailures(audit)) ++
+                ZEnvironment[CellHandoff](handoff) ++
+                ZEnvironment(assertions) ++
+                ZEnvironment(router) ++
+                ZEnvironment(renderService) ++
+                ZEnvironment(sessions) ++
+                tracing,
+            ),
         )
         _ <- setup(services)
         response <- client.batched(request)
         verifyResult <- verify(response)
         drafts <- audit.recorded
+        logs <- ZTestLogger.logOutput.map(_.map(entry => entry.call(loggedFormat.toJsonLogger)).toList)
       yield assertTrue(response.status == expectedStatus) && verifyResult && verifyAudit(drafts) && verifyServices(services) &&
+        verifyLogs(logs) &&
         // a route that opens a seal says on every answer, taken or refused, that the cookie it came in is to be dropped
         assertTrue(!expiresHandoff || response.headers(Header.SetCookie).map(_.renderedValue).toList.contains(ExpiredHandoffLine))
-    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
+    }.provideSomeLayer(TestClient.layer ++ ZTestLogger.default) @@ TestAspect.silentLogging
+
+  /** The log lines of a request, rendered with what carries its outcome: the error it was recorded with and the cause of an unexpected failure. */
+  private val loggedFormat =
+    List(
+      label("message", quoted(line)),
+      (space + label("stack_trace", cause)).filter(LogFilter.causeNonEmpty),
+      logAnnotation(Observability.error),
+    ).reduce(_ |-| _)
+
+  /** A conversation cookie the first cell issued, which this cell verifies with the secret it shares. */
+  private val firstCellsConversationCookie =
+    ConversationCookie.responseCookie(
+      ConversationCookie(
+        authId,
+        clientId,
+        redirectUri = "https://example.com/callback",
+        state = Some("st-1"),
+        responseMode = None,
+        useFragment = None,
+      ),
+      zio.Duration.fromSeconds(900),
+      config.security.conversationCookieSecret,
+      None,
+    ).content
+
+  private val ExpiredKnownPage = "page:conversation-expired:client-known"
+  private val ExpiredUnknownPage = "page:conversation-expired:generic"
+
+  /** The page that is expected, or its absence: what the renderer was asked for. */
+  private def pageOf(services: Services, known: Boolean) =
+    assertTrue(
+      services.renderService.renderExpired.calls.nonEmpty == known,
+      services.renderService.renderExpiredUnknown.calls.nonEmpty == !known,
+    )
+
+  private def noPage(services: Services) =
+    assertTrue(services.renderService.renderExpired.calls.isEmpty, services.renderService.renderExpiredUnknown.calls.isEmpty)
+
+  private def bareBody(resp: Response) = resp.body.asString.map(body => assertTrue(body.isEmpty))
+
+  private def body(expected: String)(resp: Response) = resp.body.asString.map(body => assertTrue(body == expected))
 
   /** What the first cell put in the handoff cookie, and the line the home cell drops it with. */
   private val sealedValue = "v1.kz-1.sealed"
@@ -165,6 +212,32 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       superseded = superseded,
     )
 
+  /** What an honest browser can arrive with gets the page of a sign-in that cannot go on, and only what a request that no cell made can carry is a bare
+    * 400; both expire the cookie and record why. These are the refusals that are made when the seal is opened. */
+  private def refusedAtOpen =
+    List(
+      (CellHandoff.Refused.Expired, true),
+      (CellHandoff.Refused.Elsewhere, true),
+      (CellHandoff.Refused.Malformed, false),
+      (CellHandoff.Refused.Forged, false),
+      (CellHandoff.Refused.Purpose, false),
+      (CellHandoff.Refused.NotACell, false),
+    ).map: (reason, page) =>
+      controllerTestCase(
+        description = s"a seal refused as ${reason.code} is answered with ${
+            if page then "the generic expired page" else "a bare 400"
+          }, the cookie expired and the reason recorded",
+        request = handoffGet(),
+        expectedStatus = if page then Status.Ok else Status.BadRequest,
+        setup = _.handoff.open.failsWith(reason),
+        expiresHandoff = true,
+        verify = if page then body(ExpiredUnknownPage) else bareBody,
+        verifyServices = services =>
+          (if page then pageOf(services, known = false) else noPage(services)) &&
+            assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorizeHanded.calls.isEmpty),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains(reason.reason))),
+      )
+
   /** The browser repeating a submission at the cell the first cell sent it to.
     *
     * @param opened whether the seal opens for this cell
@@ -179,10 +252,12 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       cookie: Option[String] = Some(handedCookie),
       handoffCookie: Option[String] = Some(sealedValue),
       opened: Boolean = true,
+      refused: CellHandoff.Refused = CellHandoff.Refused.Elsewhere,
       taken: Boolean = true,
       trace: ConcurrentLinkedQueue[String] = ConcurrentLinkedQueue[String](),
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
       verifyServices: Services => TestResult = _ => assertCompletes,
+      verifyLogs: List[String] => TestResult = _ => assertCompletes,
   ) =
     val request = withCookies(
       Request.post(URL.root / "challenge" / "handoff", Body.fromURLEncodedForm(form)),
@@ -197,7 +272,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       setup = services =>
         for
           _ <- if opened then services.handoff.open.succeedsWith(CellHandoff.Opened(payload, "sub-1", Instant.ofEpochSecond(1000L)))
-          else services.handoff.open.failsWith(CellHandoff.Refused.Elsewhere)
+          else services.handoff.open.failsWith(refused)
           _ <- services.assertions.recordIfAbsent.succeedsWith(taken)
           _ <- services.parser.validate.succeedsWith(baseRequest)
           _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
@@ -214,6 +289,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         yield (),
       verify = verify,
       verifyServices = verifyServices,
+      verifyLogs = verifyLogs,
     )
 
   private val registeredCodeVerified = PassedFactorRecord(Instant.ofEpochSecond(500L), Set(AuthMethodRef.otp, AuthMethodRef.sms))
@@ -253,6 +329,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       trace: ConcurrentLinkedQueue[String] = ConcurrentLinkedQueue[String](),
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
       verifyServices: Services => TestResult = _ => assertCompletes,
+      verifyLogs: List[String] => TestResult = _ => assertCompletes,
   ) =
     val request = withCookies(Request.get(URL.root / "challenge" / "registration"), handoff = handoffCookie, conversation = cookie)
     controllerTestCase(
@@ -281,6 +358,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         yield (),
       verify = verify,
       verifyServices = verifyServices,
+      verifyLogs = verifyLogs,
     )
 
   val spec = suite("AuthorizeEndpointController")(
@@ -551,13 +629,14 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           yield (),
         verifyServices = services => assertTrue(services.router.supersedes.calls.isEmpty),
       ),
-      // The seal is taken before the sign-in exists: a start that fails after it is answered as any failed start is (a 500 here, as at `/authorize`),
-      // with the cookie dropped, since the seal cannot be presented again.
+      // The seal is taken before the sign-in exists: a start that fails after it cannot be retried, the seal cannot be presented again. The person is shown
+      // the page of a sign-in that cannot go on (the status it has everywhere), with the client the request was for, and the failure is recorded as any is.
       controllerTestCase(
         description =
-          "a handoff whose sign-in cannot be started after its seal was taken is answered as a failed start, with the handoff cookie expired",
+          "a handoff whose sign-in cannot be started after its seal was taken is answered with the expired page of its client, the handoff cookie expired and the cause recorded",
         request = handoffGet(),
-        expectedStatus = Status.InternalServerError,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         setup = services =>
           for
             _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
@@ -566,29 +645,40 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
             _ <- services.authService.authorizeHanded.failsWith(RuntimeException("the conversation could not be written"))
           yield (),
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.size == 1),
+        verifyServices = services =>
+          assertTrue(
+            services.assertions.recordIfAbsent.calls.size == 1,
+            services.renderService.renderExpired.calls == List((clientId, "https://example.com/callback", None, ResponseMode.Query, None)),
+          ) && pageOf(services, known = true),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("the conversation could not be written") && log.contains("receive-http"))),
         expiresHandoff = true,
       ),
       controllerTestCase(
-        description = "a handoff whose seal cannot be recorded as taken is answered as a failure too, with the handoff cookie expired",
+        description =
+          "a handoff whose seal cannot be recorded as taken is answered with the expired page too, the handoff cookie expired and the cause recorded",
         request = handoffGet(),
-        expectedStatus = Status.InternalServerError,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         setup = services =>
           for
             _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
             _ <- services.assertions.recordIfAbsent.failsWith(RuntimeException("the store is down"))
             _ <- services.parser.validate.succeedsWith(baseRequest)
           yield (),
-        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty),
+        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty) && pageOf(services, known = true),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("the store is down") && log.contains("receive-http"))),
         expiresHandoff = true,
       ),
       controllerTestCase(
-        description = "a handoff that is not this cell's to open is a 400 and starts nothing",
+        description =
+          "a handoff that is not this cell's to open is answered with the generic expired page, which has no client to name, and starts nothing",
         request = handoffGet(handoff = Some("v1.kz-2.sealed")),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
         setup = _.handoff.open.failsWith(CellHandoff.Refused.Elsewhere),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
+        verify = body(ExpiredUnknownPage),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && pageOf(services, known = false),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("sealed for another cell"))),
       ),
       controllerTestCase(
         description = "a handoff whose parameters this cell does not accept is answered like any authorization request that does not parse",
@@ -600,13 +690,15 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           ) *>
             services.parser.validate.failsWith(Error.BadRequest),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && noPage(services),
       ),
       // single use for the address seal too: the same id is taken once
       controllerTestCase(
-        description = "refuses an address seal that was presented before, and starts nothing",
+        description = "an address seal that was presented before is answered with the expired page of its client, and starts nothing",
         request = handoffGet(),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("presented before"))),
         setup = services =>
           for
             _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = Some(supersededSession)), "adr-1"))
@@ -619,7 +711,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
             services.assertions.recordIfAbsent.calls == List(("cell handoff", "adr-1", Instant.ofEpochSecond(1000L))),
             services.authService.authorizeHanded.calls.isEmpty,
             services.router.supersedes.calls.isEmpty,
-          ),
+          ) && pageOf(services, known = true),
       ),
       // the cookie is the only place the seal is read from
       controllerTestCase(
@@ -628,7 +720,8 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         expectedStatus = Status.BadRequest,
         setup = _.handoff.open.failsWith(CellHandoff.Refused.Malformed),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.handoff.open.calls == List("")),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List("")) && noPage(services),
       ),
       controllerTestCase(
         description = "ignores a handoff parameter in the query when the cookie is there: the cookie's value is what is opened",
@@ -636,7 +729,33 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         expectedStatus = Status.BadRequest,
         setup = _.handoff.open.failsWith(CellHandoff.Refused.Forged),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.handoff.open.calls == List(sealedValue)),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List(sealedValue)) && noPage(services),
+      ),
+      suite("a seal refused when it is opened")(refusedAtOpen*),
+      controllerTestCase(
+        description =
+          "an expired seal is answered with the page of the client of the first cell's conversation when the browser still presents its cookie",
+        request = handoffGet(conversation = Some(firstCellsConversationCookie)),
+        expectedStatus = Status.Ok,
+        setup = _.handoff.open.failsWith(CellHandoff.Refused.Expired),
+        expiresHandoff = true,
+        verify = body(ExpiredKnownPage),
+        verifyServices = services =>
+          assertTrue(
+            services.renderService.renderExpired.calls ==
+              List((clientId, "https://example.com/callback", Some("st-1"), ResponseMode.Query, None)),
+            services.parser.validate.calls.isEmpty,
+          ),
+      ),
+      controllerTestCase(
+        description = "a conversation cookie that does not verify names no client: the generic page, with nothing taken from the cookie",
+        request = handoffGet(conversation = Some("not-a-cookie-of-this-deployment")),
+        expectedStatus = Status.Ok,
+        setup = _.handoff.open.failsWith(CellHandoff.Refused.Expired),
+        expiresHandoff = true,
+        verify = body(ExpiredUnknownPage),
+        verifyServices = services => pageOf(services, known = false),
       ),
       // a refresh of the page the handoff was answered with: the first request took the seal and expired the cookie, the conversation cookie
       // is the home cell's own
@@ -659,12 +778,15 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         expectedStatus = Status.BadRequest,
         setup = _.handoff.open.failsWith(CellHandoff.Refused.Malformed),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.handoff.open.calls == List("")),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.handoff.open.calls == List("")) && noPage(services),
       ),
       controllerTestCase(
-        description = "a refresh with a handoff cookie still present opens it again, and a seal that was taken is replayed, not a second sign-in",
+        description =
+          "a refresh with a handoff cookie still present opens it again, and a seal that was taken is replayed, not a second sign-in: the expired page",
         request = handoffGet(conversation = Some("home-cells-conversation")),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         setup = services =>
           for
             _ <- services.handoff.open.succeedsWith(opened(payload(submission = None), "adr-1"))
@@ -672,7 +794,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
             _ <- services.parser.validate.succeedsWith(baseRequest)
           yield (),
         expiresHandoff = true,
-        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty),
+        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty) && pageOf(services, known = true),
       ),
       controllerTestCase(
         // The redirect carries the code the way the token endpoint reads it back: as the routed
@@ -857,11 +979,13 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     // versolauth/versola#1048: a submission another cell took and sent here with a 307.
     suite("POST /challenge/handoff")(
       handedTestCase(
-        description = "refuses a seal that carries no submission, and starts nothing",
+        description = "refuses a seal that carries no submission, and starts nothing: a seal of the wrong kind for the method is a bare 400",
         payload = payload(submission = None),
         expectedStatus = Status.BadRequest,
+        verify = bareBody,
         verifyServices = services =>
-          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty),
+          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty) && noPage(services),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("not to carry a submission"))),
       ),
       handedTestCase(
         description =
@@ -869,48 +993,94 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         payload = payload(submission = Some(submission(cookie = handedCookie))),
         handoffCookie = None,
         opened = false,
+        refused = CellHandoff.Refused.Malformed,
         expectedStatus = Status.BadRequest,
+        verify = bareBody,
         verifyServices = services =>
           assertTrue(
             services.handoff.open.calls == List(""),
             services.assertions.recordIfAbsent.calls.isEmpty,
             services.router.submitHanded.calls.isEmpty,
-          ),
+          ) && noPage(services),
       ),
       handedTestCase(
-        description = "refuses a request that carries no conversation cookie",
+        description = "refuses a request that carries no conversation cookie, with the expired page of the client the seal names",
         payload = payload(submission = Some(submission(cookie = handedCookie))),
         cookie = None,
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
-          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty),
+          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty) &&
+            pageOf(services, known = true),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("not the browser"))),
       ),
       handedTestCase(
         description = "refuses a request whose conversation cookie is not the one the seal was made with",
         payload = payload(submission = Some(submission(cookie = handedCookie))),
         cookie = Some("another-browsers-cookie"),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
-          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty),
+          assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.authService.authorize.calls.isEmpty) &&
+            pageOf(services, known = true),
       ),
       handedTestCase(
-        description = "refuses a seal that was presented before, and does not authorize the request",
+        description = "refuses a seal that was presented before with the expired page, and does not authorize the request",
         payload = payload(submission = Some(submission(cookie = handedCookie))),
         taken = false,
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls == List(("cell handoff", "sub-1", Instant.ofEpochSecond(1000L))),
             services.authService.authorize.calls.isEmpty,
             services.router.submitHanded.calls.isEmpty,
+          ) && pageOf(services, known = true),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("presented before"))),
+      ),
+      handedTestCase(
+        description = "refuses a seal that is not this cell's to open, with the generic expired page",
+        payload = payload(submission = Some(submission(cookie = handedCookie))),
+        opened = false,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredUnknownPage),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && pageOf(services, known = false),
+      ),
+      handedTestCase(
+        description = "refuses an expired seal with the generic expired page when no conversation cookie of the first cell says whose it was",
+        payload = payload(submission = Some(submission(cookie = handedCookie))),
+        opened = false,
+        refused = CellHandoff.Refused.Expired,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredUnknownPage),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && pageOf(services, known = false),
+        verifyLogs = logs => assertTrue(logs.exists(log => log.contains("handoff_refused") && log.contains("expired"))),
+      ),
+      handedTestCase(
+        description =
+          "refuses an expired seal with the page of the client of the first cell's conversation, when its cookie is still presented and verifies",
+        payload = payload(submission = Some(submission(cookie = handedCookie))),
+        cookie = Some(firstCellsConversationCookie),
+        opened = false,
+        refused = CellHandoff.Refused.Expired,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
+        verifyServices = services =>
+          assertTrue(
+            services.renderService.renderExpired.calls ==
+              List((clientId, "https://example.com/callback", Some("st-1"), ResponseMode.Query, None)),
+            services.parser.validate.calls.isEmpty,
           ),
       ),
       handedTestCase(
-        description = "refuses a seal that is not this cell's to open",
+        description = "refuses a seal that is forged, malformed or made for another use with a bare 400, whatever cookie the browser holds",
         payload = payload(submission = Some(submission(cookie = handedCookie))),
+        cookie = Some(firstCellsConversationCookie),
         opened = false,
+        refused = CellHandoff.Refused.Forged,
         expectedStatus = Status.BadRequest,
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
+        verify = bareBody,
+        verifyServices = services => noPage(services),
       ),
       handedTestCase(
         description = "starts the request and has the conversation it starts check the login and password, whose CSRF token is not looked at",
@@ -948,14 +1118,14 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         description = "records no session when the seal is refused, so a replayed seal ends nothing",
         payload = payload(submission = Some(submission(cookie = handedCookie)), superseded = Some(supersededSession)),
         taken = false,
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
         verifyServices = services => assertTrue(services.router.supersedes.calls.isEmpty),
       ),
       handedTestCase(
         description = "records no session when the cookie is not the one the seal was made with",
         payload = payload(submission = Some(submission(cookie = handedCookie)), superseded = Some(supersededSession)),
         cookie = Some("another-browsers-cookie"),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
         verifyServices = services => assertTrue(services.router.supersedes.calls.isEmpty),
       ),
       handedTestCase(
@@ -1006,7 +1176,8 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         cookie = None,
         opened = Left(CellHandoff.Refused.Malformed),
         expectedStatus = Status.BadRequest,
-        verifyServices = services => assertTrue(services.handoff.openRegistration.calls == List("")),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.handoff.openRegistration.calls == List("")) && noPage(services),
       ),
       registeredTestCase(
         description = "records the session the browser had in the first cell before the registration is taken",
@@ -1016,63 +1187,78 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         verifyServices = services => assertTrue(services.router.supersedes.calls == List((authId, supersededSession))),
       ),
       registeredTestCase(
-        description = "refuses a seal that is not this cell's to open, whatever the refusal, and starts nothing",
+        description = "refuses a seal that is not this cell's to open with the generic expired page, and starts nothing",
         opened = Left(CellHandoff.Refused.Elsewhere),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredUnknownPage),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls.isEmpty,
             services.authService.authorizeHanded.calls.isEmpty,
             services.router.submitRegistered.calls.isEmpty,
-          ),
+          ) && pageOf(services, known = false),
       ),
       registeredTestCase(
-        description = "refuses a seal made for another use, expired or forged",
+        description = "refuses a seal made for another use with a bare 400",
         opened = Left(CellHandoff.Refused.Purpose),
         expectedStatus = Status.BadRequest,
-        verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty) && noPage(services),
       ),
       registeredTestCase(
-        description = "refuses a request that carries no conversation cookie",
+        description = "refuses a request that carries no conversation cookie with the expired page of the client the seal names",
         cookie = None,
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls.isEmpty,
             services.authService.authorizeHanded.calls.isEmpty,
             services.router.submitRegistered.calls.isEmpty,
-          ),
+          ) && pageOf(services, known = true),
       ),
       registeredTestCase(
         description = "refuses a request whose conversation cookie is not the one the seal was made with, and does not take the seal",
         cookie = Some("another-browsers-cookie"),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls.isEmpty,
             services.authService.authorizeHanded.calls.isEmpty,
             services.router.submitRegistered.calls.isEmpty,
             services.router.supersedes.calls.isEmpty,
-          ),
+          ) && pageOf(services, known = true),
+      ),
+      registeredTestCase(
+        description =
+          "refuses a request of another browser with the generic page when the request in the seal does not validate here: no client is named that was not checked",
+        cookie = Some("another-browsers-cookie"),
+        validated = Left(Error.BadRequest),
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredUnknownPage),
+        verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty) && pageOf(services, known = false),
       ),
       registeredTestCase(
         description = "refuses a seal that was presented before, and registers nobody",
         taken = false,
         opened = Right(registrationPayload(superseded = Some(supersededSession))),
-        expectedStatus = Status.BadRequest,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls == List(("cell registration", "reg-1", Instant.ofEpochSecond(1000L))),
             services.authService.authorizeHanded.calls.isEmpty,
             services.router.submitRegistered.calls.isEmpty,
             services.router.supersedes.calls.isEmpty,
-          ),
+          ) && pageOf(services, known = true),
       ),
       registeredTestCase(
-        description = "refuses a seal that carries no credential, or two",
+        description = "refuses a seal that carries no credential, or two, with a bare 400",
         opened = Right(registrationPayload(phone = None)),
         expectedStatus = Status.BadRequest,
-        verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty),
+        verify = bareBody,
+        verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty) && noPage(services),
       ),
       registeredTestCase(
         description = "answers a request this cell does not accept like any authorization request that does not parse, and registers nobody",
@@ -1087,14 +1273,15 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     ),
     suite("GET /challenge/handoff with a submission seal")(
       controllerTestCase(
-        description = "is refused, since a GET has no submission to go with it",
+        description = "is refused with a bare 400, since a GET has no submission to go with it",
         request = handoffGet(),
         expectedStatus = Status.BadRequest,
+        verify = bareBody,
         setup = services =>
           services.handoff.open.succeedsWith(opened(payload(submission = Some(submission(cookie = handedCookie))), "sub-1")),
         expiresHandoff = true,
         // refused before the id is taken: a seal that is no use here is not spent
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && noPage(services),
       ),
     ),
   )
