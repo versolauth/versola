@@ -996,7 +996,7 @@ const consoleShots: DocsShot[] = [
       await expect(card).toContainText('Replaced automatically at Dec 20, 2026');
       await card.getByRole('button', { name: 'Replace key for cell kz-1' }).click();
       const dialog = page.getByRole('dialog', { name: 'Replace handoff key' });
-      await expect(dialog).toContainText('the previous one stops being accepted at once');
+      await expect(dialog).toContainText('Central makes a new key and deletes the previous one now');
       await expect(dialog.getByRole('button', { name: 'Replace key' })).toBeVisible();
     },
   },

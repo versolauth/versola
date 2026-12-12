@@ -103,6 +103,25 @@
         "multi": false,
         "includeAll": false,
         "hide": 0
+      },
+      {
+        "name": "rotate_every_days",
+        "label": "Handoff keys rotate every (days)",
+        "type": "textbox",
+        "query": "30",
+        "current": {
+          "text": "30",
+          "value": "30",
+          "selected": false
+        },
+        "options": [
+          {
+            "text": "30",
+            "value": "30",
+            "selected": true
+          }
+        ],
+        "hide": 0
       }
     ]
   },
@@ -5258,7 +5277,7 @@
     {
       "id": 100,
       "type": "row",
-      "title": "central — Change notifications",
+      "title": "Cells — sign-in handoff keys",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -5266,6 +5285,248 @@
         "w": 24,
         "x": 0,
         "y": 196
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Handoff key age against rotate-every",
+      "description": "Question: is central replacing the keys on schedule? The age of the oldest key a cell signs with. It climbs to rotate-every (set the variable at the top to central's handoff-keys.rotate-every, 30 days by default) plus publish-for (15 minutes by default), which is when the next key takes over, then drops. Action: if the line passes the rotate-every line by more than an hour, rotation is failing: see the alert HandoffKeyRotationFailing and the warnings of central that name the cell; the key in use goes on signing meanwhile.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(central_handoff_key_age_seconds{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "oldest signing key"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "vector($rotate_every_days * 86400)",
+          "legendFormat": "rotate-every"
+        }
+      ],
+      "id": 101,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 0,
+        "y": 197
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cells without a handoff key",
+      "description": "Question: can every cell hand a sign-in over? Registered cells that have no handoff key in force. Healthy is 0. Action: above 0 for 10 minutes raises HandoffCellWithoutKey. Open Cells in the console, open the cell named No key and use Replace key; every cell has the new key within one cells-refresh-interval (15 seconds by default).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(central_handoff_cells_without_key{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "cells without a key"
+        }
+      ],
+      "id": 102,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 6,
+        "y": 197
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Instances that cannot sign a handoff",
+      "description": "Question: is any auth of a cell unable to sign? Instances that publish auth_handoff_key_usable 0 (no key, a key it has not confirmed with central for longer than the signable-for time, a key past its not-after time, or an answer it could not decrypt), next to the instances that publish it at all (cells only). Action: a nonzero 'cannot sign' for 5 minutes raises HandoffInstanceCannotSign. Read its warnings: could not read the cells from central (central is not reached or its cells sync fails), or could not read the handoff key central published for this cell (it cannot decrypt it).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count(auth_handoff_key_usable{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"} == 0) or vector(0)",
+          "legendFormat": "cannot sign"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "count(auth_handoff_key_usable{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}) or vector(0)",
+          "legendFormat": "cells' instances"
+        }
+      ],
+      "id": 103,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 12,
+        "y": 197
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Refused handoffs by reason",
+      "description": "Question: why are seals handed to a cell being refused? Seals refused by this cell, by reason (forged, expired, replayed, elsewhere, another_browser, malformed, and the others of the closed set). Empty is healthy. Action: a few forged right after a key was replaced on request are expected. A steady rate of forged (alert HandoffSealsForged) is a forged cookie or a cell signing with a key central has not published: compare with the previous panel. Expired in numbers is clock skew between cells beyond 10 seconds, or browsers that took over a minute to follow the redirect.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (rate(auth_handoff_refused_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "{{reason}}"
+        }
+      ],
+      "id": 104,
+      "gridPos": {
+        "h": 8,
+        "w": 6,
+        "x": 18,
+        "y": 197
+      }
+    },
+    {
+      "id": 105,
+      "type": "row",
+      "title": "central — Change notifications",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 205
       }
     },
     {
@@ -5313,12 +5574,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 101,
+      "id": 106,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 197
+        "y": 206
       }
     },
     {
@@ -5364,12 +5625,12 @@
           "legendFormat": "received"
         }
       ],
-      "id": 102,
+      "id": 107,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 197
+        "y": 206
       }
     },
     {
@@ -5433,16 +5694,16 @@
           "legendFormat": "queue overflows"
         }
       ],
-      "id": 103,
+      "id": 108,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 205
+        "y": 214
       }
     },
     {
-      "id": 104,
+      "id": 109,
       "type": "row",
       "title": "central — Overload protection",
       "collapsed": true,
@@ -5509,12 +5770,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 105,
+          "id": 110,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 214
+            "y": 223
           }
         },
         {
@@ -5561,12 +5822,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 106,
+          "id": 111,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 214
+            "y": 223
           }
         },
         {
@@ -5634,12 +5895,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 107,
+          "id": 112,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 222
+            "y": 231
           }
         },
         {
@@ -5695,12 +5956,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 108,
+          "id": 113,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 222
+            "y": 231
           }
         }
       ],
@@ -5708,11 +5969,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 213
+        "y": 222
       }
     },
     {
-      "id": 109,
+      "id": 114,
       "type": "row",
       "title": "central — Calls to other services",
       "collapsed": true,
@@ -5760,12 +6021,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 110,
+          "id": 115,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 215
+            "y": 224
           }
         },
         {
@@ -5812,12 +6073,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 111,
+          "id": 116,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 215
+            "y": 224
           }
         },
         {
@@ -5863,12 +6124,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 112,
+          "id": 117,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 223
+            "y": 232
           }
         },
         {
@@ -5924,12 +6185,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 113,
+          "id": 118,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 223
+            "y": 232
           }
         },
         {
@@ -5985,12 +6246,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 114,
+          "id": 119,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 231
+            "y": 240
           }
         },
         {
@@ -6037,12 +6298,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 115,
+          "id": 120,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 231
+            "y": 240
           }
         },
         {
@@ -6110,12 +6371,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 116,
+          "id": 121,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 239
+            "y": 248
           }
         },
         {
@@ -6162,12 +6423,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 117,
+          "id": 122,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 239
+            "y": 248
           }
         },
         {
@@ -6214,12 +6475,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 118,
+          "id": 123,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 247
+            "y": 256
           }
         }
       ],
@@ -6227,11 +6488,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 214
+        "y": 223
       }
     },
     {
-      "id": 119,
+      "id": 124,
       "type": "row",
       "title": "central — Saturation",
       "collapsed": false,
@@ -6240,7 +6501,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 215
+        "y": 224
       }
     },
     {
@@ -6287,12 +6548,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 120,
+      "id": 125,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 216
+        "y": 225
       }
     },
     {
@@ -6356,12 +6617,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 121,
+      "id": 126,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 216
+        "y": 225
       }
     },
     {
@@ -6408,12 +6669,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 122,
+      "id": 127,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 216
+        "y": 225
       }
     },
     {
@@ -6477,16 +6738,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 123,
+      "id": 128,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 216
+        "y": 225
       }
     },
     {
-      "id": 124,
+      "id": 129,
       "type": "row",
       "title": "central — Runtime (per pod)",
       "collapsed": true,
@@ -6544,12 +6805,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 125,
+          "id": 130,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 225
+            "y": 234
           }
         },
         {
@@ -6595,12 +6856,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 126,
+          "id": 131,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 225
+            "y": 234
           }
         }
       ],
@@ -6608,11 +6869,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 224
+        "y": 233
       }
     },
     {
-      "id": 127,
+      "id": 132,
       "type": "row",
       "title": "edge — Resources (API proxying, /resources/*)",
       "collapsed": false,
@@ -6621,7 +6882,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 225
+        "y": 234
       }
     },
     {
@@ -6671,12 +6932,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 128,
+      "id": 133,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 226
+        "y": 235
       }
     },
     {
@@ -6726,12 +6987,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 129,
+      "id": 134,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 226
+        "y": 235
       }
     },
     {
@@ -6822,12 +7083,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 130,
+      "id": 135,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 234
+        "y": 243
       }
     },
     {
@@ -6873,12 +7134,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 131,
+      "id": 136,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 234
+        "y": 243
       }
     },
     {
@@ -6928,12 +7189,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 132,
+      "id": 137,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 242
+        "y": 251
       }
     },
     {
@@ -6983,12 +7244,12 @@
           "legendFormat": "{{resource}}"
         }
       ],
-      "id": 133,
+      "id": 138,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 242
+        "y": 251
       }
     },
     {
@@ -7057,12 +7318,12 @@
           "legendFormat": "edge itself"
         }
       ],
-      "id": 134,
+      "id": 139,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 250
+        "y": 259
       }
     },
     {
@@ -7169,12 +7430,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 135,
+      "id": 140,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 250
+        "y": 259
       }
     },
     {
@@ -7221,16 +7482,16 @@
           "legendFormat": "{{auth_call}}"
         }
       ],
-      "id": 136,
+      "id": 141,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 258
+        "y": 267
       }
     },
     {
-      "id": 137,
+      "id": 142,
       "type": "row",
       "title": "edge — Web apps (browser sign-in and sign-out)",
       "collapsed": false,
@@ -7239,7 +7500,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 266
+        "y": 275
       }
     },
     {
@@ -7289,12 +7550,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 138,
+      "id": 143,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 267
+        "y": 276
       }
     },
     {
@@ -7344,12 +7605,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 139,
+      "id": 144,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 267
+        "y": 276
       }
     },
     {
@@ -7440,12 +7701,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 140,
+      "id": 145,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 275
+        "y": 284
       }
     },
     {
@@ -7491,12 +7752,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 141,
+      "id": 146,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 275
+        "y": 284
       }
     },
     {
@@ -7546,12 +7807,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 142,
+      "id": 147,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 283
+        "y": 292
       }
     },
     {
@@ -7597,16 +7858,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 143,
+      "id": 148,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 283
+        "y": 292
       }
     },
     {
-      "id": 144,
+      "id": 149,
       "type": "row",
       "title": "edge — Mobile apps (/native/*)",
       "collapsed": false,
@@ -7615,7 +7876,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 291
+        "y": 300
       }
     },
     {
@@ -7665,12 +7926,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 145,
+      "id": 150,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 292
+        "y": 301
       }
     },
     {
@@ -7720,12 +7981,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 146,
+      "id": 151,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 292
+        "y": 301
       }
     },
     {
@@ -7816,12 +8077,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 147,
+      "id": 152,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 300
+        "y": 309
       }
     },
     {
@@ -7867,12 +8128,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 148,
+      "id": 153,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 300
+        "y": 309
       }
     },
     {
@@ -7922,12 +8183,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 149,
+      "id": 154,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 308
+        "y": 317
       }
     },
     {
@@ -7973,16 +8234,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 150,
+      "id": 155,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 308
+        "y": 317
       }
     },
     {
-      "id": 151,
+      "id": 156,
       "type": "row",
       "title": "edge — Token revocation",
       "collapsed": false,
@@ -7991,7 +8252,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 316
+        "y": 325
       }
     },
     {
@@ -8037,12 +8298,12 @@
           "legendFormat": "entries"
         }
       ],
-      "id": 152,
+      "id": 157,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 317
+        "y": 326
       }
     },
     {
@@ -8105,12 +8366,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 153,
+      "id": 158,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 317
+        "y": 326
       }
     },
     {
@@ -8172,12 +8433,12 @@
           "legendFormat": "failures"
         }
       ],
-      "id": 154,
+      "id": 159,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 325
+        "y": 334
       }
     },
     {
@@ -8232,16 +8493,16 @@
           "legendFormat": "local ring full"
         }
       ],
-      "id": 155,
+      "id": 160,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 325
+        "y": 334
       }
     },
     {
-      "id": 156,
+      "id": 161,
       "type": "row",
       "title": "edge — Rate limits",
       "collapsed": false,
@@ -8250,7 +8511,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 333
+        "y": 342
       }
     },
     {
@@ -8297,12 +8558,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 157,
+      "id": 162,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 334
+        "y": 343
       }
     },
     {
@@ -8349,12 +8610,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 158,
+      "id": 163,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 334
+        "y": 343
       }
     },
     {
@@ -8418,12 +8679,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 159,
+      "id": 164,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 342
+        "y": 351
       }
     },
     {
@@ -8486,12 +8747,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 160,
+      "id": 165,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 342
+        "y": 351
       }
     },
     {
@@ -8538,12 +8799,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 161,
+      "id": 166,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 350
+        "y": 359
       }
     },
     {
@@ -8599,12 +8860,12 @@
           "legendFormat": "pods serving traffic"
         }
       ],
-      "id": 162,
+      "id": 167,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 350
+        "y": 359
       }
     },
     {
@@ -8651,12 +8912,12 @@
           "legendFormat": "{{source}}"
         }
       ],
-      "id": 163,
+      "id": 168,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 358
+        "y": 367
       }
     },
     {
@@ -8712,12 +8973,12 @@
           "legendFormat": "{{policy}} would be refused"
         }
       ],
-      "id": 164,
+      "id": 169,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 358
+        "y": 367
       }
     },
     {
@@ -8781,12 +9042,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 165,
+      "id": 170,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 366
+        "y": 375
       }
     },
     {
@@ -8849,16 +9110,16 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 166,
+      "id": 171,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 366
+        "y": 375
       }
     },
     {
-      "id": 167,
+      "id": 172,
       "type": "row",
       "title": "edge — Overload protection",
       "collapsed": true,
@@ -8925,12 +9186,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 168,
+          "id": 173,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 375
+            "y": 384
           }
         },
         {
@@ -8977,12 +9238,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 169,
+          "id": 174,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 375
+            "y": 384
           }
         },
         {
@@ -9050,12 +9311,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 170,
+          "id": 175,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 383
+            "y": 392
           }
         },
         {
@@ -9111,12 +9372,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 171,
+          "id": 176,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 383
+            "y": 392
           }
         }
       ],
@@ -9124,11 +9385,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 374
+        "y": 383
       }
     },
     {
-      "id": 172,
+      "id": 177,
       "type": "row",
       "title": "edge — Calls to other services",
       "collapsed": true,
@@ -9176,12 +9437,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 173,
+          "id": 178,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 376
+            "y": 385
           }
         },
         {
@@ -9228,12 +9489,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 174,
+          "id": 179,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 376
+            "y": 385
           }
         },
         {
@@ -9279,12 +9540,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 175,
+          "id": 180,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 384
+            "y": 393
           }
         },
         {
@@ -9340,12 +9601,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 176,
+          "id": 181,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 384
+            "y": 393
           }
         },
         {
@@ -9401,12 +9662,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 177,
+          "id": 182,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 392
+            "y": 401
           }
         },
         {
@@ -9453,12 +9714,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 178,
+          "id": 183,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 392
+            "y": 401
           }
         },
         {
@@ -9526,12 +9787,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 179,
+          "id": 184,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 400
+            "y": 409
           }
         },
         {
@@ -9578,12 +9839,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 180,
+          "id": 185,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 400
+            "y": 409
           }
         },
         {
@@ -9630,12 +9891,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 181,
+          "id": 186,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 408
+            "y": 417
           }
         },
         {
@@ -9682,12 +9943,12 @@
               "legendFormat": "{{pod}} {{cache}}"
             }
           ],
-          "id": 182,
+          "id": 187,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 408
+            "y": 417
           }
         }
       ],
@@ -9695,11 +9956,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 375
+        "y": 384
       }
     },
     {
-      "id": 183,
+      "id": 188,
       "type": "row",
       "title": "edge — Saturation",
       "collapsed": false,
@@ -9708,7 +9969,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 376
+        "y": 385
       }
     },
     {
@@ -9755,12 +10016,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 184,
+      "id": 189,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 377
+        "y": 386
       }
     },
     {
@@ -9824,12 +10085,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 185,
+      "id": 190,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 377
+        "y": 386
       }
     },
     {
@@ -9876,12 +10137,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 186,
+      "id": 191,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 377
+        "y": 386
       }
     },
     {
@@ -9945,16 +10206,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 187,
+      "id": 192,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 377
+        "y": 386
       }
     },
     {
-      "id": 188,
+      "id": 193,
       "type": "row",
       "title": "edge — Runtime (per pod)",
       "collapsed": true,
@@ -10012,12 +10273,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 189,
+          "id": 194,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 386
+            "y": 395
           }
         },
         {
@@ -10063,12 +10324,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 190,
+          "id": 195,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 386
+            "y": 395
           }
         }
       ],
@@ -10076,7 +10337,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 385
+        "y": 394
       }
     }
   ]

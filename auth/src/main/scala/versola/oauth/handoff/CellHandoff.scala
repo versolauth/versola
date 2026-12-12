@@ -71,6 +71,11 @@ trait CellHandoff:
 object CellHandoff:
   val Lifetime: Duration = 1.minute
 
+  /** The clock skew between cells that a seal is held to, one way and the other. A seal is refused as [[Refused.Forged]] when it expires
+    * more than [[Lifetime]] plus this from now (no cell makes one that lives longer), and a seal up to this long past its `exp` is still taken;
+    * the record that it was taken is kept that long past `exp` as well, so that the leeway is not a second use. */
+  val ClockLeeway: Duration = 10.seconds
+
   /** The most the value of the handoff cookie may be, in characters. A browser keeps 4096 bytes per cookie, its name and attributes
     * included (RFC 6265 §6.1), and an ingress in front of edge with a 4k buffer for response headers has to pass the whole
     * `Set-Cookie` line with the other headers of the answer: what is more is lost on the way, after the first cell had ended its
@@ -97,23 +102,24 @@ object CellHandoff:
 
   def handedSessionKey(userId: UserId, sessionId: PublicSessionId): String = s"$userId:$sessionId"
 
-  /** Why a handoff is not taken; a closed set, it is the description of the recorded error. */
-  enum Refused(val reason: String):
-    case Malformed extends Refused("malformed")
-    case Forged extends Refused("not sealed by a cell")
-    case Expired extends Refused("expired")
-    case Elsewhere extends Refused("sealed for another cell")
-    case NotACell extends Refused("this auth is not a cell")
-    case NotASubmission extends Refused("sealed to start a sign-in, not to carry a submission")
-    case Submission extends Refused("sealed to carry a submission, which a GET does not have")
-    case AnotherBrowser extends Refused("not the browser the sign-in was started in")
-    case Replayed extends Refused("presented before")
-    case Purpose extends Refused("sealed for another use than the one it was presented for")
+  /** Why a handoff is not taken; a closed set. `reason` is the description of the recorded error, `code` the stable word of the label `reason` of
+    * `auth_handoff_refused_total`: snake_case, never made of what a request carries. */
+  enum Refused(val reason: String, val code: String):
+    case Malformed extends Refused("malformed", "malformed")
+    case Forged extends Refused("not sealed by a cell", "forged")
+    case Expired extends Refused("expired", "expired")
+    case Elsewhere extends Refused("sealed for another cell", "elsewhere")
+    case NotACell extends Refused("this auth is not a cell", "not_a_cell")
+    case NotASubmission extends Refused("sealed to start a sign-in, not to carry a submission", "not_a_submission")
+    case Submission extends Refused("sealed to carry a submission, which a GET does not have", "submission")
+    case AnotherBrowser extends Refused("not the browser the sign-in was started in", "another_browser")
+    case Replayed extends Refused("presented before", "replayed")
+    case Purpose extends Refused("sealed for another use than the one it was presented for", "purpose")
 
   /** A seal that was opened: what it carries, and what the cell that opened it needs to take it once.
     *
     * @param jti the id of the seal, taken once by the cell that opens it
-    * @param expiresAt when the seal expires, which is how long its id is kept
+    * @param expiresAt when the seal can no longer be opened (its `exp` and the [[ClockLeeway]]), which is how long its id is kept
     */
   final case class Opened[A](payload: A, jti: String, expiresAt: Instant)
 
@@ -247,17 +253,20 @@ object CellHandoff:
         cookie: String,
     ): Task[String] =
       signed(
-        to,
-        Purpose.Registration,
-        supersededBy(record).map: superseded =>
-          RegistrationPayload(
-            params = paramsOf(record, None),
-            cookie = cookieDigest(cookie),
-            email = registered.credential.left.toOption,
-            phone = registered.credential.toOption,
-            verified = registered.verified,
-            tenantId = registered.tenantId,
-            superseded = superseded,
+        to = to,
+        purpose = Purpose.Registration,
+        payload = supersededBy(record).map: (superseded, recording) =>
+          (
+            RegistrationPayload(
+              params = paramsOf(record, None),
+              cookie = cookieDigest(cookie),
+              email = registered.credential.left.toOption,
+              phone = registered.credential.toOption,
+              verified = registered.verified,
+              tenantId = registered.tenantId,
+              superseded = superseded,
+            ),
+            recording,
           ),
       )
 
@@ -266,32 +275,39 @@ object CellHandoff:
       opened[RegistrationPayload](Purpose.Registration, presented)
         .filterOrFail(_.payload.registered.isDefined)(Refused.Forged)
 
-    /** The session this sign-in replaces, as the home cell can name it: the one handed here with the sign-in, or this
-      * cell's own, by its public id, recorded here as handed over ([[CellHandoff.HandedSessions]]) before it is named to another
-      * cell. A session that cannot be read or recorded is left out, and stays until it expires: the sign-in is not refused for it. */
-    private def supersededBy(record: ConversationRecord): UIO[Option[SupersededSession]] =
+    /** The session this sign-in replaces, as the home cell can name it: the one handed here with the sign-in, or this cell's own, by its
+      * public id, and what is to be done to record it as handed over ([[CellHandoff.HandedSessions]]), which the caller does only once the value
+      * is known to be one that can be sent. A session that cannot be read is left out, and stays until it expires: the sign-in is not refused for it. */
+    private def supersededBy(record: ConversationRecord): UIO[(Option[SupersededSession], UIO[Unit])] =
       record.supersededSession match
-        case handed @ Some(_) => ZIO.succeed(handed)
+        case handed @ Some(_) => ZIO.succeed((handed, ZIO.unit))
         case None =>
           (record.priorSessionId, record.priorSessionUserId) match
             case (Some(id), Some(userId)) =>
               sessions.findSession(id)
-                .flatMap(found =>
-                  ZIO.foreach(found): session =>
-                    Clock.instant
-                      .flatMap(now =>
-                        records.recordIfAbsent(
-                          clientId = HandedSessions,
-                          jti = handedSessionKey(userId, session.publicId),
-                          expiresAt = now.plus(HandedSessionLifetime),
+                .map: found =>
+                  found.fold((Option.empty[SupersededSession], ZIO.unit: UIO[Unit])): session =>
+                    (
+                      Some(SupersededSession(userId = userId, sessionId = session.publicId)),
+                      Clock.instant
+                        .flatMap(now =>
+                          records.recordIfAbsent(
+                            clientId = HandedSessions,
+                            jti = handedSessionKey(userId, session.publicId),
+                            expiresAt = now.plus(HandedSessionLifetime),
+                          ),
+                        )
+                        // Not recorded, the home cell's request to end the session is refused here and the session expires by itself.
+                        .unit
+                        .catchAllCause(cause =>
+                          ZIO.logWarningCause("Could not record the session a handed sign-in replaces; it is left to expire", cause),
                         ),
-                      )
-                      .as(SupersededSession(userId = userId, sessionId = session.publicId)),
-                )
+                    )
                 .catchAllCause(cause =>
-                  ZIO.logWarningCause("Could not read the session a handed sign-in replaces; it is left to expire", cause).as(None),
+                  ZIO.logWarningCause("Could not read the session a handed sign-in replaces; it is left to expire", cause)
+                    .as((Option.empty[SupersededSession], ZIO.unit: UIO[Unit])),
                 )
-            case _ => ZIO.none
+            case _ => ZIO.succeed((None, ZIO.unit))
 
     private def sealOf(
         record: ConversationRecord,
@@ -299,19 +315,25 @@ object CellHandoff:
         to: RoutingKey.CellId,
         submission: Option[Submission],
     ): Task[String] =
-      signed(to, Purpose.Handoff, supersededBy(record).map(superseded => Payload(params = params, submission = submission, superseded = superseded)))
+      signed(
+        to = to,
+        purpose = Purpose.Handoff,
+        payload = supersededBy(record).map: (superseded, recording) =>
+          (Payload(params = params, submission = submission, superseded = superseded), recording),
+      )
 
     /** The cookie value for `to`: the seal, signed with this cell's key, behind the routing key of `to`. `payload` is made once the cell
-      * is known to have a key to sign with, and the length is checked before the value is handed on: a caller ends its conversation
-      * only with one that can be sent. */
-    private def signed[P: JsonEncoder](to: RoutingKey.CellId, purpose: String, payload: Task[P]): Task[String] =
+      * is known to have a key to sign with, with what is to be recorded for it, and the length is checked before anything is recorded and the
+      * value is handed on: a caller ends its conversation only with one that can be sent, and a value that is not sent leaves no record. */
+    private def signed[P: JsonEncoder](to: RoutingKey.CellId, purpose: String, payload: Task[(P, UIO[Unit])]): Task[String] =
       for
         own <- ZIO.fromOption(config.cellId).orElseFail(IllegalStateException("an auth that is no cell has no handoff to seal"))
         // A cell that has not read its key yet reads the cells once more before it is refused.
         key <- registry.ownHandoffKey.some
           .orElse(registry.refreshAfterMiss *> registry.ownHandoffKey.some)
           .orElseFail(NoKey(own))
-        content <- payload
+        made <- payload
+        (content, recording) = made
         body <- ZIO.fromEither(content.toJsonAST).mapError(IllegalStateException(_))
         jws <- JWT.serialize(
           claims = JWT.Claims(
@@ -321,10 +343,11 @@ object CellHandoff:
             custom = Json.Obj("purpose" -> Json.Str(purpose), "payload" -> body),
           ),
           ttl = Lifetime,
-          signature = JWT.Signature.Asymmetric(JWT.Algorithm.ES256, key.keyId, key.privateKey),
+          signature = JWT.Signature.Asymmetric(algorithm = JWT.Algorithm.ES256, keyId = key.keyId, privateKey = key.privateKey),
         )
         value = RoutingKey.encode(to, jws)
         _ <- ZIO.fail(TooLarge(value.length)).when(value.length > MaxLength)
+        _ <- recording
       yield value
 
     override def open(presented: String): IO[Refused, Opened[Payload]] = opened[Payload](Purpose.Handoff, presented)
@@ -347,7 +370,7 @@ object CellHandoff:
         jti <- obj.get("jti").flatMap(_.asString).toRight("no jti")
         purpose <- obj.get("purpose").flatMap(_.asString).toRight("no purpose")
         payload <- obj.get("payload").toRight("no payload").flatMap(_.as[P])
-      yield Claims(iss, aud, exp, jti, purpose, payload)
+      yield Claims(iss = iss, aud = aud, exp = exp, jti = jti, purpose = purpose, payload = payload)
 
     /** The keys of the cell `iss` that list `kid`: read once more from central when there are none, as a cell registered a moment ago is
       * unknown to this auth until its next refresh (at most once in [[CellRegistry.MissRefreshEvery]], whoever asks). */
@@ -370,15 +393,19 @@ object CellHandoff:
         sealer <- JWT.parseClaims[Issuer](jws).orElseFail(Refused.Forged)
         header <- JWT.parseHeader[Kid](jws).orElseFail(Refused.Forged)
         keys <- keysFor(sealer.iss, header.kid)
-        claims <- Es256Jwt.deserialize[Claims[Json]](jws, keys)(using claimsDecoder[Json]).mapError:
-          case JWT.Error.Expired(_) => Refused.Expired
-          case _ => Refused.Forged
+        // The expiry is judged below, with the leeway between cells, and not by the verifier.
+        claims <- Es256Jwt.deserialize[Claims[Json]](jws, keys, validateExpiry = false)(using claimsDecoder[Json]).orElseFail(Refused.Forged)
+        now <- Clock.instant
+        expires = Instant.ofEpochSecond(claims.exp)
+        // A seal that lives longer than a cell makes one is not a cell's: whoever holds a key could otherwise mint one that stays good for years.
+        _ <- ZIO.fail(Refused.Forged).when(expires.isAfter(now.plus(Lifetime).plus(ClockLeeway)))
+        _ <- ZIO.fail(Refused.Expired).when(expires.plus(ClockLeeway).isBefore(now))
         // The cell is inside the seal: the key in front of it only chose where it was sent.
         _ <- ZIO.fail(Refused.Elsewhere).unless(claims.aud.contains(own: String))
         // Compared after the signature, so that nothing about a seal that is not one is learned from which use it was for.
         _ <- ZIO.fail(Refused.Purpose).unless(claims.purpose == purpose)
         payload <- ZIO.fromEither(claims.payload.as[P]).orElseFail(Refused.Forged)
-      yield Opened(payload = payload, jti = claims.jti, expiresAt = Instant.ofEpochSecond(claims.exp))
+      yield Opened(payload = payload, jti = claims.jti, expiresAt = Instant.ofEpochSecond(claims.exp).plus(ClockLeeway))
 
   /** What a seal is for: the claim `purpose`. */
   object Purpose:

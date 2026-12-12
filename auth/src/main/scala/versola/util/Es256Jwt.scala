@@ -14,12 +14,12 @@ object Es256Jwt:
 
   private case class Expiring(exp: Long, jti: String) derives JsonDecoder
 
-  /** Verified against `keys` (looked up by the token's `kid`), `typ` `JWT`, `exp` and `jti` present, `exp` not past. The caller still
+  /** Verified against `keys` (looked up by the token's `kid`), `typ` `JWT`, `exp` and `jti` present, `exp` not past unless `validateExpiry` is off (a caller that allows for a clock skew judges it itself). The caller still
     * checks what the claims say: `iss`, `aud`, and takes the `jti` once. */
-  def deserialize[A: JsonDecoder](token: String, keys: JWT.PublicKeys): IO[JWT.Error, A] =
+  def deserialize[A: JsonDecoder](token: String, keys: JWT.PublicKeys, validateExpiry: Boolean = true): IO[JWT.Error, A] =
     for
       header <- JWT.parseHeader[Algorithm](token)
       _ <- ZIO.fail(JWT.Error.InvalidSignature).unless(header.alg == "ES256")
       _ <- JWT.parseClaims[Expiring](token)
-      claims <- JWT.deserialize[A](token, keys, JWT.Type.JWT)
+      claims <- JWT.deserialize[A](token, keys, JWT.Type.JWT, validateExpiry)
     yield claims

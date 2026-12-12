@@ -53,6 +53,13 @@ object AuthMetrics:
         case DepartureRefusal.Moved(_) => "moved",
     )).increment
 
+  private val handoffRefusedTotal = Metric.counter("auth_handoff_refused_total")
+
+  /** A seal another cell handed this one was refused. `reason` is a `CellHandoff.Refused.code`, a closed set: a rise of `forged` is a seal that was
+    * not made by a cell (a key that leaked, or an attempt), of `expired` or `replayed` a browser that repeats itself or cells whose clocks differ. */
+  def handoffRefused(reason: String): UIO[Unit] =
+    handoffRefusedTotal.tagged(label("reason", reason)).increment
+
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match
       case _: AuthorizeResponse.Authorized => authorize("silent")

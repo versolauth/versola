@@ -7,6 +7,7 @@ import zio.*
 import zio.http.*
 import zio.json.*
 import zio.json.ast.Json
+import zio.metrics.Metric
 import zio.test.*
 import zio.test.TestAspect.silentLogging
 
@@ -14,6 +15,7 @@ import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.interfaces.{ECPrivateKey, ECPublicKey, RSAPublicKey}
 import java.security.spec.ECGenParameterSpec
+import java.time.Instant
 
 /** The cells an auth knows (versolauth/versola#1050): what central lists, and what an auth with no cell id never asks. */
 object CellRegistrySpec extends ZIOSpecDefault:
@@ -33,10 +35,26 @@ object CellRegistrySpec extends ZIOSpecDefault:
   private def info(id: String, keys: List[Json.Obj], handoffKeys: List[Json.Obj] = Nil) =
     CellInfo(id = id, state = "open", weight = 100, regionId = "kz", publicKeys = keys, handoffKeys = handoffKeys)
 
-  private def source(cells: Vector[CellInfo], own: Option[CellSyncClient.OwnHandoffKey] = None): UIO[(CellSyncClient, Ref[Int])] =
-    Ref.make(0).map: calls =>
+  /** What central answers: `confirmed` as for a live answer (and not what a stored snapshot replays), and whether it answers at all. */
+  private case class Answer(confirmed: Boolean, answering: Boolean, signableFor: Option[Duration], own: Option[CellSyncClient.OwnHandoffKey])
+
+  private def source(
+      cells: Vector[CellInfo],
+      own: Option[CellSyncClient.OwnHandoffKey] = None,
+      answer: Option[Ref[Answer]] = None,
+  ): UIO[(CellSyncClient, Ref[Int])] =
+    for
+      calls <- Ref.make(0)
+      state <- answer.fold(Ref.make(Answer(confirmed = true, answering = true, signableFor = Some(30.minutes), own = own)))(ZIO.succeed(_))
+    yield
       val client = new CellSyncClient:
-        override def getAll = calls.update(_ + 1).as(CellSyncClient.Cells(cells, own))
+        override def getAll =
+          calls.update(_ + 1) *> state.get.flatMap: current =>
+            if current.answering then
+              ZIO.succeed(
+                CellSyncClient.Cells(cells = cells, handoffKey = current.own, signableFor = current.signableFor, confirmed = current.confirmed),
+              )
+            else ZIO.fail(RuntimeException("central is down"))
       (client, calls)
 
   private def registry(config: CoreConfig, cells: Vector[CellInfo], own: Option[CellSyncClient.OwnHandoffKey] = None) =
@@ -44,6 +62,11 @@ object CellRegistrySpec extends ZIOSpecDefault:
       (client, calls) <- source(cells, own)
       made <- CellRegistry.make(isCell = config.cellId.isDefined, source = client, config = config)
     yield (made, calls)
+
+  private def keyOf(notAfter: Option[Instant] = None) =
+    CellSyncClient.OwnHandoffKey(keyId = handoff1.keyId, privateKey = handoff1.privateKey, notAfter = notAfter)
+
+  private def usable = Metric.gauge("auth_handoff_key_usable").value.map(_.value)
 
   private val cells = Vector(
     info("kz-1", List(kz1.toPublicJwk)),
@@ -176,7 +199,7 @@ object CellRegistrySpec extends ZIOSpecDefault:
         yield assertTrue(keys.map(_.keys.getKeys.size) == Some(2), keys.exists(_.keys.getKeyByKeyId("next") != null))
       },
       test("this cell's own signing key is what central gave it, and none when it gave none") {
-        val own = CellSyncClient.OwnHandoffKey(handoff1.keyId, handoff1.privateKey)
+        val own = CellSyncClient.OwnHandoffKey(keyId = handoff1.keyId, privateKey = handoff1.privateKey, notAfter = None)
         for
           (withOwn, _) <- registry(TestEnvConfig.cellCoreConfig, cells, own = Some(own))
           (without, _) <- registry(TestEnvConfig.cellCoreConfig, cells)
@@ -192,7 +215,11 @@ object CellRegistrySpec extends ZIOSpecDefault:
       },
       test("an auth that is no cell has no signing key, and knows no handoff keys") {
         for
-          (made, _) <- registry(TestEnvConfig.coreConfig, cells, own = Some(CellSyncClient.OwnHandoffKey(handoff1.keyId, handoff1.privateKey)))
+          (made, _) <- registry(
+            TestEnvConfig.coreConfig,
+            cells,
+            own = Some(CellSyncClient.OwnHandoffKey(keyId = handoff1.keyId, privateKey = handoff1.privateKey, notAfter = None)),
+          )
           own <- made.ownHandoffKey
           keys <- made.handoffKeysOf("kz-2")
         yield assertTrue(own.isEmpty, keys.isEmpty)
@@ -231,17 +258,84 @@ object CellRegistrySpec extends ZIOSpecDefault:
         asked <- calls.get
       yield assertTrue(asked == 0)
     },
-    test("a cell reads them once at start, and again on the configuration interval") {
+    test("a cell reads them once at start, and again on its own interval, cells-refresh-interval, 15 seconds unless configured") {
       for
         (client, calls) <- source(cells)
         made <- CellRegistry.make(isCell = true, source = client, config = TestEnvConfig.cellCoreConfig)
         atStart <- calls.get
-        _ <- TestClock.adjust(TestEnvConfig.cellCoreConfig.configurationCacheRefreshInterval + 1.second)
+        _ <- TestClock.adjust(CoreConfig.DefaultCellsRefreshInterval + 1.second)
         _ <- calls.get.repeatWhile(_ < 2).timeout(5.seconds)
         later <- calls.get
-      yield assertTrue(atStart == 1, later >= 2)
+      yield assertTrue(atStart == 1, later >= 2, TestEnvConfig.cellCoreConfig.cellsRefreshIntervalOrDefault == 15.seconds)
     },
-  ).provide(Scope.default) @@ silentLogging
+    test("cells-refresh-interval is between 5 seconds and 5 minutes") {
+      def problem(value: Option[Duration]) = TestEnvConfig.cellCoreConfig.copy(cellsRefreshInterval = value).cellsRefreshIntervalProblem
+      assertTrue(
+        problem(None).isEmpty,
+        problem(Some(5.seconds)).isEmpty,
+        problem(Some(5.minutes)).isEmpty,
+        problem(Some(4.seconds)).isDefined,
+        problem(Some(301.seconds)).isDefined,
+        problem(Some(Duration.Zero)).isDefined,
+      )
+    },
+    suite("the key this cell may sign with")(
+      test("what was read from the stored snapshot signs nothing until central has answered") {
+        for
+          answer <- Ref.make(Answer(confirmed = false, answering = true, signableFor = Some(30.minutes), own = Some(keyOf())))
+          (client, _) <- source(cells, answer = Some(answer))
+          made <- CellRegistry.make(isCell = true, source = client, config = TestEnvConfig.cellCoreConfig)
+          fromSnapshot <- made.ownHandoffKey
+          gaugeBefore <- usable
+          _ <- answer.update(_.copy(confirmed = true))
+          _ <- made.refresh
+          confirmed <- made.ownHandoffKey
+          gaugeAfter <- usable
+        yield assertTrue(fromSnapshot.isEmpty, gaugeBefore == 0.0, confirmed.map(_.keyId) == Some(handoff1.keyId), gaugeAfter == 1.0)
+      },
+      test("a key is signed with for signableFor after the last successful read, and not after, whatever the cells say") {
+        for
+          answer <- Ref.make(Answer(confirmed = true, answering = true, signableFor = Some(30.minutes), own = Some(keyOf())))
+          (client, _) <- source(cells, answer = Some(answer))
+          made <- CellRegistry.make(isCell = true, source = client, config = TestEnvConfig.cellCoreConfig)
+          _ <- answer.update(_.copy(answering = false))
+          _ <- TestClock.adjust(29.minutes)
+          before <- made.ownHandoffKey
+          _ <- TestClock.adjust(2.minutes)
+          after <- made.ownHandoffKey
+          // the gauge trips with the clock, without a change to the registry
+          _ <- TestClock.adjust(10.seconds)
+          gauge <- usable
+          _ <- answer.update(_.copy(answering = true))
+          _ <- made.refresh
+          again <- made.ownHandoffKey
+        yield assertTrue(before.isDefined, after.isEmpty, gauge == 0.0, again.isDefined)
+      } @@ TestAspect.sequential,
+      test("a key past its notAfter is not signed with, although central was read a moment ago") {
+        for
+          answer <- Ref.make(Answer(
+            confirmed = true,
+            answering = true,
+            signableFor = Some(30.minutes),
+            own = Some(keyOf(Some(Instant.EPOCH.plusSeconds(60)))),
+          ))
+          (client, _) <- source(cells, answer = Some(answer))
+          made <- CellRegistry.make(isCell = true, source = client, config = TestEnvConfig.cellCoreConfig)
+          early <- made.ownHandoffKey
+          _ <- TestClock.setTime(Instant.EPOCH.plusSeconds(60))
+          late <- made.ownHandoffKey
+        yield assertTrue(early.isDefined, late.isEmpty)
+      },
+      test("central that names no signableFor gives no permission to sign") {
+        for
+          answer <- Ref.make(Answer(confirmed = true, answering = true, signableFor = None, own = Some(keyOf())))
+          (client, _) <- source(cells, answer = Some(answer))
+          made <- CellRegistry.make(isCell = true, source = client, config = TestEnvConfig.cellCoreConfig)
+          key <- made.ownHandoffKey
+        yield assertTrue(key.isEmpty)
+      },
+    ),
+  ).provide(Scope.default) @@ silentLogging @@ TestAspect.sequential
 
 /** What central answers `/configuration/cells/sync` with, as an auth reads it. */
 object CellSyncClientSpec extends ZIOSpecDefault:
@@ -274,6 +368,36 @@ object CellSyncClientSpec extends ZIOSpecDefault:
   private def answering(body: Json, status: Status = Status.Ok) =
     TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ => ZIO.succeed(Response.json(body.toJson).status(status))).toRoutes)
 
+  /** What central answers: in full with an `ETag` while the version differs from `If-None-Match`, `304` when it is the one it holds. */
+  def central(security: SecurityService, version: Ref[String], requests: Ref[List[Request]], withEtag: Boolean = true, unreadable: Boolean = false) =
+    for
+      sent <-
+        if unreadable then ZIO.succeed(Json.Obj("keyId" -> Json.Str(ownPair.keyId), "privateKey" -> Json.Str("not base64!")))
+        else
+          handoffKey(security, ownPair.keyId, ownPair.privateKey.getEncoded, TestEnvConfig.authKeyPair.publicKey)
+            .map(_.add("notAfter", Json.Str("2026-12-12T10:00:00Z")))
+      _ <- TestClient.addRoutes(
+        Handler.fromFunctionZIO[Request]: request =>
+          for
+            _ <- requests.update(_ :+ request)
+            current <- version.get
+            matched = request.headers.get("If-None-Match").contains(s"\"$current\"")
+          yield
+            if matched then Response.status(Status.NotModified).addHeader(Header.Custom("ETag", s"\"$current\""))
+            else
+              val answer = Response.json(
+                Json.Obj(
+                  "cells" -> Json.Arr(cell(TestEnvConfig.anotherCellKeyPair.toPublicJwk, ownPair.toPublicJwk)),
+                  "handoffKey" -> sent,
+                  "signableFor" -> Json.Str("PT30M"),
+                  "version" -> Json.Str(current),
+                ).toJson,
+              )
+              if withEtag then answer.addHeader(Header.Custom("ETag", s"\"$current\"")) else answer
+        .toRoutes,
+      )
+    yield ()
+
   def spec = suite("CellSyncClient")(
     test("asks central's cells sync endpoint and reads the cells with their keys, and none of this cell's own when central sends none") {
       val jwk = TestEnvConfig.anotherCellKeyPair.toPublicJwk
@@ -284,7 +408,7 @@ object CellSyncClientSpec extends ZIOSpecDefault:
         body = Json.Obj("cells" -> Json.Arr(cell(jwk, handoff)))
         _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](request => seen.set(Some(request)).as(Response.json(body.toJson))).toRoutes)
         client <- ZIO.service[Client]
-        read <- CellSyncClient.Impl(TestEnvConfig.cellCoreConfig, tokenService(client), security).getAll
+        read <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security).flatMap(_.getAll)
         request <- seen.get.someOrFail(RuntimeException("no request captured"))
       yield assertTrue(
         request.method == Method.GET,
@@ -301,7 +425,7 @@ object CellSyncClientSpec extends ZIOSpecDefault:
         sent <- handoffKey(security, ownPair.keyId, ownPair.privateKey.getEncoded, TestEnvConfig.authKeyPair.publicKey)
         _ <- answering(Json.Obj("cells" -> Json.Arr(cell(TestEnvConfig.anotherCellKeyPair.toPublicJwk, ownPair.toPublicJwk)), "handoffKey" -> sent))
         client <- ZIO.service[Client]
-        read <- CellSyncClient.Impl(TestEnvConfig.cellCoreConfig, tokenService(client), security).getAll
+        read <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security).flatMap(_.getAll)
       yield assertTrue(
         read.handoffKey.map(_.keyId) == Some(ownPair.keyId),
         read.handoffKey.map(_.privateKey.getEncoded.toList) == Some(ownPair.privateKey.getEncoded.toList),
@@ -316,7 +440,7 @@ object CellSyncClientSpec extends ZIOSpecDefault:
         for
           _ <- answering(Json.Obj("cells" -> Json.Arr(cell(TestEnvConfig.anotherCellKeyPair.toPublicJwk, ownPair.toPublicJwk)), "handoffKey" -> sent))
           client <- ZIO.service[Client]
-          cells <- CellSyncClient.Impl(TestEnvConfig.cellCoreConfig, tokenService(client), security).getAll
+          cells <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security).flatMap(_.getAll)
         yield cells
       for
         security <- ZIO.service[SecurityService]
@@ -340,7 +464,7 @@ object CellSyncClientSpec extends ZIOSpecDefault:
           override def find(key: String) = stored.get.map(_.find(_.key == key))
           override def save(record: ConfigSnapshot.Record) = stored.update(record :: _)
         snapshot <- ConfigSnapshot.make(repository, TestEnvConfig.cellCoreConfig.central.snapshotKey)
-        read <- CellSyncClient.Impl(TestEnvConfig.cellCoreConfig, tokenService(client, snapshot), security).getAll
+        read <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client, snapshot), security).flatMap(_.getAll)
         // written by a fiber of its own, after the answer is handed on
         records <- stored.get.repeatUntil(_.nonEmpty)
         body = records.headOption.map(record => String(record.body, StandardCharsets.UTF_8)).getOrElse("")
@@ -355,12 +479,95 @@ object CellSyncClientSpec extends ZIOSpecDefault:
         !body.contains(Base64.urlEncode(ownPair.privateKey.getS.toByteArray)),
       )
     },
+    suite("the conditional read")(
+      test(
+        "the first read is in full, with the notAfter and the signableFor central named; the next sends the version and a 304 confirms what is held",
+      ) {
+        for
+          security <- ZIO.service[SecurityService]
+          version <- Ref.make("v1")
+          requests <- Ref.make(List.empty[Request])
+          _ <- central(security, version, requests)
+          client <- ZIO.service[Client]
+          sync <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security)
+          first <- sync.getAll
+          second <- sync.getAll
+          seen <- requests.get.map(_.map(_.headers.get("If-None-Match")))
+        yield assertTrue(
+          seen == List(None, Some("\"v1\"")),
+          first.confirmed,
+          first.signableFor == Some(30.minutes),
+          first.handoffKey.flatMap(_.notAfter) == Some(Instant.parse("2026-12-12T10:00:00Z")),
+          // the 304 has no body, and what is held stands, with its key
+          second == first,
+        )
+      },
+      test("a version that has changed is read in full again") {
+        for
+          security <- ZIO.service[SecurityService]
+          version <- Ref.make("v1")
+          requests <- Ref.make(List.empty[Request])
+          _ <- central(security, version, requests)
+          client <- ZIO.service[Client]
+          sync <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security)
+          _ <- sync.getAll
+          _ <- version.set("v2")
+          _ <- sync.getAll
+          third <- sync.getAll
+          seen <- requests.get.map(_.map(_.headers.get("If-None-Match")))
+        yield assertTrue(seen == List(None, Some("\"v1\""), Some("\"v2\"")), third.handoffKey.isDefined)
+      },
+      test(
+        "an answer that central did not give itself (what a stored snapshot replays, with no ETag) is not confirmed and no version is held for it",
+      ) {
+        for
+          security <- ZIO.service[SecurityService]
+          version <- Ref.make("v1")
+          requests <- Ref.make(List.empty[Request])
+          _ <- central(security, version, requests, withEtag = false)
+          client <- ZIO.service[Client]
+          sync <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security)
+          first <- sync.getAll
+          _ <- sync.getAll
+          seen <- requests.get.map(_.map(_.headers.get("If-None-Match")))
+        yield assertTrue(!first.confirmed, seen == List(None, None))
+      },
+      test("an own key that cannot be read holds no version: the next read is in full and never a 304 for a state that lacks the key") {
+        for
+          security <- ZIO.service[SecurityService]
+          version <- Ref.make("v1")
+          requests <- Ref.make(List.empty[Request])
+          _ <- central(security, version, requests, unreadable = true)
+          client <- ZIO.service[Client]
+          sync <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security)
+          first <- sync.getAll
+          second <- sync.getAll
+          seen <- requests.get.map(_.map(_.headers.get("If-None-Match")))
+        yield assertTrue(first.handoffKey.isEmpty, second.handoffKey.isEmpty, seen == List(None, None))
+      },
+      test("a read in full is made again after FullReadEvery, whatever the version, so that the stored snapshot is renewed") {
+        for
+          security <- ZIO.service[SecurityService]
+          version <- Ref.make("v1")
+          requests <- Ref.make(List.empty[Request])
+          _ <- central(security, version, requests)
+          client <- ZIO.service[Client]
+          sync <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security)
+          _ <- sync.getAll
+          _ <- TestClock.adjust(CellSyncClient.FullReadEvery.minusSeconds(1))
+          _ <- sync.getAll
+          _ <- TestClock.adjust(2.seconds)
+          _ <- sync.getAll
+          seen <- requests.get.map(_.map(_.headers.get("If-None-Match").isDefined))
+        yield assertTrue(seen == List(false, true, false))
+      },
+    ),
     test("fails, rather than reading no cells, when central refuses or answers something else") {
       for
         security <- ZIO.service[SecurityService]
         _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ => ZIO.succeed(Response.json("{}").status(Status.Unauthorized))).toRoutes)
         client <- ZIO.service[Client]
-        result <- CellSyncClient.Impl(TestEnvConfig.cellCoreConfig, tokenService(client), security).getAll.either
+        result <- CellSyncClient.make(TestEnvConfig.cellCoreConfig, tokenService(client), security).flatMap(_.getAll).either
       yield assertTrue(result.isLeft)
     },
   ).provide(TestClient.layer, SecureRandom.live, SecurityService.live) @@ silentLogging

@@ -3,11 +3,13 @@ package versola.central.configuration.topology
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.{EdgeGroup, EdgeId, EdgeRecord, EdgeRepository}
 import versola.util.{DatabaseSpecBase, Secret}
+import zio.*
 import zio.json.ast.Json
 import zio.test.*
 
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.collection.mutable.ListBuffer
 
 trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env]:
@@ -183,9 +185,9 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           added <- env.repository.addHandoffKey(handoffKey(cell.id, "key-later", later), _ => true)
           // written out of order: what is read is ordered by `sign_from`
           earlier <- env.repository.addHandoffKey(handoffKey(cell.id, "key-earlier", created.minusSeconds(60)), _ => true)
-          ofCell <- env.repository.getHandoffKeysOf(cell.id)
-          ofOther <- env.repository.getHandoffKeysOf(other.id)
-          ofNone <- env.repository.getHandoffKeysOf(CellId("topology-spec-none"))
+          ofCell <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
+          ofOther <- env.repository.getHandoffKeys.map(_.filter(_.cellId == other.id))
+          ofNone <- env.repository.getHandoffKeys.map(_.filter(_.cellId == CellId("topology-spec-none")))
           all <- env.repository.getHandoffKeys
         yield assertTrue(
           added,
@@ -204,12 +206,12 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
           refused <- env.repository.addHandoffKey(handoffKey(cell.id, "key-refused"), keys => { seen += keys.map(_.keyId); false })
-          afterRefusal <- env.repository.getHandoffKeysOf(cell.id)
+          afterRefusal <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
           accepted <-
             env.repository.addHandoffKey(handoffKey(cell.id, "key-second", created.plusSeconds(900)), keys => { seen += keys.map(_.keyId); true })
           // a second attempt that was decided on the keys before the first one: it is asked again, and refuses
           stale <- env.repository.addHandoffKey(handoffKey(cell.id, "key-stale", created.plusSeconds(901)), keys => keys.size < 2)
-          afterAll <- env.repository.getHandoffKeysOf(cell.id)
+          afterAll <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(
           !refused,
           afterRefusal.map(_.keyId) == Vector("key-first"),
@@ -238,8 +240,8 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createCell(other, handoffKey(other.id, "key-of-other"))
           _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-pending", created.plusSeconds(900)), _ => true)
           replaced <- env.repository.replaceHandoffKeys(handoffKey(cell.id, "key-new", created.plusSeconds(3600)))
-          ofCell <- env.repository.getHandoffKeysOf(cell.id)
-          ofOther <- env.repository.getHandoffKeysOf(other.id)
+          ofCell <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
+          ofOther <- env.repository.getHandoffKeys.map(_.filter(_.cellId == other.id))
         yield assertTrue(
           replaced,
           ofCell.map(_.keyId) == Vector("key-new"),
@@ -255,16 +257,39 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-second", created.plusSeconds(900)), _ => true)
           _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-third", created.plusSeconds(1800)), _ => true)
           _ <- env.repository.deleteHandoffKeys(Vector.empty)
-          untouched <- env.repository.getHandoffKeysOf(cell.id)
+          untouched <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
           _ <- env.repository.deleteHandoffKeys(Vector("key-first", "key-nowhere"))
-          afterFirst <- env.repository.getHandoffKeysOf(cell.id)
+          afterFirst <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
           _ <- env.repository.deleteHandoffKeys(Vector("key-first"))
-          again <- env.repository.getHandoffKeysOf(cell.id)
+          again <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(
           untouched.map(_.keyId) == Vector("key-first", "key-second", "key-third"),
           afterFirst.map(_.keyId) == Vector("key-second", "key-third"),
           again.map(_.keyId) == afterFirst.map(_.keyId),
         )
+      },
+      test("deleting a cell waits for a key that is being added to it, and removes that key as well, instead of failing on the foreign key") {
+        val inside = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val holding: Vector[CellHandoffKey] => Boolean = _ =>
+          inside.countDown()
+          release.await(10, TimeUnit.SECONDS)
+          true
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          adding <- env.repository.addHandoffKey(handoffKey(cell.id, "key-late", created.plusSeconds(900)), holding).fork
+          _ <- ZIO.attemptBlocking(inside.await(10, TimeUnit.SECONDS))
+          deleting <- env.repository.deleteCell(cell.id).fork
+          // the add holds the lock of the cell's row; the delete is behind it, and the add is let go once the delete had its chance to run ahead
+          _ <- ZIO.attemptBlocking(Thread.sleep(300))
+          _ <- ZIO.succeed(release.countDown())
+          added <- adding.join
+          deleted <- deleting.join
+          keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
+          cells <- env.repository.getCells
+        yield assertTrue(added, deleted, keys.isEmpty, !cells.exists(_.id == cell.id))
       },
       test("deleting or retiring a cell removes all of its keys, however many it has") {
         val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))

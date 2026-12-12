@@ -1207,13 +1207,17 @@ for (const scheme of ['light', 'dark'] as const) {
 
 /**
  * The handoff key of a cell: which key it signs a sign-in with when it hands the person to another cell, since when, and the way to replace it
- * at once (`POST /configuration/cells/handoff-key/rotate`, `edges:manage`). The key itself is never shown.
+ * (`POST /configuration/cells/handoff-key/rotate`, `edges:manage`). The key itself is never shown. Every cell has a replacement within one
+ * `cells-refresh-interval` of `auth`, 15 seconds by default: the texts say exactly that, and never "at once" or a fixed schedule.
  */
 const withKey = (id: string, keyId: string, extra: Record<string, unknown> = {}) =>
   ({ ...cell(id, 'almaty', 'open', 100), handoffKey: { keyId, since: '2026-12-01T10:00:00Z', ...extra } });
 const keyState = { ...topology, cells: [withKey('kz-1', 'a1b2c3-1'), cell('kz-3', 'astana', 'open', 100)] };
 const keyCard = (page: import('@playwright/test').Page) => panel(page, 'kz-1').getByRole('region', { name: 'Sign-in handoff' });
 const replaceButton = (page: import('@playwright/test').Page) => keyCard(page).getByRole('button', { name: 'Replace key for cell kz-1' });
+/** The same button while its request runs: it is named by its visible text then, `Replacing…`. */
+const keyButton = (page: import('@playwright/test').Page) => keyCard(page).locator('button[data-replace-key]');
+const replaceDialog = (page: import('@playwright/test').Page) => page.getByRole('dialog', { name: 'Replace handoff key' });
 const rotateRequests = (api: { requests: Array<{ method: string; pathname: string }> }) =>
   api.requests.filter(request => request.method === 'POST' && request.pathname === '/configuration/cells/handoff-key/rotate') as unknown as Array<{ body: unknown }>;
 
@@ -1222,6 +1226,11 @@ async function openKey(page: import('@playwright/test').Page, state: Record<stri
   await page.getByRole('button', { name: 'Open cell kz-1' }).click();
   await expect(keyCard(page)).toBeVisible();
   return harness;
+}
+
+async function confirmReplace(page: import('@playwright/test').Page) {
+  await replaceButton(page).click();
+  await replaceDialog(page).getByRole('button', { name: 'Replace key' }).click();
 }
 
 test('a cell shows which key it signs a sign-in with and since when, and the key id, and not a key', async ({ page }) => {
@@ -1234,6 +1243,20 @@ test('a cell shows which key it signs a sign-in with and since when, and the key
   await expect(card).not.toContainText('Replaced automatically');
   await expect(card).not.toContainText('No key');
   await expect(card.getByRole('button', { name: 'Replace key for cell kz-1' })).toHaveText('Replace key');
+  await expect(card).toContainText('replaces it on a schedule');
+  await expect(card).not.toContainText('30 days');
+  await expect(card).not.toContainText('at once');
+});
+
+test.describe('in a zone other than UTC', () => {
+  test.use({ timezoneId: 'Asia/Almaty' });
+
+  test('the times of the key are shown with the zone they are in', async ({ page }) => {
+    await openKey(page, { ...topology, cells: [withKey('kz-1', 'a1b2c3-1', { next: '2026-12-31T10:00:00Z' })] });
+
+    await expect(keyCard(page)).toContainText('In use since Dec 1, 2026, 15:00:00 (UTC+5)');
+    await expect(keyCard(page)).toContainText('Replaced automatically at Dec 31, 2026, 15:00:00 (UTC+5)');
+  });
 });
 
 test('a replacement that is already published is announced with the time it takes over', async ({ page }) => {
@@ -1243,29 +1266,35 @@ test('a replacement that is already published is announced with the time it take
   await expect(keyCard(page)).toContainText('Replaced automatically at Dec 31, 2026');
 });
 
-test('a cell with no key says that a sign-in handed over from it cannot be signed, and offers to create one', async ({ page }) => {
+test('a cell with no key says that it cannot sign a hand-over, and offers no separate create button', async ({ page }) => {
   await openKey(page, topology);
 
   const card = keyCard(page);
   await expect(card).toContainText('No key');
-  await expect(card).toContainText('cannot be signed');
+  await expect(card).toContainText('cannot sign a sign-in it hands over to another cell');
   await expect(card).not.toContainText('In use since');
-  await expect(card.getByRole('button', { name: 'Replace key for cell kz-1' })).toHaveCount(0);
-  await expect(card.getByRole('button', { name: 'Create key for cell kz-1' })).toHaveText('Create key');
+  await expect(card.getByRole('button', { name: /Create key/ })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Replace key for cell kz-1' })).toHaveText('Replace key');
+  await expect(card).toContainText("Makes the cell's key");
+  await expect(card).not.toContainText('previous key');
 });
 
-test('Replace key asks first and says what happens; cancelling sends nothing', async ({ page }) => {
+test('Replace key asks first and says what happens, how long it takes and what it costs; cancelling sends nothing', async ({ page }) => {
   const api = await openKey(page);
 
   await replaceButton(page).click();
-  const dialog = page.getByRole('dialog', { name: 'Replace handoff key' });
+  const dialog = replaceDialog(page);
   await expect(dialog).toContainText('Replace the sign-in handoff key of cell kz-1?');
-  await expect(dialog).toContainText('gets a new key now');
-  await expect(dialog).toContainText('the previous one stops being accepted at once');
-  await expect(dialog).toContainText('a sign-in handed over from this cell in the last minute fails');
+  await expect(dialog).toContainText('Central makes a new key and deletes the previous one now');
+  await expect(dialog).toContainText('Every cell has the change within about 15 seconds');
+  await expect(dialog).toContainText('one refresh interval of the cells, 15 seconds unless it was changed');
+  await expect(dialog).toContainText('a sign-in handed over from this cell can fail');
   await expect(dialog).toContainText('the person has to start it again');
   await expect(dialog).toContainText('Use this when the key may have leaked');
-  await expect(dialog).toContainText('replaced automatically every 30 days anyway');
+  await expect(dialog).toContainText('central also replaces the key on a schedule');
+  await expect(dialog).not.toContainText('30 days');
+  await expect(dialog).not.toContainText('at once');
+  await expect(dialog).not.toContainText('from now');
   await expect(dialog.getByRole('button', { name: 'Replace key' })).toBeVisible();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
 
@@ -1274,7 +1303,20 @@ test('Replace key asks first and says what happens; cancelling sends nothing', a
   await expect(keyCard(page)).toContainText('a1b2c3-1');
 });
 
-test('confirming sends one request with the cell id, disables the button meanwhile, and the row shows the new key', async ({ page }) => {
+test('Escape closes the confirmation and sends nothing', async ({ page }) => {
+  const api = await openKey(page);
+
+  await replaceButton(page).click();
+  await expect(replaceDialog(page)).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  await expect(replaceDialog(page)).toHaveCount(0);
+  expect(rotateRequests(api)).toEqual([]);
+  await expect(keyCard(page)).toContainText('a1b2c3-1');
+  await expect(keyCard(page)).not.toContainText('was replaced');
+});
+
+test('confirming sends one request with the cell id, disables the button meanwhile, and the row shows the new key as central says it', async ({ page }) => {
   const api = await openKey(page);
   let release: () => void = () => {};
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -1282,24 +1324,104 @@ test('confirming sends one request with the cell id, disables the button meanwhi
   const sent: unknown[] = [];
   await page.route('**/configuration/cells/handoff-key/rotate', async route => { sent.push(route.request().postDataJSON()); await held; await route.fallback(); });
 
-  await replaceButton(page).click();
-  await page.getByRole('dialog', { name: 'Replace handoff key' }).getByRole('button', { name: 'Replace key' }).click();
+  await confirmReplace(page);
 
-  // Pending: the button says so, is disabled, and a second click on it sends nothing more.
-  const pending = keyCard(page).getByRole('button', { name: 'Replace key for cell kz-1' });
+  // Pending: the button says so and is disabled and busy, so a second click cannot send anything more.
+  const pending = keyButton(page);
   await expect(pending).toBeDisabled();
+  await expect(pending).toHaveAttribute('aria-busy', 'true');
   await expect(pending).toHaveText('Replacing…');
-  await pending.click({ force: true });
-  await page.waitForTimeout(300);
-  expect(sent).toEqual([{ cellId: 'kz-1' }]);
+  await expect.poll(() => sent.length).toBe(1);
   release();
 
   await expect(keyCard(page)).toContainText('The handoff key of kz-1 was replaced');
+  await expect(keyCard(page)).toContainText('Every cell has the change within about 15 seconds');
+  await expect(keyCard(page)).toContainText('until then a sign-in handed over from this cell can fail');
+  await expect(keyCard(page)).not.toContainText('signs from now');
   await expect(keyCard(page)).toContainText('kz-1-handoff-2');
   await expect(keyCard(page)).not.toContainText('a1b2c3-1');
   await expect(replaceButton(page)).toBeEnabled();
+  expect(sent).toEqual([{ cellId: 'kz-1' }]);
   expect(rotateRequests(api)).toHaveLength(1);
   expect(rotateRequests(api)[0].body).toEqual({ cellId: 'kz-1' });
+});
+
+test('after the replacement the time of the key is the one central answers, never this computer\'s clock', async ({ page }) => {
+  await openKey(page);
+  // The clock of this browser says another year than central does.
+  await page.clock.setFixedTime(new Date('2030-03-03T03:03:03Z'));
+  let replaced = false;
+  await page.route('**/configuration/cells/handoff-key/rotate', async route => { await route.fallback(); replaced = true; });
+  await page.route('**/configuration/topology', route => replaced
+    ? route.fulfill({ json: { ...topology, cells: [withKey('kz-1', 'kz-1-handoff-2')].map(own => ({ ...own, handoffKey: { keyId: 'kz-1-handoff-2', since: '2026-12-05T10:00:00Z' } })), retiredCells: [] } })
+    : route.fallback());
+
+  await confirmReplace(page);
+
+  await expect(keyCard(page)).toContainText('kz-1-handoff-2');
+  await expect(keyCard(page)).toContainText('In use since Dec 5, 2026');
+  await expect(keyCard(page)).not.toContainText('2030');
+});
+
+test('when the screen cannot read the new time it says so, and shows no time of its own', async ({ page }) => {
+  await openKey(page);
+  let replaced = false;
+  await page.route('**/configuration/topology', route => replaced ? route.abort('failed') : route.fallback());
+  await page.route('**/configuration/cells/handoff-key/rotate', async route => { await route.fallback(); replaced = true; });
+
+  await confirmReplace(page);
+
+  await expect(keyCard(page)).toContainText('kz-1-handoff-2');
+  await expect(keyCard(page)).toContainText('shown when this page next reads central');
+  await expect(keyCard(page)).not.toContainText('In use since');
+});
+
+test('focus comes back to the button when the request ends, whether it was done or refused', async ({ page }) => {
+  await openKey(page);
+  await confirmReplace(page);
+  await expect(keyCard(page)).toContainText('was replaced');
+  await expect(replaceButton(page)).toBeFocused();
+
+  await page.route('**/configuration/cells/handoff-key/rotate', route => route.fulfill({ status: 503, contentType: 'text/plain', body: 'central could not store the new key' }));
+  await confirmReplace(page);
+  await expect(keyCard(page).getByRole('alert')).toBeVisible();
+  await expect(replaceButton(page)).toBeFocused();
+});
+
+test('the result belongs to the panel it was made in: closing it or opening another cell clears it', async ({ page }) => {
+  await openKey(page, { ...topology, cells: [withKey('kz-1', 'a1b2c3-1'), withKey('kz-3', 'd4e5f6-1')] });
+  await confirmReplace(page);
+  await expect(keyCard(page).getByRole('status')).toContainText('was replaced');
+
+  // closed, then opened again
+  await panel(page, 'kz-1').getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(keyCard(page)).toBeVisible();
+  await expect(keyCard(page).getByRole('status')).toHaveCount(0);
+  await expect(keyCard(page)).not.toContainText('was replaced');
+
+  // another cell opened in between
+  await confirmReplace(page);
+  await expect(keyCard(page).getByRole('status')).toContainText('was replaced');
+  await panel(page, 'kz-1').getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await expect(panel(page, 'kz-3').getByRole('region', { name: 'Sign-in handoff' })).toBeVisible();
+  await expect(panel(page, 'kz-3').getByRole('status')).toHaveCount(0);
+  await panel(page, 'kz-3').getByRole('button', { name: 'Close' }).click();
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(keyCard(page)).not.toContainText('was replaced');
+});
+
+test('a banner in the card sits inside the card\'s spacing, not on its border', async ({ page }) => {
+  await openKey(page);
+  await confirmReplace(page);
+  const banner = keyCard(page).getByRole('status');
+  await expect(banner).toBeVisible();
+  const card = await keyCard(page).boundingBox();
+  const box = await banner.boundingBox();
+  // the card's inner spacing is 1.5rem on the sides, 1rem above
+  expect(box!.x - card!.x).toBeGreaterThanOrEqual(23);
+  expect((card!.x + card!.width) - (box!.x + box!.width)).toBeGreaterThanOrEqual(23);
 });
 
 test('a refusal of central is shown in the card with its message, and the row keeps the old key', async ({ page }) => {
@@ -1310,8 +1432,7 @@ test('a refusal of central is shown in the card with its message, and the row ke
     return route.fulfill({ status: 503, contentType: 'text/plain', body: 'central could not store the new key' });
   });
 
-  await replaceButton(page).click();
-  await page.getByRole('dialog', { name: 'Replace handoff key' }).getByRole('button', { name: 'Replace key' }).click();
+  await confirmReplace(page);
 
   const alert = keyCard(page).getByRole('alert');
   await expect(alert).toContainText('central could not store the new key');
@@ -1320,14 +1441,48 @@ test('a refusal of central is shown in the card with its message, and the row ke
   expect(sent).toEqual([{ cellId: 'kz-1' }]);
 });
 
-test('creating the key of a cell that has none sends the same request and shows the key', async ({ page }) => {
+test('a cell that central does not know (404) is reported in the card and the row keeps the old key', async ({ page }) => {
+  await openKey(page);
+  await page.route('**/configuration/cells/handoff-key/rotate', route =>
+    route.fulfill({ status: 404, contentType: 'text/plain', body: "cell 'kz-1' does not exist" }));
+
+  await confirmReplace(page);
+
+  await expect(keyCard(page).getByRole('alert')).toContainText("cell 'kz-1' does not exist");
+  await expect(keyCard(page)).toContainText('a1b2c3-1');
+  await expect(keyCard(page)).not.toContainText('was replaced');
+  await expect(replaceButton(page)).toBeEnabled();
+});
+
+test('a refusal for lack of permission (403) is reported in the card and the row keeps the old key', async ({ page }) => {
+  await openKey(page);
+  await page.route('**/configuration/cells/handoff-key/rotate', route =>
+    route.fulfill({ status: 403, contentType: 'text/plain', body: 'edges:manage is required' }));
+
+  await confirmReplace(page);
+
+  await expect(keyCard(page).getByRole('alert')).toContainText('edges:manage is required');
+  await expect(keyCard(page)).toContainText('a1b2c3-1');
+  await expect(keyCard(page)).not.toContainText('was replaced');
+  await expect(replaceButton(page)).toBeEnabled();
+});
+
+test('a network failure is reported in the card and the row keeps the old key', async ({ page }) => {
+  await openKey(page);
+  await page.route('**/configuration/cells/handoff-key/rotate', route => route.abort('failed'));
+
+  await confirmReplace(page);
+
+  await expect(keyCard(page).getByRole('alert')).toBeVisible();
+  await expect(keyCard(page)).toContainText('a1b2c3-1');
+  await expect(keyCard(page)).not.toContainText('was replaced');
+  await expect(replaceButton(page)).toBeEnabled();
+});
+
+test('replacing the key of a cell that has none sends the same request and shows the key', async ({ page }) => {
   const api = await openKey(page, topology);
 
-  await keyCard(page).getByRole('button', { name: 'Create key for cell kz-1' }).click();
-  const dialog = page.getByRole('dialog', { name: 'Create handoff key' });
-  await expect(dialog).toContainText('gets its first key now');
-  await expect(dialog).not.toContainText('stops being accepted');
-  await dialog.getByRole('button', { name: 'Create key' }).click();
+  await confirmReplace(page);
 
   await expect(keyCard(page)).toContainText('In use since');
   await expect(keyCard(page)).not.toContainText('No key');
@@ -1359,12 +1514,41 @@ test('a long cell id and the key card stay inside the panel at 1024 wide, and th
 });
 
 for (const scheme of ['light', 'dark'] as const) {
-  test(`the key card and its confirmation pass the accessibility checks in the ${scheme} theme`, async ({ page }) => {
+  test(`the key card in each of its states and its confirmation pass the accessibility checks in the ${scheme} theme`, async ({ page }) => {
     await page.emulateMedia({ colorScheme: scheme });
     await openKey(page, { ...keyState, cells: [withKey('kz-1', 'a1b2c3-1', { next: '2026-12-31T10:00:00Z' })] });
     expect(await axe(page)).toEqual([]);
     await replaceButton(page).click();
-    await expect(page.getByRole('dialog', { name: 'Replace handoff key' })).toBeVisible();
+    await expect(replaceDialog(page)).toBeVisible();
+    expect(await axe(page)).toEqual([]);
+    await replaceDialog(page).getByRole('button', { name: 'Cancel' }).click();
+
+    // pending
+    let release: () => void = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    await page.route('**/configuration/cells/handoff-key/rotate', async route => { await held; await route.fallback(); });
+    await confirmReplace(page);
+    await expect(keyButton(page)).toHaveAttribute('aria-busy', 'true');
+    await expect(keyButton(page)).toHaveText('Replacing…');
+    expect(await axe(page)).toEqual([]);
+    release();
+
+    // success
+    await expect(keyCard(page).getByRole('status')).toBeVisible();
+    expect(await axe(page)).toEqual([]);
+
+    // error
+    await page.unroute('**/configuration/cells/handoff-key/rotate');
+    await page.route('**/configuration/cells/handoff-key/rotate', route => route.fulfill({ status: 503, contentType: 'text/plain', body: 'central could not store the new key' }));
+    await confirmReplace(page);
+    await expect(keyCard(page).getByRole('alert')).toBeVisible();
+    expect(await axe(page)).toEqual([]);
+  });
+
+  test(`a cell with no key passes the accessibility checks in the ${scheme} theme`, async ({ page }) => {
+    await page.emulateMedia({ colorScheme: scheme });
+    await openKey(page, topology);
+    await expect(keyCard(page)).toContainText('No key');
     expect(await axe(page)).toEqual([]);
   });
 }

@@ -79,7 +79,9 @@ object CentralSyncTokenService:
     // the 3xx, which say the sync itself is wrong -- the token, the path, a gateway in the way --
     // and which a stored copy would not mend.
     private def succeeded(request: Request)(response: Response): IO[UnexpectedStatus, Response] =
-      if response.status.isSuccess then ZIO.succeed(response)
+      // A `304` is an answer to a request that asked for one (`If-None-Match`): the caller holds what it says is current.
+      if response.status.isSuccess || (response.status == Status.NotModified && request.headers.get("If-None-Match").isDefined) then
+        ZIO.succeed(response)
       else ZIO.fail(UnexpectedStatus(response.status, request.url.path.encode))
 
     override def liveRequest(request: Request): ZIO[Scope, Throwable, Response] = send(request)

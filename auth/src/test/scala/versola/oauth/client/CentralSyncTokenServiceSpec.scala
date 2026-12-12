@@ -181,6 +181,23 @@ object CentralSyncTokenServiceSpec extends ZIOSpecDefault:
         live.header(Header.Authorization).exists(_.isInstanceOf[Header.Authorization.Bearer]),
       )
     }.provide(TestClient.layer, Scope.default),
+    test("a 304 is the answer of a sync that asked for one with If-None-Match, and a failure for one that did not; neither is recorded") {
+      for
+        _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ => ZIO.succeed(Response.status(Status.NotModified))).toRoutes)
+        service <- ZIO.service[CentralSyncTokenService]
+        conditional <- ZIO.scoped(service.syncRequest(Request.get(URL.root / "cells").addHeader("If-None-Match", "\"v1\"")))
+        unconditional <- ZIO.scoped(service.syncRequest(Request.get(URL.root / "cells"))).either
+      yield assertTrue(
+        conditional.status == Status.NotModified,
+        unconditional.left.exists(_.isInstanceOf[CentralSyncTokenService.UnexpectedStatus]),
+      )
+    }.provide(
+      configLayer,
+      CentralSyncTokenService.live,
+      ZLayer.succeed(ConfigSnapshot.disabled),
+      TestClient.layer,
+      Scope.default,
+    ),
     test("liveRequest retries with a fresh token on 401 response, as syncRequest does") {
       for
         callCount <- Ref.make(0)

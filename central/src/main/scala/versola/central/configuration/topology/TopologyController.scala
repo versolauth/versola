@@ -7,13 +7,16 @@ import versola.central.users.{CellRetirementResponse, RetiredCell}
 import versola.central.{Caller, CentralConfig, SecretTransport, authorizeAuth, authorizeBasic}
 import versola.util.SecurityService
 import versola.util.http.{Observability, Unauthorized}
-import zio.http.{Method, Request, Response, Status, handler}
+import zio.http.{Header, Method, Request, Response, Status, handler}
 import zio.json.ast.Json
 import zio.json.{EncoderOps, JsonCodec}
+import zio.metrics.Metric
 import zio.schema.*
-import zio.{Clock, IO, UIO, ZIO}
+import zio.{Cause, Clock, Duration, IO, UIO, ZIO}
 
 import java.time.Instant
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import java.util.{Arrays, UUID}
 import javax.crypto.spec.SecretKeySpec
 
@@ -47,33 +50,81 @@ object TopologyController extends AuditedController:
     * a key is being replaced, the new one published before it signs and the old one after it stopped); every caller that passes the check gets
     * them for every cell. The answer also carries, as `handoffKey`, the private half of the key the caller's own cell signs with at the moment
     * of the request, by central's clock, and only when the caller is a registered cell that has a key in force: decrypted from its storage and
-    * encrypted again to the key the caller proved itself with ([[SecretTransport]]). The configured `auth`, which is no registered cell, gets
-    * none, and no caller gets another cell's.
+    * encrypted again to the key the caller proved itself with ([[SecretTransport]]), with `notAfter`, the instant the key is removed when another
+    * follows it. The configured `auth`, which is no registered cell, gets none, and no caller gets another cell's. `signableFor` is how long
+    * a cell may go without a successful read and still sign ([[HandoffKeySettings.signableFor]]).
+    *
+    * The answer has a `version` (also its `ETag`): it changes when what this caller would be answered changes, by a change of the cells or of
+    * their keys and by the clock alone, when a published key reaches its `sign_from` ([[CellRegistry.Snapshot.versionFor]]). A caller that sends
+    * it back as `If-None-Match` and finds it current is answered `304` with no body, and nothing is decrypted or encrypted for it. A failure
+    * to make the caller's own key leaves the cells and the public keys served, without `handoffKey` and without a version (so that the caller asks
+    * again in full next time); it is counted, and logged once a minute at most.
     */
   val cellsSyncEndpoint =
     (Method.GET / "configuration" / "cells" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
         caller <- authorizeAuth(request)
+        config <- ZIO.service[CentralConfig]
         registry <- ZIO.service[CellRegistry]
-        cells <- registry.all
-        keys <- registry.handoffKeys
+        snapshot <- registry.snapshot
         now <- Clock.instant
-        own <- caller.cellId.flatMap(cell => keys.get(cell).flatMap(CellHandoffKey.signing(_, now))) match
-          case Some(key) => ownKey(caller, key).map(Some(_))
-          case None => ZIO.none
-      yield Response.json(AuthCellsSyncResponse.of(cells, keys, own).toJson)
+        version = snapshot.versionFor(caller.cellId, now)
+        response <-
+          if CellsSyncVersion.matches(request.headers.get("If-None-Match"), version) then
+            ZIO.succeed(Response.status(Status.NotModified).addHeader(Header.Custom("ETag", CellsSyncVersion.etag(version))))
+          else
+            val signing =
+              caller.cellId.flatMap(cell => snapshot.handoffKeys.get(cell).flatMap(keys => CellHandoffKey.signing(keys, now).map(keys -> _)))
+            val prepared: ZIO[CentralConfig & SecurityService & EdgeService, Nothing, Option[Option[HandoffKeyResponse]]] =
+              signing match
+                case None => ZIO.succeed(Some(None))
+                case Some((keys, key)) =>
+                  ownKey(caller, key, CellHandoffKey.notAfter(keys, key, config.handoffKeys.keepFor)).foldCauseZIO(
+                    cause => keyFailed(cause).as(None),
+                    own => ZIO.succeed(Some(Some(own))),
+                  )
+            prepared.map: own =>
+              val body = AuthCellsSyncResponse.of(
+                cells = snapshot.cells,
+                keys = snapshot.handoffKeys,
+                handoffKey = own.flatten,
+                signableFor = config.handoffKeys.signableFor,
+                version = own.map(_ => version),
+              )
+              val json = Response.json(body.toJson)
+              if own.isDefined then json.addHeader(Header.Custom("ETag", CellsSyncVersion.etag(version))) else json
+      yield response
     }
+
+  private val keySyncFailures = Metric.counter("central_handoff_key_sync_failures_total")
+
+  /** When the failure to make a cell's key for the cells sync was last logged: once a minute at most, whatever the number of cells and calls. */
+  private val keyFailureLoggedAt = AtomicLong(Long.MinValue)
+
+  private val KeyFailureLogEvery = 60_000L
+
+  private def keyFailed(cause: Cause[Throwable]): UIO[Unit] =
+    keySyncFailures.increment *>
+      Clock.currentTime(TimeUnit.MILLISECONDS).flatMap: now =>
+        val last = keyFailureLoggedAt.get()
+        ZIO.when(now - last >= KeyFailureLogEvery && keyFailureLoggedAt.compareAndSet(last, now))(
+          ZIO.logWarningCause("a cell's handoff key could not be made for the cells sync; it is served without it", cause),
+        ).unit
 
   /** The private half of a cell's handoff key for the cell that owns it: out of storage's encryption and into the transport's, with the
     * plain bytes cleared as soon as they are encrypted. The failure says nothing of the key. */
-  private def ownKey(caller: Caller, key: CellHandoffKey): ZIO[CentralConfig & SecurityService & EdgeService, Throwable, HandoffKeyResponse] =
+  private def ownKey(
+      caller: Caller,
+      key: CellHandoffKey,
+      notAfter: Option[Instant],
+  ): ZIO[CentralConfig & SecurityService & EdgeService, Throwable, HandoffKeyResponse] =
     for
       config <- ZIO.service[CentralConfig]
       security <- ZIO.service[SecurityService]
       encrypt <- SecretTransport.to(caller)
       plain <- security.decryptAes256(key.privateKey, SecretKeySpec(config.clientSecretsSecret, "AES"))
       transported <- encrypt(plain).ensuring(ZIO.succeed(Arrays.fill(plain, 0.toByte)))
-    yield HandoffKeyResponse(keyId = key.keyId, privateKey = transported)
+    yield HandoffKeyResponse(keyId = key.keyId, privateKey = transported, notAfter = notAfter)
 
   val getTopologyEndpoint =
     (Method.GET / "configuration" / "topology").audited(Audit.Unrecorded) -> handler { (request: Request) =>
@@ -421,16 +472,27 @@ case class AuthCellRecord(
 
 /** The caller's own handoff key, the private half: `privateKey` is base64url of [[SecretTransport]] over the PKCS#8 bytes, encrypted to the key the
   * caller proved itself with, so that nothing but its `auth` reads it. */
-case class HandoffKeyResponse(keyId: String, privateKey: String) derives JsonCodec
+case class HandoffKeyResponse(keyId: String, privateKey: String, notAfter: Option[Instant]) derives JsonCodec
 
-/** @param handoffKey present only for the `auth` of a registered cell that has a key, and then its own */
+/** @param handoffKey present only for the `auth` of a registered cell that has a key, and then its own
+  * @param signableFor how long a cell may go without a successful read of this answer and still sign (ISO-8601 duration)
+  * @param version what the caller sends back as `If-None-Match` to be answered `304` while nothing it would be told has changed; absent when
+  *   the caller's own key could not be made, so that it asks again in full */
 case class AuthCellsSyncResponse(
     cells: Vector[AuthCellRecord],
     handoffKey: Option[HandoffKeyResponse],
+    signableFor: Duration,
+    version: Option[String],
 ) derives JsonCodec
 
 object AuthCellsSyncResponse:
-  def of(cells: Vector[CellRecord], keys: Map[CellId, Vector[CellHandoffKey]], handoffKey: Option[HandoffKeyResponse]): AuthCellsSyncResponse =
+  def of(
+      cells: Vector[CellRecord],
+      keys: Map[CellId, Vector[CellHandoffKey]],
+      handoffKey: Option[HandoffKeyResponse],
+      signableFor: Duration,
+      version: Option[String],
+  ): AuthCellsSyncResponse =
     AuthCellsSyncResponse(
       cells = cells.map(cell =>
         AuthCellRecord(
@@ -443,4 +505,14 @@ object AuthCellsSyncResponse:
         ),
       ),
       handoffKey = handoffKey,
+      signableFor = signableFor,
+      version = version,
     )
+
+/** The version of a cells sync answer as an HTTP validator: a strong entity tag. */
+object CellsSyncVersion:
+  def etag(version: String): String = s"\"$version\""
+
+  /** Whether an `If-None-Match` value (a list of tags, weak ones compared weakly as the RFC says for this header) names `version`. */
+  def matches(ifNoneMatch: Option[String], version: String): Boolean =
+    ifNoneMatch.exists(_.split(',').iterator.map(_.trim.stripPrefix("W/").stripPrefix("\"").stripSuffix("\"")).contains(version))

@@ -537,8 +537,8 @@ export interface CellStatus extends Cell {
 /** The facts about a cell's handoff key (`handoffKey` of `GET /configuration/topology`). */
 export interface CellHandoffKey {
   keyId: string;
-  /** When the cell began to sign with it (ISO instant). */
-  since: string;
+  /** When the cell began to sign with it (ISO instant), as central says it. Absent only in the console between a replacement and the next read. */
+  since?: string;
   /** When a published replacement begins to sign; absent when none waits. */
   next?: string;
 }

@@ -724,6 +724,41 @@ unit="s", line=steps((None, GREEN), (0.015, RED)),
     runtime(b)
 
 
+def handoff_keys(b: Board) -> None:
+    """The sign-in handoff keys of the cells (#557): central makes a signing key for every cell and replaces it on a schedule, and each cell's
+    auth signs a sign-in it hands to another cell with it. Four panels, each answering one question of the operator; the alerts of the same
+    signals are in dashboards/alerts/versola-handoff-keys.rules.yaml. Central's gauges are set by every replica (hence `max`)."""
+    central = 'namespace="$namespace", app_kubernetes_io_component="central"'
+    auth = 'namespace="$namespace", app_kubernetes_io_component="auth"'
+    b.row("Cells — sign-in handoff keys")
+    b.ts("Handoff key age against rotate-every", [
+        (f"max(central_handoff_key_age_seconds{{{central}}})", "oldest signing key"),
+        ("vector($rotate_every_days * 86400)", "rotate-every"),
+    ], unit="s", minimum=0, w=6, h=8,
+        desc="Question: is central replacing the keys on schedule? The age of the oldest key a cell signs with. It climbs to rotate-every (set the "
+             "variable at the top to central's handoff-keys.rotate-every, 30 days by default) plus publish-for (15 minutes by default), which is when "
+             "the next key takes over, then drops. Action: if the line passes the rotate-every line by more than an hour, rotation is failing: see "
+             "the alert HandoffKeyRotationFailing and the warnings of central that name the cell; the key in use goes on signing meanwhile.")
+    b.ts("Cells without a handoff key", [(f"max(central_handoff_cells_without_key{{{central}}})", "cells without a key")], minimum=0, w=6, h=8,
+         desc="Question: can every cell hand a sign-in over? Registered cells that have no handoff key in force. Healthy is 0. Action: above 0 for 10 "
+              "minutes raises HandoffCellWithoutKey. Open Cells in the console, open the cell named No key and use Replace key; every cell has the "
+              "new key within one cells-refresh-interval (15 seconds by default).")
+    b.ts("Instances that cannot sign a handoff", [
+        (f"count(auth_handoff_key_usable{{{auth}}} == 0) or vector(0)", "cannot sign"),
+        (f"count(auth_handoff_key_usable{{{auth}}}) or vector(0)", "cells' instances"),
+    ], minimum=0, w=6, h=8,
+        desc="Question: is any auth of a cell unable to sign? Instances that publish auth_handoff_key_usable 0 (no key, a key it has not confirmed "
+             "with central for longer than the signable-for time, a key past its not-after time, or an answer it could not decrypt), next to the "
+             "instances that publish it at all (cells only). Action: a nonzero 'cannot sign' for 5 minutes raises HandoffInstanceCannotSign. Read "
+             "its warnings: could not read the cells from central (central is not reached or its cells sync fails), or could not read the handoff key central published for this cell (it cannot decrypt it).")
+    b.ts("Refused handoffs by reason", [(f"sum by (reason) (rate(auth_handoff_refused_total{{{auth}}}[$__rate_interval]))", "{{reason}}")],
+         unit="ops", stack=True, w=6, h=8,
+         desc="Question: why are seals handed to a cell being refused? Seals refused by this cell, by reason (forged, expired, replayed, elsewhere, "
+              "another_browser, malformed, and the others of the closed set). Empty is healthy. Action: a few forged right after a key was "
+              "replaced on request are expected. A steady rate of forged (alert HandoffSealsForged) is a forged cookie or a cell signing with a key "
+              "central has not published: compare with the previous panel. Expired in numbers is clock skew between cells beyond 10 seconds, or browsers that took over a minute to follow the redirect.")
+
+
 def add_central(b: Board, phase: str) -> None:
     b.use("central")
     sync = ', route=~".*/sync"'
@@ -746,6 +781,8 @@ def add_central(b: Board, phase: str) -> None:
          desc="Admin changes by endpoint. A burst here is a deployment or a bulk edit -- expect syncs and cache reloads in auth/edge shortly after.")
     b.ts("Config changes by result", [(f"sum by (status_class) ({b.req_rate(writes)})", "{{status_class}}")], unit="reqps", stack=True,
          desc="Writes that took effect (2xx) vs refused (4xx: validation, permissions) vs failed (5xx).")
+
+    handoff_keys(b)
 
     b.row("central — Change notifications")
     b.ts("Notification listener connected", [(f"min by (pod) (db_notification_listener_connected{{{s}}})", "{{pod}}")], minimum=0, maximum=1,
@@ -1153,6 +1190,11 @@ def build() -> Board:
     b = Board(
         "versola", "Versola",
         "Whole-system health: auth, central and edge on one page. Read the Overview matrix first; open a service's rows only for the part that is not green.",
+        extra_vars=[{
+            # central's handoff-keys.rotate-every in days: the line the age of the handoff keys is read against; a deployment that sets another value sets it here
+            "name": "rotate_every_days", "label": "Handoff keys rotate every (days)", "type": "textbox", "query": "30",
+            "current": {"text": "30", "value": "30", "selected": False}, "options": [{"text": "30", "value": "30", "selected": True}], "hide": 0,
+        }],
     )
     services = (add_auth, add_central, add_edge)
     b.phase = "overview"

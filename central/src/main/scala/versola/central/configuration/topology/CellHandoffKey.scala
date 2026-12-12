@@ -62,6 +62,15 @@ object CellHandoffKey:
   def signing(keys: Iterable[CellHandoffKey], now: Instant): Option[CellHandoffKey] =
     keys.filterNot(_.signFrom.isAfter(now)).maxByOption(key => (key.signFrom, key.keyId))
 
+  /** How far before `now` a key made now signs from, so that a replica of central whose clock is a little behind still serves it as the key in
+    * force instead of the one it replaces. */
+  val NowSkew: Duration = Duration.fromSeconds(5)
+
+  /** The instant the key a cell signs with is removed, when a key follows it: that key's `sign_from` and `keepFor`, as [[retired]] works it out
+    * (the key is deleted at the first check after). None while no key follows. */
+  def notAfter(keys: Iterable[CellHandoffKey], signing: CellHandoffKey, keepFor: Duration): Option[Instant] =
+    keys.map(_.signFrom).filter(_.isAfter(signing.signFrom)).reduceOption((a, b) => if a.isBefore(b) then a else b).map(_.plus(keepFor))
+
   /** Whether the keys of one cell call for a new one at `now`: the key it signs with has done so for more than `rotateEvery`, and no key waits
     * for its time (a replacement already published). A cell with no key in force is not rotated: there is nothing to replace. */
   def isDue(keys: Iterable[CellHandoffKey], now: Instant, rotateEvery: Duration): Boolean =

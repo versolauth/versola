@@ -41,7 +41,19 @@ case class CoreConfig(
       * a cell id was configured are accepted either way.
       */
     cellId: Option[RoutingKey.CellId] = None,
+    /** How often a cell reads the cells (and its own handoff key) from central, `cells-refresh-interval`: a replaced key reaches every instance
+      * of every cell within this. Between [[CoreConfig.MinCellsRefreshInterval]] and [[CoreConfig.MaxCellsRefreshInterval]]; absent, 15 seconds. */
+    cellsRefreshInterval: Option[Duration] = None,
 ):
+  def cellsRefreshIntervalOrDefault: Duration = cellsRefreshInterval.getOrElse(CoreConfig.DefaultCellsRefreshInterval)
+
+  /** Why `cells-refresh-interval` cannot be used, if it cannot. */
+  def cellsRefreshIntervalProblem: Option[String] =
+    cellsRefreshInterval.filter(value =>
+      value.compareTo(CoreConfig.MinCellsRefreshInterval) < 0 || value.compareTo(CoreConfig.MaxCellsRefreshInterval) > 0,
+    )
+      .map(_ => "cells-refresh-interval must be between 5 seconds and 5 minutes")
+
   def parOrDefault: CoreConfig.ParConfig = par.getOrElse(CoreConfig.ParConfig.default)
 
   def dpopOrDefault: CoreConfig.DpopConfig = dpop.getOrElse(CoreConfig.DpopConfig.default)
@@ -78,6 +90,10 @@ case class CoreConfig(
     s"${origin.stripSuffix("/")}$path"
 
 object CoreConfig:
+  val DefaultCellsRefreshInterval: Duration = Duration.fromSeconds(15)
+  val MinCellsRefreshInterval: Duration = Duration.fromSeconds(5)
+  val MaxCellsRefreshInterval: Duration = Duration.fromSeconds(300)
+
   case class BootstrapConfig(
       login: String,
       password: String,

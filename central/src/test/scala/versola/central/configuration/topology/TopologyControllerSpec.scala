@@ -106,6 +106,10 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       yield signed,
     )
 
+  /** The `If-None-Match` of a caller that is the cell kz-1 and has the answer to `at`: the epoch, where a test's clock starts, unless a case is about time. */
+  private def currentVersionEtag(keys: Map[CellId, Vector[CellHandoffKey]], at: Instant = Instant.EPOCH): String =
+    CellsSyncVersion.etag(CellRegistry.Snapshot(cells = Vector(cell, kz2Cell), handoffKeys = keys).versionFor(Some(cell.id), at))
+
   private val cell = CellRecord(
     id = CellId("kz-1"),
     regionId = almaty.id,
@@ -724,8 +728,8 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (response, _) =>
         for body <- response.body.asString
         yield assertTrue(
-          body.fromJson[Json] == Right(
-            Json.Obj(
+          body.fromJson[Json.Obj].map(_.fields.toMap - "version") == Right(
+            Map(
               "cells" -> Json.Arr(
                 Json.Obj(
                   "id" -> Json.Str("kz-1"),
@@ -736,6 +740,8 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   "handoffKeys" -> Json.Arr(),
                 ),
               ),
+              // how long a cell may go without a read and still sign: publish-for and keep-for
+              "signableFor" -> Json.Str("PT30M"),
             ),
           ),
         ),
@@ -849,6 +855,85 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         yield
           val parsed = body.fromJson[Json.Obj].toOption.get
           assertTrue(!parsed.fields.exists(_._1 == "handoffKey"), body.contains("handoff-kz-2"), !body.contains("handoff-kz-1")),
+    ),
+    testCase(
+      description = "the answer carries a version, also as its ETag, and the key's notAfter is absent while no key follows it",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), handoffKeys),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          val version = parsed.get("version").collect { case Json.Str(value) => value }.get
+          assertTrue(
+            response.rawHeader("ETag") == Some("\"" + version + "\""),
+            !parsed.get("handoffKey").collect { case obj: Json.Obj => obj }.get.fields.exists(_._1 == "notAfter"),
+          ),
+    ),
+    testCase(
+      description = "a key that another follows is handed with notAfter: the follower's sign_from and keep-for, the instant the key is removed",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), pendingKeys),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val own = body.fromJson[Json.Obj].toOption.get.get("handoffKey").collect { case obj: Json.Obj => obj }.get
+          assertTrue(own.get("notAfter") == Some(Json.Str(kz1NextKey.signFrom.plus(TestCentralConfig.config.handoffKeys.keepFor).toString))),
+    ),
+    testCase(
+      description = "a caller that sends the current version back is answered 304 with no body and no key",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)).addHeader("If-None-Match", currentVersionEtag(handoffKeys)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), handoffKeys),
+      expectedStatus = Status.NotModified,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield assertTrue(body.isEmpty, response.rawHeader("ETag") == Some(currentVersionEtag(handoffKeys))),
+    ),
+    testCase(
+      description = "a version that is not the current one is answered in full",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)).addHeader("If-None-Match", "\"stale\""),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), handoffKeys),
+      expectedStatus = Status.Ok,
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("privateKey"))),
+    ),
+    testCase(
+      description = "the version of the cell changes by time alone when its next key reaches sign_from, and 304 is no longer the answer",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)).addHeader(
+        "If-None-Match",
+        currentVersionEtag(pendingKeys, at = Instant.EPOCH.plusSeconds(14 * 60)),
+      ),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(Vector(cell, kz2Cell), pendingKeys),
+      expectedStatus = Status.Ok,
+      setup = _ => TestClock.setTime(Instant.EPOCH.plusSeconds(15 * 60)),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(body.contains("handoff-kz-1-next"), body.contains("privateKey"))),
+    ),
+    testCase(
+      description = "a key that cannot be prepared does not fail the answer: the cells and public keys are served, without handoffKey or a version",
+      request = Request.get(syncUrl).addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryWith(
+        Vector(cell, kz2Cell),
+        handoffKeys.updated(cell.id, Vector(kz1HandoffKey.copy(privateKey = Secret(Array.fill(40)(1.toByte))))),
+      ),
+      expectedStatus = Status.Ok,
+      verify = (response, _) =>
+        for body <- response.body.asString
+        yield
+          val parsed = body.fromJson[Json.Obj].toOption.get
+          assertTrue(
+            !parsed.fields.exists(_._1 == "handoffKey"),
+            !parsed.fields.exists(_._1 == "version"),
+            body.contains("handoff-kz-2"),
+            response.rawHeader("ETag").isEmpty,
+          ),
     ),
     testCase(
       description = "an auth of a registered cell may read the cells",

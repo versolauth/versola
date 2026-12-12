@@ -3,7 +3,7 @@ package versola.central.configuration.topology
 import com.nimbusds.jose.jwk.gen.{ECKeyGenerator, RSAKeyGenerator}
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWK}
 import org.scalamock.stubs.ZIOStubs
-import versola.central.audit.AuditSources
+import versola.central.audit.{AuditSources, CentralAudit, RecordedAudit}
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.users.{
   AuthClient,
@@ -104,12 +104,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val memo = Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(Map.empty[CellId, TopologyService.HeldMemo]))
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
 
-    /** The registry as the notification of a write leaves it: it holds the keys the repository was asked to put in place of a cell's. */
-    val registry: CellRegistry = new CellRegistry:
-      override def all: UIO[Vector[CellRecord]] = ZIO.succeed(Vector.empty)
-      override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] =
-        ZIO.succeed(repository.replaceHandoffKeys.calls.map(key => key.cellId -> Vector(key)).toMap)
-      override def sync(): Task[Unit] = ZIO.unit
+    val audit = RecordedAudit.unsafe
 
     val service = TopologyService.Impl(
       repository = repository,
@@ -122,7 +117,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       retirements = retirements,
       secureRandom = randomOfService,
       security = security,
-      registry = registry,
+      audit = audit,
       memo = memo,
     )
 
@@ -241,8 +236,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // the stored form is not the PKCS#8 itself, and the key id has nothing of the cell in it
           !Arrays.equals(key.privateKey, plain),
           key.keyId.length == CellHandoffKey.IdLength,
-          // the first key of a cell signs at once
-          key.signFrom == key.createdAt,
+          // the first key of a cell signs at once, from a moment before so that a replica whose clock is behind still serves it
+          key.signFrom == key.createdAt.minus(CellHandoffKey.NowSkew),
           !key.keyId.contains(cell.id),
           verifier.verify(signature),
         )
@@ -253,7 +248,6 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- TestClock.setTime(now)
           _ <- env.repository.replaceHandoffKeys.succeedsWith(true)
-          _ <- env.auth.syncConfiguration().succeedsWith(())
           key <- env.service.rotateHandoffKey(cell.id)
           written = env.repository.replaceHandoffKeys.calls.head
           plain <- env.security.decryptAes256(written.privateKey, SecretKeySpec(TestCentralConfig.config.clientSecretsSecret, "AES"))
@@ -261,23 +255,31 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.repository.replaceHandoffKeys.calls.size == 1,
           key == written,
           written.cellId == cell.id,
-          written.signFrom == now,
+          written.signFrom == now.minus(CellHandoffKey.NowSkew),
           written.keyId.length == CellHandoffKey.IdLength,
           ECKey.parse(written.publicKey.toJson).getKeyID == written.keyId,
           // encrypted at rest, as the key made with the cell
           !Arrays.equals(written.privateKey, plain),
-          // the cells are told to read the cells now: the cell signs with the new key at once, not at its next interval
-          env.auth.syncConfiguration().calls.size == 1,
+          // nothing is told to the cells: every instance of every cell polls
+          env.auth.syncConfiguration().calls.isEmpty,
         )
       },
-      test("a key is replaced on request even when the cells cannot be told: they read it at their next interval") {
+      test("the key made with a cell is recorded as the service's, naming the key and never its material") {
         val env = new Env
         for
-          _ <- env.repository.replaceHandoffKeys.succeedsWith(true)
-          _ <- env.auth.syncConfiguration().failsWith(RuntimeException("down"))
-          result <- env.service.rotateHandoffKey(cell.id).either
-        yield assertTrue(result.isRight, env.repository.replaceHandoffKeys.calls.size == 1, env.auth.syncConfiguration().calls.size == 1)
-      } @@ TestAspect.silentLogging,
+          _ <- env.stored()
+          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.service.createCell(cell)
+          (_, key) = env.repository.createCell.calls.head
+          drafts <- env.audit.drafts
+        yield assertTrue(
+          drafts.map(_.kind) == Vector(CentralAudit.CellHandoffKeyCreated),
+          drafts.head.actor == Some((CentralAudit.Actors.Service, None)),
+          drafts.head.target == Some(("cell", cell.id.toString)),
+          drafts.head.details.toJson.toString.contains(key.keyId),
+          !drafts.head.details.toJson.toString.contains("private"),
+        )
+      },
       test("rotating the key of a cell that does not exist is refused as missing") {
         val env = new Env
         for

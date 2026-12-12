@@ -83,7 +83,8 @@ object CellHandoffSpec extends UnitSpecBase:
       override def keysOf(cell: String) = ZIO.none
       override def encryptionKeyOf(cell: String) = ZIO.none
       override def handoffKeysOf(cell: String) = ZIO.succeed(known.get(cell).filterNot(_ => withoutKey(cell)).map(publicKeysOf))
-      override def ownHandoffKey = ZIO.succeed(own.map(pair => CellSyncClient.OwnHandoffKey(pair.keyId, pair.privateKey)))
+      override def ownHandoffKey =
+        ZIO.succeed(own.map(pair => CellSyncClient.OwnHandoffKey(keyId = pair.keyId, privateKey = pair.privateKey, notAfter = None)))
       override def all = ZIO.succeed(Nil)
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
@@ -98,7 +99,8 @@ object CellHandoffSpec extends UnitSpecBase:
       override def keysOf(cell: String) = ZIO.none
       override def encryptionKeyOf(cell: String) = ZIO.none
       override def handoffKeysOf(cell: String) = known.get.map(_.get(cell).map(publicKeysOf))
-      override def ownHandoffKey = own.get.map(_.map(pair => CellSyncClient.OwnHandoffKey(pair.keyId, pair.privateKey)))
+      override def ownHandoffKey =
+        own.get.map(_.map(pair => CellSyncClient.OwnHandoffKey(keyId = pair.keyId, privateKey = pair.privateKey, notAfter = None)))
       override def all = ZIO.succeed(Nil)
       override def refresh = ZIO.unit
       override def refreshAfterMiss = refreshed.update(_ + 1) *> known.set(listed) *> own.set(lateOwn)
@@ -120,7 +122,9 @@ object CellHandoffSpec extends UnitSpecBase:
             CellInfo("kz-1", "open", 100, "kz", Nil, keys.map(_.toPublicJwk)),
             CellInfo("kz-2", "open", 100, "kz", Nil, List(listed("kz-2").toPublicJwk)),
           ),
-          handoffKey = Option.when(cell == "kz-1")(CellSyncClient.OwnHandoffKey(own.keyId, own.privateKey)),
+          handoffKey = Option.when(cell == "kz-1")(CellSyncClient.OwnHandoffKey(keyId = own.keyId, privateKey = own.privateKey, notAfter = None)),
+          signableFor = Some(30.minutes),
+          confirmed = true,
         )
 
   /** The `kid` in the header of the seal in a cookie value (`v1.<cell>.<jws>`). */
@@ -235,7 +239,7 @@ object CellHandoffSpec extends UnitSpecBase:
       yield assertTrue(
         ticket.startsWith("v1.kz-2."),
         opened.jti.nonEmpty,
-        opened.expiresAt == Instant.EPOCH.plusSeconds(60),
+        opened.expiresAt == Instant.EPOCH.plusSeconds(60).plus(CellHandoff.ClockLeeway),
         payload.params("client_id") == List(record.clientId: String),
         payload.params("redirect_uri") == List(record.redirectUri.encode),
         payload.params("response_type") == List("code"),
@@ -332,7 +336,7 @@ object CellHandoffSpec extends UnitSpecBase:
         bare == Left(CellHandoff.Refused.Malformed),
       )
     },
-    test("a seal lives a minute") {
+    test("a seal lives a minute, and is still taken for the clock skew between cells after that, and not past it") {
       for
         first <- at(Some("kz-1"))
         second <- at(Some("kz-2"))
@@ -340,8 +344,37 @@ object CellHandoffSpec extends UnitSpecBase:
         _ <- TestClock.adjust(59.seconds)
         inTime <- second.open(ticket).either
         _ <- TestClock.adjust(2.seconds)
+        withinLeeway <- second.open(ticket).either
+        _ <- TestClock.adjust(CellHandoff.ClockLeeway)
         late <- second.open(ticket).either
-      yield assertTrue(inTime.isRight, late == Left(CellHandoff.Refused.Expired))
+      yield assertTrue(
+        inTime.isRight,
+        withinLeeway.isRight,
+        late == Left(CellHandoff.Refused.Expired),
+        CellHandoff.ClockLeeway == 10.seconds,
+      )
+    },
+    test("a seal that expires further ahead than a cell makes one is forged, however well it is signed; the id is kept past the leeway") {
+      val limit = CellHandoff.Lifetime.getSeconds + CellHandoff.ClockLeeway.getSeconds
+      for
+        second <- at(Some("kz-2"))
+        atLimit <- second.open(forged(exp = Some(limit))).either
+        beyond <- second.open(forged(exp = Some(limit + 1))).either
+        years <- second.open(forged(exp = Some(limit * 1_000_000))).either
+      yield assertTrue(
+        atLimit.exists(_.expiresAt == Instant.ofEpochSecond(limit).plus(CellHandoff.ClockLeeway)),
+        beyond == Left(CellHandoff.Refused.Forged),
+        years == Left(CellHandoff.Refused.Forged),
+      )
+    },
+    test("every refusal has its own closed-set code for the metric label") {
+      val codes = CellHandoff.Refused.values.toList.map(_.code)
+      assertTrue(
+        codes.distinct.size == CellHandoff.Refused.values.length,
+        codes.forall(_.matches("[a-z_]+")),
+        CellHandoff.Refused.Forged.code == "forged",
+        CellHandoff.Refused.Replayed.code == "replayed",
+      )
     },
     test("an address seal carries no submission") {
       for
@@ -544,7 +577,7 @@ object CellHandoffSpec extends UnitSpecBase:
           second <- at(Some("kz-2"))
           noExp <- second.open(forged(exp = None)).either
           noJti <- second.open(forged(jti = None)).either
-          expired <- second.open(forged(exp = Some(-1))).either
+          expired <- second.open(forged(exp = Some(-11))).either
           fresh <- second.open(forged(exp = Some(0))).either
         yield assertTrue(
           noExp == Left(CellHandoff.Refused.Forged),
@@ -766,7 +799,9 @@ object CellHandoffSpec extends UnitSpecBase:
           after,
         )
       },
-      test("a session that cannot be recorded as handed over is not named: it is left to expire, and the sign-in is sealed") {
+      test(
+        "a session that cannot be recorded as handed over is named all the same, and the sign-in is sealed: the home cell's request to end it is refused here",
+      ) {
         val sessions = stub[SessionRepository]
         val failing = new ClientAssertionRepository:
           override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
@@ -776,8 +811,30 @@ object CellHandoffSpec extends UnitSpecBase:
           first <- at(Some("kz-1"), sessions = sessions, records = failing)
           second <- at(Some("kz-2"))
           payload <- first.seal(withPrior, Left(email), home).flatMap(second.payloadOf(_))
-        yield assertTrue(payload.superseded.isEmpty)
+        yield assertTrue(payload.superseded.isDefined)
       } @@ TestAspect.silentLogging,
+      test("nothing is recorded as handed over for a seal that is not made: too large for a cookie, or no key") {
+        val sessions = stub[SessionRepository]
+        val records = InMemoryClientAssertionRepository.make
+        val key = CellHandoff.handedSessionKey(userId, priorSession.publicId)
+        val large = withPrior.copy(state = Some(State("s" * CellHandoff.MaxLength)))
+        for
+          _ <- sessions.findSession.succeedsWith(Some(priorSession))
+          first <- at(Some("kz-1"), sessions = sessions, records = records)
+          noKey <- at(Some("kz-1"), sessions = sessions, records = records, registry = Some(registryOf(own = None)))
+          address <- first.seal(large, Left(email), home).either
+          submission <- first.sealSubmission(large, home, cookie, None).either
+          registration <- first.sealRegistration(large, registered, home, cookie).either
+          missing <- noKey.seal(withPrior, Left(email), home).either
+          recorded <- records.isRecorded(CellHandoff.HandedSessions, key)
+        yield assertTrue(
+          address.left.exists(_.isInstanceOf[CellHandoff.TooLarge]),
+          submission.left.exists(_.isInstanceOf[CellHandoff.TooLarge]),
+          registration.left.exists(_.isInstanceOf[CellHandoff.TooLarge]),
+          missing == Left(CellHandoff.NoKey("kz-1")),
+          !recorded,
+        )
+      },
       test("a submission seal names it too") {
         val sessions = stub[SessionRepository]
         for
@@ -949,7 +1006,7 @@ object CellHandoffSpec extends UnitSpecBase:
           ticket <- first.sealRegistration(record, registered, home, cookie)
           _ <- TestClock.adjust(59.seconds)
           inTime <- second.openRegistration(ticket).either
-          _ <- TestClock.adjust(2.seconds)
+          _ <- TestClock.adjust(12.seconds)
           late <- second.openRegistration(ticket).either
         yield assertTrue(inTime.isRight, late == Left(CellHandoff.Refused.Expired))
       },

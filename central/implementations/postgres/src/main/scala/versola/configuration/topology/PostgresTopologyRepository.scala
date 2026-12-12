@@ -75,10 +75,6 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
     xa.connectMeasured("get-cell-handoff-keys"):
       sql"SELECT $HandoffKeyColumns FROM cell_handoff_keys ORDER BY cell_id, sign_from, key_id".query[CellHandoffKey].run()
 
-  override def getHandoffKeysOf(cell: CellId): Task[Vector[CellHandoffKey]] =
-    xa.connectMeasured("get-cell-handoff-keys-of"):
-      sql"SELECT $HandoffKeyColumns FROM cell_handoff_keys WHERE cell_id = $cell ORDER BY sign_from, key_id".query[CellHandoffKey].run()
-
   /** The lock of a cell's keys is the lock of its row: the same for the scheduled rotation, the rotation on request and whatever else changes the
     * cell's keys. A replica that has to wait longer than [[HandoffKeyLockTimeout]] fails and is tried again at its next tick. @return whether the row exists */
   private def lockCell(cell: CellId)(using DbCon): Boolean =
@@ -140,8 +136,12 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
 
   override def deleteCell(id: CellId): Task[Boolean] =
     xa.transactMeasured("delete-cell"):
-      sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
-      sql"DELETE FROM cells WHERE id = $id".update.run() > 0
+      // The row is locked first, as a key is added under it: an insert of a key that is already waiting for the row is not left to fail the delete
+      // on the foreign key once it has committed.
+      lockCell(id) && {
+        sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
+        sql"DELETE FROM cells WHERE id = $id".update.run() > 0
+      }
 
   override def getRetiredCells: Task[Vector[RetiredCell]] =
     xa.connectMeasured("get-retired-cells"):
@@ -153,7 +153,8 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
       // The rows of the cell and of its heir are locked first, in the order of their ids (the start of a retirement takes them the same way,
       // `PostgresCellRetirementRepository.create`): what is read below stays true until this commits, so that of two retirements started at
       // once, A to B and B to C, one is refused and no row of `retired_cells` is left naming a cell that was deleted.
-      (id +: heir.toList).distinct.sortBy(_.toString).foreach(cell => sql"SELECT id FROM cells WHERE id = $cell FOR UPDATE".query[String].run())
+      // `lockCell` also bounds the wait (`lock_timeout`): a key being added to the cell is waited for, not forever.
+      (id +: heir.toList).distinct.sortBy(_.toString).foreach(lockCell)
       // Everything is read before anything is written, so that a refusal leaves the retirement as it was.
       if count(sql"SELECT COUNT(*) FROM cells WHERE id = $id") == 0 then RetireResult.NoSuchCell
       else if retirement.exists(row => count(sql"SELECT COUNT(*) FROM cell_retirements WHERE id = $row AND cell_id = $id") == 0) then

@@ -40,13 +40,21 @@ object AuthorizeEndpointController extends Controller:
   private def presented(request: Request): String =
     request.cookie(HandoffCookie.name).map(_.content).getOrElse("")
 
-  /** Every answer of the routes that open a seal says the browser may drop the cookie it came with, taken or refused: a seal is used once,
-    * and there is nothing to be kept for the next request. Unless the answer itself sets a handoff cookie, for the cell it hands the
-    * sign-in on to: the browser takes the last line of a name, and that one must not be undone. */
+  /** Every answer of the routes that open a seal says the browser may drop the cookie it came with, taken or refused, and a failure
+    * too: a seal is used once, and there is nothing to be kept for the next request. A failure is answered as the middleware answers it for any
+    * route (what a sign-in that could not be started at `/authorize` is answered with, `Observability.errorResponse`), with the cookie expired,
+    * and not left to it, which would send the browser away with the cookie it can no longer use. Unless the answer itself sets a handoff cookie,
+    * for the cell it hands the sign-in on to: the browser takes the last line of a name, and that one must not be undone. */
   private def expiring[R](answer: ZIO[R, Throwable, Response]): ZIO[R, Throwable, Response] =
-    answer.map: response =>
-      if response.headers(Header.SetCookie).exists(_.value.name == HandoffCookie.name) then response
-      else response.addCookie(HandoffCookie.expired)
+    answer.foldCauseZIO(
+      cause =>
+        if cause.isInterruptedOnly then ZIO.failCause(cause)
+        else Observability.errorResponse(cause.failureOption.getOrElse(cause.squash)).map(_.addCookie(HandoffCookie.expired)),
+      response =>
+        ZIO.succeed:
+          if response.headers(Header.SetCookie).exists(_.value.name == HandoffCookie.name) then response
+          else response.addCookie(HandoffCookie.expired),
+    )
 
   /** A sign-in another cell took and sealed for this one, because this cell holds the user of the address typed there
     * (`CellHandoff`, versolauth/versola#1046). The parameters inside are validated as those of any authorization
@@ -74,7 +82,7 @@ object AuthorizeEndpointController extends Controller:
                     ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(opened.payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
                       .flatMap: authorizeRequest =>
                         // Taken once the request is known to be one this cell would start, and before anything is started for it.
-                        taken(HandedSubmissions, opened).flatMap:
+                        taken(HandedSeals, opened).flatMap:
                           case false => handoffRefused(CellHandoff.Refused.Replayed)
                           case true =>
                             authorizeAnd(authorizeRequest, par = false, handed = true): (authId, started) =>
@@ -87,13 +95,12 @@ object AuthorizeEndpointController extends Controller:
     ZIO.foreachDiscard(superseded)(session => ZIO.serviceWithZIO[ConversationRouter](_.supersedes(authId, session)))
 
   private def handoffRefused(refused: CellHandoff.Refused): UIO[Response] =
-    AuthMetrics.authorizeError("handoff_refused") *>
+    AuthMetrics.authorizeError("handoff_refused") *> AuthMetrics.handoffRefused(refused.code) *>
       Observability.setError("handoff_refused", Some(refused.reason)).as(Response.badRequest)
 
-  /** What a seal's id is recorded under in the store of client assertions, which is a set of values taken once until they
-    * expire and nothing more. No client id has a space, so no assertion of a client shares the name. A sign-in and a submission
-    * are both seals of the purpose `handoff`, and share it. */
-  private val HandedSubmissions = "cell handoff"
+  /** What the id of a seal of the purpose `handoff` (a sign-in, a submission or an address) is recorded under in the store of client assertions,
+    * which is a set of values taken once until they expire and nothing more. No client id has a space, so no assertion of a client shares the name. */
+  private val HandedSeals = "cell handoff"
 
   /** Records the id of a seal that was opened, for as long as the seal could still be opened. `false` when it was recorded before. */
   private def taken[A](namespace: String, opened: CellHandoff.Opened[A]): ZIO[ClientAssertionRepository, Throwable, Boolean] =
@@ -125,7 +132,7 @@ object AuthorizeEndpointController extends Controller:
               ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(opened.payload.params.view.mapValues(Chunk.fromIterable).toMap, request))
                 .flatMap: authorizeRequest =>
                   // Taken once the request is known to be one this cell would start, and before anything is started for it.
-                  taken(HandedSubmissions, opened).flatMap:
+                  taken(HandedSeals, opened).flatMap:
                     case false => handoffRefused(CellHandoff.Refused.Replayed)
                     case true =>
                       authorizeAnd(authorizeRequest, par = false): (authId, started) =>

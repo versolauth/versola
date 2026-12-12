@@ -29,9 +29,6 @@ trait TopologyRepository:
   /** Every handoff key of every cell, the private half still encrypted at rest, by cell and then by `sign_from`. */
   def getHandoffKeys: Task[Vector[CellHandoffKey]]
 
-  /** The handoff keys of one cell, by `sign_from`. */
-  def getHandoffKeysOf(cell: CellId): Task[Vector[CellHandoffKey]]
-
   /** Adds `key` to the keys of its cell when `due` says so of the keys the cell has, in one transaction that holds the lock of the cell's row,
     * so that of several instances of central that try at once one adds and the others, which wait for it and then see its key, do not. A wait
     * of more than a few seconds is given up as a failure. @return `false` when the cell is gone, or `due` refused. */
@@ -51,13 +48,13 @@ trait TopologyRepository:
   /** Replaces everything but the id and the region of the cell. @return `false` when there is no such cell. */
   def updateCell(record: CellRecord): Task[Boolean]
 
-  /** Removes the cell and its handoff key in one transaction. @return `false` when there was no such cell. */
+  /** Removes the cell and its handoff keys in one transaction that holds the lock of the cell's row first, as adding a key does, so that a key being added at the same time cannot make the deletion fail on the foreign key. @return `false` when there was no such cell. */
   def deleteCell(id: CellId): Task[Boolean]
 
   /** The cells that were deleted, each with the cell that answers for it now ([[RetiredCell]]). An id in it is never registered again. */
   def getRetiredCells: Task[Vector[RetiredCell]]
 
-  /** Deletes the cell, its handoff key and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
+  /** Deletes the cell, its handoff keys (the cell's row is locked first, as for [[deleteCell]]) and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
     *
     *  - `retirement` is the retirement the deletion completes: its row is removed with the cell, and a deletion whose retirement is gone
     *    (cancelled) is not made;

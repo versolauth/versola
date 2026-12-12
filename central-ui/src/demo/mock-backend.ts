@@ -1795,7 +1795,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
       }
     }
 
-    // The key of a cell replaced at once: the new one signs from now, every earlier one (a waiting replacement too) is gone.
+    // The key of a cell replaced on request: the new one signs from now, every earlier one (a waiting replacement too) is deleted.
     if (pathname === '/configuration/cells/handoff-key/rotate' && method === 'POST') {
       const cell = state.cells.find(candidate => candidate.id === (body as { cellId?: string }).cellId);
       if (!cell) {

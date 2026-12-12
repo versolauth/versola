@@ -2,8 +2,10 @@ package versola.central.configuration.topology
 
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.TestCentralConfig
+import versola.central.audit.{CentralAudit, RecordedAudit}
 import versola.util.{SecureRandom, SecurityService}
 import zio.*
+import zio.metrics.Metric
 import zio.test.*
 
 import java.time.Instant
@@ -23,22 +25,53 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
 
   private def firstKey(cell: CellId) = TestCentralConfig.handoffKeyOf(cell).copy(signFrom = begun, createdAt = begun)
 
-  private case class Fixture(repository: Stub[TopologyRepository], keys: Ref[Vector[CellHandoffKey]], processor: HandoffKeyProcessor.Live)
+  private case class Fixture(
+      repository: Stub[TopologyRepository],
+      keys: Ref[Vector[CellHandoffKey]],
+      audit: RecordedAudit,
+      processor: HandoffKeyProcessor.Live,
+  )
 
   /** The repository the processor sees: the table, in memory, with what `addHandoffKey` promises (the cell is asked again about what it holds). */
-  private def fixture(initial: Vector[CellHandoffKey], failing: Set[CellId] = Set.empty, unreadable: Boolean = false): UIO[Fixture] =
+  private def fixture(
+      initial: Vector[CellHandoffKey],
+      failing: Set[CellId] = Set.empty,
+      unreadable: Boolean = false,
+      cells: Vector[CellId] = Vector(kz1, kz2),
+  ): UIO[Fixture] =
     for
       keys <- Ref.make(initial)
       fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+      audit <- RecordedAudit.make
       repository = stub[TopologyRepository]
-      _ <- repository.getHandoffKeys.returnsZIOOnCall(_ => if unreadable then ZIO.fail(RuntimeException("database down")) else keys.get)
+      // the processor reads the registry; the table is read by nothing here (a read of it would be a call on a stub with no answer)
+      registry = new CellRegistry:
+        override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells.map(cell => TestCentralConfig.cellRecord(cell.toString)))
+        override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = keys.get.map(_.groupBy(_.cellId))
+        override def snapshot: UIO[CellRegistry.Snapshot] =
+          if unreadable then ZIO.die(RuntimeException("registry broken")) else super.snapshot
+        override def sync(): Task[Unit] = ZIO.unit
       _ <- repository.addHandoffKey.returnsZIO: (key, due) =>
         if failing.contains(key.cellId) then ZIO.fail(RuntimeException("lock timeout"))
         else
           keys.modify: all =>
             if due(all.filter(_.cellId == key.cellId)) then (true, all :+ key) else (false, all)
       _ <- repository.deleteHandoffKeys.returnsZIO(ids => keys.update(_.filterNot(key => ids.contains(key.keyId))))
-    yield Fixture(repository, keys, HandoffKeyProcessor.Live(settings, repository, security, random, TestCentralConfig.config, fiber))
+    yield Fixture(
+      repository = repository,
+      keys = keys,
+      audit = audit,
+      processor = HandoffKeyProcessor.Live(
+        settings = settings,
+        registry = registry,
+        repository = repository,
+        security = security,
+        secureRandom = random,
+        config = TestCentralConfig.config,
+        audit = audit,
+        fiberRef = fiber,
+      ),
+    )
 
   private def keyIdsOf(f: Fixture, cell: CellId) = f.keys.get.map(_.filter(_.cellId == cell).sortBy(_.signFrom).map(_.keyId))
 
@@ -124,7 +157,7 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         // the cell is due, but the key of a due cell is deleted only when the new one has signed for keep-for
         _ <- f.processor.tick
         keys <- f.keys.get
-        retired = CellHandoffKey.retired(keys, begun, settings.keepFor)
+        retired = CellHandoffKey.retired(keys = keys, now = begun, keepFor = settings.keepFor)
       yield assertTrue(keys.size == 2, retired.isEmpty, f.repository.deleteHandoffKeys.calls.isEmpty)
     },
     test("a cell that fails does not stop the others, and is tried again at the next tick") {
@@ -143,6 +176,51 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         second.count(_.cellId == kz2) == 2,
       )
     },
+    test("the keys are made, replaced and retired with the service as the actor, naming the key and never its material") {
+      for
+        f <- fixture(Vector(firstKey(kz1)), cells = Vector(kz1))
+        _ <- TestClock.setTime(begun.plus(31.days))
+        _ <- f.processor.tick
+        both <- f.keys.get
+        _ <- TestClock.setTime(both(1).signFrom.plus(settings.keepFor).plusSeconds(1))
+        _ <- f.processor.tick
+        drafts <- f.audit.drafts
+      yield assertTrue(
+        drafts.map(_.kind) == Vector(CentralAudit.CellHandoffKeyRotated, CentralAudit.CellHandoffKeyRetired),
+        drafts.forall(_.actor == Some((CentralAudit.Actors.Service, None))),
+        drafts.forall(_.target == Some(("cell", kz1.toString))),
+        drafts(0).details.toJson.toString.contains(both(1).keyId),
+        drafts(1).details.toJson.toString.contains(both(0).keyId),
+        drafts.forall(!_.details.toJson.toString.contains("private")),
+      )
+    },
+    test("a key made by the schedule is counted with the trigger schedule") {
+      val rotated = Metric.counter("central_handoff_keys_rotated_total").tagged("trigger", "schedule")
+      for
+        before <- rotated.value
+        f <- fixture(Vector(firstKey(kz1)), cells = Vector(kz1))
+        _ <- TestClock.setTime(begun.plus(31.days))
+        _ <- f.processor.tick
+        after <- rotated.value
+      yield assertTrue(after.count - before.count == 1.0)
+    },
+    test("the gauges say how old the oldest key in force is and how many cells have none") {
+      val age = Metric.gauge("central_handoff_key_age_seconds")
+      val without = Metric.gauge("central_handoff_cells_without_key")
+      for
+        // kz-1 signs since the beginning, kz-2 has no key at all
+        f <- fixture(Vector(firstKey(kz1)), cells = Vector(kz1, kz2))
+        _ <- TestClock.setTime(begun.plus(10.days))
+        _ <- f.processor.tick
+        old <- age.value
+        none <- without.value
+        // nothing registered has a key in force: no age, and every cell is counted
+        g <- fixture(Vector.empty, cells = Vector(kz1, kz2))
+        _ <- g.processor.tick
+        ageOfNone <- age.value
+        noneAtAll <- without.value
+      yield assertTrue(old.value == 10.0 * 24 * 3600, none.value == 1.0, ageOfNone.value == 0.0, noneAtAll.value == 2.0)
+    },
     test("a failure to read the keys is not a failure of the schedule, and nothing is deleted or made") {
       for
         f <- fixture(Vector(firstKey(kz1)), unreadable = true)
@@ -150,4 +228,4 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- f.processor.tick
       yield assertTrue(f.repository.addHandoffKey.calls.isEmpty, f.repository.deleteHandoffKeys.calls.isEmpty)
     },
-  )
+  ) @@ TestAspect.sequential

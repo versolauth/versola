@@ -1591,7 +1591,8 @@ export async function deleteCell(
   return answer?.retirementId ? answer : null;
 }
 
-/** Replaces the handoff key of a cell at once (`edges:manage`): the new key signs from now and the previous one is no longer accepted.
+/** Replaces the handoff key of a cell (`edges:manage`): central makes the new key and deletes the previous one; every cell has the change within
+ *  one `cells-refresh-interval` of `auth` (15 seconds by default), and until then a sign-in handed over from the cell can fail.
  *  Answers the id of the new key, never the key. */
 export async function rotateCellHandoffKey(cellId: string): Promise<string> {
   const answer = await request<{ keyId: string }>('/configuration/cells/handoff-key/rotate', { method: 'POST', body: { cellId } });

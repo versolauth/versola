@@ -45,6 +45,13 @@ object CentralAudit:
     * and central released it: the user and its identifiers are free again. The actor is the system; the target is the user. */
   val UserClaimReleased: AuditKind = AuditKind("user.claim_released")
 
+  /** The keys a cell seals a hand-over with (versolauth/versola#557), recorded by the service as actor, where the key is written: made with the
+    * cell, made by the scheduled rotation, removed as retired. The target is the cell; the details name the key id and its `sign_from`, never
+    * key material. A key replaced on request is the administrator's call and is recorded by its route (`admin.cell.action:rotate-handoff-key`). */
+  val CellHandoffKeyCreated: AuditKind = AuditKind("cell.handoff_key_created")
+  val CellHandoffKeyRotated: AuditKind = AuditKind("cell.handoff_key_rotated")
+  val CellHandoffKeyRetired: AuditKind = AuditKind("cell.handoff_key_retired")
+
   // certificates central issues or tracks, recorded where the record of the issuance or the enrolment is written; auth records
   // the refused EST attempts
   val CertEnrolled: AuditKind = AuditKind("cert.enrolled")
@@ -235,12 +242,28 @@ object CentralAudit:
     Set("jwks", "client-secret", "resource-secret", "role", "permission", "edge-key", "user-password", "user-roles")
 
   private val explicit =
-    Set(AdminUserViewed, AdminSecretRevealed, AdminAuditQueried, SystemBootstrap, UserClaimReleased, CertEnrolled, CertRenewed, CertRevoked)
+    Set(
+      AdminUserViewed,
+      AdminSecretRevealed,
+      AdminAuditQueried,
+      SystemBootstrap,
+      UserClaimReleased,
+      CellHandoffKeyCreated,
+      CellHandoffKeyRotated,
+      CellHandoffKeyRetired,
+      CertEnrolled,
+      CertRenewed,
+      CertRevoked,
+    )
+
+  /** A change to the keys of the system, whoever makes it. */
+  private val handoffKeyKinds = Set(CellHandoffKeyCreated, CellHandoffKeyRotated, CellHandoffKeyRetired)
 
   val catalog: AuditCatalog = new AuditCatalog:
     override def isKnown(kind: AuditKind): Boolean = explicit.contains(kind) || adminResource(kind).isDefined
 
-    override def isHigh(kind: AuditKind): Boolean = kind == CertRevoked || adminResource(kind).exists(highResources.contains)
+    override def isHigh(kind: AuditKind): Boolean =
+      kind == CertRevoked || handoffKeyKinds.contains(kind) || adminResource(kind).exists(highResources.contains)
 
     /** A secret that was handed back, a look at a person: worth a second look even when it succeeded. */
     override def isNotice(kind: AuditKind): Boolean = kind == AdminSecretRevealed || kind == AdminUserViewed

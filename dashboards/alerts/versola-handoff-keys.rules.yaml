@@ -1,0 +1,51 @@
+# Alert rules for the sign-in handoff keys of the cells (#557). Prometheus rule-group format: loaded as it is by Prometheus
+# (`rule_files`) and by VictoriaMetrics' vmalert (`-rule`). See dashboards/alerts/README.md.
+#
+# Central makes a signing key for every cell and replaces it on a schedule (`handoff-keys.rotate-every`, 30 days by default); each cell's
+# auth signs the sign-ins it hands to another cell with it. Every rule sums or counts by namespace. The counters are created by the first
+# increment, so a single occurrence on a fresh pod is not seen by increase(); an occurrence that repeats is.
+groups:
+  - name: versola-handoff-keys
+    rules:
+      - alert: HandoffKeyRotationFailing
+        expr: sum by (namespace) (increase(central_handoff_key_rotation_failures_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Central failed to rotate a cell's handoff key in {{ $labels.namespace }}"
+          description: "In the last 15 minutes central could not make or add the next handoff key of a cell, or could not delete a retired one (central_handoff_key_rotation_failures_total grew). It tries again every handoff-keys.check-every (60 seconds by default). The key in use goes on signing and a cell is not harmed yet, but a key that is never replaced is the failure this alert exists for: it ends with the cell holding a key older than handoff-keys.rotate-every. Read the warnings of central that say a handoff key could not be rotated: they name the cell and carry the cause. The rotation reads and writes the database and encrypts the key under central's client-secrets-secret."
+
+      - alert: HandoffKeySyncFailing
+        expr: sum by (namespace) (increase(central_handoff_key_sync_failures_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Central could not prepare a cell's own handoff key for the cells sync in {{ $labels.namespace }}"
+          description: "In the last 15 minutes central answered a cells sync without the caller's own handoff key (central_handoff_key_sync_failures_total grew): the cells and the public keys were served, the key was not, so that cell cannot sign a sign-in handoff until a later read has it, and auth_handoff_key_usable of its instances is 0. Central logs the cause once a minute at most, as a warning that a cell's handoff key could not be made for the cells sync. The key is decrypted from its storage under central's client-secrets-secret and encrypted again to the key the cell proved itself with: look at the cause in that warning; a value of client-secrets-secret that does not match the one the keys were made under fails every cell."
+
+      - alert: HandoffCellWithoutKey
+        expr: max by (namespace) (central_handoff_cells_without_key) > 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A cell has no handoff key in {{ $labels.namespace }}"
+          description: "For 10 minutes central has had a registered cell that has no handoff key in force (central_handoff_cells_without_key above 0). A sign-in cannot be handed over from that cell: the step is unavailable and the person's sign-in is kept. A cell made by a current build always has a key, so this is a cell registered by an older build, or one whose key was lost. Open Cells in the console: the cell's card says No key; Replace key there makes one, and every cell has it within one cells-refresh-interval of auth (15 seconds by default)."
+
+      - alert: HandoffInstanceCannotSign
+        expr: count by (namespace) (auth_handoff_key_usable == 0) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An auth of a cell cannot sign a sign-in handoff in {{ $labels.namespace }}"
+          description: "For 5 minutes at least one auth instance of a cell has published auth_handoff_key_usable 0: it has no key it may sign with. It has none yet (it started from its stored snapshot and has not read central), or it has not read central for the key's signable-for time (central's publish-for plus keep-for, 30 minutes by default) and so cannot know the key is still accepted, or the key is past its not-after time, or the key could not be decrypted. A sign-in handed over by that instance is not handed: the step is unavailable and the conversation is kept. Find the instance (the series carries its pod), then read its warnings: could not read the cells from central (it does not reach central, or central's cells sync fails), or could not read the handoff key central published for this cell (the key is there and this auth cannot decrypt it). The metric is published by cells only."
+
+      - alert: HandoffSealsForged
+        expr: sum by (namespace) (increase(auth_handoff_refused_total{reason="forged"}[15m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 10 handoff seals were refused as not made by a cell in {{ $labels.namespace }}"
+          description: "In the last 15 minutes more than 10 sign-in handoffs reached a cell with a seal that no key of the cell it names verifies (auth_handoff_refused_total with reason=forged). After the key of a cell was replaced on request a few are expected: the seals signed with the key that was deleted. Otherwise it is a forged cookie, or a cell that signs with a key central has not published (a cell that read the cells long ago): compare with HandoffInstanceCannotSign, and look at the refusals by reason in the handoff row of the Versola board."

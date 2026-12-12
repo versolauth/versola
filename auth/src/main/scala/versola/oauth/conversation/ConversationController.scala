@@ -208,19 +208,20 @@ object ConversationController extends Controller:
         {
           case _: CellHandoff.TooLarge =>
             Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
-          // The home cell has no key to seal for: the same as a directory that does not answer.
-          case _: CellHandoff.NoKey =>
-            Observability.setError("directory_unavailable") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+          // This cell has no key it may sign a handoff with: nothing is sent and the conversation stays, as for a directory that does not answer.
+          case noKey: CellHandoff.NoKey =>
+            Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
+              render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
           case failure => ZIO.fail(failure)
         },
-        ticket =>
+        seal =>
           ZIO.serviceWithZIO[ConversationRouter](_.end(authId, record)).flatMap:
             case true =>
               ZIO.succeed(
                 Response
                   .redirect(UiLocales.withLocale(CellHandoff.location, uiLocale), isPermanent = false)
                   .copy(status = Status.TemporaryRedirect)
-                  .addCookie(HandoffCookie(ticket, CellHandoff.Lifetime))
+                  .addCookie(HandoffCookie(seal, CellHandoff.Lifetime))
                   .addHeader(Header.CacheControl.NoStore),
               )
             case false =>
@@ -233,7 +234,7 @@ object ConversationController extends Controller:
     * as [[sendOn]] has it, because nothing of the code form is needed there: what it proved is in the seal. The cookie stays, as
     * there: the seal is bound to it, and the other cell replaces it.
     *
-    * The seal is made first and the conversation ended after, as in [[sendOn]]. A cell with no key to seal for, or a request too
+    * The seal is made first and the conversation ended after, as in [[sendOn]]. A cell with no key it may sign with, or a request too
     * large for a cookie, leaves the conversation where it is, on the step's "service unavailable". */
   private def sendRegistrationOn(
       request: Request,
@@ -250,17 +251,18 @@ object ConversationController extends Controller:
         {
           case _: CellHandoff.TooLarge =>
             Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
-          case _: CellHandoff.NoKey =>
-            Observability.setError("directory_unavailable") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+          case noKey: CellHandoff.NoKey =>
+            Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
+              render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
           case failure => ZIO.fail(failure)
         },
-        ticket =>
+        seal =>
           ZIO.serviceWithZIO[ConversationRouter](_.end(authId, record)).flatMap:
             case true =>
               ZIO.succeed(
                 Response
                   .seeOther(UiLocales.withLocale(CellHandoff.registrationLocation, uiLocale))
-                  .addCookie(HandoffCookie(ticket, CellHandoff.Lifetime))
+                  .addCookie(HandoffCookie(seal, CellHandoff.Lifetime))
                   .addHeader(Header.CacheControl.NoStore),
               )
             case false =>

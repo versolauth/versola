@@ -2,6 +2,7 @@ package versola.central.configuration.topology
 
 import versola.central.CentralConfig
 import versola.central.audit.AuditSources
+import versola.central.audit.CentralAudit
 import versola.central.configuration.edges.{EdgeGroupKind, EdgeId, EdgeRecord, EdgeService, EdgeSigningKey}
 import versola.central.users.{
   AuthClient,
@@ -16,6 +17,7 @@ import versola.central.users.{
   UserMoveRepository,
   UserRepository,
 }
+import versola.util.audit.AuditEvents
 import versola.util.{SecureRandom, SecurityService}
 import zio.http.{Scheme, URL}
 import zio.json.ast.Json
@@ -128,12 +130,12 @@ trait TopologyService:
     * request carries the one or two the cell is to have from now on. */
   def updateCell(record: CellRecord): IO[Throwable | TopologyError, Unit]
 
-  /** Replaces the handoff key of the cell at once: a new key that signs from now, and every key the cell had is deleted in the same transaction, so
-    * that a seal signed with the old key is refused from then on (the procedure for a key that may have leaked; the scheduled rotation, which keeps
-    * the old key published for a while, is [[HandoffKeyProcessor]]). Every cell is told to read the cells at once, so the cell's own `auth`
-    * signs with the new key from then on; a cell that could not be told does at its next read (`configuration-cache-refresh-interval`), and a
-    * seal signed with the old key is refused from the moment a cell has read the change. @return the new key, the private half
-    * encrypted at rest;
+  /** Replaces the handoff key of the cell: a new key that signs from a moment before now, and every key the cell had is deleted in the same
+    * transaction, so that a seal signed with the old key is refused from the moment a cell has read the change (the procedure for a key that
+    * may have leaked; the scheduled rotation, which keeps the old key published for a while, is [[HandoffKeyProcessor]]). Nothing tells the cells:
+    * every instance of every cell polls the cells sync (`cells-refresh-interval`, 15 seconds by default) and has the change within one interval; until
+    * then the cell's own `auth` signs with the old key, and what it seals is refused, and a seal signed with the old key is still taken by a cell
+    * that has not read the change yet. @return the new key, the private half encrypted at rest;
     * [[TopologyError.Missing]] when the cell does not exist. */
   def rotateHandoffKey(id: CellId): IO[Throwable | TopologyError, CellHandoffKey]
 
@@ -179,7 +181,7 @@ trait TopologyService:
 object TopologyService:
   val live: URLayer[
     TopologyRepository & EdgeService & UserRepository & CentralConfig & UserMoveRepository & AuthClient & CellFingerprints &
-      CellRetirementRepository & SecureRandom & SecurityService & CellRegistry,
+      CellRetirementRepository & SecureRandom & SecurityService & AuditEvents,
     TopologyService,
   ] =
     ZLayer.fromZIO:
@@ -195,11 +197,8 @@ object TopologyService:
           retirements <- ZIO.service[CellRetirementRepository]
           secureRandom <- ZIO.service[SecureRandom]
           security <- ZIO.service[SecurityService]
-          registry <- ZIO.service[CellRegistry]
-        yield Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, secureRandom, security, registry, memo)
-
-  /** How long a replaced handoff key is waited for in this replica's registry before the cells are told of it anyway. */
-  val RegistryWait: Duration = 5.seconds
+          audit <- ZIO.service[AuditEvents]
+        yield Impl(repository, edges, users, config, moves, auth, fingerprints, retirements, secureRandom, security, audit, memo)
 
   /** How many cells' statuses are worked out at once: each is a count, a read of the departures and a call to the cell. */
   val StatusParallelism = 4
@@ -315,7 +314,7 @@ object TopologyService:
       retirements: CellRetirementRepository,
       secureRandom: SecureRandom,
       security: SecurityService,
-      registry: CellRegistry,
+      audit: AuditEvents,
       memo: Ref[Map[CellId, HeldMemo]],
   ) extends TopologyService:
     override def get: Task[Topology] =
@@ -365,34 +364,32 @@ object TopologyService:
           .when(retired.exists(row => row.cellId == record.id || row.heir == record.id))
         _ <- checkKeys(record)
         now <- Clock.instant
-        handoffKey <- CellHandoffKey.generate(record.id, now, security, secureRandom, config.clientSecretsSecret)
+        handoffKey <- CellHandoffKey.generate(
+          cell = record.id,
+          signFrom = now.minus(CellHandoffKey.NowSkew),
+          security = security,
+          secureRandom = secureRandom,
+          clientSecretsSecret = config.clientSecretsSecret,
+        )
         created <- repository.createCell(record, handoffKey)
         _ <- ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists")).unless(created)
+        _ <- HandoffKeyEvents.record(audit, CentralAudit.CellHandoffKeyCreated, handoffKey)
       yield ()
 
     override def rotateHandoffKey(id: CellId): IO[Throwable | TopologyError, CellHandoffKey] =
       for
         now <- Clock.instant
-        key <- CellHandoffKey.generate(id, now, security, secureRandom, config.clientSecretsSecret)
+        key <- CellHandoffKey.generate(
+          cell = id,
+          signFrom = now.minus(CellHandoffKey.NowSkew),
+          security = security,
+          secureRandom = secureRandom,
+          clientSecretsSecret = config.clientSecretsSecret,
+        )
         replaced <- repository.replaceHandoffKeys(key)
         _ <- ZIO.fail(TopologyError.Missing(s"cell '$id' does not exist")).unless(replaced)
-        // The cells are answered from the registry, so they are told only once the registry has the key: told earlier, the cell would be
-        // handed the key that was just deleted once more, and sign with it until its next interval.
-        seen <- seenByRegistry(key)
-        _ <- ZIO.logWarning(s"the handoff key of cell '$id' is replaced and the registry has not heard of it after $RegistryWait").unless(seen)
-        // Every cell is asked to read the cells now, rather than at its next interval: the cell itself signs with the new key from then
-        // on, and the others stop taking the old one. What is left to be refused is a seal signed in the moments before, which lives a
-        // minute. A cell that cannot be told reads the key at its next interval, and what it signs until then is refused.
-        _ <- auth.syncConfiguration().catchAll: error =>
-          ZIO.logWarning(s"the handoff key of cell '$id' is replaced and the cells could not be told to read it now: $error")
+        _ <- HandoffKeyEvents.countRotated(HandoffKeyEvents.Trigger.Request)
       yield key
-
-    /** Whether this replica's registry holds `key`: the notification of the write brings it there, usually within milliseconds. */
-    private def seenByRegistry(key: CellHandoffKey): UIO[Boolean] =
-      def poll: UIO[Boolean] =
-        registry.handoffKeys.flatMap: keys =>
-          if keys.get(key.cellId).exists(_.exists(_.keyId == key.keyId)) then ZIO.succeed(true) else ZIO.sleep(20.millis) *> poll
-      poll.timeout(RegistryWait).map(_.getOrElse(false))
 
     override def updateCell(record: CellRecord): IO[Throwable | TopologyError, Unit] =
       for

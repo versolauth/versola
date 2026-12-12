@@ -184,7 +184,10 @@ export function confirmDestructiveAction(options: ConfirmDialogOptions): Promise
     };
 
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') cleanup(false);
+      if (event.key !== 'Escape') return;
+      // Taken: the side panel under the dialog closes on an Escape nobody took, and this one is the dialog's.
+      event.preventDefault();
+      cleanup(false);
     };
 
     backdrop.addEventListener('click', event => {

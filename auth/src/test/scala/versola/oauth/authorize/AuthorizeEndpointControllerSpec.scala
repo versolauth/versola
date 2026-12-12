@@ -551,6 +551,37 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           yield (),
         verifyServices = services => assertTrue(services.router.supersedes.calls.isEmpty),
       ),
+      // The seal is taken before the sign-in exists: a start that fails after it is answered as any failed start is (a 500 here, as at `/authorize`),
+      // with the cookie dropped, since the seal cannot be presented again.
+      controllerTestCase(
+        description =
+          "a handoff whose sign-in cannot be started after its seal was taken is answered as a failed start, with the handoff cookie expired",
+        request = handoffGet(),
+        expectedStatus = Status.InternalServerError,
+        setup = services =>
+          for
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.succeedsWith(true)
+            _ <- services.parser.validate.succeedsWith(baseRequest)
+            _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.authService.authorizeHanded.failsWith(RuntimeException("the conversation could not be written"))
+          yield (),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.size == 1),
+        expiresHandoff = true,
+      ),
+      controllerTestCase(
+        description = "a handoff whose seal cannot be recorded as taken is answered as a failure too, with the handoff cookie expired",
+        request = handoffGet(),
+        expectedStatus = Status.InternalServerError,
+        setup = services =>
+          for
+            _ <- services.handoff.open.succeedsWith(opened(payload(submission = None, superseded = None), "adr-1"))
+            _ <- services.assertions.recordIfAbsent.failsWith(RuntimeException("the store is down"))
+            _ <- services.parser.validate.succeedsWith(baseRequest)
+          yield (),
+        verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty),
+        expiresHandoff = true,
+      ),
       controllerTestCase(
         description = "a handoff that is not this cell's to open is a 400 and starts nothing",
         request = handoffGet(handoff = Some("v1.kz-2.sealed")),

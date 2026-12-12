@@ -652,16 +652,16 @@ object ConversationRouter:
             case Right(Some(home)) =>
               handoff.seal(conversation, credential, home).foldZIO(
                 {
-                  // The home cell has no key to seal for: the same as a directory that does not answer, and the conversation stays.
-                  case _: CellHandoff.NoKey =>
-                    ZIO.logWarning(s"No key for cell '$home': the handoff is refused") *>
-                      Observability.setError("directory_unavailable").as(ConversationResult.ServiceUnavailable)
+                  // This cell has no key it may sign a handoff with (none read yet, or central has not been reached for longer than it allows):
+                  // nothing is sent, the conversation stays and the step is unavailable, as for a directory that does not answer.
+                  case noKey: CellHandoff.NoKey =>
+                    Observability.setError("handoff_key_missing", Some(noKey.getMessage)).as(ConversationResult.ServiceUnavailable)
                   case _: CellHandoff.TooLarge =>
                     Observability.setError("handoff_too_large").as(ConversationResult.ServiceUnavailable)
                   case failure => ZIO.fail(failure)
                 },
                 // Gone whatever the browser does next: the sign-in continues in the other cell or not at all.
-                ticket => conversationRepository.delete(authId, conversation.version).as(ConversationResult.Handoff(ticket)),
+                seal => conversationRepository.delete(authId, conversation.version).as(ConversationResult.Handoff(seal)),
               )
             case Right(None) => afterUnknownCredential(authId, conversation, credential, proof)
 

@@ -1183,7 +1183,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           registrations = env.otpConversationService.startRegistration.times
         yield assertTrue(
           result == ConversationResult.ServiceUnavailable,
-          code.contains("directory_unavailable"),
+          code.contains("handoff_key_missing"),
           env.conversationRepository.delete.calls.isEmpty,
           prepared == 0,
           registrations == 0,

@@ -24,6 +24,12 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
 
   private val UpstreamPort = 9116
 
+  /** `cells-refresh-interval` of the stand's cells: the default, 15 seconds. The stand's generated configs are not edited to shorten it. */
+  private val CellsRefreshInterval: Duration = 15.seconds
+
+  /** What a poll, central's own cache notification and the requests of the test may add to one interval. */
+  private val RefreshMargin: Duration = 15.seconds
+
   /** The user id edge would add for the operator who changes the antifraud settings. */
   private val Operator = "00000000-0000-0000-0000-0000000e2e05"
 
@@ -820,10 +826,10 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           .label(s"the sign-in continues and finishes in cell 2: $secondCookie $code") &&
         assertTrue(subAgain == sub).label("as the user cell 2 holds, with the PKCE of the request that was placed in cell 1")
     },
-    // The key a cell seals a hand-over with is replaced on request (versolauth/versola#557): central makes a new one, deletes the old at once, and
-    // the cells learn of it from their next read of the cells. The stand's one nudge (`/service/configuration/sync`) reaches every cell, so cell 2 reads
-    // the new key with cell 1 and is not made to miss it: that path (an unknown `kid`, one read, then the seal opens) is held by the unit specs
-    // `CellHandoffSpec` and `CellRegistrySpec` in `auth`.
+    // The key a cell seals a hand-over with is replaced on request (versolauth/versola#557): central makes a new one and deletes the old at once, and
+    // nothing tells the cells: every cell polls the cells sync, every `cells-refresh-interval` (15 seconds unless the cell's config says otherwise,
+    // and the stand's generated configs do not). So the test waits for the poll, which is what the operator waits for, and no more than one
+    // interval and a margin: until then a seal made by cell 1 is signed with the key that is gone and is refused.
     test(
       "a cell's handoff key replaced on request: its next seal names the new key and is taken by the other cell, and a seal of the old key is not",
     ) {
@@ -842,11 +848,20 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           ZIO.fromOption(handoffCookieOf(before.response)).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${before.response.status}"))
         rotated <- central.post("/configuration/cells/handoff-key/rotate", Json.Obj("cellId" -> Json.Str(s.first.id)))
         newKeyId <- rotated.obj.map(_.str("keyId"))
-        // Awaited by the nudge, not by sleeping: cell 1 reads the key central now names for it.
-        _ <- s.first.auth.syncConfiguration()
-        (authorize, firstCookie, typed) <- typedAt(front, setup, email)
-        newSeal <-
-          ZIO.fromOption(handoffCookieOf(typed.response)).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
+        rotatedAt <- Clock.instant
+        // Polled, not slept for: a sign-in is typed at cell 1 once a second until the seal it hands over is signed with the new key.
+        attempt = typedAt(front, setup, email).map: typedOnce =>
+          (typedOnce, handoffCookieOf(typedOnce._3.response))
+        polled <- attempt
+          .repeat(
+            Schedule.recurUntil[((AuthorizeResult, String, SubmitResult), Option[String])](_._2.flatMap(kidOf) == newKeyId) &&
+              Schedule.spaced(1.second),
+          )
+          .timeout(CellsRefreshInterval + RefreshMargin)
+          .someOrFail(RuntimeException(s"cell 1 still signed with the old key $CellsRefreshInterval and $RefreshMargin after the key was replaced"))
+        appliedAt <- Clock.instant
+        ((authorize, firstCookie, typed), signed, _) = polled
+        newSeal <- ZIO.fromOption(signed).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
         taken <- visited(typed.response, Some(firstCookie))
         secondCookie <- ZIO.fromOption(conversationCookieOf(taken)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${taken.status}"))
         otp <- front.auth.getChallenge(secondCookie).assertStep(ConversationStep.Otp)
@@ -866,6 +881,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           newKeyId.exists(_.nonEmpty),
           !rotated.body.contains("privateKey"),
         ).label(s"and answers the id of the new key only: ${rotated.body}") &&
+        assertTrue(java.time.Duration.between(rotatedAt, appliedAt).compareTo(CellsRefreshInterval + RefreshMargin) <= 0)
+          .label(s"the new key was in use within the refresh interval and a margin: $rotatedAt to $appliedAt") &&
         assertTrue(kidOf(oldSeal).exists(_.nonEmpty), kidOf(newSeal) == newKeyId, kidOf(oldSeal) != kidOf(newSeal))
           .label(s"the kid in the header of the seal changed: ${kidOf(oldSeal)} then ${kidOf(newSeal)}, central named $newKeyId") &&
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))

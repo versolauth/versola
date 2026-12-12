@@ -145,6 +145,26 @@ promtool test rules dashboards/alerts/tests/versola-tls.rules.test.yaml
 On an installation that does not have to meet FAPI 2.0 an opt-out is a choice, not a fault: leave this rule out of the rules that page.
 A service that exports nothing (it is down, or runs an image from before the policy) is not seen by this rule; the rules for what is down are elsewhere.
 
+## Sign-in handoff keys
+
+`versola-handoff-keys.rules.yaml` (#557): central makes a signing key for every cell and replaces it on a schedule (`handoff-keys.rotate-every`, 30 days by default) and on request;
+each cell's `auth` signs the sign-ins it hands to another cell with it. The rules group by namespace. The board [`versola`](../grafana/versola.json) draws the same series in
+"Cells — sign-in handoff keys" (the age of the oldest key against `rotate-every`, cells without a key, instances that cannot sign, refusals by reason); each panel says its question and the action.
+
+| Alert | Fires when | For | Severity |
+| --- | --- | --- | --- |
+| `HandoffKeyRotationFailing` | `central_handoff_key_rotation_failures_total` increased in 15 minutes: a cell's next key could not be made, or a retired one not deleted | none | warning |
+| `HandoffKeySyncFailing` | `central_handoff_key_sync_failures_total` increased in 15 minutes: central answered a cells sync without the caller's own key, so that cell cannot sign until a later read has it | none | warning |
+| `HandoffCellWithoutKey` | `central_handoff_cells_without_key` above 0: a registered cell has no key in force and cannot hand a sign-in over | 10m | critical |
+| `HandoffInstanceCannotSign` | an `auth` instance of a cell publishes `auth_handoff_key_usable` 0: no key it may sign with (not read yet, central not read for `publish-for` + `keep-for`, key past its not-after time, answer not decrypted) | 5m | warning |
+| `HandoffSealsForged` | more than 10 seals refused with `reason="forged"` (`auth_handoff_refused_total`) in 15 minutes | 5m | warning |
+
+A few `forged` right after a key was replaced on request are expected (the seals signed with the key that was deleted); the threshold of 10 is a judgment, not a measured figure.
+`auth_handoff_key_usable` is published by cells only, so a deployment without cells raises nothing. The file was not run through `promtool` (the tool is not in the repository): the
+expressions were parsed and evaluated by a small evaluator over synthetic series with a fault (a rotation that fails from minute 45 to 100, a cell with no key from minute 30 to 70,
+two of six instances unable to sign from minute 90 to 150, 3 forged seals a minute from minute 100 to 112, a cells sync answered without the cell's key every minute from minute 60 to 65) and a healthy namespace beside it; each alert fired in the faulty namespace
+after its `for` and stayed silent in the healthy one. That evaluator is not PromQL: run `promtool check rules` on the file before loading it.
+
 ## The limit on `/native/start` of `edge`
 
 `versola-edge-rate-limits.rules.yaml`: the limit per source address on `/native/start` (`rateLimits.nativeStart` of an edge, or the default while it

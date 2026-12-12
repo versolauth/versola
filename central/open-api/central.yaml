@@ -17,10 +17,17 @@ info:
     * `/configuration/*/sync` (`GET /configuration/cells/sync` among them: the cells with their state, weight, region, public keys and `handoffKeys`, the public EC P-256
       JWKs (`kid`, `alg` `ES256`, `use` `sig`) a seal from that cell is verified with, for every caller that passes: one key, and two while a
       key is being replaced (the new one is published `handoff-keys.publish-for` before it signs, the old one `handoff-keys.keep-for` after it
-      stopped), in the order they begin to sign; and `handoffKey` `{keyId, privateKey}`, present only when the caller is a registered cell that
+      stopped), in the order they begin to sign; and `handoffKey` `{keyId, privateKey, notAfter?}`, present only when the caller is a registered cell that
       has a key in force: the key that cell signs with at the moment of the request (central's clock), the one of `handoffKeys` with the greatest
       start of signing that has begun, its private key as base64url of its PKCS#8 bytes encrypted to the key the caller proved itself with,
-      like every other secret of these answers. The `auth` central is configured with, when no
+      like every other secret of these answers, and `notAfter`, present when another key follows it: the instant the key is removed (the
+      follower's start of signing and `handoff-keys.keep-for`), after which the cell must not sign with it. The answer also carries `signableFor`
+      (an ISO-8601 duration: `handoff-keys.publish-for` and `keep-for` together), the longest a cell may go without a successful read and still
+      sign, and `version`, also its `ETag`: an opaque string that changes when anything this caller would be answered changes, by a change of the
+      cells or their keys and by the clock alone, when a published key reaches its start of signing. A caller that sends it back as
+      `If-None-Match` and finds it current is answered `304` with no body, and nothing is decrypted or encrypted for it; the `auth` of a cell
+      does so at every poll (`cells-refresh-interval`, 15 seconds). When the caller's own key cannot be made the answer still carries the cells
+      and the public keys, without `handoffKey`, `version` and `ETag`. The `auth` central is configured with, when no
       registered cell holds its key, gets no `handoffKey`, and no caller gets the private key of another cell. Central generates the first pair when
       the cell is created, replaces it on a schedule (`handoff-keys` of central's configuration) or on request
       (`POST /configuration/cells/handoff-key/rotate`), and removes the keys with the cell; `GET /configuration/topology` says which key a cell signs with and since when, and no admin route shows a key),
@@ -3311,14 +3318,15 @@ paths:
   /configuration/cells/handoff-key/rotate:
     post:
       tags: [Topology]
-      summary: Replace the handoff key of a cell at once
+      summary: Replace the handoff key of a cell
       description: >-
         For a key that may have leaked. A cell seals a sign-in it hands to another cell with a key central made for it, and central
         replaces that key on a schedule (`rotate-every`, keeping the old one published for `keep-for`, which is not the leak procedure). This
-        route makes a new key that signs from now and deletes every other key of the cell in the same transaction: a seal signed with the old key
-        is refused from then on, by every cell that reads the cells from central (at the latest at its next read, `configuration-cache-refresh-interval`).
-        The cell's own `auth` also learns of the new key at its next read, and until then signs seals with the old one, which are refused:
-        a sign-in handed over during that time (at most one `configuration-cache-refresh-interval`) has to be started again. A cell that has no key
+        route makes a new key that signs from a moment before now and deletes every other key of the cell in the same transaction. Nothing tells
+        the cells: every instance of every cell polls the cells (`cells-refresh-interval` of its `auth`, 15 seconds by default) and has the change
+        within one interval. Until an instance has read it, a seal signed with the old key is still taken there and the cell's own `auth` still
+        signs with the old key, whose seals the other cells refuse once they have read the change: a sign-in handed over from this cell in
+        that time, or sealed just before it, can fail and has to be started again. A cell that has no key
         (one registered before keys existed) is given one. The new key is never returned, and is not shown by any admin route; the audit log records
         the change of the cell (`action:rotate-handoff-key`) with a note that names the new key's id.
       operationId: rotateCellHandoffKey
@@ -8514,7 +8522,7 @@ components:
       description: >-
         Which key a cell signs the sign-ins it hands over to another cell with, as central holds it in memory. Facts only: neither the public
         JWK nor the private half is ever in the answer. Absent for a cell with no key in force. Central replaces the key every `handoff-keys.rotate-every`
-        and at once on request (`POST /configuration/cells/handoff-key/rotate`).
+        and on request (`POST /configuration/cells/handoff-key/rotate`), which every instance of every cell has within one `cells-refresh-interval`.
       properties:
         keyId:
           type: string

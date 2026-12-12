@@ -40,7 +40,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
             keys.size == 1
           results <- env.repository.addHandoffKey(handoffKey(cell.id, "key-a", created.plusSeconds(900)), due)
             .zipPar(env.repository.addHandoffKey(handoffKey(cell.id, "key-b", created.plusSeconds(901)), due))
-          keys <- env.repository.getHandoffKeysOf(cell.id)
+          keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(
           Set(results._1, results._2) == Set(true, false),
           keys.size == 2,
@@ -64,7 +64,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           // gives up at the lock timeout, which is shorter than the time the lock is held for
           refused <- env.repository.addHandoffKey(handoffKey(cell.id, "key-waiting", created.plusSeconds(900)), _ => true).either
           _ <- holder.join
-          keys <- env.repository.getHandoffKeysOf(cell.id)
+          keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
         yield assertTrue(refused.isLeft, keys.map(_.keyId) == Vector("key-first"))
       },
       test("a key added, replaced or deleted is announced as a change of the cells, which is what makes every replica of central reload them") {
