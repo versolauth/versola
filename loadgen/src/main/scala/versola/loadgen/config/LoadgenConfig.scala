@@ -594,6 +594,11 @@ case class ProvisionConfig(
       * mode a tenant of its own.
       */
     fapi2: Boolean = false,
+    /** The user who is given `oauth-admin` in the campaign's tenant when `provision` creates it: central
+      * creates a tenant only for an administrator it knows (an unknown user answers 400). The id of a user
+      * in central's index, for example the administrator bootstrap seeds. Not read for a tenant that exists.
+      */
+    tenantAdminUserId: Option[String] = None,
 )
 
 /** The three `mockapi`-backed resources' RFC 8707 identifiers, which are also the base URIs edge

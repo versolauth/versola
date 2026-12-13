@@ -2,13 +2,19 @@ package versola.central.configuration.resources
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.TestClients
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
 import versola.central.configuration.clients.ClientId
+import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeGroup
 import versola.central.configuration.edges.EdgeGroupKind
 import versola.central.configuration.edges.{EdgeId, EdgeRecord, EdgeService}
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.roles.RoleService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellRegistry
+import versola.central.users.UserService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, Observability, RateLimitWindow}
@@ -189,22 +195,34 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
         client <- ZIO.service[Client]
         service = stub[ResourceService]
         edgeService = stub[EdgeService]
+        clients = stub[OAuthClientService]
+        permissions = stub[PermissionService]
         tracing <- tracingLayer.build
         security <- securityLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            ResourceController.routes.provideEnvironment(
+            (ResourceController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells),
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[OAuthClientService](clients) ++ ZEnvironment[PermissionService](permissions) ++
+                TestAuditHook.silent,
             ),
           ),
         )
+        _ <- clients.findClientFresh.succeedsWith(Some(TestClients.escalating("svc")))
+        _ <- permissions.getNamedEndpoints.succeedsWith(Set.empty)
+        _ <- service.findResource.succeedsWith(None)
         _ <- service.verifySecret.succeedsWith(true)
         _ <- setup(service)
         requestWithAuth = request.headers.header(Header.Authorization) match
           case None => request.addHeader(TestAdminAuth.basicAuthHeader)
           case _ => request
-        response <- client.batched(requestWithAuth.addHeader(Header.Accept(MediaType.application.json)))
+        response <- client.batched(
+          requestWithAuth.updateURL(_.addQueryParams(List(AuditHook.ActorIdParam -> "svc", AuditHook.ActorClientParam -> "svc")))
+            .addHeader(Header.Accept(MediaType.application.json)),
+        )
         verifyResult <- verify(response, service)
       yield assertTrue(response.status == expectedStatus) && verifyResult
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
@@ -469,7 +487,10 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells),
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
         )
@@ -499,7 +520,10 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells),
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
         )
@@ -545,7 +569,10 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells),
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
         )

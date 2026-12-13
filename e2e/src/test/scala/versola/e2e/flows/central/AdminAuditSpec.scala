@@ -261,8 +261,9 @@ object AdminAuditSpec extends ZIOSpec[Client & E2EConfig & EdgeApi & OAuthClient
     test("the report of a user holds what administrators did to them, and asking for it is recorded") {
       for
         central <- ZIO.service[CentralApi]
-        admin = UUID.randomUUID().toString
-        asAdmin = central.withQuery("actorId", admin)
+        // the administrator is the client these specs call central as: a user with no roles would be refused the change
+        admin = E2EActor.clientId
+        asAdmin = central
         login <- CentralApi.login("audit")
         renamed <- CentralApi.login("audit-renamed")
         created <- asAdmin.post("/users", Fixtures.user(login = Some(login)))

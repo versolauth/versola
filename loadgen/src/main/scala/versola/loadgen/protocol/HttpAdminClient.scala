@@ -45,14 +45,21 @@ final class HttpAdminClient(
       group = spec.edgeGroupId.orElse(tenants.get(DefaultTenantId).flatMap(_.edgeGroupId))
       _ <- tenants.get(spec.tenantId) match
         case None =>
-          val body = CreateTenantBody(
-            id = spec.tenantId,
-            description = spec.description,
-            edgeGroupId = group,
-            securityProfile = spec.securityProfile,
-          )
-          send(Method.POST, central("configuration", "tenants"), Some(body.toJson))
-            .flatMap(expectSuccess("createTenant", _))
+          for
+            admin <- ZIO.fromOption(spec.adminUserId).orElseFail(RuntimeException(
+              s"Tenant '${spec.tenantId}' does not exist and central creates a tenant only for an administrator: " +
+                "set provision.tenant-admin-user-id to the id of a user in central's index",
+            ))
+            body = CreateTenantBody(
+              id = spec.tenantId,
+              description = spec.description,
+              edgeGroupId = group,
+              securityProfile = spec.securityProfile,
+              adminUserId = admin,
+            )
+            _ <- send(Method.POST, central("configuration", "tenants"), Some(body.toJson))
+              .flatMap(expectSuccess("createTenant", _))
+          yield ()
         case Some(existing) =>
           // Only moved when the campaign names the group: a tenant someone else bound is theirs.
           ZIO.when(spec.edgeGroupId.exists(wanted => !existing.edgeGroupId.contains(wanted))):
@@ -1010,8 +1017,13 @@ object HttpAdminClient:
       mtlsCertificateEncoding: Option[String],
   ) derives JsonEncoder
 
-  private case class CreateTenantBody(id: String, description: String, edgeGroupId: Option[String], securityProfile: String)
-    derives JsonEncoder
+  private case class CreateTenantBody(
+      id: String,
+      description: String,
+      edgeGroupId: Option[String],
+      securityProfile: String,
+      adminUserId: String,
+  ) derives JsonEncoder
 
   private case class UpdateTenantBody(id: String, description: String, edgeGroupId: Option[String]) derives JsonEncoder
 

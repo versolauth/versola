@@ -2,12 +2,17 @@ package versola.central.configuration.permissions
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.TestClients
+import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
+import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceEndpointId
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.RoleService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellRegistry
+import versola.central.users.UserService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
 import zio.*
@@ -73,24 +78,31 @@ object PermissionControllerSpec extends ZIOSpecDefault, ZIOStubs:
         client <- ZIO.service[Client]
         service = stub[PermissionService]
         edgeService = stub[EdgeService]
+        clients = stub[OAuthClientService]
         resourceService = stub[ResourceService]
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
-            PermissionController.routes.provideEnvironment(
+            (PermissionController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[PermissionService](service) ++ tracing ++ ZEnvironment[CentralConfig](config) ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[ResourceService](
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](
                   resourceService,
-                ),
+                ) ++
+                ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[OAuthClientService](clients) ++ TestAuditHook.silent,
             ),
           ),
         )
         _ <- resourceService.verifySecret.succeedsWith(true)
+        _ <- clients.findClientFresh.succeedsWith(Some(TestClients.escalating("svc")))
         _ <- setup(service)
         requestWithAuth = request.headers.header(Header.Authorization) match
           case None => request.addHeader(TestAdminAuth.basicAuthHeader)
           case _ => request
-        response <- client.batched(requestWithAuth.addHeader(Header.Accept(MediaType.application.json)))
+        response <- client.batched(requestWithAuth.updateURL(_.addQueryParams(List(
+          AuditHook.ActorIdParam -> "svc",
+          AuditHook.ActorClientParam -> "svc",
+        ))).addHeader(Header.Accept(MediaType.application.json)))
         verifyResult <- verify(response, service)
       yield assertTrue(response.status == expectedStatus) && verifyResult
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging

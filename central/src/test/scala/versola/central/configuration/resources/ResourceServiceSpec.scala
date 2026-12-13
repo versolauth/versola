@@ -199,6 +199,31 @@ object ResourceServiceSpec extends ZIOSpecDefault, ZIOStubs:
         wrong <- env.service.verifySecret(wrongSecret)
       yield assertTrue(current, previous, !wrong)
     },
+    test("getCentralEndpointIds reads the endpoints of the `central` resource from the repository, not from the cache") {
+      val stored = centralResource.copy(endpoints = Vector(existingEndpoint, removedEndpoint))
+      val env = new Env(Vector(centralResource)) // the cache holds it with no endpoints
+
+      for
+        _ <- env.repository.findResource.succeedsWith(Some(stored))
+        ids <- env.service.getCentralEndpointIds
+      yield assertTrue(ids == Set(existingEndpointId, removedEndpointId), env.repository.findResource.calls == List(ResourceId("central")))
+    },
+    test("getCentralEndpointIds is empty when the `central` resource is not stored, whatever else is") {
+      val env = new Env(Vector(resource))
+
+      for
+        _ <- env.repository.findResource.succeedsWith(None)
+        ids <- env.service.getCentralEndpointIds
+      yield assertTrue(ids.isEmpty)
+    },
+    test("findResource reads the repository, not the cache") {
+      val env = new Env(Vector(resource))
+
+      for
+        _ <- env.repository.findResource.succeedsWith(Some(resource.copy(resource = updatedUri)))
+        found <- env.service.findResource(resourceId)
+      yield assertTrue(found.map(_.resource) == Some(updatedUri), env.repository.findResource.calls == List(resourceId))
+    },
     test("getTenantResources returns only tenant resources") {
       val env = new Env(Vector(resource, otherTenantResource))
 

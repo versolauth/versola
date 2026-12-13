@@ -304,6 +304,13 @@ paths:
     post:
       tags: [Tenants]
       summary: Create a tenant
+      description: |
+        Creates the tenant with its challenge settings, and with the built-in permissions and roles that the default tenant
+        has (a `read` and a `manage` permission per area of the admin API, the roles made of them, and the `user` role that
+        self-registered accounts get). Calling this again for a tenant that has settings changes nothing there: it finishes
+        only a creation that failed before the settings were written. Because the built-in roles hold every permission,
+        only a caller that may escalate (`access:escalate`) creates a tenant; any other answers 403. The user named by
+        `adminUserId` is given the `oauth-admin` role in it.
       operationId: createTenant
       requestBody:
         required: true
@@ -320,6 +327,8 @@ paths:
             tenant already exists with another `securityProfile`.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Tenants]
       summary: Update a tenant
@@ -382,6 +391,8 @@ paths:
           description: Client deleted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/clients/web:
     post:
@@ -415,6 +426,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -441,6 +454,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -481,6 +496,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -507,6 +524,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -547,6 +566,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           description: A client with this id already exists.
     put:
@@ -573,6 +594,8 @@ paths:
                 type: string
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No such client.
         '409':
@@ -602,6 +625,8 @@ paths:
                 $ref: '#/components/schemas/RotateSecretResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/clients/previous-secret:
     delete:
@@ -652,7 +677,13 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          description: The client is not registered with `estEnrollment`, or does not exist.
+          description: |
+            The client is not registered with `estEnrollment`, or does not exist; or the client holds permissions the
+            caller does not (`RoleGrantRefused`: the text names them), so an enrolment token for it is not the caller's to ask for.
+          content:
+            text/plain:
+              schema:
+                type: string
         '400':
           description: The validity asked for is out of range.
 
@@ -822,6 +853,8 @@ paths:
           description: The resource or one of its endpoints is invalid. There is no body, the reason is in central's log.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Resources]
       summary: Update a resource
@@ -840,6 +873,8 @@ paths:
           description: The resource or one of its endpoints is invalid. There is no body, the reason is in central's log.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     delete:
       tags: [Resources]
       summary: Delete a resource
@@ -851,6 +886,8 @@ paths:
           description: Resource deleted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/resources/rotate-secret:
     post:
@@ -988,6 +1025,8 @@ paths:
           description: The body is malformed, or the permission ID does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     put:
       tags: [Permissions]
       summary: Update a permission
@@ -1005,6 +1044,8 @@ paths:
           description: The body is malformed, or the permission ID does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
     delete:
       tags: [Permissions]
       summary: Delete a permission
@@ -1023,6 +1064,8 @@ paths:
           description: The `permission` query parameter does not match the `Permission` pattern (for example it contains `.`).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
 
   /configuration/roles:
     get:
@@ -1055,6 +1098,8 @@ paths:
       responses:
         '201':
           description: Role created.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
     put:
@@ -1070,6 +1115,8 @@ paths:
       responses:
         '204':
           description: Role updated.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
     delete:
@@ -1086,6 +1133,8 @@ paths:
       responses:
         '204':
           description: Role deleted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1250,6 +1299,8 @@ paths:
       responses:
         '202':
           description: Patch accepted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -1285,6 +1336,8 @@ paths:
           description: No `id`, or one that is not a UUID.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: No user with this `id`.
         '409':
@@ -1358,6 +1411,8 @@ paths:
       responses:
         '202':
           description: Patch accepted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1622,6 +1677,8 @@ paths:
           description: Reset accepted.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '409':
           $ref: '#/components/responses/UserMoving'
 
@@ -1786,6 +1843,8 @@ paths:
       responses:
         '202':
           description: Deletion accepted.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1822,6 +1881,8 @@ paths:
                 $ref: '#/components/schemas/ResetPasswordResponse'
         '204':
           description: The password was delivered over `email` or `sms`.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1853,6 +1914,8 @@ paths:
       responses:
         '204':
           description: Password set.
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1949,6 +2012,8 @@ paths:
           description: Settings stored.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '400':
           description: |
             Refused, with nothing stored -- among other reasons, because `securityProfile` names
@@ -2006,6 +2071,8 @@ paths:
             was created with.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/RoleGrantRefused'
         '404':
           description: The tenant has no challenge settings yet; create them with `PUT`.
 
@@ -4472,6 +4539,36 @@ components:
         that forget a device, end sessions or reset the limits, while the cell says the user is leaving it. Once the move
         is `flipped` the directory names the new cell and those are served from it. A read of the user record
         (`GET /users`) is not refused: it is shown with its move.
+    RoleGrantRefused:
+      description: |
+        The caller may not make this change: nobody grants what they do not hold. The text names the roles and
+        permissions (or endpoints) that are beyond them. Nothing is changed. A role can be given or taken away
+        from a user, created, changed or deleted only if it holds no permission the caller lacks; a permission
+        can be created, changed or deleted only if the endpoints it opens, before and after, are endpoints the
+        caller can already call (those of the permissions it holds); a client is registered only with permissions
+        the caller holds, and is changed, deleted, given a new secret or an enrolment token only if it holds no
+        permission the caller lacks, since whoever has its credential holds them; a user's own roles are not
+        theirs to change; a role nobody has defined is not given (to a user, or to `defaultRoles`), since what it
+        would grant is not known; a resource's endpoint keeps its method and path, and an endpoint id that a
+        permission already names is not defined anew, and an endpoint that a permission names (or a resource with one) is
+        not deleted, because permissions name endpoints by id.
+        The roles added to a tenant's `defaultRoles` (which every new registration is given) are held to the same
+        rule; those already in it are not. What a user holds is the permissions of their active roles in the
+        tenant of their token; what a client holds is the permissions of its record. The caller is the
+        `actorId`, `actorTenantId` and `actorClientId` that edge adds to every call from the verified token (a
+        call without a valid actor is refused with `401` before this). A caller that holds `access:escalate` is
+        not held to this rule (a user still does not change their own roles). The same status answers a caller
+        whose tenant (a user's) or record (a client's) is unknown, since what it holds cannot then be known.
+        The credentials of a user (`users:credentials`: a password reset or set, the email, phone or login, a passkey
+        removed), and the deletion of a user and the reset of their limits (`users:manage`), are changed only if the
+        user holds no permission of the admin API (one that opens an endpoint of central itself, in any tenant) that
+        the caller lacks; a user with none, and a user's own account, are not refused. The same status answers when
+        the endpoints of the admin API are not known, since an administrator then cannot be told from another user.
+        The text names the permissions of the user that the caller lacks.
+      content:
+        text/plain:
+          schema:
+            type: string
 
   parameters:
     TenantIdQuery:
@@ -4838,6 +4935,14 @@ components:
             The profile the tenant's clients are held to; `fapi2` when omitted. Settled here and
             never changed: the challenge-settings endpoint refuses any other value afterwards,
             and so does posting this tenant again with a different one.
+        adminUserId:
+          type: string
+          format: uuid
+          description: >-
+            The user who is given the `oauth-admin` role in the new tenant, so that someone can administer it.
+            Must be a user central knows; an unknown id answers 400 and no tenant is created. The role reaches
+            `auth` through the user outbox, like any assignment of a role.
+      required: [id, description, adminUserId]
       description: >-
         Takes no submission limits: every tenant is seeded with the recommended ones, so
         there is no caller-supplied rate-limit configuration to validate or fall back on.

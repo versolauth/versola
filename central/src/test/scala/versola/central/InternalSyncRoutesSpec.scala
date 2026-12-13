@@ -12,12 +12,14 @@ import versola.central.configuration.forms.{FormController, FormService}
 import versola.central.configuration.jwks.{JwksController, JwksService}
 import versola.central.configuration.locales.{LocaleController, LocaleService}
 import versola.central.configuration.metadata.{ServerMetadataController, ServerMetadataService}
+import versola.central.configuration.permissions.PermissionService
 import versola.central.configuration.resources.{ResourceController, ResourceService}
-import versola.central.configuration.roles.RoleRepository
+import versola.central.configuration.roles.{RoleRepository, RoleService}
 import versola.central.configuration.scopes.{OAuthScopeService, ScopeController}
 import versola.central.configuration.system.{SystemSettingsController, SystemSettingsService}
 import versola.central.configuration.themes.{ThemeController, ThemeService}
 import versola.central.configuration.topology.CellRegistry
+import versola.central.users.UserService
 import versola.util.http.Observability
 import versola.util.{SecureRandom, SecurityService}
 import zio.*
@@ -48,7 +50,10 @@ object InternalSyncRoutesSpec extends ZIOSpecDefault, ZIOStubs:
       security <- securityLayer.build
       resources = stub[ResourceService]
       common = tracing ++ security ++ ZEnvironment[ResourceService](resources) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++
-        ZEnvironment[EdgeService](edges) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells)
+        ZEnvironment[EdgeService](edges) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++
+        // what the role-grant guard of the writing routes reads; a sync route reads none of it
+        ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+        ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService])
     yield List(
       "/configuration/clients/sync" -> ClientController.routes.provideEnvironment(
         common ++ ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++

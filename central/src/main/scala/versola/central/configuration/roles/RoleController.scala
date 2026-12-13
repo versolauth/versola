@@ -14,7 +14,7 @@ import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.{Cause, ZIO}
 
 object RoleController extends AuditedController:
-  type Env = Tracing & RoleService & ResourceService
+  type Env = Tracing & RoleService & ResourceService & RoleGrantGuard.Env
 
   def endpoints = List(
     createRoleEndpoint,
@@ -25,27 +25,31 @@ object RoleController extends AuditedController:
 
   val createRoleEndpoint =
     (Method.POST / "configuration" / "roles").audited(Audit.change("role", Audit.create)) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[RoleService]
         body <- request.bodyAs[CreateRoleRequest]
         _ <- Audit.target(body.id)
         _ <- Audit.tenant(body.tenantId)
+        _ <- RoleGrantGuard.checkCreate(body)
         role <- service.createRole(body)
-      yield Response.status(Status.Created)
+      yield Response.status(Status.Created))
+        .catchSome(RoleGrantGuard.refused)
     }
 
   val updateRoleEndpoint =
     (Method.PUT / "configuration" / "roles").audited(Audit.change("role", Audit.update)) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[RoleService]
         body <- request.bodyAs[UpdateRoleRequest]
         _ <- Audit.target(body.id)
         _ <- Audit.tenant(body.tenantId)
         _ <- Audit.changed(body, "tenantId", "id")
+        _ <- RoleGrantGuard.checkUpdate(body)
         _ <- service.updateRole(body)
-      yield Response.status(Status.NoContent)
+      yield Response.status(Status.NoContent))
+        .catchSome(RoleGrantGuard.refused)
     }
 
   val deleteRoleEndpoint =
@@ -57,11 +61,13 @@ object RoleController extends AuditedController:
         _ <- Audit.tenant(tenantId)
         roleId <- request.url.queryZIO[RoleId]("roleId")
         _ <- Audit.target(roleId)
+        _ <- RoleGrantGuard.checkDelete(tenantId, roleId)
         _ <- service.deleteRole(tenantId, roleId)
       yield Response.status(Status.NoContent))
         .catchSome:
-          case error: RoleService.RoleInUseError =>
-            ZIO.succeed(Response.json(Json.Obj("message" -> Json.Str(error.getMessage)).toJson).status(Status.Conflict))
+          RoleGrantGuard.refused.orElse:
+            case error: RoleService.RoleInUseError =>
+              ZIO.succeed(Response.json(Json.Obj("message" -> Json.Str(error.getMessage)).toJson).status(Status.Conflict))
     }
 
   val getAllRolesEndpoint =

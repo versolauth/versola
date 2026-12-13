@@ -683,6 +683,34 @@ test.describe('passkeys', () => {
   });
 });
 
+test.describe('an operator without users:credentials', () => {
+  const noCredentials = { resources: { central: { permissions: ['users:read', 'users:manage'] } }, isProd: false };
+
+  test('keeps what users:manage allows and loses what changes how the user signs in', async ({ page }) => {
+    await openRecord(page, { state: { ...state, myPermissions: noCredentials } });
+    await expect(page.getByRole('button', { name: 'Reset limits' })).toBeVisible();
+    await expect(card(page, 'Delete user')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit claims' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Edit identifiers' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Reset password…' })).toHaveCount(0);
+
+    await page.getByRole('tab', { name: 'Devices' }).click();
+    await expect(page.getByRole('button', { name: 'Rename passkey iCloud Keychain' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Delete passkey/ })).toHaveCount(0);
+  });
+
+  test('the identifiers editor does not open from the URL', async ({ page }) => {
+    await openRecord(page, { state: { ...state, myPermissions: noCredentials } }, recordPath(danaId, 'identifiers'));
+    await expect(page.getByRole('heading', { level: 1, name: 'Dana Reyes' })).toBeVisible();
+  });
+
+  test('with users:credentials the same record offers all three', async ({ page }) => {
+    await openRecord(page, { state: { ...state, myPermissions: { resources: { central: { permissions: ['users:read', 'users:manage', 'users:credentials'] } }, isProd: false } } });
+    await expect(page.getByRole('button', { name: 'Edit identifiers' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Reset password…' })).toBeVisible();
+  });
+});
+
 test.describe('security actions', () => {
   test('Reset limits posts the tenant and identifiers and confirms', async ({ page }) => {
     const api = await openRecord(page);

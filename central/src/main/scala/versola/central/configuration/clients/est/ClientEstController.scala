@@ -4,9 +4,10 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.topology.CellRegistry
 import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
-import versola.util.http.Observability
+import versola.util.http.{Observability, Unauthorized}
 import zio.*
 import zio.http.*
 import zio.json.{EncoderOps, JsonCodec}
@@ -22,7 +23,7 @@ import java.time.Instant
   * listener banks reach.
   */
 object ClientEstController extends AuditedController:
-  type Env = Tracing & ClientEstService & ResourceService & CentralConfig & EdgeService & CellRegistry
+  type Env = Tracing & ClientEstService & ResourceService & CentralConfig & EdgeService & CellRegistry & RoleGrantGuard.Env
 
   def endpoints = List(
     createEnrollmentTokenEndpoint,
@@ -40,10 +41,11 @@ object ClientEstController extends AuditedController:
       Some("client"),
       revealsSecret = true,
     )) -> handler { (request: Request) =>
-      for
+      (for
         _ <- authorizeBasic(request)
         clientId <- request.url.queryZIO[ClientId]("clientId")
         _ <- Audit.target(clientId)
+        _ <- RoleGrantGuard.checkClientCredential(clientId, "given an enrolment token")
         hours = request.url.queryParams.getAll("validityHours").headOption
         response <- hours.map(_.toLongOption) match
           case Some(None) => ZIO.succeed(Response.text("validityHours is a whole number of hours").status(Status.BadRequest))
@@ -53,7 +55,7 @@ object ClientEstController extends AuditedController:
               Response.json(EstEnrollmentTokenResponse(issued.token, issued.expiresAt, issued.subject).toJson).status(Status.Created)
             .catchSome:
               case error: ClientEstService.Refused => ZIO.succeed(Response.text(error.getMessage).status(statusOf(error)))
-      yield response
+      yield response).catchSome(RoleGrantGuard.refused)
     }
 
   /** Starts the client's chain over, for an operator who left `client-identity.auto-extend` off. */

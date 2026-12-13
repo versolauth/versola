@@ -307,6 +307,9 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
         val profile = optionalStr(spec, "securityProfile").getOrElse("fapi2")
         state.modify: s =>
           s.tenants.get(id) match
+            // central creates a tenant only for an administrator it knows
+            case _ if optionalStr(spec, "adminUserId").isEmpty =>
+              (Response.text("adminUserId is required").status(Status.BadRequest), s)
             case Some(existing) if existing.profile != profile =>
               (Response.text("cannot be changed after the tenant is created").status(Status.BadRequest), s)
             case _ =>
@@ -713,6 +716,7 @@ object ProvisionFixtures:
   val provision: ProvisionConfig = ProvisionConfig(
     tenantId = "loadgen-standard",
     provisionerClientId = "utils",
+    tenantAdminUserId = Some("018f0f2a-1c7b-7000-8000-0000000000a1"),
     provisionerSecret = Some(Config.Secret("provisioner-secret")),
     mobileRedirectUri = "https://app.versola.test/callback",
     resources = ProvisionResourcesConfig(

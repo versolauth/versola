@@ -6,8 +6,6 @@ import zio.http.Status
 import zio.json.ast.Json
 import zio.test.*
 
-import java.util.UUID
-
 /** The per-user report with auth's part in it (#469): a sign-in, a token and a revocation of a real user, and what an administrator
   * did to them, in one list, newest first, from central's `GET /users/audit?id=`.
   *
@@ -26,9 +24,9 @@ object AdminAuditReportWithAuthSpec extends E2ESpec:
     test("a user's sign-in and token are in the report with what an administrator did to them, newest first, and it is not partial") {
       for
         (s, auth) <- setup(Flows.Id.EmailOtp)
-        admin = UUID.randomUUID().toString
-        // what edge adds to a call: the administrator and the address the call came from
-        central = auth.central.withQuery("actorId", admin).withQuery("actorIp", callerIp)
+        // the administrator is the client these specs call central as (a user with no roles is refused), plus the address the call came from
+        admin = E2EActor.clientId
+        central = auth.central.withQuery("actorIp", callerIp)
         email <- CentralApi.email("audit-auth")
         userId <- auth.registerUser(email = Some(email))
         _ <- auth.flushUserOutbox()

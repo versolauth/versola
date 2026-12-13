@@ -4,6 +4,7 @@ import versola.central.audit.{Audit, AuditCursor, AuditReportError, AuditReportS
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.{RoleGrantGuard, RoleService}
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellId
 import versola.central.configuration.topology.CellRegistry
@@ -18,7 +19,7 @@ import zio.{UIO, ZIO}
 import java.time.Instant
 
 object UserController extends AuditedController:
-  type Env = Tracing & CentralConfig & EdgeService & CellRegistry & UserService & ResourceService & EnvName & AuditReportService
+  type Env = Tracing & CentralConfig & EdgeService & CellRegistry & UserService & ResourceService & EnvName & AuditReportService & RoleGrantGuard.Env
 
   def endpoints = List(
     findUsersEndpoint,
@@ -285,9 +286,11 @@ object UserController extends AuditedController:
         body <- request.bodyAs[PatchUserRequest]
         _ <- Audit.target(body.id)
         _ <- Audit.changed(body, "id")
+        _ <- RoleGrantGuard.checkUserCredentials(body.id)
         _ <- service.patch(body)
       yield Response.status(Status.Accepted))
         .catchAll:
+          case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
           case UserNotFound => ZIO.succeed(Response.status(Status.NotFound))
           case UserConflict => ZIO.succeed(Response.status(Status.Conflict))
           case UserMoving => moving
@@ -305,9 +308,11 @@ object UserController extends AuditedController:
         id <- request.queryZIO[UserId]("id")
         _ <- Audit.target(id)
         _ <- Observability.setUserId(id.toString)
+        _ <- RoleGrantGuard.checkUserCredentials(id)
         _ <- service.delete(id)
       yield Response.status(Status.NoContent))
         .catchAll:
+          case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
           case UserNotFound => Observability.setError("user_not_found").as(Response.status(Status.NotFound))
           case UserMoving => moving
           case error: Throwable => ZIO.fail(error)
@@ -329,15 +334,17 @@ object UserController extends AuditedController:
   val patchRolesEndpoint =
     (Method.PATCH / "users" / "roles").audited(Audit.user("user-roles", Audit.update)) -> handler { (request: Request) =>
       answeredMoving:
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[UserService]
           body <- request.bodyAs[UpdateUserRolesRequest]
           _ <- Audit.target(body.userId)
           _ <- Audit.tenant(body.tenantId)
           _ <- Audit.changed(body, "userId", "tenantId")
+          _ <- RoleGrantGuard.checkAssignment(body)
           _ <- service.updateRoles(body)
-        yield Response.status(Status.Accepted)
+        yield Response.status(Status.Accepted))
+          .catchSome(RoleGrantGuard.refused)
     }
 
   /** `userId` alone ends every session, as it always did; `id` with `sessionId` ends that
@@ -391,14 +398,16 @@ object UserController extends AuditedController:
     (Method.POST / "users" / "limits" / "reset").audited(Audit.user("user-limits", Audit.action("reset"))) -> handler {
       (request: Request) =>
         answeredMoving:
-          for
+          (for
             _ <- authorizeBasic(request)
             service <- ZIO.service[UserService]
             body <- request.bodyAs[ResetUserLimitsRequest]
             _ <- Audit.target(body.userId)
             _ <- Audit.tenant(body.tenantId)
+            _ <- RoleGrantGuard.checkUserCredentials(body.userId)
             _ <- service.resetLimits(body)
-          yield Response.status(Status.Accepted)
+          yield Response.status(Status.Accepted))
+            .catchSome(RoleGrantGuard.refused)
     }
 
   val listPasskeysEndpoint =
@@ -428,14 +437,16 @@ object UserController extends AuditedController:
   val deletePasskeyEndpoint =
     (Method.DELETE / "users" / "passkeys").audited(Audit.user("user-passkey", Audit.delete)) -> handler { (request: Request) =>
       answeredMoving:
-        for
+        (for
           _ <- authorizeBasic(request)
           service <- ZIO.service[UserService]
           id <- request.queryZIO[UserId]("id")
           _ <- Audit.target(id)
           credentialId <- request.queryZIO[String]("credentialId")
+          _ <- RoleGrantGuard.checkUserCredentials(id)
           _ <- service.deletePasskey(id, credentialId)
-        yield Response.status(Status.Accepted)
+        yield Response.status(Status.Accepted))
+          .catchSome(RoleGrantGuard.refused)
     }
 
   val resetPasswordEndpoint =
@@ -445,12 +456,13 @@ object UserController extends AuditedController:
       revealsSecret = true,
     )) -> handler { (request: Request) =>
       answeredMoving:
-        for
+        (for
           _ <- authorizeBasic(request)
           env <- ZIO.service[EnvName]
           service <- ZIO.service[UserService]
           body <- request.bodyAs[ResetPasswordRequest]
           _ <- Audit.target(body.userId)
+          _ <- RoleGrantGuard.checkUserCredentials(body.userId)
           // Revealing the plaintext is a non-prod affordance; auth rejects it too,
           // this guard keeps a tampered console from even reaching auth.
           response <-
@@ -462,7 +474,8 @@ object UserController extends AuditedController:
               service.resetPassword(body).map:
                 case Some(password) => Response.json(ResetPasswordResponse(password).toJson)
                 case None => Response.status(Status.NoContent)
-        yield response
+        yield response)
+          .catchSome(RoleGrantGuard.refused)
     }
 
   val setPasswordEndpoint =
@@ -472,11 +485,13 @@ object UserController extends AuditedController:
           if env.isProd then ZIO.succeed(Response.status(Status.NotFound))
           else
             answeredMoving:
-              for
+              (for
                 _ <- authorizeBasic(request)
                 service <- ZIO.service[UserService]
                 body <- request.bodyAs[SetPasswordRequest]
                 _ <- Audit.target(body.userId)
+                _ <- RoleGrantGuard.checkUserCredentials(body.userId)
                 _ <- service.setPassword(body.userId, body.password)
-              yield Response.status(Status.NoContent)
+              yield Response.status(Status.NoContent))
+                .catchSome(RoleGrantGuard.refused)
     }

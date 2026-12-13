@@ -720,10 +720,11 @@ export async function createTenant(
   description: string,
   edgeGroupId: string | null = null,
   securityProfile: SecurityProfile = 'fapi2',
+  adminUserId: string,
 ): Promise<void> {
   await requestVoid('/configuration/tenants', {
     method: 'POST',
-    body: { id, description, edgeGroupId, securityProfile },
+    body: { id, description, edgeGroupId, securityProfile, adminUserId },
   });
 }
 

@@ -2,6 +2,7 @@ package versola.central.configuration.permissions
 
 import versola.central.CentralConfig
 import versola.central.configuration.edges.EdgeId
+import versola.central.configuration.resources.ResourceEndpointId
 import versola.central.configuration.sync.{SyncEvent, SyncOps}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
 import versola.central.configuration.{CreatePermissionRequest, UpdatePermissionRequest}
@@ -17,6 +18,20 @@ trait PermissionService:
   ): Task[Vector[PermissionRecord]]
 
   def getPermissionsForSync(edgeId: Option[EdgeId]): Task[Vector[PermissionRecord]]
+
+  /** The endpoints the permissions of `tenantId` named in `permissions` open, as the cache last read them: what a holder of those
+    * permissions can call. */
+  def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]]
+
+  /** Which of `endpointIds` some permission of any tenant already names, as the cache last read them. */
+  def getNamedEndpoints(endpointIds: Set[ResourceEndpointId]): Task[Set[ResourceEndpointId]]
+
+  /** The permissions, of any tenant, that open at least one of `endpointIds`, as the cache last read them: by name, as edge keys them. */
+  def getPermissionsOpening(endpointIds: Set[ResourceEndpointId]): Task[Set[Permission]]
+
+  /** The permission as stored now, not as the cache last saw it: a decision about changing a permission is made on the endpoints it
+    * opens now. */
+  def findPermission(tenantId: TenantId, permission: Permission): Task[Option[PermissionRecord]]
 
   def createPermission(
       request: CreatePermissionRequest,
@@ -49,7 +64,7 @@ object PermissionService:
       permissionRepository: PermissionRepository,
       tenantRepository: TenantRepository,
   ) extends PermissionService:
-    export permissionRepository.deletePermission
+    export permissionRepository.{deletePermission, findPermission}
 
     override def getTenantPermissions(
         tenantId: TenantId,
@@ -61,6 +76,15 @@ object PermissionService:
           .filter(_.tenantId == tenantId)
           .slice(offset, limit.fold(records.size)(offset + _))
       }
+
+    override def getEndpointsForPermissions(tenantId: TenantId, permissions: Set[Permission]): Task[Set[ResourceEndpointId]] =
+      cache.get.map(_.filter(r => r.tenantId == tenantId && permissions.contains(r.id)).flatMap(_.endpointIds).toSet)
+
+    override def getNamedEndpoints(endpointIds: Set[ResourceEndpointId]): Task[Set[ResourceEndpointId]] =
+      cache.get.map(_.flatMap(_.endpointIds).toSet.intersect(endpointIds))
+
+    override def getPermissionsOpening(endpointIds: Set[ResourceEndpointId]): Task[Set[Permission]] =
+      cache.get.map(_.filter(_.endpointIds.exists(endpointIds.contains)).map(_.id).toSet)
 
     override def getPermissionsForSync(edgeId: Option[EdgeId]): Task[Vector[PermissionRecord]] =
       edgeId match
