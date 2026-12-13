@@ -40,7 +40,7 @@ object PostgresUserDeparturesViewSpec extends PostgresSpec:
         xa <- ZIO.service[TransactorZIO]
         repository = PostgresUserDepartureRepository(xa)
         notifications <- ZIO.service[DepartureNotifications]
-        service <- UserDepartures.make(repository, UserDepartures.Settings())
+        service <- UserDepartures.make(repository, UserDepartures.Settings(), ZIO.succeed(1.hour))
         _ <- service.reload
         _ <- service.consume(notifications).forkScoped
         _ <- eventually(listenerConnected, "listener connected")

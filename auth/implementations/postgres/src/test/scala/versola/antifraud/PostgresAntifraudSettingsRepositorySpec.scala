@@ -47,7 +47,7 @@ object PostgresAntifraudSettingsRepositorySpec extends PostgresSpec, AntifraudSe
       test("every method fails on its statement timeout instead of waiting for a lock") {
         for
           xa <- ZIO.service[TransactorZIO]
-          _ <- env.repository.replace(Some(Tuning.off), 1, at)
+          _ <- env.repository.replace(Some(Tuning.off), 1, at, Some(0L))
           impatient = PostgresAntifraudSettingsRepository(xa, statementTimeout = 200.millis)
           // A transaction that holds the table, as a long migration or a stuck writer would.
           holder <- xa.transact:
@@ -56,7 +56,7 @@ object PostgresAntifraudSettingsRepositorySpec extends PostgresSpec, AntifraudSe
           .fork
           _ <- Live.live(ZIO.sleep(500.millis))
           find <- Live.live(impatient.find.exit)
-          replace <- Live.live(impatient.replace(Some(tuned), 2, at).exit)
+          replace <- Live.live(impatient.replace(Some(tuned), 2, at, Some(1L)).exit)
           _ <- holder.join
           healthy <- impatient.find
         yield assertTrue(find.isFailure, replace.isFailure, healthy.map(_.version).contains(1L))

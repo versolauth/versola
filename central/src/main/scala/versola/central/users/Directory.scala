@@ -1,7 +1,7 @@
 package versola.central.users
 
 import versola.central.CentralConfig
-import versola.central.configuration.topology.CellId
+import versola.central.configuration.topology.{CellId, CellRecord}
 import versola.util.{ByteArrayNewType, Email, IdentifierDirectory, Phone, Secret}
 import zio.ZLayer
 import zio.json.JsonCodec
@@ -28,6 +28,22 @@ final case class DirectoryIdentifier(kind: IdentifierKind, mac: IdentifierMac)
 
 /** A user and the cell that holds it; `None` is the one `auth` of an installation with no cell registered. */
 final case class UserDirectoryRecord(id: UserId, cellId: Option[CellId])
+
+/** Which cell a user of the directory is in, as every answer of central about where a user is gives it (`POST /users/home`, `/users/lookup`,
+  * `/users/index`, the `cell` of `GET /users`, the start of a move, the counts of the Cells screen) so that they cannot differ.
+  *
+  * The directory row of a user that was created while the installation had one `auth` that named no cell has no cell (`cell_id` is null).
+  * When the operator then gives that `auth` a cell id (`auth.cell-id`) and registers the cell, those users are that cell's: the rows are
+  * written with it by [[DirectoryPlacementProcessor]], and until they are, this answers it. With no `auth.cell-id`, or while that cell is not
+  * registered, a user of no cell stays a user of no cell, which is delivered to the configured `auth` as before: central does not guess.
+  */
+object UserPlacement:
+  def cellOf(stored: Option[CellId], configured: Option[CellId], registered: Vector[CellRecord]): Option[CellId] =
+    stored.orElse(configured.filter(id => registered.exists(_.id == id)))
+
+  /** `record` with the cell [[cellOf]] says. */
+  def placed(record: UserDirectoryRecord, configured: Option[CellId], registered: Vector[CellRecord]): UserDirectoryRecord =
+    record.copy(cellId = cellOf(stored = record.cellId, configured = configured, registered = registered))
 
 /** The key identifiers are MACed under ([[IdentifierDirectory.Key]]), for central's own identifier types. */
 final class DirectoryKey private (key: IdentifierDirectory.Key):

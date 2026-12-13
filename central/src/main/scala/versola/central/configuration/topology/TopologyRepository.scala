@@ -41,33 +41,61 @@ trait TopologyRepository:
   /** Deletes these keys (by id), which the caller found retired. A key that is already gone is not an error. */
   def deleteHandoffKeys(keyIds: Vector[String]): Task[Unit]
 
-  /** Writes the cell and its handoff key in one transaction. @return `false` when a cell with this id already exists; it is left as it was,
-    * and so is its key. */
-  def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[Boolean]
+  /** Writes the cell and its handoff key in one transaction, and reads `retired_cells` in it, after the write, so that a retirement that committed
+    * since the caller looked is seen: [[CellCreation.Retired]] when the id is one of a cell that was deleted or answers for one, and then nothing
+    * is written. [[CellCreation.Exists]] when a cell with this id already exists; it is left as it was, and so is its key.
+    *
+    * Lock order of every transaction that locks rows of `cells` (this one, [[updateCell]], [[addHandoffKey]], [[replaceHandoffKeys]], [[retireCell]],
+    * [[CellRetirementRepository.create]], and the start of a move, which takes the target's row `FOR SHARE`): a transaction locks at most the rows of
+    * the cells it names in the order of their ids, ascending, and takes no other lock of these tables before. Nothing waits for a row it already holds,
+    * so there is no cycle. */
+  def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[CellCreation]
 
-  /** Replaces everything but the id and the region of the cell. @return `false` when there is no such cell. */
-  def updateCell(record: CellRecord): Task[Boolean]
-
-  /** Removes the cell and its handoff keys in one transaction that holds the lock of the cell's row first, as adding a key does, so that a key being added at the same time cannot make the deletion fail on the foreign key. @return `false` when there was no such cell. */
-  def deleteCell(id: CellId): Task[Boolean]
+  /** Replaces everything but the id and the region of the cell, in one transaction that holds the lock of the cell's row (the lock [[retireCell]] and the
+    * start of a retirement take), so that a change of the state is not made between their reading the state and their writing. A cell that has a
+    * retirement is not given a state but `closed` ([[CellUpdate.Retiring]], read under the lock, nothing written). */
+  def updateCell(record: CellRecord): Task[CellUpdate]
 
   /** The cells that were deleted, each with the cell that answers for it now ([[RetiredCell]]). An id in it is never registered again. */
   def getRetiredCells: Task[Vector[RetiredCell]]
 
-  /** Deletes the cell, its handoff keys (the cell's row is locked first, as for [[deleteCell]]) and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
+  /** Deletes the cell, its handoff keys (the cell's row is locked first, as for [[addHandoffKey]]) and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
     *
     *  - `retirement` is the retirement the deletion completes: its row is removed with the cell, and a deletion whose retirement is gone
     *    (cancelled) is not made;
     *  - `heir` is recorded as `retired_cells(id, heir, now)`, and the rows that named `id` are changed to name `heir`, so that no row names
     *    a cell that is gone. The heir has to be a registered cell other than `id`;
-    *  - unless `lost`, the cell has to hold no user in the directory and be part of no unfinished move, checked in the same transaction. */
-  def retireCell(id: CellId, heir: Option[CellId], retirement: Option[UUID], lost: Boolean, now: Instant): Task[RetireResult]
+    *  - the cell has to be `closed`, read under the lock of its row ([[RetireResult.NotClosed]]): a cell opened again after the caller looked is not deleted;
+    *  - unless `lost`, the cell has to hold no user in the directory and be part of no unfinished move, checked in the same transaction. A user of no cell
+    *    is held by the cell when `unplacedHere` (it is the cell of the configured `auth`, [[versola.central.users.UserPlacement]]). */
+  def retireCell(id: CellId, heir: Option[CellId], retirement: Option[UUID], lost: Boolean, unplacedHere: Boolean, now: Instant): Task[RetireResult]
 
   /** The region of every edge that has one. */
   def getEdgeRegions: Task[Map[EdgeId, RegionId]]
 
   /** @return `false` when there is no such edge. */
   def setEdgeRegion(edgeId: EdgeId, regionId: Option[RegionId]): Task[Boolean]
+
+/** What [[TopologyRepository.createCell]] did. */
+enum CellCreation:
+  /** The cell and its key are written. */
+  case Created
+
+  /** A cell with this id is registered. */
+  case Exists
+
+  /** The id is one of a cell that was deleted, or of one that answers for a deleted cell: it is not used again. */
+  case Retired
+
+/** What [[TopologyRepository.updateCell]] did. */
+enum CellUpdate:
+  case Updated
+
+  /** There is no such cell. */
+  case NoSuchCell
+
+  /** The cell is being retired and the record gives it a state other than `closed`. Nothing was written. */
+  case Retiring
 
 /** What [[TopologyRepository.retireCell]] did. */
 enum RetireResult:
@@ -76,6 +104,9 @@ enum RetireResult:
 
   /** There is no such cell. */
   case NoSuchCell
+
+  /** The cell is not `closed`: it was opened again after the caller looked. Nothing was deleted. */
+  case NotClosed
 
   /** The retirement that was to be completed is gone: an operator cancelled it. Nothing was deleted. */
   case NoSuchRetirement

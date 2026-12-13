@@ -72,6 +72,12 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
         case failure: Throwable => failure
         case other => RuntimeException(other.toString)
 
+  /** Deletes the cell as the operator does, with no heir: a cell is deleted closed. */
+  private def deleteClosed(env: TopologyRepositorySpec.Env, id: CellId) =
+    env.repository.getCells.flatMap(cells =>
+      ZIO.foreachDiscard(cells.find(_.id == id))(current => env.repository.updateCell(current.copy(state = CellState.Closed))),
+    ) *> env.repository.retireCell(id = id, heir = None, retirement = None, lost = true, unplacedHere = false, now = created)
+
   override def testCases(env: TopologyRepositorySpec.Env) =
     List(
       test("a partition and a region are created once: a second creation reports the one that exists and changes nothing") {
@@ -117,12 +123,12 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           afterUpdate <- env.repository.getCells
           missing <- env.repository.updateCell(changed.copy(id = CellId("topology-spec-none")))
         yield assertTrue(
-          created,
-          !again,
+          created == CellCreation.Created,
+          again == CellCreation.Exists,
           stored.filter(_.id == cell.id) == Vector(cell),
-          updated,
+          updated == CellUpdate.Updated,
           afterUpdate.filter(_.id == cell.id) == Vector(changed.copy(regionId = almaty.id)),
-          !missing,
+          missing == CellUpdate.NoSuchCell,
         )
       },
       test("the public keys of a cell are read back as they were written, one or two, and an update replaces the whole set") {
@@ -154,8 +160,8 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           again <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-second"))
           keys <- env.repository.getHandoffKeys
         yield assertTrue(
-          created,
-          !again,
+          created == CellCreation.Created,
+          again == CellCreation.Exists,
           keys.filter(_.cellId == cell.id).map(key => (key.keyId, key.publicKey, key.signFrom, key.createdAt)) ==
             Vector((first.keyId, first.publicKey, first.signFrom, first.createdAt)),
           // the private half is stored as it was given: central encrypts it before, and reads it back as it is
@@ -278,10 +284,10 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
         for
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
-          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          _ <- env.repository.createCell(cell.copy(state = CellState.Closed), handoffKey(cell.id, "key-first"))
           adding <- env.repository.addHandoffKey(handoffKey(cell.id, "key-late", created.plusSeconds(900)), holding).fork
           _ <- ZIO.attemptBlocking(inside.await(10, TimeUnit.SECONDS))
-          deleting <- env.repository.deleteCell(cell.id).fork
+          deleting <- env.repository.retireCell(id = cell.id, heir = None, retirement = None, lost = true, unplacedHere = false, now = created).fork
           // the add holds the lock of the cell's row; the delete is behind it, and the add is let go once the delete had its chance to run ahead
           _ <- ZIO.attemptBlocking(Thread.sleep(300))
           _ <- ZIO.succeed(release.countDown())
@@ -289,7 +295,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           deleted <- deleting.join
           keys <- env.repository.getHandoffKeys.map(_.filter(_.cellId == cell.id))
           cells <- env.repository.getCells
-        yield assertTrue(added, deleted, keys.isEmpty, !cells.exists(_.id == cell.id))
+        yield assertTrue(added, deleted == RetireResult.Retired, keys.isEmpty, !cells.exists(_.id == cell.id))
       },
       test("deleting or retiring a cell removes all of its keys, however many it has") {
         val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))
@@ -300,9 +306,10 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createCell(second, handoffKey(second.id, "key-of-second"))
           _ <- env.repository.addHandoffKey(handoffKey(cell.id, "key-pending", created.plusSeconds(900)), _ => true)
           _ <- env.repository.addHandoffKey(handoffKey(second.id, "key-pending-2", created.plusSeconds(900)), _ => true)
-          _ <- env.repository.deleteCell(cell.id)
+          _ <- deleteClosed(env, cell.id)
           afterDelete <- env.repository.getHandoffKeys
-          retired <- env.repository.retireCell(second.id, heir = None, retirement = None, lost = true, now = created)
+          _ <- env.repository.updateCell(second.copy(state = CellState.Closed))
+          retired <- env.repository.retireCell(id = second.id, heir = None, retirement = None, lost = true, unplacedHere = false, now = created)
           afterRetire <- env.repository.getHandoffKeys
         yield assertTrue(
           !afterDelete.exists(_.cellId == cell.id),
@@ -319,9 +326,10 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-deleted"))
           _ <- env.repository.createCell(second, handoffKey(second.id, "key-of-retired"))
           before <- env.repository.getHandoffKeys
-          _ <- env.repository.deleteCell(cell.id)
+          _ <- deleteClosed(env, cell.id)
           afterDelete <- env.repository.getHandoffKeys
-          retired <- env.repository.retireCell(second.id, heir = None, retirement = None, lost = true, now = Instant.parse("2026-12-02T10:00:00Z"))
+          _ <- env.repository.updateCell(second.copy(state = CellState.Closed))
+          retired <- env.repository.retireCell(id = second.id, heir = None, retirement = None, lost = true, unplacedHere = false, now = created)
           afterRetire <- env.repository.getHandoffKeys
         yield assertTrue(
           before.filter(_.cellId.startsWith("topology-spec-")).map(_.keyId).toSet == Set("key-of-deleted", "key-of-retired"),
@@ -336,15 +344,15 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           _ <- env.repository.createPartition(kz)
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-1"))
-          cellDeleted <- env.repository.deleteCell(cell.id)
-          cellAgain <- env.repository.deleteCell(cell.id)
+          cellDeleted <- deleteClosed(env, cell.id)
+          cellAgain <- deleteClosed(env, cell.id)
           regionDeleted <- env.repository.deleteRegion(almaty.id)
           regionAgain <- env.repository.deleteRegion(almaty.id)
           cells <- env.repository.getCells
           regions <- env.repository.getRegions
         yield assertTrue(
-          cellDeleted,
-          !cellAgain,
+          cellDeleted == RetireResult.Retired,
+          cellAgain == RetireResult.NoSuchCell,
           regionDeleted,
           !regionAgain,
           !cells.exists(_.id == cell.id),

@@ -26,8 +26,8 @@ object AntifraudTuningSpec extends UnitSpecBase:
   /** The repository in memory, with a version that moves with every change and a version of the row, as the real one has;
     * `row` is the copy there is. */
   private class InMemory(row: Ref[Option[StoredTuning]], counter: Ref[Long], failing: Ref[Boolean]) extends AntifraudSettingsRepository:
-    override def replace(tuning: Option[Tuning], version: Long, at: Instant) =
-      row.set(tuning.map(StoredTuning(_, version))) *> counter.update(_ + 1)
+    override def replace(tuning: Option[Tuning], version: Long, at: Instant, seen: Option[Long]) =
+      row.set(tuning.map(StoredTuning(_, version))) *> counter.update(_ + 1).as(true)
 
     override def find = row.get
 
@@ -50,7 +50,7 @@ object AntifraudTuningSpec extends UnitSpecBase:
 
   /** What the sync does: central's tuning is written to the copy, and the store takes it on its next refresh. */
   private def copied(store: AntifraudTuningStore.Impl, repo: InMemory, tuning: Tuning) =
-    repo.replace(Some(tuning), 2, at) *> store.refresh
+    repo.replace(Some(tuning), 2, at, None) *> store.refresh
 
   private val ctx =
     AntifraudContext(Some(TenantId("a")), ClientId("c"), AntifraudAction.otp_request, None, None, None, None, None, None, None, Map.empty)
@@ -89,7 +89,7 @@ object AntifraudTuningSpec extends UnitSpecBase:
       for
         (store, _, repo) <- storeLayer
         before = store.current.blockAt
-        _ <- repo.replace(Some(base.copy(blockAt = 70)), 2, at)
+        _ <- repo.replace(Some(base.copy(blockAt = 70)), 2, at, None)
         unchanged = store.current.blockAt
         _ <- store.refresh
       yield assertTrue(before == base.blockAt, unchanged == base.blockAt, store.current.blockAt == 70)
@@ -97,7 +97,7 @@ object AntifraudTuningSpec extends UnitSpecBase:
     test("a copy that central has removed is everything off again") {
       for
         (store, _, repo) <- storeLayer
-        _ <- repo.replace(None, 0, at)
+        _ <- repo.replace(None, 0, at, None)
         _ <- store.refresh
       yield assertTrue(store.available, store.current == Tuning.off)
     },
@@ -284,7 +284,7 @@ object AntifraudTuningSpec extends UnitSpecBase:
       for
         (store, _, repo) <- storeLayer
         // Stored by hand: the limits of 1 and 2 codes are what the store refuses, and what keeps the counts short here.
-        _ <- repo.replace(Some(base.copy(smsLimits = limits)), 2, at) *> store.refresh
+        _ <- repo.replace(Some(base.copy(smsLimits = limits)), 2, at, None) *> store.refresh
         budget = new SmsBudget(AntifraudTestSettings.smsBudget.copy(prefixLength = 6), InMemorySmsBudgetRepository(), () => store.current.smsLimits)
         first <- budget.decide(tenant, "491512", at, charge = true)
         second <- budget.decide(tenant, "491512", at, charge = true)

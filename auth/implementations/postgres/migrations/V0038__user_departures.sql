@@ -14,8 +14,17 @@ CREATE TABLE user_departures (
     -- `leaving` or `moved`.
     state TEXT NOT NULL,
     -- When the user was marked, and when the move was completed.
-    at TIMESTAMP WITH TIME ZONE NOT NULL
+    at TIMESTAMP WITH TIME ZONE NOT NULL,
+    -- The audit event `user.moved_out` that the completion owes, as JSON (what changed after the export and what was left out): written in the
+    -- transaction of the completion and cleared once the event is recorded, so that a completion that is repeated after a failure between
+    -- the two still records it, and one that was recorded is not recorded again. NULL: nothing is owed.
+    moved_out_audit TEXT
 );
+
+-- The two states are read by their own partial index: the departures that are leaving (few), and the moved ones by when (the view of the
+-- departures in memory, the summary, the walk of the tombstones). Rows of moved users stay in the table, and grow with every user that moves.
+CREATE INDEX user_departures_leaving_idx ON user_departures (user_id) WHERE state = 'leaving';
+CREATE INDEX user_departures_moved_at_idx ON user_departures (at) WHERE state = 'moved';
 
 -- What is left of a moved user's refresh tokens, so that a token presented here later is answered `moved` and not
 -- `invalid_grant`: the id is the MAC of the token (the key of `refresh_tokens`), nothing of the token itself. A row is
@@ -78,7 +87,11 @@ CREATE TABLE user_arrivals (
     -- `pending` (the rows are here, the directory still names the other cell) or `kept` (central flipped the directory).
     state TEXT NOT NULL,
     -- When the rows were written, or last replaced, or kept.
-    at TIMESTAMP WITH TIME ZONE NOT NULL
+    at TIMESTAMP WITH TIME ZONE NOT NULL,
+    -- The audit event this arrival owes, `moved_in` (the rows were written) or `discarded` (they were removed): set with the change, cleared
+    -- once the event is recorded, so that a request repeated after a failure between the two still records it and a recorded one is not recorded
+    -- again. NULL: nothing is owed (and for an arrival that was discarded before it ever arrived).
+    audit_owed TEXT
 );
 
 CREATE INDEX user_arrivals_at_idx ON user_arrivals (at);

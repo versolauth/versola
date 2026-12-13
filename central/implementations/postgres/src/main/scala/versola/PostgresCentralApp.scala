@@ -99,6 +99,7 @@ import versola.central.users.{
   CellRetirementProcessor,
   CellRetirementRepository,
   DirectoryKey,
+  DirectoryPlacementProcessor,
   ServiceController,
   UserController,
   UserMoveController,
@@ -244,6 +245,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuditSources &
       UserOutboxProcessor &
       UserMoveProcessor &
+      DirectoryPlacementProcessor &
       HandoffKeyProcessor &
       CellDrain &
       CellRetirementProcessor &
@@ -463,6 +465,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AntifraudStatusService.live >++>
       UserOutboxProcessor.live >++>
       UserMoveProcessor.live >++>
+      DirectoryPlacementProcessor.live >++>
       HandoffKeyProcessor.live >++>
       CellDrain.live >++>
       CellRetirementProcessor.live >++>

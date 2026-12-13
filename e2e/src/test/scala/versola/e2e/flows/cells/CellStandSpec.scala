@@ -5,6 +5,7 @@ import zio.*
 import zio.http.{Body, Client, Header, MediaType, Method, QueryParams, Request, Response, Status, URL}
 import zio.json.*
 import zio.json.ast.Json
+import zio.stream.ZStream
 import zio.test.*
 
 import java.net.URLEncoder
@@ -207,12 +208,6 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(
           body.contains("login_required") == ofClient,
         ).label(s"with the way back to the client only where the client is known ($ofClient)") &&
-        assertTrue(handoffCookieExpired(response)).label("and the handoff cookie is dropped")
-
-  /** The refusal that has nothing to show: no page, no body. */
-  private def bareRefusal(response: Response): Task[TestResult] =
-    response.body.asString.map: body =>
-      assertTrue(response.status == Status.BadRequest, body.isEmpty).label(s"a bare refusal: ${response.status} '${body.take(40)}'") &&
         assertTrue(handoffCookieExpired(response)).label("and the handoff cookie is dropped")
 
   /** The `Set-Cookie` lines of a response as the issuer wrote them. */
@@ -616,6 +611,50 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     yield credential
 
   def spec = suite("Two cells")(
+    // The body limit is set by a middleware of the auth application (`RequestBodyLimits`), which a unit spec cannot see wired in: a build that drops it
+    // would have every route take a body of any size.
+    test("a running auth refuses a request body over 100 KiB with 413 on a route of its own, and takes one under it") {
+      for
+        s <- stand
+        client <- ZIO.service[Client]
+        // A refused body is not read to its end, so the cell closes that connection: these two are sent on connections of their own, and not on
+        // one the other cases of this suite would be handed next.
+        alone = (request: Request) => ZIO.serviceWithZIO[Client](_.batched(request)).provide(Client.default)
+        url <- ZIO.fromEither(URL.decode(s"${s.first.url}/token")).mapError(RuntimeException(_))
+        form = Header.ContentType(MediaType.application.`x-www-form-urlencoded`)
+        over <- alone(Request.post(url, Body.fromString(s"grant_type=authorization_code&code=${"a" * (120 * 1024)}")).addHeader(form))
+        // Not declared: a stream of the same size is cut at the limit as well.
+        overStreamed <- alone(
+          Request.post(
+            url,
+            Body.fromStreamChunked(ZStream.fromChunk(Chunk.fromArray(s"grant_type=authorization_code&code=${"a" * (120 * 1024)}".getBytes("UTF-8")))),
+          )
+            .addHeader(form),
+        )
+        under <- client.batched(Request.post(url, Body.fromString("grant_type=authorization_code&code=not-a-code")).addHeader(form))
+      yield assertTrue(over.status == Status.RequestEntityTooLarge).label(s"120 KiB with a declared length: ${over.status}") &&
+        assertTrue(over.header(Header.Connection).contains(Header.Connection.Close)).label("the refused request's connection is closed") &&
+        assertTrue(overStreamed.status == Status.RequestEntityTooLarge).label(s"120 KiB streamed: ${overStreamed.status}") &&
+        assertTrue(under.status != Status.RequestEntityTooLarge).label(s"a small body reaches the route: ${under.status}")
+    },
+    // The arrival of a moved user takes a larger body than the rest (`UserMoveController.MaxArrivalBody`). The user is given many sign-ins at cell 2, each of
+    // which leaves a session and a refresh token in the document that travels; the sign-ins number what the document needs to be over 100 KiB as JSON
+    // (a session and a token are about a kilobyte together, their ids being arrays of bytes), which is an estimate and not a measurement.
+    test("a user whose data is over 100 KiB moves: the arrival is not cut at the limit of the other routes") {
+      val signIns = 200
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        user <- loginUserOfSecond(s)
+        issued <- ZIO.foreachPar(1 to signIns)(_ => signInAt(s.second, s.loginClient, user, scope = "openid offline_access"))
+          .withParallelism(8)
+        oldest <- ZIO.fromOption(issued.headOption.flatMap(_.refreshToken)).orElseFail(RuntimeException("cell 2 issued no refresh token"))
+        record <- moved(central, user.userId.toString, s.first.id)
+        // The new cell holds the user and takes a refresh token the old cell issued, which came with the document.
+        atNew <- s.first.auth.refresh(oldest, clientId = Some(s.loginClient.clientId), clientSecret = Some(s.loginClient.clientSecret))
+      yield assertTrue(record.str("cell").contains(s.first.id)).label(s"the directory names cell 1: ${record.toJson}") &&
+        assertTrue(atNew.isInstanceOf[TokenResult.Success]).label(s"cell 1 takes a refresh token of the move: $atNew")
+    },
     test("what a cell issues names that cell, and a value of one cell is nothing to the other") {
       for
         s <- stand
@@ -994,7 +1033,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         refused <- got(before.location, None, Some(oldSeal))
         forgedAfter <- refusedHandoffsAfter(front, "forged", forgedBefore)
         expiredAfter <- refusedHandoffs(front, "expired")
-        refusedBare <- bareRefusal(refused)
+        refusedPage <- expiredPage(refused, ofClient = false)
       yield assertTrue(rotated.status == Status.Ok).label(s"central replaces the key: ${rotated.status} ${rotated.body}") &&
         assertTrue(
           newKeyId.exists(_.nonEmpty),
@@ -1007,7 +1046,9 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(secondCookie.startsWith(s"v1.${s.second.id}."), code.startsWith(s"v1.${s.second.id}."))
           .label(s"cell 2 takes the seal made under the new key and the sign-in finishes there: $secondCookie $code") &&
         assertTrue(subAgain == sub).label("as the user cell 2 holds") &&
-        refusedBare.label("a seal made under the replaced key is refused, and with no page: nothing is shown for a seal that is not a cell's") &&
+        refusedPage.label(
+          "a seal made under the replaced key is refused with the page of a sign-in that cannot go on, with nothing of a client: the browser holds no conversation to take it from",
+        ) &&
         assertTrue(forgedAfter == forgedBefore + 1, expiredAfter == expiredBefore)
           .label(s"as forged, and not as expired: forged $forgedBefore to $forgedAfter, expired $expiredBefore to $expiredAfter")
     },
@@ -1038,6 +1079,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         queryWithConversation <- got(s"/challenge/handoff?handoff=$fresh", Some(secondCookie), None)
         registrationQueryOnly <- got(s"/challenge/registration?registration=$fresh", None, None)
         registrationQueryWithConversation <- got(s"/challenge/registration?registration=$fresh", Some(secondCookie), None)
+        queryOnlyPage <- expiredPage(queryOnly, ofClient = false)
+        registrationQueryOnlyPage <- expiredPage(registrationQueryOnly, ofClient = false)
       yield assertTrue(handoffCookieExpired(taken)).label("the home cell expires the handoff cookie on the answer that takes it") &&
         replayedPage.label(
           "a seal presented twice is refused with the page of a sign-in that cannot go on, as the browser has no conversation to go back to",
@@ -1047,9 +1090,9 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           .label(s"a refresh of the handoff page lands on the conversation: ${refreshed.status} ${refreshed.location}") &&
         assertTrue(refreshedRegistration.status == Status.SeeOther, refreshedRegistration.location == "/challenge")
           .label(s"the same for the registration page: ${refreshedRegistration.status} ${refreshedRegistration.location}") &&
-        assertTrue(
-          queryOnly.status == Status.BadRequest,
-        ).label(s"a seal in the query with no cookie is not taken, and is no sign-in to show a page for: ${queryOnly.status}") &&
+        queryOnlyPage.label(
+          "a seal in the query with no cookie is not taken: it is a seal that is not there, answered with the page of a sign-in that cannot go on and nothing of a client",
+        ) &&
         assertTrue(
           queryWithConversation.status == Status.SeeOther,
           queryWithConversation.location == "/challenge",
@@ -1057,7 +1100,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         ).label(
           s"with a conversation cookie only it is the fallback and starts nothing: ${queryWithConversation.status} ${queryWithConversation.location}",
         ) &&
-        assertTrue(registrationQueryOnly.status == Status.BadRequest).label(s"the registration query is dead too: ${registrationQueryOnly.status}") &&
+        registrationQueryOnlyPage.label("the registration query is dead too, with the same page") &&
         assertTrue(
           registrationQueryWithConversation.status == Status.SeeOther,
           registrationQueryWithConversation.location == "/challenge",
@@ -1422,14 +1465,15 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         code <- finished.assertRedirect
         barePage <- expiredPage(bare.response, ofClient = true)
         otherPage <- expiredPage(other.response, ofClient = true)
-        unsealedRefusal <- bareRefusal(unsealed.response)
-        nothingRefusal <- bareRefusal(nothing.response)
+        unsealedPage <- expiredPage(unsealed.response, ofClient = true)
+        nothingPage <- expiredPage(nothing.response, ofClient = false)
       yield assertTrue(sentTo(s.second, typed)).label(s"handed to cell 2: ${typed.response.status} ${typed.location}") &&
-        // An honest browser that lost the first cell's cookie gets the page (the seal was opened, so its client is known); no seal at all is no sign-in.
+        // An honest browser that lost the first cell's cookie gets the page (the seal was opened, so its client is known). With no seal, the client is
+        // known only from the browser's own conversation cookie, which every cell verifies: without it the page is the generic one.
         barePage.label("no cookie") &&
         otherPage.label("another conversation's cookie") &&
-        unsealedRefusal.label("no handoff cookie") &&
-        nothingRefusal.label("no cookie at all") &&
+        unsealedPage.label("no handoff cookie, and the conversation cookie names the client") &&
+        nothingPage.label("no cookie at all: the generic page") &&
         assertTrue(followed.status == Status.SeeOther, followed.location == "/challenge")
           .label(s"a GET of it with the conversation cookie only goes back to the conversation: ${followed.status} ${followed.location}") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}.")).label("and the refusals did not spend the seal")
@@ -1654,6 +1698,26 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(sentTo(s.first, typedAtSecond))
           .label(s"cell 2 no longer holds the user and hands it on: ${typedAtSecond.response.status} ${typedAtSecond.location}") &&
         assertTrue(number(old, "tokens").exists(_ >= 1)).label(s"cell 2 reports the tokens it still answers moved for: ${old.toJson}")
+    },
+    // The sign-in was placed in the cell the user has left (an older tab, a bookmark): a passkey names the user and no address is typed.
+    test("a passkey of a moved user, placed in the old cell, is handed over to the cell the user is in") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        user <- loginUserOfSecond(s)
+        passkey <- enrollPasskeyAtSecond(s, user)
+        _ <- moved(central, user.userId.toString, s.first.id)
+        authorize <- s.second.auth.authorize(clientId = Some(s.loginClient.clientId), redirectUri = Some(s.loginClient.redirectUri))
+          .assertChallengeRedirect
+        cookie = authorize.conversationCookie.get
+        card <- s.second.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+        options <- s.second.auth.getPasskeyOptions(cookie).flatMap(_.body.asString)
+        assertion <- TestAuthenticator.get(passkey, options, Flows.passkeyOrigin, user.userId)
+        submitted <- s.second.auth.submitPasskeyAssertion(cookie, assertion.toJson, card.csrf)
+      yield assertTrue(submitted.response.status != Status.ServiceUnavailable)
+        .label(s"the old cell does not answer service unavailable: ${submitted.response.status}") &&
+        assertTrue(sentTo(s.first, submitted))
+          .label(s"the old cell hands the passkey sign-in to cell 1: ${submitted.response.status} ${submitted.location}")
     },
     // versolauth/versola#1051: a browser session travels with its user.
     test(

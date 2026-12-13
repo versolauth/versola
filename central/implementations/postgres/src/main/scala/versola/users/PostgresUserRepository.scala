@@ -13,6 +13,7 @@ import versola.central.users.{
   OutboxRecord,
   UserConflict,
   UserDirectoryRecord,
+  UserEventIds,
   UserId,
   UserIndexConflict,
   UserNotFound,
@@ -35,6 +36,8 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
   given DbCodec[IdentifierMac] = DbCodec.ByteArrayCodec.biMap(IdentifierMac(_), identity[Array[Byte]])
   given DbCodec[UserDirectoryRecord] = DbCodec.derived
 
+  private case class Deleted(cellId: Option[CellId], lastEventId: Option[UUID]) derives DbCodec
+
   override def find(id: UserId): Task[Option[UserDirectoryRecord]] =
     xa.connectMeasured("find-user-by-id"):
       sql"SELECT user_id, cell_id FROM user_directory WHERE user_id = $id".query[UserDirectoryRecord].run().headOption
@@ -47,17 +50,45 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
             WHERE i.kind = ${identifier.kind.code} AND i.mac = ${identifier.mac}"""
         .query[UserDirectoryRecord].run().headOption
 
-  override def countInCell(cell: CellId): Task[Long] =
+  override def countInCell(cell: CellId, withUnplaced: Boolean): Task[Long] =
     xa.connectMeasured("count-users-in-cell"):
-      sql"SELECT COUNT(*) FROM user_directory WHERE cell_id = $cell".query[Long].run().head
+      // one statement, so that a user placed meanwhile is counted once and not in neither or both of two snapshots; each branch is an index
+      // range of its own (`user_directory_cell_idx`, and the small partial `user_directory_unplaced_idx`), which an `OR` would not be
+      sql"""SELECT COUNT(*) FROM (
+              SELECT 1 FROM user_directory WHERE cell_id = $cell
+              UNION ALL
+              SELECT 1 FROM user_directory WHERE cell_id IS NULL AND $withUnplaced
+            ) counted""".query[Long].run().head
+
+  override def placeUnplaced(cell: CellId, limit: Int): Task[Int] =
+    xa.connectMeasured("place-unplaced-users"):
+      // the partial index `user_directory_unplaced_idx` holds exactly these rows; a row another transaction has locked (a change of that user is
+      // being made) is left for the next call
+      sql"""UPDATE user_directory SET cell_id = $cell
+            WHERE user_id IN (SELECT user_id FROM user_directory WHERE cell_id IS NULL ORDER BY user_id LIMIT $limit FOR UPDATE SKIP LOCKED)""".update.run()
+
+  override def place(id: UserId, cell: CellId): Task[Boolean] =
+    xa.connectMeasured("place-user"):
+      sql"UPDATE user_directory SET cell_id = $cell WHERE user_id = $id AND cell_id IS NULL".update.run() > 0
 
   override def identifierKinds(id: UserId): Task[Set[IdentifierKind]] =
     xa.connectMeasured("find-user-identifier-kinds"):
       sql"SELECT kind FROM identifier_directory WHERE user_id = $id".query[String].run().flatMap(IdentifierKind.of).toSet
 
-  private def insertUserSql(user: UserDirectoryRecord)(using DbCon): Unit =
-    sql"INSERT INTO user_directory (user_id, cell_id) VALUES (${user.id}, ${user.cellId})".update.run()
+  private def insertUserSql(user: UserDirectoryRecord, lastEventId: Option[UUID])(using DbCon): Unit =
+    sql"INSERT INTO user_directory (user_id, cell_id, last_event_id) VALUES (${user.id}, ${user.cellId}, $lastEventId)".update.run()
     ()
+
+  /** The id of the user's previous event, read under the lock of the user's row: `Some(None)` for a user that never had one, `None` when there is
+    * no such user. Every event of a user is queued after this, so that their ids follow the order the locks were taken in. */
+  private def lockLastEventId(id: UserId)(using DbCon): Option[Option[UUID]] =
+    sql"SELECT last_event_id FROM user_directory WHERE user_id = $id FOR UPDATE".query[Option[UUID]].run().headOption
+
+  /** Queues `event` under the id that follows the user's previous event ([[UserEventIds.after]]), which `drawn` is when it is already greater. */
+  private def enqueueOrdered(id: UserId, previous: Option[UUID], drawn: UUID, event: OutboxEvent)(using DbCon): Unit =
+    val eventId = UserEventIds.after(previous, drawn)
+    sql"UPDATE user_directory SET last_event_id = $eventId WHERE user_id = $id".update.run()
+    enqueueEventSql(id, eventId, OutboxEvent.withVersion(event, eventId))
 
   private def insertIdentifierSql(id: UserId, identifier: DirectoryIdentifier)(using DbCon): Unit =
     sql"INSERT INTO identifier_directory (kind, mac, user_id) VALUES (${identifier.kind.code}, ${identifier.mac}, $id)".update.run()
@@ -75,7 +106,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       eventId: UUID,
   ): IO[UserConflict | Throwable, Unit] =
     xa.transactMeasured("create-user"):
-      insertUserSql(user)
+      insertUserSql(user, Some(eventId))
       identifiers.foreach(insertIdentifierSql(user.id, _))
       enqueueEventSql(user.id, eventId, event)
     .mapError:
@@ -101,7 +132,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
               FOR UPDATE OF i""".query[UserDirectoryRecord].run()
       owners.distinctBy(_.id) match
         case Nil =>
-          insertUserSql(candidate)
+          insertUserSql(candidate, None)
           identifiers.foreach(insertIdentifierSql(candidate.id, _))
           candidate
         case owner :: Nil => owner
@@ -115,13 +146,12 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       eventId: UUID,
   ): IO[UserNotFound | UserConflict | Throwable, Unit] =
     xa.transactMeasured("patch-user"):
-      // Lock the user row to prevent lost updates and serialize events
-      val locked = sql"SELECT user_id FROM user_directory WHERE user_id = $id FOR UPDATE".query[UserId].run()
-      if locked.isEmpty then throw PostgresUserRepository.NotFound
+      // Lock the user row to prevent lost updates and serialize events; the event id is decided after it, so that it follows the previous event
+      val previous = lockLastEventId(id).getOrElse(throw PostgresUserRepository.NotFound)
       val replaced = (remove ++ set.map(_.kind)).map(_.code).toList
       if replaced.nonEmpty then sql"DELETE FROM identifier_directory WHERE user_id = $id AND kind = ANY($replaced)".update.run()
       set.foreach(insertIdentifierSql(id, _))
-      enqueueEventSql(id, eventId, event)
+      enqueueOrdered(id = id, previous = previous, drawn = eventId, event = event)
     .mapError:
       case PostgresUserRepository.NotFound => UserNotFound
       case e if PostgresUserRepository.isUniqueViolation(e) => UserConflict
@@ -133,8 +163,13 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       _ <- xa.transactMeasured("delete-user"):
         // The cell is read by the delete itself, in the same transaction: once the row is gone nothing else says
         // which `auth` holds the user, and the event is delivered later.
-        val held = sql"DELETE FROM user_directory WHERE user_id = $id RETURNING user_id, cell_id".returning[UserDirectoryRecord].run()
-        enqueueEventSql(id, eventId, OutboxEvent.DeleteUser(userId = id, cell = held.headOption.flatMap(_.cellId)))
+        val held = sql"DELETE FROM user_directory WHERE user_id = $id RETURNING cell_id, last_event_id".returning[Deleted].run().headOption
+        // the row's lock was taken by the delete: the event follows the user's previous one
+        enqueueEventSql(
+          id,
+          UserEventIds.after(held.flatMap(_.lastEventId), eventId),
+          OutboxEvent.DeleteUser(userId = id, cell = held.flatMap(_.cellId)),
+        )
     yield ()
 
   override def pendingEvents(id: UserId): Task[Vector[OutboxEvent]] =
@@ -150,7 +185,11 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
     for
       eventId <- secureRandom.nextUUIDv7
       _ <- xa.transactMeasured("enqueue-role-update"):
-        enqueueEventSql(userId, eventId, OutboxEvent.UpdateUserRoles(userId, tenantId, add, remove))
+        // the same lock as a change of the identifiers takes, so that a role change and a patch of one user are queued in the order of the locks
+        val event = OutboxEvent.UpdateUserRoles(userId, tenantId, add, remove)
+        lockLastEventId(userId) match
+          case Some(previous) => enqueueOrdered(id = userId, previous = previous, drawn = eventId, event = event)
+          case None => enqueueEventSql(userId = userId, id = eventId, event = event)
     yield ()
 
   /** Atomically claims a batch by pushing `next_attempt_at` forward by `leaseSeconds`.

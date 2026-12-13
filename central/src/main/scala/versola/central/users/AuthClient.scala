@@ -187,8 +187,9 @@ trait AuthClient:
     * of the user (a newer one, which this call is late for) is left as it is. */
   def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
 
-  /** `cell` removes what the move `moveId` left of the user, if it is still pending there. Nothing there is not a failure. */
-  def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit]
+  /** `cell` removes what the move `moveId` from the cell `from` left of the user, if it is still pending there. Nothing there is not a failure.
+    * `from` is the source of the move: auth refuses a discard that does not name it. */
+  def discardArrival(cell: CellId, userId: UserId, from: CellId, moveId: UUID): Task[Unit]
 
   /** How many departures `cell` is part of and how many refresh tokens and browser sessions of moved users it still answers `moved` for. */
   def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary]
@@ -700,11 +701,14 @@ object AuthClient:
         missingIsDone = true,
       )(_ => ZIO.unit)
 
-    override def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
+    override def discardArrival(cell: CellId, userId: UserId, from: CellId, moveId: UUID): Task[Unit] =
       moveCall(
         Request(
           method = Method.DELETE,
-          url = arrivalsUrl.addQueryParam("userId", userId.toString).addQueryParam("moveId", moveId.toString),
+          url = arrivalsUrl
+            .addQueryParam("userId", userId.toString)
+            .addQueryParam("moveId", moveId.toString)
+            .addQueryParam("from", from.toString),
           body = Body.empty,
         ),
         missingIsDone = true,

@@ -44,7 +44,7 @@ trait UserDepartureRepository:
   def findAway(userId: UserId): Task[Option[(DepartureState, String)]]
 
   /** What [[UserDepartures]] keeps in memory to tell, without a read, that nothing here could refuse a request: see [[DepartureSnapshot]]. */
-  def snapshot: Task[DepartureSnapshot]
+  def snapshot(movedSince: Instant): Task[DepartureSnapshot]
 
   /** @param movedSince the moved users since then are counted as `recentUsers` */
   def summary(movedSince: Instant): Task[DepartureSummary]
@@ -65,7 +65,8 @@ trait UserDepartureRepository:
   /** Removes what is left of tokens, sessions and users that have expired; how many rows in all. */
   def removeExpiredTombstones: Task[Int]
 
-/** The part of the tombstone tables a request is asked about, in a form that is held in memory: the users `findAway` could answer for (a
-  * `user_departures` row of any state, or a handed-over tombstone that has not expired), and whether any refresh token or browser session
-  * tombstone that has not expired exists. It is a superset of what the reads answer for: a user or kind that is not in it has no row to find. */
+/** The part of the tombstone tables a request is asked about, in a form that is held in memory: the users `findAway` could answer for in
+  * the time a request carries a user's id (a `leaving` row, a `moved` one from `movedSince` on, or a handed-over tombstone that has not expired),
+  * and whether any refresh token or browser session tombstone that has not expired exists. The `moved` rows from before `movedSince` stay in the
+  * database and are not in it. */
 case class DepartureSnapshot(users: Set[UserId], tokens: Boolean, sessions: Boolean)

@@ -15,8 +15,11 @@ trait AntifraudListRepository:
     *
     * Nothing is written when the copy is at `version` already and was taken whole at or after `notBefore`, which is how
     * several instances that read the same change apply it once, and how a whole copy that is due (the last one is older
-    * than `notBefore`) is taken by one of them. True when it wrote. */
-  def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant): Task[Boolean]
+    * than `notBefore`) is taken by one of them. Nor when the copy is not at `seen`, the version of it the caller looked at when it decided
+    * to replace it: another instance changed it since, and an instance that read an older state of central must not overwrite what the
+    * other wrote. A copy that was ahead of central when the caller looked (central restored from a backup) is replaced all the same.
+    * True when it wrote. */
+  def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant, seen: Long): Task[Boolean]
 
   /** Applies what changed in central's lists between the copy's version `from` and `to`, in one transaction under the
     * lock on the version: the entries are written (as in [[replaceAll]]), those of `removed` are removed with their hit

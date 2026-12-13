@@ -54,6 +54,11 @@ info:
       cell that is refused hands the verified registration to the one named. An address claimed before answers its owner, whichever cell asks, and
       the `auth` central is configured with, which is no registered cell, is never refused. `POST /users/home` answers an address nobody holds with
       a cell chosen among every registered cell whatever its state, so that the answer does not say whether the address is held.
+      A user the directory has with no cell (created while the installation had one `auth` that named no cell) is, in every answer of
+      `POST /users/registrations`, `/users/lookup` and `/users/home`, in `GET /users` and in the counts of the cell, a user of the cell of the
+      `auth` central is configured with (`auth.cell-id`) once that cell is registered; central then also writes that cell into the rows, in the
+      background (every 10 seconds, in batches). With no `auth.cell-id`, or while that cell is not registered, such a user stays a user of no cell, which is
+      delivered to the configured `auth` as before and is the one `auth` of an installation with no cell registered.
     * `/edge/sync/*` (`clients`, `resources`, `roles`, `permissions`, `jwks`, `dpop`,
       `auth-request-presets`, `server-metadata`, `overload`, `access-log`, `rate-limits`, `cells`), `POST /edge/clients/edge-certificate/sign`
       and `POST /edge/certificate/renew` (an edge's own certificate, over the same listener; the one
@@ -1690,16 +1695,22 @@ paths:
         Moves the user from the cell that holds it to `cell`, in the background, and answers at once. The
         move is driven by central (`phase`: `leaving`, `exported`, `arrived`, `flipped`, `done`, `failed`, and `abandoning` while an abandoned move is cleaned up; follow it with
         `GET /users/moves`): the old cell is told the user is leaving and answers temporarily unavailable for them,
-        the rows that travel (identifiers, claims, passwords, passkeys, roles, consents and the refresh tokens that
-        have not expired) are read as one sealed envelope that central cannot open and handed to the new cell, which
+        the rows that travel (identifiers, claims, passwords, passkeys, roles, consents, the refresh tokens, browser
+        sessions and remembered devices that have not expired, and the user's unexpired revocation records) are read as one sealed envelope that central cannot open and handed to the new cell, which
         keeps it as the arrival of this move (`moveId`, new at every start: an envelope of another move, or a replayed one,
         is refused). Just before the directory is changed the old cell is asked again, and rows it changed meanwhile are
         handed over again (three times at most, then the move is abandoned with `source_changed`); the directory then
-        names the new cell, the new cell is told to keep the arrival, and the old cell drops what it held. Browser sessions, conversations,
-        authorization codes, remembered devices and attempt counters end with the move; a person signed in in a
-        browser signs in again, and an app holding a refresh token keeps working (the old cell answers `moved` and the
-        edge repeats the call to the new one). The user's unexpired revocation records travel too. The audit log and the
-        antifraud events and counters stay in the old cell.
+        names the new cell, the new cell is told to keep the arrival, and the old cell drops what it held.
+
+        What the user keeps: a browser session is the same session in the new cell (the same cookie, `sid`, `auth_time` and expiries; it is
+        found there because the cells share the session secrets, which the fingerprint check above requires), so a person signed in in a
+        browser stays signed in, and a silent `/authorize` there is answered from it; remembered devices and refresh tokens that have not
+        expired travel the same way, so an app holding a refresh token keeps working. The old cell answers `421 moved` for the browser
+        session, the refresh token and (for as long as an access token it issued can be live) the user themselves, and the edge repeats
+        the call at the new cell. Access tokens already issued are not touched: they stay valid until they expire, and the revocation
+        records travel, so a token revoked at the old cell is refused at the new one. What ends with the move: conversations in
+        progress, authorization codes, pushed authorization requests and attempt counters; a sign-in or an authorization that is under
+        way is started again. The audit log and the antifraud events and counters stay in the old cell.
 
         A failure before the directory is changed is retried five times with a backoff and then abandoned: the new cell
         forgets the user, the old one serves it again, and the move is `failed` with an `error` code (`abandoning` until that
@@ -1722,7 +1733,7 @@ paths:
         '400':
           description: >-
             The request is not a user id and a cell id, or the move cannot be made, with the error code of the request log:
-            `user_without_cell` (the directory places the user in no cell), `source_cell_not_registered`,
+            `user_without_cell` (the directory places the user in no cell: it has none and the configured `auth`'s cell, `auth.cell-id`, is not registered), `source_cell_not_registered`,
             `target_cell_not_registered`, `same_cell` (the target is the cell the user is in), `other_partition`
             (the two cells are in different partitions), or `target_cell_draining`. A `closed` cell may be moved to.
         '401':
@@ -8733,6 +8744,8 @@ components:
             - cell_unavailable
             - departure_exists
             - arrive_rejected
+            - arrive_too_large
+            - export_too_large
             - invalid_document
             - source_changed
             - keep_failed
@@ -8745,7 +8758,9 @@ components:
             old cell for the user, which was deleted; `source_changed`: the user's rows at the old cell kept changing while they
             were handed over). `departure_exists`: another move of the user is leaving the old cell. `depart_busy`: a change of the user's rows at the old cell did not finish in
             time for the move to begin; tried again like `depart_failed`. `arrive_rejected`: the new
-            cell refused the envelope; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
+            cell refused the envelope (`400`); `arrive_too_large`: the new cell answered `413`, and `export_too_large`: the old cell did, to the export: the user's data is larger
+            than a cell accepts (a document of 1 MiB in a request of 3 MiB; fixed limits of `auth`, not settings). Repeating does not change it:
+            revoke some of the user's sessions and refresh tokens, which are most of what a large document is made of, and move the user again; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
             scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival; when it answers that it has no
             arrival of the move to keep (`409 no_arrival`), which repeating does not change, the move is asked again 5 times with
             the usual backoff and then every 6 hours, and stays `flipped` with this code and the attempts counted until an

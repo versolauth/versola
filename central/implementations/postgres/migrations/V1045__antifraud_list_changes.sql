@@ -12,5 +12,5 @@ CREATE TABLE antifraud_list_changes (
     at       TIMESTAMPTZ NOT NULL
 );
 
--- Pruning reads by age.
-CREATE INDEX antifraud_list_changes_at_idx ON antifraud_list_changes (at);
+-- No index by age: the prune (`pruneChanges`) takes the oldest versions by the primary key and tests `at` on them, which is how the planner
+-- reads it whatever indexes there are, so one on `at` would only slow every list change down.

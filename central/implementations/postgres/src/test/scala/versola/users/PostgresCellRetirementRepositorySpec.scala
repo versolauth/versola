@@ -28,7 +28,9 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
         moves = PostgresUserMoveRepository(xa),
       )
 
-  override def beforeEach(env: CellRetirementRepositorySpec.Env) =
+  /** The rows the cases write. They are removed before each case and after the last one, which runs here: the specs of other repositories
+    * count the cells that are there, so none is left behind, and a cleanup that fails fails the run. */
+  private val removeRows =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
       xa.connect:
         sql"TRUNCATE TABLE cell_retirements, user_moves, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run()
@@ -38,6 +40,8 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
         sql"DELETE FROM regions WHERE id LIKE 'retire-spec-%'".update.run()
         sql"DELETE FROM partitions WHERE id LIKE 'retire-spec-%'".update.run()
     }.unit
+
+  override def beforeEach(env: CellRetirementRepositorySpec.Env) = removeRows
 
   private val Wait = 10.seconds
 
@@ -52,6 +56,9 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
   /** What only this storage promises: the rows of the two cells are locked, in the order of their ids, by the start of a retirement and by the
     * deletion of a cell, so that two requests that interleave are decided one after the other. */
   override def implementationCases(env: CellRetirementRepositorySpec.Env) =
+    cases(env).map(_ @@ TestAspect.after(removeRows.orDie))
+
+  private def cases(env: CellRetirementRepositorySpec.Env) =
     List(
       test("a retirement started while another request holds the heir's row waits, and of A to B and B to C started together only one is recorded") {
         val entered = CountDownLatch(1)
@@ -89,7 +96,8 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
           _ <- cells(env, 1, 2, 3)
           holder <- holdingRow(xa, entered, release).fork
           _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
-          deleted <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = false, now = t0).fork
+          deleted <-
+            env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = t0).fork
           started <- env.retirements.create(retirement(1, from = 2, heir = 3)).fork
           _ <- ZIO.sleep(500.millis)
           waiting <- deleted.poll.zip(started.poll).map((a, b) => a.isEmpty && b.isEmpty)

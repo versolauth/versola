@@ -492,7 +492,7 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       },
     )
 
-  /** Every write of the user's rows is behind the departure of the user (versolauth/versola#1051); the account's creation is not. */
+  /** Every write of the user's rows is behind the departure of the user (versolauth/versola#1051); the creation of an account for a credential nobody holds is not. */
   private def fenceTests(env: UserRepositorySpec.Env) =
     val repo = env.userRepository
     val first = UUID.fromString("00000000-0000-7000-8000-000000000001")
@@ -509,6 +509,12 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       cases("patch")(repo.patch(userId1, later, Some(Patch.Modified(email2)), None, None)),
       cases("patchClaims")(repo.patchClaims(userId1, Json.Obj("note" -> Json.Str("x")))),
       cases("delete")(repo.delete(userId1)),
+      // A credential a replica did not see held: the account central named is not created, the one that holds it gets the verified claim and
+      // the roles, which is a write of its rows.
+      cases("register of a credential the user already holds")(
+        repo.register(userId2, Left(email1), TenantId("t"), Set(RoleId("admin"))),
+        snapshot = repo.find(userId1).zip(repo.findRolesByUser(userId1)),
+      ),
       cases("markVerified")(repo.markVerified(userId1, Left(email1))),
       cases("updateRoles")(
         repo.updateRoles(userId1, TenantId("t"), Set(RoleId("admin")), Set.empty, terms),

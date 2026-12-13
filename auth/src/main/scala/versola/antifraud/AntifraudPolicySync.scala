@@ -140,7 +140,12 @@ object AntifraudPolicySync:
         // override of its limits put in (versolauth/versola#1052), and a change of that override moves no version. Another cell's
         // change does not reach this answer, so it writes nothing here.
         current = copied.exists(row => row.fold(0L)(_.version) == state.settingsVersion && row.map(_.tuning) == state.settings)
-        _ <- settings.replace(tuning = state.settings, version = state.settingsVersion, at = now).unless(current)
+        _ <- settings.replace(
+          tuning = state.settings,
+          version = state.settingsVersion,
+          at = now,
+          seen = copied.map(_.fold(0L)(_.version)),
+        ).unless(current)
         copy <- lists.copied
         // A whole copy is taken now and then whatever central has changed, so that a copy that drifted for any reason is
         // repaired; one that was never taken (a new cell, or the first round after this was added) is due.
@@ -157,7 +162,7 @@ object AntifraudPolicySync:
         _ <- ZIO.when(copy.version != state.listsVersion || wholeDue || askedForDigest):
           // Central answers a delta for a version it still has the changes after, and the whole list for any other.
           source.lists(Option.unless(wholeDue)(copy.version), Option.unless(wholeDue)(mine)).flatMap: read =>
-            if read.full then wholeCopy(read, now, forced = askedForDigest, central = state)
+            if read.full then wholeCopy(read, now, forced = askedForDigest, central = state, seen = copy.version)
             else
               lists.applyChanges(entries = read.entries, removed = read.removed, from = copy.version, to = read.version) *>
                 afterDelta(read, now, state)
@@ -172,13 +177,14 @@ object AntifraudPolicySync:
 
     /** Stores a whole copy. A copy that was asked for because of the digest is written whatever the time of the last whole copy, which
       * at the version central has would otherwise be left as it is; and its digest is compared with central's once more. */
-    private def wholeCopy(read: PolicyLists, now: Instant, forced: Boolean, central: PolicyState): Task[Unit] =
+    private def wholeCopy(read: PolicyLists, now: Instant, forced: Boolean, central: PolicyState, seen: Long): Task[Unit] =
       // The version the entries are stored under is the one they were read at, which may be past the one that was seen.
       lists.replaceAll(
         entries = read.entries,
         version = read.version,
         at = now,
         notBefore = if forced then now else now.minusSeconds(FullCopyInterval.toSeconds),
+        seen = seen,
       ) *> verify(read, now).flatMap:
         case Some(false) =>
           mismatch("full_result", read.version) *> ZIO.succeed(unreconciled.set(Some((central.listsVersion, central.listsDigest))))
@@ -189,7 +195,7 @@ object AntifraudPolicySync:
       verify(read, now).flatMap:
         case Some(false) =>
           mismatch("delta_result", read.version) *>
-            source.lists(None, None).flatMap(whole => wholeCopy(whole, now, forced = true, central = central))
+            source.lists(None, None).flatMap(whole => wholeCopy(whole, now, forced = true, central = central, seen = read.version))
         case _ => ZIO.unit
 
     /** Whether the copy, as it is after `read` was applied, has the digest central said the list has then; none when there is nothing

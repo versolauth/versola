@@ -241,7 +241,7 @@ trait ConversationService:
       conversation: ConversationRecord,
       flow: RegistrationFlow,
       credential: Either[Email, Phone],
-  ): Task[RegistrationEntry | ConversationResult.WriteConflict.type]
+  ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type]
 
   /** Overwrite the conversation step to AccessDenied and return the render result. */
   def accessDenied(authId: AuthId, conversation: ConversationRecord): Task[ConversationResult.Render]
@@ -1659,15 +1659,18 @@ object ConversationService:
         conversation: ConversationRecord,
         flow: RegistrationFlow,
         credential: Either[Email, Phone],
-    ): Task[RegistrationEntry | ConversationResult.WriteConflict.type] =
+    ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type] =
       for
         client <- configService.get(conversation.clientId)
-        registered <- userService.register(credential, client.tenantId, flow.roleIds).map(Right(_)).catchSome:
-          case UserDirectory.CellNotTaking(home) => ZIO.left(Some(home))
-          case UserDirectory.NoCellTakesUsers => ZIO.left(None)
-        result <- registered match
-          case Left(home) => ZIO.succeed(RegistrationEntry.NotTaking(home))
-          case Right(user) =>
+        result <- userService.register(credential, client.tenantId, flow.roleIds).foldZIO(
+          {
+            case UserDirectory.CellNotTaking(home) => ZIO.succeed(RegistrationEntry.NotTaking(Some(home)))
+            case UserDirectory.NoCellTakesUsers => ZIO.succeed(RegistrationEntry.NotTaking(None))
+            // The credential is held by a user whose move has begun: nothing was written for it.
+            case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+            case failure: Throwable => ZIO.fail(failure)
+          },
+          user =>
             val updated = conversation.copy(
               userId = Some(user.id),
               userEmail = user.email,
@@ -1678,6 +1681,8 @@ object ConversationService:
             conversationRepository.overwrite(authId, updated).map:
               case true => RegistrationEntry.Registering(updated.copy(version = updated.version + 1))
               case false => ConversationResult.WriteConflict
+          ,
+        )
       yield result
 
     override def setNewPassword(

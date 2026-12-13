@@ -1,12 +1,13 @@
 package versola.user.move
 
+import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.ClientId
 import versola.oauth.model.RefreshToken
 import versola.oauth.session.model.{PublicSessionId, SessionId}
 import versola.user.model.UserId
 import versola.util.MAC
 import zio.stream.Stream
-import zio.{Clock, Duration, Exit, IO, Schedule, Scope, Semaphore, UIO, ZIO, ZLayer, durationInt}
+import zio.{Clock, Duration, Exit, IO, Queue, Schedule, Scope, Semaphore, UIO, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
@@ -61,22 +62,25 @@ object UserDepartures:
     */
   case class Settings(reloadInterval: Duration = 30.seconds)
 
-  def live: ZLayer[UserDepartureRepository & DepartureNotifications & Settings & Scope, Nothing, UserDepartures] =
+  def live: ZLayer[UserDepartureRepository & DepartureNotifications & Settings & OAuthConfigurationService & Scope, Nothing, UserDepartures] =
     ZLayer.fromZIO:
       for
         repository <- ZIO.service[UserDepartureRepository]
         notifications <- ZIO.service[DepartureNotifications]
         settings <- ZIO.service[Settings]
-        service <- make(repository, settings)
+        configuration <- ZIO.service[OAuthConfigurationService]
+        service <- make(repository = repository, settings = settings, window = configuration.widestAccessTokenTtl)
         // Not allowed to fail the layer: a view that is not loaded is not believed, and every request is then answered from the database.
         _ <- service.reload
         _ <- service.reload.repeat(Schedule.spaced(settings.reloadInterval).jittered).forkScoped
         _ <- service.consume(notifications).forkScoped
       yield service
 
-  private[versola] def make(repository: UserDepartureRepository, settings: Settings): UIO[Impl] =
+  /** @param window how long after a move the user's id is asked about by what a request carries: the widest access token lifetime, the same
+    *               that bounds how long the cell hands the user's tombstone on. A `moved` row older than that is not in the view (see [[Impl]]). */
+  private[versola] def make(repository: UserDepartureRepository, settings: Settings, window: UIO[Duration]): UIO[Impl] =
     for gate <- Semaphore.make(1)
-    yield Impl(repository, settings, gate)
+    yield Impl(repository = repository, settings = settings, window = window, gate = gate)
 
   /** A cell that moves nobody: never refuses, reads nothing. */
   val none: UserDepartures = new UserDepartures:
@@ -102,8 +106,14 @@ object UserDepartures:
     * matter and are not read from the view: [[UserWriteFence]] decides them, in the database, and a departure `begin` waits for the writers that
     * hold the user and is visible to every writer after it. Missing the announcement therefore lets a request be served, for up to one interval,
     * that the guard would have refused, and never lets a write through.
+    *
+    * What the view holds of the users is those that are `leaving`, those that moved within `window` (what carries a user's id after that is
+    * an access token, which has expired by then) and the handed-over tombstones that have not expired: not every user that ever moved, which
+    * grew with each move and was read in full every interval. The row of an older `moved` user stays in the database, and what decides a
+    * write of the user's rows (the fence, [[UserWriteFence]]), a repeated completion and an import of tombstones reads it there; a request
+    * that asks about such a user by id and is served by the view finds no rows of the user in this cell to read or change.
     */
-  private[versola] class Impl(repository: UserDepartureRepository, settings: Settings, gate: Semaphore) extends UserDepartures:
+  private[versola] class Impl(repository: UserDepartureRepository, settings: Settings, window: UIO[Duration], gate: Semaphore) extends UserDepartures:
     private val view = AtomicReference[View](View.Unknown)
 
     // Counted when a write is announced. A load that began before it may have missed the write and so is not kept, whenever it finishes.
@@ -156,7 +166,8 @@ object UserDepartures:
         for
           started <- ZIO.succeed(generation.get)
           now <- Clock.instant
-          loaded <- ZIO.suspend(repository.snapshot).exit
+          movedWithin <- window
+          loaded <- ZIO.suspend(repository.snapshot(movedSince = now.minus(movedWithin))).exit
           _ <- loaded match
             case Exit.Success(snapshot) =>
               ZIO.succeed:
@@ -167,16 +178,23 @@ object UserDepartures:
                 ZIO.logWarningCause("Could not load the departures view; requests are answered from the database", cause)
         yield ()
 
-    /** Not believed from the moment an announcement arrives until the view has been read after it. */
+    /** Not believed from the moment an announcement arrives until the view has been read after it. The reads are made by a fiber of their own that
+      * a burst of announcements wakes once: it reads again after the read in progress, whatever number arrived meanwhile, and each of those arrivals
+      * has already made the view not believed, so the view is no further behind than with a read for each. */
     private[versola] def consume(notifications: DepartureNotifications): UIO[Unit] =
-      val once: UIO[Unit] =
-        notifications.notifications
-          .runForeach: _ =>
-            ZIO.succeed:
-              generation.incrementAndGet()
-              view.set(View.Unknown)
-            *> reload
-          .catchAllCause: cause =>
-            ZIO.succeed(view.set(View.Unknown)) *>
-              ZIO.logWarningCause("The departures notification stream failed; requests are answered from the database until it is back", cause)
-      once.repeat(Schedule.spaced(5.seconds)).unit
+      ZIO.scoped:
+        for
+          pending <- Queue.dropping[Unit](1)
+          _ <- (pending.take *> reload).forever.forkScoped
+          once =
+            notifications.notifications
+              .runForeach: _ =>
+                ZIO.succeed:
+                  generation.incrementAndGet()
+                  view.set(View.Unknown)
+                *> pending.offer(()).unit
+              .catchAllCause: cause =>
+                ZIO.succeed(view.set(View.Unknown)) *>
+                  ZIO.logWarningCause("The departures notification stream failed; requests are answered from the database until it is back", cause)
+          _ <- once.repeat(Schedule.spaced(5.seconds))
+        yield ()

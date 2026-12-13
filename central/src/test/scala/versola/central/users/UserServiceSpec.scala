@@ -46,14 +46,14 @@ object UserServiceSpec extends UnitSpecBase:
   private def registration(of: Option[CellId]) =
     RegisteredUserRequest(email = Some(email), phone = None, login = None, cell = of)
 
-  class Env:
+  class Env(configured: Option[CellId] = None):
     val userRepository = stub[UserRepository]
     val authClient = stub[AuthClient]
     val oAuthClientService = stub[OAuthClientService]
     val secureRandom = stub[SecureRandom]
     val topology = stub[TopologyRepository]
     val moves = stub[UserMoveRepository]
-    val service = UserService.Impl(userRepository, authClient, oAuthClientService, secureRandom, key, topology, moves)
+    val service = UserService.Impl(userRepository, authClient, oAuthClientService, secureRandom, key, topology, moves, configured)
     Unsafe.unsafe(u ?=> Runtime.default.unsafe.run(moves.find.succeedsWith(None))(using summon, u).getOrThrow())
 
   def spec = suite("UserService")(
@@ -111,6 +111,30 @@ object UserServiceSpec extends UnitSpecBase:
         result.flatMap(_.cell).contains(CellId("kz-1")),
         result.exists(r => r.email.isEmpty && r.phone.isEmpty && r.login.isEmpty),
       )
+    },
+    test("findById names the configured auth's cell for a user of no cell once that cell is registered, and no cell before") {
+      val env = Env(Some(cell))
+      for
+        _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
+        _ <- env.authClient.getUser.succeedsWith(Some(held(email = Some(email))))
+        _ <- env.userRepository.pendingEvents.succeedsWith(Vector.empty)
+        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        before <- env.service.findById(userId)
+        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        after <- env.service.findById(userId)
+      yield assertTrue(before.exists(_.cell.isEmpty), after.flatMap(_.cell).contains(cell))
+    },
+    test("a user of a cell keeps it whatever the configured auth is, and a user of no cell is of no cell when no cell is configured") {
+      val env = Env(None)
+      for
+        _ <- env.userRepository.pendingEvents.succeedsWith(Vector.empty)
+        _ <- env.authClient.getUser.succeedsWith(Some(held(email = Some(email))))
+        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
+        unplaced <- env.service.findById(userId)
+        _ <- env.userRepository.find.succeedsWith(Some(UserDirectoryRecord(userId, Some(CellId("kz-2")))))
+        placed <- env.service.findById(userId)
+      yield assertTrue(unplaced.exists(_.cell.isEmpty), placed.flatMap(_.cell).contains(CellId("kz-2")))
     },
     test("findById returns None when user not found") {
       val env = Env()

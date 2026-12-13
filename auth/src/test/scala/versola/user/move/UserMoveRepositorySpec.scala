@@ -170,16 +170,36 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       ) {
         for
           _ <- TestClock.setTime(now)
-          empty <- env.departures.snapshot
+          empty <- env.departures.snapshot(now.minusSeconds(3600))
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          leaving <- env.departures.snapshot
+          leaving <- env.departures.snapshot(now.minusSeconds(3600))
           _ <- completeNow(env, UserId(userOne), moveOne, digestOf(liveOne))
-          moved <- env.departures.snapshot
+          moved <- env.departures.snapshot(now.minusSeconds(3600))
         yield assertTrue(
           empty == DepartureSnapshot(users = Set.empty, tokens = false, sessions = false),
           leaving == DepartureSnapshot(users = Set(UserId(userOne)), tokens = false, sessions = false),
           moved == DepartureSnapshot(users = Set(UserId(userOne)), tokens = true, sessions = true),
+        )
+      },
+      test(
+        "the snapshot leaves out a user who moved before the window, holds one who moved within it and one who is leaving whatever the age, and the row of the old one is still answered",
+      ) {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.movedUser(userOne, "kz-2", now.minusSeconds(7200))
+          _ <- env.fixtures.movedUser(userTwo, "kz-3", now.minusSeconds(60))
+          leaver = UUID.fromString("0198e5a0-0000-7000-8000-000000000009")
+          _ <- env.departures.begin(UserId(leaver), "kz-2", moveTwo, now.minusSeconds(86400))
+          snapshot <- env.departures.snapshot(now.minusSeconds(3600))
+          old <- env.departures.findAway(UserId(userOne))
+          summary <- env.departures.summary(now.minusSeconds(3600))
+        yield assertTrue(
+          snapshot.users == Set(UserId(userTwo), UserId(leaver)),
+          old.contains((DepartureState.Moved, "kz-2")),
+          summary.moved == 2L,
+          summary.recentUsers == 1L,
+          summary.leaving == 1L,
         )
       },
     )
@@ -252,7 +272,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           // the cell the user is moved to holds nothing of them: the rows go, and what is left of an older move of theirs is a row
           // of another move
           _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "pending", now)
-          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
           _ <- env.fixtures.seedArrival(userOne, moveTwo, "kz-3", "kept", now.minusSeconds(60))
           gone <- env.fixtures.rowsOf(userOne)
           written <- env.moves.write(exported, "kz-1", now)
@@ -468,9 +488,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.moves.write(live, "kz-1", now)
           _ <- env.fixtures.seed(documentTwo)
           before <- env.fixtures.revocationUsers
-          from <- env.moves.discard(UserId(userOne), moveOne, now)
-          again <- env.moves.discard(UserId(userOne), moveOne, now)
-          other <- env.moves.discard(UserId(UUID.randomUUID()), moveOne, now)
+          from <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          again <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          other <- env.moves.discard(userId = UserId(UUID.randomUUID()), moveId = moveOne, from = "kz-1", at = now)
           one <- env.fixtures.rowsOf(userOne)
           two <- env.fixtures.rowsOf(userTwo)
           revocationsAfter <- env.fixtures.revocationUsers
@@ -489,7 +509,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
-          _ <- env.moves.discard(UserId(userOne), moveOne, now.plusSeconds(5))
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now.plusSeconds(5))
           arrival <- env.fixtures.arrival(userOne)
           again <- env.moves.write(live, "kz-1", now.plusSeconds(6))
           rows <- env.fixtures.rowsOf(userOne)
@@ -510,24 +530,80 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
-          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
           written <- env.moves.write(live.copy(moveId = moveTwo), "kz-3", now.plusSeconds(1))
           arrival <- env.fixtures.arrival(userOne)
         yield assertTrue(written == Written.Inserted, arrival == Some((moveTwo, "kz-3", "pending")))
       },
-      test("discard does nothing for a kept arrival, for an arrival of another move, and for a user with no arrival") {
+      test("discard does nothing for a kept arrival, for an arrival of another move, and for a user who is here with no arrival") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.moves.write(live, "kz-1", now)
-          wrongMove <- env.moves.discard(UserId(userOne), moveTwo, now)
+          wrongMove <- env.moves.discard(userId = UserId(userOne), moveId = moveTwo, from = "kz-1", at = now)
           _ <- env.moves.keep(UserId(userOne), moveOne, now)
-          kept <- env.moves.discard(UserId(userOne), moveOne, now)
+          kept <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
           _ <- env.fixtures.seed(documentTwo)
-          noArrival <- env.moves.discard(UserId(userTwo), moveOne, now)
+          noArrival <- env.moves.discard(userId = UserId(userTwo), moveId = moveOne, from = "kz-1", at = now)
           one <- env.fixtures.rowsOf(userOne)
           two <- env.fixtures.rowsOf(userTwo)
           arrival <- env.fixtures.arrival(userOne)
-        yield assertTrue(wrongMove.isEmpty, kept.isEmpty, noArrival.isEmpty, one > 0, two > 0, arrival == Some((moveOne, "kz-1", "kept")))
+          noRow <- env.fixtures.arrival(userTwo)
+        yield assertTrue(
+          wrongMove.isEmpty,
+          kept.isEmpty,
+          noArrival.isEmpty,
+          one > 0,
+          two > 0,
+          arrival == Some((moveOne, "kz-1", "kept")),
+          // the user is theirs: no row is made for a move that is refused as taken anyway
+          noRow.isEmpty,
+        )
+      },
+      test("discard then write of the same move is refused: the envelope of an abandoned move, still valid, leaves no copy of the user here") {
+        for
+          _ <- TestClock.setTime(now)
+          // central abandoned the move before the write reached this cell: nothing is here to remove
+          discarded <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          arrival <- env.fixtures.arrival(userOne)
+          written <- env.moves.write(live, "kz-1", now.plusSeconds(1))
+          rows <- env.fixtures.rowsOf(userOne)
+          arrivalAfter <- env.fixtures.arrival(userOne)
+        yield assertTrue(
+          discarded.isEmpty,
+          arrival == Some((moveOne, "kz-1", "discarded")),
+          written == Written.Discarded,
+          rows == 0,
+          arrivalAfter == Some((moveOne, "kz-1", "discarded")),
+        )
+      },
+      test("a later move of the same user, after one that was discarded before it arrived, is still accepted") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          written <- env.moves.write(live.copy(moveId = moveTwo), "kz-3", now.plusSeconds(1))
+          arrival <- env.fixtures.arrival(userOne)
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(written == Written.Inserted, arrival == Some((moveTwo, "kz-3", "pending")), rows > 0)
+      },
+      test("a discard repeated for a move that never arrived changes nothing, and does not undo a later move that did") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          _ <- env.moves.write(live.copy(moveId = moveTwo), "kz-3", now.plusSeconds(1))
+          again <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now.plusSeconds(2))
+          arrival <- env.fixtures.arrival(userOne)
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(again.isEmpty, arrival == Some((moveTwo, "kz-3", "pending")), rows > 0)
+      },
+      test("the cleanup removes the row a discard of a move that never arrived left, once it is older than the cut-off") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          early <- env.moves.removeStaleArrivals(now.minusSeconds(1))
+          kept <- env.fixtures.arrival(userOne)
+          removed <- env.moves.removeStaleArrivals(now.plusSeconds(1))
+          gone <- env.fixtures.arrival(userOne)
+        yield assertTrue(early == 0, kept.isDefined, removed == 1, gone.isEmpty)
       },
       test("the cleanup removes discarded arrivals older than the cut-off whose user is gone, and keeps a young one") {
         for
@@ -539,11 +615,30 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           young <- env.fixtures.arrival(userTwo)
         yield assertTrue(removed == 1, old.isEmpty, young.contains((moveOne, "kz-1", "discarded")))
       },
-      test("the cleanup removes arrivals older than the cut-off whose user is gone, and no other") {
+      test("the cleanup removes a pending arrival older than the cut-off only when its user is gone, and no young one") {
         for
           _ <- TestClock.setTime(now)
-          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "kept", now.minusSeconds(100))
-          _ <- env.fixtures.seedArrival(userTwo, moveOne, "kz-1", "kept", now.minusSeconds(10))
+          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "pending", now.minusSeconds(100))
+          _ <- env.fixtures.seedArrival(userTwo, moveOne, "kz-1", "pending", now.minusSeconds(10))
+          present = UUID.fromString("0198e5a0-0000-7000-8000-000000000003")
+          _ <- env.fixtures.seed(documentOne.copy(
+            userId = present,
+            user = documentOne.user.copy(id = present, email = None, phone = None, login = None),
+            passkeys = Nil,
+            refreshTokens = Nil,
+          ))
+          _ <- env.fixtures.seedArrival(present, moveOne, "kz-1", "pending", now.minusSeconds(100))
+          removed <- env.moves.removeStaleArrivals(now.minusSeconds(50))
+          gone <- env.fixtures.arrival(userOne)
+          young <- env.fixtures.arrival(userTwo)
+          here <- env.fixtures.arrival(present)
+        yield assertTrue(removed == 1, gone.isEmpty, young.isDefined, here.isDefined)
+      },
+      test(
+        "the cleanup removes a kept arrival older than the cut-off whether or not its user is here: nothing is left to guard past an envelope's life",
+      ) {
+        for
+          _ <- TestClock.setTime(now)
           present = UUID.fromString("0198e5a0-0000-7000-8000-000000000003")
           _ <- env.fixtures.seed(documentOne.copy(
             userId = present,
@@ -552,11 +647,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             refreshTokens = Nil,
           ))
           _ <- env.fixtures.seedArrival(present, moveOne, "kz-1", "kept", now.minusSeconds(100))
+          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "kept", now.minusSeconds(100))
+          _ <- env.fixtures.seedArrival(userTwo, moveOne, "kz-1", "kept", now.minusSeconds(10))
           removed <- env.moves.removeStaleArrivals(now.minusSeconds(50))
+          here <- env.fixtures.arrival(present)
           gone <- env.fixtures.arrival(userOne)
           young <- env.fixtures.arrival(userTwo)
-          here <- env.fixtures.arrival(present)
-        yield assertTrue(removed == 1, gone.isEmpty, young.isDefined, here.isDefined)
+          rows <- env.fixtures.rowsOf(present)
+        yield assertTrue(removed == 2, here.isEmpty, gone.isEmpty, young.isDefined, rows > 0)
       },
     )
 
@@ -826,6 +924,33 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             heirUserTwo -> now.minusSeconds(600).plus(window),
           ),
           whole.head.tokens.forall(row => row.clientId == "app" && row.toCell == "kz-3"),
+        )
+      },
+      test(
+        "a user in both tables is given once, by the cell's own departure, and the users of the two tables come in order of id in every size of page",
+      ) {
+        val inBoth = UUID.fromString("0198e5a0-0000-7000-8000-0000000000a1")
+        val handedOnly = UUID.fromString("0198e5a0-0000-7000-8000-0000000000a2")
+        val ownOnly = UUID.fromString("0198e5a0-0000-7000-8000-0000000000a3")
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.movedUser(inBoth, "kz-4", now.minusSeconds(300))
+          _ <- env.fixtures.departedUsersInsert(inBoth, "kz-9", now.plusSeconds(500))
+          _ <- env.fixtures.departedUsersInsert(handedOnly, "kz-5", now.plusSeconds(500))
+          _ <- env.fixtures.movedUser(ownOnly, "kz-6", now.minusSeconds(100))
+          // moved before the window, and a handed-over row that has expired: neither is given
+          _ <- env.fixtures.movedUser(heirUserOld, "kz-3", now.minusSeconds(7200))
+          _ <- env.fixtures.departedUsersInsert(UUID.fromString("0198e5a0-0000-7000-8000-0000000000a4"), "kz-5", now.minusSeconds(1))
+          bySingles <- walk(None, 1, now)
+          whole <- walk(None, 100, now)
+        yield assertTrue(
+          whole.size == 1,
+          whole.head.users == List(
+            Tombstone.User(inBoth, "kz-4", now.minusSeconds(300).plus(window)),
+            Tombstone.User(handedOnly, "kz-5", now.plusSeconds(500)),
+            Tombstone.User(ownOnly, "kz-6", now.minusSeconds(100).plus(window)),
+          ),
+          bySingles.flatMap(_.users) == whole.head.users,
         )
       },
       test("a walk that stops and starts again from the cursor it was given loses and repeats nothing") {
@@ -1224,7 +1349,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.seed(documentTwo)
           _ <- env.moves.write(liveOne, "kz-2", now)
           before <- env.fixtures.rowsOf(userOne)
-          _ <- env.moves.discard(UserId(userOne), moveOne, now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
           one <- env.fixtures.rowsOf(userOne)
           two <- readNow(env, UserId(userTwo), moveOne).someOrFail("no document")
         yield assertTrue(before > 0, one == 0, two.sessions == documentTwo.sessions, two.userAgents == documentTwo.userAgents)

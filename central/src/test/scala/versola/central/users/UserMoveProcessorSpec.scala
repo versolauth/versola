@@ -113,7 +113,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         now <- Clock.instant
         _ <- f.moves.place(id, Some(source))
         _ <- f.moves.start(newMove(MovePhase.Arrived, now).copy(userId = id, moveId = UUID.fromString(f"00000000-0000-7000-8000-$n%012d")))
-        _ <- f.moves.flip(id, now, now)
+        _ <- f.moves.flip(userId = id, moveId = UUID.fromString(f"00000000-0000-7000-8000-$n%012d"), now = now, notBefore = now)
       yield ()
   private def small(f: Fixture, batch: Int) =
     Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(fiber =>
@@ -405,7 +405,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           retrying.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Leaving, 4, Some("depart_failed"))),
           f.client.depart.calls.size == settings.maxAttempts,
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("depart_failed"))),
-          f.client.discardArrival.calls == List((target, userId, moveId)),
+          f.client.discardArrival.calls == List((target, userId, source, moveId)),
           f.client.cancelDeparture.calls == List((source, userId, moveId)),
           // the user is where it was, and nothing was read or handed over
           directory.contains(source),
@@ -496,7 +496,14 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- cellsAnswer(f)
           _ <- f.client.discardArrival.failsWith(AuthClient.CellRefused(503))
           _ <- begun(f, MovePhase.Arrived)
-          _ <- f.moves.beginAbandon(userId, MovePhase.Arrived, MoveError.ArriveRejected, Instant.EPOCH, Instant.EPOCH)
+          _ <- f.moves.beginAbandon(
+            userId = userId,
+            moveId = moveId,
+            from = MovePhase.Arrived,
+            error = MoveError.ArriveRejected,
+            now = Instant.EPOCH,
+            notBefore = Instant.EPOCH,
+          )
           _ <- f.processor.processOnce
           afterOne <- f.moves.find(userId)
           // not finished, so another move of the user to the same target is refused by the unfinished-move rule
@@ -514,7 +521,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.cancelDeparture.calls.nonEmpty,
           // after the one pass: the source was told before the target was asked, and the target failed
           afterOne.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Abandoning, 1, Some(MoveError.ArriveRejected))),
-          !second,
+          second == MoveStart.InProgress,
           unfinished,
           stillStuck.map(_.phase).contains(MovePhase.Abandoning),
           over.map(_.phase).contains(MovePhase.Failed),
@@ -529,7 +536,14 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- cellsAnswer(other)
           _ <- f.client.discardArrival.failsWith(AuthClient.CellRefused(503))
           _ <- begun(f, MovePhase.Arrived)
-          _ <- f.moves.beginAbandon(userId, MovePhase.Arrived, MoveError.ArriveFailed, Instant.EPOCH, Instant.EPOCH)
+          _ <- f.moves.beginAbandon(
+            userId = userId,
+            moveId = moveId,
+            from = MovePhase.Arrived,
+            error = MoveError.ArriveFailed,
+            now = Instant.EPOCH,
+            notBefore = Instant.EPOCH,
+          )
           _ <- f.processor.processOnce
           stuck <- f.moves.find(userId)
           _ <- TestClock.adjust(settings.maxBackoff + 1.second)
@@ -540,7 +554,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           over.map(_.phase).contains(MovePhase.Failed),
           f.client.cancelDeparture.calls.size == 1,
           other.client.cancelDeparture.calls.size == 1,
-          other.client.discardArrival.calls == List((target, userId, moveId)),
+          other.client.discardArrival.calls == List((target, userId, source, moveId)),
         )
       },
       test("an abandoning move is cleaned up without limit, backing off, and does not lose the reason it was given up for") {
@@ -552,7 +566,14 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
             case n if n <= failures => ZIO.fail(AuthClient.CellRefused(503))
             case _ => ZIO.unit
           _ <- begun(f)
-          _ <- f.moves.beginAbandon(userId, MovePhase.Leaving, MoveError.ArriveRejected, Instant.EPOCH, Instant.EPOCH)
+          _ <- f.moves.beginAbandon(
+            userId = userId,
+            moveId = moveId,
+            from = MovePhase.Leaving,
+            error = MoveError.ArriveRejected,
+            now = Instant.EPOCH,
+            notBefore = Instant.EPOCH,
+          )
           _ <- failedAt(failures, f)
           stuck <- f.moves.find(userId)
           _ <- f.processor.processOnce
@@ -581,7 +602,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           move.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some("user_gone"))),
           directory.isEmpty,
-          f.client.discardArrival.calls == List((target, userId, moveId)),
+          f.client.discardArrival.calls == List((target, userId, source, moveId)),
           f.client.cancelDeparture.calls == List((source, userId, moveId)),
           f.client.completeDeparture.calls.isEmpty,
         )
@@ -816,7 +837,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.exportDeparture.calls.size == 2 + settings.maxRedeliveries,
           // no retry with a backoff: the departure was told once, and the user is served again
           f.client.depart.calls.size == 1,
-          f.client.discardArrival.calls == List((target, userId, moveId)),
+          f.client.discardArrival.calls == List((target, userId, source, moveId)),
           f.client.cancelDeparture.calls == List((source, userId, moveId)),
           directory.contains(source),
           f.client.keepArrival.calls.isEmpty,
@@ -935,9 +956,18 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(409, Some("user_exists")), MoveError.TargetHasUser),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("invalid_document")), MoveError.InvalidDocument),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("envelope_other_move")), MoveError.ArriveRejected),
-          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, None), MoveError.ArriveRejected),
+          // too large is its own code: repeating does not make the data smaller, and revoking some of the user's sessions and tokens does
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, None), MoveError.ArriveTooLarge),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, Some("invalid_document")), MoveError.InvalidDocument),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, None), MoveError.ArriveRejected),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, None), MoveError.ArriveFailed),
           (UserMoveProcessor.Step.Verify, AuthClient.CellRefused(503, None), MoveError.ExportFailed),
+          // at the export, the source's own `too_large` is the same fact as at the arrival; a bare 413 or a 413 of another code is not its word
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(413, Some("too_large")), MoveError.ExportTooLarge),
+          (UserMoveProcessor.Step.Verify, AuthClient.CellRefused(413, Some("too_large")), MoveError.ExportTooLarge),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(413, None), MoveError.ExportFailed),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(500, Some("too_large")), MoveError.ExportFailed),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(503, None), MoveError.ExportFailed),
           (UserMoveProcessor.Step.Verify, UserMoveProcessor.SourceChangedError, MoveError.SourceChanged),
           (UserMoveProcessor.Step.Keep, AuthClient.CellRefused(409, Some("no_arrival")), MoveError.KeepFailed),
           (UserMoveProcessor.Step.Complete, AuthClient.CellRefused(500, None), MoveError.CompleteFailed),
@@ -965,7 +995,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           move.map(_.phase).contains(MovePhase.Failed),
           directory.contains(source),
-          f.client.discardArrival.calls == List((target, userId, moveId)),
+          f.client.discardArrival.calls == List((target, userId, source, moveId)),
           f.client.cancelDeparture.calls == List((source, userId, moveId)),
           // the loser flipped nothing, kept nothing, and dropped nothing at the source
           other.client.keepArrival.calls.isEmpty,

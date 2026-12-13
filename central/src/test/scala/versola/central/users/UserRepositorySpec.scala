@@ -121,13 +121,13 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
         for
           _ <- create(env, userId1, email, phone, login)
           _ <- drainOutbox(env)
-          event = OutboxEvent.PatchUser(userId = userId1, version = eventId(2), email = Some(Patch.Deleted), phone = None, login = None)
+          event = OutboxEvent.PatchUser(userId = userId1, version = eventId(200), email = Some(Patch.Deleted), phone = None, login = None)
           _ <- env.repository.replaceIdentifiers(
             id = userId1,
             set = List(otherPhone),
             remove = Set(IdentifierKind.Email),
             event = event,
-            eventId = eventId(2),
+            eventId = eventId(200),
           )
           oldPhone <- env.repository.findByIdentifier(phone)
           newPhone <- env.repository.findByIdentifier(otherPhone)
@@ -241,10 +241,69 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           deletes.toSet == Set(OutboxEvent.DeleteUser(userId = userId1, cell = Some(cell)), OutboxEvent.DeleteUser(userId = userId2, cell = None)),
         )
       },
+      test("countInCell counts the users of no cell with those of the cell when asked to, and not otherwise") {
+        for
+          _ <- createIn(env, userId1, Some(cell), email)
+          _ <- create(env, userId2, phone)
+          without <- env.repository.countInCell(cell, withUnplaced = false)
+          withThem <- env.repository.countInCell(cell, withUnplaced = true)
+          other <- env.repository.countInCell(otherCell, withUnplaced = false)
+        yield assertTrue(without == 1L, withThem == 2L, other == 0L)
+      },
+      test("placeUnplaced gives the cell to the users that have none, at most limit at a time, and leaves the others as they are") {
+        for
+          _ <- createIn(env, userId1, Some(otherCell), email)
+          _ <- create(env, userId2, phone)
+          _ <- create(env, userId3, login)
+          first <- env.repository.placeUnplaced(cell, 1)
+          second <- env.repository.placeUnplaced(cell, 10)
+          third <- env.repository.placeUnplaced(cell, 10)
+          users <- ZIO.foreach(List(userId1, userId2, userId3))(env.repository.find)
+        yield assertTrue(first == 1, second == 1, third == 0, users.flatten.map(_.cellId) == List(Some(otherCell), Some(cell), Some(cell)))
+      },
+      test("place gives the cell to a user that has none, once, and not to a user that has one or to no user") {
+        for
+          _ <- createIn(env, userId1, Some(otherCell), email)
+          _ <- create(env, userId2, phone)
+          placed <- env.repository.place(userId2, cell)
+          again <- env.repository.place(userId2, otherCell)
+          held <- env.repository.place(userId1, cell)
+          nobody <- env.repository.place(userId3, cell)
+          kept <- env.repository.find(userId2)
+        yield assertTrue(placed, !again, !held, !nobody, kept.flatMap(_.cellId).contains(cell))
+      },
+      test(
+        "the events of a user are delivered in the order they were queued even when their ids are not ascending: a later one never has a lower id",
+      ) {
+        val lower = eventId(2)
+        for
+          _ <- create(env, userId1, email)
+          _ <- drainOutbox(env)
+          _ <- env.repository.replaceIdentifiers(
+            id = userId1,
+            set = Nil,
+            remove = Set(IdentifierKind.Email),
+            event = upsert(userId1, 2),
+            eventId = lower,
+          )
+          _ <- drainOutbox(env)
+          _ <- env.repository.enqueueRoleUpdate(userId1, TenantId("tenant-a"), Set(RoleId("role-a")), Set.empty)
+          _ <- env.repository.delete(userId1)
+          events <- ZIO.foreach(1 to 3)(_ =>
+            env.repository.claimDueEvents(10, Duration.fromSeconds(0)).tap(ZIO.foreachDiscard(_)(r => env.repository.deleteEvent(r.id))),
+          )
+          queued = events.flatten
+        yield assertTrue(
+          queued.nonEmpty,
+          queued.map(_.id.toString) == queued.map(_.id.toString).sorted,
+          queued.forall(_.id.toString > eventId(created(userId1)).toString),
+          queued.map(_.id).distinct.size == queued.size,
+        )
+      },
       test("countInCell counts none for a cell without users") {
         for
           _ <- createIn(env, userId1, Some(otherCell), email)
-          held <- env.repository.countInCell(cell)
+          held <- env.repository.countInCell(cell, withUnplaced = false)
         yield assertTrue(held == 0L)
       },
       test("countInCell counts the users of the cell, and not those of another cell or of no cell") {
@@ -253,10 +312,10 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           _ <- createIn(env, userId2, Some(cell), phone)
           _ <- createIn(env, userId3, Some(otherCell), otherPhone)
           _ <- create(env, UserId(UUID.fromString("00000000-0000-0000-0000-000000000004")), login)
-          held <- env.repository.countInCell(cell)
-          other <- env.repository.countInCell(otherCell)
+          held <- env.repository.countInCell(cell, withUnplaced = false)
+          other <- env.repository.countInCell(otherCell, withUnplaced = false)
           _ <- env.repository.delete(userId1)
-          afterDelete <- env.repository.countInCell(cell)
+          afterDelete <- env.repository.countInCell(cell, withUnplaced = false)
         yield assertTrue(held == 2L, other == 1L, afterDelete == 1L)
       },
       test("deleteEvent drops a dispatched event from the outbox") {

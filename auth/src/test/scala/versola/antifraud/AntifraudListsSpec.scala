@@ -25,7 +25,7 @@ object AntifraudListsSpec extends UnitSpecBase:
 
     override def digestEntries(now: Instant): Task[List[ListDigestEntry]] = ZIO.succeed(Nil)
 
-    override def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant): Task[Boolean] =
+    override def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant, seen: Long): Task[Boolean] =
       ZIO.succeed:
         if ver == version then false
         else
@@ -138,7 +138,7 @@ object AntifraudListsSpec extends UnitSpecBase:
         createdBy = "central",
         createdAt = Instant.EPOCH,
       )
-      _ <- repository.replaceAll(repository.entries :+ stored, repository.ver + 1, Instant.EPOCH, Instant.EPOCH)
+      _ <- repository.replaceAll(repository.entries :+ stored, repository.ver + 1, Instant.EPOCH, Instant.EPOCH, repository.ver)
       _ <- lists.refresh
     yield stored
 
@@ -418,7 +418,7 @@ object AntifraudListsSpec extends UnitSpecBase:
       for
         first <- add(repository, lists, AntifraudListType.deny, AntifraudValueType.cidr, "10.9.9.9/16")
         blocked <- decide(lists)(ctx(ip = Some("10.9.1.1")))
-        _ <- repository.replaceAll(Nil, repository.ver + 1, Instant.EPOCH, Instant.EPOCH)
+        _ <- repository.replaceAll(Nil, repository.ver + 1, Instant.EPOCH, Instant.EPOCH, repository.ver)
         _ <- lists.refresh
         after <- decide(lists)(ctx(ip = Some("10.9.1.1")))
       yield assertTrue(first.value == "10.9.0.0/16", blocked.action == DecisionAction.Block, after == Decision.allow)

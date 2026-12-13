@@ -776,7 +776,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         _ <- client.keepArrival(to, userId, moveId)
         _ <- client.completeDeparture(source, userId, moveId, "ZGlnZXN0", Instant.parse("2026-11-28T10:00:00Z"))
         _ <- client.cancelDeparture(source, userId, moveId)
-        _ <- client.discardArrival(to, userId, moveId)
+        _ <- client.discardArrival(cell = to, userId = userId, from = source, moveId = moveId)
         summary <- client.departuresSummary(source)
         fingerprints <- client.fingerprints(source)
         sent <- seen.get
@@ -819,8 +819,8 @@ object AuthClientSpec extends ZIOSpecDefault:
         )),
         // the cancel names the move too: the cell removes the departure of that move and no other
         withoutActor(5)._3.split("&").toSet == Set(s"userId=$userId", s"moveId=$moveId"),
-        // the discard names the move: the cell removes the arrival of that move and no other
-        withoutActor(6)._3.split("&").toSet == Set(s"userId=$userId", s"moveId=$moveId"),
+        // the discard names the move and the cell it came from: the cell removes the arrival of that move and no other, and refuses a discard that does not name its source
+        withoutActor(6)._3.split("&").toSet == Set(s"userId=$userId", s"moveId=$moveId", "from=kz-1"),
       )
     }.provide(TestClient.layer, ZLayer.succeed(TestCentralConfig.config), tokenServiceLayer, authClientLayer),
     test("the calls of a retirement send what the contract names: the batch is asked of the cell and delivered to the heir, the envelope untouched") {
@@ -882,7 +882,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         departed <- client.depart(CellId("kz-1"), userId, CellId("kz-2"), moveId).either
         arrived <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "ZW52").either
         cancelled <- client.cancelDeparture(CellId("kz-1"), userId, moveId).either
-        discarded <- client.discardArrival(CellId("kz-2"), userId, moveId).either
+        discarded <- client.discardArrival(cell = CellId("kz-2"), userId = userId, from = CellId("kz-1"), moveId = moveId).either
       yield assertTrue(
         departed == Left(AuthClient.CellRefused(409, Some("user_exists"))),
         arrived == Left(AuthClient.CellRefused(409, Some("user_exists"))),

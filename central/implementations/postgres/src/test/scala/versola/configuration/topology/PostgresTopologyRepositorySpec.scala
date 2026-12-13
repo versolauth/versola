@@ -18,7 +18,9 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
       for xa <- ZIO.service[TransactorZIO]
       yield TopologyRepositorySpec.Env(repository = PostgresTopologyRepository(xa), edges = PostgresEdgeRepository(xa))
 
-  override def beforeEach(env: TopologyRepositorySpec.Env) =
+  /** The rows the cases write: the specs of other repositories count the cells that are there, so none is left behind. A failure of the cleanup
+    * is a failure of the run, not something to ignore: it would leave rows that break the specs after this one. */
+  private val removeRows =
     ZIO
       .serviceWithZIO[TransactorZIO](_.connect:
         sql"DELETE FROM cell_handoff_keys WHERE cell_id LIKE 'topology-spec-%'".update.run()
@@ -28,7 +30,12 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
         sql"DELETE FROM partitions WHERE id LIKE 'topology-spec-%'".update.run())
       .unit
 
+  override def beforeEach(env: TopologyRepositorySpec.Env) = removeRows
+
   override def implementationCases(env: TopologyRepositorySpec.Env) =
+    cases(env).map(_ @@ TestAspect.after(removeRows.orDie))
+
+  private def cases(env: TopologyRepositorySpec.Env) =
     List(
       test("two instances that both found a cell due add one key between them: the one that waited for the lock asks again, and finds the other's") {
         for
@@ -106,9 +113,6 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
             (notification.getName, notification.getParameter)
           } ==
             List.fill(3)(("cell_change", "")),
-        )).ensuring(
-          // the last case of the file: the specs of other repositories count the cells that are there, so none is left behind
-          env.repository.deleteCell(cell.id).ignore,
-        )
+        ))
       } @@ TestAspect.withLiveClock,
     )

@@ -126,6 +126,19 @@ object ConversationRouter:
           _ => ZIO.none,
         )
 
+    /** The same question for a submission that names its user and is not yet placed: only a user who is leaving is refused. A user who has
+      * moved is no reason to refuse, the sign-in is handed to the cell they are in (`sentOn` asks the directory), and a cell that still
+      * holds the rows of a moved user refuses at the check that follows. */
+    private def refusedWhileLeaving(userId: UserId): Task[Option[ConversationResult.Render]] =
+      departures.refuse(userId).foldZIO(
+        {
+          case DepartureRefusal.Leaving => Observability.setError("user_leaving").as(Some(ConversationResult.ServiceUnavailable))
+          case _: DepartureRefusal.Moved => ZIO.none
+          case failure: Throwable => ZIO.fail(failure)
+        },
+        _ => ZIO.none,
+      )
+
     /** The result of a step that has identified a user, unless that user is leaving. */
     private def unlessLeaving(result: ConversationResult.Render): Task[ConversationResult.Render] =
       val identified = result match
@@ -183,8 +196,10 @@ object ConversationRouter:
         .flatMap:
           case None => ZIO.fail(Error.ConversationExpired)
           case Some(conversation) =>
+            // The form of an older tab, after a newer one took the single conversation cookie: its token is of another conversation. The
+            // person is shown the page of a conversation that is gone, as for any submission whose conversation is.
             if submission.csrf != conversation.csrfToken then
-              ZIO.fail(Error.BadRequest)
+              Observability.setError("csrf_mismatch") *> ZIO.fail(Error.ConversationExpired)
             else
               val updated = withUiLocale(conversation, uiLocale)
               dispatch(authId, updated, submission, ipAddress, handed = false)
@@ -568,6 +583,7 @@ object ConversationRouter:
               case RegistrationEntry.Registering(updated) => continue(updated)
               case RegistrationEntry.NotTaking(home) => notTaking(authId, conversation, credential, home, handed)
               case ConversationResult.WriteConflict => ZIO.succeed(ConversationResult.WriteConflict)
+              case ConversationResult.ServiceUnavailable => ZIO.succeed(ConversationResult.ServiceUnavailable)
           case _ =>
             conversationService.accessDenied(authId, conversation)
 
@@ -758,7 +774,7 @@ object ConversationRouter:
             case None => ZIO.none
             case Some(userId) =>
               // Before the credential is looked at: a passkey of a user who is leaving is not used (and its counter not written).
-              refusedDeparture(Some(userId)).flatMap:
+              refusedWhileLeaving(userId).flatMap:
                 case Some(refused) => ZIO.some(refused)
                 case None =>
                   sentOn(authId, conversation, handed, passkeyRequest = Some(request))(

@@ -202,7 +202,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(cell)
         yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell))
       },
@@ -210,7 +210,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(cell)
           (record, key) = env.repository.createCell.calls.head
           plain <- env.security.decryptAes256(key.privateKey, SecretKeySpec(TestCentralConfig.config.clientSecretsSecret, "AES"))
@@ -268,7 +268,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(cell)
           (_, key) = env.repository.createCell.calls.head
           drafts <- env.audit.drafts
@@ -292,7 +292,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val two = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(cell)
           _ <- env.service.createCell(two)
           keys = env.repository.createCell.calls.map(_._2)
@@ -308,7 +308,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored()
           refused <- env.service.createCell(cell.copy(weight = -1)).either
-          _ <- env.repository.createCell.succeedsWith(false)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Exists)
           exists <- env.service.createCell(cell).either
         yield assertTrue(invalid(refused), conflict(exists), env.repository.createCell.calls.size == 1)
       },
@@ -348,7 +348,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val plain = cell.copy(mtlsUrl = None, trustedCertificates = Nil, weight = 0)
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(plain)
         yield assertTrue(env.repository.createCell.calls.map(_._1) == List(plain))
       },
@@ -356,7 +356,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(false)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Exists)
           result <- env.service.createCell(cell).either
         yield assertTrue(conflict(result))
       },
@@ -365,7 +365,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val changed = cell.copy(state = CellState.Draining, weight = 0)
         for
           _ <- env.stored(cells = Vector(cell))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           _ <- env.service.updateCell(changed)
           moved <- env.service.updateCell(changed.copy(regionId = astana.id)).either
           unknown <- env.service.updateCell(changed.copy(id = CellId("kz-9"))).either
@@ -396,7 +396,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.retirements.create.calls.map(_.cellId) == List(closed.id),
           env.repository.retireCell.calls.isEmpty,
           // The state rule is first: a cell that is not closed is refused without the directory being asked.
-          env.users.countInCell.calls == List(closed.id),
+          env.users.countInCell.calls.map(_._1) == List(closed.id),
         )
       },
       test("a closed cell that the directory still places users in is refused with their number, and nothing is deleted") {
@@ -410,7 +410,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           conflict(result),
           result.left.exists(_.asInstanceOf[TopologyError].message.contains("3 user")),
-          env.users.countInCell.calls == List(closed.id),
+          env.users.countInCell.calls.map(_._1) == List(closed.id),
           env.repository.retireCell.calls.isEmpty,
         )
       },
@@ -704,7 +704,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val silent = cell.copy(id = CellId("kz-4"), regionId = astana.id)
         for
           _ <- env.stored(cells = Vector(draining, silent))
-          _ <- env.users.countInCell.returnsZIO(id => ZIO.succeed(if id == draining.id then 7L else 2L))
+          _ <- env.users.countInCell.returnsZIO((id, _) => ZIO.succeed(if id == draining.id then 7L else 2L))
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map(draining.id -> 3L))
           _ <-
             env.auth.departuresSummary.returnsZIO(id => if id == draining.id then ZIO.succeed(summary(5)) else ZIO.fail(new RuntimeException("down")))
@@ -832,7 +832,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val silent = cell.copy(id = CellId("kz-3"), publicKeys = List(otherCellKey))
         for
           _ <- env.stored(cells = Vector(cell, closed, silent))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           _ <- env.fingerprints.set(silent.id, None)
           _ <- env.service.updateCell(closed.copy(state = CellState.Open))
         yield assertTrue(env.repository.updateCell.calls == List(closed.copy(state = CellState.Open)))
@@ -844,7 +844,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val uz1 = cell.copy(id = CellId("uz-1"), regionId = other.id, publicKeys = List(otherCellKey))
         for
           _ <- env.stored(regions = Vector(almaty, astana, other), cells = Vector(closed, uz1))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           _ <- env.fingerprints.set(uz1.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
           _ <- env.service.updateCell(closed.copy(state = CellState.Open))
         yield assertTrue(env.repository.updateCell.calls.size == 1)
@@ -854,7 +854,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
         for
           _ <- env.stored(cells = Vector(cell, closed))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           _ <- env.fingerprints.set(cell.id, None)
           _ <- env.fingerprints.set(closed.id, None)
           stillOpen <- env.service.updateCell(cell.copy(weight = 5)).either
@@ -866,7 +866,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val kz2 = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
         for
           _ <- env.stored(cells = Vector(cell))
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.fingerprints.set(kz2.id, None)
           silent <- env.service.createCell(kz2).either
           _ <- env.fingerprints.set(kz2.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
@@ -880,7 +880,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val two = cell.copy(publicKeys = List(key1, key2))
         for
           _ <- env.stored()
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           _ <- env.service.createCell(cell)
           _ <- env.service.createCell(two)
         yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell, two))
@@ -914,7 +914,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored(cells = Vector(other))
           sameKey <- env.service.createCell(cell.copy(publicKeys = List(renamed(otherCellKey, "mine")))).either
           sameKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, "kz-2-key")))).either
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           own <- env.service.createCell(cell).either
         yield assertTrue(invalid(sameKey), invalid(sameKid), own.isRight, env.repository.createCell.calls.map(_._1) == List(cell))
       },
@@ -923,7 +923,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(registeredEdges = Vector(edge("edge-1", EdgeGroupKind.FirstParty, key = Some(edgeKey))))
           sameKey <- env.service.createCell(cell.copy(publicKeys = List(renamed(edgeKey, "mine")))).either
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           own <- env.service.createCell(cell).either
         yield assertTrue(invalid(sameKey), own.isRight)
       },
@@ -939,7 +939,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored()
           _ <- itsCell.stored()
           _ <- another.stored()
-          _ <- itsCell.repository.createCell.succeedsWith(true)
+          _ <- itsCell.repository.createCell.succeedsWith(CellCreation.Created)
           unnamed <- env.service.createCell(sharing).either
           named <- another.service.createCell(sharing).either
           renamedKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, TestCentralConfig.authKeyPair.keyId)))).either
@@ -958,7 +958,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val next = cell.copy(publicKeys = List(key2))
         for
           _ <- env.stored(cells = Vector(cell))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           _ <- env.service.updateCell(replaced)
           _ <- env.service.updateCell(next)
         yield assertTrue(env.repository.updateCell.calls == List(replaced, next))
@@ -1254,7 +1254,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored(cells = Vector(closed, open), retiring = Vector(under(closed, open)))
-          _ <- env.repository.updateCell.succeedsWith(true)
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.Updated)
           opened <- env.service.updateCell(closed.copy(state = CellState.Open)).either
           drained <- env.service.updateCell(closed.copy(state = CellState.Draining)).either
           _ <- env.service.updateCell(closed.copy(weight = 7))
@@ -1264,7 +1264,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), CellId("kz-3"), Instant.EPOCH)))
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           again <- env.service.createCell(cell).either
           fresh <- env.service.createCell(cell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
         yield assertTrue(conflict(again), fresh.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-7")))
@@ -1273,7 +1273,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), CellId("kz-3"), Instant.EPOCH)))
-          _ <- env.repository.createCell.succeedsWith(true)
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           heir <- env.service.createCell(cell.copy(id = CellId("kz-3"))).either
           freed <- env.service.createCell(cell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
         yield assertTrue(conflict(heir), freed.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-4")))

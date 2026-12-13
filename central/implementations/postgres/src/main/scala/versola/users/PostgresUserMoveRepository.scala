@@ -3,12 +3,24 @@ package versola.users
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.CellId
-import versola.central.users.{CellDepartures, FlipResult, FormerCell, MoveError, MovePhase, MoveReason, UserId, UserMove, UserMoveRepository}
+import versola.central.users.{
+  CellDepartures,
+  FlipResult,
+  FormerCell,
+  MoveError,
+  MovePhase,
+  MoveReason,
+  MoveStart,
+  UserId,
+  UserMove,
+  UserMoveRepository,
+}
 import versola.util.postgres.BasicCodecs
 import zio.{Duration, Task, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
+import scala.annotation.tailrec
 
 class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, BasicCodecs:
 
@@ -27,6 +39,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private case class CellCount(cell: CellId, total: Long) derives DbCodec
   private case class DepartureCount(users: Long, latest: Option[Instant], rows: Long) derives DbCodec
   private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
+  private case class Batch(found: Option[UserId], last: Option[UserId], size: Int) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
@@ -51,9 +64,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             rebalance_id = NULL
           WHERE user_moves.phase IN ('done', 'failed')""".update.run() > 0
 
-  override def start(move: UserMove): Task[Boolean] =
-    xa.connectMeasured("start-user-move"):
-      upsert(move)
+  /** The target's row, locked `FOR SHARE`: kept until this transaction ends, so that a retirement of the target (which locks the row `FOR UPDATE`, and
+    * so waits for this transaction, or has committed and is seen here) cannot be decided between this check and the move being recorded.
+    * Lock order: see [[versola.central.configuration.topology.TopologyRepository.createCell]]; only this one row of `cells` is locked. */
+  private def targetOf(to: CellId)(using DbCon): MoveStart =
+    if sql"SELECT id FROM cells WHERE id = $to FOR SHARE".query[String].run().isEmpty then MoveStart.TargetGone
+    else if sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to".query[Long].run().head > 0 then MoveStart.TargetRetiring
+    else MoveStart.Started
+
+  override def start(move: UserMove): Task[MoveStart] =
+    xa.transactMeasured("start-user-move"):
+      targetOf(move.toCell) match
+        case MoveStart.Started => if upsert(move) then MoveStart.Started else MoveStart.InProgress
+        case refused => refused
 
   override def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[UserMove]] =
     val leasedUntil = now.plus(lease)
@@ -69,46 +92,59 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             RETURNING user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at"""
         .returning[UserMove].run()
 
-  override def markDeparted(userId: UserId, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def markDeparted(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("mark-user-move-departed"):
       sql"""UPDATE user_moves SET departed_at = $now, updated_at = $now, not_before = $notBefore
-            WHERE user_id = $userId AND phase = 'leaving'""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'leaving'""".update.run() > 0
 
-  override def advance(userId: UserId, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("advance-user-move"):
       sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
-            WHERE user_id = $userId AND phase = ${from.code}""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}""".update.run() > 0
 
-  override def retry(userId: UserId, phase: MovePhase, attempts: Int, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def retry(
+      userId: UserId,
+      moveId: UUID,
+      phase: MovePhase,
+      attempts: Int,
+      error: String,
+      now: Instant,
+      notBefore: Instant,
+  ): Task[Boolean] =
     xa.connectMeasured("retry-user-move"):
       sql"""UPDATE user_moves SET attempts = $attempts, error = $error, updated_at = $now, not_before = $notBefore
-            WHERE user_id = $userId AND phase = ${phase.code}""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = ${phase.code}""".update.run() > 0
 
-  override def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def arrived(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("arrived-user-move"):
       sql"""UPDATE user_moves SET phase = 'arrived', digest = $digest, live_at = $liveAt, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
-            WHERE user_id = $userId AND phase = 'exported'""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'exported'""".update.run() > 0
 
-  override def redelivered(userId: UserId, digest: String, now: Instant): Task[Boolean] =
+  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean] =
     xa.connectMeasured("redelivered-user-move"):
       sql"""UPDATE user_moves SET digest = $digest, updated_at = $now
-            WHERE user_id = $userId AND phase = 'arrived'""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived'""".update.run() > 0
 
-  override def beginAbandon(userId: UserId, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("begin-abandon-user-move"):
       // the phase is named twice on purpose: what the caller saw, and the phases a move may still be given up from; a flipped
       // move is never rolled back whatever the caller believed
       sql"""UPDATE user_moves SET phase = 'abandoning', error = $error, updated_at = $now, not_before = $notBefore
-            WHERE user_id = $userId AND phase = ${from.code} AND phase IN ('leaving', 'exported', 'arrived')""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code} AND phase IN ('leaving', 'exported', 'arrived')""".update.run() > 0
 
-  override def abandoned(userId: UserId, now: Instant): Task[Boolean] =
+  override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     xa.connectMeasured("abandoned-user-move"):
       sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now
-            WHERE user_id = $userId AND phase = 'abandoning'""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'""".update.run() > 0
 
-  override def flip(userId: UserId, now: Instant, notBefore: Instant): Task[FlipResult] =
+  override def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean] =
+    xa.connectMeasured("release-user-move"):
+      sql"""UPDATE user_moves SET not_before = $now
+            WHERE user_id = $userId AND move_id = $moveId AND phase NOT IN ('done', 'failed') AND not_before = $leasedUntil""".update.run() > 0
+
+  override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
     xa.transactMeasured("flip-user-move"):
-      val ends = sql"SELECT from_cell, to_cell FROM user_moves WHERE user_id = $userId AND phase = 'arrived' FOR UPDATE"
+      val ends = sql"SELECT from_cell, to_cell FROM user_moves WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived' FOR UPDATE"
         .query[Ends].run().headOption
       ends match
         case None => FlipResult.NotArrived
@@ -117,7 +153,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           if named == 0 then FlipResult.NotInSource
           else
             sql"""UPDATE user_moves SET phase = 'flipped', updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
-                  WHERE user_id = $userId""".update.run()
+                  WHERE user_id = $userId AND move_id = $moveId""".update.run()
             // the user's audit history stays in the cell they left: the same transaction names that cell
             sql"INSERT INTO user_former_cells (user_id, cell_id, left_at) VALUES ($userId, $from, $now)".update.run()
             FlipResult.Flipped
@@ -228,22 +264,41 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     val active = sql"""SELECT COUNT(*) FROM user_moves
                        WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')"""
       .query[Long].run().head
-    if !wanted || active >= cap then None
+    if !wanted || active >= cap || targetOf(to) != MoveStart.Started then None
     else
-      def candidate(startAt: Option[UserId]): Option[UserId] =
-        startAt match
-          case None =>
-            sql"""SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
-                  WHERE d.cell_id = $from
-                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore))
-                  ORDER BY d.user_id LIMIT 1""".query[UserId].run().headOption
-          case Some(point) =>
-            sql"""SELECT d.user_id FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
-                  -- the row comparison is what the (cell_id, user_id) index is searched by, from the point on and in its own order
-                  WHERE d.cell_id = $from AND (d.cell_id, d.user_id) >= ($from, $point)
-                    AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore))
-                  ORDER BY d.user_id LIMIT 1""".query[UserId].run().headOption
-      candidate(point).orElse(point.flatMap(_ => candidate(None))).flatMap: userId =>
+      // A bounded batch of the cell's directory rows from `start` on, in the order of the id, each joined to its move by the primary key, so that the cost
+      // does not depend on how many moves the table has ever held (a join of the whole directory of the cell against it read all of them). The first of the
+      // batch that may be moved is the candidate; when none is, the next batch begins after the batch's last row.
+      @tailrec def candidate(start: UserId, inclusive: Boolean, rounds: Int): Option[UserId] =
+        if rounds == 0 then None
+        else
+          val batch = sql"""WITH nxt AS MATERIALIZED (
+                              SELECT user_id FROM user_directory
+                              WHERE cell_id = $from AND user_id >= $start AND ($inclusive OR user_id > $start)
+                              ORDER BY user_id LIMIT ${UserMoveRepository.CandidateBatch}
+                            )
+                            SELECT (SELECT n.user_id FROM nxt n LEFT JOIN user_moves m ON m.user_id = n.user_id
+                                    WHERE m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore)
+                                    ORDER BY n.user_id LIMIT 1),
+                                   (SELECT user_id FROM nxt ORDER BY user_id DESC LIMIT 1),
+                                   (SELECT COUNT(*) FROM nxt)""".query[Batch].run().head
+          batch.found match
+            case Some(found) => Some(found)
+            // the batch was the end of the cell's ids
+            case None if batch.size < UserMoveRepository.CandidateBatch => None
+            case None =>
+              batch.last match
+                case Some(last) => candidate(start = last, inclusive = false, rounds = rounds - 1)
+                case None => None
+      val first = UserId(UUID(0L, 0L))
+      val chosen = point match
+        case Some(from) => candidate(
+            start = from,
+            inclusive = true,
+            rounds = UserMoveRepository.CandidateRounds,
+          ).orElse(candidate(start = first, inclusive = true, rounds = UserMoveRepository.CandidateRounds))
+        case None => candidate(start = first, inclusive = true, rounds = UserMoveRepository.CandidateRounds)
+      chosen.flatMap: userId =>
         val move = UserMove(
           userId = userId,
           fromCell = from,

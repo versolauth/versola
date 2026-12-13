@@ -1521,7 +1521,9 @@ object BootstrapService:
         case None =>
           secureRandom.nextUUIDv7.flatMap: version =>
             userRepo.create(
-              user = UserDirectoryRecord(adminUserId, cellId = None),
+              // The cell the configured `auth` names itself, when it names one: the administrator is created in that `auth`, and the other cells of
+              // an installation that registers more can then learn where to hand a sign-in to. With none the user is of no cell, as before.
+              user = UserDirectoryRecord(adminUserId, cellId = this.config.auth.cellId),
               identifiers = phone.map(key.phone).toList :+ key.login(login),
               event = OutboxEvent.UpsertUser(userId = adminUserId, version = version, email = None, phone = phone, login = Some(login)),
               eventId = version,

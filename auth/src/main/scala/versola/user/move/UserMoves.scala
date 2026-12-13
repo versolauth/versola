@@ -51,8 +51,9 @@ trait UserMoves:
   /** The arrival of the move is kept: central flipped the directory. Refused when this cell has no arrival of that move. */
   def keep(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit]
 
-  /** Removes what an abandoned move left here, when the arrival of that move is still pending; nothing otherwise. */
-  def forgetArrival(userId: UserId, moveId: UUID): IO[Throwable, Unit]
+  /** Removes what an abandoned move left here, when the arrival of that move is still pending, and records the move as abandoned
+    * (`from` is the cell it came from) so that its envelope is not taken after this. */
+  def forgetArrival(userId: UserId, moveId: UUID, from: String): IO[Throwable | MoveError, Unit]
 
 /** Why a step of a move is refused; a closed set, `code` is the recorded error and what central reads. */
 enum MoveError(val code: String):
@@ -229,21 +230,36 @@ object UserMoves:
         shape <- read.fold(ZIO.succeed(MoveKnowledge(clients = Map.empty, tenants = Set.empty)))(knowledge)
         result <- moves.complete(userId, moveId, digest, liveAt, shape, MaxDocumentBytes)
         _ <- result match
-          case Completed.Moved(toCell, _, _, changed, leftOut) =>
-            audited(
-              AuthAuditKinds.UserMovedOut,
-              userId,
-              AuthAuditDetails.UserMovedOut(
-                cell = toCell,
-                changedAfterExport = changed,
-                leftOut = leftOut.map((kind, count) => kind.code -> count),
-              ),
-            ) *>
-              AuthMetrics.movedOutChanged.when(changed) *>
-              ZIO.foreachDiscard(leftOut)((kind, count) => AuthMetrics.rowsLeftOut(kind.code, count))
-          case Completed.AlreadyMoved(_) => ZIO.unit
+          // Whether this call did it or an earlier one that was cut short before the event was recorded, the event is owed until it is.
+          case _: Completed.Moved | _: Completed.AlreadyMoved => recordMovedOut(userId, moveId)
           case Completed.NotLeaving => refuse(MoveError.NotLeaving)
       yield ()
+
+    /** The event of a completion is recorded once: it is written with the completion (`movedOutOwed`) and cleared after it is recorded, so a
+      * completion repeated after a failure in between records it, and one that is repeated after it was recorded does not. A failure
+      * between the recording and the clearing records it twice, never none: the log's queue is memory, and this cannot be made exact. */
+    private def recordMovedOut(userId: UserId, moveId: UUID): IO[Throwable, Unit] =
+      moves.movedOutOwed(userId, moveId).flatMap:
+        case None => ZIO.unit
+        case Some(owed) =>
+          audited(
+            AuthAuditKinds.UserMovedOut,
+            userId,
+            AuthAuditDetails.UserMovedOut(cell = owed.cell, changedAfterExport = owed.changed, leftOut = owed.leftOut),
+          ) *>
+            moves.movedOutRecorded(userId, moveId) *>
+            AuthMetrics.movedOutChanged.when(owed.changed) *>
+            ZIO.foreachDiscard(owed.leftOut)((code, count) => AuthMetrics.rowsLeftOut(code, count))
+
+    /** The same for the event an arrival owes: `user.moved_in` for the rows written, `user.arrival_discarded` for the rows removed. */
+    private def recordArrival(userId: UserId, moveId: UUID): IO[Throwable, Unit] =
+      moves.arrivalOwed(userId, moveId).flatMap:
+        case None => ZIO.unit
+        case Some(owed) =>
+          val (kind, cell) = owed.event match
+            case UserMoveRepository.ArrivalEvent.MovedIn => (AuthAuditKinds.UserMovedIn, owed.from)
+            case UserMoveRepository.ArrivalEvent.Discarded => (AuthAuditKinds.UserArrivalDiscarded, owed.from)
+          audited(kind, userId, AuthAuditDetails.UserMoved(cell = cell)) *> moves.arrivalRecorded(userId, moveId)
 
     override def cancel(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit] =
       for
@@ -309,8 +325,8 @@ object UserMoves:
         now <- Clock.instant
         written <- moves.write(document, sealer, now)
         _ <- written match
-          case Written.Inserted => audited(AuthAuditKinds.UserMovedIn, userId, AuthAuditDetails.UserMoved(cell = sealer))
-          case Written.Replaced => ZIO.unit
+          // A repeat after a failure between the write and the event records the event the first did not.
+          case Written.Inserted | Written.Replaced => recordArrival(userId, moveId)
           case Written.Taken => refuse(MoveError.UserExists)
           case Written.Discarded => refuse(MoveError.ArrivalDiscarded)
       yield ()
@@ -321,8 +337,9 @@ object UserMoves:
           case true => ZIO.unit
           case false => refuse(MoveError.NoArrival)
 
-    override def forgetArrival(userId: UserId, moveId: UUID): IO[Throwable, Unit] =
+    override def forgetArrival(userId: UserId, moveId: UUID, from: String): IO[Throwable | MoveError, Unit] =
+      // `from` is stored as it comes, so it is held to what `begin` and `arrive` hold a cell id to.
       Observability.setUserId(userId.toString) *>
-        Clock.instant.flatMap(moves.discard(userId, moveId, _)).flatMap:
-          case Some(from) => audited(AuthAuditKinds.UserArrivalDiscarded, userId, AuthAuditDetails.UserMoved(cell = from))
-          case None => ZIO.unit
+        ZIO.fromEither(RoutingKey.CellId.parse(from)).orElse(refuse(MoveError.InvalidCell)) *>
+        Clock.instant.flatMap(at => moves.discard(userId = userId, moveId = moveId, from = from, at = at)) *>
+        recordArrival(userId, moveId)

@@ -1,5 +1,6 @@
 package versola.central.users
 
+import versola.central.CentralConfig
 import versola.central.configuration.clients.{ClientId, OAuthClientService}
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
@@ -192,11 +193,32 @@ object UserService:
   private[users] def rendezvousScore(weight: Int, u: Double): Double = -weight.toDouble / math.log(u)
 
   val live: ZLayer[
-    UserRepository & AuthClient & OAuthClientService & SecureRandom & DirectoryKey & TopologyRepository & UserMoveRepository,
+    UserRepository & AuthClient & OAuthClientService & SecureRandom & DirectoryKey & TopologyRepository & UserMoveRepository & CentralConfig,
     Nothing,
     UserService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _))
+    ZLayer.fromFunction(
+      (
+          users: UserRepository,
+          auth: AuthClient,
+          clients: OAuthClientService,
+          random: SecureRandom,
+          key: DirectoryKey,
+          topology: TopologyRepository,
+          moves: UserMoveRepository,
+          config: CentralConfig,
+      ) =>
+        Impl(
+          userRepository = users,
+          authClient = auth,
+          oAuthClientService = clients,
+          secureRandom = random,
+          directoryKey = key,
+          topology = topology,
+          moves = moves,
+          configuredCell = config.auth.cellId,
+        ),
+    )
 
   class Impl(
       userRepository: UserRepository,
@@ -206,7 +228,16 @@ object UserService:
       directoryKey: DirectoryKey,
       topology: TopologyRepository,
       moves: UserMoveRepository,
+      configuredCell: Option[CellId],
   ) extends UserService:
+    /** The user with the cell [[UserPlacement]] says it is in: the one place a user of no cell is turned into a user of the configured `auth`'s cell,
+      * for every answer below that names a cell. */
+    private def placed(record: UserDirectoryRecord): Task[UserDirectoryRecord] =
+      if record.cellId.isDefined || configuredCell.isEmpty then ZIO.succeed(record)
+      else topology.getCells.map(cells => UserPlacement.placed(record = record, configured = configuredCell, registered = cells))
+
+    private def placedOpt(record: Option[UserDirectoryRecord]): Task[Option[UserDirectoryRecord]] = ZIO.foreach(record)(placed)
+
     /** Fails with [[UserMoving]] when the user has a move that is not finished. */
     private def idle(id: UserId): IO[UserMoving | Throwable, Unit] =
       moves.unfinished(id).flatMap(moving => ZIO.fail(UserMoving).when(moving)).unit
@@ -225,16 +256,16 @@ object UserService:
         case AuthClient.UserLeavingCell => call.catchSome { case AuthClient.UserLeavingCell => ZIO.fail(UserMoving) }
 
     override def findById(id: UserId): Task[Option[UserSearchRecord]] =
-      userRepository.find(id).flatMap(enrich)
+      userRepository.find(id).flatMap(placedOpt).flatMap(enrich)
 
     override def findByEmail(email: Email): Task[Option[UserSearchRecord]] =
-      userRepository.findByIdentifier(directoryKey.email(email)).flatMap(enrich)
+      userRepository.findByIdentifier(directoryKey.email(email)).flatMap(placedOpt).flatMap(enrich)
 
     override def findByPhone(phone: Phone): Task[Option[UserSearchRecord]] =
-      userRepository.findByIdentifier(directoryKey.phone(phone)).flatMap(enrich)
+      userRepository.findByIdentifier(directoryKey.phone(phone)).flatMap(placedOpt).flatMap(enrich)
 
     override def findByLogin(login: Login): Task[Option[UserSearchRecord]] =
-      userRepository.findByIdentifier(directoryKey.login(login)).flatMap(enrich)
+      userRepository.findByIdentifier(directoryKey.login(login)).flatMap(placedOpt).flatMap(enrich)
 
     /** The directory says that the user exists; what its identifiers are is read from `auth`, which holds them, with
       * the changes central has queued for `auth` and not delivered yet applied on top: a user is read back as it was
@@ -363,7 +394,10 @@ object UserService:
         cells <- topology.getCells
         roll <- Random.nextDouble
         _ <- userRepository.create(
-          user = UserDirectoryRecord(id, cellId = CellPlacement.pick(cells, roll)),
+          user = UserDirectoryRecord(
+            id,
+            cellId = UserPlacement.cellOf(stored = CellPlacement.pick(cells, roll), configured = configuredCell, registered = cells),
+          ),
           identifiers = identifiers(request.email, request.phone, request.login),
           event = OutboxEvent.UpsertUser(userId = id, version = version, email = request.email, phone = request.phone, login = request.login),
           eventId = version,
@@ -383,7 +417,8 @@ object UserService:
           identifiers = claimed,
           candidate = UserDirectoryRecord(id, cellId = request.cell),
         )
-      yield RegisteredUserResponse(userId = owner.id, cell = owner.cellId)
+        home <- placed(owner)
+      yield RegisteredUserResponse(userId = home.id, cell = home.cellId)
 
     /** A registration is made only in a cell that takes users. A caller that is a registered cell and does not (not open, or weight 0)
       * is refused for an address nobody holds, and told which cell takes it; an address that is held answers its owner as before.
@@ -406,23 +441,23 @@ object UserService:
             case _ => ZIO.unit
 
     override def lookup(request: LookupUserRequest): Task[Option[RegisteredUserResponse]] =
-      ZIO.foreach(identifiers(request.email, request.phone, request.login))(userRepository.findByIdentifier).map: owners =>
+      ZIO.foreach(identifiers(request.email, request.phone, request.login))(userRepository.findByIdentifier).flatMap: owners =>
         owners.flatten.distinctBy(_.id) match
-          case owner :: Nil => Some(RegisteredUserResponse(userId = owner.id, cell = owner.cellId))
-          case _ => None
+          case owner :: Nil => placed(owner).map(home => Some(RegisteredUserResponse(userId = home.id, cell = home.cellId)))
+          case _ => ZIO.none
 
     override def homeCell(request: HomeCellRequest): Task[Option[CellId]] =
       def ofAddress(identifier: DirectoryIdentifier): Task[Option[CellId]] =
-        userRepository.findByIdentifier(identifier).flatMap:
+        userRepository.findByIdentifier(identifier).flatMap(placedOpt).flatMap:
           case Some(owner) => ZIO.succeed(owner.cellId)
           case None => topology.getCells.map(cells => UserService.observableCell(cells, identifier.mac))
       (request.login, request.userId, request.email, request.phone) match
         case (Some(login), None, None, None) =>
           val identifier = directoryKey.login(login)
-          userRepository.findByIdentifier(identifier).flatMap:
+          userRepository.findByIdentifier(identifier).flatMap(placedOpt).flatMap:
             case Some(owner) => ZIO.succeed(owner.cellId)
             case None => topology.getCells.map(cells => UserService.decoyCell(cells.map(_.id), identifier.mac))
-        case (None, Some(userId), None, None) => userRepository.find(userId).map(_.flatMap(_.cellId))
+        case (None, Some(userId), None, None) => userRepository.find(userId).flatMap(placedOpt).map(_.flatMap(_.cellId))
         case (None, None, Some(email), None) => ofAddress(directoryKey.email(email))
         case (None, None, None, Some(phone)) => ofAddress(directoryKey.phone(phone))
         case _ => ZIO.none

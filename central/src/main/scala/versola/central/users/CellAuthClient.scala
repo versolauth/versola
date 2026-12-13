@@ -115,8 +115,8 @@ final class CellAuthClient(
   override def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
     registered(cell).flatMap(_.cancelDeparture(cell, userId, moveId))
 
-  override def discardArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
-    registered(cell).flatMap(_.discardArrival(cell, userId, moveId))
+  override def discardArrival(cell: CellId, userId: UserId, from: CellId, moveId: UUID): Task[Unit] =
+    registered(cell).flatMap(_.discardArrival(cell = cell, userId = userId, from = from, moveId = moveId))
 
   override def departuresSummary(cell: CellId): Task[AuthClient.DeparturesSummary] =
     registered(cell).flatMap(_.departuresSummary(cell))

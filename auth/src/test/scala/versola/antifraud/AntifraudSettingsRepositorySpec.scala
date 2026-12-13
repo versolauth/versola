@@ -19,6 +19,10 @@ trait AntifraudSettingsRepositorySpec extends DatabaseSpecBase[AntifraudSettings
 
   def testCases(env: Env): List[Spec[Env & Scope, Any]] =
     val repository = env.repository
+
+    /** What the sync does: replaces the copy it has just looked at. */
+    def replace(tuning: Option[Tuning], version: Long, at: Instant) =
+      repository.find.flatMap(found => repository.replace(tuning, version, at, Some(found.fold(0L)(_.version))))
     List(
       test("the table is empty before the first change, with version 0") {
         for
@@ -29,35 +33,69 @@ trait AntifraudSettingsRepositorySpec extends DatabaseSpecBase[AntifraudSettings
       test("replace(Some) writes the tuning at central's version and moves the reload signal") {
         for
           v0 <- repository.version
-          _ <- repository.replace(Some(tuned), 7, at)
+          _ <- replace(Some(tuned), 7, at)
           stored <- repository.find
           v1 <- repository.version
         yield assertTrue(stored.contains(StoredTuning(tuned, 7)), v1 == v0 + 1)
       },
       test("replace(Some) replaces the row as a whole and takes the new version, whichever way it moved") {
         for
-          _ <- repository.replace(Some(tuned), 7, at)
-          _ <- repository.replace(Some(Tuning.off), 3, at.plusSeconds(60))
+          _ <- replace(Some(tuned), 7, at)
+          _ <- replace(Some(Tuning.off), 3, at.plusSeconds(60))
           lower <- repository.find
-          _ <- repository.replace(Some(tuned), 9, at.plusSeconds(120))
+          _ <- replace(Some(tuned), 9, at.plusSeconds(120))
           higher <- repository.find
           v <- repository.version
         yield assertTrue(lower.contains(StoredTuning(Tuning.off, 3)), higher.contains(StoredTuning(tuned, 9)), v == 3L)
       },
       test("replace(None) removes the row, which is everything off, and moves the reload signal") {
         for
-          _ <- repository.replace(Some(tuned), 7, at)
+          _ <- replace(Some(tuned), 7, at)
           before <- repository.version
-          _ <- repository.replace(None, 0, at.plusSeconds(1))
+          _ <- replace(None, 0, at.plusSeconds(1))
           row <- repository.find
           after <- repository.version
         yield assertTrue(row.isEmpty, after == before + 1)
       },
       test("replace(None) with no row there is no failure") {
         for
-          _ <- repository.replace(None, 0, at)
+          _ <- replace(None, 0, at)
           row <- repository.find
         yield assertTrue(row.isEmpty)
+      },
+      test(
+        "a replacement decided on an older copy than the one now stored writes nothing: an instance that read an older state does not overwrite a newer copy",
+      ) {
+        for
+          _ <- replace(Some(tuned), 5, at)
+          // instance A looked at the copy at version 5 and read central at 6; instance B looked at the same copy and read central at 5 earlier
+          wroteNewer <- repository.replace(Some(Tuning.off), 6, at.plusSeconds(1), Some(5L))
+          wroteStale <- repository.replace(Some(tuned), 5, at.plusSeconds(2), Some(5L))
+          stored <- repository.find
+          signal <- repository.version
+        yield assertTrue(wroteNewer, !wroteStale, stored.contains(StoredTuning(Tuning.off, 6)), signal == 2L)
+      },
+      test("a replacement that took no copy to be there (seen 0) does not remove or overwrite a copy another instance wrote meanwhile") {
+        for
+          _ <- replace(Some(tuned), 5, at)
+          removed <- repository.replace(None, 0, at.plusSeconds(1), Some(0L))
+          overwritten <- repository.replace(Some(Tuning.off), 1, at.plusSeconds(2), Some(0L))
+          stored <- repository.find
+        yield assertTrue(!removed, !overwritten, stored.contains(StoredTuning(tuned, 5)))
+      },
+      test("a copy that is ahead of central (central restored from a backup) is replaced by the version central has now") {
+        for
+          _ <- replace(Some(tuned), 9, at)
+          wrote <- repository.replace(Some(Tuning.off), 4, at.plusSeconds(1), Some(9L))
+          stored <- repository.find
+        yield assertTrue(wrote, stored.contains(StoredTuning(Tuning.off, 4)))
+      },
+      test("a copy that could not be read (seen None) is replaced whatever is stored") {
+        for
+          _ <- replace(Some(tuned), 9, at)
+          wrote <- repository.replace(Some(Tuning.off), 2, at.plusSeconds(1), None)
+          stored <- repository.find
+        yield assertTrue(wrote, stored.contains(StoredTuning(Tuning.off, 2)))
       },
       test("a value that is not a Tuning fails the read the way the codec reports it, and the row is left as it is") {
         for

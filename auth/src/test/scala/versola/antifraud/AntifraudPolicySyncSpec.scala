@@ -42,7 +42,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
       settings.find.succeedsWith(settingsVersion.map(StoredTuning(tuning, _))) *>
         lists.copied.succeedsWith(AntifraudListRepository.Copy(listsVersion, fullAt)) *>
         lists.digestEntries.succeedsWith(Nil) *>
-        settings.replace.succeedsWith(()) *>
+        settings.replace.succeedsWith(true) *>
         lists.replaceAll.succeedsWith(true) *>
         lists.applyChanges.succeedsWith(true)
 
@@ -100,7 +100,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
     for
       written <- Ref.make(false)
       _ <- env.settings.find.succeedsWith(Some(StoredTuning(tuning, 4)))
-      _ <- env.settings.replace.succeedsWith(())
+      _ <- env.settings.replace.succeedsWith(true)
       _ <- env.lists.copied.returnsZIO(_ =>
         written.get.map(done =>
           AntifraudListRepository.Copy(
@@ -110,7 +110,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         ),
       )
       _ <- env.lists.digestEntries.returnsZIO(_ => written.get.map(done => if done then after else before))
-      _ <- env.lists.replaceAll.returnsZIO((_, _, _, _) => written.set(true).as(true))
+      _ <- env.lists.replaceAll.returnsZIO((_, _, _, _, _) => written.set(true).as(true))
       _ <- env.lists.applyChanges.returnsZIO((_, _, _, _) => written.set(true).as(true))
     yield ()
 
@@ -131,7 +131,8 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         _ <- TestClock.setTime(Instant.parse("2026-11-20T10:00:00Z"))
         _ <- env.sync.sync
       yield assertTrue(
-        env.settings.replace.calls == List((Some(tuning), 5L, Instant.parse("2026-11-20T10:00:00Z"))),
+        // `seen` is the version of the copy the sync looked at, so that a write decided on an older copy is refused by the repository
+        env.settings.replace.calls == List((Some(tuning), 5L, Instant.parse("2026-11-20T10:00:00Z"), Some(4L))),
         env.lists.replaceAll.calls.isEmpty,
         env.source.lists.calls.isEmpty,
       )
@@ -154,7 +155,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         _ <- env.settings.find.succeedsWith(Some(StoredTuning(overridden, 4)))
         _ <- env.sync.sync
       yield assertTrue(
-        replaced == List((Some(overridden), 4L, Instant.parse("2026-11-20T10:00:00Z"))),
+        replaced == List((Some(overridden), 4L, Instant.parse("2026-11-20T10:00:00Z"), Some(4L))),
         env.settings.replace.calls.size == 1,
         env.lists.replaceAll.calls.isEmpty,
       )
@@ -294,7 +295,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
       yield assertTrue(
         // Asked without a version, so that central answers the whole list and not a delta.
         env.source.lists.calls == List((None, None)),
-        env.lists.replaceAll.calls == List((List(entry), 7L, now, now.minusSeconds(AntifraudPolicySync.FullCopyInterval.toSeconds))),
+        env.lists.replaceAll.calls == List((List(entry), 7L, now, now.minusSeconds(AntifraudPolicySync.FullCopyInterval.toSeconds), 7L)),
       )
     },
     test("takes the whole list when the versions differ and the whole copy is due, not the delta") {
@@ -391,7 +392,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         _ <- env.settings.replace.failsWith(RuntimeException("db down"))
         failed <- env.sync.sync.exit
         listsWhileDown = env.lists.replaceAll.calls
-        _ <- env.settings.replace.succeedsWith(())
+        _ <- env.settings.replace.succeedsWith(true)
         _ <- env.sync.sync
       yield assertTrue(
         failed.isSuccess,
@@ -540,7 +541,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
       for
         _ <- env.lists.copied.succeedsWith(AntifraudListRepository.Copy(7L, Some(Instant.EPOCH)))
         _ <- env.lists.digestEntries.succeedsWith(Nil)
-        _ <- env.settings.replace.succeedsWith(())
+        _ <- env.settings.replace.succeedsWith(true)
         _ <- env.settings.find.failsWith(RuntimeException("invalid extra field blokAt"))
         _ <- env.source.state.succeedsWith(PolicyState(settingsVersion = 5, settings = Some(tuning), listsVersion = 7, listsDigest = emptyDigest))
         _ <- env.sync.sync
@@ -562,7 +563,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         _ <- env.source.state.succeedsWith(PolicyState(settingsVersion = 5, settings = Some(tuning), listsVersion = 8, listsDigest = emptyDigest))
         _ <- env.source.lists.succeedsWith(PolicyLists(version = 8, full = true, entries = List(entry), removed = Nil, digest = emptyDigest))
         failed <- env.sync.sync.exit
-        _ <- env.settings.replace.succeedsWith(())
+        _ <- env.settings.replace.succeedsWith(true)
         _ <- env.sync.sync
       yield assertTrue(
         failed.isSuccess,

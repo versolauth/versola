@@ -33,6 +33,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
   private val kz1 = CellId("kz-1")
   private val kz2 = CellId("kz-2")
   private val t0 = Instant.parse("2027-01-01T00:00:00Z")
+  private val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
 
   private def cell(id: CellId) =
     CellRecord(
@@ -49,11 +50,33 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
   private def event(id: UserId) =
     OutboxEvent.UpsertUser(userId = id, version = UUID.randomUUID(), email = Some(Email("moved@example.com")), phone = None, login = None)
 
+  /** A move is started only to a cell that is registered. */
+  private def registerCells(xa: TransactorZIO) =
+    xa.connect:
+      sql"INSERT INTO partitions (id) VALUES ('outbox-spec-kz') ON CONFLICT DO NOTHING".update.run()
+      sql"INSERT INTO regions (id, partition_id) VALUES ('outbox-spec-region', 'outbox-spec-kz') ON CONFLICT DO NOTHING".update.run()
+      List(kz1, kz2).foreach: cell =>
+        sql"""INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
+              VALUES (${cell: String}, 'outbox-spec-region', 'http://auth.internal:9003', NULL, ARRAY[]::text[], 'closed', 0, '[]'::jsonb)
+              ON CONFLICT DO NOTHING""".update.run()
+    .unit
+
+  /** The other specs count the cells that are there, so none is left behind. */
+  private val removeCells =
+    ZIO.serviceWithZIO[TransactorZIO]: xa =>
+      xa.connect:
+        sql"DELETE FROM cells WHERE region_id = 'outbox-spec-region'".update.run()
+        sql"DELETE FROM regions WHERE id = 'outbox-spec-region'".update.run()
+        sql"DELETE FROM partitions WHERE id = 'outbox-spec-kz'".update.run()
+        // a cleanup that fails is a failure of the run: cells left behind break the specs that count them
+      .orDie
+
   def spec = suite("a move and the outbox")(
     test("an event queued for a user that is moving waits, and is delivered to the new cell after the flip, never to the old one") {
       for
         xa <- ZIO.service[TransactorZIO]
         _ <- xa.connect(sql"TRUNCATE TABLE user_moves, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run())
+        _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
         moves = PostgresUserMoveRepository(xa)
@@ -89,20 +112,20 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
             reason = MoveReason.Admin,
             notBefore = t0,
             departedAt = None,
-            moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1"),
+            moveId = moveId,
             digest = None,
             liveAt = None,
           ),
         )
         _ <- processor.flush()
         whileLeaving = (source.upsertUser.calls.map(_._1), target.upsertUser.calls.map(_._1))
-        _ <- moves.advance(moving, MovePhase.Leaving, MovePhase.Exported, t0, t0)
-        _ <- moves.advance(moving, MovePhase.Exported, MovePhase.Arrived, t0, t0)
-        _ <- moves.flip(moving, t0, t0)
+        _ <- moves.advance(userId = moving, moveId = moveId, from = MovePhase.Leaving, to = MovePhase.Exported, now = t0, notBefore = t0)
+        _ <- moves.advance(userId = moving, moveId = moveId, from = MovePhase.Exported, to = MovePhase.Arrived, now = t0, notBefore = t0)
+        _ <- moves.flip(userId = moving, moveId = moveId, now = t0, notBefore = t0)
         _ <- processor.flush()
         whileFlipped = (source.upsertUser.calls.map(_._1), target.upsertUser.calls.map(_._1))
         pendingWhileFlipped <- users.pendingEvents(moving)
-        _ <- moves.advance(moving, MovePhase.Flipped, MovePhase.Done, t0, t0)
+        _ <- moves.advance(userId = moving, moveId = moveId, from = MovePhase.Flipped, to = MovePhase.Done, now = t0, notBefore = t0)
         _ <- processor.flush()
         pendingAfter <- users.pendingEvents(moving)
       yield assertTrue(
@@ -120,6 +143,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
       for
         xa <- ZIO.service[TransactorZIO]
         _ <- xa.connect(sql"TRUNCATE TABLE user_moves, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run())
+        _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
         moves = PostgresUserMoveRepository(xa)
@@ -151,16 +175,16 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
             reason = MoveReason.Admin,
             notBefore = t0,
             departedAt = None,
-            moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1"),
+            moveId = moveId,
             digest = None,
             liveAt = None,
           ),
         )
         _ <- processor.flush()
         whileMoving = source.upsertUser.calls.size
-        _ <- moves.beginAbandon(moving, MovePhase.Leaving, "depart_failed", t0, t0)
-        _ <- moves.abandoned(moving, t0)
+        _ <- moves.beginAbandon(userId = moving, moveId = moveId, from = MovePhase.Leaving, error = "depart_failed", now = t0, notBefore = t0)
+        _ <- moves.abandoned(userId = moving, moveId = moveId, now = t0)
         _ <- processor.flush()
       yield assertTrue(whileMoving == 0, source.upsertUser.calls.map(_._1) == List(moving), target.upsertUser.calls.isEmpty)
     },
-  ) @@ TestAspect.sequential
+  ) @@ TestAspect.sequential @@ TestAspect.after(removeCells)

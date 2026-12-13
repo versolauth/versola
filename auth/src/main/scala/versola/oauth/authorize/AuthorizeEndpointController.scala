@@ -162,8 +162,11 @@ object AuthorizeEndpointController extends Controller:
     *     conversation to return to), [[CellHandoff.Refused.Elsewhere]] (a routing that changed while the seal was in flight) and
     *     [[CellHandoff.Refused.AnotherBrowser]] (the cookie of the first cell was lost on the way). The page says nothing that is not already
     *     the person's: a sign-in has to be started again, and, where the client is known, the way back to the client;
-    *   - a bare `400` for what only a request that was not made by a cell produces: malformed, forged, for another use, not a cell, a seal
-    *     of the wrong kind for the method. A page for those would be rendered for any garbage sent here.
+    *     [[CellHandoff.Refused.Malformed]] (no handoff cookie, or one the browser cut or a proxy changed) and [[CellHandoff.Refused.Forged]]
+    *     (a seal that does not verify) get it too: a person who reaches this route with one is looking at a blank `400` otherwise, and the page
+    *     is made of nothing the request carries but the verified conversation cookie, so garbage sent here learns nothing from it;
+    *   - a bare `400` for what only a request that was not made by a cell produces: for another use, not a cell, a seal
+    *     of the wrong kind for the method.
     *
     * [[CellHandoff.Refused.Elsewhere]] is also decided from the routing key in front of the seal, which anyone can write: a request with
     * a key of another cell and nothing else gets the same page, one that is made only of what the browser's own conversation cookie says. */
@@ -171,7 +174,8 @@ object AuthorizeEndpointController extends Controller:
     AuthMetrics.authorizeError("handoff_refused") *> AuthMetrics.handoffRefused(refused.code) *>
       Observability.setError("handoff_refused", Some(refused.reason)) *>
       (refused match
-        case CellHandoff.Refused.Expired | CellHandoff.Refused.Replayed | CellHandoff.Refused.Elsewhere | CellHandoff.Refused.AnotherBrowser =>
+        case CellHandoff.Refused.Expired | CellHandoff.Refused.Replayed | CellHandoff.Refused.Elsewhere | CellHandoff.Refused.AnotherBrowser |
+            CellHandoff.Refused.Malformed | CellHandoff.Refused.Forged =>
           expiredPage(request, known)
         case _ => ZIO.succeed(Response.badRequest))
 

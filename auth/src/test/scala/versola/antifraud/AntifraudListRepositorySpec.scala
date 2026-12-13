@@ -27,7 +27,7 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
 
     /** A whole copy taken at `when`; at the version of the copy it writes nothing unless the last whole copy is before `notBefore`. */
     def replace(entries: List[PolicyListEntry], version: Long, when: Instant = at, notBefore: Instant = at) =
-      repository.replaceAll(entries, version, when, notBefore)
+      repository.version.flatMap(seen => repository.replaceAll(entries, version, when, notBefore, seen))
     List(
       test("the copy is at version 0 and has nothing before the first replacement") {
         for
@@ -74,6 +74,29 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
           active <- repository.loadActive(at)
           version <- repository.version
         yield assertTrue(first, !again, active.map(_.id) == List(kept.id), version == 2L)
+      },
+      test(
+        "a whole copy decided on an older copy than the one now stored writes nothing: an instance that read an older state does not overwrite a newer copy",
+      ) {
+        val newer = entry(value = "newer")
+        val older = entry(value = "older")
+        for
+          _ <- replace(List(older), 5)
+          // two instances looked at the copy at version 5; one read central at 6, the other, earlier, at 5 with a whole copy due
+          first <- repository.replaceAll(List(newer), 6, at, at, 5L)
+          stale <- repository.replaceAll(List(older), 5, at.plusSeconds(1), at.plusSeconds(1), 5L)
+          active <- repository.loadActive(at)
+          version <- repository.version
+        yield assertTrue(first, !stale, active.map(_.id) == List(newer.id), version == 6L)
+      },
+      test("a copy that is ahead of central (central restored from a backup) is replaced by the whole copy at the version central has now") {
+        val restored = entry(value = "restored")
+        for
+          _ <- replace(List(entry(value = "lost")), 9)
+          wrote <- repository.replaceAll(List(restored), 4, at.plusSeconds(1), at.plusSeconds(1), 9L)
+          active <- repository.loadActive(at)
+          version <- repository.version
+        yield assertTrue(wrote, active.map(_.id) == List(restored.id), version == 4L)
       },
       test("a new version replaces the entries: the ones central no longer has are removed, a changed one is updated") {
         val staying = entry(value = "staying")

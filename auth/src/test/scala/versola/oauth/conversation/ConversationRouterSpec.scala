@@ -678,6 +678,17 @@ object ConversationRouterSpec extends UnitSpecBase:
           asked <- departures.asked
         yield assertTrue(result == ConversationResult.BadRequest, asked == List(s"user:$testUserId"))
     },
+    test("a form of another conversation, the older tab's after a newer one took the cookie, is the expired conversation: nothing is dispatched") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      for
+        _ <- env.otpConversationService.find.succeedsWith(Some(emailOtpRecord))
+        exit <- env.router.submit(authId, EmailSubmission(email, ProofInput.NoScript, "the-older-tabs-csrf"), None, None).exit
+      yield assertTrue(
+        exit == Exit.fail(Error.ConversationExpired),
+        env.userRepository.findByCredential.calls.isEmpty,
+        env.conversationRepository.overwrite.calls.isEmpty,
+      )
+    },
     test("an address that is a leaving user's is the step's service unavailable: the sign-in is not handed on and no code is sent") {
       RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Leaving), None).flatMap: departures =>
         val env = Env(TestEnvConfig.cellCoreConfig, departures)
@@ -797,6 +808,36 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.webAuthnService.userFromResponse.succeedsWith(Some(testUserId))
           (result, _) <- env.router.submit(authId, assertion, None, None)
         yield assertTrue(result == ConversationResult.ServiceUnavailable, env.otpConversationService.finishPasskeyAssertion.calls.isEmpty)
+    },
+    test(
+      "a passkey of a user who has moved, placed in the cell they left, is handed to the cell they are in: no assertion finished, nothing written",
+    ) {
+      RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Moved("kz-2")), None).flatMap: departures =>
+        val env = Env(TestEnvConfig.cellCoreConfig, departures)
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(passkeyRecord))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(Some(testUserId))
+          _ <- env.userRepository.find.succeedsWith(None)
+          _ <- env.directory.homeOfUser.succeedsWith(Some(otherCell))
+          (result, _) <- env.router.submit(authId, assertion, None, None)
+        yield assertTrue(
+          result == ConversationResult.Elsewhere(otherCell, Some(pendingRequest)),
+          env.directory.homeOfUser.calls == List(testUserId),
+          env.otpConversationService.finishPasskeyAssertion.calls.isEmpty,
+        )
+    },
+    test("a passkey of a leaving user, placed in a cell, is refused as service unavailable and central is not asked") {
+      RecordingDepartures.make(Map(testUserId -> DepartureRefusal.Leaving), None).flatMap: departures =>
+        val env = Env(TestEnvConfig.cellCoreConfig, departures)
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(passkeyRecord))
+          _ <- env.webAuthnService.userFromResponse.succeedsWith(Some(testUserId))
+          (result, _) <- env.router.submit(authId, assertion, None, None)
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          env.directory.homeOfUser.calls.isEmpty,
+          env.otpConversationService.finishPasskeyAssertion.calls.isEmpty,
+        )
     },
     test("a departure read that fails is the step's service unavailable too: nothing is served on a guess") {
       val unreadable = new UserDepartures:
@@ -1753,12 +1794,12 @@ object ConversationRouterSpec extends UnitSpecBase:
           finishTimes == 0,
         )
       },
-      test("submit with wrong csrf token fails with BadRequest") {
+      test("submit with wrong csrf token fails with ConversationExpired") {
         val env = Env()
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(otpRecord))
           result <- env.router.submit(authId, OtpSubmission(otpCode, "wrong-csrf"), None, None).exit
-        yield assertTrue(result == Exit.fail(Error.BadRequest))
+        yield assertTrue(result == Exit.fail(Error.ConversationExpired))
       },
     ),
     suite("registration")(
@@ -2118,7 +2159,7 @@ object ConversationRouterSpec extends UnitSpecBase:
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(Alt.onCode.copy(step = Alt.asking(Alt.sentCode))))
           exit <- env.router.submit(Alt.authId, PasskeyAssertionSubmission("{}", "wrong-csrf"), None, None).exit
-        yield assertTrue(exit == Exit.fail(Error.BadRequest), env.otpConversationService.checkPasskeyOnCode.calls.isEmpty)
+        yield assertTrue(exit == Exit.fail(Error.ConversationExpired), env.otpConversationService.checkPasskeyOnCode.calls.isEmpty)
       },
       test("from any other step is still the plain passkey path, and never the one of the code page") {
         val env = Env()
@@ -2486,7 +2527,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.find.succeedsWith(Some(record))
           exit <- env.router.submit(authId, ConsentAllowSubmission(Set(ScopeToken.OpenId), "wrong"), None, None).exit
           allowTimes = env.otpConversationService.allowConsent.times
-        yield assertTrue(exit == Exit.fail(Error.BadRequest), allowTimes == 0)
+        yield assertTrue(exit == Exit.fail(Error.ConversationExpired), allowTimes == 0)
       },
       test("re-renders consent step with invalid grant flag when the submitted scope is rejected") {
         val env = Env()

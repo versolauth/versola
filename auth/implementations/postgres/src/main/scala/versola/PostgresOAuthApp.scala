@@ -110,7 +110,6 @@ import versola.util.revocation.{PostgresRevocationNotifications, RevocationCache
 import zio.*
 import zio.config.magnolia.{DeriveConfig, deriveConfig}
 import zio.http.*
-import zio.http.Server.RequestStreaming
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 import java.security.PrivateKey
@@ -221,7 +220,10 @@ object PostgresOAuthApp extends VersolaApp("auth"):
     ZIO.serviceWith[CoreConfig](config => Set(versola.util.http.OutboundGuard.peerOf(config.central.url)))
 
   override def routes: Routes[Dependencies & Tracing & EnvName, Throwable] =
-    ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes)
+    ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes) @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax)
+
+  // Bodies arrive as a stream, and `RequestBodyLimits.middleware` bounds every route but the arrival of a moved user.
+  override def serverConfig: Server.Config = RequestBodyLimits.config(super.serverConfig)
 
   private def mainRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     List(

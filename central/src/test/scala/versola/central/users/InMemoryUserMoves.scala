@@ -54,9 +54,9 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   override def unfinished(userId: UserId): Task[Boolean] = state.get.map(_.moves.get(userId).exists(_.phase.unfinished))
 
-  override def start(move: UserMove): Task[Boolean] =
+  override def start(move: UserMove): Task[MoveStart] =
     write: s =>
-      if s.moves.get(move.userId).exists(_.phase.unfinished) then (false, s) else (true, put(s, move))
+      if s.moves.get(move.userId).exists(_.phase.unfinished) then (MoveStart.InProgress, s) else (MoveStart.Started, put(s, move))
 
   override def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[UserMove]] =
     faults.get.flatMap(f => ZIO.fail(Crashed).when(f.dead)) *>
@@ -65,23 +65,31 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
           .sortBy(m => (m.notBefore, m.startedAt, m.userId.toString)).take(limit).map(_.copy(notBefore = now.plus(lease)))
         (due, due.foldLeft(s)(put))
 
-  private def change(userId: UserId, phase: MovePhase)(update: UserMove => UserMove): Task[Boolean] =
+  private def change(userId: UserId, moveId: UUID, phase: MovePhase)(update: UserMove => UserMove): Task[Boolean] =
     write: s =>
-      s.moves.get(userId).filter(_.phase == phase) match
+      s.moves.get(userId).filter(m => m.phase == phase && m.moveId == moveId) match
         case Some(m) => (true, put(s, update(m)))
         case None => (false, s)
 
-  override def markDeparted(userId: UserId, now: Instant, notBefore: Instant): Task[Boolean] =
-    change(userId, MovePhase.Leaving)(_.copy(departedAt = Some(now), updatedAt = now, notBefore = notBefore))
+  override def markDeparted(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Leaving)(_.copy(departedAt = Some(now), updatedAt = now, notBefore = notBefore))
 
-  override def advance(userId: UserId, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
-    change(userId, from)(_.copy(phase = to, updatedAt = now, attempts = 0, error = None, notBefore = notBefore))
+  override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
+    change(userId, moveId, from)(_.copy(phase = to, updatedAt = now, attempts = 0, error = None, notBefore = notBefore))
 
-  override def retry(userId: UserId, phase: MovePhase, attempts: Int, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
-    change(userId, phase)(_.copy(attempts = attempts, error = Some(error), updatedAt = now, notBefore = notBefore))
+  override def retry(
+      userId: UserId,
+      moveId: UUID,
+      phase: MovePhase,
+      attempts: Int,
+      error: String,
+      now: Instant,
+      notBefore: Instant,
+  ): Task[Boolean] =
+    change(userId, moveId, phase)(_.copy(attempts = attempts, error = Some(error), updatedAt = now, notBefore = notBefore))
 
-  override def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
-    change(userId, MovePhase.Exported)(
+  override def arrived(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Exported)(
       _.copy(
         phase = MovePhase.Arrived,
         digest = Some(digest),
@@ -93,20 +101,26 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
       ),
     )
 
-  override def redelivered(userId: UserId, digest: String, now: Instant): Task[Boolean] =
-    change(userId, MovePhase.Arrived)(_.copy(digest = Some(digest), updatedAt = now))
+  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Arrived)(_.copy(digest = Some(digest), updatedAt = now))
 
-  override def beginAbandon(userId: UserId, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
     if from == MovePhase.Leaving || from == MovePhase.Exported || from == MovePhase.Arrived then
-      change(userId, from)(_.copy(phase = MovePhase.Abandoning, error = Some(error), updatedAt = now, notBefore = notBefore))
+      change(userId, moveId, from)(_.copy(phase = MovePhase.Abandoning, error = Some(error), updatedAt = now, notBefore = notBefore))
     else ZIO.succeed(false)
 
-  override def abandoned(userId: UserId, now: Instant): Task[Boolean] =
-    change(userId, MovePhase.Abandoning)(_.copy(phase = MovePhase.Failed, updatedAt = now))
+  override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Abandoning)(_.copy(phase = MovePhase.Failed, updatedAt = now))
 
-  override def flip(userId: UserId, now: Instant, notBefore: Instant): Task[FlipResult] =
+  override def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean] =
     write: s =>
-      s.moves.get(userId).filter(_.phase == MovePhase.Arrived) match
+      s.moves.get(userId).filter(m => m.moveId == moveId && m.phase.unfinished && m.notBefore == leasedUntil) match
+        case Some(m) => (true, put(s, m.copy(notBefore = now)))
+        case None => (false, s)
+
+  override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
+    write: s =>
+      s.moves.get(userId).filter(m => m.phase == MovePhase.Arrived && m.moveId == moveId) match
         case None => (FlipResult.NotArrived, s)
         case Some(m) if !s.directory.get(userId).flatten.contains(m.fromCell) => (FlipResult.NotInSource, s)
         case Some(m) =>

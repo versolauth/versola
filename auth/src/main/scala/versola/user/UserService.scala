@@ -6,6 +6,7 @@ import versola.audit.AuthAuditKinds
 import versola.oauth.client.model.TenantId
 import versola.role.model.RoleId
 import versola.user.model.UserRecord
+import versola.user.move.DepartureRefusal
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.Observability
 import versola.util.{CoreConfig, Email, Phone, RoutingKey}
@@ -24,7 +25,7 @@ trait UserService:
       credential: Either[Email, Phone],
       tenantId: TenantId,
       roleIds: Set[RoleId],
-  ): Task[UserRecord]
+  ): IO[Throwable | DepartureRefusal, UserRecord]
 
 object UserService:
   /** The credential is held by a user of another cell, which this cell cannot create or sign in. */
@@ -43,7 +44,7 @@ object UserService:
         credential: Either[Email, Phone],
         tenantId: TenantId,
         roleIds: Set[RoleId],
-    ): Task[UserRecord] =
+    ): IO[Throwable | DepartureRefusal, UserRecord] =
       for
         claim <- directory.claim(credential)
         // The credential belongs to a user another cell holds: creating one here would be a second account under the

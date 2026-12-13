@@ -16,9 +16,12 @@ trait UserMoveRepository:
   /** Whether the user has a move that is neither `done` nor `failed` (one that is `abandoning` is not over). */
   def unfinished(userId: UserId): Task[Boolean]
 
-  /** Stores `move`, in place of a finished or abandoned move of the same user. `false`, and nothing stored, when a move of the
-    * user is unfinished. One row per user. */
-  def start(move: UserMove): Task[Boolean]
+  /** Stores `move`, in place of a finished or abandoned move of the same user. One row per user. In one transaction that first takes the
+    * target's row in `cells` `FOR SHARE` (so that a retirement of the target, which locks it `FOR UPDATE`, is either seen here or waits for this
+    * to commit and then sees the move) and reads the target's retirement under that lock: [[MoveStart.TargetGone]] when the target is not
+    * registered, [[MoveStart.TargetRetiring]] when it has a retirement, and nothing stored; [[MoveStart.InProgress]], and nothing stored, when a
+    * move of the user is unfinished. */
+  def start(move: UserMove): Task[MoveStart]
 
   /** The moves the processor is to work on, the longest overdue first (by `notBefore`, then `startedAt`): unfinished, with `notBefore`
     * not after `now`. Each is leased for
@@ -26,41 +29,52 @@ trait UserMoveRepository:
     * The rows are returned with the lease applied. */
   def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[UserMove]]
 
-  /** The source cell acknowledged the departure: the settle time runs until `notBefore`. `false` when the move is no longer at
-    * `Leaving`. */
-  def markDeparted(userId: UserId, now: Instant, notBefore: Instant): Task[Boolean]
+  /** Every write below is guarded by the phase the caller saw and by the id of the move it is working on (`moveId`): an instance that
+    * holds a move that has since been finished and replaced by a later move of the same user writes nothing onto the later one.
+    *
+    * The `notBefore` a write gives is the lease of the instance that goes on with the move in the same pass (`now + lease`, which
+    * [[release]] ends if the pass stops there), the backoff of a failed step, or `now` for a write after which the move waits for no one.
+    *
+    * The source cell acknowledged the departure: the settle time runs until `notBefore`. `false` when the move is no longer at
+    * `Leaving`, or is not the move `moveId`. */
+  def markDeparted(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** Moves the move from `from` to `to` (not into `Flipped`, `Arrived` or `Abandoning`: those are [[flip]], [[arrived]] and
     * [[beginAbandon]]), with attempts and error cleared. `false` when the move is not at `from` any more: another instance got there
     * first, and nothing was changed. */
-  def advance(userId: UserId, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean]
+  def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** A step of the move at `phase` failed: `attempts` are counted, `error` is its closed code, and nothing works on the move
     * before `notBefore`. `false` when the move is not at `phase` any more. */
-  def retry(userId: UserId, phase: MovePhase, attempts: Int, error: String, now: Instant, notBefore: Instant): Task[Boolean]
+  def retry(userId: UserId, moveId: UUID, phase: MovePhase, attempts: Int, error: String, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** The delivery of the rows to the target succeeded: the move goes from `Exported` to `Arrived`, with the digest of what was
     * delivered, attempts and error cleared. `false` when the move is not at `Exported` any more. */
-  def arrived(userId: UserId, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean]
+  def arrived(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** The rows were delivered to the target again, because the source had changed them: the digest of what the target holds now.
     * `false` when the move is not at `Arrived` any more. */
-  def redelivered(userId: UserId, digest: String, now: Instant): Task[Boolean]
+  def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean]
 
   /** Gives up the move: from `from`, one of `Leaving`, `Exported` and `Arrived` and never `Flipped`, `Done` or `Abandoning`, to
     * `Abandoning` with `error`, due at `notBefore`. Guarded by the phase the caller saw, and by it alone: of two instances that
     * reach for the same move (one to abandon it, the other to flip it) exactly one update succeeds, and only the instance whose did
     * undoes what the move did. `false` when the move is not at `from` any more: nothing was changed. */
-  def beginAbandon(userId: UserId, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean]
+  def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** The clean-up of an abandoned move is done: `Abandoning` to `Failed`, the error as it was set. `false` when the move is not
     * `Abandoning`. */
-  def abandoned(userId: UserId, now: Instant): Task[Boolean]
+  def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean]
+
+  /** Ends the lease an instance kept through a pass: `notBefore` becomes `now`, so that the move is due at once. Only when the move is still the
+    * move `moveId`, unfinished, and `notBefore` is still `leasedUntil`, the value this instance wrote: a move another instance took over after
+    * the lease ran out, or one that went into a backoff, is not changed. `false` when it was not changed. */
+  def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean]
 
   /** The flip, in one transaction: the directory row of the user is given to `move.toCell` only if it still names `move.fromCell`,
     * and the move goes from `Arrived` to `Flipped` with it, and the cell the user left is recorded as left at `now` (see
-    * [[formerCells]]). Either all of it changes or none of it does. */
-  def flip(userId: UserId, now: Instant, notBefore: Instant): Task[FlipResult]
+    * [[formerCells]]). Either all of it changes or none of it does. Of the move `moveId` only: [[FlipResult.NotArrived]] for another. */
+  def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult]
 
   /** The cells `userId` left at or after `since`, newest departure first, at most `limit` rows (one per departure: a user that left the
     * same cell twice has two). What a move leaves in the source cell is the user's audit history, which stays there. */
@@ -100,7 +114,12 @@ trait UserMoveRepository:
     * are unfinished at a time, and nothing is started once the rebalance has started what it was asked for or is no longer running.
     * The user is the first one the directory places in `from`, in the order of the id, from `point` on, and from the start of the
     * cell's ids when there is none from there on; one that has no move, a `done` one, or one that failed at or before `retryBefore`.
-    * The count of the rebalance is raised in the same transaction as the move is recorded. */
+    * The count of the rebalance is raised in the same transaction as the move is recorded. The target is read as for [[start]]: a target that is gone
+    * or has a retirement starts nothing.
+    *
+    * The candidates are read from `point` on in batches of [[UserMoveRepository.CandidateBatch]] directory rows, at most [[UserMoveRepository.CandidateRounds]]
+    * batches in a call, so that the cost of a call does not grow with the history of moves; when a call finds nobody that way it starts nothing, and the
+    * next call, with another point, looks elsewhere. */
   def startRebalanceMove(
       rebalanceId: UUID,
       from: CellId,
@@ -118,6 +137,19 @@ trait UserMoveRepository:
     * `failed` with error [[MoveError.ClaimReleased]]. `false`, and nothing changed, otherwise (a young claim, a user that went
     * elsewhere, one with an event in the outbox, a move that is not `abandoning`). */
   def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean]
+
+/** What [[UserMoveRepository.start]] did. */
+enum MoveStart:
+  case Started
+
+  /** A move of the user is unfinished. */
+  case InProgress
+
+  /** The target is not registered (any more). */
+  case TargetGone
+
+  /** The target has a retirement: its answers are being copied to an heir and it is then deleted. */
+  case TargetRetiring
 
 /** What [[UserMoveRepository.flip]] did. */
 enum FlipResult:
@@ -137,5 +169,12 @@ case class FormerCell(cell: CellId, leftAt: Instant)
 case class CellDepartures(users: Long, lastLeftAt: Instant, more: Boolean)
 
 object UserMoveRepository:
+  /** The directory rows of a cell a candidate is looked for among at a time. */
+  val CandidateBatch = 200
+
+  /** The most batches one call of [[UserMoveRepository.startDrain]] or [[UserMoveRepository.startRebalanceMove]] reads, from its point and from the
+    * start of the cell's ids each, so that a cell whose users were all moved or are all in flight costs a bounded read. */
+  val CandidateRounds = 50
+
   /** The most departures of one cell a read looks at: past it the number of users is "at least". */
   val DepartureCap = 10000

@@ -25,13 +25,39 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
         rebalances = PostgresCellRebalanceRepository(xa),
         fixtures = new UserMoveRepositorySpec.Fixtures:
           override def claimWrittenAt(user: UserId, at: Instant): Task[Unit] =
-            xa.connect(sql"UPDATE user_directory SET created_at = $at WHERE user_id = $user".update.run()).unit,
+            xa.connect(sql"UPDATE user_directory SET created_at = $at WHERE user_id = $user".update.run()).unit
+
+          override def registerCells(cells: CellId*): Task[Unit] =
+            xa.connect:
+              sql"INSERT INTO partitions (id) VALUES ('move-spec-kz') ON CONFLICT DO NOTHING".update.run()
+              sql"INSERT INTO regions (id, partition_id) VALUES ('move-spec-region', 'move-spec-kz') ON CONFLICT DO NOTHING".update.run()
+              cells.foreach: cell =>
+                sql"""INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
+                      VALUES (${cell: String}, 'move-spec-region', 'http://auth.internal:9003', NULL, ARRAY[]::text[], 'closed', 0, '[]'::jsonb)
+                      ON CONFLICT DO NOTHING""".update.run()
+            .unit
+
+          override def removeCells(cells: CellId*): Task[Unit] =
+            xa.connect:
+              // what names the cells goes first: a row that does, left behind, would keep the cells (and every other suite counts the cells)
+              sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run()
+              sql"DELETE FROM cell_retirements WHERE cell_id IN (SELECT id FROM cells WHERE region_id = 'move-spec-region')".update.run()
+              sql"DELETE FROM cells WHERE region_id = 'move-spec-region'".update.run()
+              sql"DELETE FROM regions WHERE id = 'move-spec-region'".update.run()
+              sql"DELETE FROM partitions WHERE id = 'move-spec-kz'".update.run()
+            .unit
+
+          override def retiring(cell: CellId): Task[Unit] =
+            xa.connect:
+              sql"""INSERT INTO cell_retirements (id, cell_id, heir, state, cursor, copied, total, attempts, failure, not_before, started_at, updated_at)
+                    VALUES (gen_random_uuid(), ${cell: String}, 'move-spec-heir', 'running', NULL, 0, NULL, 0, NULL, now(), now(), now())""".update.run()
+            .unit,
       )
 
   override def beforeEach(env: UserMoveRepositorySpec.Env) =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
       xa.connect(
-        sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
+        sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, cell_retirements, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
       )
     }.unit
 
@@ -39,6 +65,7 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
     List(
       test("the record of the cell the user left is written in the transaction of the flip: when it cannot be written, the flip does not happen") {
         val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+        val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000e1")
         for
           xa <- ZIO.service[TransactorZIO]
           _ <- env.users.create(
@@ -49,10 +76,10 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           )
           _ <- xa.connect:
             sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
-                  VALUES ($user, 'kz-1', 'kz-2', 'arrived', now(), now(), 0, NULL, 'admin', now(), gen_random_uuid())""".update.run()
+                  VALUES ($user, 'kz-1', 'kz-2', 'arrived', now(), now(), 0, NULL, 'admin', now(), $moveId)""".update.run()
           // a table that refuses every row, as one that is full or locked would
           _ <- xa.connect(sql"ALTER TABLE user_former_cells ADD CONSTRAINT refuse_every_row CHECK (false)".update.run())
-          flip <- env.moves.flip(user, Instant.now(), Instant.now()).either
+          flip <- env.moves.flip(userId = user, moveId = moveId, now = Instant.now(), notBefore = Instant.now()).either
           _ <- xa.connect(sql"ALTER TABLE user_former_cells DROP CONSTRAINT refuse_every_row".update.run())
           directory <- env.users.find(user)
           found <- env.moves.find(user)

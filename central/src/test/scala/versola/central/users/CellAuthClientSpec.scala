@@ -482,14 +482,14 @@ object CellAuthClientSpec extends UnitSpecBase:
         _ <- env.client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, exported.envelope)
         _ <- env.client.keepArrival(CellId("kz-2"), userId, moveId)
         _ <- env.client.completeDeparture(CellId("kz-1"), userId, moveId, exported.digest, exported.liveAt)
-        _ <- env.client.discardArrival(CellId("kz-2"), userId, moveId)
+        _ <- env.client.discardArrival(cell = CellId("kz-2"), userId = userId, from = CellId("kz-1"), moveId = moveId)
       yield assertTrue(
         env.ofCells(kz1).depart.calls == List((CellId("kz-1"), userId, CellId("kz-2"), moveId)),
         env.ofCells(kz1).exportDeparture.calls == List((CellId("kz-1"), userId, None)),
         env.ofCells(kz2).arrive.calls == List((CellId("kz-2"), userId, CellId("kz-1"), moveId, "e")),
         env.ofCells(kz2).keepArrival.calls == List((CellId("kz-2"), userId, moveId)),
         env.ofCells(kz1).completeDeparture.calls == List((CellId("kz-1"), userId, moveId, "d", Instant.EPOCH)),
-        env.ofCells(kz2).discardArrival.calls == List((CellId("kz-2"), userId, moveId)),
+        env.ofCells(kz2).discardArrival.calls == List((CellId("kz-2"), userId, CellId("kz-1"), moveId)),
         env.ofCells(kz2).depart.calls.isEmpty,
         env.ofCells(kz1).arrive.calls.isEmpty,
         env.ofCells(kz1).keepArrival.calls.isEmpty,

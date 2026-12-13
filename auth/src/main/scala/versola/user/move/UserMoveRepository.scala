@@ -40,11 +40,32 @@ trait UserMoveRepository:
   /** Removes what an abandoned move left, when the arrival of that move is `pending`: every row of the user, as a deletion
     * deletes them, with none of its side effects, and the revocations of the user; the arrival becomes `discarded` (at `at`), and
     * stays so that the envelope of the move is not taken again. The cell that sealed the arrival's envelope when it did
-    * something; nothing is done for any other arrival or none. */
-  def discard(userId: UserId, moveId: UUID, at: Instant): Task[Option[String]]
+    * something.
+    *
+    * When this cell has no arrival of that user at all (the envelope of the move was sealed and is still valid, but has not been
+    * written, and may be), a `discarded` arrival of the move is recorded, naming `from` as its source, so that the envelope of the move,
+    * which is valid for a few minutes, is not taken after central has abandoned the move (a copy of the user nobody knows of would
+    * be left here): [[write]] refuses it ([[UserMoveRepository.Written.Discarded]]). Nothing was removed then, and `None` is answered.
+    * Nothing is done for an arrival of another move, or for a user that is here with none: the user is theirs. The row of an arrival
+    * whose user is not here is removed by [[removeStaleArrivals]]. */
+  def discard(userId: UserId, moveId: UUID, from: String, at: Instant): Task[Option[String]]
 
-  /** Removes the arrivals (`kept` and `discarded` ones among them) that are older than `olderThan` and whose user is not here; how
-    * many. */
+  /** The audit event the arrival of this move owes ([[UserMoveRepository.OwedArrival]]), set in the transaction that wrote or discarded the
+    * rows, until [[arrivalRecorded]]. */
+  def arrivalOwed(userId: UserId, moveId: UUID): Task[Option[UserMoveRepository.OwedArrival]]
+
+  /** The event [[arrivalOwed]] answered is recorded: nothing is owed any more. */
+  def arrivalRecorded(userId: UserId, moveId: UUID): Task[Unit]
+
+  /** The audit event `user.moved_out` the completion of this departure owes, set in the transaction of the completion, until [[movedOutRecorded]]. */
+  def movedOutOwed(userId: UserId, moveId: UUID): Task[Option[UserMoveRepository.MovedOut]]
+
+  /** The event [[movedOutOwed]] answered is recorded: nothing is owed any more. */
+  def movedOutRecorded(userId: UserId, moveId: UUID): Task[Unit]
+
+  /** Removes the arrivals that are older than `olderThan` (a `pending` one only when its user is not here: it is a move in
+    * progress while it is); how many. A `kept` or `discarded` one has nothing left to guard past the life of an envelope (10 minutes,
+    * `CellEnvelope.Purpose.lifetimeOf`), which `olderThan` is far beyond, so it goes whether its user is here or not. */
   def removeStaleArrivals(olderThan: Instant): Task[Int]
 
   /** One transaction: the departure becomes `moved`, a `departed_refresh_tokens` row is written for every refresh token and a
@@ -62,6 +83,21 @@ trait UserMoveRepository:
   ): Task[UserMoveRepository.Completed]
 
 object UserMoveRepository:
+  /** What the completion of a departure says of itself in the event `user.moved_out`: where the user went, whether what was written after
+    * the export did not travel, and how many rows of each kind (`MoveShape.LeftOut.code`) were left out. */
+  case class MovedOut(cell: String, changed: Boolean, leftOut: Map[String, Int])
+
+  /** The event an arrival owes: its rows were written (`user.moved_in`) or removed (`user.arrival_discarded`). */
+  enum ArrivalEvent(val value: String):
+    case MovedIn extends ArrivalEvent("moved_in")
+    case Discarded extends ArrivalEvent("discarded")
+
+  object ArrivalEvent:
+    def parse(value: String): Option[ArrivalEvent] = values.find(_.value == value)
+
+  /** The event an arrival owes, and the cell it came from, which the event names. */
+  case class OwedArrival(event: ArrivalEvent, from: String)
+
   enum Written:
     /** Nothing of the user was here: the rows are in, and the arrival is `pending`. */
     case Inserted

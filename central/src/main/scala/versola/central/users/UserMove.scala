@@ -107,8 +107,16 @@ object MoveError:
   /** The source cell answered `409 departure_exists`: another move of the user is leaving it. */
   val DepartureExists = "departure_exists"
 
-  /** The target cell refused the envelope (`400`, `413`): the cell says it is not what the move named, or too large. */
+  /** The target cell refused the envelope (`400`): the cell says it is not what the move named. */
   val ArriveRejected = "arrive_rejected"
+
+  /** The target cell refused the envelope as too large (`413`): the user's data is larger than a cell accepts, which is a document of 1 MiB in a
+    * request of 3 MiB (limits of `auth`, not settings). Repeating does not change it; revoking some of the user's sessions and refresh tokens, which
+    * are most of what a large document is made of, and moving the user again does. */
+  val ArriveTooLarge = "arrive_too_large"
+
+  /** The source cell answered `413 too_large` to the export: the same, found before anything was sent to the target. */
+  val ExportTooLarge = "export_too_large"
 
   /** The target cell found the document does not fit its configuration (a role, client or scope it does not know): often a
     * configuration that has not reached it yet, so retried like any step. */
@@ -132,6 +140,8 @@ object MoveError:
       SourceLacksUser,
       ExportFailed,
       ArriveFailed,
+      ArriveTooLarge,
+      ExportTooLarge,
       TargetHasUser,
       UserGone,
       FlipFailed,

@@ -60,12 +60,12 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val random = stub[SecureRandom]
     val retirements = stub[CellRetirementRepository]
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints, retirements)
+    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints, retirements, None)
     val ready: UIO[Unit] =
       retirements.all.succeedsWith(retiring) *> users.find.succeedsWith(held) *> topology.getCells.succeedsWith(
         registered,
       ) *> topology.getRegions.succeedsWith(regions) *>
-        moves.start.succeedsWith(true) *>
+        moves.start.succeedsWith(MoveStart.Started) *>
         random.nextUUIDv7.returnsZIOOnCall:
           case 1 => ZIO.succeed(firstMoveId)
           case _ => ZIO.succeed(secondMoveId)
@@ -179,7 +179,7 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val env = Env()
       for
         _ <- env.ready
-        _ <- env.moves.start.succeedsWith(false)
+        _ <- env.moves.start.succeedsWith(MoveStart.InProgress)
         result <- env.service.start(userId, CellId("kz-2")).either
       yield assertTrue(result == Left(MoveRefusal.InProgress))
     },

@@ -64,7 +64,7 @@ object PostgresAntifraudListRepositorySpec extends PostgresSpec, AntifraudListRe
           .fork
           _ <- Live.live(ZIO.sleep(500.millis))
           calls = List(
-            "replaceAll" -> impatient.replaceAll(List(entry()), 1, at, at).unit,
+            "replaceAll" -> impatient.replaceAll(List(entry()), 1, at, at, 0L).unit,
             "loadActive" -> impatient.loadActive(at).unit,
             "version" -> impatient.version.unit,
             "copied" -> impatient.copied.unit,

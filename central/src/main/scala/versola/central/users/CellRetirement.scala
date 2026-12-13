@@ -109,6 +109,10 @@ enum RetirementStart:
   /** The cell or the heir is not registered (any more). */
   case Gone
 
+  /** The cell is not closed (any more): a cell that takes users, or is being emptied, is not handed over. Read under the lock of its row, so that a change
+    * of its state made meanwhile is seen. */
+  case NotClosed
+
 /** What central keeps of the retirements under way. A repository stores what it is given: whether a retirement may begin is the service's.
   * Deleting the cell is [[versola.central.configuration.topology.TopologyRepository.retireCell]]. */
 trait CellRetirementRepository:
@@ -116,7 +120,7 @@ trait CellRetirementRepository:
     * `cells`, in the order of their ids: so that it is serialised with the start of another retirement that involves either cell and with
     * [[versola.central.configuration.topology.TopologyRepository.retireCell]], and neither can be decided on what was read before the other
     * committed. Refused, with nothing stored, when the cell or the heir is not registered, the cell has a retirement already (the unique index is
-    * the last guard), the heir is being retired, or the cell is the heir of a retirement under way. */
+    * the last guard), the heir is being retired, or the cell is the heir of a retirement under way, or the cell is not `closed` (read under the lock). */
   def create(retirement: CellRetirement): Task[RetirementStart]
 
   /** Every retirement under way. */

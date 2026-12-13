@@ -19,9 +19,9 @@ trait UserRepository:
   /** Atomically resolves or creates a registration account and grants its tenant roles. Central
     * has already claimed the credential and returned the canonical `userId` before this is called.
     *
-    * Not behind the departure check: an account is created for a credential nobody holds, and no move can be in progress for
-    * an account that is not there. (A credential that is held already is not a registration, and a sign-in of a user who is leaving is
-    * refused before it reaches this.)
+    * A credential nobody holds is a new account, and no move can be in progress for an account that is not there. One that is held
+    * already (a replica that read an older state did not see it) only gets its verified claim and the roles, and that is a write of a
+    * user's rows like any other: it is behind the user write fence, and fails with the [[DepartureRefusal]] when the user is leaving or has moved.
     *
     * The credential is always one a confirmed OTP was just sent to, so the account comes back with
     * its `email_verified` / `phone_number_verified` claim already set, in the same statement.
@@ -31,7 +31,7 @@ trait UserRepository:
       credential: Either[Email, Phone],
       tenantId: TenantId,
       roleIds: Set[RoleId],
-  ): Task[UserRecord]
+  ): IO[Throwable | DepartureRefusal, UserRecord]
 
   def find(id: UserId): Task[Option[UserRecord]]
 

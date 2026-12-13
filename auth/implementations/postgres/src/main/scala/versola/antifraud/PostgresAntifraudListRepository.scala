@@ -38,13 +38,15 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
       timed()
       sql"SELECT version, full_copied_at FROM af_list_version WHERE id = 1".query[CopyRow].run().head.toCopy
 
-  override def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant): Task[Boolean] =
+  override def replaceAll(entries: List[PolicyListEntry], version: Long, at: Instant, notBefore: Instant, seen: Long): Task[Boolean] =
     xa.transactMeasured("replace-antifraud-list-entries"):
       timed()
       // The row of the version is the lock: of several instances that read the same change one writes it and the others
       // find the copy at that version.
       val current = lockedCopy()
-      if current.version == version && current.fullAt.exists(!_.isBefore(notBefore)) then false
+      // Changed since the caller looked (another instance wrote a later state): not overwritten with what the caller read before.
+      if current.version != seen then false
+      else if current.version == version && current.fullAt.exists(!_.isBefore(notBefore)) then false
       else
         val ids = entries.map(_.id).toArray
         sql"DELETE FROM af_list_entry WHERE NOT (id = ANY($ids))".update.run()

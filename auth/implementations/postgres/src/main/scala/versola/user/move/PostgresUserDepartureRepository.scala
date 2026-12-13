@@ -94,10 +94,15 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           // A state this build does not know is not read as "not leaving".
           (DepartureState.parse(state).getOrElse(throw IllegalStateException("unknown departure state")), toCell)
 
-  override def snapshot: Task[DepartureSnapshot] =
+  override def snapshot(movedSince: Instant): Task[DepartureSnapshot] =
     Clock.instant.flatMap: now =>
       xa.connectMeasured("user-departure-snapshot"):
-        val users = sql"""SELECT user_id FROM user_departures UNION SELECT user_id FROM departed_users WHERE expires_at > $now""".query[UserId].run()
+        // Literals, not parameters, in the conditions on `state`: the partial indexes (`user_departures_moved_at_idx`, `user_departures_leaving_idx`)
+        // are used only by a statement whose condition implies theirs, which a plan made for a parameter does not.
+        val users =
+          sql"""SELECT user_id FROM user_departures WHERE state = 'leaving'
+                UNION SELECT user_id FROM user_departures WHERE state = 'moved' AND at > $movedSince
+                UNION SELECT user_id FROM departed_users WHERE expires_at > $now""".query[UserId].run()
         val tokens = sql"SELECT EXISTS (SELECT 1 FROM departed_refresh_tokens WHERE expires_at > $now)".query[Boolean].run().head
         val sessions = sql"SELECT EXISTS (SELECT 1 FROM departed_sessions WHERE expires_at > $now)".query[Boolean].run().head
         DepartureSnapshot(users = users.toSet, tokens = tokens, sessions = sessions)
@@ -105,11 +110,16 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
   override def summary(movedSince: Instant): Task[DepartureSummary] =
     Clock.instant.flatMap: now =>
       xa.connectMeasured("user-departure-summary"):
-        val (leaving, moved, recent) =
-          sql"""SELECT COUNT(*) FILTER (WHERE state = ${DepartureState.Leaving.value}),
-                       COUNT(*) FILTER (WHERE state = ${DepartureState.Moved.value}),
-                       COUNT(*) FILTER (WHERE state = ${DepartureState.Moved.value} AND at > $movedSince)
-                FROM user_departures""".query[(Long, Long, Long)].run().head
+        // Each count reads its partial index and stops at the cap, so that the summary does not grow with every user that ever moved: a count
+        // at the cap says "at least this many".
+        val cap = PostgresUserDepartureRepository.SummaryCap
+        val leaving = sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'leaving' LIMIT $cap) counted".query[Long].run().head
+        val moved = sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' LIMIT $cap) counted".query[Long].run().head
+        val recent =
+          sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' AND at > $movedSince LIMIT $cap) counted"
+            .query[Long]
+            .run()
+            .head
         val (tokens, tokenUntil) =
           sql"SELECT COUNT(*), MAX(expires_at) FROM departed_refresh_tokens WHERE expires_at > $now"
             .query[(Long, Option[Instant])]
@@ -177,14 +187,17 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           // The union of the users this cell moved out itself (`user_departures`, expiring `window` after the move) and the ones a cell it
           // took over from handed it (`departed_users`, with the expiry they came with): a cell that is retired in turn hands on both. Of a user
           // in both, the cell's own departure is the better knowledge.
+          // Each of the two is cut after the cursor and at the size of the page before they are put together, so that a page costs what it
+          // returns and not a sort of every row there is: the first `room` users of the union are among the first `room` of each.
           def walk(afterId: Option[UUID]) =
             val lower = afterId.fold(sql"TRUE")(id => sql"user_id > $id")
             sql"""SELECT DISTINCT ON (user_id) user_id, to_cell, ts, own FROM (
-                    SELECT user_id, to_cell, at AS ts, TRUE AS own FROM user_departures
-                    WHERE state = ${DepartureState.Moved.value} AND at > $movedSince
+                    (SELECT user_id, to_cell, at AS ts, TRUE AS own FROM user_departures
+                     WHERE state = ${DepartureState.Moved.value} AND at > $movedSince AND $lower ORDER BY user_id LIMIT $room)
                     UNION ALL
-                    SELECT user_id, to_cell, expires_at AS ts, FALSE AS own FROM departed_users WHERE expires_at > $now
-                  ) walked WHERE $lower ORDER BY user_id, own DESC LIMIT $room""".query[(UUID, String, Instant, Boolean)].run()
+                    (SELECT user_id, to_cell, expires_at AS ts, FALSE AS own FROM departed_users
+                     WHERE expires_at > $now AND $lower ORDER BY user_id LIMIT $room)
+                  ) walked ORDER BY user_id, own DESC LIMIT $room""".query[(UUID, String, Instant, Boolean)].run()
           val rows = walk(key(TombstoneKind.User).map(UUID.fromString))
           rows.map((userId, toCell, ts, own) =>
             Tombstone.User(userId = userId, toCell = toCell, expiresAt = if own then ts.plus(window) else ts),
@@ -245,6 +258,9 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
           sql"DELETE FROM departed_users WHERE expires_at <= $now".update.run()
 
 object PostgresUserDepartureRepository:
+  /** The most a count of the summary reads: see `summary`. */
+  val SummaryCap: Int = 1000000
+
   /** The channel a write of a departure row, or of a tombstone, notifies on; [[PostgresDepartureNotifications]] listens on it. */
   val Channel = "user_departure"
 

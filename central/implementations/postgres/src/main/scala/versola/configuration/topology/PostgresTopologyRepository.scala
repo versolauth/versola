@@ -4,10 +4,12 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.topology.{
+  CellCreation,
   CellHandoffKey,
   CellId,
   CellRecord,
   CellState,
+  CellUpdate,
   PartitionId,
   PartitionRecord,
   RegionId,
@@ -111,7 +113,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         keyIds.foreach(keyId => sql"DELETE FROM cell_handoff_keys WHERE key_id = $keyId".update.run()),
     ).unit
 
-  override def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[Boolean] =
+  override def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[CellCreation] =
     xa.transactMeasured("create-cell"):
       val created =
         sql"""
@@ -120,49 +122,76 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
                 ${record.state}, ${record.weight}, ${record.publicKeys})
         ON CONFLICT (id) DO NOTHING
       """.update.run() > 0
-      // The key is written only with the cell it was made for: one that already exists keeps the key it has.
-      if created then insertHandoffKey(handoffKey)
-      created
+      // Read after the insert, not before: when a retirement of this very id was in flight, the insert waited for its delete of the row and went
+      // on once it committed, and only a read made now (a statement of its own, after that commit) sees the row it wrote to `retired_cells`.
+      // The row inserted above is this transaction's lock of the cell, taken in the order of ids like every other lock of these rows.
+      val retired = sql"SELECT COUNT(*) FROM retired_cells WHERE cell_id = ${record.id} OR heir = ${record.id}".query[Long].run().head > 0
+      if !created then CellCreation.Exists
+      else if retired then
+        // nothing of the cell is kept
+        sql"DELETE FROM cells WHERE id = ${record.id}".update.run()
+        CellCreation.Retired
+      else
+        // The key is written only with the cell it was made for: one that already exists keeps the key it has.
+        insertHandoffKey(handoffKey)
+        CellCreation.Created
 
-  override def updateCell(record: CellRecord): Task[Boolean] =
-    xa.connectMeasured("update-cell"):
-      sql"""
-        UPDATE cells
-        SET internal_url = ${record.internalUrl}, mtls_url = ${record.mtlsUrl},
-            trusted_certificates = ${record.trustedCertificates}, state = ${record.state}, weight = ${record.weight},
-            public_keys = ${record.publicKeys}
-        WHERE id = ${record.id}
-      """.update.run() > 0
-
-  override def deleteCell(id: CellId): Task[Boolean] =
-    xa.transactMeasured("delete-cell"):
-      // The row is locked first, as a key is added under it: an insert of a key that is already waiting for the row is not left to fail the delete
-      // on the foreign key once it has committed.
-      lockCell(id) && {
-        sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
-        sql"DELETE FROM cells WHERE id = $id".update.run() > 0
-      }
+  override def updateCell(record: CellRecord): Task[CellUpdate] =
+    xa.transactMeasured("update-cell"):
+      // the row's lock is the one `retireCell` and the start of a retirement take, so that what they read of the state stays true until they commit
+      if !lockCell(record.id) then CellUpdate.NoSuchCell
+      else if record.state != CellState.Closed &&
+        sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${record.id}".query[Long].run().head > 0
+      then CellUpdate.Retiring
+      else
+        sql"""
+          UPDATE cells
+          SET internal_url = ${record.internalUrl}, mtls_url = ${record.mtlsUrl},
+              trusted_certificates = ${record.trustedCertificates}, state = ${record.state}, weight = ${record.weight},
+              public_keys = ${record.publicKeys}
+          WHERE id = ${record.id}
+        """.update.run()
+        CellUpdate.Updated
 
   override def getRetiredCells: Task[Vector[RetiredCell]] =
     xa.connectMeasured("get-retired-cells"):
       sql"SELECT cell_id, heir, retired_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run()
 
-  override def retireCell(id: CellId, heir: Option[CellId], retirement: Option[UUID], lost: Boolean, now: Instant): Task[RetireResult] =
+  override def retireCell(
+      id: CellId,
+      heir: Option[CellId],
+      retirement: Option[UUID],
+      lost: Boolean,
+      unplacedHere: Boolean,
+      now: Instant,
+  ): Task[RetireResult] =
     xa.transactMeasured("retire-cell"):
       def count(query: Frag): Long = query.query[Long].run().head
-      // The rows of the cell and of its heir are locked first, in the order of their ids (the start of a retirement takes them the same way,
+      // One statement: each of two would read its own snapshot (READ COMMITTED), and a user the placement gives this cell in between would be
+      // in neither. Each branch is an `ORDER BY ... LIMIT 1` so that it is an index probe, `user_directory_cell_idx` and the partial
+      // `user_directory_unplaced_idx`: without the order the planner takes a scan of the table for a cell that has many users.
+      def holdsUsers(cell: CellId, withUnplaced: Boolean): Boolean =
+        sql"""SELECT 1 FROM (
+                (SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id LIMIT 1)
+                UNION ALL
+                (SELECT user_id FROM user_directory WHERE cell_id IS NULL AND $withUnplaced ORDER BY user_id LIMIT 1)
+              ) held LIMIT 1""".query[Int].run().nonEmpty
+      // Lock order: see [[TopologyRepository.createCell]]. The rows of the cell and of its heir are locked first, in the order of their ids (the start of a retirement takes them the same way,
       // `PostgresCellRetirementRepository.create`): what is read below stays true until this commits, so that of two retirements started at
       // once, A to B and B to C, one is refused and no row of `retired_cells` is left naming a cell that was deleted.
       // `lockCell` also bounds the wait (`lock_timeout`): a key being added to the cell is waited for, not forever.
       (id +: heir.toList).distinct.sortBy(_.toString).foreach(lockCell)
       // Everything is read before anything is written, so that a refusal leaves the retirement as it was.
-      if count(sql"SELECT COUNT(*) FROM cells WHERE id = $id") == 0 then RetireResult.NoSuchCell
+      // the state is read here, under the lock, and not taken from what the caller saw: an operator may have opened the cell again meanwhile
+      val state = sql"SELECT state FROM cells WHERE id = $id".query[CellState].run().headOption
+      if state.isEmpty then RetireResult.NoSuchCell
+      else if !state.contains(CellState.Closed) then RetireResult.NotClosed
       else if retirement.exists(row => count(sql"SELECT COUNT(*) FROM cell_retirements WHERE id = $row AND cell_id = $id") == 0) then
         RetireResult.NoSuchRetirement
       else if heir.exists(named => named == id || count(sql"SELECT COUNT(*) FROM cells WHERE id = $named") == 0) then RetireResult.HeirGone
       else if heir.exists(named => count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $named") > 0) then RetireResult.HeirRetiring
       else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE heir = $id") > 0 then RetireResult.IsHeir
-      else if !lost && count(sql"SELECT COUNT(*) FROM user_directory WHERE cell_id = $id") > 0 then RetireResult.HoldsUsers
+      else if !lost && holdsUsers(id, unplacedHere) then RetireResult.HoldsUsers
       else if !lost && count(
           sql"SELECT COUNT(*) FROM user_moves WHERE phase NOT IN ('done', 'failed') AND (from_cell = $id OR to_cell = $id)",
         ) > 0

@@ -68,7 +68,9 @@ trait AntifraudCellLimitsRepositorySpec extends DatabaseSpecBase[AntifraudCellLi
           _ <- registered(env, first, second)
           _ <- repository.put(first.id, ipOnly, "alice", at)
           _ <- repository.put(second.id, smsOnly, "alice", at)
-          _ <- env.topology.deleteCell(first.id)
+          // a cell is deleted closed
+          _ <- env.topology.updateCell(first.copy(state = CellState.Closed))
+          _ <- env.topology.retireCell(id = first.id, heir = None, retirement = None, lost = true, unplacedHere = false, now = at)
           gone <- repository.find(first.id)
           kept <- repository.find(second.id)
         yield assertTrue(gone.isEmpty, kept.contains(smsOnly))

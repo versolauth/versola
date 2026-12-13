@@ -31,6 +31,8 @@ export const MOVE_ERRORS: Record<UserMoveError, string> = {
   source_changed: 'The user\'s data kept changing in the old cell while it was being carried.',
   departure_exists: 'The old cell already has another move of this user under way.',
   arrive_rejected: 'The new cell refused the user\'s data.',
+  arrive_too_large: 'The user\'s data is larger than a cell accepts (1 MiB; this is not a setting). Revoke some of the user\'s sessions and refresh tokens, then move the user again.',
+  export_too_large: 'The user\'s data is larger than a cell accepts (1 MiB; this is not a setting). Revoke some of the user\'s sessions and refresh tokens, then move the user again.',
   invalid_document: 'The new cell does not know a tenant, role or client the user\'s data names.',
   keep_failed: 'The new cell could not be told the move is final. Central retries until it succeeds.',
   cell_unavailable: 'A cell of the move is not registered or its address is not usable.',

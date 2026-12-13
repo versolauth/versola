@@ -57,7 +57,19 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
 
   /** The move of `id` given up and cleaned up: `Abandoning`, then `Failed`. */
   private def giveUp(env: UserMoveRepositorySpec.Env, id: UserId, from: MovePhase, error: String, at: Instant) =
-    env.moves.beginAbandon(id, from, error, at, at) *> env.moves.abandoned(id, at)
+    env.moves.beginAbandon(userId = id, moveId = moveIdOf(id), from = from, error = error, now = at, notBefore = at) *> env.moves.abandoned(
+      userId = id,
+      moveId = moveIdOf(id),
+      now = at,
+    )
+
+  /** The same, for a move that was started by the drain or a rebalance, which names the id of the move before it has chosen the user. */
+  private def giveUpStarted(env: UserMoveRepositorySpec.Env, id: UserId, moveId: UUID, from: MovePhase, error: String, at: Instant) =
+    env.moves.beginAbandon(userId = id, moveId = moveId, from = from, error = error, now = at, notBefore = at) *> env.moves.abandoned(
+      userId = id,
+      moveId = moveId,
+      now = at,
+    )
 
   /** A user the directory places in `cell`, with the event of its creation queued for auth. */
   private def placed(env: UserMoveRepositorySpec.Env, id: UserId, cell: CellId) =
@@ -71,7 +83,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   /** The move of `id`, taken through the given phases from `Leaving`. */
   private def reach(env: UserMoveRepositorySpec.Env, id: UserId, phases: MovePhase*) =
     env.moves.start(move(id)) *> ZIO.foldLeft(phases)(MovePhase.Leaving): (from, to) =>
-      (if to == MovePhase.Arrived then env.moves.arrived(id, "digest-1", t0, t0, t0) else env.moves.advance(id, from, to, t0, t0)).as(to)
+      (if to == MovePhase.Arrived then
+         env.moves.arrived(userId = id, moveId = moveIdOf(id), digest = "digest-1", liveAt = t0, now = t0, notBefore = t0)
+       else env.moves.advance(userId = id, moveId = moveIdOf(id), from = from, to = to, now = t0, notBefore = t0)).as(to)
 
   /** The crash of a registration: the address is claimed and no user was created, so there is no event for the cell either. */
   private def claimed(env: UserMoveRepositorySpec.Env, id: UserId, cell: CellId, at: Instant) =
@@ -92,7 +106,11 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
 
   private def users5(env: UserMoveRepositorySpec.Env) = ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
 
+  /** The cells kz-1, kz-2 and kz-3 are registered for the length of each case: a move is started only to a cell that is. */
   override def testCases(env: UserMoveRepositorySpec.Env) =
+    cases(env).map(_ @@ TestAspect.around(env.fixtures.registerCells(kz1, kz2, kz3), env.fixtures.removeCells(kz1, kz2, kz3).orDie))
+
+  private def cases(env: UserMoveRepositorySpec.Env) =
     List(
       test("a started move is stored as it was given, and there is one row per user") {
         for
@@ -101,41 +119,72 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           other <- env.moves.find(u2)
           unfinished <- env.moves.unfinished(u1)
           unfinishedOther <- env.moves.unfinished(u2)
-        yield assertTrue(started, found.contains(move(u1)), other.isEmpty, unfinished, !unfinishedOther)
+        yield assertTrue(started == MoveStart.Started, found.contains(move(u1)), other.isEmpty, unfinished, !unfinishedOther)
       },
       test("a move of a user whose move is unfinished is not started, and the move is left as it was") {
         for
           _ <- env.moves.start(move(u1))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(1), later(1))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(1),
+            notBefore = later(1),
+          )
           again <- env.moves.start(move(u1, to = kz3, startedAt = later(5)))
           found <- env.moves.find(u1)
-        yield assertTrue(!again, found.map(_.toCell).contains(kz2), found.map(_.phase).contains(MovePhase.Exported))
+        yield assertTrue(again == MoveStart.InProgress, found.map(_.toCell).contains(kz2), found.map(_.phase).contains(MovePhase.Exported))
       },
       test("a finished or abandoned move is replaced by the next one of the user") {
         for
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u1, later(1), later(1))
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(2), later(2))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+          _ <-
+            env.moves.advance(userId = u1, moveId = moveIdOf(u1), from = MovePhase.Flipped, to = MovePhase.Done, now = later(2), notBefore = later(2))
           afterDone <- env.moves.start(move(u1, from = kz2, to = kz1, startedAt = later(10)))
           second <- env.moves.find(u1)
           _ <- giveUp(env, u1, MovePhase.Leaving, MoveError.DepartFailed, later(11))
           afterFailed <- env.moves.start(move(u1, from = kz2, to = kz3, startedAt = later(20)))
           third <- env.moves.find(u1)
         yield assertTrue(
-          afterDone,
+          afterDone == MoveStart.Started,
           second.map(m => (m.fromCell, m.toCell, m.phase)).contains((kz2, kz1, MovePhase.Leaving)),
-          afterFailed,
+          afterFailed == MoveStart.Started,
           third.map(m => (m.toCell, m.startedAt, m.error)).contains((kz3, later(20), None)),
         )
       },
       test("a phase changes only from the phase the caller saw, and a change clears the attempts and the error") {
         for
           _ <- env.moves.start(move(u1))
-          _ <- env.moves.retry(u1, MovePhase.Leaving, attempts = 2, error = MoveError.ExportFailed, now = later(1), notBefore = later(9))
-          wrong <- env.moves.advance(u1, MovePhase.Exported, MovePhase.Arrived, later(2), later(2))
+          _ <-
+            env.moves.retry(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              phase = MovePhase.Leaving,
+              attempts = 2,
+              error = MoveError.ExportFailed,
+              now = later(1),
+              notBefore = later(9),
+            )
+          wrong <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Exported,
+            to = MovePhase.Arrived,
+            now = later(2),
+            notBefore = later(2),
+          )
           afterWrong <- env.moves.find(u1)
-          right <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(3), later(3))
+          right <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(3),
+            notBefore = later(3),
+          )
           afterRight <- env.moves.find(u1)
         yield assertTrue(
           !wrong,
@@ -144,11 +193,104 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           afterRight.map(m => (m.phase, m.attempts, m.error, m.updatedAt, m.notBefore)).contains((MovePhase.Exported, 0, None, later(3), later(3))),
         )
       },
+      test("a move is started only to a cell that is registered") {
+        for
+          gone <- env.moves.start(move(u1, to = CellId("kz-not-registered")))
+          found <- env.moves.find(u1)
+        yield assertTrue(gone == MoveStart.TargetGone, found.isEmpty)
+      },
+      test("a write of an instance that holds an earlier move of the user, finished and replaced by a later one, changes nothing of the later one") {
+        val earlier = UUID.fromString("00000000-0000-7000-8000-0000000000e1")
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- env.moves.start(move(u1))
+          _ <-
+            env.moves.advance(userId = u1, moveId = moveIdOf(u1), from = MovePhase.Leaving, to = MovePhase.Done, now = later(1), notBefore = later(1))
+          later1 <- env.moves.start(move(u1, from = kz1, to = kz3, startedAt = later(5)))
+          advanced <-
+            env.moves.advance(userId = u1, moveId = earlier, from = MovePhase.Leaving, to = MovePhase.Exported, now = later(6), notBefore = later(6))
+          retried <-
+            env.moves.retry(
+              userId = u1,
+              moveId = earlier,
+              phase = MovePhase.Leaving,
+              attempts = 1,
+              error = MoveError.DepartFailed,
+              now = later(6),
+              notBefore = later(60),
+            )
+          departed <- env.moves.markDeparted(userId = u1, moveId = earlier, now = later(6), notBefore = later(7))
+          abandoning <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = earlier,
+            from = MovePhase.Leaving,
+            error = MoveError.UserGone,
+            now = later(6),
+            notBefore = later(6),
+          )
+          released <- env.moves.release(userId = u1, moveId = earlier, leasedUntil = later(5), now = later(6))
+          found <- env.moves.find(u1)
+        yield assertTrue(
+          later1 == MoveStart.Started,
+          !advanced,
+          !retried,
+          !departed,
+          !abandoning,
+          !released,
+          found.map(m => (m.phase, m.attempts, m.error, m.toCell, m.notBefore)).contains((MovePhase.Leaving, 0, None, kz3, t0)),
+        )
+      },
+      test("the flip, the arrival and the clean-up of an earlier move leave the later move of the user as it is") {
+        val earlier = UUID.fromString("00000000-0000-7000-8000-0000000000e1")
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          flipped <- env.moves.flip(userId = u1, moveId = earlier, now = later(1), notBefore = later(1))
+          arrived <- env.moves.arrived(userId = u1, moveId = earlier, digest = "digest-2", liveAt = later(1), now = later(1), notBefore = later(1))
+          redelivered <- env.moves.redelivered(userId = u1, moveId = earlier, digest = "digest-2", now = later(1))
+          abandoned <- env.moves.abandoned(userId = u1, moveId = earlier, now = later(1))
+          found <- env.moves.find(u1)
+          row <- env.users.find(u1)
+        yield assertTrue(
+          flipped == FlipResult.NotArrived,
+          !arrived,
+          !redelivered,
+          !abandoned,
+          found.map(_.phase).contains(MovePhase.Arrived),
+          row.flatMap(_.cellId).contains(kz1),
+        )
+      },
+      test("a drain finds the user to move behind more users with an unfinished move than one batch of candidates holds") {
+        val behind = UserMoveRepository.CandidateBatch * 2 + 5
+        for
+          _ <- ZIO.foreachDiscard(1 to behind + 1)(n => placed(env, user(n), kz1))
+          _ <- ZIO.foreachDiscard(1 to behind)(n => env.moves.start(move(user(n), to = kz3)))
+          taken <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 1, now = later(1), retryBefore = t0)
+        yield assertTrue(taken.contains(user(behind + 1)))
+      },
       test("a failure is counted against the phase it was at: a move that has moved on is not touched") {
         for
           _ <- reach(env, u1, MovePhase.Exported)
-          stale <- env.moves.retry(u1, MovePhase.Leaving, attempts = 1, error = MoveError.DepartFailed, now = later(1), notBefore = later(2))
-          current <- env.moves.retry(u1, MovePhase.Exported, attempts = 1, error = MoveError.ArriveFailed, now = later(1), notBefore = later(30))
+          stale <-
+            env.moves.retry(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              phase = MovePhase.Leaving,
+              attempts = 1,
+              error = MoveError.DepartFailed,
+              now = later(1),
+              notBefore = later(2),
+            )
+          current <-
+            env.moves.retry(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              phase = MovePhase.Exported,
+              attempts = 1,
+              error = MoveError.ArriveFailed,
+              now = later(1),
+              notBefore = later(30),
+            )
           found <- env.moves.find(u1)
         yield assertTrue(
           !stale,
@@ -159,16 +301,37 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("abandoning is two guarded writes: to abandoning, only from the phase the caller saw, then to failed, keeping the error") {
         for
           _ <- env.moves.start(move(u1))
-          wrong <- env.moves.beginAbandon(u1, MovePhase.Arrived, MoveError.UserGone, later(1), later(1))
+          wrong <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Arrived,
+            error = MoveError.UserGone,
+            now = later(1),
+            notBefore = later(1),
+          )
           afterWrong <- env.moves.find(u1)
-          right <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.ArriveFailed, later(2), later(5))
+          right <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            error = MoveError.ArriveFailed,
+            now = later(2),
+            notBefore = later(5),
+          )
           abandoning <- env.moves.find(u1)
           stillUnfinished <- env.moves.unfinished(u1)
-          twice <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.UserGone, later(3), later(3))
-          finished <- env.moves.abandoned(u1, later(6))
+          twice <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            error = MoveError.UserGone,
+            now = later(3),
+            notBefore = later(3),
+          )
+          finished <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(6))
           failed <- env.moves.find(u1)
           unfinished <- env.moves.unfinished(u1)
-          again <- env.moves.abandoned(u1, later(7))
+          again <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(7))
         yield assertTrue(
           !wrong,
           afterWrong.map(_.phase).contains(MovePhase.Leaving),
@@ -193,10 +356,25 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u1, later(1), later(1))
-          flipped <- env.moves.beginAbandon(u1, MovePhase.Flipped, MoveError.UserGone, later(2), later(2))
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(3), later(3))
-          done <- env.moves.beginAbandon(u1, MovePhase.Done, MoveError.UserGone, later(4), later(4))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+          flipped <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            error = MoveError.UserGone,
+            now = later(2),
+            notBefore = later(2),
+          )
+          _ <-
+            env.moves.advance(userId = u1, moveId = moveIdOf(u1), from = MovePhase.Flipped, to = MovePhase.Done, now = later(3), notBefore = later(3))
+          done <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Done,
+            error = MoveError.UserGone,
+            now = later(4),
+            notBefore = later(4),
+          )
           found <- env.moves.find(u1)
         yield assertTrue(!flipped, !done, found.map(_.phase).contains(MovePhase.Done))
       },
@@ -205,14 +383,28 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
           // abandoning first: the flip finds the move gone
-          abandonedFirst <- env.moves.beginAbandon(u1, MovePhase.Arrived, MoveError.UserGone, later(1), later(1))
-          flipLost <- env.moves.flip(u1, later(2), later(2))
+          abandonedFirst <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Arrived,
+            error = MoveError.UserGone,
+            now = later(1),
+            notBefore = later(1),
+          )
+          flipLost <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(2), notBefore = later(2))
           directory <- env.users.find(u1)
           _ <- placed(env, u2, kz1)
           _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
           // flipping first: the abandon finds the move gone
-          flipWon <- env.moves.flip(u2, later(1), later(1))
-          abandonLost <- env.moves.beginAbandon(u2, MovePhase.Arrived, MoveError.UserGone, later(2), later(2))
+          flipWon <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(1), notBefore = later(1))
+          abandonLost <- env.moves.beginAbandon(
+            userId = u2,
+            moveId = moveIdOf(u2),
+            from = MovePhase.Arrived,
+            error = MoveError.UserGone,
+            now = later(2),
+            notBefore = later(2),
+          )
           flippedMove <- env.moves.find(u2)
         yield assertTrue(
           abandonedFirst,
@@ -226,15 +418,32 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("arriving stores the digest of what was delivered and moves on from exported only; delivering again replaces it at arrived only") {
         for
           _ <- env.moves.start(move(u1))
-          early <- env.moves.arrived(u1, "digest-1", later(1), later(1), later(1))
-          earlyRedelivery <- env.moves.redelivered(u1, "digest-x", later(1))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(2), later(2))
-          _ <- env.moves.retry(u1, MovePhase.Exported, attempts = 3, error = MoveError.ArriveFailed, now = later(3), notBefore = later(3))
-          arrived <- env.moves.arrived(u1, "digest-1", later(0), later(4), later(5))
+          early <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-1", liveAt = later(1), now = later(1), notBefore = later(1))
+          earlyRedelivery <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-x", now = later(1))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(2),
+            notBefore = later(2),
+          )
+          _ <-
+            env.moves.retry(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              phase = MovePhase.Exported,
+              attempts = 3,
+              error = MoveError.ArriveFailed,
+              now = later(3),
+              notBefore = later(3),
+            )
+          arrived <-
+            env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-1", liveAt = later(0), now = later(4), notBefore = later(5))
           found <- env.moves.find(u1)
-          redelivered <- env.moves.redelivered(u1, "digest-2", later(6))
+          redelivered <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-2", now = later(6))
           afterRedelivery <- env.moves.find(u1)
-          again <- env.moves.arrived(u1, "digest-3", later(7), later(7), later(7))
+          again <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-3", liveAt = later(7), now = later(7), notBefore = later(7))
         yield assertTrue(
           !early,
           !earlyRedelivery,
@@ -251,7 +460,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("an abandoning move is claimed like any unfinished one, and counted by phase and by cell") {
         for
           _ <- env.moves.start(move(u1))
-          _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.DepartFailed, later(1), later(2))
+          _ <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            error = MoveError.DepartFailed,
+            now = later(1),
+            notBefore = later(2),
+          )
           early <- env.moves.claimDue(later(1), limit = 10, lease = Duration.fromSeconds(60))
           due <- env.moves.claimDue(later(2), limit = 10, lease = Duration.fromSeconds(60))
           byPhase <- env.moves.countUnfinishedByPhase
@@ -278,17 +494,24 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("the source cell's acknowledgement is stored once, and the move waits the settle time") {
         for
           _ <- env.moves.start(move(u1))
-          marked <- env.moves.markDeparted(u1, later(1), notBefore = later(3))
+          marked <- env.moves.markDeparted(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(3))
           found <- env.moves.find(u1)
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(4), later(4))
-          late <- env.moves.markDeparted(u1, later(5), notBefore = later(7))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(4),
+            notBefore = later(4),
+          )
+          late <- env.moves.markDeparted(userId = u1, moveId = moveIdOf(u1), now = later(5), notBefore = later(7))
         yield assertTrue(marked, found.map(m => (m.departedAt, m.notBefore, m.phase)).contains((Some(later(1)), later(3), MovePhase.Leaving)), !late)
       },
       test("the flip gives the directory row to the target and moves the move to flipped, together") {
         for
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          result <- env.moves.flip(u1, later(1), later(1))
+          result <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
           directory <- env.users.find(u1)
           found <- env.moves.find(u1)
         yield assertTrue(
@@ -301,7 +524,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- placed(env, u1, kz3)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          result <- env.moves.flip(u1, later(1), later(1))
+          result <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
           directory <- env.users.find(u1)
           found <- env.moves.find(u1)
         yield assertTrue(
@@ -315,7 +538,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
           _ <- env.users.delete(u1)
-          result <- env.moves.flip(u1, later(1), later(1))
+          result <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
           directory <- env.users.find(u1)
           found <- env.moves.find(u1)
         yield assertTrue(result == FlipResult.NotInSource, directory.isEmpty, found.map(_.phase).contains(MovePhase.Arrived))
@@ -324,13 +547,13 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- placed(env, u1, kz1)
           _ <- env.moves.start(move(u1))
-          early <- env.moves.flip(u1, later(1), later(1))
+          early <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
           directoryEarly <- env.users.find(u1)
           _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
           _ <- placed(env, u2, kz1)
-          first <- env.moves.flip(u2, later(2), later(2))
-          second <- env.moves.flip(u2, later(3), later(3))
-          none <- env.moves.flip(u3, later(3), later(3))
+          first <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(2), notBefore = later(2))
+          second <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(3), notBefore = later(3))
+          none <- env.moves.flip(userId = u3, moveId = moveIdOf(u3), now = later(3), notBefore = later(3))
         yield assertTrue(
           early == FlipResult.NotArrived,
           directoryEarly.contains(UserDirectoryRecord(u1, Some(kz1))),
@@ -346,9 +569,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- placed(env, u2, kz3)
           _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
           _ <- env.moves.start(move(u3))
-          _ <- env.moves.flip(u1, later(10), later(10))
-          notInSource <- env.moves.flip(u2, later(11), later(11))
-          notArrived <- env.moves.flip(u3, later(12), later(12))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(10), notBefore = later(10))
+          notInSource <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(11), notBefore = later(11))
+          notArrived <- env.moves.flip(userId = u3, moveId = moveIdOf(u3), now = later(12), notBefore = later(12))
           left <- env.moves.formerCells(u1, t0, 10)
           leftBySecond <- env.moves.formerCells(u2, t0, 10)
           leftByThird <- env.moves.formerCells(u3, t0, 10)
@@ -364,18 +587,46 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u1, later(10), later(10))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(10), notBefore = later(10))
           // the user goes back to the first cell and leaves it again: two departures of kz-1 and one of kz-2
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(10), later(10))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(10),
+            notBefore = later(10),
+          )
           _ <- env.moves.start(move(u1, from = kz2, to = kz1, startedAt = later(20)))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(20), later(20))
-          _ <- env.moves.arrived(u1, "digest-2", later(20), later(20), later(20))
-          _ <- env.moves.flip(u1, later(30), later(30))
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(30), later(30))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(20),
+            notBefore = later(20),
+          )
+          _ <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-2", liveAt = later(20), now = later(20), notBefore = later(20))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(30), notBefore = later(30))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(30),
+            notBefore = later(30),
+          )
           _ <- env.moves.start(move(u1, from = kz1, to = kz3, startedAt = later(40)))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(40), later(40))
-          _ <- env.moves.arrived(u1, "digest-3", later(40), later(40), later(40))
-          _ <- env.moves.flip(u1, later(50), later(50))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(40),
+            notBefore = later(40),
+          )
+          _ <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-3", liveAt = later(40), now = later(40), notBefore = later(40))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(50), notBefore = later(50))
           all <- env.moves.formerCells(u1, t0, 10)
           recent <- env.moves.formerCells(u1, later(30), 10)
           bounded <- env.moves.formerCells(u1, t0, 2)
@@ -391,21 +642,49 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- placed(env, u1, kz1)
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u1, later(10), later(10))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(10), notBefore = later(10))
           _ <- placed(env, u2, kz1)
           _ <- reach(env, u2, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u2, later(20), later(20))
+          _ <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(20), notBefore = later(20))
           // u1 goes back to kz-1 and leaves it again
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(20), later(20))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(20),
+            notBefore = later(20),
+          )
           _ <- env.moves.start(move(u1, from = kz2, to = kz1, startedAt = later(30)))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(30), later(30))
-          _ <- env.moves.arrived(u1, "digest-2", later(30), later(30), later(30))
-          _ <- env.moves.flip(u1, later(40), later(40))
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(40), later(40))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(30),
+            notBefore = later(30),
+          )
+          _ <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-2", liveAt = later(30), now = later(30), notBefore = later(30))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(40), notBefore = later(40))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(40),
+            notBefore = later(40),
+          )
           _ <- env.moves.start(move(u1, from = kz1, to = kz3, startedAt = later(50)))
-          _ <- env.moves.advance(u1, MovePhase.Leaving, MovePhase.Exported, later(50), later(50))
-          _ <- env.moves.arrived(u1, "digest-3", later(50), later(50), later(50))
-          _ <- env.moves.flip(u1, later(60), later(60))
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(50),
+            notBefore = later(50),
+          )
+          _ <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-3", liveAt = later(50), now = later(50), notBefore = later(50))
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(60), notBefore = later(60))
           cap = 100
           all <- env.moves.departuresOf(kz1, t0, cap)
           late <- env.moves.departuresOf(kz1, later(25), cap)
@@ -426,7 +705,11 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- ZIO.foreachDiscard(users.zipWithIndex): (id, n) =>
             val at = later(10L + n)
-            placed(env, id, kz1) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(id, at, at)
+            placed(
+              env,
+              id,
+              kz1,
+            ) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(userId = id, moveId = moveIdOf(id), now = at, notBefore = at)
           within <- env.moves.departuresOf(kz1, t0, 5)
           capped <- env.moves.departuresOf(kz1, t0, 3)
           one <- env.moves.departuresOf(kz1, t0, 1)
@@ -441,7 +724,12 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("pruning deletes the departures before the instant, the oldest first, as many as the limit, and keeps the rest") {
         for
           _ <- ZIO.foreachDiscard(List((u1, 10L), (u2, 20L), (u3, 30L))): (id, at) =>
-            placed(env, id, kz1) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(id, later(at), later(at))
+            placed(env, id, kz1) *> reach(
+              env,
+              id,
+              MovePhase.Exported,
+              MovePhase.Arrived,
+            ) *> env.moves.flip(userId = id, moveId = moveIdOf(id), now = later(at), notBefore = later(at))
           first <- env.moves.pruneFormerCells(later(25), 1)
           afterFirst <- env.moves.departuresOf(kz1, t0, 100)
           second <- env.moves.pruneFormerCells(later(25), 5)
@@ -513,7 +801,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.moves.start(move(u1, from = kz1, to = kz2))
           _ <- env.moves.start(move(u2, from = kz1, to = kz3))
           _ <- env.moves.start(move(u3, from = kz2, to = kz3))
-          _ <- env.moves.advance(u2, MovePhase.Leaving, MovePhase.Exported, t0, t0)
+          _ <- env.moves.advance(userId = u2, moveId = moveIdOf(u2), from = MovePhase.Leaving, to = MovePhase.Exported, now = t0, notBefore = t0)
           _ <- giveUp(env, u3, MovePhase.Leaving, MoveError.DepartFailed, t0)
           byPhase <- env.moves.countUnfinishedByPhase
           fromCells <- env.moves.unfinishedFromCounts
@@ -546,9 +834,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           whileMoving <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
           _ <- env.users.rescheduleEvent(whileMoving.head.id, Duration.fromSeconds(0))
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-          _ <- env.moves.flip(u1, t0, t0)
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = t0, notBefore = t0)
           flipped <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
-          _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, t0, t0)
+          _ <- env.moves.advance(userId = u1, moveId = moveIdOf(u1), from = MovePhase.Flipped, to = MovePhase.Done, now = t0, notBefore = t0)
           afterDone <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
         yield assertTrue(
           // the user of no move is served meanwhile
@@ -589,7 +877,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
             first <- ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0))
-            _ <- giveUp(env, first.flatten.head, MovePhase.Leaving, MoveError.DepartFailed, later(2))
+            _ <- giveUpStarted(env, first.flatten.head, drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(2))
             afterOne <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(3), retryBefore = t0)
           yield assertTrue(first.flatten.size == 2, afterOne.isDefined)
         },
@@ -613,8 +901,15 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- placed(env, u1, kz1)
             _ <- placed(env, u2, kz1)
             _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
-            _ <- env.moves.flip(u1, later(1), later(1))
-            _ <- env.moves.advance(u1, MovePhase.Flipped, MovePhase.Done, later(2), later(2))
+            _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+            _ <- env.moves.advance(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              from = MovePhase.Flipped,
+              to = MovePhase.Done,
+              now = later(2),
+              notBefore = later(2),
+            )
             // u1 is in kz-2 now; the directory is put back so that it is in the cell again
             _ <- env.users.delete(u1)
             _ <- placed(env, u1, kz1)
@@ -656,7 +951,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- claimed(env, u1, kz1, t0)
             _ <- env.moves.start(move(u1))
-            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            _ <- env.moves.beginAbandon(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              from = MovePhase.Leaving,
+              error = MoveError.SourceLacksUser,
+              now = later(1),
+              notBefore = later(1),
+            )
             released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
             user <- env.users.find(u1)
             owner <- env.users.findByIdentifier(key.email(Email(s"$u1@example.com")))
@@ -672,7 +974,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- claimed(env, u1, kz1, later(20))
             _ <- env.moves.start(move(u1))
-            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            _ <- env.moves.beginAbandon(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              from = MovePhase.Leaving,
+              error = MoveError.SourceLacksUser,
+              now = later(1),
+              notBefore = later(1),
+            )
             released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
             user <- env.users.find(u1)
             owner <- env.users.findByIdentifier(key.email(Email(s"$u1@example.com")))
@@ -683,7 +992,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- claimed(env, u1, kz2, t0)
             _ <- env.moves.start(move(u1))
-            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            _ <- env.moves.beginAbandon(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              from = MovePhase.Leaving,
+              error = MoveError.SourceLacksUser,
+              now = later(1),
+              notBefore = later(1),
+            )
             elsewhere <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
             _ <- claimed(env, u2, kz1, t0)
             _ <- env.moves.start(move(u2))
@@ -698,7 +1014,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- placed(env, u1, kz1)
             _ <- env.fixtures.claimWrittenAt(u1, t0)
             _ <- env.moves.start(move(u1))
-            _ <- env.moves.beginAbandon(u1, MovePhase.Leaving, MoveError.SourceLacksUser, later(1), later(1))
+            _ <- env.moves.beginAbandon(
+              userId = u1,
+              moveId = moveIdOf(u1),
+              from = MovePhase.Leaving,
+              error = MoveError.SourceLacksUser,
+              now = later(1),
+              notBefore = later(1),
+            )
             released <- env.moves.releaseClaim(u1, kz1, createdBefore = later(10), now = later(11))
             user <- env.users.find(u1)
           yield assertTrue(!released, user.nonEmpty)
@@ -818,8 +1141,15 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
             whileMoving <- env.rebalances.finishIfComplete(r.id, later(2))
-            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(3), later(3))
-            _ <- giveUp(env, user(2), MovePhase.Leaving, MoveError.DepartFailed, later(3))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(3),
+              notBefore = later(3),
+            )
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(3))
             finished <- env.rebalances.finishIfComplete(r.id, later(4))
             again <- env.rebalances.finishIfComplete(r.id, later(5))
             listed <- env.rebalances.list(10)
@@ -836,7 +1166,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- users5(env)
             _ <- env.rebalances.create(r)
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
-            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(3), later(3))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = moveIdOf(user(1)),
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(3),
+              notBefore = later(3),
+            )
             finished <- env.rebalances.finishIfComplete(r.id, later(4))
           yield assertTrue(!finished)
         },
@@ -846,7 +1183,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- placed(env, user(1), kz1)
             _ <- env.rebalances.create(r)
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
-            _ <- env.moves.advance(user(1), MovePhase.Leaving, MovePhase.Done, later(2), later(2))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = moveIdOf(user(1)),
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(2),
+              notBefore = later(2),
+            )
             _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(3)))
             listed <- env.rebalances.list(10)
           yield assertTrue(listed.map(l => (l.moved, l.failed)) == Vector((0L, 0L)))
@@ -858,5 +1202,14 @@ object UserMoveRepositorySpec:
   /** What the cases need of the store that its own methods cannot produce: a directory row written at a given time. */
   trait Fixtures:
     def claimWrittenAt(user: UserId, at: Instant): Task[Unit]
+
+    /** Registers the cells, closed, in a partition and a region of their own. */
+    def registerCells(cells: CellId*): Task[Unit]
+
+    /** Removes the cells (and the retirements of them) that [[registerCells]] registered. */
+    def removeCells(cells: CellId*): Task[Unit]
+
+    /** Records a retirement of the cell under way, with an heir that is not registered. */
+    def retiring(cell: CellId): Task[Unit]
 
   case class Env(moves: UserMoveRepository, users: UserRepository, rebalances: CellRebalanceRepository, fixtures: Fixtures)

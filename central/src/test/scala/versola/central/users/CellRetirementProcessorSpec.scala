@@ -49,7 +49,7 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
     val topology = stub[TopologyRepository]
     val client = stub[AuthClient]
     def processor: UIO[CellRetirementProcessor.Live] =
-      Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(CellRetirementProcessor.Live(settings, repo, topology, client, _))
+      Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(CellRetirementProcessor.Live(settings, repo, topology, client, None, _))
 
     /** The cell is closed and registered, the heir takes what it is given, and the store accepts what is written. */
     val ready: UIO[Unit] =

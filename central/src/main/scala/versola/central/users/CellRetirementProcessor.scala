@@ -1,6 +1,7 @@
 package versola.central.users
 
-import versola.central.configuration.topology.{CellState, RetireResult, TopologyRepository}
+import versola.central.CentralConfig
+import versola.central.configuration.topology.{CellId, CellState, RetireResult, TopologyRepository}
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer}
 
@@ -30,7 +31,7 @@ trait CellRetirementProcessor:
 
 object CellRetirementProcessor:
   val live: ZLayer[
-    UserMoveSettings & CellRetirementRepository & TopologyRepository & AuthClient & Scope,
+    UserMoveSettings & CellRetirementRepository & TopologyRepository & AuthClient & CentralConfig & Scope,
     Nothing,
     CellRetirementProcessor,
   ] =
@@ -42,8 +43,16 @@ object CellRetirementProcessor:
             retirements <- ZIO.service[CellRetirementRepository]
             topology <- ZIO.service[TopologyRepository]
             client <- ZIO.service[AuthClient]
+            config <- ZIO.service[CentralConfig]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            processor: CellRetirementProcessor = Live(settings, retirements, topology, client, fiberRef)
+            processor: CellRetirementProcessor = Live(
+              settings = settings,
+              repo = retirements,
+              topology = topology,
+              client = client,
+              configuredCell = config.auth.cellId,
+              fiberRef = fiberRef,
+            )
           yield processor,
       )(_.stop())
         // Outside `acquire` on purpose, as for the other processors: acquire is uninterruptible and so would be the fiber.
@@ -83,6 +92,7 @@ object CellRetirementProcessor:
       repo: CellRetirementRepository,
       topology: TopologyRepository,
       client: AuthClient,
+      configuredCell: Option[CellId],
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
   ) extends CellRetirementProcessor:
 
@@ -180,7 +190,14 @@ object CellRetirementProcessor:
           .unless(cells.exists(cell => cell.id == retirement.cellId && cell.state == CellState.Closed))
         now <- Clock.instant
         result <- at(Step.Delete, retirement)(
-          topology.retireCell(retirement.cellId, Some(retirement.heir), Some(retirement.id), lost = false, now = now),
+          topology.retireCell(
+            retirement.cellId,
+            Some(retirement.heir),
+            Some(retirement.id),
+            lost = false,
+            unplacedHere = configuredCell.contains(retirement.cellId),
+            now = now,
+          ),
         )
         _ <- result match
           case RetireResult.Retired =>
@@ -188,6 +205,7 @@ object CellRetirementProcessor:
           // cancelled, or deleted by another instance: nothing is left to do
           case RetireResult.NoSuchRetirement | RetireResult.NoSuchCell => ZIO.unit
           case RetireResult.HeirGone => ZIO.fail(StepFailed(Step.Delete, AuthClient.CellNotRegistered(retirement.heir), retirement))
+          case RetireResult.NotClosed => ZIO.fail(StepFailed(Step.Delete, IllegalStateException("the cell is not closed"), retirement))
           case RetireResult.HoldsUsers | RetireResult.MoveInProgress =>
             ZIO.fail(StepFailed(Step.Delete, IllegalStateException("the cell holds users or is part of a move again"), retirement))
           case RetireResult.HeirRetiring | RetireResult.IsHeir =>

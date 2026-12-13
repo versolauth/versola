@@ -35,7 +35,10 @@ CREATE TABLE user_moves (
     -- The instant the source judged the rows live at, fixed by the first export of the move and given back to it on every later export and
     -- on the completion: a token or a revocation that expires meanwhile is then no change of the rows. Stored with the digest it belongs to.
     live_at     TIMESTAMPTZ
-);
+) WITH (autovacuum_vacuum_scale_factor = 0.02, autovacuum_analyze_scale_factor = 0.05);
+-- Every write of a move changes `not_before`, which `user_moves_due_idx` below holds, so no update of a row is HOT and each leaves a dead entry
+-- in that index until vacuum: the poll of the due moves reads them meanwhile. The table is vacuumed and analysed at 2% and 5% of changed rows
+-- instead of 20% and 10%, as the antifraud tables of `auth` are.
 
 -- What `claimDue` of the processor serves: the unfinished moves in the order it takes them (the longest overdue first), so that it
 -- reads the first rows of the index and neither sorts nor looks at the finished moves, which are most of the table after a drain.
@@ -44,12 +47,25 @@ CREATE INDEX user_moves_due_idx ON user_moves (not_before, started_at, user_id) 
 -- Which rebalance (below) started the move; null for any other. Counted per rebalance for its progress, so the moves of one are
 -- found by it; the row of a later move of the same user replaces this one and takes the attribution with it.
 ALTER TABLE user_moves ADD COLUMN rebalance_id UUID;
-CREATE INDEX user_moves_rebalance_idx ON user_moves (rebalance_id) WHERE rebalance_id IS NOT NULL;
+-- With the phase, so that the count of the moved and failed moves of a rebalance (`list`) is read from the index alone: it counts every move the
+-- rebalance made, which a rebalance of a large cell makes many of.
+CREATE INDEX user_moves_rebalance_idx ON user_moves (rebalance_id, phase) WHERE rebalance_id IS NOT NULL;
+-- The moves of a rebalance that are not finished: what `finishIfComplete` asks of every running rebalance every second. The predicate is the one
+-- of the statement, word for word, so that the planner can use it; the index holds the open moves only, a handful whatever was moved before.
+CREATE INDEX user_moves_open_rebalance_idx ON user_moves (rebalance_id)
+    WHERE rebalance_id IS NOT NULL AND phase NOT IN ('done', 'failed');
+
+-- The moves newest first, which the console lists (`GET /users/moves`) with no filter: read from the index, with no sort of the whole table.
+CREATE INDEX user_moves_started_idx ON user_moves (started_at DESC, user_id);
 
 -- What `countInCell` of the topology answer and the drain and the rebalance of a cell look the users of a cell up by: in the order
 -- of the user id, from a given id on, with no sort. Built on a table with a row per user of the partition, which takes a moment and
 -- a write lock while it runs.
 CREATE INDEX user_directory_cell_idx ON user_directory (cell_id, user_id);
+
+-- The users that have no cell: those created while the installation had one `auth` that named none. Once the operator registers that `auth`'s cell they are
+-- given it (`DirectoryPlacementProcessor`), and the index is empty again; until then it is what counts them and what the batch update walks.
+CREATE INDEX user_directory_unplaced_idx ON user_directory (user_id) WHERE cell_id IS NULL;
 
 -- When the directory row of a user was written: a registration claims the address in central and then creates the user in its cell,
 -- and a crash in between leaves a row with no user behind it. A move of such a row finds the source without the user, and central

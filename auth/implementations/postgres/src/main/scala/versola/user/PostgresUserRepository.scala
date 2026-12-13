@@ -29,38 +29,74 @@ class PostgresUserRepository(
       credential: Either[Email, Phone],
       tenantId: TenantId,
       roleIds: Set[RoleId],
-  ): Task[UserRecord] =
-    // Not behind [[UserWriteFence]]: an account is created for a credential nobody holds, and nobody can be moving one that is not there. (A
-    // credential that is held already only gets its verified claim and the roles, for the account central named just now; the sign-in of a
-    // user who is leaving is refused before a registration is reached.)
-    xa.transactMeasured("register-user"):
-      val (user, _) = findOrCreateSql(userId, credential)
-      if roleIds.nonEmpty then
-        sql"""insert into user_roles (user_id, tenant_id, role_id)
-              select ${user.id}, $tenantId, unnest($roleIds)
-              on conflict do nothing""".update.run()
-      user
+  ): IO[Throwable | DepartureRefusal, UserRecord] =
+    // An account for a credential nobody holds is not behind [[UserWriteFence]]: nobody can be moving a user that is not there. A credential
+    // that is held already (a replica that read an older state did not see it) is a write of that user's rows (the verified claim, the
+    // roles), and is made under the fence of the user: the insert gives way (`do nothing`) and the update that follows is fenced, so that
+    // it cannot change a user whose move has begun.
+    def attempt(remaining: Int): IO[Throwable | DepartureRefusal, UserRecord] =
+      xa.transactMeasured("register-user"):
+        insertNew(userId, credential) match
+          case Some(user) =>
+            addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
+            Right(user)
+          case None => Left(findExisting(credential))
+      .flatMap:
+        case Right(created) => ZIO.succeed(created)
+        // The row was gone again by the time it was looked for (deleted, or moved away): the insert is tried once more, and a move that has
+        // taken it is the refusal of the fence.
+        case Left(None) if remaining > 0 => attempt(remaining - 1)
+        case Left(None) => ZIO.fail(IllegalStateException("a credential conflicted with a user that is not there"))
+        case Left(Some(existing)) =>
+          UserWriteFence.transactMeasured(xa, "register-existing-user")(existing):
+            verifyExisting(existing, credential).map: user =>
+              addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
+              user
+          .flatMap:
+            case Some(user) => ZIO.succeed(user)
+            case None if remaining > 0 => attempt(remaining - 1)
+            case None => ZIO.fail(IllegalStateException("a user disappeared while its credential was registered"))
+    attempt(remaining = 2)
 
-  private def createByEmailQuery(id: UserId, email: Email) =
-    sql"""insert into users (id, email, phone, login, claims, ui_locales)
-          values ($id, $email, null, null, '{"email_verified": true}'::jsonb, null)
-          on conflict (email) where email is not null
-          do update set claims = users.claims || '{"email_verified": true}'::jsonb
-          returning id, email, phone, login, claims, ui_locales, (xmax = 0) as created
-       """.returning[(UserRecord, Boolean)]
+  private def addRoles(userId: UserId, tenantId: TenantId, roleIds: Set[RoleId])(using DbCon): Unit =
+    if roleIds.nonEmpty then
+      sql"""insert into user_roles (user_id, tenant_id, role_id)
+            select $userId, $tenantId, unnest($roleIds)
+            on conflict do nothing""".update.run()
 
-  private def createByPhoneQuery(id: UserId, phone: Phone) =
-    sql"""insert into users (id, email, phone, login, claims, ui_locales)
-          values ($id, null, $phone, null, '{"phone_number_verified": true}'::jsonb, null)
-          on conflict (phone) where phone is not null
-            do update set claims = users.claims || '{"phone_number_verified": true}'::jsonb
-          returning id, email, phone, login, claims, ui_locales, (xmax = 0) as created
-       """.returning[(UserRecord, Boolean)]
-
-  private def findOrCreateSql(userId: UserId, credential: Either[Email, Phone])(using DbCon) =
+  /** The new account of the credential, when nobody held it. */
+  private def insertNew(id: UserId, credential: Either[Email, Phone])(using DbCon): Option[UserRecord] =
     credential match
-      case Left(email) => createByEmailQuery(userId, email).run().head
-      case Right(phone) => createByPhoneQuery(userId, phone).run().head
+      case Left(email) =>
+        sql"""insert into users (id, email, phone, login, claims, ui_locales)
+              values ($id, $email, null, null, '{"email_verified": true}'::jsonb, null)
+              on conflict (email) where email is not null do nothing
+              returning id, email, phone, login, claims, ui_locales
+           """.returning[UserRecord].run().headOption
+      case Right(phone) =>
+        sql"""insert into users (id, email, phone, login, claims, ui_locales)
+              values ($id, null, $phone, null, '{"phone_number_verified": true}'::jsonb, null)
+              on conflict (phone) where phone is not null do nothing
+              returning id, email, phone, login, claims, ui_locales
+           """.returning[UserRecord].run().headOption
+
+  private def findExisting(credential: Either[Email, Phone])(using DbCon): Option[UserId] =
+    credential match
+      case Left(email) => findByEmailQuery(email).run().headOption.map(_.id)
+      case Right(phone) => findByPhoneQuery(phone).run().headOption.map(_.id)
+
+  /** The verified claim of the contact a confirmed code was just sent to, on the user that holds it (`None` when no such user is left). */
+  private def verifyExisting(id: UserId, credential: Either[Email, Phone])(using DbCon, Held): Option[UserRecord] =
+    UserWriteFence.requireFor(id)
+    credential match
+      case Left(email) =>
+        sql"""update users set claims = claims || '{"email_verified": true}'::jsonb
+              where id = $id and email = $email
+              returning id, email, phone, login, claims, ui_locales""".returning[UserRecord].run().headOption
+      case Right(phone) =>
+        sql"""update users set claims = claims || '{"phone_number_verified": true}'::jsonb
+              where id = $id and phone = $phone
+              returning id, email, phone, login, claims, ui_locales""".returning[UserRecord].run().headOption
 
   override def find(id: UserId): Task[Option[UserRecord]] =
     xa.connectMeasured("find-user"):

@@ -6,6 +6,7 @@ import versola.central.configuration.topology.{
   CellId,
   CellRecord,
   CellState,
+  CellUpdate,
   PartitionId,
   PartitionRecord,
   RegionId,
@@ -238,7 +239,14 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           for
             _ <- cells(env, 1, 2)
             _ <- env.retirements.create(retirement(1, from = 1, heir = 2))
-            result <- env.topology.retireCell(cellId(1), Some(cellId(2)), Some(idOf(1)), lost = false, now = later(3))
+            result <- env.topology.retireCell(
+              id = cellId(1),
+              heir = Some(cellId(2)),
+              retirement = Some(idOf(1)),
+              lost = false,
+              unplacedHere = false,
+              now = later(3),
+            )
             stored <- env.topology.getCells
             retired <- env.topology.getRetiredCells
             retirements <- env.retirements.all
@@ -252,8 +260,9 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
         test("when the heir is retired in turn, the rows that named it name its heir, so that the table has no chains") {
           for
             _ <- cells(env, 1, 2, 3)
-            _ <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = true, now = later(1))
-            _ <- env.topology.retireCell(cellId(2), Some(cellId(3)), None, lost = false, now = later(2))
+            _ <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = true, unplacedHere = false, now = later(1))
+            _ <-
+              env.topology.retireCell(id = cellId(2), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = false, now = later(2))
             retired <- env.topology.getRetiredCells
           yield assertTrue(
             retired.filter(_.cellId.startsWith("retire-spec-")).map(row => row.cellId -> row.heir).toMap ==
@@ -263,9 +272,9 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
         test("a cell deleted with no heir records nothing, and one that is not there is not deleted") {
           for
             _ <- cells(env, 1)
-            result <- env.topology.retireCell(cellId(1), None, None, lost = false, now = t0)
+            result <- env.topology.retireCell(id = cellId(1), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
             retired <- env.topology.getRetiredCells
-            missing <- env.topology.retireCell(cellId(1), None, None, lost = false, now = t0)
+            missing <- env.topology.retireCell(id = cellId(1), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
           yield assertTrue(result == RetireResult.Retired, !retired.exists(_.cellId.startsWith("retire-spec-")), missing == RetireResult.NoSuchCell)
         },
         test("nothing is deleted when the retirement was cancelled, when the heir is not registered or is the cell itself") {
@@ -273,9 +282,16 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             _ <- cells(env, 1, 2)
             _ <- env.retirements.create(retirement(1, from = 1, heir = 2))
             _ <- env.retirements.cancel(idOf(1))
-            cancelled <- env.topology.retireCell(cellId(1), Some(cellId(2)), Some(idOf(1)), lost = false, now = t0)
-            noHeir <- env.topology.retireCell(cellId(1), Some(cellId(9)), None, lost = false, now = t0)
-            itself <- env.topology.retireCell(cellId(1), Some(cellId(1)), None, lost = false, now = t0)
+            cancelled <- env.topology.retireCell(
+              id = cellId(1),
+              heir = Some(cellId(2)),
+              retirement = Some(idOf(1)),
+              lost = false,
+              unplacedHere = false,
+              now = t0,
+            )
+            noHeir <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(9)), retirement = None, lost = false, unplacedHere = false, now = t0)
+            itself <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(1)), retirement = None, lost = false, unplacedHere = false, now = t0)
             stored <- env.topology.getCells
             retired <- env.topology.getRetiredCells
           yield assertTrue(
@@ -290,7 +306,14 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           for
             _ <- cells(env, 1, 2, 3)
             _ <- env.retirements.create(retirement(1, from = 3, heir = 2))
-            result <- env.topology.retireCell(cellId(1), Some(cellId(2)), Some(idOf(1)), lost = false, now = t0)
+            result <- env.topology.retireCell(
+              id = cellId(1),
+              heir = Some(cellId(2)),
+              retirement = Some(idOf(1)),
+              lost = false,
+              unplacedHere = false,
+              now = t0,
+            )
             stored <- env.topology.getCells
           yield assertTrue(result == RetireResult.NoSuchRetirement, stored.size == 3)
         },
@@ -299,12 +322,20 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             _ <- cells(env, 1, 2, 3)
             _ <- env.retirements.create(retirement(1, from = 2, heir = 3))
             // 1 to 2, while 2 is being retired to 3
-            heirRetiring <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = false, now = t0)
+            heirRetiring <-
+              env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = t0)
             // 3 is the heir of the retirement of 2
-            isHeir <- env.topology.retireCell(cellId(3), None, None, lost = false, now = t0)
-            lostIsHeir <- env.topology.retireCell(cellId(3), None, None, lost = true, now = t0)
+            isHeir <- env.topology.retireCell(id = cellId(3), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
+            lostIsHeir <- env.topology.retireCell(id = cellId(3), heir = None, retirement = None, lost = true, unplacedHere = false, now = t0)
             // the retirement under way is completed: 2 is deleted with its own retirement, which is not a retirement of its heir
-            done <- env.topology.retireCell(cellId(2), Some(cellId(3)), Some(idOf(1)), lost = false, now = t0)
+            done <- env.topology.retireCell(
+              id = cellId(2),
+              heir = Some(cellId(3)),
+              retirement = Some(idOf(1)),
+              lost = false,
+              unplacedHere = false,
+              now = t0,
+            )
             stored <- env.topology.getCells
             retired <- env.topology.getRetiredCells
           yield assertTrue(
@@ -316,33 +347,106 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             retired.filter(_.cellId.startsWith("retire-spec-")).map(_.cellId) == Vector(cellId(2)),
           )
         },
+        test("a user of no cell is held by the cell of the configured auth, and by no other") {
+          val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000005"))
+          for
+            _ <- cells(env, 1, 2, 3)
+            _ <- env.users.create(
+              user = UserDirectoryRecord(user, None),
+              identifiers = List(key.email(Email("unplaced-spec@example.com"))),
+              event = OutboxEvent.UpsertUser(userId = user, version = idOf(5), email = None, phone = None, login = None),
+              eventId = UUID.randomUUID(),
+            )
+            other <- env.topology.retireCell(id = cellId(2), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = false, now = t0)
+            held <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = true, now = t0)
+            lost <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(3)), retirement = None, lost = true, unplacedHere = true, now = t0)
+          yield assertTrue(other == RetireResult.Retired, held == RetireResult.HoldsUsers, lost == RetireResult.Retired)
+        },
+        test(
+          "the users a cell holds are one decision: its own users hold it whether or not it is the configured one, the unplaced ones only when it is",
+        ) {
+          val placed = UserId(UUID.fromString("00000000-0000-0000-0000-000000000006"))
+          val unplaced = UserId(UUID.fromString("00000000-0000-0000-0000-000000000007"))
+          def create(user: UserId, in: Option[CellId], email: String) =
+            env.users.create(
+              user = UserDirectoryRecord(user, in),
+              identifiers = List(key.email(Email(email))),
+              event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+              eventId = UUID.randomUUID(),
+            )
+          for
+            _ <- cells(env, 1, 2, 3)
+            _ <- create(placed, Some(cellId(1)), "held-placed-spec@example.com")
+            _ <- create(unplaced, None, "held-unplaced-spec@example.com")
+            ownAsOther <-
+              env.topology.retireCell(id = cellId(1), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = false, now = t0)
+            ownAsConfigured <-
+              env.topology.retireCell(id = cellId(1), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = true, now = t0)
+            // the user of no cell is placed in cell 3 by the placement; cell 2 has none of its own and the unplaced one is no longer there
+            placedNow <- env.users.placeUnplaced(cellId(3), 10)
+            emptyAsConfigured <-
+              env.topology.retireCell(id = cellId(2), heir = Some(cellId(3)), retirement = None, lost = false, unplacedHere = true, now = t0)
+          yield assertTrue(
+            ownAsOther == RetireResult.HoldsUsers,
+            ownAsConfigured == RetireResult.HoldsUsers,
+            placedNow == 1,
+            emptyAsConfigured == RetireResult.Retired,
+          )
+        },
+        test("a cell that was opened again after the caller looked is not deleted, and one that is closed again is") {
+          for
+            _ <- cells(env, 1, 2)
+            _ <- env.topology.updateCell(cell(1, CellState.Open))
+            open <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = t0)
+            openLost <-
+              env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = true, unplacedHere = false, now = t0)
+            _ <- env.topology.updateCell(cell(1, CellState.Closed))
+            closed <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = t0)
+          yield assertTrue(open == RetireResult.NotClosed, openLost == RetireResult.NotClosed, closed == RetireResult.Retired)
+        },
+        test("a cell that has a retirement is not given a state but closed, and one that has none is") {
+          for
+            _ <- cells(env, 1, 2)
+            _ <- env.retirements.create(retirement(1, from = 1, heir = 2))
+            refused <- env.topology.updateCell(cell(1, CellState.Open))
+            stillClosed <- env.topology.updateCell(cell(1, CellState.Closed))
+            free <- env.topology.updateCell(cell(2, CellState.Open))
+            stored <- env.topology.getCells
+          yield assertTrue(
+            refused == CellUpdate.Retiring,
+            stillClosed == CellUpdate.Updated,
+            free == CellUpdate.Updated,
+            stored.map(c => (c.id, c.state)) == Vector((cellId(1), CellState.Closed), (cellId(2), CellState.Open)),
+          )
+        },
         test("a cell the directory places users in, or that is part of an unfinished move, is not deleted, unless it is lost") {
           val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
           for
-            _ <- cells(env, 1, 2)
+            _ <- cells(env, 1, 2, 3)
             _ <- env.users.create(
               user = UserDirectoryRecord(user, Some(cellId(1))),
               identifiers = List(key.email(Email("retire-spec@example.com"))),
               event = OutboxEvent.UpsertUser(userId = user, version = idOf(1), email = None, phone = None, login = None),
               eventId = UUID.randomUUID(),
             )
-            holds <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = false, now = t0)
-            lost <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = true, now = t0)
+            holds <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = t0)
+            lost <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = true, unplacedHere = false, now = t0)
             _ <- env.moves.start(moveOf(UserId(UUID.fromString("00000000-0000-0000-0000-000000000002")), cellId(2), cellId(3)))
-            // the move names the cell 3, which is not registered: the cell 2 is the source of an unfinished move
-            moving <- env.topology.retireCell(cellId(2), None, None, lost = false, now = t0)
+            // the cell 2 is the source of an unfinished move
+            moving <- env.topology.retireCell(id = cellId(2), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
             stored <- env.topology.getCells
           yield assertTrue(
             holds == RetireResult.HoldsUsers,
             lost == RetireResult.Retired,
             moving == RetireResult.MoveInProgress,
-            stored.map(_.id) == Vector(cellId(2)),
+            stored.map(_.id) == Vector(cellId(2), cellId(3)),
           )
         },
         test("the retired cells are listed, and the cell that is gone can be registered by the storage: refusing it is the service's rule") {
           for
             _ <- cells(env, 1, 2)
-            _ <- env.topology.retireCell(cellId(1), Some(cellId(2)), None, lost = false, now = later(7))
+            _ <-
+              env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = later(7))
             retired <- env.topology.getRetiredCells
           yield assertTrue(retired.exists(row => row.cellId == cellId(1) && row.heir == cellId(2) && row.retiredAt == later(7)))
         },

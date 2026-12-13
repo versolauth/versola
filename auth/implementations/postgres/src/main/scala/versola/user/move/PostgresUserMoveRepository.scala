@@ -7,9 +7,10 @@ import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.user.PostgresUserRepository
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
-import versola.user.move.UserMoveRepository.{Completed, Written}
+import versola.user.move.UserMoveRepository.{ArrivalEvent, Completed, MovedOut, OwedArrival, Written}
 import versola.util.postgres.BasicCodecs
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
+import zio.json.*
 import zio.json.ast.Json
 import zio.{Chunk, Clock, Task, ZLayer}
 
@@ -130,14 +131,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           VALUES (${user.id}, ${user.email}, ${user.phone}, ${user.login}, ${user.claims}, ${textArray(user.uiLocales)}, ${user.lastVersion})
        """.update.run()
     val passwordIdsFree = document.passwords.forall(password => !exists(sql"SELECT 1 FROM user_passwords WHERE id = ${password.id}"))
+    // The sequence is moved past the copied ids before any is inserted: a `create-password` of this cell that runs while the rows are being
+    // written draws from the sequence, and must not be given an id that is about to be taken. (`setval` is not transactional, so it is
+    // visible to it at once, and it never lowers the sequence.)
+    if passwordIdsFree && document.passwords.nonEmpty then
+      val highest = document.passwords.map(_.id).max
+      sql"SELECT setval(pg_get_serial_sequence('user_passwords', 'id'), GREATEST($NextPasswordId, $highest))".query[Long].run()
     document.passwords.sortBy(_.id).foreach: password =>
       val id = if passwordIdsFree then sql"${password.id}" else NextPasswordId
       sql"""INSERT INTO user_passwords (id, user_id, password, salt, created_at, expires_at)
             VALUES ($id, $userId, ${password.password}, ${password.salt}, ${password.createdAt}, ${password.expiresAt})""".update.run()
-    if passwordIdsFree && document.passwords.nonEmpty then
-      val highest = document.passwords.map(_.id).max
-      // Never lowers the sequence: it takes a value, and sets it to the greater of that and the highest id given.
-      sql"SELECT setval(pg_get_serial_sequence('user_passwords', 'id'), GREATEST($NextPasswordId, $highest))".query[Long].run()
     document.passkeys.foreach: passkey =>
       sql"""INSERT INTO passkeys (id, user_id, public_key, signature_counter, device_type, backed_up, backup_eligible, transports,
                                   attestation_object, client_data_json, aaguid, name, last_used_at, created_at, updated_at)
@@ -216,10 +219,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             sql"DELETE FROM departed_users WHERE user_id = $userId".update.run()
             document.refreshTokens.foreach(token => sql"DELETE FROM departed_refresh_tokens WHERE id = ${token.id}".update.run())
             document.sessions.foreach(session => sql"DELETE FROM departed_sessions WHERE id = ${session.id}".update.run())
-            sql"""INSERT INTO user_arrivals (user_id, move_id, from_cell, state, at)
-                  VALUES ($userId, ${document.moveId}, $from, ${ArrivalState.Pending.value}, $at)
+            sql"""INSERT INTO user_arrivals (user_id, move_id, from_cell, state, at, audit_owed)
+                  VALUES ($userId, ${document.moveId}, $from, ${ArrivalState.Pending.value}, $at, ${ArrivalEvent.MovedIn.value})
                   ON CONFLICT (user_id) DO UPDATE
-                  SET move_id = excluded.move_id, from_cell = excluded.from_cell, state = excluded.state, at = excluded.at""".update.run()
+                  SET move_id = excluded.move_id, from_cell = excluded.from_cell, state = excluded.state, at = excluded.at,
+                      audit_owed = excluded.audit_owed""".update.run()
             Written.Inserted
 
   override def keep(userId: UserId, moveId: UUID, at: Instant): Task[Boolean] =
@@ -229,21 +233,62 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""UPDATE user_arrivals SET state = ${ArrivalState.Kept.value}, at = $at
             WHERE user_id = $userId AND move_id = $moveId AND state <> ${ArrivalState.Discarded.value}""".update.run() > 0
 
-  override def discard(userId: UserId, moveId: UUID, at: Instant): Task[Option[String]] =
+  override def discard(userId: UserId, moveId: UUID, from: String, at: Instant): Task[Option[String]] =
     xa.transactMeasured("discard-user-arrival"):
       lock(userId)
       findArrival(userId) match
-        case Some((arrived, from, state)) if arrived == moveId && ArrivalState.parse(state).contains(ArrivalState.Pending) =>
+        case Some((arrived, source, state)) if arrived == moveId && ArrivalState.parse(state).contains(ArrivalState.Pending) =>
           PostgresUserRepository.purge(userId)
           // Their revocations came with the rows and go with them; the cell the user stays in still holds its own.
           sql"DELETE FROM auth_revocations WHERE user_id = $userId".update.run()
-          sql"UPDATE user_arrivals SET state = ${ArrivalState.Discarded.value}, at = $at WHERE user_id = $userId".update.run()
-          Some(from)
-        case _ => None
+          sql"""UPDATE user_arrivals SET state = ${ArrivalState.Discarded.value}, at = $at, audit_owed = ${ArrivalEvent.Discarded.value}
+                WHERE user_id = $userId""".update.run()
+          Some(source)
+        // This move was done with (kept) or abandoned already.
+        case Some((arrived, _, _)) if arrived == moveId => None
+        // Another move's arrival, or the user is here by other means: theirs, and a write of this move is refused as taken.
+        case _ if exists(sql"SELECT 1 FROM users WHERE id = $userId") => None
+        // Nothing here: the envelope of the move may still be written, and is refused from now on. The row of an earlier move that the user
+        // has left is replaced (it only remembers that move, whose envelope is long past).
+        case _ =>
+          sql"""INSERT INTO user_arrivals (user_id, move_id, from_cell, state, at, audit_owed)
+                VALUES ($userId, $moveId, $from, ${ArrivalState.Discarded.value}, $at, NULL)
+                ON CONFLICT (user_id) DO UPDATE
+                SET move_id = excluded.move_id, from_cell = excluded.from_cell, state = excluded.state, at = excluded.at,
+                    audit_owed = excluded.audit_owed""".update.run()
+          None
+
+  override def arrivalOwed(userId: UserId, moveId: UUID): Task[Option[OwedArrival]] =
+    xa.connectMeasured("read-user-arrival-owed"):
+      sql"SELECT audit_owed, from_cell FROM user_arrivals WHERE user_id = $userId AND move_id = $moveId AND audit_owed IS NOT NULL"
+        .query[(String, String)].run().headOption.flatMap((event, from) => ArrivalEvent.parse(event).map(OwedArrival(_, from)))
+
+  override def arrivalRecorded(userId: UserId, moveId: UUID): Task[Unit] =
+    xa.transactMeasured("record-user-arrival-owed"):
+      sql"UPDATE user_arrivals SET audit_owed = NULL WHERE user_id = $userId AND move_id = $moveId".update.run()
+      ()
+
+  override def movedOutOwed(userId: UserId, moveId: UUID): Task[Option[MovedOut]] =
+    xa.connectMeasured("read-user-moved-out-owed"):
+      sql"SELECT to_cell, moved_out_audit FROM user_departures WHERE user_id = $userId AND move_id = $moveId AND moved_out_audit IS NOT NULL"
+        .query[(String, String)].run().headOption.flatMap: (cell, stored) =>
+          stored.fromJson[PostgresUserMoveRepository.MovedOutAudit].toOption.map(audit =>
+            MovedOut(cell = cell, changed = audit.changed, leftOut = audit.leftOut),
+          )
+
+  override def movedOutRecorded(userId: UserId, moveId: UUID): Task[Unit] =
+    xa.transactMeasured("record-user-moved-out-owed"):
+      sql"UPDATE user_departures SET moved_out_audit = NULL WHERE user_id = $userId AND move_id = $moveId".update.run()
+      ()
 
   override def removeStaleArrivals(olderThan: Instant): Task[Int] =
     xa.transactMeasured("remove-stale-user-arrivals"):
-      sql"""DELETE FROM user_arrivals WHERE at < $olderThan AND NOT EXISTS (SELECT 1 FROM users WHERE users.id = user_arrivals.user_id)"""
+      // An arrival is remembered so that the envelope of its move is not taken again, and past `olderThan` (a day, an envelope lives minutes)
+      // there is none to take, whether the user is here or not: a `kept` or `discarded` row goes with no look at `users`. A `pending` one is
+      // the move still in progress while its user is here, and is removed once the user is not.
+      sql"""DELETE FROM user_arrivals
+            WHERE at < $olderThan
+              AND (state <> ${ArrivalState.Pending.value} OR NOT EXISTS (SELECT 1 FROM users WHERE users.id = user_arrivals.user_id))"""
         .update.run()
 
   override def complete(
@@ -290,7 +335,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                     SET public_id = excluded.public_id, to_cell = excluded.to_cell, expires_at = excluded.expires_at,
                         moved_at = excluded.moved_at""".update.run()
             PostgresUserRepository.purge(userId)
-            sql"UPDATE user_departures SET state = ${DepartureState.Moved.value}, at = $now WHERE user_id = $userId".update.run()
+            // The event the completion owes is written with it, and cleared when it is recorded.
+            val owed = PostgresUserMoveRepository.MovedOutAudit(
+              changed = changed,
+              leftOut = shaped.fold(Map.empty[String, Int])(_.leftOut.map((kind, count) => kind.code -> count)),
+            ).toJson
+            sql"""UPDATE user_departures SET state = ${DepartureState.Moved.value}, at = $now, moved_out_audit = $owed
+                  WHERE user_id = $userId""".update.run()
             // The tombstones above are what a request with a token or a session cookie of the user is answered `moved` from.
             if tokens.nonEmpty || sessions.nonEmpty then PostgresUserDepartureRepository.notifyChanged()
             Completed.Moved(
@@ -302,6 +353,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             )
 
 object PostgresUserMoveRepository:
+  /** The details of the event a completion owes, as stored in `user_departures.moved_out_audit`. */
+  private[move] case class MovedOutAudit(changed: Boolean, leftOut: Map[String, Int]) derives JsonCodec
+
   /** The lock of a user's arrival: `pg_advisory_xact_lock(hashtext(<user id>))`, the one-argument form, held until the transaction ends. It
     * is taken by the writing of an arrival, its keeping and its discarding, and by the import of a retired cell's tombstones for a user
     * ([[PostgresUserDepartureRepository.importTombstones]]), so that the import's check "this cell holds no such user" and its insert are

@@ -2,7 +2,7 @@ package versola.users
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.central.configuration.topology.CellId
+import versola.central.configuration.topology.{CellId, CellState}
 import versola.central.users.{CellRetirement, CellRetirementRepository, RetirementStart, RetirementState}
 import versola.util.postgres.BasicCodecs
 import zio.{Duration, Task, ZLayer}
@@ -14,6 +14,8 @@ class PostgresCellRetirementRepository(xa: TransactorZIO) extends CellRetirement
 
   given DbCodec[CellId] = DbCodec.StringCodec.biMap(CellId(_), identity[String])
   given DbCodec[Instant] = DbCodec.InstantCodec
+  given DbCodec[CellState] =
+    DbCodec.StringCodec.biMap(code => CellState.from(code).fold(message => throw IllegalStateException(message), identity), _.code)
   given DbCodec[RetirementState] =
     DbCodec.StringCodec.biMap(code => RetirementState.from(code).fold(message => throw IllegalStateException(message), identity), _.code)
   given DbCodec[CellRetirement] = DbCodec.derived
@@ -29,6 +31,9 @@ class PostgresCellRetirementRepository(xa: TransactorZIO) extends CellRetirement
       if count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.cellId}") == 0 ||
         count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.heir}") == 0
       then RetirementStart.Gone
+      // read under the lock: a cell opened again since the caller looked is not handed over
+      else if sql"SELECT state FROM cells WHERE id = ${retirement.cellId}".query[CellState].run().headOption.exists(_ != CellState.Closed) then
+        RetirementStart.NotClosed
       else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.cellId}") > 0 then RetirementStart.CellRetiring
       else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.heir}") > 0 then RetirementStart.HeirRetiring
       else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE heir = ${retirement.cellId}") > 0 then RetirementStart.CellIsHeir

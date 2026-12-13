@@ -7,7 +7,12 @@
 -- its cell (a single `auth` needs no registry to work), and the claim of a user must not wait for that.
 CREATE TABLE user_directory (
     user_id UUID NOT NULL PRIMARY KEY,
-    cell_id TEXT
+    cell_id TEXT,
+    -- The id (and version) of the user's latest event in `user_outbox`, kept here because the outbox row is deleted once it is delivered. A new event
+    -- of the user is queued under an id greater than this, taken under the lock of this row, so that the events of one user are ordered by the order
+    -- the locks were taken in, and a cell, which applies a change only if its version is greater than the one it has, ends where the directory does.
+    -- Null for a user that has had no event of central's (a user `auth` created and claimed).
+    last_event_id UUID
 );
 
 -- One row per identifier of a user. `mac` is the keyed BLAKE3 of the identifier as `auth` stores it (a phone is

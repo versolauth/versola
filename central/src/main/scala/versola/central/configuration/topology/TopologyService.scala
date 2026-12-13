@@ -372,7 +372,12 @@ object TopologyService:
           clientSecretsSecret = config.clientSecretsSecret,
         )
         created <- repository.createCell(record, handoffKey)
-        _ <- ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists")).unless(created)
+        _ <- created match
+          case CellCreation.Created => ZIO.unit
+          case CellCreation.Exists => ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists"))
+          // decided again inside the transaction: a retirement of the id may have committed since the check above
+          case CellCreation.Retired =>
+            ZIO.fail(TopologyError.Conflict(s"cell id '${record.id}' belongs to a cell that was deleted, or answers for one, and is not used again"))
         _ <- HandoffKeyEvents.record(audit, CentralAudit.CellHandoffKeyCreated, handoffKey)
       yield ()
 
@@ -410,7 +415,12 @@ object TopologyService:
           checkOpening(record.id, record.regionId, regions, others = Some(cells)),
         )
         updated <- repository.updateCell(record)
-        _ <- ZIO.fail(TopologyError.Missing(s"cell '${record.id}' does not exist")).unless(updated)
+        _ <- updated match
+          case CellUpdate.Updated => ZIO.unit
+          case CellUpdate.NoSuchCell => ZIO.fail(TopologyError.Missing(s"cell '${record.id}' does not exist"))
+          // decided again inside the transaction, under the lock of the cell's row: a retirement may have been recorded since the check above
+          case CellUpdate.Retiring =>
+            ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' is being retired: it stays closed, cancel the retirement first"))
       yield ()
 
     /** A cell put into the open state by a change of an existing cell (never at creation: a cell is registered before its auth is started, so it cannot answer yet) answers what it is configured with, and agrees with every other cell of its partition that
@@ -461,7 +471,7 @@ object TopologyService:
           s"cell '$id' is the heir of the retirement of cell '${under.find(_.heir == id).fold("")(_.cellId)}': wait for it, or cancel it",
         ))
           .when(under.exists(_.heir == id))
-        held <- if lost then ZIO.succeed(0L) else users.countInCell(id)
+        held <- if lost then ZIO.succeed(0L) else users.countInCell(id, withUnplaced = config.auth.cellId.contains(id))
         _ <- ZIO.fail(TopologyError.Conflict(s"cell '$id' still holds $held user(s) in the directory: they are moved out first"))
           .when(held > 0)
         _ <- ZIO.unless(lost)(checkNoMoves(id))
@@ -502,7 +512,7 @@ object TopologyService:
     ): IO[Throwable | TopologyError, CellDeletion] =
       for
         now <- Clock.instant
-        result <- repository.retireCell(id, heir, retirement = None, lost = lost, now = now)
+        result <- repository.retireCell(id, heir, retirement = None, lost = lost, unplacedHere = config.auth.cellId.contains(id), now = now)
         _ <- retired(id, result)
       yield CellDeletion.Deleted(discarded)
 
@@ -510,6 +520,7 @@ object TopologyService:
     private def retired(id: CellId, result: RetireResult): IO[TopologyError, Unit] = result match
       case RetireResult.Retired => ZIO.unit
       case RetireResult.NoSuchCell => ZIO.fail(TopologyError.Missing(s"cell '$id' does not exist"))
+      case RetireResult.NotClosed => ZIO.fail(TopologyError.Conflict(s"cell '$id' is not closed any more: only a closed cell is deleted"))
       case RetireResult.NoSuchRetirement => ZIO.fail(TopologyError.Conflict(s"the retirement of cell '$id' was cancelled"))
       case RetireResult.HeirGone => ZIO.fail(TopologyError.Conflict(s"the heir of cell '$id' is not registered any more"))
       case RetireResult.HoldsUsers => ZIO.fail(TopologyError.Conflict(s"cell '$id' still holds user(s) in the directory: they are moved out first"))
@@ -565,6 +576,8 @@ object TopologyService:
             ZIO.fail(TopologyError.Conflict(s"cell '${cell.id}' is the heir of a retirement that is under way: wait for it, or cancel it"))
           case RetirementStart.Gone =>
             ZIO.fail(TopologyError.Conflict(s"cell '${cell.id}' or its heir '$accepted' is not registered any more"))
+          case RetirementStart.NotClosed =>
+            ZIO.fail(TopologyError.Conflict(s"cell '${cell.id}' is not closed any more: only a closed cell is deleted"))
       yield CellDeletion.Retiring(id, accepted, discarded)
 
     override def cancelRetirement(id: UUID): IO[Throwable | TopologyError, Unit] =
@@ -650,7 +663,7 @@ object TopologyService:
         known <- memo.get.map(_.get(cell).filter(entry => now.isBefore(entry.at.plus(config.userMoves.cellStatusTtl))))
         held <- known.fold(
           for
-            count <- users.countInCell(cell)
+            count <- users.countInCell(cell, withUnplaced = config.auth.cellId.contains(cell))
             departures <- summaryOf(cell)
             history <- auditHistoryOf(cell)
             held = Held(users = count, departures = departures, history = history)

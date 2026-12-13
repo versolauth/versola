@@ -325,18 +325,29 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       },
     ),
     suite("DELETE /users/arrivals")(
+      test("is 400 with invalid_cell when the service refuses the cell the move came from") {
+        val service = stub[UserMoves]
+        for
+          _ = service.forgetArrival.returnsWith(ZIO.fail(MoveError.InvalidCell))
+          response <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId&moveId=$move&from=not%20a%20cell").toOption.get), service)
+          body <- response.body.asString
+        yield assertTrue(response.status == Status.BadRequest, body == """{"error":"invalid_cell"}""")
+      },
       test("is 204, also when there is nothing to remove") {
         val service = stub[UserMoves]
         for
           _ = service.forgetArrival.returnsWith(ZIO.unit)
-          response <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId&moveId=$move").toOption.get), service)
-          bad <- call(Request.delete(URL.decode(s"/users/arrivals?userId=nobody&moveId=$move").toOption.get), service)
-          noMove <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId").toOption.get), service)
+          response <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId&moveId=$move&from=kz-1").toOption.get), service)
+          bad <- call(Request.delete(URL.decode(s"/users/arrivals?userId=nobody&moveId=$move&from=kz-1").toOption.get), service)
+          noMove <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId&from=kz-1").toOption.get), service)
+          noFrom <- call(Request.delete(URL.decode(s"/users/arrivals?userId=$userId&moveId=$move").toOption.get), service)
         yield assertTrue(
           response.status == Status.NoContent,
-          service.forgetArrival.calls == List((userId, moveId)),
+          service.forgetArrival.calls == List((userId, moveId, "kz-1")),
           bad.status == Status.BadRequest,
           noMove.status == Status.BadRequest,
+          // the cell the move came from is part of the request: without it the abandoned move cannot be recorded
+          noFrom.status == Status.BadRequest,
         )
       },
     ),

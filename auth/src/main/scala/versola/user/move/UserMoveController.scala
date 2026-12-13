@@ -157,10 +157,12 @@ object UserMoveController extends Controller:
 
   val forgetArrivalEndpoint =
     Method.DELETE / "users" / "arrivals" -> handler { (request: Request) =>
-      for
-        _ <- authorizeInternal(request)
-        userId <- request.url.queryZIO[UserId]("userId")
-        moveId <- request.url.queryZIO[UUID]("moveId")
-        _ <- ZIO.serviceWithZIO[UserMoves](_.forgetArrival(userId, moveId))
-      yield Response.status(Status.NoContent)
+      answered:
+        for
+          _ <- authorizeInternal(request)
+          userId <- request.url.queryZIO[UserId]("userId")
+          moveId <- request.url.queryZIO[UUID]("moveId")
+          from <- request.url.queryZIO[String]("from")
+          _ <- ZIO.serviceWithZIO[UserMoves](_.forgetArrival(userId = userId, moveId = moveId, from = from))
+        yield Response.status(Status.NoContent)
     }

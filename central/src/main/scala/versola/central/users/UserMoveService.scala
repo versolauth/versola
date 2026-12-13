@@ -1,5 +1,6 @@
 package versola.central.users
 
+import versola.central.CentralConfig
 import versola.central.configuration.topology.{CellId, CellState, TopologyRepository}
 import versola.util.SecureRandom
 import zio.{Clock, IO, Task, ZIO, ZLayer}
@@ -42,11 +43,30 @@ trait UserMoveService:
 
 object UserMoveService:
   val live: ZLayer[
-    UserRepository & UserMoveRepository & TopologyRepository & SecureRandom & CellFingerprints & CellRetirementRepository,
+    UserRepository & UserMoveRepository & TopologyRepository & SecureRandom & CellFingerprints & CellRetirementRepository & CentralConfig,
     Nothing,
     UserMoveService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _))
+    ZLayer.fromFunction(
+      (
+          users: UserRepository,
+          moves: UserMoveRepository,
+          topology: TopologyRepository,
+          random: SecureRandom,
+          fingerprints: CellFingerprints,
+          retirements: CellRetirementRepository,
+          config: CentralConfig,
+      ) =>
+        Impl(
+          users = users,
+          moves = moves,
+          topology = topology,
+          secureRandom = random,
+          fingerprints = fingerprints,
+          retirements = retirements,
+          configuredCell = config.auth.cellId,
+        ),
+    )
 
   class Impl(
       users: UserRepository,
@@ -55,12 +75,15 @@ object UserMoveService:
       secureRandom: SecureRandom,
       fingerprints: CellFingerprints,
       retirements: CellRetirementRepository,
+      configuredCell: Option[CellId],
   ) extends UserMoveService:
     override def start(userId: UserId, to: CellId): IO[MoveRefusal | Throwable, Unit] =
       for
         user <- users.find(userId).someOrFail(MoveRefusal.NoSuchUser)
-        from <- ZIO.fromOption(user.cellId).orElseFail(MoveRefusal.NoCell)
         cells <- topology.getCells
+        // a user of no cell is a user of the configured `auth`'s cell once it is registered ([[UserPlacement]]); with none, there is no source to name
+        from <-
+          ZIO.fromOption(UserPlacement.cellOf(stored = user.cellId, configured = configuredCell, registered = cells)).orElseFail(MoveRefusal.NoCell)
         regions <- topology.getRegions
         target <- ZIO.fromOption(cells.find(_.id == to)).orElseFail(MoveRefusal.TargetNotRegistered)
         _ <- ZIO.fail(MoveRefusal.SameCell).when(from == to)
@@ -75,6 +98,8 @@ object UserMoveService:
         _ <- ZIO.fail(MoveRefusal.TargetRetiring).when(retiring.exists(_.cellId == to))
         // last, so that the cheaper refusals are not answered by a call to two cells; a cell that does not answer is a refusal too
         _ <- fingerprints.check(Vector(from, to)).mapError(MoveRefusal.of)
+        // the row names the cell the move leaves, so that the flip, the drain and the counts find the user there; not before the refusals above
+        _ <- ZIO.when(user.cellId.isEmpty)(users.place(userId, from))
         now <- Clock.instant
         // new at every start: it binds what the target is given to this move and to no earlier one
         moveId <- secureRandom.nextUUIDv7
@@ -96,7 +121,12 @@ object UserMoveService:
             liveAt = None,
           ),
         )
-        _ <- ZIO.fail(MoveRefusal.InProgress).unless(started)
+        // decided again inside the transaction that records the move, under the lock of the target's row
+        _ <- started match
+          case MoveStart.Started => ZIO.unit
+          case MoveStart.InProgress => ZIO.fail(MoveRefusal.InProgress)
+          case MoveStart.TargetGone => ZIO.fail(MoveRefusal.TargetNotRegistered)
+          case MoveStart.TargetRetiring => ZIO.fail(MoveRefusal.TargetRetiring)
       yield ()
 
     override def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]] =
