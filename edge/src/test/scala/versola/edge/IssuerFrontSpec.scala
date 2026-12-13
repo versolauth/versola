@@ -3,9 +3,10 @@ package versola.edge
 import io.opentelemetry.api
 import versola.edge.model.EdgeId
 import versola.util.Secret
-import versola.util.http.MovedReplay
+import versola.util.http.{MovedReplay, Observability}
 import zio.*
 import zio.http.*
+import zio.logging.logContext
 import zio.metrics.{Metric, MetricLabel}
 import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
@@ -527,8 +528,82 @@ object IssuerFrontSpec extends ZIOSpecDefault:
             call(Request.get(url("https://idp.example/challenge")).addHeader(Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")))
           reached <- hosts(seen)
           aside <- cells.aside
-        // the route is sandboxed here, so the failure reaches the caller as a server error answer
-        yield assertTrue(byValue.status.isServerError, reached.isEmpty, aside == Set("kz-1"))
+        yield assertTrue(byValue.status == Status.ServiceUnavailable, reached.isEmpty, aside == Set("kz-1"))
+      },
+      test("a handoff to a cell that is down is a 503 page with Retry-After, on GET and on POST, and the handoff cookie is not touched") {
+        val handoff = "__Secure-SSO_HANDOFF=v1.kz-1.seal; __Host-SSO_CONVERSATION=v1.kz-2.abc.def"
+        def browser(request: Request) = request.addHeader(Header.Custom("Cookie", handoff)).addHeader(Header.Accept(MediaType.text.html))
+        for
+          _ <- rolls
+          (seen, call, cells) <- frontOf(table(both), unreachable = Set("kz-1"))(ok)
+          navigation <- call(browser(Request.get(url("https://idp.example/challenge/handoff"))))
+          recorded <- logContext.get.map(_.get(Observability.error))
+          submitted <- call(browser(post("challenge/handoff", "a" -> "b")))
+          navigationBody <- navigation.body.asString
+          reached <- hosts(seen)
+          aside <- cells.aside
+        yield assertTrue(
+          recorded.map(_.code).contains(CellUnavailable.Code),
+          navigation.status == Status.ServiceUnavailable,
+          submitted.status == Status.ServiceUnavailable,
+          navigation.header(Header.RetryAfter).isDefined,
+          submitted.header(Header.RetryAfter).isDefined,
+          navigation.header(Header.ContentType).exists(_.mediaType.subType == "html"),
+          navigationBody.contains("Service temporarily unavailable"),
+          navigation.headers.get("Set-Cookie").isEmpty,
+          submitted.headers.get("Set-Cookie").isEmpty,
+          // no second cell was asked, the request that is not repeated is not
+          reached.isEmpty,
+          aside == Set("kz-1"),
+        )
+      },
+      test("the page is in Russian for a browser that prefers it, and a script that asks for JSON is answered the shape of the form's errors") {
+        val cookie = Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")
+        for
+          _ <- rolls
+          (_, call, _) <- frontOf(table(both), unreachable = Set("kz-1"))(ok)
+          russian <- call(Request.get(url("https://idp.example/challenge")).addHeader(cookie).addHeader(Header.Custom(
+            "Accept-Language",
+            "ru-RU,ru;q=0.9,en;q=0.8",
+          )))
+          russianBody <- russian.body.asString
+          json <- call(post("challenge/password", "a" -> "b").addHeader(cookie).addHeader(Header.Accept(MediaType.application.json)))
+          jsonBody <- json.body.asString
+          inline <- call(post("challenge/password", "proof_inline" -> "1").addHeader(cookie))
+          inlineBody <- inline.body.asString
+        yield assertTrue(
+          russianBody.contains("Сервис временно недоступен"),
+          russianBody.contains("lang=\"ru\""),
+          json.status == Status.ServiceUnavailable,
+          json.header(Header.RetryAfter).isDefined,
+          json.header(Header.ContentType).exists(_.mediaType.subType == "json"),
+          jsonBody == """{"error":"temporarily_unavailable"}""",
+          // a form that submits from script sends no Accept of its own: it writes the page, which is what it does with any answer not in JSON
+          inline.status == Status.ServiceUnavailable,
+          inlineBody.contains("<html"),
+        )
+      },
+      test("a reachable cell is unaffected while another is down, and the languages and the accepted types are read as written") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(both), unreachable = Set("kz-1"))(ok)
+          served <-
+            call(Request.get(url("https://idp.example/challenge")).addHeader(Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-2.abc.def")))
+          body <- served.body.asString
+          reached <- hosts(seen)
+        yield assertTrue(
+          served.status == Status.Ok,
+          body == "kz-2",
+          reached == List("kz-2"),
+          CellUnavailable.languageOf(None) == "en",
+          CellUnavailable.languageOf(Some("de, fr;q=0.8")) == "en",
+          CellUnavailable.languageOf(Some("en;q=0.5, ru;q=0.9")) == "ru",
+          CellUnavailable.languageOf(Some("ru;q=0, en")) == "en",
+          CellUnavailable.wantsJson(Some("application/json")),
+          !CellUnavailable.wantsJson(Some("application/json, text/html")),
+          !CellUnavailable.wantsJson(Some("*/*")),
+          !CellUnavailable.wantsJson(None),
+        )
       },
       test("a 503 with Retry-After is a cell serving a user who is leaving: it is relayed, not placed again, and the cell is not set aside") {
         for

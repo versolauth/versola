@@ -249,9 +249,10 @@ services:
     # { auth-mutual-tls-url }` reaches it through this Service port.
     mutualTlsPort: 8083
     # Memory is request == limit and is derived from the image's JAVA_OPTS
-    # rather than guessed: heap 512m + direct 64m + metaspace 128m + code
-    # cache 64m + thread stacks and JVM internals ~80m is ~848m, so 1Gi leaves
-    # ~176Mi of headroom. All five are capped in docker/Dockerfile.auth --
+    # rather than guessed: heap 512m + direct 64m + metaspace 256m + code
+    # cache 64m + thread stacks and JVM internals ~80m is ~976m, so 1280Mi leaves
+    # ~304Mi of headroom (metaspace was 128m and ran out under 20-23k loaded classes;
+    # at 256m a full metaspace no longer fits 1Gi). All five are capped in docker/Dockerfile.auth --
     # changing a cap without changing this (or the reverse) is how a container
     # gets cgroup-OOM-killed instead of producing the heap dump that would
     # explain it. Provisional until the 5M sizing campaign measures the real
@@ -259,9 +260,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # auth and edge are the customer-facing login path.
@@ -343,9 +344,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # central is the admin/configuration plane: it scales on admin traffic, not login traffic, so
@@ -396,10 +397,10 @@ services:
     replicaCount: 1
     port: 8095
     diagnosticsPort: 8096
-    # heap 512m + direct 96m + metaspace 128m + code cache 64m + stacks and JVM
-    # internals ~80m is ~880m (docker/Dockerfile.edge; the direct-buffer ceiling
+    # heap 512m + direct 96m + metaspace 256m + code cache 64m + stacks and JVM
+    # internals ~80m is ~1008m (docker/Dockerfile.edge; the direct-buffer ceiling
     # is higher than auth's because edge proxies response bodies through
-    # Netty's pooled arenas on every request), so 1Gi leaves ~144Mi.
+    # Netty's pooled arenas on every request), so 1280Mi leaves ~272Mi.
     #
     # This was 384Mi, which no JVM with those ceilings fits in -- the heap alone
     # would have to be about 16m. It was never exercised: production runs on
@@ -408,9 +409,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # auth and edge are the customer-facing login path.

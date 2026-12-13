@@ -1,11 +1,12 @@
 package versola.edge
 
-import versola.util.http.{Controller, MovedReplay, Observability}
+import versola.util.http.{BadRequest, Controller, Forbidden, MovedReplay, Observability, Unauthorized}
 import zio.http.*
+import zio.http.codec.HttpCodecError
 import zio.http.codec.PathCodec.trailing
 import zio.json.*
 import zio.json.ast.Json
-import zio.{Chunk, Random, URLayer, ZIO, ZLayer}
+import zio.{Cause, Chunk, Random, URLayer, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -199,7 +200,22 @@ object IssuerFront extends Controller:
                             attempt(config, cells, Some(other), request, body, follow = false).flatMap(ZIO.fromEither(_))
                         case None => ZIO.fromEither(first)
                   case _ => sentOn(config, cells, topology, cell, request, body, first, follow)
+              .catchAll(error => unreachable(request, error))
         yield answer
+
+  /** The cell could not be reached (a connection refused, timed out or reset before an answer, or turned away by the guard of the calls to it):
+    * an honest `503` with `Retry-After` and, for a browser, a page, instead of the `500` with an empty body an unhandled failure becomes. It
+    * is not sent again, to the cell or to another: a request routed by what it carries belongs to that cell, and a `POST` is not repeated
+    * (what is placed anew is, before this, by [[replayable]]). Nothing here touches the cookies: the handoff's seal is not spent by a cell
+    * that never read it, so the person can try again when the cell is back, and the browser's cookies are not part of the answer. */
+  private def unreachable(request: Request, error: Throwable): ZIO[Any, Nothing, Response] =
+    error match
+      // A failure with an answer of its own (a refused or malformed request) keeps it: only a cell that did not answer is "unreachable".
+      case Unauthorized | Forbidden | _: BadRequest | _: HttpCodecError => Observability.errorResponse(error)
+      case _ =>
+        // The cause goes to the request's log line with its stack, as [[Observability.handleErrors]] records an unhandled failure.
+        Observability.cause.set(Some(Cause.fail(error))) *>
+          Observability.setError(CellUnavailable.Code, Some(error.getClass.getSimpleName)).as(CellUnavailable.response(request))
 
   /** The cookie of the session the request carries names a session that moved to another cell with its user: the cell it left answered `421
     * moved` (only to a request that presented the session cookie itself), and the request is sent again, once, to the cell it names, with the
