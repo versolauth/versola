@@ -3,8 +3,9 @@ package versola.oauth
 import versola.oauth.authorize.model.AuthorizeResponse
 import versola.oauth.conversation.model.ConversationRecord
 import versola.user.move.DepartureRefusal
-import zio.UIO
+import zio.metrics.MetricKeyType.Histogram.Boundaries
 import zio.metrics.{Metric, MetricLabel}
+import zio.{Chunk, UIO}
 
 /** Business-level authentication metrics.
   *
@@ -59,6 +60,24 @@ object AuthMetrics:
     * not made by a cell (a key that leaked, or an attempt), of `expired` or `replayed` a browser that repeats itself or cells whose clocks differ. */
   def handoffRefused(reason: String): UIO[Unit] =
     handoffRefusedTotal.tagged(label("reason", reason)).increment
+
+  /** The upper bounds of `auth_handoff_seal_chars`: up to the cap of a seal (`CellHandoff.MaxLength`), which is the last bound, so that a
+    * seal over it is the only thing in `+Inf`. */
+  val HandoffSealBoundaries: Boundaries =
+    Boundaries.fromChunk(Chunk(500.0, 750.0, 1000.0, 1250.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0, 3400.0))
+
+  private val handoffSealChars = Metric.histogram("auth_handoff_seal_chars", HandoffSealBoundaries)
+
+  private val handoffTooLargeTotal = Metric.counter("auth_handoff_too_large_total")
+
+  /** The length of a seal this cell made to hand a sign-in over, whether it could be sent or not: how near the requests of the clients
+    * come to the cap. `kind` is `address`, `submission` or `registration`, a closed set. */
+  def handoffSealed(kind: String, length: Int): UIO[Unit] =
+    handoffSealChars.tagged(label("kind", kind)).update(length.toDouble)
+
+  /** A sign-in that was not handed over because its seal was over the cap: the person was told the step is unavailable. */
+  def handoffTooLarge(kind: String): UIO[Unit] =
+    handoffTooLargeTotal.tagged(label("kind", kind)).increment
 
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match

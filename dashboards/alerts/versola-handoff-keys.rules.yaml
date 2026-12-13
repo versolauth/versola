@@ -49,3 +49,11 @@ groups:
         annotations:
           summary: "More than 10 handoff seals were refused as not made by a cell in {{ $labels.namespace }}"
           description: "In the last 15 minutes more than 10 sign-in handoffs reached a cell with a seal that no key of the cell it names verifies (auth_handoff_refused_total with reason=forged). After the key of a cell was replaced on request a few are expected: the seals signed with the key that was deleted. Otherwise it is a forged cookie, or a cell that signs with a key central has not published (a cell that read the cells long ago): compare with HandoffInstanceCannotSign, and look at the refusals by reason in the handoff row of the Versola board."
+
+      - alert: HandoffRequestTooLarge
+        expr: sum by (namespace) (increase(auth_handoff_too_large_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A sign-in was not handed over because its request is too large in {{ $labels.namespace }}"
+          description: "In the last 15 minutes a cell could not hand a sign-in to the cell that holds the user because the client's authorization request does not fit the handoff (auth_handoff_too_large_total grew; the kind label says at which step). The person was told the step is unavailable and can sign in only when a later attempt starts in their own cell. A handoff carries about 1.9 kilobytes of request parameters; what grows a request is claims, authorization_details and resource. Find the client in the requests of auth logged with the error handoff_too_large and have it send a smaller request. auth_handoff_seal_chars shows how near the requests of all clients come to the cap of 3400 characters."

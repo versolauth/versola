@@ -158,6 +158,9 @@ each cell's `auth` signs the sign-ins it hands to another cell with it. The rule
 | `HandoffCellWithoutKey` | `central_handoff_cells_without_key` above 0: a registered cell has no key in force and cannot hand a sign-in over | 10m | critical |
 | `HandoffInstanceCannotSign` | an `auth` instance of a cell publishes `auth_handoff_key_usable` 0: no key it may sign with (not read yet, central not read for `publish-for` + `keep-for`, key past its not-after time, answer not decrypted) | 5m | warning |
 | `HandoffSealsForged` | more than 10 seals refused with `reason="forged"` (`auth_handoff_refused_total`) in 15 minutes | 5m | warning |
+| `HandoffRequestTooLarge` | `auth_handoff_too_large_total` increased in 15 minutes: a sign-in was not handed over because the client's request does not fit the handoff (about 1.9 kilobytes of parameters); the person was told the step is unavailable | none | warning |
+
+`auth_handoff_seal_chars` (a histogram by `kind`: `address`, `submission`, `registration`, with the cap of 3,400 characters as its last bound) measures every seal a cell makes, sent or not: read it to see how near the requests of the clients come to the cap before `HandoffRequestTooLarge` fires. `HandoffRequestTooLarge` was added after the evaluation described below and was not run through it.
 
 A few `forged` right after a key was replaced on request are expected (the seals signed with the key that was deleted); the threshold of 10 is a judgment, not a measured figure.
 `auth_handoff_key_usable` is published by cells only, so a deployment without cells raises nothing. The file was not run through `promtool` (the tool is not in the repository): the

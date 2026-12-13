@@ -4,6 +4,7 @@ import com.nimbusds.jose.crypto.{ECDSASigner, MACSigner, RSASSASigner}
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import org.scalamock.stubs.Stub
 import versola.auth.TestEnvConfig
+import versola.oauth.AuthMetrics
 import versola.oauth.client.model.{AuthMethodRef, PassedFactorRecord, TenantId}
 import versola.oauth.clientauth.{ClientAssertionRepository, InMemoryClientAssertionRepository}
 import versola.oauth.conversation.ConversationRouterSpec
@@ -15,6 +16,7 @@ import versola.util.{Base64, EcKeyPair, Email, JWT, MAC, Phone, RoutingKey, Unit
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
+import zio.metrics.{Metric, MetricLabel}
 import zio.test.*
 
 import java.nio.charset.StandardCharsets
@@ -428,6 +430,33 @@ object CellHandoffSpec extends UnitSpecBase:
           passkeyTooLarge.left.exists(_.isInstanceOf[CellHandoff.TooLarge]),
           address.left.exists(_.isInstanceOf[CellHandoff.TooLarge]),
           fits.exists(_.length <= CellHandoff.MaxLength),
+        )
+      },
+      test("every seal is measured by its kind, and one over the cap is counted and still measured") {
+        val large = record.copy(state = Some(State("s" * CellHandoff.MaxLength)))
+        def measured(kind: String) =
+          Metric.histogram("auth_handoff_seal_chars", AuthMetrics.HandoffSealBoundaries).tagged(MetricLabel("kind", kind)).value.map(_.count)
+        def tooLarge(kind: String) = Metric.counter("auth_handoff_too_large_total").tagged(MetricLabel("kind", kind)).value.map(_.count)
+        for
+          first <- at(Some("kz-1"))
+          addressBefore <- measured("address")
+          submissionBefore <- measured("submission")
+          registrationBefore <- measured("registration")
+          refusedBefore <- tooLarge("address")
+          _ <- first.seal(record, Left(email), home)
+          _ <- first.sealSubmission(record, home, cookie, None)
+          _ <- first.sealRegistration(record, registered, home, cookie)
+          _ <- first.seal(large, Left(email), home).either
+          addressAfter <- measured("address")
+          submissionAfter <- measured("submission")
+          registrationAfter <- measured("registration")
+          refusedAfter <- tooLarge("address")
+        // at least: the other cases of this spec seal at the same time and are measured by the same process
+        yield assertTrue(
+          addressAfter - addressBefore >= 2,
+          submissionAfter - submissionBefore >= 1,
+          registrationAfter - registrationBefore >= 1,
+          refusedAfter - refusedBefore >= 1.0,
         )
       },
       test("two seals of the same submission have different ids") {

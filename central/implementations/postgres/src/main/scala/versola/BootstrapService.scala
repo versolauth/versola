@@ -480,6 +480,7 @@ object BootstrapService:
         endpointId("DELETE", "/users/user-agents"),
         endpointId("DELETE", "/users/refresh-tokens"),
         endpointId("POST", "/users/limits/reset"),
+        endpointId("POST", "/users/move"),
       ),
     ),
     (
@@ -492,7 +493,6 @@ object BootstrapService:
         endpointId("PATCH", "/users"),
         endpointId("DELETE", "/users/passkeys"),
         endpointId("POST", "/users/password/reset"),
-        endpointId("POST", "/users/move"),
       ),
     ),
     (

@@ -1,5 +1,6 @@
 package versola.oauth.handoff
 
+import versola.oauth.AuthMetrics
 import versola.oauth.authorize.model.ResponseTypeEntry
 import versola.oauth.client.model.{PassedFactorRecord, TenantId}
 import versola.oauth.clientauth.ClientAssertionRepository
@@ -255,6 +256,7 @@ object CellHandoff:
       signed(
         to = to,
         purpose = Purpose.Registration,
+        kind = "registration",
         payload = supersededBy(record).map: (superseded, recording) =>
           (
             RegistrationPayload(
@@ -318,6 +320,7 @@ object CellHandoff:
       signed(
         to = to,
         purpose = Purpose.Handoff,
+        kind = if submission.isDefined then "submission" else "address",
         payload = supersededBy(record).map: (superseded, recording) =>
           (Payload(params = params, submission = submission, superseded = superseded), recording),
       )
@@ -325,7 +328,7 @@ object CellHandoff:
     /** The cookie value for `to`: the seal, signed with this cell's key, behind the routing key of `to`. `payload` is made once the cell
       * is known to have a key to sign with, with what is to be recorded for it, and the length is checked before anything is recorded and the
       * value is handed on: a caller ends its conversation only with one that can be sent, and a value that is not sent leaves no record. */
-    private def signed[P: JsonEncoder](to: RoutingKey.CellId, purpose: String, payload: Task[(P, UIO[Unit])]): Task[String] =
+    private def signed[P: JsonEncoder](to: RoutingKey.CellId, purpose: String, kind: String, payload: Task[(P, UIO[Unit])]): Task[String] =
       for
         own <- ZIO.fromOption(config.cellId).orElseFail(IllegalStateException("an auth that is no cell has no handoff to seal"))
         // A cell that has not read its key yet reads the cells once more before it is refused.
@@ -346,7 +349,9 @@ object CellHandoff:
           signature = JWT.Signature.Asymmetric(algorithm = JWT.Algorithm.ES256, keyId = key.keyId, privateKey = key.privateKey),
         )
         value = RoutingKey.encode(to, jws)
-        _ <- ZIO.fail(TooLarge(value.length)).when(value.length > MaxLength)
+        // Every seal is measured, the one that is not sent too: the share over the cap is what says whether the cap is felt.
+        _ <- AuthMetrics.handoffSealed(kind, value.length)
+        _ <- (AuthMetrics.handoffTooLarge(kind) *> ZIO.fail(TooLarge(value.length))).when(value.length > MaxLength)
         _ <- recording
       yield value
 
