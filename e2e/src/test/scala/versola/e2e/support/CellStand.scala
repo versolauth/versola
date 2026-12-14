@@ -196,7 +196,11 @@ object CellStand:
                |central.private-key = "${key.encoded}"
                |postgres.url = "$database"
                |""".stripMargin
-          Files.writeString(conf, Files.readString(Path.of(config.authEnvConf)) + overrides)
+          // A further cell has no `bootstrap` block (gen-env writes none when it is given central's public key): the administrator
+          // lives in the cell central's directory names, and a cell that made one of its own would refuse its sign-in instead of handing
+          // it over. The running auth's file has the block, so it is taken out, not overridden.
+          val withoutBootstrap = Files.readString(Path.of(config.authEnvConf)).replaceAll("(?ms)^bootstrap\\s*\\{.*?^\\}\\s*$", "")
+          Files.writeString(conf, withoutBootstrap + overrides)
           (conf, log),
       )((conf, log) => ZIO.attemptBlocking { Files.deleteIfExists(conf); Files.deleteIfExists(log) }.ignore)
       (conf, log) = files

@@ -1443,6 +1443,33 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           .label(s"cell 2 signed its user in, with the PKCE of the request placed in cell 1: $code") &&
         againPage.label("a seal is taken once: the second time is the page of a sign-in that cannot go on")
     },
+    // The bootstrap administrator is made by the configured auth only: a further cell that made one too would check the password against it
+    // and refuse, never asking central where the administrator lives.
+    test("the administrator signs in from either cell: a sign-in placed in the cell that does not hold them is handed over") {
+      def typedAtCell(cell: CellStand.Cell, client: CellStand.RegisteredClient, config: E2EConfig) =
+        for
+          authorize <- cell.auth.authorize(clientId = Some(client.clientId), redirectUri = Some(client.redirectUri)).assertChallengeRedirect
+          cookie = authorize.conversationCookie.get
+          card <- cell.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+          typed <- cell.auth.submitLoginPassword(cookie, config.adminLogin, config.adminPassword, card.csrf)
+        yield (cookie, typed)
+      for
+        s <- stand
+        config <- ZIO.service[E2EConfig]
+        // Placed in cell 2, which does not hold the administrator (central seeds it in the cell of the configured auth, cell 1).
+        (cookie, atSecond) <- typedAtCell(s.second, s.loginClient, config)
+        form = Map("login" -> config.adminLogin, "password" -> config.adminPassword)
+        // The browser repeats the POST at cell 1, which holds the administrator, and is not sent on again.
+        atFirst <- repeated(atSecond, form, Some(cookie))
+        // Placed in cell 1, the administrator's own cell: nothing to hand over.
+        (_, direct) <- typedAtCell(s.first, s.loginClient, config)
+      yield assertTrue(sentTo(s.first, atSecond)).label(
+        s"cell 2 hands the sign-in to cell 1: ${atSecond.response.status} ${atSecond.location}",
+      ) &&
+        assertTrue(!sentTo(s.second, atFirst), !sentTo(s.first, atFirst))
+          .label(s"cell 1 answers it itself: ${atFirst.response.status} ${atFirst.location}") &&
+        assertTrue(!sentTo(s.second, direct)).label(s"placed in cell 1 it is not handed to cell 2: ${direct.response.status} ${direct.location}")
+    },
     test("a submission handed over is refused without the cookie of the browser it was made in, and that does not spend it") {
       for
         s <- stand

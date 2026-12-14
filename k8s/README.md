@@ -519,7 +519,7 @@ scala-cli run scripts/gen-env.scala -- --target=k8s --cell-id=kz-2 \
 ```
 
 — it writes that cell's `auth.conf` and `auth.generated-secrets.env` (and the edge's, which you do not
-need) and no `central.conf`, since central already exists; the cell's own public key is in its
+need) and no `central.conf`, since central already exists, and no `bootstrap` block or `ADMIN_BOOTSTRAP_PASSWORD`: the administrator lives in the one cell central names (the first), and a further cell that bootstrapped it too would refuse its sign-in instead of handing it over; the cell's own public key is in its
 `auth.service-public-key.jwk`. Register the cell with the content of that file as its `publicKeys`.
 
 There is no route group for central, but nothing needs one: `loadgen provision` reaches central

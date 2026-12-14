@@ -119,10 +119,12 @@ dict: {root: $, service: "auth"|"central"|"edge"}. Fails at template time
 (not a confusing "secret \"\" not found" at Pod-start) if
 secrets.existingSecret is unset. A variable listed in $optional is rendered
 with `optional: true`: a release whose own Secret predates the key keeps
-starting (its config does not reference the variable either).
+starting (its config does not reference the variable either). That is also why
+ADMIN_BOOTSTRAP_PASSWORD is one: the auth.conf of a further cell has no bootstrap
+block (gen-env's bootstrapBlock), so its Secret holds no such key.
 */}}
 {{- define "versola.secretEnv" -}}
-{{- $optional := list "ANTIFRAUD_SUBJECT_SECRET" -}}
+{{- $optional := list "ANTIFRAUD_SUBJECT_SECRET" "ADMIN_BOOTSTRAP_PASSWORD" -}}
 {{- $svc := .service -}}
 {{- $root := .root -}}
 {{- $secretName := $root.Values.secrets.existingSecret -}}

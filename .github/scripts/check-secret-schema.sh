@@ -227,6 +227,37 @@ for svc in "${SERVICES[@]}"; do
 done
 echo "    checked vps, bundled Postgres"
 
+# A further cell of a deployment (--cell-id with --central-public-jwk-file) must not bootstrap the administrator: the
+# administrator lives in the one cell central's directory names, and a bootstrap block in another cell creates a user with
+# the same login there, which refuses the administrator's sign-in instead of handing it over. So that cell's auth.conf has
+# no bootstrap block and asks for no ADMIN_BOOTSTRAP_PASSWORD, while the first cell's keeps both.
+echo "==> a further cell has no bootstrap block"
+central_jwk="$work/k8s/.local/env/k8s/central.service-public-key.jwk"
+[ -s "$central_jwk" ] || fail "further cell: the k8s run above wrote no central.service-public-key.jwk to take as the further cell's"
+for target in vps k8s; do
+  mkdir -p "$work/cell-$target"
+  (
+    cd "$work/cell-$target"
+    if [ "$target" = "k8s" ]; then
+      scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --target=k8s --cell-id=kz-2 \
+        --central-public-jwk-file="$central_jwk" </dev/null >/dev/null
+    else
+      ENV_NAME=ci-check AUTH_URL=https://ci.invalid POSTGRES_HOST=ci.invalid:5432 \
+        scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --cell-id=kz-2 \
+        --central-public-jwk-file="$central_jwk" <<< "vps" >/dev/null
+    fi
+  )
+  further="$work/cell-$target/.local/env/$target"
+  first="$work/$target/.local/env/$target"
+  grep -q '^cell-id = "kz-2"$' "$further/auth.conf" || fail "further cell/$target: auth.conf does not name the cell kz-2"
+  grep -q '^bootstrap {' "$further/auth.conf" && fail "further cell/$target: auth.conf has a bootstrap block"
+  grep -q 'ADMIN_BOOTSTRAP_PASSWORD' "$further/auth.conf" && fail "further cell/$target: auth.conf asks for ADMIN_BOOTSTRAP_PASSWORD"
+  grep -q '^ADMIN_BOOTSTRAP_PASSWORD=' "$further/auth.generated-secrets.env" \
+    && fail "further cell/$target: auth.generated-secrets.env holds ADMIN_BOOTSTRAP_PASSWORD"
+  grep -q '^bootstrap {' "$first/auth.conf" || fail "$target: the first cell's auth.conf has no bootstrap block"
+done
+echo "    checked a further cell, vps and k8s"
+
 echo
 if [ "$failed" -ne 0 ]; then
   cat >&2 <<'MSG'

@@ -556,7 +556,12 @@ def secretKeyField(usePlaceholder: Boolean, value: String, envVar: String): Stri
 // written here that the schema doesn't list, or a schema key that isn't
 // written, stops the run -- naming the keys, never their values.
 def writeGeneratedSecrets(dir: File, target: SecretTarget, service: String, secrets: Seq[(String, String)]): Unit =
-  SecretSchema.verifyKeys(target, service, secrets.map((k, _) => k))
+  writeGeneratedSecrets(dir, target, service, secrets, omitted = Set.empty)
+
+// `omitted`: schema keys this service's config of THIS run does not ask for, so none is written (the administrator's bootstrap password,
+// for a further cell: see bootstrapBlock).
+def writeGeneratedSecrets(dir: File, target: SecretTarget, service: String, secrets: Seq[(String, String)], omitted: Set[String]): Unit =
+  SecretSchema.verifyKeys(target, service, secrets.map((k, _) => k), omitted)
   val content = secrets.map((k, v) => s"$k=$v").mkString("\n") + "\n"
   writeFile(dir, s"$service.generated-secrets.env", content)
 
@@ -937,7 +942,11 @@ object SecretSchema:
   /** Stops the run when `written` (the keys about to be written, names only) isn't exactly the
     * schema's set for `service` on `target`. The message names keys and nothing else. */
   def verifyKeys(target: SecretTarget, service: String, written: Seq[String]): Unit =
-    val expected = keysFor(target, service)
+    verifyKeys(target, service, written, omitted = Set.empty)
+
+  /** The same, for a run whose config leaves out `omitted` of the schema's keys for `service`: they are expected not to be written. */
+  def verifyKeys(target: SecretTarget, service: String, written: Seq[String], omitted: Set[String]): Unit =
+    val expected = keysFor(target, service) -- omitted
     val actual = written.toSet
     val missing = (expected -- actual).toList.sorted
     val unexpected = (actual -- expected).toList.sorted
@@ -1863,8 +1872,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   val authPgUser = prompt(s"  Postgres user [$pgUserDefault]: ", pgUserDefault, flag = "auth-postgres-user")
   val authPgPass = prompt(s"  Postgres password [$pgPassDefault]: ", pgPassDefault, flag = "auth-postgres-password")
 
-  section("\n── Auth bootstrap admin user ──────────────────────────────────────────────")
-  val bootstrapLogin = prompt("  Admin login [admin]: ", "admin", flag = "admin-login")
+  // A further cell does not bootstrap the administrator (see bootstrapBlock): nothing to ask for it.
+  if !extraCell then section("\n── Auth bootstrap admin user ──────────────────────────────────────────────")
+  val bootstrapLogin = if extraCell then "admin" else prompt("  Admin login [admin]: ", "admin", flag = "admin-login")
   // vps's default here is a freshly random value, not the fixed
   // "Admin1234!" the other envs use -- unlike Postgres's password (see
   // pgPassDefault above), nothing outside this script already owns this
@@ -1872,7 +1882,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // keeping the first one it sees is exactly right here, no manual
   // seeding needed.
   val bootstrapPasswordDefault = if isVps then rand(rng, 16) else "Admin1234!"
-  val bootstrapPassword = prompt("  Admin bootstrap password [Admin1234!]: ", bootstrapPasswordDefault, flag = "admin-password")
+  val bootstrapPassword =
+    if extraCell then bootstrapPasswordDefault
+    else prompt("  Admin bootstrap password [Admin1234!]: ", bootstrapPasswordDefault, flag = "admin-password")
 
   section("\n── Central service ───────────────────────────────────────────────────")
   // edgeCompleteUrl (edgeUrl + "/complete") is always appended to this list
@@ -2060,6 +2072,21 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // `--cell-id` names it for any target; every cell of a deployment has its own and the same `jwt.issuer`.
   val cellIdLine = cellId.fold("# cell-id = \"kz-1\"")(id => s"cell-id = \"$id\"")
 
+  // The administrator lives in one cell, the one central's directory names: the cell of the configured `auth` (`auth.cell-id` of
+  // central.conf). A further cell of the deployment (--central-public-jwk-file) gets no bootstrap block: with one it would create a user
+  // with the administrator's login of its own, and a sign-in placed in that cell would be checked against it and refused instead of
+  // being handed to the cell that holds the administrator.
+  val bootstrapBlock =
+    if extraCell then ""
+    else
+      s"""bootstrap {
+         |  login = "$bootstrapLogin"
+         |  password = ${secretField((isVps || isKubernetes), bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
+         |  admin-user-id = "$adminUserId"
+         |}
+         |
+         |""".stripMargin
+
   val authConf =
     s"""env = $env
        |
@@ -2075,13 +2102,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |
        |# otel-exporter = "http://localhost:4317"
        |
-       |bootstrap {
-       |  login = "$bootstrapLogin"
-       |  password = ${secretField((isVps || isKubernetes), bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
-       |  admin-user-id = "$adminUserId"
-       |}
-       |
-       |security {
+       |${bootstrapBlock}security {
        |  access-tokens-secret         = ${secretField(useOpenBao, accessTokensSecret, "ACCESS_TOKENS_SECRET")}
        |  client-secrets-secret        = ${secretField(useOpenBao, clientSecretsSecret, "CLIENT_SECRETS_SECRET")}
        |  refresh-tokens-secret        = ${secretField(useOpenBao, refreshTokensSecret, "REFRESH_TOKENS_SECRET")}
@@ -2651,11 +2672,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       // here: "versola_app" (or whatever a k8s deployment typed at its own
       // prompt) isn't secret, so it stays a literal value in the .conf
       // files instead (see pgUserDefault).
+      // A further cell has no bootstrap block (bootstrapBlock), so no placeholder for its password either.
       val authExtras = if isVps || isKubernetes then
-        Seq(
-          "POSTGRES_PASSWORD" -> authPgPass,
-          "ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword,
-        )
+        Seq("POSTGRES_PASSWORD" -> authPgPass) ++ Option.when(!extraCell)("ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword)
       else Seq.empty
       val secretTarget = SecretSchema.parseTarget(target).getOrElse(
         throw RuntimeException(s"no secret schema for target '$target' (placeholders are only written for docker-local, vps and k8s)"),
@@ -2688,6 +2707,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
             "AUTH_SERVICE_KEY_ID" -> authServiceKey.kid,
             "CENTRAL_SERVICE_PUBLIC_JWK" -> centralServicePublicJwk,
           ) ++ authExtras,
+          omitted = if extraCell then Set("ADMIN_BOOTSTRAP_PASSWORD") else Set.empty,
         )
 
       val centralExtras = if isVps || isKubernetes then Seq("POSTGRES_PASSWORD" -> centralPgPass) else Seq.empty

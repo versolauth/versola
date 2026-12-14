@@ -144,6 +144,21 @@ object SecretSchemaSpec extends ZIOSpecDefault:
         val message = failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "edge", written))
         assertTrue(message.exists(_.contains("written twice: [EDGE_KEY_ID]")))
       },
+      test("a key the run's config leaves out (a further cell's bootstrap password) is expected not to be written") {
+        val written = (authKeys + "POSTGRES_PASSWORD").toList
+        val omitted = Set("ADMIN_BOOTSTRAP_PASSWORD")
+        assertTrue(failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written, omitted)).isEmpty)
+      },
+      test("a key declared omitted but written anyway is a mismatch, and so is the same run without the declaration") {
+        val written = (authKeys + "POSTGRES_PASSWORD").toList
+        val withIt =
+          failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written :+ "ADMIN_BOOTSTRAP_PASSWORD", Set("ADMIN_BOOTSTRAP_PASSWORD")))
+        val without = failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written))
+        assertTrue(
+          withIt.exists(_.contains("not in the schema: [ADMIN_BOOTSTRAP_PASSWORD]")),
+          without.exists(_.contains("not written: [ADMIN_BOOTSTRAP_PASSWORD]")),
+        )
+      },
       test("a key only vps and k8s write is a mismatch on docker-local") {
         val message = failureOf(SecretSchema.verifyKeys(SecretTarget.DockerLocal, "edge", (edgeKeys + "POSTGRES_PASSWORD").toList))
         assertTrue(message.exists(_.contains("not in the schema: [POSTGRES_PASSWORD]")))

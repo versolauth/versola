@@ -466,6 +466,8 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       SmsOtpProvider.live >++>
       OtpService.live >++>
       PasswordService.live >++>
+      // Before the administrator's bootstrap, which asks it where the administrator lives.
+      UserDirectory.live >++>
       AuthBootstrapService.live >++>
       WebAuthnService.live >++>
       UserInfoService.live >++>
@@ -474,7 +476,6 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       LogoutService.live >++>
       AccountSettingsService.live >++>
       AcrResolutionService.live >++>
-      UserDirectory.live >++>
       EstCentralClient.live >++>
       EstService.live >++>
       UserService.live >++>
