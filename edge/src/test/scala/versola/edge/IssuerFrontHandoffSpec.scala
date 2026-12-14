@@ -415,4 +415,14 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
         )
       },
     ),
+    suite("the intake of a handoff is the cells' own")(
+      test("is not a route edge serves from the outside, whatever the method: it is its own request to a cell, and only edge makes it") {
+        val served = IssuerFront.routes.routes.map(route => (route.routePattern.method, route.routePattern.pathCodec.render))
+        assertTrue(
+          !served.exists((_, path) => path.startsWith(HandoffForward.Intake) || path.contains("handoff")),
+          // the control: what edge does serve is in the same list
+          served.exists((method, path) => method == Method.POST && path == "/authorize"),
+        )
+      },
+    ),
   )

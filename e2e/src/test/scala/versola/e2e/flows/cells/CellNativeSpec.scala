@@ -18,6 +18,9 @@ import java.util.UUID
   * before anyone knew which cell would answer is accepted there, because every cell names that listener alike
   * (`mutual-tls.external-url`).
   */
+// TODO(versolauth/versola#557): the handoff cookie and the `307` to `/challenge/handoff` asserted here are removed. A native client's
+// authorization request whose address another cell holds must be answered with the redirect the target cell makes, through edge, or, with
+// no cell to take it, with the client's `error=temporarily_unavailable` redirect; no handoff cookie is set.
 object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFixture & UpstreamStub & E2EConfig & Client & CellStand]:
 
   private val UpstreamPort = 9117

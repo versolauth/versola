@@ -18,6 +18,11 @@ import java.util.Base64
   * Not here, because nothing in front of the cells routes a browser to the second one yet: a sign-in that reaches cell
   * 2 through the edge, and the handoff of an address held by another cell. Cell 2 is reached by its own address.
   */
+// TODO(versolauth/versola#557): the cases below still describe the browser-carried handoff (the `__Secure-SSO_HANDOFF` cookie, the `307`
+// to `/challenge/handoff` and `/challenge/registration`), which no longer exists. They must assert instead: the browser is answered by edge
+// with what the target cell answered (`303 /challenge` and the target's conversation cookie), never a `421` or a directive; the first cell keeps
+// its conversation; a seal presented twice, or by another browser (conversation cookie), or with another body, is refused with the expired page
+// and `X-Versola-Handoff-Refused`; and `/cell/handoff` is not reachable through the issuer's address.
 object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFixture & UpstreamStub & E2EConfig & Client & CellStand]:
 
   // In non-prod the OTP is always the first N digits of "1234567890"; default length is 6.

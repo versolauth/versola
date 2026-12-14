@@ -1,0 +1,109 @@
+openapi: 3.1.0
+info:
+  title: Versola Auth — Cell handoff intake (internal)
+  version: 1.0.0
+  x-internal: true
+  description: |
+    **Internal.** Not part of the public API of an authorization server: it is how an `edge` in front of several cells carries a sign-in
+    that belongs to another cell from the cell that began it to the cell that holds the user, without the browser carrying it
+    (versolauth/versola#557). It is documented here so that the two stay in step.
+
+    **Who may call.** Only an edge, on the address it has for the cell (`internalUrl`), and only after a cell answered a forwarded request with a
+    `421` directive (`error: handoff`, see `authorize.yaml`, `SessionMovedOrHandoff`). It is served on the main listener and must not be exposed
+    by an ingress or published under the issuer's address: edge does not proxy it from outside, and it is not an mTLS route. The authority is the
+    seal, not the caller: it is a compact ES256 JWS signed with the handoff key of the cell that made it (`iss`), made for this cell (`aud`), valid
+    15 seconds (a leeway of 10 seconds is allowed for clocks) and accepted once (`jti`).
+
+    **What is checked, in this order.** The envelope is read as a bounded stream (512 KiB); the seal is verified (signature under the key of its
+    issuer, audience is this cell, expiry, purpose, the fields its purpose requires and no other); the browser, where the purpose binds one
+    (`address`, `submission`, `registration`): the digest of the conversation cookie in the seal equals the digest of the cookie of this request,
+    which the edge forwards as the browser sent it; the body, for `submission` only: the digest in the seal equals the digest of the body in the
+    envelope, and no other purpose is sent one; the parameters, validated as for `/authorize`; and, last, the seal is taken (recorded as used).
+    A seal that fails an earlier check is not taken.
+
+    **What happens.** The sign-in is started in this cell as `/authorize` starts it and goes on as the purpose says: `address` (the address is
+    the login hint), `submission` (the login and password, or the passkey, the browser posted are checked in the conversation that starts),
+    `registration` (what the other cell verified is taken), `authorize` (a request handed whole), `sso` (a request run again with the browser's own
+    session cookie). The answer is what that sign-in answers, which the edge relays to the browser unchanged: a `303` to `/challenge` with the
+    cookie of the new conversation, or `200` JSON for a script (the form's `inline` answer). No directive is made by a handoff: the request at this
+    endpoint carries no `X-Versola-Forward-Handoff`, so a sign-in that would be handed on again is refused (`handoff_unforwarded`).
+
+    **Refusals.** A refusal sets `X-Versola-Handoff-Refused: <code>` (which the edge counts and relays) and `Cache-Control: no-store`, and no
+    cookie. A seal that expired, was used, was made for another cell or another browser, or is not one is answered with the page of a sign-in that
+    cannot go on (`200`, the page is shown to the person); one that no edge could have made (`purpose`, `not_a_cell`, `too_large`, `body`) is a bare `400`.
+  license:
+    name: Versola Community License v1.0
+    url: https://github.com/versolauth/versola/blob/main/LICENCE.md
+
+servers:
+  - url: https://auth.example.internal
+    description: The address an edge has for a cell (`internalUrl`)
+
+paths:
+  /cell/handoff:
+    post:
+      operationId: takeHandoff
+      summary: Take a sign-in another cell handed over
+      tags: [Internal]
+      parameters:
+        - name: Cookie
+          in: header
+          required: false
+          description: |
+            The cookies of the browser's request, as the edge forwarded them. `__Host-SSO_CONVERSATION` is what the cookie digest in a seal of
+            purpose `address`, `submission` or `registration` is checked against; an `sso` seal is run with the browser's session cookie.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Envelope"
+            example:
+              seal: "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtlLTEifQ.eyJpc3MiOiJrei0xIn0.c2lnbmF0dXJl"
+              body: null
+              contentType: null
+      responses:
+        "200":
+          description: |
+            Either the page of a sign-in that cannot go on (a refusal; `X-Versola-Handoff-Refused` is set) or, for a script, the JSON answer of the
+            step that was started: `{"next":"/challenge", ...}` with the cookie of the new conversation.
+          headers:
+            X-Versola-Handoff-Refused:
+              $ref: "#/components/headers/Refused"
+        "303":
+          description: The sign-in was started here. To `/challenge` (or to the client, when it is complete), with the cookie of the new conversation.
+        "400":
+          description: |
+            The request is not one an edge makes, or the request's parameters are not accepted as at `/authorize`. A refusal sets
+            `X-Versola-Handoff-Refused`; for the parameters the answer is that of `/authorize`.
+          headers:
+            X-Versola-Handoff-Refused:
+              $ref: "#/components/headers/Refused"
+        "413":
+          description: The envelope is over 512 KiB; it is not read in full.
+
+components:
+  headers:
+    Refused:
+      description: |
+        Why the seal was refused. A closed set: `malformed`, `forged`, `expired`, `elsewhere` (made for another cell), `not_a_cell` (its issuer is not
+        a cell of the deployment), `another_browser`, `body`, `replayed`, `purpose`, `too_large`.
+      schema:
+        type: string
+        enum: [malformed, forged, expired, elsewhere, not_a_cell, another_browser, body, replayed, purpose, too_large]
+  schemas:
+    Envelope:
+      type: object
+      required: [seal]
+      properties:
+        seal:
+          type: string
+          description: The compact JWS of the directive. Over 256 KiB is refused as `too_large`.
+        body:
+          type: [string, 'null']
+          description: The body of the browser's request as base64url, only for a seal of purpose `submission`, which carries its digest.
+        contentType:
+          type: [string, 'null']
+          description: The `Content-Type` of that body.
