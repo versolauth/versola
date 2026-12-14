@@ -360,93 +360,129 @@ object CellStand:
       yield (),
     )(_ => remove)
 
-  val layer: ZLayer[E2EConfig & Client & OAuthClient & CentralApi & EdgeApi, Throwable, CellStand] =
-    ZLayer.scoped:
-      for
-        config <- ZIO.service[E2EConfig]
-        client <- ZIO.service[Client]
-        oauth <- ZIO.service[OAuthClient]
-        central <- ZIO.service[CentralApi]
-        edge <- ZIO.service[EdgeApi]
-        // Before the second cell starts: it reads the configuration once at start-up and then on its refresh interval.
-        setups <- ZIO.foreach(List.range(0, Setups))(_ => Flows.setupEmailRegistration().provideEnvironment(ZEnvironment(oauth)))
-        passwordClientId <- CentralApi.id("cell-stand-password")
-        passwordClient <- oauth.registerClient(
-          passwordClientId,
-          "Cell stand: email and password",
-          Set(RedirectUri),
-          allowedScopes = Set("openid", "email"),
-          authFlow = Some(emailPasswordAuthFlow),
-        ).success
-        // The tenant's settings as `Flows.layer` leaves them (the exact call: it overwrites every field), which this spec
-        // does not run: a passkey is enrolled and used here, and its origin is one of those settings.
-        _ <- oauth.upsertChallengeSettings(
-          acrVocabulary = Map(Acr.OtpLevel -> List("otp"), Acr.PasswordLevel -> List("password"), Acr.PasskeyLevel -> List("passkey")),
-          mtlsCertificateHeader = Some(OAuthClient.mtlsCertificateHeader),
-          mtlsCertificateEncoding = Some("urlEncodedPem"),
-        )
-        loginClientId <- CentralApi.id("cell-stand-login")
-        loginClient <- oauth.registerClient(
-          loginClientId,
-          "Cell stand: login and password, or a passkey",
-          Set(RedirectUri),
-          allowedScopes = Set("openid", "offline_access"),
-          authFlow = Some(Flows.loginPasswordPasskeyAuthFlow),
-        ).success
-        phoneRegistration <- Flows.setupPhoneRegistration().provideEnvironment(ZEnvironment(oauth))
-        // Each cell is known to central by its own key: the staged auth's, which central's configuration lists as `auth.public-keys`
-        // (the cell it is configured with is this one), and one generated for the second cell, whose kid no other key has.
-        firstKey <- CellIdentity.stagedAuth(config)
-        secondKey <- CellIdentity.generate(s"auth-$SecondCellId-e2e")
-        firstPublicKey <- firstKey.publicJwk
-        secondPublicKey <- secondKey.publicJwk
-        server <- databaseOf(config.authEnvConf)
-        database = s"${server.name}_cell2"
-        _ <- freshDatabase(server, database)
-        // The leaf of auth's own listener, which is what an edge pins a cell by; both cells present the same one.
-        pin <- ZIO.attemptBlocking(Files.readString(Path.of(config.authMutualTlsTrustedCertificates).resolveSibling("server.crt")).trim)
-        secondUrl = s"http://localhost:$Port"
-        secondMutualTlsUrl = s"https://localhost:$MutualTlsPort"
-        // Registered before the second cell starts: central knows an auth by its key, and a cell that central does not
-        // know cannot read the configuration it starts with (versolauth/versola#1050).
-        _ <- registered(
-          central,
-          edge,
-          first = cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
-          second = cell(SecondCellId, secondUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey),
-        )
-        launched <- launch(config, server.named(database), secondKey, SecondCellId, SecondPorts)
-        _ <- launched.current.flatMap(awaitReady(_, launched.log, client, SecondPorts))
-        unused <- Ref.make(setups)
-        // An open cell takes users with a weight of 100; a closed and a draining one take none, unless the spec says otherwise.
-        placed = (id: String, url: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
-          central
-            .put("/configuration/cells", cell(id, url, mutualTlsUrl, pin, state = state, weight = weight, publicKey = key))
-            .flatMap(accepted(s"the state of cell $id", _))
-      yield CellStand(
-        first = Cell(config.authCellId, oauth, config.authUrl, config.authMutualTlsUrl),
-        second = Cell(
-          SecondCellId,
-          OAuthClient(
-            client,
-            config.copy(authUrl = secondUrl, authAdditionalUrl = s"http://localhost:$AdditionalPort", authCellId = SecondCellId),
-          ),
-          secondUrl,
-          secondMutualTlsUrl,
-        ),
-        passwordClient = RegisteredClient(passwordClientId, passwordClient.secret, RedirectUri),
-        loginClient = RegisteredClient(loginClientId, loginClient.secret, RedirectUri),
-        phoneRegistration = phoneRegistration,
-        states = (firstState, secondState) =>
-          placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, firstState, if firstState == "open" then 100 else 0) *>
-            placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, secondState, if secondState == "open" then 100 else 0) *>
-            edge.syncConfiguration.unit,
-        secondClosedAtFullWeight =
-          placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, "open", 100) *>
-            placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, "closed", 100) *>
-            edge.syncConfiguration.unit,
-        setups = unused,
-        stopSecond = launched.stop,
-        startSecond = launched.startAgain.flatMap(awaitReady(_, launched.log, client, SecondPorts)),
-        doomed = doomedCell(config, client, oauth, central, edge, server, pin, region = Region),
+  /** The leaf of auth's own listener, which is what an edge pins a cell by; both cells present the same one. */
+  private def pinOf(config: E2EConfig): Task[String] =
+    ZIO.attemptBlocking(Files.readString(Path.of(config.authMutualTlsTrustedCertificates).resolveSibling("server.crt")).trim)
+
+  /** Registers the stand's partition and region and the staged `auth` as the cell [[E2EConfig.authCellId]], `open` with a weight of 100, and tells
+    * the staged edge: what an operator does to turn an installation that ran with one `auth` and no cells into one with cells. Nothing is removed
+    * afterwards; the caller owns the stand. */
+  def registerFirstCell(config: E2EConfig, central: CentralApi, edge: EdgeApi): Task[Unit] =
+    for
+      firstKey <- CellIdentity.stagedAuth(config)
+      firstPublicKey <- firstKey.publicJwk
+      pin <- pinOf(config)
+      partition <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(Partition)))
+      _ <- accepted("the stand's partition", partition, Status.Conflict)
+      region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(Partition)))
+      _ <- accepted("the stand's region", region, Status.Conflict)
+      one <- central.post(
+        "/configuration/cells",
+        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
       )
+      _ <- accepted("the first cell", one)
+      _ <- edge.syncConfiguration
+    yield ()
+
+  /** Registers the second cell only, for a stand whose first cell is already registered ([[registerFirstCell]]). It stays registered when the scope
+    * closes (the process is stopped): the caller, a run on a stand that is thrown away afterwards, owns the registrations. A release that calls central
+    * runs while the test runtime shuts down and is interrupted there, which ends the run in an error. */
+  private def registeredSecond(central: CentralApi, edge: EdgeApi, second: Json.Obj): ZIO[Scope, Throwable, Unit] =
+    central.post("/configuration/cells", second).flatMap(accepted("the second cell", _)) *> edge.syncConfiguration
+
+  val layer: ZLayer[E2EConfig & Client & OAuthClient & CentralApi & EdgeApi, Throwable, CellStand] =
+    ZLayer.scoped(build(firstRegistered = false))
+
+  /** The same stand, made by an effect, for a stand whose first cell was registered by [[registerFirstCell]] and is not removed: the second cell is
+    * added to it, started and registered closed. Its process lives as long as the scope; its registration is left (see [[registeredSecond]]). */
+  val joined: ZIO[Scope & E2EConfig & Client & OAuthClient & CentralApi & EdgeApi, Throwable, CellStand] =
+    build(firstRegistered = true)
+
+  private def build(firstRegistered: Boolean): ZIO[Scope & E2EConfig & Client & OAuthClient & CentralApi & EdgeApi, Throwable, CellStand] =
+    for
+      config <- ZIO.service[E2EConfig]
+      client <- ZIO.service[Client]
+      oauth <- ZIO.service[OAuthClient]
+      central <- ZIO.service[CentralApi]
+      edge <- ZIO.service[EdgeApi]
+      // Before the second cell starts: it reads the configuration once at start-up and then on its refresh interval.
+      setups <- ZIO.foreach(List.range(0, Setups))(_ => Flows.setupEmailRegistration().provideEnvironment(ZEnvironment(oauth)))
+      passwordClientId <- CentralApi.id("cell-stand-password")
+      passwordClient <- oauth.registerClient(
+        passwordClientId,
+        "Cell stand: email and password",
+        Set(RedirectUri),
+        allowedScopes = Set("openid", "email"),
+        authFlow = Some(emailPasswordAuthFlow),
+      ).success
+      // The tenant's settings as `Flows.layer` leaves them (the exact call: it overwrites every field), which this spec
+      // does not run: a passkey is enrolled and used here, and its origin is one of those settings.
+      _ <- oauth.upsertChallengeSettings(
+        acrVocabulary = Map(Acr.OtpLevel -> List("otp"), Acr.PasswordLevel -> List("password"), Acr.PasskeyLevel -> List("passkey")),
+        mtlsCertificateHeader = Some(OAuthClient.mtlsCertificateHeader),
+        mtlsCertificateEncoding = Some("urlEncodedPem"),
+      )
+      loginClientId <- CentralApi.id("cell-stand-login")
+      loginClient <- oauth.registerClient(
+        loginClientId,
+        "Cell stand: login and password, or a passkey",
+        Set(RedirectUri),
+        allowedScopes = Set("openid", "offline_access"),
+        authFlow = Some(Flows.loginPasswordPasskeyAuthFlow),
+      ).success
+      phoneRegistration <- Flows.setupPhoneRegistration().provideEnvironment(ZEnvironment(oauth))
+      // Each cell is known to central by its own key: the staged auth's, which central's configuration lists as `auth.public-keys`
+      // (the cell it is configured with is this one), and one generated for the second cell, whose kid no other key has.
+      firstKey <- CellIdentity.stagedAuth(config)
+      secondKey <- CellIdentity.generate(s"auth-$SecondCellId-e2e")
+      firstPublicKey <- firstKey.publicJwk
+      secondPublicKey <- secondKey.publicJwk
+      server <- databaseOf(config.authEnvConf)
+      database = s"${server.name}_cell2"
+      _ <- freshDatabase(server, database)
+      // The leaf of auth's own listener, which is what an edge pins a cell by; both cells present the same one.
+      pin <- pinOf(config)
+      secondUrl = s"http://localhost:$Port"
+      secondMutualTlsUrl = s"https://localhost:$MutualTlsPort"
+      // Registered before the second cell starts: central knows an auth by its key, and a cell that central does not
+      // know cannot read the configuration it starts with (versolauth/versola#1050).
+      firstCell = cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey)
+      secondCell = cell(SecondCellId, secondUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey)
+      _ <-
+        if firstRegistered then registeredSecond(central, edge, secondCell)
+        else registered(central, edge, first = firstCell, second = secondCell)
+      launched <- launch(config, server.named(database), secondKey, SecondCellId, SecondPorts)
+      _ <- launched.current.flatMap(awaitReady(_, launched.log, client, SecondPorts))
+      unused <- Ref.make(setups)
+      // An open cell takes users with a weight of 100; a closed and a draining one take none, unless the spec says otherwise.
+      placed = (id: String, url: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
+        central
+          .put("/configuration/cells", cell(id, url, mutualTlsUrl, pin, state = state, weight = weight, publicKey = key))
+          .flatMap(accepted(s"the state of cell $id", _))
+    yield CellStand(
+      first = Cell(config.authCellId, oauth, config.authUrl, config.authMutualTlsUrl),
+      second = Cell(
+        SecondCellId,
+        OAuthClient(
+          client,
+          config.copy(authUrl = secondUrl, authAdditionalUrl = s"http://localhost:$AdditionalPort", authCellId = SecondCellId),
+        ),
+        secondUrl,
+        secondMutualTlsUrl,
+      ),
+      passwordClient = RegisteredClient(passwordClientId, passwordClient.secret, RedirectUri),
+      loginClient = RegisteredClient(loginClientId, loginClient.secret, RedirectUri),
+      phoneRegistration = phoneRegistration,
+      states = (firstState, secondState) =>
+        placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, firstState, if firstState == "open" then 100 else 0) *>
+          placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, secondState, if secondState == "open" then 100 else 0) *>
+          edge.syncConfiguration.unit,
+      secondClosedAtFullWeight =
+        placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, "open", 100) *>
+          placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, "closed", 100) *>
+          edge.syncConfiguration.unit,
+      setups = unused,
+      stopSecond = launched.stop,
+      startSecond = launched.startAgain.flatMap(awaitReady(_, launched.log, client, SecondPorts)),
+      doomed = doomedCell(config, client, oauth, central, edge, server, pin, region = Region),
+    )
