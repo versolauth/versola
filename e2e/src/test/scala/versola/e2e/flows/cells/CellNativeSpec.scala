@@ -96,7 +96,7 @@ object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeF
     for
       auth <- ZIO.service[OAuthClient]
       central <- ZIO.service[CentralApi]
-      setup <- s.nextRegistration
+      setup <- s.nextRegistrationAt(s.second)
       // An address nobody holds is registered in the cell central names for it: cell 2 is the one that takes users
       // while this user registers.
       tokens <- s.whileOnlySecondTakesUsers:

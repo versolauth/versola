@@ -79,6 +79,42 @@ final case class CellStand(
   def whileSecondClosedAtFullWeight[R, A](effect: ZIO[R, Throwable, A]): ZIO[R, Throwable, A] =
     (secondClosedAtFullWeight *> effect).ensuring(takingUsers(true, false).orDie)
 
+  /** What makes `cell` the cell central names for an address nobody holds (versolauth/versola#1052): for cell 2, it is the one cell that takes users
+    * while the address is typed; cell 1 is the one that takes them as the stand is. */
+  def takesUsers(cell: CellStand.Cell): [R, A] => ZIO[R, Throwable, A] => ZIO[R, Throwable, A] =
+    if cell.id == second.id then [R, A] => (effect: ZIO[R, Throwable, A]) => whileOnlySecondTakesUsers(effect)
+    else [R, A] => (effect: ZIO[R, Throwable, A]) => effect
+
+  /** The next registration setup whose address central names `cell` for, which is what a user of `cell` is registered by typing it there.
+    *
+    * Central picks the cell for an address nobody holds by a keyed hash over EVERY registered cell, weighing a cell that takes no users as 1
+    * (versolauth/versola#1052), so with `cell` the only one that takes users about one address in a hundred is still another cell's, and a cell
+    * reached directly does not hand a sign-in on (only an edge's forwarded request is handed over): it answers the first step as unavailable. The
+    * answer is a property of the address, not of the time, so an address that is refused is not tried again: the next setup is tried. The address is
+    * typed on a sign-in that is not finished, so nothing is registered by it and the registration the caller makes starts a new one.
+    *
+    * @param taking what makes `cell` the cell that takes users for as long as the address is typed */
+  def nextRegistrationAt(cell: CellStand.Cell, taking: [R, A] => ZIO[R, Throwable, A] => ZIO[R, Throwable, A]): Task[Flows.Setup] =
+    def typedAtCell(setup: Flows.Setup): Task[Boolean] =
+      for
+        authorize <- cell.auth.authorize(clientId = Some(setup.clientId), redirectUri = Some(setup.redirectUri)).assertChallengeRedirect
+        cookie = authorize.conversationCookie.get
+        card <- cell.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+        typed <- cell.auth.submitEmail(cookie, setup.email.get, card.csrf)
+      yield typed.response.status == Status.SeeOther
+    def next(tried: Int): Task[Flows.Setup] =
+      for
+        setup <- nextRegistration
+        taken <- taking(typedAtCell(setup))
+        chosen <-
+          if taken then ZIO.succeed(setup)
+          else if tried >= 20 then ZIO.fail(RuntimeException(s"${tried + 1} addresses in a row were not ${cell.id}'s"))
+          else next(tried + 1)
+      yield chosen
+    next(0)
+
+  def nextRegistrationAt(cell: CellStand.Cell): Task[Flows.Setup] = nextRegistrationAt(cell, takesUsers(cell))
+
   /** A registration client and an address nobody has used. */
   def nextRegistration: Task[Flows.Setup] =
     setups.modify:
@@ -184,7 +220,9 @@ object CellStand:
       files <- ZIO.acquireRelease(
         ZIO.attemptBlocking:
           val conf = Files.createTempFile("e2e-cell-", ".conf").nn
-          val log = Files.createTempFile("e2e-cell-", ".log").nn
+          // `E2E_KEEP_CELL_LOGS=<directory>`: the log of the cell is written there, as `<cell id>.log`, and is not deleted when the stand is released.
+          val kept = sys.env.get("E2E_KEEP_CELL_LOGS").map(directory => Path.of(directory).resolve(s"$cellId.log"))
+          val log = kept.getOrElse(Files.createTempFile("e2e-cell-", ".log").nn)
           // Appended, so each replaces what the running auth's file says: a later definition of a key wins.
           // `mutual-tls.external-url` is NOT replaced: it is the issuer's name for the listener, the same in every cell,
           // like `jwt.issuer`. A device signs the `htu` of its proof before anyone knows which cell will answer (a
@@ -201,15 +239,18 @@ object CellStand:
           // it over. The running auth's file has the block, so it is taken out, not overridden.
           val withoutBootstrap = Files.readString(Path.of(config.authEnvConf)).replaceAll("(?ms)^bootstrap\\s*\\{.*?^\\}\\s*$", "")
           Files.writeString(conf, withoutBootstrap + overrides)
-          (conf, log),
-      )((conf, log) => ZIO.attemptBlocking { Files.deleteIfExists(conf); Files.deleteIfExists(log) }.ignore)
-      (conf, log) = files
+          (conf, log, kept.isDefined),
+      )((conf, log, kept) => ZIO.attemptBlocking { Files.deleteIfExists(conf); if !kept then Files.deleteIfExists(log) }.ignore)
+      (conf, log, _) = files
       start = ZIO.attemptBlocking:
         // From the repository root, as the staged auth is started: a service finds its migrations under the directory
         // it runs in, and this one has a database to migrate.
         val root = Path.of(config.authEnvConf).toAbsolutePath.nn.normalize.nn.getParent.nn.getParent.nn.getParent.nn
         val launcher = Path.of(config.authLauncher).toAbsolutePath.nn.normalize.nn.toString
-        val builder = ProcessBuilder(launcher, s"-Denv.path=$conf").directory(root.toFile).redirectErrorStream(true).redirectOutput(log.toFile)
+        val builder = ProcessBuilder(
+          launcher,
+          s"-Denv.path=$conf",
+        ).directory(root.toFile).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(log.toFile))
         Map("PORT" -> ports.http, "DPORT" -> ports.diagnostics, "APORT" -> ports.additional, "MPORT" -> ports.mutualTls)
           .foreach((key, value) => builder.environment().nn.put(key, value.toString))
         // Its database is empty at the first start: this is the one instance of the suite that migrates.

@@ -123,10 +123,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       email: String,
   ): RIO[CellStand & E2EConfig & Client, (AuthorizeResult, SubmitResult)] =
     ZIO.serviceWithZIO[CellStand]: s =>
-      // An address nobody holds is registered in the cell central names for it (versolauth/versola#1052): for a user of
-      // cell 2, cell 2 is the one cell that takes users while the address is typed.
-      if cell.id == s.second.id then s.whileOnlySecondTakesUsers(codeSubmitted(cell, setup, email))
-      else codeSubmitted(cell, setup, email)
+      s.takesUsers(cell)(codeSubmitted(cell, setup, email))
 
   /** The request header an edge adds to what it forwards to a cell: the cell may then answer a sign-in that belongs to another cell with a `421`
     * directive, because an edge acts on it (versolauth/versola#557). */
@@ -445,7 +442,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
 
   /** The same for a user of `cell`. */
   private def loginUserOf(s: CellStand, cell: CellStand.Cell): ZIO[OAuthClient & CentralApi & CellStand & E2EConfig & Client, Throwable, LoginUser] =
-    loginUserOfCell(s, cell, [R, A] => (effect: ZIO[R, Throwable, A]) => effect)
+    loginUserOfCell(s, cell, s.takesUsers(cell))
 
   /** The same, where `registering` makes `cell` the one cell that takes users for as long as the registration lasts (a cell that is not one of
     * the stand's two, which [[CellStand.Doomed.takesUsers]] does for the third). */
@@ -457,7 +454,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     for
       auth <- ZIO.service[OAuthClient]
       central <- ZIO.service[CentralApi]
-      setup <- s.nextRegistration
+      setup <- s.nextRegistrationAt(cell, registering)
       registered <- registering(register(cell, setup, setup.email.get))
       sub <- subject(registered.tokens.accessToken)
       userId <- ZIO.fromOption(sub).mapBoth(_ => RuntimeException("the token has no sub"), java.util.UUID.fromString)
@@ -972,7 +969,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     test("what a cell issues names that cell, and a value of one cell is nothing to the other") {
       for
         s <- stand
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         registered <- register(s.second, setup, setup.email.get)
         prefix = s"v1.${s.second.id}."
         cell <- cellHeader(registered.tokens.accessToken)
@@ -999,7 +996,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         central <- ZIO.service[CentralApi]
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         registered <- register(s.second, setup, email)
         sub <- subject(registered.tokens.accessToken)
@@ -1023,8 +1020,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         central <- ZIO.service[CentralApi]
-        one <- s.nextRegistration
-        two <- s.nextRegistration
+        one <- s.nextRegistrationAt(s.first)
+        two <- s.nextRegistrationAt(s.second)
         atFirst <- register(s.first, one, one.email.get)
         atSecond <- register(s.second, two, two.email.get)
         firstCell <- cellHeader(atFirst.tokens.accessToken)
@@ -1042,7 +1039,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         central <- ZIO.service[CentralApi]
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         registered <- register(s.second, setup, email)
         sub <- subject(registered.tokens.accessToken)
@@ -1202,7 +1199,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         ).success
         placedCell <- cellHeader(placed.accessToken)
         // A user of cell 2, signed in at cell 2 itself: the browser now holds cell 2's session cookie.
-        returning <- s.nextRegistration
+        returning <- s.nextRegistrationAt(s.second)
         (_, atHome) <- submitCode(s.second, returning, returning.email.get)
         session <- ZIO.fromOption(atHome.sessionCookie).orElseFail(RuntimeException("cell 2 set no session cookie"))
         // The same browser comes back through edge: the session cookie's key sends it to cell 2, which knows the
@@ -1256,7 +1253,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         // The user exists in cell 2.
         registered <- register(s.second, setup, email)
@@ -1313,7 +1310,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s <- stand
         marked <- asEdge(s.first)
         central <- ZIO.service[CentralApi]
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         // The user exists in cell 2.
         registered <- register(s.second, setup, email)
@@ -1378,7 +1375,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         marked <- asEdge(s.first)
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         _ <- register(s.second, setup, email)
         user <- loginUserOfSecond(s)
@@ -1441,7 +1438,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         marked <- asEdge(s.first)
         client <- ZIO.service[Client]
         config <- ZIO.service[E2EConfig]
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         _ <- register(s.second, setup, email)
         (_, cookie, address) <- directiveForAddress(marked, setup, email)
@@ -1503,7 +1500,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         front <- front
         results <- ZIO.foreach(List(2 * 1024, 6 * 1024)): length =>
           for
-            setup <- s.nextRegistration
+            setup <- s.nextRegistrationAt(s.second)
             email = setup.email.get
             registered <- register(s.second, setup, email)
             sub <- subject(registered.tokens.accessToken)
@@ -1522,7 +1519,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         registered <- register(s.second, setup, email)
         sub <- subject(registered.tokens.accessToken)
@@ -1537,7 +1534,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         registered <- register(s.second, setup, email)
         sub <- subject(registered.tokens.accessToken)
@@ -1567,7 +1564,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s <- stand
         front <- front
         // A browser with a session in cell 1: its cookie, the device cookie that sign-in gave it, and an edge session made of a token of it.
-        first <- s.nextRegistration
+        first <- s.nextRegistrationAt(s.first)
         (authorized, signedIn) <- submitCode(s.first, first, first.email.get)
         session <- ZIO.fromOption(signedIn.sessionCookie).orElseFail(RuntimeException("cell 1 set no session cookie"))
         firstCode <- signedIn.assertRedirect
@@ -1610,7 +1607,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s <- stand
         auth <- ZIO.service[OAuthClient]
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         password = "Cell-Stand-Pass-1!"
         // A user of cell 2, with a password an administrator set: central sets it in the cell that holds the user.
@@ -1647,7 +1644,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         registered <- register(s.second, setup, email)
         sub <- subject(registered.tokens.accessToken)
@@ -1741,12 +1738,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         central <- ZIO.service[CentralApi]
         front <- front
         marked <- asEdge(s.second)
-        heldSetup <- s.nextRegistration
+        heldSetup <- s.nextRegistrationAt(s.second)
         setup <- s.nextRegistration
         heldEmail = heldSetup.email.get
-        // A user of cell 2, made while it takes users. The test before this one puts the cells' states back, and the cells take the change from their
-        // database a moment later, so a registration that finds the old state is started over: nothing of it is kept when it stops at the first step.
-        _ <- register(s.second, heldSetup, heldEmail).retry(Schedule.spaced(1.second) && Schedule.recurs(15))
+        // A user of cell 2, made while it takes users.
+        _ <- register(s.second, heldSetup, heldEmail)
         result <- s.whileSecondClosedAtFullWeight:
           for
             // (a) the held address, typed in the open cell: sent to cell 2, which holds the user, and shown the code step.
@@ -2023,7 +2019,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s <- stand
         front <- front
         // A user of cell 1, signed in there: the browser holds cell 1's session cookie, and a client holds a token of it.
-        first <- s.nextRegistration
+        first <- s.nextRegistrationAt(s.first)
         (authorized, signedIn) <- submitCode(s.first, first, first.email.get)
         session <- ZIO.fromOption(signedIn.sessionCookie).orElseFail(RuntimeException("cell 1 set no session cookie"))
         firstCode <- signedIn.assertRedirect
@@ -2076,7 +2072,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     ) {
       for
         s <- stand
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         _ <- register(s.second, setup, email)
         addressBefore <- baseline(cellsCounter("auth_handoff_unforwarded_total", Map("purpose" -> "address")))
@@ -2216,7 +2212,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         s <- stand
         marked <- asEdge(s.first)
         // A user of cell 2 with a session in cell 2: the browser holds its cookie.
-        held <- s.nextRegistration
+        held <- s.nextRegistrationAt(s.second)
         (_, signedIn) <- submitCode(s.second, held, held.email.get)
         session <- ZIO.fromOption(signedIn.sessionCookie).orElseFail(RuntimeException("cell 2 set no session cookie"))
         unforwardedBefore <- baseline(cellsCounter("auth_handoff_unforwarded_total", Map("purpose" -> "sso")))
@@ -2294,7 +2290,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       for
         s <- stand
         front <- front
-        setup <- s.nextRegistration
+        setup <- s.nextRegistrationAt(s.second)
         email = setup.email.get
         _ <- register(s.second, setup, email)
         user <- loginUserOfSecond(s)
