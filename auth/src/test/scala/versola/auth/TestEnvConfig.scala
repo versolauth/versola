@@ -219,9 +219,9 @@ L/5QAiEAn9SciXW0wsr6ctErHUWF7J5ieBlZadVpUBW4bV8uyxY=
   /** Somebody who claims central's `kid` and is not central: the same key id, a key of its own. */
   val impostorKeyPair: RsaKeyPair = generateServiceKeyPair(centralKeyPair.keyId)
 
-  /** How a service token is signed in a spec: RS256 under the pair's `kid`. */
+  /** How a service token is signed in a spec: PS256 under the pair's `kid`. */
   def signedBy(pair: RsaKeyPair): JWT.Signature.Asymmetric =
-    JWT.Signature.Asymmetric(JWT.Algorithm.RS256, pair.keyId, pair.privateKey)
+    JWT.Signature.Asymmetric(JWT.Algorithm.PS256, pair.keyId, pair.privateKey)
 
   def publicKeysOf(pair: RsaKeyPair): JWT.PublicKeys =
     CoreConfig.CentralSyncConfig.decodePublicKey(pair.toPublicJwk.toJson).toOption.get

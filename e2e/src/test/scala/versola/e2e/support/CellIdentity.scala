@@ -32,21 +32,21 @@ object CellIdentity:
     /** The public JWK a cell is registered with (`publicKeys`) and central trusts, with this kid. */
     def publicJwk: Task[Json.Obj] =
       ZIO.attempt:
-        val jwk = RSAKey.Builder(publicKey).keyID(keyId).keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256).build()
+        val jwk = RSAKey.Builder(publicKey).keyID(keyId).keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.PS256).build()
         jwk.toPublicJWK.toJSONString.fromJson[Json.Obj].left.map(RuntimeException(_)).toTry.get
 
     /** RS256, as an `auth` signs its calls to central with: `iss` auth, `aud` central. `cellId` goes in the `cell_id` header. */
     def authToken(cellId: Option[String]): Task[String] =
-      val base = JWSHeader.Builder(JWSAlgorithm.RS256).`type`(JOSEObjectType.JWT).keyID(keyId)
+      val base = JWSHeader.Builder(JWSAlgorithm.PS256).`type`(JOSEObjectType.JWT).keyID(keyId)
       sign(
         cellId.fold(base)(id => base.customParam("cell_id", id)).build(),
         claims(issuer = "auth", subject = cellId.getOrElse("auth"), audience = "central"),
       )
 
-    /** RS256, as central signs its calls to an `auth` with: `iss` and `sub` central, `aud` the cell id of the auth called. */
+    /** PS256, as central signs its calls to an `auth` with: `iss` and `sub` central, `aud` the cell id of the auth called. */
     def centralToken(audience: String): Task[String] =
       sign(
-        JWSHeader.Builder(JWSAlgorithm.RS256).`type`(JOSEObjectType.JWT).keyID(keyId).build(),
+        JWSHeader.Builder(JWSAlgorithm.PS256).`type`(JOSEObjectType.JWT).keyID(keyId).build(),
         claims(issuer = "central", subject = "central", audience = audience),
       )
 

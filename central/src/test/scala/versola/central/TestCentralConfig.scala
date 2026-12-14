@@ -60,11 +60,11 @@ object TestCentralConfig:
 
   /** What the `auth` the test configuration names signs its tokens with. */
   val authSignature: JWT.Signature =
-    JWT.Signature.Asymmetric(JWT.Algorithm.RS256, authKeyPair.keyId, authKeyPair.privateKey)
+    JWT.Signature.Asymmetric(JWT.Algorithm.PS256, authKeyPair.keyId, authKeyPair.privateKey)
 
   /** A signature by a key that nobody registered. */
   val foreignSignature: JWT.Signature =
-    JWT.Signature.Asymmetric(JWT.Algorithm.RS256, foreignKeyPair.keyId, foreignKeyPair.privateKey)
+    JWT.Signature.Asymmetric(JWT.Algorithm.PS256, foreignKeyPair.keyId, foreignKeyPair.privateKey)
 
   /** The claims of a token an `auth` sends central. */
   val authClaims: JWT.Claims = JWT.Claims("auth", "auth", List("central"), Json.Obj())
@@ -137,11 +137,11 @@ object TestCentralConfig:
     JWT.serialize(
       claims = claims,
       ttl = 1.minute,
-      signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, keyPair.keyId, keyPair.privateKey),
+      signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, keyPair.keyId, keyPair.privateKey),
       headers = cellId.fold(Map.empty[String, String])(id => Map("cell_id" -> id)),
     )
 
-  /** A registered edge and the token it signs for central: RS256 with its key, `edge_id` in the header, `iss` `edge`, `aud` `central`
+  /** A registered edge and the token it signs for central: PS256 with its key, `edge_id` in the header, `iss` `edge`, `aud` `central`
     * and an expiry, which is what an edge's `CentralSyncTokenService` makes. Which routes refuse it is what a spec using it checks. */
   val edgeKeyPair: RsaKeyPair = newKeyPair("edge-test")
   val edgeId: EdgeId = EdgeId("edge-test-1")
@@ -164,6 +164,6 @@ object TestCentralConfig:
     JWT.serialize(
       claims = JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       ttl = 1.minute,
-      signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
+      signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
       headers = Map("edge_id" -> edgeId.toString),
     )

@@ -1236,11 +1236,11 @@ object CellSecrets:
   val jwtKey = sharedSecrets.get("JWT_PRIVATE_KEY").fold(genJwtSigningKey(rng, today))(shared => EcKey(shared, "", "", ""))
   // Edge key: central encrypts each edge's client secrets with the public half and
   // verifies the edge's sync tokens against it; the edge signs/decrypts with the private half.
-  val generatedEdgeKey = genRsaKey(rng, s"edge-$today")
+  val generatedEdgeKey = genRsaKey(rng, s"edge-$today", alg = "PS256")
   // Service keys (versolauth/versola#1050): auth signs its calls to central with `authServiceKey` and central
   // verifies them with its public half; central signs its calls to auth with `centralServiceKey`. Every further
   // cell of a deployment has a pair of its own: a run with --cell-id and --central-public-jwk-file (below).
-  val centralServiceKey = genRsaKey(rng, s"central-$today")
+  val centralServiceKey = genRsaKey(rng, s"central-$today", alg = "PS256")
   val jwks = jwtJwks(jwtKey)
 
   // ── Admin user ID ─────────────────────────────────────────────────────────────
@@ -1441,7 +1441,7 @@ object CellSecrets:
   // The cell this auth is (see cellIdLine below). Named in its key's kid: central refuses two cells with the same kid, and two
   // runs on one day would otherwise both say `auth-<date>`.
   val cellId: Option[String] = cliArgs.get("cell-id").filter(_.nonEmpty).orElse(if isLocal then Some("local-1") else None)
-  val authServiceKey = genRsaKey(rng, cellId.fold(s"auth-$today")(id => s"auth-$id-$today"))
+  val authServiceKey = genRsaKey(rng, cellId.fold(s"auth-$today")(id => s"auth-$id-$today"), alg = "PS256")
   val centralServicePublicJwk: String =
     if !extraCell then centralServiceKey.jwk
     else

@@ -53,7 +53,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       1.minute,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKey.keyId, edgeKey.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKey.keyId, edgeKey.privateKey),
       headers = Map("edge_id" -> "edge-1"),
     ),
   )

@@ -164,7 +164,7 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       1.minute,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, keyPair.keyId, keyPair.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, keyPair.keyId, keyPair.privateKey),
       headers = Map("edge_id" -> edgeId.toString),
     )
 

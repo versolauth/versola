@@ -6,7 +6,7 @@ import zio.{IO, ZIO}
 /** Verification of the JWTs a cell signs to another cell with its handoff key (a sign-in or a registration handed over): ES256 and
   * nothing else, and one that carries an expiry and an id.
   *
-  * What [[Rs256Jwt]] does for the keys cells and central know each other by, for the P-256 key central makes for a cell. The
+  * What [[Ps256Jwt]] does for the keys cells and central know each other by, for the P-256 key central makes for a cell. The
   * algorithm is the one this names, not the one the token's header asks for, and not what the key behind its `kid` could verify.
   */
 object Es256Jwt:

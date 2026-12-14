@@ -75,7 +75,7 @@ object CentralSyncTokenService:
           ),
           ttl = TokenTtl,
           signature = JWT.Signature.Asymmetric(
-            algorithm = JWT.Algorithm.RS256,
+            algorithm = JWT.Algorithm.PS256,
             keyId = signing.keyId,
             privateKey = signing.current,
           ),

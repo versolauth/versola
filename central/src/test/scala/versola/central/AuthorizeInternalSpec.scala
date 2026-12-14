@@ -16,7 +16,7 @@ import zio.test.*
 import java.time.Instant
 import java.util.Date
 
-/** Who calls central (#1050): decided from the key that verifies the token, RS256 only, with `iss`, `aud` and `exp` checked. */
+/** Who calls central (#1050): decided from the key that verifies the token, PS256 only, with `iss`, `aud` and `exp` checked. */
 object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val configured = TestCentralConfig.authKeyPair
@@ -50,7 +50,7 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
       claims: JWT.Claims = claims,
       cellId: Option[String] = None,
       ttl: Duration = 1.minute,
-      algorithm: JWT.Algorithm = JWT.Algorithm.RS256,
+      algorithm: JWT.Algorithm = JWT.Algorithm.PS256,
   ): Task[String] =
     JWT.serialize(
       claims = claims,
@@ -63,7 +63,7 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
   private def edgeToken(
       claims: JWT.Claims,
       ttl: Duration = 1.minute,
-      algorithm: JWT.Algorithm = JWT.Algorithm.RS256,
+      algorithm: JWT.Algorithm = JWT.Algorithm.PS256,
   ): Task[String] =
     JWT.serialize(
       claims = claims,
@@ -207,7 +207,7 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("a token with no expiry: JWT.deserialize takes it for one that never ends, and a service token must end") {
         val token = handMade(
-          JWSHeader.Builder(JWSAlgorithm.RS256).keyID(kz1Key.keyId).`type`(JOSEObjectType.JWT).build(),
+          JWSHeader.Builder(JWSAlgorithm.PS256).keyID(kz1Key.keyId).`type`(JOSEObjectType.JWT).build(),
           claimsSet(expires = None),
           _.sign(RSASSASigner(kz1Key.privateKey)),
         )
@@ -216,17 +216,17 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("the same token with an expiry is accepted: it is the expiry that decided") {
         val token = handMade(
-          JWSHeader.Builder(JWSAlgorithm.RS256).keyID(kz1Key.keyId).`type`(JOSEObjectType.JWT).build(),
+          JWSHeader.Builder(JWSAlgorithm.PS256).keyID(kz1Key.keyId).`type`(JOSEObjectType.JWT).build(),
           claimsSet(expires = Some(Date.from(Instant.now().plusSeconds(60)))),
           _.sign(RSASSASigner(kz1Key.privateKey)),
         )
         for result <- authorize(Some(token))
         yield assertTrue(caller(result).isDefined)
       },
-      test("a PS256 token under a key that verifies it: the algorithm is RS256 and nothing else") {
+      test("a RS256 token under a key that verifies it: the algorithm is PS256 and nothing else") {
         for
-          token <- signed(kz1Key, algorithm = JWT.Algorithm.PS256)
-          viaConfigured <- signed(configured, algorithm = JWT.Algorithm.PS256).flatMap(t => authorize(Some(t)))
+          token <- signed(kz1Key, algorithm = JWT.Algorithm.RS256)
+          viaConfigured <- signed(configured, algorithm = JWT.Algorithm.RS256).flatMap(t => authorize(Some(t)))
           viaCell <- authorize(Some(token))
         yield assertTrue(refused(viaCell), refused(viaConfigured))
       },
@@ -271,14 +271,14 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
           token <- JWT.serialize(
             JWT.Claims("edge", "edge", List("central"), Json.Obj()),
             1.minute,
-            JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKey.keyId, edgeKey.privateKey),
+            JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKey.keyId, edgeKey.privateKey),
             headers = Map("edge_id" -> edgeId.toString),
           )
           result <- authorize(Some(token))
         yield assertTrue(caller(result).contains(Caller.Edge(edgeId)), caller(result).flatMap(_.authKey).isEmpty)
       },
       suite("what an edge's token has to carry")(
-        test("RS256, an expiry, `iss` edge and `aud` central: what every edge signs, and nothing less") {
+        test("PS256, an expiry, `iss` edge and `aud` central: what every edge signs, and nothing less") {
           for
             exact <- edgeToken(JWT.Claims("edge", "edge", List("central"), Json.Obj())).flatMap(token => authorize(Some(token)))
             // aud may be a list (RFC 7519 4.1.3)
@@ -295,12 +295,12 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
         test("a token with no expiry: JWT.deserialize takes it for one that never ends, and an edge's token must end") {
           val edgeClaims = JWTClaimsSet.Builder().issuer("edge").subject("edge").audience("central").jwtID("jti-1").issueTime(Date()).build()
           val withoutExpiry = handMade(
-            JWSHeader.Builder(JWSAlgorithm.RS256).keyID(edgeKey.keyId).`type`(JOSEObjectType.JWT).customParam("edge_id", edgeId.toString).build(),
+            JWSHeader.Builder(JWSAlgorithm.PS256).keyID(edgeKey.keyId).`type`(JOSEObjectType.JWT).customParam("edge_id", edgeId.toString).build(),
             edgeClaims,
             _.sign(RSASSASigner(edgeKey.privateKey)),
           )
           val withExpiry = handMade(
-            JWSHeader.Builder(JWSAlgorithm.RS256).keyID(edgeKey.keyId).`type`(JOSEObjectType.JWT).customParam("edge_id", edgeId.toString).build(),
+            JWSHeader.Builder(JWSAlgorithm.PS256).keyID(edgeKey.keyId).`type`(JOSEObjectType.JWT).customParam("edge_id", edgeId.toString).build(),
             JWTClaimsSet.Builder(edgeClaims).expirationTime(Date.from(Instant.now().plusSeconds(60))).build(),
             _.sign(RSASSASigner(edgeKey.privateKey)),
           )
@@ -315,9 +315,9 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
             result <- authorize(Some(token))
           yield assertTrue(refused(result))
         },
-        test("a PS256 token under the edge's key, which verifies it: the algorithm is RS256 and nothing else") {
+        test("a RS256 token under the edge's key, which verifies it: the algorithm is PS256 and nothing else") {
           for
-            token <- edgeToken(JWT.Claims("edge", "edge", List("central"), Json.Obj()), algorithm = JWT.Algorithm.PS256)
+            token <- edgeToken(JWT.Claims("edge", "edge", List("central"), Json.Obj()), algorithm = JWT.Algorithm.RS256)
             result <- authorize(Some(token))
           yield assertTrue(refused(result))
         },
@@ -327,13 +327,13 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
           byConfigured <- JWT.serialize(
             claims,
             1.minute,
-            JWT.Signature.Asymmetric(JWT.Algorithm.RS256, configured.keyId, configured.privateKey),
+            JWT.Signature.Asymmetric(JWT.Algorithm.PS256, configured.keyId, configured.privateKey),
             headers = Map("edge_id" -> edgeId.toString),
           ).flatMap(token => authorize(Some(token)))
           byCell <- JWT.serialize(
             claims,
             1.minute,
-            JWT.Signature.Asymmetric(JWT.Algorithm.RS256, kz1Key.keyId, kz1Key.privateKey),
+            JWT.Signature.Asymmetric(JWT.Algorithm.PS256, kz1Key.keyId, kz1Key.privateKey),
             headers = Map("edge_id" -> edgeId.toString),
           ).flatMap(token => authorize(Some(token)))
         yield assertTrue(refused(byConfigured), refused(byCell))
@@ -350,7 +350,7 @@ object AuthorizeInternalSpec extends ZIOSpecDefault, ZIOStubs:
           edge <- JWT.serialize(
             JWT.Claims("edge", "edge", List("central"), Json.Obj()),
             1.minute,
-            JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKey.keyId, edgeKey.privateKey),
+            JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKey.keyId, edgeKey.privateKey),
             headers = Map("edge_id" -> edgeId.toString),
           ).flatMap(viaAuth)
           cell <- signed(kz1Key).flatMap(viaAuth)

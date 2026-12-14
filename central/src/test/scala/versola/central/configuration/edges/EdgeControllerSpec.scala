@@ -183,7 +183,7 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       token <- JWT.serialize(
         claims = JWT.Claims("edge", "edge", List("central"), Json.Obj()),
         ttl = 10.minutes,
-        signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, testKeyPair.keyId, testKeyPair.privateKey),
+        signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, testKeyPair.keyId, testKeyPair.privateKey),
         headers = Map("edge_id" -> edgeId.toString),
       )
     yield token

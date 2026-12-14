@@ -50,7 +50,7 @@ object CentralSyncTokenService:
         custom = Json.Obj(),
       ),
       ttl = TokenTtl,
-      signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, config.central.keyId, config.central.privateKey),
+      signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, config.central.keyId, config.central.privateKey),
       // Informative only: central decides who calls from the key. It refuses a header that names another cell than the one
       // the key belongs to.
       headers = config.cellId.map(id => CellIdHeader -> (id: String)).toMap,

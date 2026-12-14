@@ -37,16 +37,16 @@ info:
       they do not reach back that far or `since` is ahead of central; with `digest` as well, the digest of the caller's copy at `since`, it answers the
       whole list also when central is at `since` and its own digest differs, which is a central restored from a backup that reached the same
       version with other entries; the answer and `GET /antifraud/policy/sync` carry the digest of the whole list, which the caller compares with its own
-      once it has applied the answer, and asks for the whole list at once when they differ; `400` when `since` is not a whole number), which an auth reads with a token of its own: RS256, signed with the private key whose public half
+      once it has applied the answer, and asks for the whole list at once when they differ; `400` when `since` is not a whole number), which an auth reads with a token of its own: PS256, signed with the private key whose public half
       is in `publicKeys` of its cell (or in central's `auth.public-keys` for the auth central is configured with), `kid` the key's id, `iss`
-      `auth`, `aud` `central`. Central tells who calls from the key that verifies the token, not from anything the token says of itself; HS256
-      tokens, and the shared secret they were signed with, no longer exist. What the answers of these routes carry as secrets (client and
+      `auth`, `aud` `central`. Central tells who calls from the key that verifies the token, not from anything the token says of itself; RS256
+      and HS256 tokens are refused (the shared secret no longer exists). What the answers of these routes carry as secrets (client and
       resource secrets, delivery passwords, the private keys tenants sign with) is encrypted to that key, so only that auth reads it.
-      Central calls auth the same way, with RS256 under its own service key and `aud` the id of the cell it calls (`auth` for a configured auth
+      Central calls auth the same way, with PS256 under its own service key and `aud` the id of the cell it calls (`auth` for a configured auth
       with no cell id). Every route outside `/edge/*` refuses a token that authenticates an edge (`403`); the routes only an auth calls
       (`POST /users/lookup`, `/users/home`, `/users/sessions/superseded`, `GET /antifraud/policy/sync`, `/antifraud/policy/lists/sync`,
       `GET /configuration/cells/sync`, `GET /configuration/delivery-settings/sync` and the other `GET /configuration/*/sync` and `GET /configuration/*/registry` routes) refuse it again in the handler (`401`), so that the
-      refusal does not rest on the group alone. A token that names an edge is accepted anywhere only as RS256 with `exp`, `iss` `edge`
+      refusal does not rest on the group alone. A token that names an edge is accepted anywhere only as PS256 with `exp`, `iss` `edge`
       and `aud` `central`, which is what every edge signs.
       `POST /users/registrations` claims the identifiers of a user a cell is registering and answers `{userId, cell, created}`: the user and the cell that holds it, and `created`, `true` when this claim took the identifiers for a new user and `false` when they were held already. A
       cell that takes no users (state other than `open`, or weight `0`) is refused when nobody holds the address: `409` with

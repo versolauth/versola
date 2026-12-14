@@ -66,7 +66,7 @@ object EdgeCallerRefusalSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       1.minute,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
       headers = Map("edge_id" -> edgeId.toString),
     )
 
@@ -77,7 +77,7 @@ object EdgeCallerRefusalSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       1.minute,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
     )
 
   private val authToken: Task[String] =

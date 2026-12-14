@@ -25,7 +25,7 @@ object InternalAuthSpec extends ZIOSpecDefault:
 
   private val cell = TestEnvConfig.cellId: String
 
-  /** What central makes for a call to an auth: RS256 under its service key. */
+  /** What central makes for a call to an auth: PS256 under its service key. */
   private def makeToken(
       aud: List[String],
       issuer: String = "central",
@@ -237,12 +237,12 @@ object InternalAuthSpec extends ZIOSpecDefault:
           result <- outcome(token)
         yield assertTrue(result._1.isFailure, result._2.contains("internal_token_invalid"))
       }.provide(cellLayer),
-      test("a token signed PS256 with central's own key is refused: the algorithm is RS256 and nothing else") {
+      test("a token signed RS256 with central's own key is refused: the algorithm is PS256 and nothing else") {
         for
           token <- JWT.serialize(
             JWT.Claims("central", "central", List(cell), Json.Obj()),
             10.minutes,
-            JWT.Signature.Asymmetric(JWT.Algorithm.PS256, TestEnvConfig.centralKeyPair.keyId, TestEnvConfig.centralKeyPair.privateKey),
+            JWT.Signature.Asymmetric(JWT.Algorithm.RS256, TestEnvConfig.centralKeyPair.keyId, TestEnvConfig.centralKeyPair.privateKey),
           )
           result <- outcome(token)
         yield assertTrue(result._1.isFailure)
@@ -256,7 +256,7 @@ object InternalAuthSpec extends ZIOSpecDefault:
       test("a token with no expiry is refused, though central's key signed it") {
         val claims = JWTClaimsSet.Builder().issuer("central").subject("central").audience(cell).jwtID("j-1").build()
         val jwt = SignedJWT(
-          JWSHeader.Builder(JWSAlgorithm.RS256).keyID(TestEnvConfig.centralKeyPair.keyId).`type`(JOSEObjectType.JWT).build(),
+          JWSHeader.Builder(JWSAlgorithm.PS256).keyID(TestEnvConfig.centralKeyPair.keyId).`type`(JOSEObjectType.JWT).build(),
           claims,
         )
         jwt.sign(RSASSASigner(TestEnvConfig.centralKeyPair.privateKey))

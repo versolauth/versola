@@ -69,10 +69,10 @@ object JwtSigningKeySpec extends ZIOSpecDefault:
         keys.head == jsonObj(key.jwk),
       )
     },
-    test("the edge key stays RSA") {
-      val edge = genRsaKey(rng, "edge-2026-10-21")
+    test("the edge key stays RSA and is published for PS256") {
+      val edge = genRsaKey(rng, "edge-2026-10-21", alg = "PS256")
       val jwk = jsonObj(edge.jwk)
-      assertTrue(str(jwk, "kty").contains("RSA"), str(jwk, "alg").contains("RS256"))
+      assertTrue(str(jwk, "kty").contains("RSA"), str(jwk, "alg").contains("PS256"))
     },
     test("the seeded server metadata advertises ES256 for ID tokens, the algorithm they are signed with") {
       val metadata = jsonObj(defaultServerMetadata("https://auth.example"))

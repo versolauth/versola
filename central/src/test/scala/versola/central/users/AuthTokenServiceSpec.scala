@@ -9,7 +9,7 @@ import zio.json.*
 import zio.json.ast.Json
 import zio.test.*
 
-/** The token central presents to an `auth` (#1050): RS256 under the service key, made for the one `auth` it names. */
+/** The token central presents to an `auth` (#1050): PS256 under the service key, made for the one `auth` it names. */
 object AuthTokenServiceSpec extends ZIOSpecDefault:
 
   private case class TokenClaims(iss: String, sub: String, aud: List[String]) derives JsonDecoder
@@ -23,7 +23,7 @@ object AuthTokenServiceSpec extends ZIOSpecDefault:
     JWT.deserialize[TokenClaims](token, servicePublicKeys, JWT.Type.JWT).mapError(error => RuntimeException(error.toString))
 
   def spec = suite("AuthTokenService")(
-    test("a token is RS256 under the service key, with its kid, and is made for the audience asked") {
+    test("a token is PS256 under the service key, with its kid, and is made for the audience asked") {
       for
         service <- ZIO.service[AuthTokenService]
         token <- service.getToken("kz-1")
@@ -33,7 +33,7 @@ object AuthTokenServiceSpec extends ZIOSpecDefault:
         claims.iss == "central",
         claims.sub == "central",
         claims.aud == List("kz-1"),
-        header.getAlgorithm.getName == "RS256",
+        header.getAlgorithm.getName == "PS256",
         header.getKeyID == TestCentralConfig.serviceKeyPair.keyId,
       )
     },

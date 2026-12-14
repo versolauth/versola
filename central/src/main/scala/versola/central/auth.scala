@@ -63,11 +63,11 @@ private val InternalAuthAudience = "central"
 private val InternalEdgeIssuer = "edge"
 private val InternalEdgeAudience = "central"
 
-/** Who calls (#1050). A token with an `edge_id` header is an edge's, checked against that edge's key and, like an `auth`'s, as RS256
+/** Who calls (#1050). A token with an `edge_id` header is an edge's, checked against that edge's key and, like an `auth`'s, as PS256
   * and nothing else, with an `exp`, `iss` `edge` and `aud` `central`: what every edge signs (a token that lacks one of them was
   * made by nothing in this repository, and is refused). Any other
   * is an `auth`'s: its `kid` finds the public key among the keys of the registered cells and `auth.public-keys`, the signature
-  * is verified with it as RS256 and nothing else (a token under the old shared secret, HS256, is refused), and `iss` is `auth`,
+  * is verified with it as PS256 and nothing else (RS256, whose PKCS#1 v1.5 padding the `fapi2` profile refuses of clients, and HS256 are refused), and `iss` is `auth`,
   * `aud` has `central` and it has not expired. The caller is the cell whose key verified, else the configured `auth`; a key in
   * both is the cell's. A `cell_id` header, which is only the cell's claim about itself, has to agree with the cell the key says.
   */
@@ -82,8 +82,8 @@ def authorizeInternal(request: Request): ZIO[CentralConfig & EdgeService & CellR
             for
               edgeService <- ZIO.service[EdgeService]
               edge <- edgeService.find(id).someOrFail(Unauthorized)
-              // RS256 and nothing else, as for an `auth`: an RSA key verifies PS256 too, which [[JWT.deserialize]] would accept
-              _ <- ZIO.fail(Unauthorized).unless(header.alg.contains("RS256"))
+              // PS256 and nothing else, as for an `auth`: an RSA key verifies RS256 too, which [[JWT.deserialize]] would accept
+              _ <- ZIO.fail(Unauthorized).unless(header.alg.contains("PS256"))
               claims <- JWT.deserialize[InternalAuthClaims](raw, edge.asPublicKeys, JWT.Type.JWT)
                 .orElseFail(Unauthorized)
               // [[JWT.deserialize]] takes a token with no `exp` for one that does not expire; an edge's expires (ten minutes)
@@ -99,8 +99,8 @@ def authorizeInternal(request: Request): ZIO[CentralConfig & EdgeService & CellR
 
 private def authorizeAuthToken(raw: String, header: InternalAuthHeader): ZIO[CentralConfig & CellRegistry, Unauthorized.type, Caller] =
   for
-    // RS256 and nothing else: an RSA key verifies PS256 too, which [[JWT.deserialize]] would accept under it
-    _ <- ZIO.fail(Unauthorized).unless(header.alg.contains("RS256"))
+    // PS256 and nothing else: an RSA key verifies RS256 too, which [[JWT.deserialize]] would accept under it
+    _ <- ZIO.fail(Unauthorized).unless(header.alg.contains("PS256"))
     kid <- ZIO.fromOption(header.kid.filter(_.nonEmpty)).orElseFail(Unauthorized)
     config <- ZIO.service[CentralConfig]
     cells <- ZIO.serviceWithZIO[CellRegistry](_.all)

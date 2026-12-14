@@ -84,7 +84,7 @@ object AuthClientSpec extends ZIOSpecDefault:
       ZIO.fromOption(req.header(Header.Authorization).collect:
         case Header.Authorization.Bearer(t) => t.stringValue).orElseFail(new RuntimeException("No Bearer header"))
 
-  /** Assert the bearer is signed with central's service key (RS256, its `kid`) and has the expected claims. */
+  /** Assert the bearer is signed with central's service key (PS256, its `kid`) and has the expected claims. */
   private def assertBearerClaims(token: String): Task[TestResult] =
     JWT.deserialize[TokenClaims](token, servicePublicKeys, JWT.Type.JWT)
       .mapError(e => new RuntimeException(e.toString))
@@ -101,7 +101,7 @@ object AuthClientSpec extends ZIOSpecDefault:
     JWT.serialize(
       claims = JWT.Claims("central", "central", List("auth"), Json.Obj()),
       ttl = 10.minutes,
-      signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, TestCentralConfig.serviceKeyPair.keyId, TestCentralConfig.serviceKeyPair.privateKey),
+      signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, TestCentralConfig.serviceKeyPair.keyId, TestCentralConfig.serviceKeyPair.privateKey),
     )
 
   private def tokenServiceLayer: ULayer[AuthTokenService] =

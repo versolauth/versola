@@ -1,6 +1,6 @@
 package versola.oauth.handoff
 
-import versola.util.{Base64, CoreConfig, JWT, RoutingKey, Rs256Jwt, SecurityService}
+import versola.util.{Base64, CoreConfig, JWT, Ps256Jwt, RoutingKey, SecurityService}
 import zio.json.*
 import zio.json.ast.Json
 import zio.{Clock, Duration, IO, Task, ZIO, ZLayer, durationInt}
@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /** What one cell says to another, as bytes only that cell can read and only a cell the reader knows can have made
   * (versolauth/versola#1050, #1051).
   *
-  * The cell that seals signs a JWS with its own key (RS256) and encrypts it to the key of the cell it is for
+  * The cell that seals signs a JWS with its own key (PS256) and encrypts it to the key of the cell it is for
   * ([[SecurityService.encryptRsaHybrid]]); the cell that opens decrypts it with its own private key, finds the sealing cell's
   * keys by the issuer the JWS names, and verifies. No key is shared between cells, so a cell cannot make an envelope in
   * another's name or open one meant for another. The two things that use it, a user moved to another cell
@@ -130,7 +130,7 @@ object CellEnvelope:
             custom = Json.Obj("purpose" -> Json.Str(purpose), "body" -> Json.Str(Base64.urlEncode(bytes))),
           ),
           ttl = lifetime,
-          signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, config.central.keyId, config.central.privateKey),
+          signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, config.central.keyId, config.central.privateKey),
         )
         ciphertext <- security.encryptRsaHybrid(jws.getBytes(StandardCharsets.UTF_8), recipient)
       yield RoutingKey.encode(to, Base64.urlEncode(ciphertext))
@@ -161,7 +161,7 @@ object CellEnvelope:
         keys <- registry.keysOf(sealer.iss).some
           .orElse(registry.refreshAfterMiss *> registry.keysOf(sealer.iss).some)
           .orElseFail(Refused.Forged)
-        claims <- Rs256Jwt.deserialize[Claims](jws, keys).mapError:
+        claims <- Ps256Jwt.deserialize[Claims](jws, keys).mapError:
           case JWT.Error.Expired(_) => Refused.Expired
           case _ => Refused.Forged
         // The cell is inside the envelope: the key in front of it only chose where it was sent.

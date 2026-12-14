@@ -7,7 +7,7 @@ import zio.{Clock, Ref, Task, URLayer, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
 
-/** The token central presents to an `auth` (#1050): RS256 under the service key (`service-key`), `kid` the key's id, `iss` and
+/** The token central presents to an `auth` (#1050): PS256 under the service key (`service-key`), `kid` the key's id, `iss` and
   * `sub` `central`, `aud` the one `auth` it is made for. An `auth` accepts a token whose audience is its own, so a token made
   * for one cell is refused by every other: what a cell learns of it is worth nothing at another. One token is kept for each
   * audience and made again before it runs out.
@@ -49,7 +49,7 @@ object AuthTokenService:
         custom = Json.Obj(),
       ),
       ttl = TokenTtl,
-      signature = JWT.Signature.Asymmetric(JWT.Algorithm.RS256, config.serviceKey.keyId, config.serviceKey.privateKey),
+      signature = JWT.Signature.Asymmetric(JWT.Algorithm.PS256, config.serviceKey.keyId, config.serviceKey.privateKey),
     )
 
   private class Impl(cache: Ref[Map[String, Kept]], config: CentralConfig) extends AuthTokenService:

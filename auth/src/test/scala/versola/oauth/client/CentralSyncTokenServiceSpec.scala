@@ -45,14 +45,14 @@ object CentralSyncTokenServiceSpec extends ZIOSpecDefault:
     String(Base64.urlDecode(token.takeWhile(_ != '.')), StandardCharsets.UTF_8).fromJson[zio.json.ast.Json.Obj].toOption.get
 
   def spec = suite("CentralSyncTokenService")(
-    test("getToken returns an RS256 JWT signed with the configured key, under the configured key id, for central") {
+    test("getToken returns a PS256 JWT signed with the configured key, under the configured key id, for central") {
       for
         service <- ZIO.service[CentralSyncTokenService]
         token <- service.getToken
         claims <- JWT.deserialize[SignedClaims](token, authKeys, JWT.Type.JWT)
         header = headerOf(token)
       yield assertTrue(
-        header.get("alg").flatMap(_.asString).contains("RS256"),
+        header.get("alg").flatMap(_.asString).contains("PS256"),
         header.get("kid").flatMap(_.asString).contains(TestEnvConfig.authKeyPair.keyId),
         header.get("typ").flatMap(_.asString).contains("JWT"),
         claims.iss == "auth",
