@@ -522,3 +522,27 @@ tests:
             exp_annotations:
               summary: "More handoffs were refused than taken for 10 minutes in prod"
               description: "For 10 minutes the seals a cell refused (auth_handoff_refused_total, every reason but forged, which HandoffSealsForged counts) outnumbered the seals it took (auth_handoff_taken_total) over the last 30 minutes: most sign-ins handed over do not arrive. A few refusals are normal (a person who submits twice is refused as replayed), most is not. Read the reasons in the handoff row of the Versola board and act on the biggest: expired is clocks that differ between the cells or an edge that holds a seal too long (check NTP), another_browser is the conversation cookie that did not reach the target (a proxy that drops cookies between edge and the cell, or a person who changed browser), body is a replayed body that is not the one sealed, elsewhere or not_a_cell is a hop to the wrong cell (compare the topology of edge with the cells' own ids), purpose or malformed is auth of different versions, too_large is a request over the bound. A seal that is refused is not taken, so the person is shown the step as unavailable and the first cell keeps the conversation."
+
+  # one script walks addresses through sign-ins from minute 10 (prod); stage has two people who reached the bound, which is under the threshold
+  - interval: 1m
+    input_series:
+      - series: "auth_handoff_budget_total{namespace=\"prod\", purpose=\"address\"}"
+        values: "0x10 1+1x30 31x60"
+      - series: "auth_handoff_budget_total{namespace=\"stage\", purpose=\"address\"}"
+        values: "0x10 2x80"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HandoffBudgetExhausted
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HandoffBudgetExhausted
+        exp_alerts:
+          - exp_labels:
+              namespace: "prod"
+              severity: "warning"
+            exp_annotations:
+              summary: "Sign-ins keep reaching the bound on handoffs of one conversation in prod"
+              description: "In the last 15 minutes more than 5 sign-ins were refused a handoff because their conversation had been handed over 5 times already (auth_handoff_budget_total, the error handoff_budget in auth's log): each time the person was shown the step as unavailable and the conversation stayed in its cell. A person reaches the bound only by typing addresses or logins of other cells six times in one conversation, so several in 15 minutes is a script that walks addresses through one sign-in, or a client whose page submits in a loop. Read auth's log lines with the error handoff_budget: one client id with one or a few addresses of callers is a script, to be handled as any probing of addresses (the antifraud limits by address and by range of numbers still count every attempt in the cell that took it); many callers of one client is that client's page, tell its owner. Nothing is lost for other people: the bound is per conversation, and a new sign-in starts with a full budget."
+      - eval_time: 100m
+        alertname: HandoffBudgetExhausted
+        exp_alerts: []

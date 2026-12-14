@@ -856,6 +856,15 @@ def handoff_forwarded(b: Board, auth: str, edge: str) -> None:
               "long, check NTP; another_browser: the conversation cookie did not reach the cell, check what sits between edge and it; body: the replayed body is not the sealed "
               "one; elsewhere or not_a_cell: edge sent the seal to the wrong cell, compare edge's topology with the cells' ids; purpose or malformed: auth versions differ; too_large: "
               "a request over the bound, see the seal-size panel.")
+    b.ts("Sign-ins that could not be handed over", [
+        (f"sum by (purpose) (rate(auth_handoff_budget_total{{{auth}}}[$__rate_interval]))", "over the bound: {{purpose}}"),
+        (f"sum by (purpose) (rate(auth_handoff_cell_unknown_total{{{auth}}}[$__rate_interval]))", "session of an unknown cell: {{purpose}}"),
+    ], unit="ops", stack=True, w=8, h=8,
+         desc="Question: is a sign-in kept in its cell for a reason other than a missing edge? over the bound: a conversation was handed over 5 times and the sixth was "
+              "refused, the person saw the step as unavailable. session of an unknown cell: the browser's session names a cell central does not list, so the request went on "
+              "as a sign-in without the session. Healthy: both empty. Action: over the bound above 5 in 15 minutes raises HandoffBudgetExhausted (a script walking addresses "
+              "through one sign-in, or a client's page submitting in a loop: read auth's log for handoff_budget). An unknown cell is expected for as long as sessions last "
+              "after a cell was deleted, people sign in again; with no cell deleted it is an auth that does not read the cells from central, see the handoff keys row above.")
     b.ts("Edge handoff hops by outcome", [(f"sum by (outcome) (rate(edge_issuer_handoff_total{{{edge}}}[$__rate_interval]))", "{{outcome}}")],
          unit="ops", stack=True, w=8, h=8,
          desc="Question: does the hop edge makes to the cell of the user succeed? Hops by closed outcome. relayed: the cell answered and its answer was passed on. refused: the "

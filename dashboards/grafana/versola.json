@@ -6231,6 +6231,70 @@
     },
     {
       "type": "timeseries",
+      "title": "Sign-ins that could not be handed over",
+      "description": "Question: is a sign-in kept in its cell for a reason other than a missing edge? over the bound: a conversation was handed over 5 times and the sixth was refused, the person saw the step as unavailable. session of an unknown cell: the browser's session names a cell central does not list, so the request went on as a sign-in without the session. Healthy: both empty. Action: over the bound above 5 in 15 minutes raises HandoffBudgetExhausted (a script walking addresses through one sign-in, or a client's page submitting in a loop: read auth's log for handoff_budget). An unknown cell is expected for as long as sessions last after a cell was deleted, people sign in again; with no cell deleted it is an auth that does not read the cells from central, see the handoff keys row above.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (purpose) (rate(auth_handoff_budget_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "over the bound: {{purpose}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (purpose) (rate(auth_handoff_cell_unknown_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "session of an unknown cell: {{purpose}}"
+        }
+      ],
+      "id": 118,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 238
+      }
+    },
+    {
+      "type": "timeseries",
       "title": "Edge handoff hops by outcome",
       "description": "Question: does the hop edge makes to the cell of the user succeed? Hops by closed outcome. relayed: the cell answered and its answer was passed on. refused: the cell did not take the seal (read the refusals panel). retried: a first connection failed and was made again, counted besides the outcome of the hop. Healthy: relayed only. Action: unreachable or failed raises EdgeHandoffTargetUnavailable (the cell is down, slow or cut off: EdgeCellSetAside, then its ingress and network policy); target_unknown or target_unusable raises EdgeHandoffTargetNotUsable (a cell edge has not read yet, or a pin: EdgeCellsUnusable); not_forwarded, directive_invalid, target_same, second_directive or too_large raises EdgeHandoffRefusedByProtocol (versions of edge and auth, the directory, an oversized request).",
       "datasource": {
@@ -6276,11 +6340,11 @@
           "legendFormat": "{{outcome}}"
         }
       ],
-      "id": 118,
+      "id": 119,
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 0,
+        "x": 8,
         "y": 238
       }
     },
@@ -6346,11 +6410,11 @@
           "legendFormat": "p99"
         }
       ],
-      "id": 119,
+      "id": 120,
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 8,
+        "x": 16,
         "y": 238
       }
     },
@@ -6427,16 +6491,16 @@
           "legendFormat": "p99 {{kind}}"
         }
       ],
-      "id": 120,
+      "id": 121,
       "gridPos": {
         "h": 8,
         "w": 8,
-        "x": 16,
-        "y": 238
+        "x": 0,
+        "y": 246
       }
     },
     {
-      "id": 121,
+      "id": 122,
       "type": "row",
       "title": "central — Change notifications",
       "collapsed": false,
@@ -6445,7 +6509,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 246
+        "y": 254
       }
     },
     {
@@ -6493,12 +6557,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 122,
+      "id": 123,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 247
+        "y": 255
       }
     },
     {
@@ -6544,12 +6608,12 @@
           "legendFormat": "received"
         }
       ],
-      "id": 123,
+      "id": 124,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 247
+        "y": 255
       }
     },
     {
@@ -6613,16 +6677,16 @@
           "legendFormat": "queue overflows"
         }
       ],
-      "id": 124,
+      "id": 125,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 255
+        "y": 263
       }
     },
     {
-      "id": 125,
+      "id": 126,
       "type": "row",
       "title": "central — Overload protection",
       "collapsed": true,
@@ -6689,12 +6753,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 126,
+          "id": 127,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 264
+            "y": 272
           }
         },
         {
@@ -6741,12 +6805,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 127,
+          "id": 128,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 264
+            "y": 272
           }
         },
         {
@@ -6814,12 +6878,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 128,
+          "id": 129,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 272
+            "y": 280
           }
         },
         {
@@ -6875,12 +6939,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 129,
+          "id": 130,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 272
+            "y": 280
           }
         }
       ],
@@ -6888,11 +6952,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 263
+        "y": 271
       }
     },
     {
-      "id": 130,
+      "id": 131,
       "type": "row",
       "title": "central — Calls to other services",
       "collapsed": true,
@@ -6940,12 +7004,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 131,
+          "id": 132,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 265
+            "y": 273
           }
         },
         {
@@ -6992,12 +7056,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 132,
+          "id": 133,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 265
+            "y": 273
           }
         },
         {
@@ -7043,12 +7107,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 133,
+          "id": 134,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 273
+            "y": 281
           }
         },
         {
@@ -7104,12 +7168,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 134,
+          "id": 135,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 273
+            "y": 281
           }
         },
         {
@@ -7165,12 +7229,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 135,
+          "id": 136,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 281
+            "y": 289
           }
         },
         {
@@ -7217,12 +7281,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 136,
+          "id": 137,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 281
+            "y": 289
           }
         },
         {
@@ -7290,12 +7354,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 137,
+          "id": 138,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 289
+            "y": 297
           }
         },
         {
@@ -7342,12 +7406,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 138,
+          "id": 139,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 289
+            "y": 297
           }
         },
         {
@@ -7394,12 +7458,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 139,
+          "id": 140,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 297
+            "y": 305
           }
         }
       ],
@@ -7407,11 +7471,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 264
+        "y": 272
       }
     },
     {
-      "id": 140,
+      "id": 141,
       "type": "row",
       "title": "central — Saturation",
       "collapsed": false,
@@ -7420,7 +7484,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 265
+        "y": 273
       }
     },
     {
@@ -7467,12 +7531,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 141,
+      "id": 142,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 266
+        "y": 274
       }
     },
     {
@@ -7536,12 +7600,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 142,
+      "id": 143,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 266
+        "y": 274
       }
     },
     {
@@ -7588,12 +7652,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 143,
+      "id": 144,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 266
+        "y": 274
       }
     },
     {
@@ -7657,16 +7721,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 144,
+      "id": 145,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 266
+        "y": 274
       }
     },
     {
-      "id": 145,
+      "id": 146,
       "type": "row",
       "title": "central — Runtime (per pod)",
       "collapsed": true,
@@ -7724,12 +7788,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 146,
+          "id": 147,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 275
+            "y": 283
           }
         },
         {
@@ -7775,12 +7839,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 147,
+          "id": 148,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 275
+            "y": 283
           }
         }
       ],
@@ -7788,11 +7852,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 274
+        "y": 282
       }
     },
     {
-      "id": 148,
+      "id": 149,
       "type": "row",
       "title": "edge — Resources (API proxying, /resources/*)",
       "collapsed": false,
@@ -7801,7 +7865,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 275
+        "y": 283
       }
     },
     {
@@ -7851,12 +7915,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 149,
+      "id": 150,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 276
+        "y": 284
       }
     },
     {
@@ -7906,12 +7970,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 150,
+      "id": 151,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 276
+        "y": 284
       }
     },
     {
@@ -8002,12 +8066,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 151,
+      "id": 152,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 284
+        "y": 292
       }
     },
     {
@@ -8053,12 +8117,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 152,
+      "id": 153,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 284
+        "y": 292
       }
     },
     {
@@ -8108,12 +8172,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 153,
+      "id": 154,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 292
+        "y": 300
       }
     },
     {
@@ -8163,12 +8227,12 @@
           "legendFormat": "{{resource}}"
         }
       ],
-      "id": 154,
+      "id": 155,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 292
+        "y": 300
       }
     },
     {
@@ -8237,12 +8301,12 @@
           "legendFormat": "edge itself"
         }
       ],
-      "id": 155,
+      "id": 156,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 300
+        "y": 308
       }
     },
     {
@@ -8349,12 +8413,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 156,
+      "id": 157,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 300
+        "y": 308
       }
     },
     {
@@ -8401,16 +8465,16 @@
           "legendFormat": "{{auth_call}}"
         }
       ],
-      "id": 157,
+      "id": 158,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 308
+        "y": 316
       }
     },
     {
-      "id": 158,
+      "id": 159,
       "type": "row",
       "title": "edge — Web apps (browser sign-in and sign-out)",
       "collapsed": false,
@@ -8419,7 +8483,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 316
+        "y": 324
       }
     },
     {
@@ -8469,12 +8533,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 159,
+      "id": 160,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 317
+        "y": 325
       }
     },
     {
@@ -8524,12 +8588,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 160,
+      "id": 161,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 317
+        "y": 325
       }
     },
     {
@@ -8620,12 +8684,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 161,
+      "id": 162,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 325
+        "y": 333
       }
     },
     {
@@ -8671,12 +8735,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 162,
+      "id": 163,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 325
+        "y": 333
       }
     },
     {
@@ -8726,12 +8790,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 163,
+      "id": 164,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 333
+        "y": 341
       }
     },
     {
@@ -8777,16 +8841,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 164,
+      "id": 165,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 333
+        "y": 341
       }
     },
     {
-      "id": 165,
+      "id": 166,
       "type": "row",
       "title": "edge — Mobile apps (/native/*)",
       "collapsed": false,
@@ -8795,7 +8859,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 341
+        "y": 349
       }
     },
     {
@@ -8845,12 +8909,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 166,
+      "id": 167,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 342
+        "y": 350
       }
     },
     {
@@ -8900,12 +8964,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 167,
+      "id": 168,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 342
+        "y": 350
       }
     },
     {
@@ -8996,12 +9060,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 168,
+      "id": 169,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 350
+        "y": 358
       }
     },
     {
@@ -9047,12 +9111,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 169,
+      "id": 170,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 350
+        "y": 358
       }
     },
     {
@@ -9102,12 +9166,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 170,
+      "id": 171,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 358
+        "y": 366
       }
     },
     {
@@ -9153,16 +9217,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 171,
+      "id": 172,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 358
+        "y": 366
       }
     },
     {
-      "id": 172,
+      "id": 173,
       "type": "row",
       "title": "edge — Token revocation",
       "collapsed": false,
@@ -9171,7 +9235,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 366
+        "y": 374
       }
     },
     {
@@ -9217,12 +9281,12 @@
           "legendFormat": "entries"
         }
       ],
-      "id": 173,
+      "id": 174,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 367
+        "y": 375
       }
     },
     {
@@ -9285,12 +9349,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 174,
+      "id": 175,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 367
+        "y": 375
       }
     },
     {
@@ -9352,12 +9416,12 @@
           "legendFormat": "failures"
         }
       ],
-      "id": 175,
+      "id": 176,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 375
+        "y": 383
       }
     },
     {
@@ -9412,16 +9476,16 @@
           "legendFormat": "local ring full"
         }
       ],
-      "id": 176,
+      "id": 177,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 375
+        "y": 383
       }
     },
     {
-      "id": 177,
+      "id": 178,
       "type": "row",
       "title": "edge — Rate limits",
       "collapsed": false,
@@ -9430,7 +9494,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 383
+        "y": 391
       }
     },
     {
@@ -9477,12 +9541,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 178,
+      "id": 179,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 384
+        "y": 392
       }
     },
     {
@@ -9529,12 +9593,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 179,
+      "id": 180,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 384
+        "y": 392
       }
     },
     {
@@ -9598,12 +9662,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 180,
+      "id": 181,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 392
+        "y": 400
       }
     },
     {
@@ -9666,12 +9730,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 181,
+      "id": 182,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 392
+        "y": 400
       }
     },
     {
@@ -9718,12 +9782,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 182,
+      "id": 183,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 400
+        "y": 408
       }
     },
     {
@@ -9779,12 +9843,12 @@
           "legendFormat": "pods serving traffic"
         }
       ],
-      "id": 183,
+      "id": 184,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 400
+        "y": 408
       }
     },
     {
@@ -9831,12 +9895,12 @@
           "legendFormat": "{{source}}"
         }
       ],
-      "id": 184,
+      "id": 185,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 408
+        "y": 416
       }
     },
     {
@@ -9892,12 +9956,12 @@
           "legendFormat": "{{policy}} would be refused"
         }
       ],
-      "id": 185,
+      "id": 186,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 408
+        "y": 416
       }
     },
     {
@@ -9961,12 +10025,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 186,
+      "id": 187,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 416
+        "y": 424
       }
     },
     {
@@ -10029,16 +10093,16 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 187,
+      "id": 188,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 416
+        "y": 424
       }
     },
     {
-      "id": 188,
+      "id": 189,
       "type": "row",
       "title": "edge — Overload protection",
       "collapsed": true,
@@ -10105,12 +10169,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 189,
+          "id": 190,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 425
+            "y": 433
           }
         },
         {
@@ -10157,12 +10221,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 190,
+          "id": 191,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 425
+            "y": 433
           }
         },
         {
@@ -10230,12 +10294,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 191,
+          "id": 192,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 433
+            "y": 441
           }
         },
         {
@@ -10291,12 +10355,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 192,
+          "id": 193,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 433
+            "y": 441
           }
         }
       ],
@@ -10304,11 +10368,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 424
+        "y": 432
       }
     },
     {
-      "id": 193,
+      "id": 194,
       "type": "row",
       "title": "edge — Calls to other services",
       "collapsed": true,
@@ -10356,12 +10420,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 194,
+          "id": 195,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 426
+            "y": 434
           }
         },
         {
@@ -10408,12 +10472,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 195,
+          "id": 196,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 426
+            "y": 434
           }
         },
         {
@@ -10459,12 +10523,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 196,
+          "id": 197,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 434
+            "y": 442
           }
         },
         {
@@ -10520,12 +10584,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 197,
+          "id": 198,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 434
+            "y": 442
           }
         },
         {
@@ -10581,12 +10645,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 198,
+          "id": 199,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 442
+            "y": 450
           }
         },
         {
@@ -10633,12 +10697,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 199,
+          "id": 200,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 442
+            "y": 450
           }
         },
         {
@@ -10706,12 +10770,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 200,
+          "id": 201,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 450
+            "y": 458
           }
         },
         {
@@ -10758,12 +10822,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 201,
+          "id": 202,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 450
+            "y": 458
           }
         },
         {
@@ -10810,12 +10874,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 202,
+          "id": 203,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 458
+            "y": 466
           }
         },
         {
@@ -10862,12 +10926,12 @@
               "legendFormat": "{{pod}} {{cache}}"
             }
           ],
-          "id": 203,
+          "id": 204,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 458
+            "y": 466
           }
         }
       ],
@@ -10875,11 +10939,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 425
+        "y": 433
       }
     },
     {
-      "id": 204,
+      "id": 205,
       "type": "row",
       "title": "edge — Saturation",
       "collapsed": false,
@@ -10888,7 +10952,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 426
+        "y": 434
       }
     },
     {
@@ -10935,12 +10999,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 205,
+      "id": 206,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 427
+        "y": 435
       }
     },
     {
@@ -11004,12 +11068,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 206,
+      "id": 207,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 427
+        "y": 435
       }
     },
     {
@@ -11056,12 +11120,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 207,
+      "id": 208,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 427
+        "y": 435
       }
     },
     {
@@ -11125,16 +11189,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 208,
+      "id": 209,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 427
+        "y": 435
       }
     },
     {
-      "id": 209,
+      "id": 210,
       "type": "row",
       "title": "edge — Runtime (per pod)",
       "collapsed": true,
@@ -11192,12 +11256,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 210,
+          "id": 211,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 436
+            "y": 444
           }
         },
         {
@@ -11243,12 +11307,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 211,
+          "id": 212,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 436
+            "y": 444
           }
         }
       ],
@@ -11256,7 +11320,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 435
+        "y": 443
       }
     }
   ]
