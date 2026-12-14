@@ -1,6 +1,6 @@
 package versola.edge
 
-import versola.util.http.{BadRequest, Controller, Forbidden, MovedReplay, Observability, Unauthorized}
+import versola.util.http.{BadRequest, Controller, Forbidden, HandoffForward, MovedReplay, Observability, Unauthorized}
 import zio.http.*
 import zio.http.codec.HttpCodecError
 import zio.http.codec.PathCodec.trailing
@@ -21,7 +21,7 @@ import java.util.Base64
   * the cell that holds the sign-in.
   *
   * It has no protocol logic. It reads where a request belongs from what `auth` itself wrote into what the browser
-  * carries (the routing key of the conversation or session cookie, of a `request_uri`, of a handoff, of the `sid` of
+  * carries (the routing key of the conversation or session cookie, of a `request_uri`, of the `sid` of
   * an ID token hint), forwards the request as it came and relays the answer as it is. A key that names no cell of the deployment is
   * not refused here: the request goes where a new one would, and `auth` answers with its own page.
   *
@@ -71,15 +71,16 @@ object IssuerFront extends Controller:
   private val SessionCookie = "__Host-SSO_SESSION"
   private val UserAgentCookie = "__Host-SSO_USER_AGENT_ID"
 
-  /** The seal of a sign-in handed from one cell to another (`CellHandoff`): `Path=/challenge`, so a browser sends it to nothing else.
-    * Its value is `v1.<cell it is for>.<seal>`, which is what routes the request to that cell. */
-  private val HandoffCookie = "__Secure-SSO_HANDOFF"
+  /** The cookie the seal of a handed sign-in was once carried in. No cell sets it any more (the seal goes from one cell to the other through this
+    * edge, not through the browser), and nothing routes by it; it stays among the issuer's cookies only so that a browser which was given one in
+    * the last minute before the cells were updated does not send it on to a resource. */
+  private val RetiredHandoffCookie = "__Secure-SSO_HANDOFF"
 
   /** The issuer's own cookies. Where the issuer's address is this edge's, a browser sends them with every request to
     * the host (their path is `/`), the ones edge proxies to a resource among them: they are the session of the person
     * at the issuer and the state of a sign-in, and an upstream that received them could use them there. Only the
     * issuer's pages are given them ([[routes]]); the proxy drops them. */
-  val IssuerCookies: Set[String] = Set(ConversationCookie, SessionCookie, UserAgentCookie, HandoffCookie)
+  val IssuerCookies: Set[String] = Set(ConversationCookie, SessionCookie, UserAgentCookie, RetiredHandoffCookie)
   private val RequestUriNamespace = "urn:ietf:params:oauth:request_uri:"
 
   /** What of a request says where it belongs.
@@ -90,11 +91,6 @@ object IssuerFront extends Controller:
     */
   private[edge] def routingOf(path: List[String], cookie: String => Option[String], query: String => Option[String]): CellRouting =
     path.headOption match
-      // A sign-in, a submission or a registration one cell hands to another is in a cookie that names the cell it is for, and the
-      // conversation cookie the browser still holds is the first cell's (versolauth/versola#1046). Without the handoff cookie (a refresh, after
-      // the cell it was for took it and expired it) the conversation cookie is that cell's own. Nothing in the query says where these go.
-      case Some("challenge") if path == List("challenge", "handoff") || path == List("challenge", "registration") =>
-        cookie(HandoffCookie).orElse(cookie(ConversationCookie)).fold(CellRouting.Placement)(CellRouting.ByValue(_))
       case Some("challenge") => cookie(ConversationCookie).fold(CellRouting.Placement)(CellRouting.ByValue(_))
       // The pushed request is in one cell and nowhere else, so it decides before the browser's session does.
       case Some("authorize") =>
@@ -148,6 +144,13 @@ object IssuerFront extends Controller:
     * the cell as one with no session cookie, which is a new sign-in and never an error page. */
   private[edge] def followsMoved(method: Method, path: List[String]): Boolean =
     replayable(method, path) && (path == List("authorize") || path == List("logout"))
+
+  /** Whether the request carries [[HandoffForward.Header]]: the cell may answer a sign-in that belongs to another cell with a `421 handoff`
+    * directive, because this edge will carry the seal there itself ([[HandoffRelay]]). On the pages that start or continue a sign-in
+    * (`/authorize` and everything under `/challenge`), whatever the method, and on no other: a `/logout` has nothing to hand over. A request
+    * that this edge sends again to another cell (a placement that was not served, a session that moved) carries it as the first did. */
+  private[edge] def handoffMarked(path: List[String]): Boolean =
+    path.headOption.exists(first => first == "authorize" || first == "challenge")
 
   /** The cell a `421 {"error":"moved","cell":"<id>"}` names; none for any other answer. */
   private[edge] def movedTo(response: Response, body: Chunk[Byte]): Option[String] =
@@ -213,7 +216,8 @@ object IssuerFront extends Controller:
                       CellRouting.placeElsewhere(topology, failed.id, secondRoll, aside) match
                         case Some(other) =>
                           cells.placementMoved(failed.id) *>
-                            attempt(config, cells, Some(other), request, body, follow = false).flatMap(ZIO.fromEither(_))
+                            attempt(config, cells, Some(other), request, body, follow = false)
+                              .flatMap(settled(config, cells, topology, Some(other), request, body, _))
                         case None => ZIO.fromEither(first)
                   case _ => sentOn(config, cells, topology, cell, request, body, first, follow)
               .catchAll(error => unreachable(request, error))
@@ -234,6 +238,26 @@ object IssuerFront extends Controller:
           Observability.setError(CellUnavailable.Code, Some(error.getClass.getSimpleName)) *>
           refused(CellUnavailable.Code).as(CellUnavailable.response(request))
 
+  /** What a cell answered, with a `421` read for what it is. A directive to hand the sign-in to another cell is carried out here and is never given
+    * to the browser, whatever the request was ([[HandoffRelay]]); any other answer is the cell's own. */
+  private def settled(
+      config: EdgeConfig,
+      cells: CellTable,
+      topology: CellTopology,
+      answering: Option[EdgeCell],
+      request: Request,
+      body: Chunk[Byte],
+      result: Either[Throwable, Response],
+  ): ZIO[Upstream, Throwable, Response] =
+    result match
+      case Right(answer) if answer.status == Status.MisdirectedRequest =>
+        answer.body.asChunk.flatMap: answered =>
+          HandoffRelay.directiveOf(answer, answered) match
+            case Some(directive) =>
+              HandoffRelay.relay(config, cells, topology, answering, request, body, handoffMarked(request.url.path.segments.toList), directive)
+            case None => ZIO.succeed(answer)
+      case other => ZIO.fromEither(other)
+
   /** The cookie of the session the request carries names a session that moved to another cell with its user: the cell it left answered `421
     * moved` (only to a request that presented the session cookie itself), and the request is sent again, once, to the cell it names, with the
     * body that was buffered and without [[MovedReplay.Header]], so that the answer of that cell is the last. Its `Set-Cookie`, the session under
@@ -250,16 +274,23 @@ object IssuerFront extends Controller:
       follow: Boolean,
   ): ZIO[Upstream, Throwable, Response] =
     first match
-      case Right(answer) if follow =>
+      case Right(answer) if answer.status == Status.MisdirectedRequest =>
         answer.body.asChunk.flatMap: answered =>
-          movedTo(answer, answered) match
-            case None => ZIO.succeed(answer)
-            case Some(named) =>
-              // a cell that was deleted is answered for by its heir: the cell named is resolved to the cell that is there, which is a routing decision
-              // and not another follow, and an answer that names the cell just asked is not sent there again
-              topology.resolve(named).filterNot(known => cell.exists(_.id == known.id)) match
-                case Some(target) => attempt(config, cells, Some(target), request, body, follow = false).flatMap(ZIO.fromEither(_))
-                case None => Observability.setError("moved_cell_unknown").as(answer)
+          HandoffRelay.directiveOf(answer, answered) match
+            case Some(directive) =>
+              HandoffRelay.relay(config, cells, topology, cell, request, body, handoffMarked(request.url.path.segments.toList), directive)
+            case None if !follow => ZIO.succeed(answer)
+            case None =>
+              movedTo(answer, answered) match
+                case None => ZIO.succeed(answer)
+                case Some(named) =>
+                  // a cell that was deleted is answered for by its heir: the cell named is resolved to the cell that is there, which is a routing decision
+                  // and not another follow, and an answer that names the cell just asked is not sent there again
+                  topology.resolve(named).filterNot(known => cell.exists(_.id == known.id)) match
+                    case Some(target) =>
+                      attempt(config, cells, Some(target), request, body, follow = false)
+                        .flatMap(settled(config, cells, topology, Some(target), request, body, _))
+                    case None => Observability.setError("moved_cell_unknown").as(answer)
       case other => ZIO.fromEither(other)
 
   /** One send to `cell`, its failure kept as a value so that it can be sent elsewhere; a cell that did not serve is set aside
@@ -293,8 +324,7 @@ object IssuerFront extends Controller:
       // The address of the caller as this edge knows it, which is all `auth` is told: what the client wrote in the forwarding fields is dropped
       // ([[ProxyHeaders]]), and `X-Forwarded-For` and `X-Real-IP` carry that one address, so that whichever `auth` reads is edge's.
       val caller = ClientAddress.trustedLiteral(request, config.clientIp, config.clientIpHeader)
-      // Edge's own session is not auth's to see, where the issuer's address and edge's are one.
-      val cookies = request.cookies.filterNot(_.name == EdgeSessionCookie.name).map(cookie => s"${cookie.name}=${cookie.content}").mkString("; ")
+      val cookies = cookieHeader(request)
       val headers = ProxyHeaders.toUpstream(request.headers, caller)
         .removeHeader(Header.Host)
         .removeHeader(Header.ContentLength)
@@ -302,10 +332,18 @@ object IssuerFront extends Controller:
         .removeHeader(Header.Cookie)
         // What a client sent as [[MovedReplay.Header]] is not passed on: only this edge says it will send the request again.
         .removeHeader(MovedReplay.Header)
+        // Nor is [[HandoffForward.Header]]: only this edge says it will carry a sign-in over to another cell.
+        .removeHeader(HandoffForward.Header)
         .addHeaders(Headers(Option.when(cookies.nonEmpty)(Header.Custom("Cookie", cookies)).toList))
         .addHeaders(Headers(Option.when(follow)(Header.Custom(MovedReplay.Header, MovedReplay.Value)).toList))
+        .addHeaders(Headers(Option.when(handoffMarked(request.url.path.segments.toList))(Header.Custom(HandoffForward.Header, HandoffForward.Value)).toList))
       val outgoing = Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
       ZIO.scoped(client.request(outgoing).flatMap(response => response.body.asChunk.map(relayed(response, _))))
+
+  /** The `Cookie` header a cell is sent: what the browser sent, less edge's own session, which is not auth's to see where the issuer's address and
+    * edge's are one. */
+  private[edge] def cookieHeader(request: Request): String =
+    request.cookies.filterNot(_.name == EdgeSessionCookie.name).map(cookie => s"${cookie.name}=${cookie.content}").mkString("; ")
 
   private def relayed(response: Response, body: Chunk[Byte]): Response =
     // The body is held whole and sent again, so its length and trailers are not the cell's.

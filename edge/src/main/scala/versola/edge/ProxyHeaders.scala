@@ -1,5 +1,6 @@
 package versola.edge
 
+import versola.util.http.{HandoffForward, MovedReplay}
 import zio.http.{Header, Headers}
 
 /** Which headers cross edge on a proxied call, in either direction.
@@ -30,6 +31,10 @@ object ProxyHeaders:
   )
 
   private val Forwarding = Set("forwarded", "x-real-ip")
+
+  /** The control fields of the issuer's pages between an edge and a cell ([[versola.util.http.HandoffForward.Header]], [[versola.util.http.MovedReplay.Header]]):
+    * only this edge says it will act on them, so what a caller sent is dropped on every proxied call, and what a resource answered is dropped on the way back. */
+  private val Control = Set(HandoffForward.Header.toLowerCase, MovedReplay.Header.toLowerCase)
   private val ForwardingPrefix = "x-forwarded-"
 
   /** What the resource is sent: the caller's fields without the connection-specific and forwarding ones, and edge's own address fields. */
@@ -50,5 +55,6 @@ object ProxyHeaders:
       .toSet
     def dropped(header: Header): Boolean =
       val name = header.headerName.toLowerCase
-      ConnectionSpecific.contains(name) || named.contains(name) || Forwarding.contains(name) || name.startsWith(ForwardingPrefix)
+      ConnectionSpecific.contains(name) || named.contains(name) || Forwarding.contains(name) || Control.contains(name) ||
+        name.startsWith(ForwardingPrefix)
     Headers(headers.iterator.filterNot(dropped).toList)

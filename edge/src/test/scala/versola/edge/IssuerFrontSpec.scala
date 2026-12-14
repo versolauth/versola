@@ -154,55 +154,6 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           where(routing("challenge", cookies = Map("__Host-SSO_CONVERSATION" -> "abc.def"))) == Right(None),
         )
       },
-      test("a sign-in handed to another cell goes to the cell the handoff cookie names, whatever conversation cookie the browser still holds") {
-        val handoff = "__Secure-SSO_HANDOFF"
-        assertTrue(
-          where(routing(
-            "challenge/handoff",
-            cookies = Map(handoff -> "v1.kz-2.eyJhbGc.sealed.sig", "__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-2")),
-          // no handoff cookie (a refresh, after the cell it was for expired it): the conversation cookie, which is that cell's own by now
-          where(routing("challenge/handoff", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-2.abc.def"))) == Right(Some("kz-2")),
-          // neither: a new request, placed
-          where(routing("challenge/handoff")) == Right(Some("kz-1")),
-          // the cookie means nothing on another page: a step goes where its conversation is
-          where(routing(
-            "challenge/otp",
-            cookies = Map(handoff -> "v1.kz-2.eyJhbGc.sealed.sig", "__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-1")),
-        )
-      },
-      test("a registration handed to another cell goes to the cell the handoff cookie names, whatever conversation cookie the browser still holds") {
-        val handoff = "__Secure-SSO_HANDOFF"
-        assertTrue(
-          where(routing(
-            "challenge/registration",
-            cookies = Map(handoff -> "v1.kz-2.eyJhbGc.sealed.sig", "__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-2")),
-          // without the cookie it is a step of the conversation the cookie names
-          where(routing("challenge/registration", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-2.abc.def"))) == Right(Some("kz-2")),
-          where(routing(
-            "challenge/otp",
-            cookies = Map(handoff -> "v1.kz-2.eyJhbGc.sealed.sig", "__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-1")),
-        )
-      },
-      test("nothing in the query routes a handoff or a registration: the old parameters are not read") {
-        assertTrue(
-          where(routing(
-            "challenge/handoff",
-            query = Map("handoff" -> "v1.kz-2.sealed"),
-            cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-1")),
-          where(routing(
-            "challenge/registration",
-            query = Map("registration" -> "v1.kz-2.sealed"),
-            cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-1.abc.def"),
-          )) == Right(Some("kz-1")),
-          where(routing("challenge/handoff", query = Map("handoff" -> "v1.kz-2.sealed"))) == Right(Some("kz-1")),
-          where(routing("challenge/registration", query = Map("registration" -> "v1.kz-2.sealed"))) == Right(Some("kz-1")),
-        )
-      },
       test("an authorization request goes to the cell of its request_uri, else of the browser's session, else is placed") {
         assertTrue(
           where(routing("authorize", query = Map("request_uri" -> "urn:ietf:params:oauth:request_uri:v1.kz-2.abc"))) == Right(Some("kz-2")),
@@ -270,48 +221,6 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           response.status == Status.Ok,
           answer == "page",
           response.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.x.y")),
-        )
-      },
-      test("the handoff cookie is passed on to the cell it names, with the others, and the cell's line that expires it reaches the browser") {
-        val expired = "__Secure-SSO_HANDOFF=; Max-Age=0; Path=/challenge; Secure; HttpOnly; SameSite=Lax"
-        for
-          (seen, call) <- front(topology)(_ =>
-            Response.status(Status.SeeOther).addHeader(Header.Location(url("/challenge"))).addHeader(Header.Custom("Set-Cookie", expired)),
-          )
-          home <- call(
-            Request.get(url("https://idp.example/challenge/handoff"))
-              .addHeader(Header.Custom("Cookie", "__Secure-SSO_HANDOFF=v1.kz-2.sealed.sig; __Host-SSO_CONVERSATION=v1.kz-1.abc.def")),
-          )
-          sent <- seen.get.map(_.head)
-        yield assertTrue(
-          // routed by the handoff cookie, which is passed on with the others
-          sent.url.path.encode == "/kz-2/challenge/handoff",
-          sent.headers.get("Cookie").exists(cookie =>
-            cookie.contains("__Secure-SSO_HANDOFF=v1.kz-2.sealed.sig") && cookie.contains("v1.kz-1.abc.def"),
-          ),
-          home.headers.get("Set-Cookie").contains(expired),
-        )
-      },
-      test("the cell's line that sets the handoff cookie on the redirect of a submission reaches the browser as it is, with the status") {
-        val line = "__Secure-SSO_HANDOFF=v1.kz-2.sealed.sig; Max-Age=60; Path=/challenge; Secure; HttpOnly; SameSite=Lax"
-        for
-          (_, call) <- front(topology)(_ =>
-            Response.status(Status.TemporaryRedirect).addHeader(Header.Location(url("/challenge/handoff"))).addHeader(Header.Custom(
-              "Set-Cookie",
-              line,
-            )),
-          )
-          set <- call(
-            post(
-              "challenge/login-password",
-              "login" -> "u",
-              "password" -> "p",
-            ).addHeader(Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")),
-          )
-        yield assertTrue(
-          set.status == Status.TemporaryRedirect,
-          set.headers.get("Location").contains("/challenge/handoff"),
-          set.headers.get("Set-Cookie").contains(line),
         )
       },
       test("what the client wrote in the forwarding fields never reaches auth: with the caller known, auth sees edge's value alone") {
@@ -582,33 +491,6 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           reached <- hosts(seen)
           aside <- cells.aside
         yield assertTrue(byValue.status == Status.ServiceUnavailable, reached.isEmpty, aside == Set("kz-1"))
-      },
-      test("a handoff to a cell that is down is a 503 page with Retry-After, on GET and on POST, and the handoff cookie is not touched") {
-        val handoff = "__Secure-SSO_HANDOFF=v1.kz-1.seal; __Host-SSO_CONVERSATION=v1.kz-2.abc.def"
-        def browser(request: Request) = request.addHeader(Header.Custom("Cookie", handoff)).addHeader(Header.Accept(MediaType.text.html))
-        for
-          _ <- rolls
-          (seen, call, cells) <- frontOf(table(both), unreachable = Set("kz-1"))(ok)
-          navigation <- call(browser(Request.get(url("https://idp.example/challenge/handoff"))))
-          recorded <- logContext.get.map(_.get(Observability.error))
-          submitted <- call(browser(post("challenge/handoff", "a" -> "b")))
-          navigationBody <- navigation.body.asString
-          reached <- hosts(seen)
-          aside <- cells.aside
-        yield assertTrue(
-          recorded.map(_.code).contains(CellUnavailable.Code),
-          navigation.status == Status.ServiceUnavailable,
-          submitted.status == Status.ServiceUnavailable,
-          navigation.header(Header.RetryAfter).isDefined,
-          submitted.header(Header.RetryAfter).isDefined,
-          navigation.header(Header.ContentType).exists(_.mediaType.subType == "html"),
-          navigationBody.contains("Service temporarily unavailable"),
-          navigation.headers.get("Set-Cookie").isEmpty,
-          submitted.headers.get("Set-Cookie").isEmpty,
-          // no second cell was asked, the request that is not repeated is not
-          reached.isEmpty,
-          aside == Set("kz-1"),
-        )
       },
       test("the page is in Russian for a browser that prefers it, and a script that asks for JSON is answered the shape of the form's errors") {
         val cookie = Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")

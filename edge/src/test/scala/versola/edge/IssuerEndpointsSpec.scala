@@ -4,7 +4,7 @@ import io.opentelemetry.api
 import versola.edge.IssuerEndpoints.Endpoint
 import versola.edge.model.EdgeId
 import versola.util.Secret
-import versola.util.http.{MovedReplay, Observability, Tier}
+import versola.util.http.{HandoffForward, MovedReplay, Observability, Tier}
 import zio.*
 import zio.http.*
 import zio.logging.logContext
@@ -315,6 +315,7 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
           .addHeader(Header.Custom("Accept-Encoding", "gzip"))
           .addHeader(Header.Custom("Connection", "keep-alive"))
           .addHeader(Header.Custom(MovedReplay.Header, MovedReplay.Value))
+          .addHeader(Header.Custom(HandoffForward.Header, HandoffForward.Value))
         for
           (seen, call) <- front(both)(ok)
           _ <- call(request)
@@ -336,6 +337,8 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
             "connection",
           )).isEmpty,
           !names.contains(MovedReplay.Header.toLowerCase),
+          // a client's word that an edge will carry a sign-in over is not the cell's to hear, on a path that never hands one over
+          !names.contains(HandoffForward.Header.toLowerCase),
           !sent.exists(_.renderedValue.contains("6.6.6.6")),
         )
       },
