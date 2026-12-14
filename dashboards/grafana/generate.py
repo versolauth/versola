@@ -755,8 +755,8 @@ def handoff_keys(b: Board) -> None:
          unit="ops", stack=True, w=6, h=8,
          desc="Question: why are seals handed to a cell being refused? Seals refused by this cell, by reason (forged, expired, replayed, elsewhere, "
               "another_browser, malformed, and the others of the closed set). Empty is healthy. Action: a few forged right after a key was "
-              "replaced on request are expected. A steady rate of forged (alert HandoffSealsForged) is a forged cookie or a cell signing with a key "
-              "central has not published: compare with the previous panel. Expired in numbers is clock skew between cells beyond 10 seconds, or browsers that took over a minute to follow the redirect.")
+              "replaced on request are expected. A steady rate of forged (alert HandoffSealsForged) is a forged seal or a cell signing with a key "
+              "central has not published: compare with the previous panel. Expired in numbers is clock skew between cells beyond 10 seconds, or an edge that held the seal too long.")
 
 
 def cells(b: Board) -> None:
@@ -828,14 +828,59 @@ def cells(b: Board) -> None:
               "cell_none_open (every registered cell is closed, draining or weightless), cell_unusable (every registered cell is left out for its pins), cell_unreachable "
               "(the cell it belongs to did not answer), issuer_body_too_large (413, a body over 100 KiB). Healthy: empty. Action: cell_none_open or cell_unusable for 5 minutes "
               "raises EdgeIssuerRefusing (critical: nobody can start a sign-in): open a cell or fix the pin; cell_unreachable is one cell down, see the previous panel.")
-    b.ts("Handoff refusals by reason", [
-        (f"sum by (reason) (rate(auth_handoff_refused_total{{{auth}}}[$__rate_interval]))", "refused: {{reason}}"),
-        (f"sum by (kind) (rate(auth_handoff_too_large_total{{{auth}}}[$__rate_interval]))", "too_large: {{kind}}"),
-    ], unit="ops", stack=True, w=8, h=8,
-         desc="Question: why are sign-ins that move between cells not handed over? A seal a cell refused (by reason: forged, expired, replayed, elsewhere, another_browser, "
-              "malformed), and a sign-in not handed over because its request does not fit the seal (too_large, by the step: address, submission, registration). Healthy: empty. "
-              "Action: too_large raises HandoffRequestTooLarge: find the client whose request is large (claims, authorization_details, resource) and have it send a smaller one; "
-              "forged in numbers raises HandoffSealsForged (see the handoff keys row above).")
+    handoff_forwarded(b, auth, edge)
+
+
+def handoff_forwarded(b: Board, auth: str, edge: str) -> None:
+    """The handoff of a sign-in to another cell, which edge forwards server-side (#557, design-edge-handoff.md): the first cell answers edge with a directive,
+    edge posts the seal and the original request to the cell of the user and relays its answer. Nothing a browser carries is involved. Alerts: the group
+    versola-handoff of dashboards/alerts/versola-cells.rules.yaml. The outcomes of the hop are the closed set of HandoffRelay.Outcome; `purpose` and `kind` are
+    CellHandoff.Purpose (address, submission, registration, authorize, sso)."""
+    b.ts("Handoffs taken by purpose", [(f"sum by (purpose) (rate(auth_handoff_taken_total{{{auth}}}[$__rate_interval]))", "{{purpose}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: are sign-ins moving between cells, and which kind? Seals a cell took, by purpose (address: the typed address belongs to another cell; submission: "
+              "a credential submitted; registration; authorize and sso: a session held by another cell). Empty is healthy for a deployment with one cell or with users who stay "
+              "in their cell. Action: none while it is steady. If the line stops while users still arrive in the wrong cell, read the two panels below (failed hops at edge, "
+              "refused seals): the sign-ins are being lost between them.")
+    b.ts("Handoffs that did not come through edge", [(f"sum by (purpose) (rate(auth_handoff_unforwarded_total{{{auth}}}[$__rate_interval]))", "{{purpose}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: does a request reach a cell without edge? A cell had to hand a sign-in over and the request did not carry edge's mark: nothing was sent, the person saw "
+              "the step as unavailable. Healthy: empty. Action: any value raises HandoffUnforwarded. Either a route leads to auth past edge (an ingress, a load balancer or a "
+              "client talking to the cell's auth directly): keep only edge's routes to auth's public port; or the edge in front of the cell is older than the cell: upgrade edge "
+              "first, then the cells.")
+    b.ts("Handoff refusals by reason", [(f"sum by (reason) (rate(auth_handoff_refused_total{{{auth}}}[$__rate_interval]))", "{{reason}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: why does a cell not take the seals it is handed? Seals refused, by closed reason: forged, expired, replayed, elsewhere, not_a_cell, another_browser, "
+              "body, purpose, malformed, too_large. Healthy: empty, or a few replayed (a person who submitted twice). Action: forged in numbers raises HandoffSealsForged (see the "
+              "handoff keys row above); more refused than taken for 10 minutes raises HandoffRefusedOutnumberTaken. expired: clocks that differ between cells or a seal held too "
+              "long, check NTP; another_browser: the conversation cookie did not reach the cell, check what sits between edge and it; body: the replayed body is not the sealed "
+              "one; elsewhere or not_a_cell: edge sent the seal to the wrong cell, compare edge's topology with the cells' ids; purpose or malformed: auth versions differ; too_large: "
+              "a request over the bound, see the seal-size panel.")
+    b.ts("Edge handoff hops by outcome", [(f"sum by (outcome) (rate(edge_issuer_handoff_total{{{edge}}}[$__rate_interval]))", "{{outcome}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: does the hop edge makes to the cell of the user succeed? Hops by closed outcome. relayed: the cell answered and its answer was passed on. refused: the "
+              "cell did not take the seal (read the refusals panel). retried: a first connection failed and was made again, counted besides the outcome of the hop. Healthy: relayed "
+              "only. Action: unreachable or failed raises EdgeHandoffTargetUnavailable (the cell is down, slow or cut off: EdgeCellSetAside, then its ingress and network policy); "
+              "target_unknown or target_unusable raises EdgeHandoffTargetNotUsable (a cell edge has not read yet, or a pin: EdgeCellsUnusable); not_forwarded, directive_invalid, "
+              "target_same, second_directive or too_large raises EdgeHandoffRefusedByProtocol (versions of edge and auth, the directory, an oversized request).")
+    b.ts("Edge handoff hop latency", [
+        (f"histogram_quantile(0.5, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p50"),
+        (f"histogram_quantile(0.95, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p95"),
+        (f"histogram_quantile(0.99, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p99"),
+    ], unit="s", minimum=0, w=8, h=8,
+         desc="Question: how long does a person wait for the second cell? The time from edge receiving the directive to the cell's answer, over all outcomes, from a histogram "
+              "with bounds from 5 ms to the deadline of 10 s (a quantile is interpolated inside a bucket, so read it to the bucket). Healthy: p99 well under a second. "
+              "Action: a p99 that climbs to the deadline is a slow cell, and the failed outcome of the panel to the left follows: look at that cell's auth latency and its "
+              "database, not at edge. A p50 that climbs for every cell is the network or edge itself.")
+    b.ts("Size of a handoff seal", [
+        (f"histogram_quantile(0.5, sum by (le, kind) (rate(auth_handoff_seal_chars_bucket{{{auth}}}[$__rate_interval])))", "p50 {{kind}}"),
+        (f"histogram_quantile(0.99, sum by (le, kind) (rate(auth_handoff_seal_chars_bucket{{{auth}}}[$__rate_interval])))", "p99 {{kind}}"),
+    ], unit="none", minimum=0, w=8, h=8, line=steps((None, GREEN), (128000, YELLOW), (262144, RED)),
+         desc="Question: how near do the requests of the clients come to the bound of a seal? Characters of the seals a cell made to hand a sign-in over, by purpose (kind). The "
+              "parameters of a request are held to 128 KiB, so a typical seal is a few thousand characters; the dashed lines are 128000 (yellow) and the cap of 262144 (red), "
+              "the last bound of the histogram. Healthy: p99 a few thousand. Action: a p99 near 128000 is a client sending very large authorization requests (claims, "
+              "authorization_details, resource): find it in the auth log and have it send a smaller one before a seal passes the cap and is refused as too_large "
+              "(EdgeHandoffRefusedByProtocol, the too_large reason of the refusals panel).")
 
 
 def add_central(b: Board, phase: str) -> None:

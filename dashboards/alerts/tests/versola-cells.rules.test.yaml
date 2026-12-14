@@ -368,3 +368,157 @@ tests:
       - eval_time: 45m
         alertname: CellDrainStalled
         exp_alerts: []
+
+  # --- the handoff edge forwards (group versola-handoff) ---
+
+  # a request reached an auth without edge's mark from minute 10 (prod, purpose submission); stage only takes handoffs
+  - interval: 1m
+    input_series:
+      - series: "auth_handoff_unforwarded_total{namespace=\"prod\", purpose=\"submission\"}"
+        values: "0x10 1+1x30 31x60"
+      - series: "auth_handoff_taken_total{namespace=\"prod\", purpose=\"submission\"}"
+        values: "0+5x90"
+      - series: "auth_handoff_taken_total{namespace=\"stage\", purpose=\"submission\"}"
+        values: "0+5x90"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: HandoffUnforwarded
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: HandoffUnforwarded
+        exp_alerts:
+          - exp_labels:
+              namespace: "prod"
+              purpose: "submission"
+              severity: "warning"
+            exp_annotations:
+              summary: "A cell had to hand a sign-in over and the request did not come through edge (submission) in prod"
+              description: "In the last 15 minutes an auth had to hand a sign-in of purpose submission to another cell and the request did not carry edge's mark (auth_handoff_unforwarded_total grew): nothing was sent, the person was shown the step as unavailable and their conversation is kept. A request through edge always carries the mark, so one of two things is true: a route leads to an auth past edge (an ingress, a load balancer or a client that talks to the cell's auth directly), or the edge in front of the cell is older than the cell and does not forward a handoff. Compare the versions of edge and auth in the namespace first (edge must be upgraded with or before the cells), then list the routes that reach auth's public port and keep only edge's. The log line of the request that failed has the error handoff_unforwarded and names the caller."
+      - eval_time: 100m
+        alertname: HandoffUnforwarded
+        exp_alerts: []
+
+  # hops to the target cell fail from minute 10 (prod: unreachable); stage relays and has a refusal, which is not this alert's
+  - interval: 1m
+    input_series:
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"relayed\"}"
+        values: "0+5x90"
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"unreachable\"}"
+        values: "0x10 1+1x50"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"relayed\"}"
+        values: "0+5x90"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"refused\"}"
+        values: "0+1x90"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"retried\"}"
+        values: "0+1x90"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: EdgeHandoffTargetUnavailable
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EdgeHandoffTargetUnavailable
+        exp_alerts:
+          - exp_labels:
+              namespace: "prod"
+              outcome: "unreachable"
+              severity: "warning"
+            exp_annotations:
+              summary: "Edge could not complete a handoff to another cell (unreachable) in prod"
+              description: "In the last 10 minutes an edge could not get an answer from the cell a sign-in was handed to (edge_issuer_handoff_total with outcome unreachable). unreachable: the connection to the cell could not be made, also on the one repeat after 200 ms. failed: the cell did not answer within the deadline, the connection broke after it was made, or an ingress in front of it had nothing to serve with. Nothing is sent again after a connection was made, so the seal may or may not have been taken: the person is shown the step as unavailable (or returned to the client with temporarily_unavailable) and the cell that sealed it kept the conversation, so they can try again. Look at EdgeCellSetAside for the same cell, check that its auth is up and ready, then what stands in front of it and the network policy between edge and the cell; for failed also look at the cell's response time. edge_issuer_handoff_seconds shows how long the hops took."
+      - eval_time: 90m
+        alertname: EdgeHandoffTargetUnavailable
+        exp_alerts: []
+
+  # a cell this edge does not know, from minute 10 (prod: target_unknown); stage is quiet
+  - interval: 1m
+    input_series:
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"target_unknown\"}"
+        values: "0x10 1+1x50"
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"relayed\"}"
+        values: "0+5x90"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"relayed\"}"
+        values: "0+5x90"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: EdgeHandoffTargetNotUsable
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EdgeHandoffTargetNotUsable
+        exp_alerts:
+          - exp_labels:
+              namespace: "prod"
+              outcome: "target_unknown"
+              severity: "warning"
+            exp_annotations:
+              summary: "Edge cannot use the cell a sign-in was handed to (target_unknown) in prod"
+              description: "In the last 15 minutes a cell named a target for a handoff that this edge cannot use (edge_issuer_handoff_total with outcome target_unknown), and the person was shown the step as unavailable. target_unknown: the cell is not in the topology this edge holds, which is a cell registered a moment ago that this edge has not read yet (it passes by itself) or an edge that no longer reads the topology from central. target_unusable: this edge leaves the cell out because its pinned certificate is a certificate authority or cannot be read: see EdgeCellsUnusable and replace the pin with the leaf certificate in Cells in the console. If target_unknown does not stop within a few minutes of a change of cells, check that the edge reads the topology (its refresh from central) and that the cell id the auth reports is the one registered."
+      - eval_time: 90m
+        alertname: EdgeHandoffTargetNotUsable
+        exp_alerts: []
+
+  # a target that answered with a directive, from minute 10 (prod: second_directive); stage only has retries and refusals
+  - interval: 1m
+    input_series:
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"second_directive\"}"
+        values: "0x10 1+1x50"
+      - series: "edge_issuer_handoff_total{namespace=\"prod\", outcome=\"relayed\"}"
+        values: "0+5x90"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"refused\"}"
+        values: "0+1x90"
+      - series: "edge_issuer_handoff_total{namespace=\"stage\", outcome=\"retried\"}"
+        values: "0+1x90"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: EdgeHandoffRefusedByProtocol
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: EdgeHandoffRefusedByProtocol
+        exp_alerts:
+          - exp_labels:
+              namespace: "prod"
+              outcome: "second_directive"
+              severity: "warning"
+            exp_annotations:
+              summary: "Edge refused to follow a handoff directive (second_directive) in prod"
+              description: "In the last 15 minutes edge received a handoff directive it would not follow (edge_issuer_handoff_total with outcome second_directive). None of these happens in a healthy deployment: not_forwarded: a cell answered a request edge did not mark with a directive; directive_invalid: the directive names no cell or cannot be read, which is an auth and an edge of different versions; target_same: the cell named itself, a cell whose id and registration disagree; second_directive: the cell the sign-in was handed to answered with a directive as well, which edge never follows (a sign-in is handed once), so two cells each think the user belongs to the other, check the directory and any move of the user in GET /users/moves; too_large: the seal or the request is over its bound, find the client whose authorization request is that large (claims, authorization_details, resource) in the log lines of auth with the same request. The people affected were shown the step as unavailable. Compare the versions of edge and auth first, then read the error handoff_failed with the outcome in its description in edge's log."
+      - eval_time: 100m
+        alertname: EdgeHandoffRefusedByProtocol
+        exp_alerts: []
+
+  # refusals outnumber the handoffs taken: prod (3 refused, 1 taken a minute, reason expired) and none (refusals and not a single taken);
+  # stage refuses one for ten taken (a person who submits twice), forged seals alone are HandoffSealsForged's and not this alert's
+  - interval: 1m
+    input_series:
+      - series: "auth_handoff_refused_total{namespace=\"prod\", reason=\"expired\"}"
+        values: "0+3x120"
+      - series: "auth_handoff_taken_total{namespace=\"prod\", purpose=\"submission\"}"
+        values: "0+1x120"
+      - series: "auth_handoff_refused_total{namespace=\"none\", reason=\"another_browser\"}"
+        values: "0+1x120"
+      - series: "auth_handoff_refused_total{namespace=\"stage\", reason=\"replayed\"}"
+        values: "0+1x120"
+      - series: "auth_handoff_taken_total{namespace=\"stage\", purpose=\"submission\"}"
+        values: "0+10x120"
+      - series: "auth_handoff_refused_total{namespace=\"forged\", reason=\"forged\"}"
+        values: "0+5x120"
+      - series: "auth_handoff_taken_total{namespace=\"forged\", purpose=\"submission\"}"
+        values: "0+1x120"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: HandoffRefusedOutnumberTaken
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: HandoffRefusedOutnumberTaken
+        exp_alerts:
+          - exp_labels:
+              namespace: "none"
+              severity: "warning"
+            exp_annotations:
+              summary: "More handoffs were refused than taken for 10 minutes in none"
+              description: "For 10 minutes the seals a cell refused (auth_handoff_refused_total, every reason but forged, which HandoffSealsForged counts) outnumbered the seals it took (auth_handoff_taken_total) over the last 30 minutes: most sign-ins handed over do not arrive. A few refusals are normal (a person who submits twice is refused as replayed), most is not. Read the reasons in the handoff row of the Versola board and act on the biggest: expired is clocks that differ between the cells or an edge that holds a seal too long (check NTP), another_browser is the conversation cookie that did not reach the target (a proxy that drops cookies between edge and the cell, or a person who changed browser), body is a replayed body that is not the one sealed, elsewhere or not_a_cell is a hop to the wrong cell (compare the topology of edge with the cells' own ids), purpose or malformed is auth of different versions, too_large is a request over the bound. A seal that is refused is not taken, so the person is shown the step as unavailable and the first cell keeps the conversation."
+          - exp_labels:
+              namespace: "prod"
+              severity: "warning"
+            exp_annotations:
+              summary: "More handoffs were refused than taken for 10 minutes in prod"
+              description: "For 10 minutes the seals a cell refused (auth_handoff_refused_total, every reason but forged, which HandoffSealsForged counts) outnumbered the seals it took (auth_handoff_taken_total) over the last 30 minutes: most sign-ins handed over do not arrive. A few refusals are normal (a person who submits twice is refused as replayed), most is not. Read the reasons in the handoff row of the Versola board and act on the biggest: expired is clocks that differ between the cells or an edge that holds a seal too long (check NTP), another_browser is the conversation cookie that did not reach the target (a proxy that drops cookies between edge and the cell, or a person who changed browser), body is a replayed body that is not the one sealed, elsewhere or not_a_cell is a hop to the wrong cell (compare the topology of edge with the cells' own ids), purpose or malformed is auth of different versions, too_large is a request over the bound. A seal that is refused is not taken, so the person is shown the step as unavailable and the first cell keeps the conversation."

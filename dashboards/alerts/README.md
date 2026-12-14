@@ -158,15 +158,14 @@ each cell's `auth` signs the sign-ins it hands to another cell with it. The rule
 | `HandoffCellWithoutKey` | `central_handoff_cells_without_key` above 0: a registered cell has no key in force and cannot hand a sign-in over | 10m | critical |
 | `HandoffInstanceCannotSign` | an `auth` instance of a cell publishes `auth_handoff_key_usable` 0: no key it may sign with (not read yet, central not read for `publish-for` + `keep-for`, key past its not-after time, answer not decrypted) | 5m | warning |
 | `HandoffSealsForged` | more than 10 seals refused with `reason="forged"` (`auth_handoff_refused_total`) in 15 minutes | 5m | warning |
-| `HandoffRequestTooLarge` | `auth_handoff_too_large_total` increased in 15 minutes: a sign-in was not handed over because the client's request does not fit the handoff (about 1.9 kilobytes of parameters); the person was told the step is unavailable | none | warning |
 
-`auth_handoff_seal_chars` (a histogram by `kind`: `address`, `submission`, `registration`, with the cap of 3,400 characters as its last bound) measures every seal a cell makes, sent or not: read it to see how near the requests of the clients come to the cap before `HandoffRequestTooLarge` fires. `HandoffRequestTooLarge` was added after the evaluation described below and was not run through it.
+`auth_handoff_seal_chars` (a histogram by `kind`, the purpose of the seal: `address`, `submission`, `registration`, `authorize`, `sso`; its last bound is the cap of a seal, 262,144 characters) measures every seal a cell makes: the board draws its p50 and p99 ("Size of a handoff seal"). It has no alert: a seal over the cap is refused as `too_large` and surfaces in `EdgeHandoffRefusedByProtocol` and `HandoffRefusedOutnumberTaken`.
 
 A few `forged` right after a key was replaced on request are expected (the seals signed with the key that was deleted); the threshold of 10 is a judgment, not a measured figure.
-`auth_handoff_key_usable` is published by cells only, so a deployment without cells raises nothing. The file was not run through `promtool` (the tool is not in the repository): the
+`auth_handoff_key_usable` is published by cells only, so a deployment without cells raises nothing. The file passes `promtool check rules` but has no `promtool test`: the
 expressions were parsed and evaluated by a small evaluator over synthetic series with a fault (a rotation that fails from minute 45 to 100, a cell with no key from minute 30 to 70,
 two of six instances unable to sign from minute 90 to 150, 3 forged seals a minute from minute 100 to 112, a cells sync answered without the cell's key every minute from minute 60 to 65) and a healthy namespace beside it; each alert fired in the faulty namespace
-after its `for` and stayed silent in the healthy one. That evaluator is not PromQL: run `promtool check rules` on the file before loading it.
+after its `for` and stayed silent in the healthy one. That evaluator is not PromQL.
 
 ## Cells
 
@@ -189,7 +188,21 @@ after its `for` and stayed silent in the healthy one. That evaluator is not Prom
 
 `AntifraudPolicyCopyStale` (`versola-antifraud.rules.yaml`) ignores a gauge at 0 (an instance that has not copied yet is `AntifraudPolicyNeverSynced`'s, not a copy 56 years old).
 
-Not alerted here, because they are alerted elsewhere: a sign-in not handed to another cell because its request is too large (`HandoffRequestTooLarge`, above) and events the audit log lost (`AuditEventsDropped`). Not alerted because nothing measures it yet: a user directory that cannot be read (`directory_unavailable` is the code of the request's log line, and no metric counts error codes). A cell that is `draining` and does not empty is `CellDrainStalled`, from `central_cell_users_remaining{cell}` (set by every replica from the database, only for a cell that is draining or under a rebalance, and 0 once it stops) and `central_cells{state}`.
+Not alerted here, because they are alerted elsewhere: events the audit log lost (`AuditEventsDropped`). Not alerted because nothing measures it yet: a user directory that cannot be read (`directory_unavailable` is the code of the request's log line, and no metric counts error codes). A cell that is `draining` and does not empty is `CellDrainStalled`, from `central_cell_users_remaining{cell}` (set by every replica from the database, only for a cell that is draining or under a rebalance, and 0 once it stops) and `central_cells{state}`.
+
+### The handoff edge forwards
+
+Second group of the same file (`versola-handoff`, #557). A sign-in that belongs to another cell is handed over by `edge`, server-side: the first cell answers edge with a directive, edge posts the seal and the original request to the cell of the user and relays its answer. The rules read what that hop counts. None is a rate against an assumed traffic: each counter counts a person who was shown a failure, and the outcomes of the first three alerts do not happen in a healthy deployment, so they fire when the counter grew in the window (as `UserMovesFailing` does); the one comparison, `HandoffRefusedOutnumberTaken`, is against the handoffs taken in the same window. The counters are created by the first increment, so a single occurrence on a fresh pod is not seen by `increase()`. The reasoning is in a comment above the group.
+
+| Alert | Fires when | For | Severity |
+| --- | --- | --- | --- |
+| `HandoffUnforwarded` | `auth_handoff_unforwarded_total` grew in 15 minutes: a cell had to hand a sign-in over and the request did not come through edge (a route past edge, or an edge older than the cell) | none | warning |
+| `EdgeHandoffTargetUnavailable` | `edge_issuer_handoff_total` with outcome `unreachable` or `failed` grew in 10 minutes: the cell of the user did not answer | none | warning |
+| `EdgeHandoffTargetNotUsable` | outcome `target_unknown` or `target_unusable` grew in 15 minutes: a cell edge does not know yet, or leaves out for its pin | none | warning |
+| `EdgeHandoffRefusedByProtocol` | outcome `not_forwarded`, `directive_invalid`, `target_same`, `second_directive` or `too_large` grew in 15 minutes: a directive edge will not follow (versions, directory, an oversized request) | none | warning |
+| `HandoffRefusedOutnumberTaken` | the seals refused (`auth_handoff_refused_total`, every reason but `forged`) outnumber the seals taken (`auth_handoff_taken_total`) over 30 minutes | 10m | warning |
+
+The outcomes `relayed`, `refused` and `retried` raise nothing by themselves: `refused` is the cell's own refusal, counted by `auth_handoff_refused_total` and alerted by the last rule, and `retried` is a second try. The outcomes are the closed set of `HandoffRelay.Outcome`. The board draws the same signals in "Cells — moves, retirement and routing" (taken by purpose, unforwarded, refusals by reason, hops by outcome, hop latency p50/p95/p99, size of a seal).
 
 The tests are in [`tests/versola-cells.rules.test.yaml`](tests/versola-cells.rules.test.yaml); each block has a faulty namespace and, where it matters, a healthy one beside it:
 
@@ -197,7 +210,7 @@ The tests are in [`tests/versola-cells.rules.test.yaml`](tests/versola-cells.rul
 promtool test rules dashboards/alerts/tests/versola-cells.rules.test.yaml
 ```
 
-The file and the tests were written where `promtool` was not installed: the expressions were parsed (PromQL syntax) but the tests were not run. Run `promtool check rules` and the test before loading the file.
+The file and the tests were checked with `promtool check rules` and `promtool test rules` (the `prom/prometheus` image's `promtool`, run from `dashboards/alerts/tests`); each new alert has a firing and a silent case.
 
 ## The limit on `/native/start` of `edge`
 

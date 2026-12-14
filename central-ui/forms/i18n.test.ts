@@ -40,19 +40,20 @@ describe('form translations', () => {
   }
 });
 
-describe('the text of a sign-in that cannot continue from here', () => {
-  // A cell that cannot hand a sign-in over answers with this key on the steps that submit a credential; those forms have to know it, or a user sees the raw key.
-  const withUnavailable = ['credential', 'password', 'otp'].filter(form => forms.includes(form));
+describe('the text of a sign-in that cannot be handed to another cell', () => {
+  // Edge forwards a handoff server-side and the form gets the target cell's answer as an ordinary step answer. A hop that fails, or a request that
+  // reached a cell without edge, is shown as the step's service_unavailable, so every form that submits a credential must have it. The key
+  // handoff_too_large no longer exists: nothing sends it.
+  const submitting = ['credential', 'password', 'otp'].filter(form => forms.includes(form));
 
-  it('is in the forms of the credential steps, in every locale, and says what to do', () => {
-    expect(withUnavailable.length).toBe(3);
-    for (const form of withUnavailable) {
+  it('is the service_unavailable of the credential forms, in every locale, and handoff_too_large is gone', () => {
+    expect(submitting.length).toBe(3);
+    for (const form of submitting) {
       const locales: Record<string, Record<string, string>> = JSON.parse(readFileSync(join(formsDir, form, `${form}.i18n.json`), 'utf8'));
       for (const [locale, strings] of Object.entries(locales)) {
-        expect(strings.handoff_too_large, `${form}/${locale}`).toBeTruthy();
-        expect(strings.handoff_too_large, `${form}/${locale}`).not.toEqual(strings.service_unavailable);
+        expect(strings.service_unavailable, `${form}/${locale}`).toBeTruthy();
+        expect(strings, `${form}/${locale}`).not.toHaveProperty('handoff_too_large');
       }
-      expect(locales.en.handoff_too_large).toEqual('This sign-in cannot continue from here. Start it again from the application.');
     }
   });
 });
