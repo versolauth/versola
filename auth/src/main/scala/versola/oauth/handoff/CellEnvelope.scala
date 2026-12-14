@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicInteger
   * keys by the issuer the JWS names, and verifies. No key is shared between cells, so a cell cannot make an envelope in
   * another's name or open one meant for another. The two things that use it, a user moved to another cell
   * ([[versola.user.move.UserMoves]]) and the tombstones of a retired cell ([[versola.user.move.Tombstones]]), put their own
-  * content in it. A sign-in handed to another cell travels differently: it is signed, not encrypted, and is in a cookie
+  * content in it. A sign-in handed to another cell travels differently: it is signed, not encrypted, and is sent by an edge
   * ([[CellHandoff]]).
   *
   * What an envelope is for is inside it ([[Purpose]]), signed with the rest, and checked by whoever opens it: an envelope

@@ -1,6 +1,7 @@
 package versola.oauth.authorize.model
 
-import versola.oauth.conversation.model.AuthId
+import versola.oauth.conversation.model.{AuthId, ConversationRecord}
+import versola.util.{Email, Phone, RoutingKey}
 import versola.oauth.model.AuthorizationCode
 import zio.http.URL
 
@@ -16,13 +17,23 @@ object AuthorizeResponse:
       authId: AuthId,
   ) extends AuthorizeResponse
 
-  /** The address the request named (`login_hint`) belongs to a user of another cell: the conversation this cell started
-    * for it is over, and the browser is sent to the home cell with the request sealed (`CellHandoff`,
-    * versolauth/versola#1046).
+  /** The address the request named (`login_hint`) belongs to a user of another cell (`CellHandoff`): the conversation this cell started for it was
+    * never given to the browser, and the controller seals the request for `home` and answers the edge with the directive.
     *
-    * @param seal the value of the handoff cookie ([[versola.oauth.model.HandoffCookie]]), which the answer sets */
+    * @param conversation the conversation as it stands, which the seal is made of and the controller ends
+    */
   case class HandedOff(
-      seal: String,
+      home: RoutingKey.CellId,
+      credential: Either[Email, Phone],
+      authId: AuthId,
+      conversation: ConversationRecord,
+  ) extends AuthorizeResponse
+
+  /** The session cookie names a session that lives in another cell, which this cell has no session of: the request is to be handed to that cell
+    * (purpose `sso`), which can answer it from the session. Nothing was started or written here. What the controller does with it is its own to say
+    * (see [[AuthorizeEndpointController]]). */
+  case class SessionElsewhere(
+      cell: RoutingKey.CellId,
   ) extends AuthorizeResponse
 
   /** The session cookie names a session that moved to another cell with its user (versolauth/versola#1051), or the user's move finished while

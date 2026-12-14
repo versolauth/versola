@@ -1,7 +1,7 @@
 package versola
 
 import versola.user.move.{TombstoneController, UserMoveController}
-import versola.util.http.Observability
+import versola.util.http.{HandoffForward, Observability}
 import zio.*
 import zio.http.*
 import zio.http.Server.RequestStreaming
@@ -25,6 +25,7 @@ object RequestBodyLimits:
   private val Larger: Map[(Method, String), Int] = Map(
     (Method.POST, "/users/arrivals") -> UserMoveController.MaxArrivalBody,
     (Method.POST, "/cell/tombstones/import") -> TombstoneController.MaxImportBody,
+    (Method.POST, HandoffForward.Intake) -> HandoffForward.MaxEnvelopeBytes,
   )
 
   def config(base: Server.Config): Server.Config = base.requestStreaming(RequestStreaming.Enabled)

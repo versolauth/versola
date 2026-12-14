@@ -43,11 +43,16 @@ trait ConversationRouter:
     */
   def startPasskeyOptions(authId: AuthId): Task[Option[String]]
 
-  /** Ends the conversation of a submission that was sealed for another cell ([[ConversationResult.Elsewhere]]): gone
-    * whatever the browser does next, the sign-in continues in the other cell or not at all. False when another request
-    * ended it already: of two that submit the same thing at once only one is sent on, so that there are never two seals
-    * for one password or one passkey assertion. */
+  /** Ends a conversation that no browser holds the cookie of: the one `/authorize` started for an address in `login_hint` that another cell holds
+    * ([[ConversationResult.Handoff]]), which the browser is never sent to. False when another request ended it already. */
   def end(authId: AuthId, conversation: ConversationRecord): Task[Boolean]
+
+  /** Keeps the conversation of a submission that was handed to another cell ([[ConversationResult.Handoff]], [[ConversationResult.Elsewhere]],
+    * [[ConversationResult.RegistrationElsewhere]]) as it is, under a new version. The browser keeps its cookie and so its way back: when the cell
+    * it was handed to cannot take the sign-in, the person is where they were. The new version is the claim on the handoff: of two requests
+    * that submit the same thing at once only one writes, and only that one is sent on, so that there are never two seals for one password or
+    * one passkey assertion. False when another request wrote first. */
+  def keep(authId: AuthId, conversation: ConversationRecord): Task[Boolean]
 
   /** Records, on the conversation this cell has just started for a sign-in handed to it, the session the browser had
     * in the first cell (versolauth/versola#1048). When the sign-in finishes, that session is ended through central
@@ -92,11 +97,11 @@ trait ConversationRouter:
 
 object ConversationRouter:
   /** What a cell takes in as handed to it: a login and password or a passkey that another cell sealed
-    * (`AuthorizeEndpointController.handedSubmissionRoute`), and the address a sign-in handed by `GET /challenge/handoff`
+    * (`CellHandoffController`), and the address a sign-in handed by `POST /cell/handoff`
     * starts with, which is answered here without asking central again. */
   type HandedSubmission = LoginPasswordSubmission | PasskeyAssertionSubmission | EmailSubmission | PhoneSubmission
 
-  def live = ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _))
+  def live = ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _))
 
   class Impl(
       conversationRepository: ConversationRepository,
@@ -106,7 +111,6 @@ object ConversationRouter:
       userRepository: UserRepository,
       audit: AuditEvents,
       directory: UserDirectory,
-      handoff: CellHandoff,
       config: CoreConfig,
       webAuthnService: WebAuthnService,
       departures: UserDepartures,
@@ -232,6 +236,9 @@ object ConversationRouter:
 
     override def end(authId: AuthId, conversation: ConversationRecord): Task[Boolean] =
       conversationRepository.delete(authId, conversation.version)
+
+    override def keep(authId: AuthId, conversation: ConversationRecord): Task[Boolean] =
+      conversationRepository.overwrite(authId, conversation)
 
     override def submitHanded(
         authId: AuthId,
@@ -617,7 +624,9 @@ object ConversationRouter:
             ConversationResult.RegistrationElsewhere(
               home = cell,
               registered = CellHandoff.Registered(credential = credential, verified = verified, tenantId = client.tenantId),
-              conversation = conversation,
+              // The record as it is stored: the step after the code was passed is advanced in memory only, and the conversation is kept for
+              // the person to submit the same code again where the handoff fails. Kept advanced, each of those would move it one step on.
+              conversation = conversation.copy(registrationStep = conversation.registrationStep.map(_ - 1)),
             )
 
     /** Render the pending registration step, or finish once the flow is exhausted.
@@ -674,19 +683,8 @@ object ConversationRouter:
           homeElsewhere(credential, handed).flatMap:
             case Left(unavailable) => ZIO.succeed(unavailable)
             case Right(Some(home)) =>
-              handoff.seal(conversation, credential, home).foldZIO(
-                {
-                  // This cell has no key it may sign a handoff with (none read yet, or central has not been reached for longer than it allows):
-                  // nothing is sent, the conversation stays and the step is unavailable, as for a directory that does not answer.
-                  case noKey: CellHandoff.NoKey =>
-                    Observability.setError("handoff_key_missing", Some(noKey.getMessage)).as(ConversationResult.ServiceUnavailable)
-                  case _: CellHandoff.TooLarge =>
-                    Observability.setError("handoff_too_large").as(ConversationResult.HandoffTooLarge)
-                  case failure => ZIO.fail(failure)
-                },
-                // Gone whatever the browser does next: the sign-in continues in the other cell or not at all.
-                seal => conversationRepository.delete(authId, conversation.version).as(ConversationResult.Handoff(seal)),
-              )
+              // Sealed by the controller, which has the browser's cookie the seal is bound to, and which keeps this conversation then (`keep`).
+              ZIO.succeed(ConversationResult.Handoff(home = home, credential = credential, conversation = conversation))
             case Right(None) => afterUnknownCredential(authId, conversation, credential, proof)
 
     private def identifiedByCredential(
@@ -755,8 +753,7 @@ object ConversationRouter:
                   ZIO.logWarningCause("Could not ask central which cell a sign-in belongs to; the step is refused", cause) *>
                     Observability.setError(directoryErrorCode(cause)).as(Some(ConversationResult.ServiceUnavailable)),
                 {
-                  // The conversation is ended by the controller once the seal is made (`end`): a request too large to
-                  // seal keeps its conversation.
+                  // The conversation is kept by the controller once the seal is made (`keep`).
                   case Some(cell) if cell != own => ZIO.some(ConversationResult.Elsewhere(cell, passkeyRequest))
                   case _ => ZIO.none
                 },
@@ -934,7 +931,7 @@ object ConversationRouter:
     private def observeCredential(result: ConversationResult.Render): UIO[Unit] =
       result match
         case ConversationResult.BadRequest | ConversationResult.WriteConflict | ConversationResult.ServiceUnavailable |
-            ConversationResult.HandoffTooLarge | ConversationResult.RenderStep(ConversationStep.AccessDenied) =>
+            ConversationResult.RenderStep(ConversationStep.AccessDenied) =>
           AuthMetrics.stepFailed("credential")
         case _ =>
           AuthMetrics.stepPassed("credential")

@@ -226,7 +226,6 @@ object ConversationRouterSpec extends UnitSpecBase:
     userRepository.findByLogin.returnsWith(ZIO.none)
     val audit = CapturingAuditEvents.shared()
     val directory = stub[UserDirectory]
-    val handoff = stub[CellHandoff]
     val webAuthnService = stub[WebAuthnService]
     val router = ConversationRouter.Impl(
       conversationRepository,
@@ -236,7 +235,6 @@ object ConversationRouterSpec extends UnitSpecBase:
       userRepository,
       audit,
       directory,
-      handoff,
       config,
       webAuthnService,
       departures,
@@ -293,9 +291,26 @@ object ConversationRouterSpec extends UnitSpecBase:
         yield assertTrue(
           result == ConversationResult.Elsewhere(otherCell, None),
           env.directory.homeOfLogin.calls == List(login),
-          // ended by the controller, once the seal is made
+          // kept by the controller, once the seal is made
           env.conversationRepository.delete.calls.isEmpty,
+          env.conversationRepository.overwrite.calls.isEmpty,
           env.otpConversationService.checkLoginPassword.calls.isEmpty,
+        )
+      },
+      test("keep writes the conversation as it is, which moves its version on, and says whether this request was the one that wrote") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        for
+          _ <- env.conversationRepository.overwrite.succeedsWith(true)
+          first <- env.router.keep(authId, loginRecord)
+          // another request wrote first: the stored version is no longer the one this request read
+          _ <- env.conversationRepository.overwrite.succeedsWith(false)
+          second <- env.router.keep(authId, loginRecord)
+        yield assertTrue(
+          first,
+          !second,
+          env.conversationRepository.overwrite.calls == List((authId, loginRecord), (authId, loginRecord)),
+          // the conversation is not deleted: the browser keeps its way back
+          env.conversationRepository.delete.calls.isEmpty,
         )
       },
       test("end deletes the conversation at the version it was read at, and says whether this request was the one that ended it") {
@@ -921,13 +936,35 @@ object ConversationRouterSpec extends UnitSpecBase:
         _ <- env.configService.get.succeedsWith(registrationClient)
         (result, _) <- env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None)
       yield assertTrue(
-        result == ConversationResult.RegistrationElsewhere(otherCell, handedRegistration, codeTyped.copy(registrationStep = Some(1))),
+        // the conversation as it is stored: the step after the code is advanced in memory only, and is not what is kept
+        result == ConversationResult.RegistrationElsewhere(otherCell, handedRegistration, codeTyped),
         env.otpConversationService.offerSetPassword.calls.isEmpty,
         env.otpConversationService.accessDenied.calls.isEmpty,
-        // ended by the controller, once the seal is made
+        // kept by the controller, once the seal is made
         env.conversationRepository.delete.calls.isEmpty,
-        env.handoff.sealRegistration.calls.isEmpty,
+        env.conversationRepository.overwrite.calls.isEmpty,
       )
+    },
+    test("the conversation that was kept re-emits the same registration when the same code is submitted again, and does not drift a step on each retry") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      def submitted = env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None).map(_._1)
+      def keptOf(result: ConversationResult.Render) = result match
+        case elsewhere: ConversationResult.RegistrationElsewhere => elsewhere.conversation
+        case other => throw IllegalStateException(s"not handed over: $other")
+      for
+        _ <- env.otpConversationService.find.succeedsWith(Some(codeTyped))
+        _ <- env.otpConversationService.checkOtp.succeedsWith(ConversationResult.StepPassed(codeTyped))
+        _ <- env.otpConversationService.registerVerifiedUser.succeedsWith(RegistrationEntry.NotTaking(Some(otherCell)))
+        _ <- env.configService.get.succeedsWith(registrationClient)
+        first <- submitted
+        // the controller keeps the conversation as the result carries it, and the person submits the same code again where the handoff failed:
+        // a code stays valid for its time, so the same check passes and the same result is made
+        kept = keptOf(first)
+        _ <- env.otpConversationService.find.succeedsWith(Some(kept))
+        _ <- env.otpConversationService.checkOtp.succeedsWith(ConversationResult.StepPassed(kept))
+        second <- submitted
+        third <- submitted
+      yield assertTrue(kept == codeTyped, first == second, second == third)
     },
     test("ends with the error of a registration that cannot be made when no cell takes users: no handoff") {
       val env = Env(TestEnvConfig.cellCoreConfig)
@@ -1020,7 +1057,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           (result, _) <- env.router.submitRegistered(authId, handedRegistration, None, None)
           _ <- env.otpConversationService.registerVerifiedUser.succeedsWith(RegistrationEntry.NotTaking(None))
           (noneResult, _) <- env.router.submitRegistered(authId, handedRegistration, None, None)
-        yield assertTrue(result == denied, noneResult == denied, env.handoff.sealRegistration.calls.isEmpty)
+        yield assertTrue(result == denied, noneResult == denied, env.conversationRepository.delete.calls.isEmpty)
       },
       test("is refused, ends on the access-denied step, and gives the code no credit, when the address is held already") {
         val env = Env(TestEnvConfig.cellCoreConfig)
@@ -1047,7 +1084,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           ended.head.registrationStep.isEmpty,
           env.otpConversationService.offerSetPassword.calls.isEmpty,
           env.otpConversationService.finish.calls.isEmpty,
-          env.handoff.sealRegistration.calls.isEmpty,
+          env.conversationRepository.delete.calls.isEmpty,
         )
       },
       test("is refused, and nothing is registered, for a request of another tenant than the one that verified it") {
@@ -1167,7 +1204,7 @@ object ConversationRouterSpec extends UnitSpecBase:
         )
       },
       // versolauth/versola#1046: a cell that does not find the address asks the directory before it treats it as new.
-      test("a cell hands the sign-in to the cell that holds the address: nothing is sent here and the conversation is gone") {
+      test("a cell hands the sign-in to the cell that holds the address: nothing is sent or written here, the controller seals it and keeps the conversation") {
         val env = Env(TestEnvConfig.cellCoreConfig)
         val home = RoutingKey.CellId.parse("kz-2").toOption.get
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
@@ -1179,17 +1216,13 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.find.succeedsWith(Some(emailRecord))
           _ <- env.userRepository.findByCredential.succeedsWith(None)
           _ <- env.directory.homeOfAddress.succeedsWith(Some(home))
-          _ <- env.handoff.seal.succeedsWith("v1.kz-2.sealed")
-          _ <- env.conversationRepository.delete.succeedsWith(true)
           (result, _) <- env.router.submit(authId, submission, None, None)
-          sealedFor = env.handoff.seal.calls.map(call => (call._2, call._3))
-          deleted = env.conversationRepository.delete.calls.map(_._1)
           prepared = env.otpConversationService.prepareInitialOtp.times
           registrations = env.otpConversationService.startRegistration.times
         yield assertTrue(
-          result == ConversationResult.Handoff("v1.kz-2.sealed"),
-          sealedFor == List((Left(submission.email), home)),
-          deleted == List(authId),
+          result == ConversationResult.Handoff(home = home, credential = Left(submission.email), conversation = emailRecord),
+          env.conversationRepository.delete.calls.isEmpty,
+          env.conversationRepository.overwrite.calls.isEmpty,
           prepared == 0,
           registrations == 0,
         )
@@ -1209,7 +1242,7 @@ object ConversationRouterSpec extends UnitSpecBase:
             _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
             _ <- env.otpConversationService.prepareInitialOtp.succeedsWith(conversationResult)
             (result, _) <- env.router.submit(authId, submission, None, None)
-          yield (result, env.handoff.seal.calls.size, env.conversationRepository.delete.calls.size)
+          yield (result, env.conversationRepository.overwrite.calls.size, env.conversationRepository.delete.calls.size)
         for
           nobody <- run(None)
           own <- run(Some(TestEnvConfig.cellId))
@@ -1228,8 +1261,8 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.directory.homeOfAddress.failsWith(RuntimeException("central is down"))
           (result, _) <- env.router.submit(authId, submission, None, None)
           prepared = env.otpConversationService.prepareInitialOtp.times
-          sealedTimes = env.handoff.seal.calls.size
-        yield assertTrue(result == ConversationResult.ServiceUnavailable, prepared == 0, sealedTimes == 0)
+          written = env.conversationRepository.overwrite.calls.size
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, prepared == 0, written == 0)
       },
       test(
         "a directory that does not answer in time refuses the step as unavailable, under the code directory_timeout, and any other failure under directory_unavailable",
@@ -1255,55 +1288,6 @@ object ConversationRouterSpec extends UnitSpecBase:
           slowCode.contains("directory_timeout"),
           down == ConversationResult.ServiceUnavailable,
           downCode.contains("directory_unavailable"),
-          env.handoff.seal.calls.isEmpty,
-        )
-      },
-      // versolauth/versola#1050: a home cell whose key this cell does not have is a cell it cannot hand a sign-in to.
-      test("a cell whose home cell has no key refuses the step as it does for a directory that does not answer, and keeps the conversation") {
-        val env = Env(TestEnvConfig.cellCoreConfig)
-        val home = RoutingKey.CellId.parse("kz-2").toOption.get
-        val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
-        val emailRecord = initialRecord.copy(
-          step = ConversationStep.Credential(List(PrimaryCredential.email), inlinePassword = false, passkey = false),
-          authFlow = otpAuthFlow.copy(primary = otpAuthFlow.primary.copy(credentials = List(PrimaryCredential.email)), otpType = OtpType.email),
-        )
-        for
-          _ <- env.otpConversationService.find.succeedsWith(Some(emailRecord))
-          _ <- env.userRepository.findByCredential.succeedsWith(None)
-          _ <- env.directory.homeOfAddress.succeedsWith(Some(home))
-          _ <- env.handoff.seal.failsWith(CellHandoff.NoKey("kz-2"))
-          (result, _, code) <- logContext.locallyWith(identity)(
-            env.router.submit(authId, submission, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
-          )
-          prepared = env.otpConversationService.prepareInitialOtp.times
-          registrations = env.otpConversationService.startRegistration.times
-        yield assertTrue(
-          result == ConversationResult.ServiceUnavailable,
-          code.contains("handoff_key_missing"),
-          env.conversationRepository.delete.calls.isEmpty,
-          prepared == 0,
-          registrations == 0,
-        )
-      },
-      test("a cell keeps the conversation too, and answers with a result of its own, when the sealed request is too large for a cookie") {
-        val env = Env(TestEnvConfig.cellCoreConfig)
-        val home = RoutingKey.CellId.parse("kz-2").toOption.get
-        val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
-        val emailRecord = initialRecord.copy(
-          step = ConversationStep.Credential(List(PrimaryCredential.email), inlinePassword = false, passkey = false),
-          authFlow = otpAuthFlow.copy(primary = otpAuthFlow.primary.copy(credentials = List(PrimaryCredential.email)), otpType = OtpType.email),
-        )
-        for
-          _ <- env.otpConversationService.find.succeedsWith(Some(emailRecord))
-          _ <- env.userRepository.findByCredential.succeedsWith(None)
-          _ <- env.directory.homeOfAddress.succeedsWith(Some(home))
-          _ <- env.handoff.seal.failsWith(CellHandoff.TooLarge(9000))
-          (result, _, code) <- logContext.locallyWith(identity)(
-            env.router.submit(authId, submission, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
-          )
-        yield assertTrue(
-          result == ConversationResult.HandoffTooLarge,
-          code.contains("handoff_too_large"),
           env.conversationRepository.delete.calls.isEmpty,
         )
       },
@@ -1349,7 +1333,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           result == conversationResult,
           env.directory.homeOfAddress.calls == List(Right(phone)),
           registrations == 1,
-          env.handoff.seal.calls.isEmpty,
+          env.conversationRepository.delete.calls.isEmpty,
           env.conversationRepository.delete.calls.isEmpty,
         )
       },
@@ -1365,13 +1349,13 @@ object ConversationRouterSpec extends UnitSpecBase:
         yield assertTrue(
           result == conversationResult,
           env.directory.homeOfAddress.calls.isEmpty,
-          env.handoff.seal.calls.isEmpty,
+          env.conversationRepository.delete.calls.isEmpty,
         )
       },
       // What the browser is told must not depend on whether the address is registered elsewhere or nobody holds it.
-      test("an address held by another cell and one nobody holds that central's hash places there get the same answer, up to the seal") {
+      test("an address held by another cell and one nobody holds that central's hash places there get the same answer") {
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
-        def typedInX(seal: String) =
+        def typedInX =
           // Both reach central as the same question and get the same answer: this cell cannot tell them apart, so no
           // difference between them can show in what it answers.
           val env = Env(TestEnvConfig.cellCoreConfig)
@@ -1379,21 +1363,14 @@ object ConversationRouterSpec extends UnitSpecBase:
             _ <- env.otpConversationService.find.succeedsWith(Some(emailOtpRecord))
             _ <- env.userRepository.findByCredential.succeedsWith(None)
             _ <- env.directory.homeOfAddress.succeedsWith(Some(otherCell))
-            _ <- env.handoff.seal.succeedsWith(seal)
-            _ <- env.conversationRepository.delete.succeedsWith(true)
             (result, record) <- env.router.submit(authId, submission, None, None)
-          yield (result, record, env.handoff.seal.calls.map(c => (c._2, c._3)), env.conversationRepository.delete.calls.map(_._1))
+          yield (result, record, env.conversationRepository.delete.calls.map(_._1), env.conversationRepository.overwrite.calls.size)
         for
-          heldInY <- typedInX("v1.kz-2.AAAA")
-          nobodyHashY <- typedInX("v1.kz-2.BBBB")
-          (heldResult, heldRecord, heldSealed, heldDeleted) = heldInY
-          (nobodyResult, nobodyRecord, nobodySealed, nobodyDeleted) = nobodyHashY
+          heldInY <- typedInX
+          nobodyHashY <- typedInX
         yield assertTrue(
-          heldResult == ConversationResult.Handoff("v1.kz-2.AAAA"),
-          nobodyResult == ConversationResult.Handoff("v1.kz-2.BBBB"),
-          heldRecord == nobodyRecord,
-          heldSealed == nobodySealed,
-          heldDeleted == nobodyDeleted,
+          heldInY._1 == ConversationResult.Handoff(home = otherCell, credential = Left(email), conversation = emailOtpRecord),
+          heldInY == nobodyHashY,
         )
       },
       test("an address held here and one nobody holds that central's hash places here get the same answer") {
@@ -1409,7 +1386,7 @@ object ConversationRouterSpec extends UnitSpecBase:
             (result, _) <- env.router.submit(authId, submission, None, None)
           yield (
             result,
-            env.handoff.seal.calls.size,
+            env.conversationRepository.overwrite.calls.size,
             env.conversationRepository.delete.calls.size,
             env.otpConversationService.prepareInitialOtp.times,
           )
@@ -1428,7 +1405,7 @@ object ConversationRouterSpec extends UnitSpecBase:
             _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
             _ <- env.otpConversationService.prepareInitialOtp.succeedsWith(conversationResult)
             (result, _) <- env.router.submitHanded(authId, EmailSubmission(email, ProofInput.NoScript, "csrf"), None, None, None)
-          yield assertTrue(result == conversationResult, env.directory.homeOfAddress.calls.isEmpty, env.handoff.seal.calls.isEmpty)
+          yield assertTrue(result == conversationResult, env.directory.homeOfAddress.calls.isEmpty, env.conversationRepository.delete.calls.isEmpty)
         },
         test("an address this cell does not hold is treated here as unknown, not sent on again, whichever cell central would name") {
           def run(says: Option[RoutingKey.CellId]) =
@@ -1443,7 +1420,7 @@ object ConversationRouterSpec extends UnitSpecBase:
             yield (
               result,
               env.directory.homeOfAddress.calls.size,
-              env.handoff.seal.calls.size,
+              env.conversationRepository.overwrite.calls.size,
               env.conversationRepository.delete.calls.size,
               env.otpConversationService.prepareInitialOtp.times,
             )
@@ -1470,7 +1447,7 @@ object ConversationRouterSpec extends UnitSpecBase:
             result == conversationResult,
             registrations == 1,
             env.directory.homeOfAddress.calls.isEmpty,
-            env.handoff.seal.calls.isEmpty,
+            env.conversationRepository.delete.calls.isEmpty,
           )
         },
         test("an address submitted to a conversation past the credential card is refused as it is for any submission") {

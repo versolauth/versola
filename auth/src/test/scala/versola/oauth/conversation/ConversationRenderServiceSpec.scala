@@ -8,6 +8,7 @@ import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.*
 import versola.oauth.conversation.ConversationRenderService.StepView
 import versola.oauth.conversation.model.*
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMethod, ConversationCookie, SessionCookie, State, UserAgentData}
 import versola.oauth.session.model.{ClientEntry, PublicSessionId, SessionId, SessionInfo, SessionRecord, UserAgentDetails, UserAgentId}
@@ -1579,33 +1580,37 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           response <- env.service.renderSubmit(ConversationResult.RenderStep(step), conversationRecord, Some("ru"))
         yield assertTrue(response.header(Header.Location).map(_.url.encode).contains("/challenge?ui_locale=ru"))
       },
-      // versolauth/versola#1052: an address nobody holds goes to the cell a keyed hash picks, and what the browser is told
-      // must not say whether the address is registered.
-      test(
-        "answers a handoff with a 303 to the bare handoff path, the seal in the handoff cookie and the conversation cookie expired, whoever holds the address",
-      ) {
+      // A sign-in that belongs to another cell is sealed and answered by the controller that took the request, which has the cookie the seal is
+      // bound to (`ConversationController`); a result that reaches the renderer is one a caller forgot to hand over.
+      test("answers a result for another cell that was not handed over as illegal_state, with no redirect and no cookie, whoever holds the address") {
         val env = Env()
-        def answer(seal: String) =
-          env.service.renderSubmit(ConversationResult.Handoff(seal), conversationRecord, None)
+        val home = RoutingKey.CellId.parse("kz-2").toOption.get
         for
-          heldElsewhere <- answer("v1.kz-2.AAAA")
-          nobodyHashesThere <- answer("v1.kz-2.BBBB")
-          shape = (r: Response, seal: String) =>
-            (
-              r.status,
-              r.header(Header.Location).map(_.url.encode),
-              r.headers(Header.SetCookie).map(_.renderedValue.replace(seal, "SEAL")).toList,
-            )
-        yield assertTrue(
-          heldElsewhere.status == Status.SeeOther,
-          shape(heldElsewhere, "AAAA") == shape(nobodyHashesThere, "BBBB"),
-          // nothing of the seal is in the URL
-          heldElsewhere.header(Header.Location).map(_.url.encode).contains("/challenge/handoff"),
-          heldElsewhere.headers(Header.SetCookie).map(_.renderedValue).toList ==
-            List(
-              "__Secure-SSO_HANDOFF=v1.kz-2.AAAA; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax",
-              Header.SetCookie(ConversationCookie.expired).renderedValue,
+          handoff <- env.service.renderSubmit(
+            ConversationResult.Handoff(home = home, credential = Left(Email("user@example.com")), conversation = conversationRecord),
+            conversationRecord,
+            None,
+          )
+          elsewhere <- env.service.renderSubmit(ConversationResult.Elsewhere(home, None), conversationRecord, None)
+          registration <- env.service.renderSubmit(
+            ConversationResult.RegistrationElsewhere(
+              home = home,
+              registered = CellHandoff.Registered(
+                credential = Left(Email("user@example.com")),
+                verified = PassedFactorRecord(at = Instant.EPOCH, methods = Set(AuthMethodRef.otp)),
+                tenantId = TenantId("t1"),
+              ),
+              conversation = conversationRecord,
             ),
+            conversationRecord,
+            None,
+          )
+        yield assertTrue(
+          List(handoff, elsewhere, registration).forall(response =>
+            response.status == Status.InternalServerError &&
+              response.header(Header.Location).isEmpty &&
+              response.headers(Header.SetCookie).isEmpty,
+          ),
         )
       },
       test("answers the first step of a user held here, and of an address nobody holds that is placed here, alike: a 303 to /challenge") {
@@ -1648,21 +1653,6 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           body <- response.body.asString
         yield assertTrue(response.status == Status.Ok) &&
           assertTrue(body.contains("service_unavailable"))
-      },
-      test("renders step with the handoff_too_large error on HandoffTooLarge, which is not the service unavailable text") {
-        val env = Env()
-        for
-          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
-          _ <- env.configuration.getTheme.succeedsWith(Some(theme))
-          _ <- env.configuration.getForm.succeedsWith(Some(formRecord))
-          _ <- env.configuration.getLocales.succeedsWith(locales)
-          _ <- env.configuration.getTenantLogo.succeedsWith(None)
-          _ <- env.configuration.getPasswordRegex.succeedsWith(".*")
-          _ <- env.configuration.getPhoneRegions.succeedsWith(List(PhoneRegion("US", "+1", 10, "\\d{10}", true)))
-          response <- env.service.renderSubmit(ConversationResult.HandoffTooLarge, conversationRecord, None)
-          body <- response.body.asString
-        yield assertTrue(response.status == Status.Ok) &&
-          assertTrue(body.contains("handoff_too_large"), !body.contains("service_unavailable"))
       },
       test("redirects with code and session cookie on Complete") {
         val env = Env()

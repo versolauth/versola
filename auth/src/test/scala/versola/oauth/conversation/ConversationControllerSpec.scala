@@ -13,13 +13,14 @@ import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{CodeChallenge, CodeChallengeMethod, ConversationCookie}
 import versola.user.model.Login
-import versola.util.http.{ControllerSpec, NoopTracing, Observability}
+import versola.util.http.{ControllerSpec, HandoffForward, NoopTracing, Observability}
 import versola.util.{Email, Phone, RoutingKey, UnitSpecBase}
 import zio.*
 import zio.http.*
 import zio.internal.stacktracer.SourceLocation
 import zio.json.*
 import zio.telemetry.opentelemetry.tracing.Tracing
+import zio.metrics.{Metric, MetricLabel}
 import zio.test.*
 
 import java.time.Instant
@@ -274,120 +275,47 @@ object ConversationControllerSpec extends UnitSpecBase:
       )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
-  def sentOnTestCase(description: String, passkeyRequest: Option[String], target: URL, expectedLocation: String)(using
-      loc: SourceLocation,
-      trace: Trace,
-  ) =
-    test(description) {
-      val home = RoutingKey.CellId.parse("kz-2").toOption.get
-      for
-        client <- ZIO.service[Client]
-        router = stub[ConversationRouter]
-        configuration = stub[OAuthConfigurationService]
-        renderService = stub[ConversationRenderService]
-        handoff = stub[CellHandoff]
-        tracing <- NoopTracing.layer.build
-        _ <- TestClient.addRoutes(
-          Observability.handleErrors(
-            ConversationController.routes.provideEnvironment(
-              ZEnvironment(router) ++ ZEnvironment(TestEnvConfig.coreConfig) ++ ZEnvironment(configuration) ++ ZEnvironment(renderService) ++
-                ZEnvironment(handoff) ++ tracing,
-            ),
-          ),
-        )
-        _ <- configuration.getPasswordRegex.succeedsWith(".*")
-        _ <- configuration.getIpHeader.succeedsWith("X-Real-IP")
-        _ <- configuration.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
-        _ <- router.submit.succeedsWith((ConversationResult.Elsewhere(home, passkeyRequest), record))
-        _ <- handoff.sealSubmission.succeedsWith("v1.kz-2.sealed")
-        _ <- router.end.succeedsWith(true)
-        response <- client.batched(
-          Request.post(
-            url = target,
-            body = Body.fromURLEncodedForm(Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> "")),
-          ).addHeader(conversationCookie),
-        )
-      yield assertTrue(
-        response.status == Status.TemporaryRedirect,
-        response.header(Header.Location).map(_.url.encode).contains(expectedLocation),
-        response.header(Header.CacheControl).contains(Header.CacheControl.NoStore),
-        // the seal travels in the cookie, and the conversation cookie is left: the seal is bound to it
-        response.headers(Header.SetCookie).map(_.renderedValue).toList == List(HandoffLine),
-        handoff.sealSubmission.calls == List((record, home, conversationCookie.value.head.content, passkeyRequest)),
-        router.end.calls.map(_._2) == List(record),
-        renderService.renderSubmit.calls.isEmpty,
-      )
-    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
+  private val home = RoutingKey.CellId.parse("kz-2").toOption.get
+  private val handedEmail = Email("user@example.com")
+  private val registered = CellHandoff.Registered(
+    credential = Left(handedEmail),
+    verified = PassedFactorRecord(at = Instant.ofEpochSecond(1_000L), methods = Set(AuthMethodRef.otp)),
+    tenantId = TenantId("tenant-1"),
+  )
+  private val kept = record.copy(version = 3)
+  private val ForwardedHeader = Header.Custom(HandoffForward.Header, HandoffForward.Value)
 
-  /** A submission for another cell that is not sent on: the step is rendered as `expected` and no redirect is given.
-    *
-    * @param seal what sealing answers
-    * @param ended what ending the conversation answers, when it is reached
-    */
-  def notSentOnTestCase(description: String, seal: Either[Throwable, String], ended: Boolean, expected: ConversationResult.Render)(using
-      loc: SourceLocation,
-      trace: Trace,
-  ) =
-    test(description) {
-      val home = RoutingKey.CellId.parse("kz-2").toOption.get
-      for
-        client <- ZIO.service[Client]
-        router = stub[ConversationRouter]
-        configuration = stub[OAuthConfigurationService]
-        renderService = stub[ConversationRenderService]
-        handoff = stub[CellHandoff]
-        tracing <- NoopTracing.layer.build
-        _ <- TestClient.addRoutes(
-          Observability.handleErrors(
-            ConversationController.routes.provideEnvironment(
-              ZEnvironment(router) ++ ZEnvironment(TestEnvConfig.coreConfig) ++ ZEnvironment(configuration) ++ ZEnvironment(renderService) ++
-                ZEnvironment(handoff) ++ tracing,
-            ),
-          ),
-        )
-        _ <- configuration.getPasswordRegex.succeedsWith(".*")
-        _ <- configuration.getIpHeader.succeedsWith("X-Real-IP")
-        _ <- configuration.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
-        _ <- router.submit.succeedsWith((ConversationResult.Elsewhere(home, None), record))
-        _ <- seal.fold(handoff.sealSubmission.failsWith(_), handoff.sealSubmission.succeedsWith(_))
-        _ <- router.end.succeedsWith(ended)
-        _ <- renderService.renderSubmit.succeedsWith(Response.seeOther(URL.root / "challenge"))
-        response <- client.batched(
-          Request.post(
-            url = URL.empty / "challenge" / "login-password",
-            body = Body.fromURLEncodedForm(Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> "")),
-          ).addHeader(conversationCookie),
-        )
-      yield assertTrue(
-        response.status == Status.SeeOther,
-        renderService.renderSubmit.calls.map(_._1) == List(expected),
-        router.end.calls.size == (if seal.isRight then 1 else 0),
-      )
-    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
+  /** What a request that hands a sign-in over left behind, to be asserted on. */
+  final case class Handed(
+      response: Response,
+      text: String,
+      router: Stub[ConversationRouter],
+      handoff: Stub[CellHandoff],
+      render: Stub[ConversationRenderService],
+      body: Chunk[Byte],
+  )
 
-  /** The code of a registration that this cell does not take, verified (versolauth/versola#1052): the result names the cell that does.
+  /** A submission that the router answers with `result`, which names a cell that holds the sign-in (`ConversationController.handOver`).
     *
+    * @param forwarded whether the request carries the header an edge that makes the second hop adds
     * @param seal what sealing answers
-    * @param ended what ending the conversation answers, when it is reached
-    * @param expected where the browser is sent (a `303`), or the step rendered instead
+    * @param written what keeping the conversation answers, when it is reached
     */
-  def registrationTestCase(
+  def handOverTestCase(
       description: String,
+      target: URL,
+      form: Form,
+      result: ConversationResult.Render,
+      forwarded: Boolean,
       seal: Either[Throwable, String],
-      ended: Boolean,
-      expected: Either[String, ConversationResult.Render],
-  )(using
+      written: Boolean,
+      unforwarded: Option[String] = None,
+  )(verify: Handed => TestResult)(using
       loc: SourceLocation,
       trace: Trace,
   ) =
     test(description) {
-      val home = RoutingKey.CellId.parse("kz-2").toOption.get
-      val registered = CellHandoff.Registered(
-        credential = Left(Email("user@example.com")),
-        verified = PassedFactorRecord(at = Instant.ofEpochSecond(1_000L), methods = Set(AuthMethodRef.otp)),
-        tenantId = TenantId("tenant-1"),
-      )
-      val ended1 = record.copy(version = 3)
+      val body = Body.fromURLEncodedForm(form)
       for
         client <- ZIO.service[Client]
         router = stub[ConversationRouter]
@@ -404,43 +332,69 @@ object ConversationControllerSpec extends UnitSpecBase:
           ),
         )
         _ <- configuration.getPasswordRegex.succeedsWith(".*")
+        _ <- configuration.getPhoneRegions.succeedsWith(List.empty)
         _ <- configuration.getIpHeader.succeedsWith("X-Real-IP")
         _ <- configuration.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
-        _ <- router.submit.succeedsWith((ConversationResult.RegistrationElsewhere(home, registered, ended1), record))
-        _ <- seal.fold(handoff.sealRegistration.failsWith(_), handoff.sealRegistration.succeedsWith(_))
-        _ <- router.end.succeedsWith(ended)
+        _ <- router.submit.succeedsWith((result, record))
+        _ <- seal.fold(handoff.seal.failsWith(_), handoff.seal.succeedsWith(_))
+        _ <- router.keep.succeedsWith(written)
         _ <- renderService.renderSubmit.succeedsWith(Response.seeOther(URL.root / "challenge"))
-        response <- client.batched(
-          Request.post(
-            url = URL.empty / "challenge" / "otp",
-            body = Body.fromURLEncodedForm(
-              Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
-            ),
-          ).addHeader(conversationCookie),
-        )
-      yield
-        val redirected = expected.isLeft
-        assertTrue(
-          // the seal is made over the conversation as it stands, and ended at the version it is at
-          handoff.sealRegistration.calls.map(c => (c._1, c._2, c._3, c._4)) ==
-            List((ended1, registered, home, conversationCookie.value.head.content)),
-          router.end.calls.map(_._2) == (if seal.isRight then List(ended1) else Nil),
-          expected.fold(
-            location =>
-              response.status == Status.SeeOther && response.header(Header.Location).map(_.url.encode).contains(location) &&
-                response.header(Header.CacheControl).contains(Header.CacheControl.NoStore) &&
-                response.headers(Header.SetCookie).map(_.renderedValue).toList == List(HandoffLine),
-            render => response.status == Status.SeeOther && renderService.renderSubmit.calls.map(_._1) == List(render),
-          ),
-          // a redirect is not rendered, and a refusal is
-          renderService.renderSubmit.calls.isEmpty == redirected,
-        )
+        bytes <- body.asChunk
+        counted = (purpose: String) => Metric.counter("auth_handoff_unforwarded_total").tagged(MetricLabel("purpose", purpose)).value.map(_.count)
+        before <- ZIO.foreach(unforwarded.toList)(counted)
+        request = Request.post(url = target, body = body).addHeader(conversationCookie)
+        response <- client.batched(if forwarded then request.addHeader(ForwardedHeader) else request)
+        text <- response.body.asString
+        after <- ZIO.foreach(unforwarded.toList)(counted)
+      yield verify(Handed(response, text, router, handoff, renderService, bytes)) &&
+        // a request that no edge forwarded is counted, by the purpose its seal would have had
+        assertTrue(after.zip(before).forall((a, b) => a - b == 1.0))
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
-  /** The `Set-Cookie` line of a handoff the first cell sets, and of the conversation cookie it expires. */
-  private val HandoffLine =
-    "__Secure-SSO_HANDOFF=v1.kz-2.sealed; Path=/challenge; Max-Age=60; Secure; HTTPOnly; SameSite=Lax"
-  private val ConversationExpiredLine = Header.SetCookie(ConversationCookie.expired).renderedValue
+  private def directiveOf(response: Response) = response.body.asString.map(_.fromJson[HandoffForward.Directive])
+
+  /** Each of the three is refused alike without an edge that forwards: a 421 shown to a browser is a dead end, and nobody would follow it. */
+  private def unforwardedCases =
+  List(
+    (
+      "a login and password",
+      URL.empty / "challenge" / "login-password",
+      Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+      ConversationResult.Elsewhere(home, None),
+      "submission",
+    ),
+    (
+      "an address",
+      URL.empty / "challenge" / "email",
+      Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
+      ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
+      "address",
+    ),
+    (
+      "a registration",
+      URL.empty / "challenge" / "otp",
+      Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
+      ConversationResult.RegistrationElsewhere(home, registered, kept),
+      "registration",
+    ),
+  ).map: (what, target, form, result, purpose) =>
+    handOverTestCase(
+      description = s"$what for another cell, from a request that no forwarding edge carried, gets no directive: the step's service unavailable, nothing sealed, the conversation as it was",
+      target = target,
+      form = form,
+      result = result,
+      forwarded = false,
+      seal = Right("the.sealed.jws"),
+      written = true,
+      unforwarded = Some(purpose),
+    ) { handed =>
+      assertTrue(
+        handed.response.status == Status.SeeOther,
+        handed.handoff.seal.calls.isEmpty,
+        handed.router.keep.calls.isEmpty && handed.router.end.calls.isEmpty,
+        handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
+      )
+    }
 
   val spec = suite("ConversationController")(
     scriptSubmitTestCase(
@@ -448,13 +402,6 @@ object ConversationControllerSpec extends UnitSpecBase:
       result = conversationResult,
       expected = InlineStep(next = Some("/challenge"), challenge = None, otp = true),
       setCookies = None,
-      ProofInput.InlineField -> "1",
-    ),
-    scriptSubmitTestCase(
-      description = "a script's submit of an address held by another cell gets the handoff as data, with the handoff cookie set on the same answer",
-      result = ConversationResult.Handoff("v1.kz-2.sealed"),
-      expected = InlineStep(next = Some("/challenge/handoff"), challenge = None, otp = false),
-      setCookies = Some(List(HandoffLine, ConversationExpiredLine)),
       ProofInput.InlineField -> "1",
     ),
     scriptSubmitTestCase(
@@ -686,66 +633,167 @@ object ConversationControllerSpec extends UnitSpecBase:
       ).addHeader(conversationCookie),
       submission = (authId, ConsentDenySubmission(""), None, None),
     ),
-    // versolauth/versola#1048
-    suite("a submission whose user another cell holds")(
-      sentOnTestCase(
-        description = "is answered with a 307 to the home cell's handoff, with the seal made over the request's own conversation cookie",
-        passkeyRequest = None,
+    // versolauth/versola#557: a sign-in that belongs to another cell is handed to it by the edge that forwards the request.
+    suite("a sign-in that another cell holds")(
+      handOverTestCase(
+        description = "a login and password for a user of another cell is answered to the edge as a 421 directive that replays the body, sealed over the request's own conversation cookie",
         target = URL.empty / "challenge" / "login-password",
-        expectedLocation = "/challenge/handoff",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      ) { handed =>
+        val sealing = handed.handoff.seal.calls.head
+        assertTrue(
+          handed.response.status == Status.MisdirectedRequest,
+          handed.response.header(Header.CacheControl).contains(Header.CacheControl.NoStore),
+          // the browser is given nothing: no cookie, no redirect
+          handed.response.headers(Header.SetCookie).isEmpty && handed.response.header(Header.Location).isEmpty,
+          handed.handoff.seal.calls.size == 1,
+          sealing.purpose == CellHandoff.Purpose.Submission,
+          sealing.to == home,
+          sealing.cookie.contains(conversationCookie.value.head.content),
+          sealing.body.contains(handed.body),
+          sealing.passkeyRequest.isEmpty,
+          !sealing.inline,
+          sealing.conversation.contains(record),
+          // the conversation stays, under a new version: the person is where they were if the other cell cannot take the sign-in
+          handed.router.keep.calls == List((authId, record)),
+          handed.router.end.calls.isEmpty,
+          handed.render.renderSubmit.calls.isEmpty,
+        )
+      },
+      handOverTestCase(
+        description = "the directive names the cell and the seal, replays the body for a submission, and has no fallback",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      )(handed =>
+        assertTrue(
+          handed.text.fromJson[HandoffForward.Directive] ==
+            Right(HandoffForward.Directive(error = "handoff", cell = "kz-2", seal = "the.sealed.jws", replay = true, fallback = None)),
+        ),
       ),
-      sentOnTestCase(
+      handOverTestCase(
+        description = "the directive for an address or a registration does not replay a body: the other cell is sent the seal and what it carries",
+        target = URL.empty / "challenge" / "email",
+        form = Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
+        result = ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      )(handed => assertTrue(handed.text.fromJson[HandoffForward.Directive].exists(directive => !directive.replay && directive.fallback.isEmpty))),
+      handOverTestCase(
         description = "carries the passkey request the result names, and the locale the form submitted",
-        passkeyRequest = Some("""{"challenge":"c"}"""),
         target = (URL.empty / "challenge" / "login-password").addQueryParam("ui_locale", "ru"),
-        expectedLocation = "/challenge/handoff?ui_locale=ru",
-      ),
-      notSentOnTestCase(
-        description = "keeps its conversation and answers with the page text of its own when the request is too large to seal",
-        seal = Left(CellHandoff.TooLarge(9000)),
-        ended = true,
-        expected = ConversationResult.HandoffTooLarge,
-      ),
-      notSentOnTestCase(
-        description = "keeps its conversation and answers the step's service unavailable when the home cell has no key to seal for",
-        seal = Left(CellHandoff.NoKey("kz-2")),
-        ended = true,
-        expected = ConversationResult.ServiceUnavailable,
-      ),
-      notSentOnTestCase(
-        description = "gets no redirect when another request has ended the conversation already: one submission, one seal",
-        seal = Right("v1.kz-2.sealed"),
-        ended = false,
-        expected = ConversationResult.WriteConflict,
-      ),
-    ),
-    // versolauth/versola#1052
-    suite("the code of a registration that this cell does not take")(
-      registrationTestCase(
-        description =
-          "is answered with a 303 GET to the cell that takes it, the seal made over the request's own conversation cookie and the cookie left",
-        seal = Right("v1.kz-2.sealed"),
-        ended = true,
-        expected = Left("/challenge/registration"),
-      ),
-      registrationTestCase(
-        description = "keeps its conversation and answers with the page text of its own when the request is too large to seal",
-        seal = Left(CellHandoff.TooLarge(9000)),
-        ended = true,
-        expected = Right(ConversationResult.HandoffTooLarge),
-      ),
-      registrationTestCase(
-        description = "keeps its conversation and answers the step's service unavailable when the cell has no key to seal for",
-        seal = Left(CellHandoff.NoKey("kz-2")),
-        ended = true,
-        expected = Right(ConversationResult.ServiceUnavailable),
-      ),
-      registrationTestCase(
-        description = "gets no redirect when another request has ended the conversation already: one code, one seal",
-        seal = Right("v1.kz-2.sealed"),
-        ended = false,
-        expected = Right(ConversationResult.WriteConflict),
-      ),
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, Some("""{"challenge":"c"}""")),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      ) { handed =>
+        val sealing = handed.handoff.seal.calls.head
+        assertTrue(sealing.passkeyRequest.contains("""{"challenge":"c"}"""), sealing.uiLocale.contains("ru"))
+      },
+      handOverTestCase(
+        description = "an address that another cell holds is sealed as an address, with the address as the login hint, the conversation as it stands and no body to replay",
+        target = URL.empty / "challenge" / "email",
+        form = Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
+        result = ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      ) { handed =>
+        val sealing = handed.handoff.seal.calls.head
+        assertTrue(
+          handed.response.status == Status.MisdirectedRequest,
+          sealing.purpose == CellHandoff.Purpose.Address,
+          sealing.params("login_hint") == List(handedEmail: String),
+          sealing.cookie.contains(conversationCookie.value.head.content),
+          sealing.body.isEmpty,
+          !sealing.inline,
+          sealing.conversation.contains(kept),
+          handed.router.keep.calls == List((authId, kept)),
+        )
+      },
+      handOverTestCase(
+        description = "an address a script submitted is sealed as one, so that the cell it is handed to answers in the shape the script reads",
+        target = URL.empty / "challenge" / "email",
+        form = Form.fromStrings("email" -> handedEmail, "csrf" -> "", ProofInput.InlineField -> "1"),
+        result = ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      ) { handed =>
+        // the directive is the edge's and is not shaped for a script: it is the same 421 as for a form
+        assertTrue(handed.handoff.seal.calls.head.inline, handed.response.status == Status.MisdirectedRequest, handed.response.header(Header.Location).isEmpty)
+      },
+      handOverTestCase(
+        description = "the code of a registration this cell does not take is sealed with what was verified, over the conversation as it stands, and not replayed",
+        target = URL.empty / "challenge" / "otp",
+        form = Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
+        result = ConversationResult.RegistrationElsewhere(home, registered, kept),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = true,
+      ) { handed =>
+        val sealing = handed.handoff.seal.calls.head
+        assertTrue(
+          handed.response.status == Status.MisdirectedRequest,
+          sealing.purpose == CellHandoff.Purpose.Registration,
+          sealing.registered.contains(registered),
+          sealing.body.isEmpty,
+          sealing.cookie.contains(conversationCookie.value.head.content),
+          sealing.conversation.contains(kept),
+          handed.router.keep.calls == List((authId, kept)),
+        )
+      },
+      suite("from a request that no forwarding edge carried")(unforwardedCases*),
+      handOverTestCase(
+        description = "keeps its conversation and answers the step's service unavailable when this cell has no key to seal with",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Left(CellHandoff.NoKey("kz-1")),
+        written = true,
+      ) { handed =>
+        assertTrue(
+          handed.response.status == Status.SeeOther,
+          handed.router.keep.calls.isEmpty,
+          handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
+        )
+      },
+      handOverTestCase(
+        description = "gets no directive when another request has written the conversation first: one submission, one seal",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Right("the.sealed.jws"),
+        written = false,
+      ) { handed =>
+        assertTrue(
+          handed.response.status == Status.SeeOther,
+          handed.response.header(Header.Location).map(_.url.encode).contains("/challenge"),
+          handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.WriteConflict),
+        )
+      },
+      handOverTestCase(
+        description = "a seal that cannot be made for any other reason is a failure, and the conversation is not written",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Left(IllegalStateException("a seal of 300000 characters is over what an edge sends")),
+        written = true,
+      ) { handed =>
+        assertTrue(handed.response.status == Status.InternalServerError, handed.router.keep.calls.isEmpty)
+      } @@ TestAspect.silentLogging,
     ),
     test("GET /challenge sends the render service's ETag when If-None-Match is present") {
       for

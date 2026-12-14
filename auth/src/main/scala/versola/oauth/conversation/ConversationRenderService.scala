@@ -8,10 +8,9 @@ import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, FormRecord, Locales, OAuthClientRecord, PhoneRegion, PrimaryCredential, ScopeToken, TenantLogo}
 import versola.oauth.consent.ConsentService
 import versola.oauth.conversation.model.{CodeAlternative, ConversationRecord, ConversationStep}
-import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AuthorizationCode, State}
-import versola.oauth.model.{ConversationCookie, HandoffCookie, SessionCookie, UserAgentCookie}
+import versola.oauth.model.{ConversationCookie, SessionCookie, UserAgentCookie}
 import versola.oauth.session.model.SessionInfo
 import versola.util.http.Observability
 import versola.util.theme.{ResolvedTokens, ThemeCss, ThemeOverrides, ThemePresets, VariableValue}
@@ -451,22 +450,14 @@ object ConversationRenderService:
         case ConversationResult.ServiceUnavailable =>
           renderStep(record, ifNoneMatch = None, errorKey = Some("service_unavailable"))
 
-        case ConversationResult.HandoffTooLarge =>
-          renderStep(record, ifNoneMatch = None, errorKey = Some("handoff_too_large"))
-
         case ConversationResult.BadRequest | ConversationResult.WriteConflict =>
           ZIO.succeed(challenge)
 
-        // The conversation went to another cell with the browser: this cell's cookie has nothing behind it any more.
-        case ConversationResult.Handoff(seal) =>
-          ZIO.succeed(
-            Response.seeOther(CellHandoff.location)
-              .addCookie(HandoffCookie(seal, CellHandoff.Lifetime))
-              .addCookie(ConversationCookie.expired),
-          )
-
         // Sealed and answered by the controller that took the submission, which has the cookie the seal is bound to
-        // (`ConversationController.sendOn`); a result that reaches this is one a caller forgot to seal.
+        // (`ConversationController.handOver`); a result that reaches this is one a caller forgot to seal.
+        case _: ConversationResult.Handoff =>
+          Observability.setError("illegal_state", Some("a sign-in for another cell was not sealed")).as(Response.internalServerError)
+
         case ConversationResult.Elsewhere(_, _) =>
           Observability.setError("illegal_state", Some("a submission for another cell was not sealed")).as(Response.internalServerError)
 

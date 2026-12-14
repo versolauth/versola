@@ -28,6 +28,7 @@ import versola.oauth.consent.{ConsentDecision, ConsentService}
 import versola.oauth.conversation.ProofInput
 import versola.oauth.conversation.model.AuthId
 import versola.oauth.conversation.{ConversationRepository, ConversationResult, ConversationRouter, EmailSubmission, PhoneSubmission}
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AccessToken, AuthorizationCode, CodeChallenge, CodeChallengeMethod, Nonce, State}
 import versola.oauth.session.SessionService
@@ -37,7 +38,7 @@ import versola.oauth.userinfo.UserInfoService
 import versola.user.UserRepository
 import versola.user.model.UserRecord
 import versola.user.move.DepartureRefusal
-import versola.util.{AuthPropertyGenerator, Email, JWT, MAC, Phone, Secret, SecureRandom, SecurityService, UnitSpecBase}
+import versola.util.{AuthPropertyGenerator, CoreConfig, Email, JWT, MAC, Phone, RoutingKey, Secret, SecureRandom, SecurityService, UnitSpecBase}
 import zio.*
 import zio.http.URL
 import zio.prelude.{NonEmptyList, NonEmptySet}
@@ -122,6 +123,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     authorizationDetails = None,
     dpopJkt = None,
     ip = None,
+    sessionCell = None,
   )
 
   val rawSessionId = SessionId(Array.fill(32)(5.toByte))
@@ -139,11 +141,10 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     expiresAt = now.plusSeconds(86400),
   )
 
-  class Env:
+  class Env(val config: CoreConfig = TestEnvConfig.coreConfig):
     val conversationRepository = stub[ConversationRepository]
     val configurationService = stub[OAuthConfigurationService]
     val secureRandom = stub[SecureRandom]
-    val config = TestEnvConfig.coreConfig
     val securityService = stub[SecurityService]
     val sessionService = stub[SessionService]
     val authPropertyGenerator = stub[AuthPropertyGenerator]
@@ -336,6 +337,111 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         env.conversationRepository.create.calls.isEmpty,
         env.authorizationCodeRepository.create.calls.isEmpty,
         env.sessionService.touch.calls.isEmpty,
+      )
+    },
+    // ── a session that lives in another cell (versolauth/versola#557, purpose `sso`) ──────────
+    test("a session cookie that names another cell, which this cell has no session of, is answered SessionElsewhere, and nothing is started here") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      val other = RoutingKey.CellId.parse("kz-2").toOption.get
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(None)
+        _ <- env.sessionService.refuseMoved.succeedsWith(())
+        result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId), sessionCell = Some(other)))
+      yield assertTrue(
+        result == AuthorizeResponse.SessionElsewhere(other),
+        env.conversationRepository.create.calls.isEmpty,
+        env.authorizationCodeRepository.create.calls.isEmpty,
+      )
+    },
+    test("a session of this very cell that is not found, a cookie that names no cell, and a request handed here are not handed on") {
+      val own = TestEnvConfig.cellId
+      val other = RoutingKey.CellId.parse("kz-2").toOption.get
+      def attempt(config: CoreConfig, request: AuthorizeRequest, handed: Boolean) =
+        val env = Env(config)
+        for
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+          _ <- env.sessionService.find.succeedsWith(None)
+          _ <- env.sessionService.refuseMoved.succeedsWith(())
+          _ <- env.conversationRepository.create.succeedsWith(())
+          result <- if handed then env.service.authorizeHanded(request) else env.service.authorize(request)
+        yield result
+      val withSession = baseRequest.copy(sessionId = Some(rawSessionId))
+      for
+        ownCell <- attempt(TestEnvConfig.cellCoreConfig, withSession.copy(sessionCell = Some(own)), handed = false)
+        noCell <- attempt(TestEnvConfig.cellCoreConfig, withSession, handed = false)
+        // an auth that is no cell has no other cell to hand to, whatever the cookie says
+        noCells <- attempt(TestEnvConfig.coreConfig, withSession.copy(sessionCell = Some(other)), handed = false)
+        // a request that was handed here is answered here
+        handedHere <- attempt(TestEnvConfig.cellCoreConfig, withSession.copy(sessionCell = Some(other)), handed = true)
+      yield assertTrue(List(ownCell, noCell, noCells, handedHere).forall(_.isInstanceOf[AuthorizeResponse.Initialize]))
+    },
+    // ── what a request may weigh in a deployment with cells (versolauth/versola#557) ──────────
+    test("a request whose parameters weigh more than 128 KiB is refused as invalid_request in a cell, before a conversation is written") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      val large = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes + 1))))
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+        _ <- env.conversationRepository.create.succeedsWith(())
+        result <- env.service.authorize(large).exit
+      yield assertTrue(
+        result.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[Error.ParametersTooLarge]),
+        env.conversationRepository.create.calls.isEmpty,
+      )
+    },
+    test("parameters at the limit are taken in a cell, and any size in an auth that is no cell, or for a request handed here") {
+      val atLimit = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes - 4096))))
+      val over = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes + 1))))
+      def attempt(config: CoreConfig, request: AuthorizeRequest, handed: Boolean) =
+        val env = Env(config)
+        for
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+          _ <- env.conversationRepository.create.succeedsWith(())
+          result <- (if handed then env.service.authorizeHanded(request) else env.service.authorize(request)).exit
+        yield result.isSuccess
+      for
+        limit <- attempt(TestEnvConfig.cellCoreConfig, atLimit, handed = false)
+        noCell <- attempt(TestEnvConfig.coreConfig, over, handed = false)
+        handed <- attempt(TestEnvConfig.cellCoreConfig, over, handed = true)
+      yield assertTrue(limit, noCell, handed)
+    },
+    test("the parameters of a request that is handed to the cell its session lives in are the request it made") {
+      val request = baseRequest.copy(
+        prompt = Set(Prompt.consent, Prompt.login),
+        maxAge = Some(120L),
+        state = Some(State("st")),
+        loginHint = Some(Left(emailHint)),
+        idTokenHint = Some("hint.jwt.value"),
+        resources = Nil,
+        dpopJkt = Some("jkt-1"),
+      )
+      val params = request.parameters
+      assertTrue(
+        params("client_id") == List(request.clientId: String),
+        params("redirect_uri") == List(request.redirectUri.encode),
+        params("response_type") == List("code"),
+        params("response_mode") == List("query"),
+        params("scope") == List("openid"),
+        params("state") == List("st"),
+        params("code_challenge_method") == List("S256"),
+        params("prompt") == List("consent login"),
+        params("max_age") == List("120"),
+        params("login_hint") == List("user@example.com"),
+        params("id_token_hint") == List("hint.jwt.value"),
+        params("dpop_jkt") == List("jkt-1"),
+        // what is absent is not written, and the session is not: it is the browser's cookie
+        !params.contains("nonce") && !params.contains("claims") && !params.contains("resource") && !params.contains("acr_values"),
+        !params.keys.exists(_.toLowerCase.contains("session")),
       )
     },
     test("only a cookie that was presented is asked of the tombstones: a request with no session cookie is not") {
@@ -654,20 +760,29 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         submitCalls.head._2 == EmailSubmission(emailHint, ProofInput.NoScript, "testcsrf1"),
       )
     },
-    test("answer with the redirect to the home cell when the login_hint belongs to a user of another cell") {
+    test("answer with the handoff to the home cell when the login_hint belongs to a user of another cell") {
       val env = Env()
       val uuid = UUID.randomUUID()
-      val home = "v1.kz-2.sealed"
+      val home = RoutingKey.CellId.parse("kz-2").toOption.get
       for
         _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
         _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
         _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
         _ <- env.conversationRepository.create.succeedsWith(())
-        // What the router answers once it has sealed the request for the home cell and ended this conversation.
-        _ <- env.conversationRouter.submit.succeedsWith((ConversationResult.Handoff(home), dummyConversation))
+        // What the router answers for an address that another cell holds: the controller seals the request and ends this conversation.
+        _ <- env.conversationRouter.submit.succeedsWith(
+          (ConversationResult.Handoff(home = home, credential = Left(emailHint), conversation = dummyConversation), dummyConversation),
+        )
         result <- env.service.authorize(baseRequest.copy(loginHint = Some(Left(emailHint))))
-      yield assertTrue(result == AuthorizeResponse.HandedOff(home))
+      yield assertTrue(
+        result == AuthorizeResponse.HandedOff(
+          home = home,
+          credential = Left(emailHint),
+          authId = versola.oauth.conversation.model.AuthId(uuid),
+          conversation = dummyConversation,
+        ),
+      )
     },
     // versolauth/versola#1052: a sign-in another cell handed to this one is answered here, whatever central would say now.
     test("a handed request submits its login hint through the handed path of the router, and never through the one that asks central") {

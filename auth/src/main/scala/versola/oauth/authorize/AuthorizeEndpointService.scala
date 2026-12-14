@@ -7,6 +7,7 @@ import versola.oauth.client.model.*
 import versola.oauth.consent.{ConsentDecision, ConsentService}
 import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep}
 import versola.oauth.conversation.{ConversationRepository, ConversationResult, ConversationRouter, EmailSubmission, PhoneSubmission, ProofInput}
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AuthorizationCode, AuthorizationCodeRecord}
 import versola.oauth.session.SessionService
@@ -16,14 +17,14 @@ import versola.oauth.userinfo.UserInfoService
 import versola.user.UserRepository
 import versola.user.model.UserId
 import versola.user.move.DepartureRefusal
-import versola.util.MAC
 import versola.util.http.Observability
-import versola.util.{AuthPropertyGenerator, CoreConfig, JWT, Secret, SecureRandom, SecurityService}
+import versola.util.{AuthPropertyGenerator, CoreConfig, JWT, MAC, RoutingKey, Secret, SecureRandom, SecurityService}
 import zio.json.ast.Json
-import zio.json.{JsonDecoder, ast}
+import zio.json.{EncoderOps, JsonDecoder, ast}
 import zio.prelude.{NonEmptyList, NonEmptySet}
 import zio.{Chunk, Clock, Task, UIO, ZIO, ZLayer, durationInt}
 
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import scala.util.control.NoStackTrace
 
@@ -31,7 +32,7 @@ trait AuthorizeEndpointService:
 
   def authorize(request: AuthorizeRequest): Task[AuthorizeResponse]
 
-  /** A request that another cell handed to this one (`GET /challenge/handoff`, versolauth/versola#1052): it starts as at
+  /** A request that another cell handed to this one (`POST /cell/handoff`, `CellHandoffController`): it starts as at
     * [[authorize]], and its login hint is answered in this cell, held or not, without asking central where the address
     * goes: the cell that sent it has chosen already, and a second choice could differ (the weights may have changed
     * between the two) and send the sign-in back. */
@@ -43,6 +44,10 @@ object AuthorizeEndpointService:
   /** The session this request is answered from moved to `cell` with its user (versolauth/versola#1051). Carries the answer out of the steps
     * between, and is turned into [[AuthorizeResponse.SessionMoved]] by [[Impl.start]]. */
   private final case class MovedAway(cell: String) extends RuntimeException(s"the session moved to cell $cell") with NoStackTrace
+
+  /** The session cookie names a session that lives in `cell`, which is not this one: carried out of the steps between, and turned into
+    * [[AuthorizeResponse.SessionElsewhere]] by [[Impl.start]]. */
+  private final case class SessionIn(cell: RoutingKey.CellId) extends RuntimeException(s"the session lives in cell $cell") with NoStackTrace
 
   /** What to do when a known identity (session- or id_token_hint-derived) no longer resolves to a user. */
   private enum MissingUserBehavior:
@@ -85,6 +90,7 @@ object AuthorizeEndpointService:
       run(request, handed).catchSome:
         // The session this request is answered from moved away with its user: nothing was started or written here.
         case MovedAway(cell) => ZIO.succeed(AuthorizeResponse.SessionMoved(cell))
+        case SessionIn(cell) => ZIO.succeed(AuthorizeResponse.SessionElsewhere(cell))
 
     private def run(request: AuthorizeRequest, handed: Boolean): Task[AuthorizeResponse] =
       for
@@ -124,6 +130,12 @@ object AuthorizeEndpointService:
                   // A tombstone is never `leaving`; read as no session, as an unknown cookie is.
                   case DepartureRefusal.Leaving => ZIO.none
                   case failure: Throwable => ZIO.fail(failure)
+                .flatMap: found =>
+                  // No session here, and the cookie says it lives in another cell: the request is to be handed there (purpose `sso`), unless it was handed
+                  // here already, which is answered here whatever the cookie says: a request is handed once.
+                  (request.sessionCell, config.cellId) match
+                    case (Some(cell), Some(own)) if !handed && cell != own => ZIO.fail(SessionIn(cell))
+                    case _ => ZIO.succeed(found)
         _ <- ZIO.foreachDiscard(sessionInfo)(info => Observability.setPriorSessionId(info.record.publicId))
         now <- Clock.instant
 
@@ -353,11 +365,14 @@ object AuthorizeEndpointService:
         handed: Boolean,
     )(response: AuthorizeResponse): Task[AuthorizeResponse] =
       // The hint is submitted as the address typed on the card would be. Where it belongs to a user of another cell the
-      // router has sealed the request and ended this conversation: the answer is then the redirect to that cell, not
-      // the first step of a conversation that is gone.
+      // router has said so: the answer is then the handoff to that cell (sealed by the controller, which also ends the
+      // conversation, that no browser has the cookie of), not the first step of it.
       def hinted(submitted: Task[(ConversationResult.Render, ConversationRecord)]): Task[AuthorizeResponse] =
         submitted.map:
-          case (ConversationResult.Handoff(seal), _) => AuthorizeResponse.HandedOff(seal)
+          case (ConversationResult.Handoff(home, credential, conversation), _) =>
+            response match
+              case AuthorizeResponse.Initialize(authId) => AuthorizeResponse.HandedOff(home, credential, authId, conversation)
+              case other => other
           case _ => response
       def submit(authId: AuthId, submission: EmailSubmission | PhoneSubmission) =
         if handed then conversationRouter.submitHanded(authId, submission, None, uiLocales.flatMap(_.headOption), None)
@@ -458,6 +473,11 @@ object AuthorizeEndpointService:
           dpopJkt = request.dpopJkt,
           targetFactors = targetFactors,
         )
+        // A request that is to be handed to another cell is sealed whole, and the seal is sent by an edge: what it may weigh is held where the client is
+        // told, here. A cell that has no cells to hand to has no limit of its own to apply (a request this cell was handed was held to it already).
+        _ <- ZIO
+          .fail(Error.ParametersTooLarge(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode))
+          .when(config.cellId.isDefined && !handed && CellHandoff.paramsOf(conversation, None).toJson.getBytes(StandardCharsets.UTF_8).length > CellHandoff.MaxParametersBytes)
         authConversationTtl <- configurationService.getAuthConversationTtl(request.clientId)
         _ <- conversationRepository.create(authId, conversation, authConversationTtl)
         _ <- AuthMetrics.conversationStarted(conversation)

@@ -71,29 +71,38 @@ object AuthMetrics:
   def handoffRefused(reason: String): UIO[Unit] =
     handoffRefusedTotal.tagged(label("reason", reason)).increment
 
-  /** The upper bounds of `auth_handoff_seal_chars`: up to the cap of a seal (`CellHandoff.MaxLength`), which is the last bound, so that a
-    * seal over it is the only thing in `+Inf`. */
+  /** The upper bounds of `auth_handoff_seal_chars`: up to the cap of a seal (`HandoffForward.MaxSealChars`, 262144), which is the last bound, so that a
+    * seal over it is the only thing in `+Inf`. The parameters of a request are held to 128 KiB, so a typical seal is a few KiB. */
   val HandoffSealBoundaries: Boundaries =
-    Boundaries.fromChunk(Chunk(500.0, 750.0, 1000.0, 1250.0, 1500.0, 1750.0, 2000.0, 2500.0, 3000.0, 3400.0))
+    Boundaries.fromChunk(Chunk(500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0, 32000.0, 64000.0, 128000.0, 192000.0, 262144.0))
 
   private val handoffSealChars = Metric.histogram("auth_handoff_seal_chars", HandoffSealBoundaries)
 
-  private val handoffTooLargeTotal = Metric.counter("auth_handoff_too_large_total")
-
   /** The length of a seal this cell made to hand a sign-in over, whether it could be sent or not: how near the requests of the clients
-    * come to the cap. `kind` is `address`, `submission` or `registration`, a closed set. */
+    * come to the cap. `kind` is the purpose of the seal, `address`, `submission`, `registration`, `authorize` or `sso`, a closed set. */
   def handoffSealed(kind: String, length: Int): UIO[Unit] =
     handoffSealChars.tagged(label("kind", kind)).update(length.toDouble)
 
-  /** A sign-in that was not handed over because its seal was over the cap: the person was told the step is unavailable. */
-  def handoffTooLarge(kind: String): UIO[Unit] =
-    handoffTooLargeTotal.tagged(label("kind", kind)).increment
+  private val handoffUnforwardedTotal = Metric.counter("auth_handoff_unforwarded_total")
+
+  /** A sign-in had to be handed to another cell and the request did not come through an edge that forwards it (no `X-Versola-Forward-Handoff`
+    * header): nothing was sent and the person was told the step is unavailable. `purpose` is the purpose the seal would have had. A rise is an auth
+    * reached without its edge, or an edge older than the cell. */
+  def handoffUnforwarded(purpose: String): UIO[Unit] =
+    handoffUnforwardedTotal.tagged(label("purpose", purpose)).increment
+
+  private val handoffTakenTotal = Metric.counter("auth_handoff_taken_total")
+
+  /** A seal handed to this cell was taken, and the sign-in it carried goes on here. `purpose` is its purpose, a closed set. */
+  def handoffTaken(purpose: String): UIO[Unit] =
+    handoffTakenTotal.tagged(label("purpose", purpose)).increment
 
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match
       case _: AuthorizeResponse.Authorized => authorize("silent")
       case _: AuthorizeResponse.Initialize => authorize("interactive")
       case _: AuthorizeResponse.HandedOff => authorize("handed_off")
+      case _: AuthorizeResponse.SessionElsewhere => authorize("session_elsewhere")
       case _: AuthorizeResponse.SessionMoved => authorize("session_moved")
 
   def authorizeError(reason: String): UIO[Unit] =

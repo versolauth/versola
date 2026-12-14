@@ -92,6 +92,7 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     authorizationDetails = None,
     dpopJkt = None,
     ip = None,
+    sessionCell = None,
   )
 
   private val credentials = ClientIdWithSecret(clientId, Some(clientSecret))

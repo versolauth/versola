@@ -30,7 +30,7 @@ case class CoreConfig(
     limits: Option[versola.oauth.clientauth.ClientAuthThrottle.Settings] = None,
     // The in-memory list of revoked access tokens (#729); absent, the defaults of [[RevocationConfig]] apply.
     revocation: Option[RevocationConfig] = None,
-    // The bound on opening envelopes another cell sealed (`/challenge/handoff`, `/challenge/registration`); absent, the defaults of [[CellEnvelope.Settings]] apply.
+    // The bound on opening envelopes another cell sealed (a moved user, the tombstones of a retired cell); absent, the defaults of [[CellEnvelope.Settings]] apply.
     cellEnvelope: Option[CellEnvelope.Settings] = None,
     // How often the in-memory view of departures is read again whatever was announced; absent, the default of [[UserDepartures.Settings]] applies.
     departures: Option[UserDepartures.Settings] = None,

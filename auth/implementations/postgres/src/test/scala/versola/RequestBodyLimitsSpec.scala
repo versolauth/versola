@@ -1,7 +1,7 @@
 package versola
 
 import versola.user.move.{TombstoneController, UserMoveController}
-import versola.util.http.Observability
+import versola.util.http.{HandoffForward, Observability}
 import zio.*
 import zio.http.*
 import zio.http.netty.NettyConfig
@@ -31,6 +31,7 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
     Method.POST / "users" / "arrivals" -> readingItself(ArrivalLimit),
     Method.PUT / "users" / "arrivals" -> readingItself(ArrivalLimit),
     Method.POST / "cell" / "tombstones" / "import" -> readingItself(ImportLimit),
+    Method.POST / "cell" / "handoff" -> readingItself(HandoffForward.MaxEnvelopeBytes),
     Method.POST / "users" / "arrivals" / "keep" -> handler((request: Request) => request.body.asString.map(Response.text(_))),
     Method.POST / "token" -> handler((request: Request) => request.body.asString.map(body => Response.text(body.length.toString))),
     Method.POST / "form" -> handler((request: Request) =>
@@ -97,6 +98,21 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
     },
     test("an import whose length is not declared is bounded by its own limit") {
       post(real, "/cell/tombstones/import", Body.fromStreamChunked(ZStream.fromChunk(Chunk.fill(ImportLimit + 1)('x'.toByte))))
+        .map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
+    },
+    test("the intake of a handoff takes the envelope an edge sends (a seal and a form, 400 KiB), and one byte over its bound is 413") {
+      for
+        taken <- post(real, HandoffForward.Intake, bytes(400 * 1024))
+        at <- post(real, HandoffForward.Intake, bytes(HandoffForward.MaxEnvelopeBytes))
+        over <- post(real, HandoffForward.Intake, bytes(HandoffForward.MaxEnvelopeBytes + 1))
+      yield assertTrue(
+        taken == (Status.Ok, (400 * 1024).toString),
+        at == (Status.Ok, HandoffForward.MaxEnvelopeBytes.toString),
+        over._1 == Status.RequestEntityTooLarge,
+      )
+    },
+    test("the intake of a handoff is bounded when its length is not declared") {
+      post(real, HandoffForward.Intake, Body.fromStreamChunked(ZStream.fromChunk(Chunk.fill(HandoffForward.MaxEnvelopeBytes + 1)('x'.toByte))))
         .map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("an import is not an arrival: a body of arrival size is over the import bound") {

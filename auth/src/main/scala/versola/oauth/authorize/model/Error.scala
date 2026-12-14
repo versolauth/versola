@@ -87,6 +87,15 @@ private[authorize] object Error:
     ):
     val state: Option[State] = None
 
+  /** In a deployment with cells the request is handed to another cell as a seal that an edge sends, and the parameters it asks for are held to
+    * `CellHandoff.MaxParametersBytes` so that none can be too large to be sent. A request over it is refused here, where the client is told, and not
+    * later, where the person would be. */
+  case class ParametersTooLarge(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
+      error = ErrorCode.InvalidRequest,
+      errorDescription = "The parameters of the request weigh more than 128 KiB",
+      errorUri = Some("https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1"),
+    )
+
   case class ResponseTypeMissing(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
       error = ErrorCode.InvalidRequest,
       errorDescription = "Missing required parameter - response_type",

@@ -42,6 +42,7 @@ import versola.oauth.authorize.{
   AcrResolutionService,
   AuthorizationResponseService,
   AuthorizeEndpointController,
+  CellHandoffController,
   AuthorizeEndpointService,
   AuthorizeRequestParser,
   PushedAuthorizationController,
@@ -228,6 +229,8 @@ object PostgresOAuthApp extends VersolaApp("auth"):
   private def mainRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     List(
       AuthorizeEndpointController.routes,
+      // Served on the cell's internal address: the seal is what authorizes it, and no edge proxies it from outside.
+      CellHandoffController.routes,
       PushedAuthorizationController.routes,
       TokenEndpointController.routes,
       IntrospectionController.routes,
