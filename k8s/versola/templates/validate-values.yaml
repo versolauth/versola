@@ -5,3 +5,4 @@ templates in reverse alphabetical order, and this file sorts last.
 */}}
 {{- include "versola.checkTopLevelPlacement" . -}}
 {{- include "versola.checkAvailability" . -}}
+{{- include "versola.checkCellExposure" . -}}

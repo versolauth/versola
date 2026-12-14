@@ -408,6 +408,34 @@ is `kubectl get pods -o wide`.
 {{- end -}}
 
 {{/*
+Which route groups may share a host, and what a further cell may publish (versolauth/versola#547).
+
+With cells, the issuer's host leads to edge, which sends each request to the cell it belongs to and carries a
+sign-in from one cell to another over the internal network. A host that lists `oidc` beside `issuer` or `pages`,
+or `endpoints` beside `issuer`, would send the same paths to auth and to edge at once. A release with neither
+central nor edge is a further cell: only edge and central call it, in the cluster, so it publishes nothing of
+auth's OIDC surface -- a request that reached it past edge would be placed at that cell whoever its user is.
+The chart cannot see which cells are registered (that is central's state), so the rule is stated on what it does see.
+*/}}
+{{- define "versola.checkCellExposure" -}}
+{{- if .Values.ingress.enabled -}}
+{{- $furtherCell := and (not .Values.services.edge.enabled) (not .Values.services.central.enabled) -}}
+{{- range $host := .Values.ingress.hosts -}}
+{{- $routes := $host.routes | default list -}}
+{{- if and (has "oidc" $routes) (or (has "issuer" $routes) (has "pages" $routes)) -}}
+{{- fail (printf "ingress.hosts[%s]: `oidc` cannot be listed beside `issuer` or `pages` -- the same paths would lead to auth and to edge. With cells list `issuer` (or `pages` and `endpoints`) in place of `oidc`" $host.host) -}}
+{{- end -}}
+{{- if and (has "issuer" $routes) (has "endpoints" $routes) -}}
+{{- fail (printf "ingress.hosts[%s]: `endpoints` cannot be listed beside `issuer` -- `issuer` already serves those paths through edge" $host.host) -}}
+{{- end -}}
+{{- if and $furtherCell (or (has "oidc" $routes) (has "endpoints" $routes)) -}}
+{{- fail (printf "ingress.hosts[%s]: a release with neither central nor edge is a further cell and publishes neither `oidc` nor `endpoints` -- its auth is reached by edge and central inside the cluster, and the issuer's host belongs to the release that runs edge" $host.host) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 Name of the Secret holding auth's mutual-TLS listener certificate (values.yaml's `pki.authServer`).
 */}}
 {{- define "versola.pki.serverSecret" -}}

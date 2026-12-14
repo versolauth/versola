@@ -779,6 +779,10 @@ ingress:
   #                        of several cells. In place of `oidc`, `pages` and `endpoints`
   #   endpoints-> auth:    /token /par /introspect /revoke /userinfo /.well-known/ --
   #                        `oidc` without the pages, for a client that calls auth itself
+  #                        The chart refuses `oidc` beside `issuer` or `pages`, `endpoints`
+  #                        beside `issuer`, and `oidc` or `endpoints` in a release with
+  #                        neither central nor edge (a further cell is reached by edge and
+  #                        central inside the cluster, never from outside)
   #   login    -> edge:    /login/ /complete /logout/
   #   api      -> edge:    /resources/ /permissions/
   #   native   -> edge:    /native/ -- the endpoints a mobile app calls under FAPI 2.0
