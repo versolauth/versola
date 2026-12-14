@@ -5,7 +5,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
-import versola.user.move.{DepartureRefusal, UserWriteFence}
+import versola.user.move.{DepartureRefusal, Step, UserWriteFence}
 import versola.util.postgres.TableName
 import versola.util.revocation.{
   PostgresRevocationRepository,
@@ -33,10 +33,8 @@ class PostgresAuthRevocationRepository(xa: TransactorZIO)
   ): IO[Throwable | DepartureRefusal, Unit] =
     userId match
       case Some(user) =>
-        UserWriteFence.transactMeasured(
-          xa,
-          "revoke-token",
-        )(user)(PostgresAuthRevocationRepository.upsertForUser(revocation, cause, tenantId, user)).unit
+        UserWriteFence
+          .transactWith(xa, "revoke-token")(user)(PostgresAuthRevocationRepository.upsertStepForUser(revocation, cause, tenantId, user))(_ => ())
       // A revocation that names no user (a client's own token) is no row of a user: nothing can be moving it.
       case None =>
         xa.transactMeasured("revoke-token"):
@@ -140,6 +138,11 @@ object PostgresAuthRevocationRepository:
     UserWriteFence.requireFor(userId)
     upsertStatement(revocation, cause.code, tenantId, Some(userId)).run()
 
+  /** [[upsertForUser]] as a step of the message the fence is sent in (see [[UserWriteFence.transactWith]]), for a caller that knows the revocation
+    * before the transaction starts. Names the user, who is the one the transaction holds the fence of. */
+  def upsertStepForUser(revocation: Revocation, cause: RevocationCause, tenantId: Option[TenantId], userId: UserId): Step[Int] =
+    Step.update(upsertStatement(revocation, cause.code, tenantId, Some(userId)).frag)
+
   /** A revocation as a move document carries it (written by the arrival of the user, which is not behind the fence): the cause is the text the old cell stored, which this build may not have a case for.
     * Widens an entry already there, like [[upsert]]. */
   def upsertCarried(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: UserId)(using DbCon): Int =
@@ -157,14 +160,28 @@ object PostgresAuthRevocationRepository:
       batchUpdate(revocations)(upsertStatement(_, cause.code, tenantId, Some(userId)))
       ()
 
-  /** `user_id` is the user the revocation concerns, so that a move of the user can carry it (`V0038`); a row that is not widened
-    * keeps what it had, and one written without a user keeps the user it was given before. */
-  private def upsertStatement(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: Option[UserId]): Update =
-    val tenant: Option[String] = tenantId.map(identity[String])
-    val user: Option[UUID] = userId.map(identity[UUID])
+  /** [[upsertCarried]] for the revocations of a move document, in as few statements as it takes: several rows to a statement. The keys are
+    * distinct (the document is refused otherwise), as one statement may not touch a row twice. */
+  def upsertCarriedAll(revocations: List[Carried], userId: UserId)(using DbCon): Unit =
+    val user: Option[UUID] = Some(userId)
+    revocations.grouped(UpsertRows).foreach: group =>
+      val rows = group.map: carried =>
+        val tenant: Option[String] = carried.tenantId.map(identity[String])
+        sql"(${carried.revocation.key.encoded}, NOW(), ${carried.revocation.expiresAt}, ${carried.revocation.issuedBefore}, ${carried.cause}, $tenant, $user)"
+      sql"$UpsertInsert VALUES ${rows.reduce((left, right) => sql"$left, $right")} $UpsertOnConflict".update.run()
+    ()
+
+  /** A revocation of a move document, with the cause text its old cell stored and the tenant that limits the feed an edge pulls. */
+  final case class Carried(revocation: Revocation, cause: String, tenantId: Option[TenantId])
+
+  /** The most rows of one statement of [[upsertCarriedAll]]: 7 values each, far below the limit of a statement's parameters. */
+  private val UpsertRows = 500
+
+  private val UpsertInsert: Frag =
+    sql"INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)"
+
+  private val UpsertOnConflict: Frag =
     sql"""
-      INSERT INTO auth_revocations (revoked_key, revoked_at, expires_at, issued_before, cause, tenant_id, user_id)
-      VALUES (${revocation.key.encoded}, NOW(), ${revocation.expiresAt}, ${revocation.issuedBefore}, $cause, $tenant, $user)
       ON CONFLICT (revoked_key) DO UPDATE
       SET revoked_at    = EXCLUDED.revoked_at,
           expires_at    = GREATEST(auth_revocations.expires_at, EXCLUDED.expires_at),
@@ -177,4 +194,15 @@ object PostgresAuthRevocationRepository:
       WHERE auth_revocations.expires_at < EXCLUDED.expires_at
          OR (auth_revocations.issued_before IS NOT NULL
              AND (EXCLUDED.issued_before IS NULL OR auth_revocations.issued_before < EXCLUDED.issued_before))
+    """
+
+  /** `user_id` is the user the revocation concerns, so that a move of the user can carry it (`V0038`); a row that is not widened
+    * keeps what it had, and one written without a user keeps the user it was given before. */
+  private def upsertStatement(revocation: Revocation, cause: String, tenantId: Option[TenantId], userId: Option[UserId]): Update =
+    val tenant: Option[String] = tenantId.map(identity[String])
+    val user: Option[UUID] = userId.map(identity[UUID])
+    sql"""
+      $UpsertInsert
+      VALUES (${revocation.key.encoded}, NOW(), ${revocation.expiresAt}, ${revocation.issuedBefore}, $cause, $tenant, $user)
+      $UpsertOnConflict
     """.update

@@ -532,6 +532,18 @@ export interface CellStatus extends Cell {
   /** The key the cell signs the sign-ins it hands to another cell with, as central says it: its id, since when, and when a replacement
    *  that is already published takes over. Never the key. Absent for a cell with no key. */
   handoffKey?: CellHandoffKey | null;
+  /** The users whose last move out of the cell failed for a reason that trying again does not change: how many, and the first few with the closed
+   *  code of the move. A drain or a rebalance does not empty the cell while there are any. Absent from an older central. */
+  moveBlockers?: CellMoveBlockers;
+  /** How many users left the cell per minute over the last few minutes, from central's record of departures (the same on every instance). Present
+   *  for a cell that is draining or has a move leaving it; absent when nobody left lately, which is an unknown rate, and no time left is estimated from it. */
+  movedPerMinute?: number;
+}
+
+/** `moveBlockers` of a cell: `users` of them, and the first few. */
+export interface CellMoveBlockers {
+  users: number;
+  first: Array<{ userId: string; error: UserMoveError }>;
 }
 
 /** The facts about a cell's handoff key (`handoffKey` of `GET /configuration/topology`). */
@@ -569,10 +581,10 @@ export interface CellRetirement {
   updatedAt: string;
 }
 
-/** A deleted cell: values that name it are answered by its heir. */
+/** A deleted cell: values that name it are answered by its heir, when it has one (a cell deleted with none is listed all the same, so that its id is not used again). */
 export interface RetiredCell {
   cellId: string;
-  heir: string;
+  heir?: string;
   retiredAt: string;
 }
 
@@ -580,11 +592,13 @@ export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'ab
 export type UserMoveReason = 'admin' | 'drain' | 'rebalance';
 export type UserMoveError = 'depart_failed' | 'depart_busy' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
   | 'user_gone' | 'flip_failed' | 'complete_failed' | 'cell_unavailable' | 'source_changed' | 'departure_exists' | 'arrive_rejected' | 'arrive_too_large' | 'export_too_large'
-  | 'invalid_document' | 'keep_failed' | 'claim_released';
+  | 'invalid_document' | 'keep_failed' | 'claim_released' | 'arrive_blocked' | 'envelope_busy' | 'cell_timeout';
 
 /** One move of a user between cells; there is one per user, the latest. */
 export interface UserMove {
   userId: string;
+  /** Names this move; what `POST /users/moves/resolve` is told, so that a move that was replaced meanwhile is not touched. */
+  moveId: string;
   from: string;
   to: string;
   phase: UserMovePhase;

@@ -54,7 +54,8 @@ case class CentralConfig(
       * say where to enrol. */
     publicUrls: Option[CentralConfig.PublicUrlsConfig] = None,
     /** How the moves of users between cells are driven (`user-moves { parallel, batch-size, poll-interval, max-attempts, retry-after,
-      * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch, cell-status-ttl }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
+      * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch, cell-status-ttl, call-timeout,
+      * transfer-timeout }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
     userMoves: UserMoveSettings = UserMoveSettings(),
     /** How the handoff keys of the cells are rotated (`handoff-keys { rotate-every, publish-for, keep-for, check-every }`); absent, or any key
       * absent, is the default of [[HandoffKeySettings]]. A value outside its limits is refused at start ([[CentralConfig.validated]]). */
@@ -84,6 +85,7 @@ object CentralConfig:
           .collectFirst { case Left(reason) => reason }
         val problem = invalid
           .orElse(HandoffKeySettings.problem(config.handoffKeys))
+          .orElse(UserMoveSettings.problem(config.userMoves))
           .orElse(Option.when(kids.distinct.size != kids.size)("auth.public-keys names a kid twice"))
           .orElse(Option.when(prints.distinct.size != prints.size)("auth.public-keys names a key twice"))
         ZIO.foreachDiscard(problem)(reason => ZIO.fail(IllegalArgumentException(reason))).as(config)
@@ -331,10 +333,16 @@ object CentralConfig:
         cookiePath: Option[String] = None,
     )
 
+  /** @param deadRetention how long an event that was given up (`user_outbox_dead`) is kept; past it the row is deleted (`dead-retention`; the row keeps no
+    *   identifier of a user, only the event type, the user id, the error and the time)
+    * @param deadCleanupEvery how often the dead events past the retention are deleted (`dead-cleanup-every`)
+    */
   case class UserOutboxConfig(
       pollInterval: Duration,
       batchSize: Int,
       lease: Duration,
       maxBackoff: Duration,
       maxAttempts: Int,
+      deadRetention: Duration = Duration.fromSeconds(30 * 24 * 3600L),
+      deadCleanupEvery: Duration = Duration.fromSeconds(3600L),
   )

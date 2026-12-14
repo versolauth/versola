@@ -2,7 +2,8 @@ package versola.central.users
 
 import versola.central.CentralConfig
 import versola.central.CentralConfig.UserOutboxConfig
-import zio.{Duration, Fiber, Ref, Schedule, Scope, Semaphore, Task, UIO, URIO, ZIO, ZLayer}
+import zio.metrics.Metric
+import zio.{Cause, Clock, Duration, Fiber, Ref, Schedule, Scope, Semaphore, Task, UIO, URIO, ZIO, ZLayer}
 
 /** Background service that polls `user_outbox`, dispatches events via [[AuthClient]],
   * deletes successful rows, and reschedules failures with exponential back-off.
@@ -17,6 +18,23 @@ trait UserOutboxProcessor:
   def flush(): Task[Unit]
 
 object UserOutboxProcessor:
+  /** `central_user_outbox_dead`: how many events were given up and are kept. Not zero is an event of a user `auth` never got. */
+  private val deadEvents = Metric.gauge("central_user_outbox_dead")
+
+  /** The most dead events one delete removes, so that no statement is long. */
+  private[users] val PruneBatch = 1000
+
+  /** The error of a failed delivery as it is stored with a dead event and written in the log: what failed, never what it said. The status of an
+    * answer of `auth` (`Auth call failed: 500`), else the kind of the failure: a message may carry a body, a decoded value or an address, and any of
+    * them may name a user. */
+  private[users] def errorOf(cause: Cause[Throwable]): String =
+    val failure = cause.squash
+    AuthStatus.findFirstMatchIn(Option(failure.getMessage).getOrElse("")).fold(failure.getClass.getSimpleName)(found =>
+      s"Auth call failed: ${found.group(1)}",
+    )
+
+  private val AuthStatus = """^Auth call failed: (\d{3})""".r
+
   val live: ZLayer[CentralConfig & UserRepository & AuthClient & Scope, Nothing, UserOutboxProcessor] =
     ZLayer:
       ZIO.acquireRelease(
@@ -46,13 +64,28 @@ object UserOutboxProcessor:
     private val flushRetrySchedule = Schedule.exponential(Duration.fromMillis(100)) && Schedule.recurs(3)
 
     override def start(): URIO[Scope, Unit] =
-      (ZIO.logInfo("Starting OutboxProcessor...")
-        .delay(Duration.fromSeconds(20)) *>
-        runOnce
-          .repeat(Schedule.spaced(config.pollInterval))
-          .unit)
+      // one fiber for both loops: stopping it stops both
+      ZIO.collectAllParDiscard(
+        List(
+          ZIO.logInfo("Starting OutboxProcessor...")
+            .delay(Duration.fromSeconds(20)) *>
+            runOnce
+              .repeat(Schedule.spaced(config.pollInterval))
+              .unit,
+          pruneDead.repeat(Schedule.spaced(config.deadCleanupEvery)).unit,
+        ),
+      )
         .forkScoped
         .flatMap(f => fiberRef.set(Some(f)))
+
+    /** Deletes the dead events past the retention, in batches until one is not full, and reports how many are left. A failure is logged and the next
+      * pass tries again. */
+    private[users] def pruneDead: UIO[Unit] =
+      def batches: Task[Unit] =
+        Clock.instant.flatMap(now => repo.pruneDeadEvents(now.minus(config.deadRetention), PruneBatch)).flatMap: deleted =>
+          if deleted >= PruneBatch then batches else ZIO.unit
+      (batches *> repo.countDeadEvents.flatMap(count => deadEvents.set(count.toDouble))).catchAllCause: cause =>
+        ZIO.logWarningCause("the dead events of the user outbox could not be pruned", cause)
 
     override def stop(): UIO[Unit] =
       for
@@ -99,15 +132,17 @@ object UserOutboxProcessor:
               val nextAttempt = record.attempts + 1
               val recover =
                 if nextAttempt >= config.maxAttempts then
-                  val errorMsg = cause.squash.getMessage
-                  ZIO.logErrorCause(
-                    s"Outbox ${record.id} exceeded max attempts (${config.maxAttempts}). Moving to dead letter. Event: ${record.event}",
-                    cause,
+                  val errorMsg = errorOf(cause)
+                  // the event type, its id and the user's id: the identifiers an event carries (email, phone, login) are personal data and are not logged
+                  ZIO.logError(
+                    s"Outbox ${record.id} (${record.event.eventType}, user ${record.userId}) exceeded max attempts (${config.maxAttempts}): $errorMsg. Moving to dead letter.",
                   ) *>
                     repo.moveToDeadLetter(record.id, errorMsg).catchAllCause(c => ZIO.logErrorCause("moveToDeadLetter failed", c))
                 else
                   val delay = backoff(nextAttempt)
-                  ZIO.logWarningCause(s"Outbox ${record.id} dispatch failed (attempt $nextAttempt). Event: ${record.event}", cause) *>
+                  ZIO.logWarning(
+                    s"Outbox ${record.id} (${record.event.eventType}, user ${record.userId}) dispatch failed (attempt $nextAttempt): ${errorOf(cause)}",
+                  ) *>
                     repo.rescheduleEvent(record.id, delay).catchAllCause(c => ZIO.logErrorCause("reschedule failed", c))
               recover.as(false)
           ,

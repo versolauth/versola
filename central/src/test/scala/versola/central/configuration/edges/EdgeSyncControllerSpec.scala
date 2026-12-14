@@ -55,6 +55,7 @@ import versola.central.configuration.topology.{
   CellState,
   CellSyncRecord,
   CellsSyncResponse,
+  CellsSyncVersion,
   PartitionId,
   PartitionRecord,
   RegionId,
@@ -339,6 +340,11 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
       } *>
       services.jwks.getRaw.succeedsWith(jwks) *>
       services.metadata.getMetadata.succeedsWith(None)
+
+  /** What the calling edge is told in the tests of the cells' version, and the tag of it. */
+  private def cellsTopology = topology(edgeRegions = Map(edgeId -> RegionId("almaty")))
+  private def cellsEtag =
+    CellsSyncVersion.etag(CellsSyncVersion.of(CellsSyncResponse.of(cellsTopology, region = cellsTopology.edgeRegions.get(edgeId)).toJson))
 
   private def testCase(
       description: String,
@@ -827,7 +833,7 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
         description = "cells: every cell with the partition of its region, and the region the calling edge is in",
         request = Request.get(sync("cells")),
         expectedStatus = Status.Ok,
-        setup = _.topology.get.succeedsWith(topology(edgeRegions = Map(edgeId -> RegionId("almaty"), EdgeId("edge-b") -> RegionId("astana")))),
+        setup = _.topology.snapshot.succeedsWith(topology(edgeRegions = Map(edgeId -> RegionId("almaty"), EdgeId("edge-b") -> RegionId("astana")))),
         verify = (response, _) =>
           for body <- decodeBody[CellsSyncResponse](response)
           yield assertTrue(
@@ -860,10 +866,10 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
         description = "cells: the cells that were deleted are told with the cell that answers for each, and nothing else of them",
         request = Request.get(sync("cells")),
         expectedStatus = Status.Ok,
-        setup = _.topology.get.succeedsWith(
+        setup = _.topology.snapshot.succeedsWith(
           topology(
             edgeRegions = Map.empty,
-            retired = Vector(RetiredCell(CellId("kz-0"), CellId("kz-1"), Instant.parse("2026-11-29T10:00:00Z"))),
+            retired = Vector(RetiredCell(CellId("kz-0"), Some(CellId("kz-1")), Instant.parse("2026-11-29T10:00:00Z"))),
           ),
         ),
         verify = (response, _) =>
@@ -876,11 +882,55 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
             !text.contains("retiredAt"),
           ),
       ),
+      // One snapshot, one version: the answer carries an ETag, and a caller that is up to date is answered 304 with no body (the edge's sync client sends it).
+      testCase(
+        description = "cells: the answer carries an ETag, a digest of what this edge is told, and the topology is read as one snapshot",
+        request = Request.get(sync("cells")),
+        expectedStatus = Status.Ok,
+        setup = _.topology.snapshot.succeedsWith(cellsTopology),
+        verify = (response, services) =>
+          assertTrue(
+            response.rawHeader("ETag").contains(cellsEtag),
+            services.topology.snapshot.calls.size == 1,
+            // the five reads of two instants are not what a sync answer is made of
+            services.topology.get.calls.isEmpty,
+          ),
+      ),
+      testCase(
+        description = "cells: a caller that sends the current ETag as If-None-Match is answered 304 with no body, and the ETag",
+        request = Request.get(sync("cells")).addHeader(Header.Custom("If-None-Match", cellsEtag)),
+        expectedStatus = Status.NotModified,
+        setup = _.topology.snapshot.succeedsWith(cellsTopology),
+        verify = (response, _) => response.body.asString.map(body => assertTrue(body.isEmpty, response.rawHeader("ETag").contains(cellsEtag))),
+      ),
+      testCase(
+        description = "cells: a weak tag, and one of several tags, are compared as the RFC says for If-None-Match",
+        request = Request.get(sync("cells")).addHeader(Header.Custom("If-None-Match", s"\"other\", W/$cellsEtag")),
+        expectedStatus = Status.NotModified,
+        setup = _.topology.snapshot.succeedsWith(cellsTopology),
+      ),
+      testCase(
+        description = "cells: a stale ETag is answered in full, with the new one",
+        request = Request.get(sync("cells")).addHeader(Header.Custom("If-None-Match", "\"stale\"")),
+        expectedStatus = Status.Ok,
+        setup = _.topology.snapshot.succeedsWith(cellsTopology),
+        verify = (response, _) =>
+          for body <- decodeBody[CellsSyncResponse](response)
+          yield assertTrue(body.cells.size == 2, response.rawHeader("ETag").contains(cellsEtag)),
+      ),
+      testCase(
+        description =
+          "cells: the version is the edge's own: the region it is in is part of what it is told, so another edge is not answered 304 for it",
+        request = Request.get(sync("cells")).addHeader(Header.Custom("If-None-Match", cellsEtag)),
+        expectedStatus = Status.Ok,
+        // the same cells, and the calling edge is in another region
+        setup = _.topology.snapshot.succeedsWith(topology(edgeRegions = Map(edgeId -> RegionId("astana")))),
+      ),
       testCase(
         description = "cells: an edge in no region is served the cells and no region",
         request = Request.get(sync("cells")),
         expectedStatus = Status.Ok,
-        setup = _.topology.get.succeedsWith(topology(edgeRegions = Map.empty)),
+        setup = _.topology.snapshot.succeedsWith(topology(edgeRegions = Map.empty)),
         verify = (response, _) =>
           for body <- decodeBody[CellsSyncResponse](response)
           yield assertTrue(body.region.isEmpty, body.cells.map(_.id) == Vector(CellId("kz-1"), CellId("kz-2"))),
@@ -892,7 +942,7 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
         edge = edgeRecord.copy(groupId = EdgeGroupId("partner-acme"), groupKind = EdgeGroupKind.Partner),
         certificate = Some(otherGroupCertificate.certificate),
         expectedStatus = Status.Unauthorized,
-        verify = (_, services) => ZIO.succeed(assertTrue(services.topology.get.calls.isEmpty)),
+        verify = (_, services) => ZIO.succeed(assertTrue(services.topology.snapshot.calls.isEmpty)),
       ),
       testCase(
         description = "an edge of a partner group is refused the configuration, certificate and token notwithstanding",

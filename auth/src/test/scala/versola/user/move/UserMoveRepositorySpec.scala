@@ -133,10 +133,55 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- env.fixtures.sessionTombstone(tokenId(11), "sid-11", "kz-2", now.minusSeconds(1))
           _ <- env.fixtures.sessionTombstone(tokenId(12), "sid-12", "kz-2", now)
           _ <- env.fixtures.sessionTombstone(tokenId(13), "sid-13", "kz-2", now.plusSeconds(1))
-          removed <- env.departures.removeExpiredTombstones
+          removed <- env.departures.removeExpiredTombstones(movedBefore = Instant.EPOCH)
           left <- env.fixtures.tombstones
           sessionsLeft <- env.fixtures.sessionTombstones
         yield assertTrue(removed == 4, left.map(_._1) == List(tokenId(3)), sessionsLeft.map(_._1) == List(tokenId(13)))
+      },
+      test(
+        "the cleanup removes a moved departure older than the cut-off once its event is recorded, and keeps one that owes it, a young one and a leaving one",
+      ) {
+        val user = UserId(userOne)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(documentOne)
+          _ <- env.departures.begin(user, "kz-2", moveOne, now)
+          leaving <- env.departures.find(user)
+          whileLeaving <- env.departures.removeExpiredTombstones(movedBefore = now.plusSeconds(100000))
+          stillLeaving <- env.departures.find(user)
+          _ <- completeNow(env, user, moveOne, digestOf(liveOne))
+          // the event of the completion is owed: the row is kept for it
+          whileOwed <- env.departures.removeExpiredTombstones(movedBefore = now.plusSeconds(100000))
+          stillOwed <- env.departures.find(user)
+          _ <- env.moves.movedOutRecorded(user, moveOne)
+          // recorded, but not older than the cut-off
+          young <- env.departures.removeExpiredTombstones(movedBefore = now)
+          stillYoung <- env.departures.find(user)
+          old <- env.departures.removeExpiredTombstones(movedBefore = now.plusSeconds(1))
+          gone <- env.departures.find(user)
+        yield assertTrue(
+          leaving.exists(_.state == DepartureState.Leaving),
+          whileLeaving == 0,
+          stillLeaving.isDefined,
+          whileOwed == 0,
+          stillOwed.exists(_.state == DepartureState.Moved),
+          young == 0,
+          stillYoung.isDefined,
+          old == 1,
+          gone.isEmpty,
+        )
+      },
+      test("the cleanup removes more expired tombstones than one statement deletes, in bounded rounds, and no live one") {
+        def id(n: Int) = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array())
+        val expired = 5100
+        for
+          _ <- TestClock.setTime(now)
+          _ <- ZIO.foreachDiscard(0 until expired)(n => env.fixtures.tombstone(id(n), "kz-2", "app", now.minusSeconds(1)))
+          _ <- ZIO.foreachDiscard(0 until 3)(n => env.fixtures.tombstone(id(expired + n), "kz-2", "app", now.plusSeconds(60)))
+          removed <- env.departures.removeExpiredTombstones(movedBefore = Instant.EPOCH)
+          left <- env.fixtures.tombstones
+          again <- env.departures.removeExpiredTombstones(movedBefore = Instant.EPOCH)
+        yield assertTrue(removed == expired, left.size == 3, again == 0)
       },
       test("a moved user's session is found while it can be used, and is not found past its expiry or for another session") {
         for
@@ -284,6 +329,36 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           imported == exported,
           imported.passwords.map(_.id) == exported.passwords.map(_.id),
           arrival == Some((moveOne, "kz-1", "pending")),
+        )
+      },
+      test("a user with five thousand refresh tokens, in a thousand families, is written whole: every row as it was, in the one step") {
+        val template = liveOne.refreshTokens.find(_.rotatedAt.isEmpty).get
+        def bigToken(n: Int) =
+          template.copy(
+            id = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array()),
+            familyId = s"family-big-${n / 5}",
+            sessionId = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n + 1000000).array()),
+            publicSessionId = s"kz-1.session-big-$n",
+            rotatedAt = Option.when(n % 5 != 0)(now.minusSeconds(30)),
+            idempotencyKey = Option.when(n % 5 != 0)(Chunk.fromArray(java.nio.ByteBuffer.allocate(16).putInt(n).array())),
+            expiresAt = tokenExpiry,
+          )
+        val big = liveOne.copy(refreshTokens = (0 until 5000).toList.map(bigToken))
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(big, "kz-1", now)
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+          rows <- env.fixtures.rowsOf(userOne)
+          again <- env.moves.write(big, "kz-1", now)
+          afterwards <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          written == Written.Inserted,
+          imported.refreshTokens.size == 5000,
+          sorted(imported) == sorted(big),
+          // the same move again replaces the rows with the same rows
+          again == Written.Replaced,
+          sorted(afterwards) == sorted(big),
+          rows >= 5000,
         )
       },
       test("the same move again while pending replaces the user's rows with the document's, in one step") {
@@ -634,6 +709,53 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           here <- env.fixtures.arrival(present)
         yield assertTrue(removed == 1, gone.isEmpty, young.isDefined, here.isDefined)
       },
+      test("the cleanup keeps an arrival whose event is still owed, however old and whatever its state, and removes it once the event is recorded") {
+        val user = UserId(userOne)
+        for
+          _ <- TestClock.setTime(now)
+          // the arrival of the move owes user.moved_in until it is recorded
+          written <- env.moves.write(liveOne, "kz-1", now)
+          owedIn <- env.moves.arrivalOwed(user, moveOne)
+          kept <- env.moves.keep(user, moveOne, now)
+          whileMovedIn <- env.moves.removeStaleArrivals(now.plusSeconds(100000))
+          keptStill <- env.fixtures.arrival(user)
+          _ <- env.moves.arrivalRecorded(user, moveOne)
+          // the discard of a pending move owes user.arrival_discarded
+          _ <- env.moves.discard(userId = UserId(userTwo), moveId = moveOne, from = "kz-1", at = now)
+          afterRecorded <- env.moves.removeStaleArrivals(now.plusSeconds(100000))
+          goneAfterRecorded <- env.fixtures.arrival(user)
+        yield assertTrue(
+          written == Written.Inserted,
+          owedIn.exists(owed => owed.event == UserMoveRepository.ArrivalEvent.MovedIn && owed.at == now),
+          kept,
+          whileMovedIn == 0,
+          keptStill.isDefined,
+          afterRecorded >= 1,
+          goneAfterRecorded.isEmpty,
+        )
+      },
+      test("the cleanup keeps a discarded arrival whose event is owed, and removes it when it is recorded") {
+        val user = UserId(userOne)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(liveOne, "kz-1", now)
+          _ <- env.moves.arrivalRecorded(user, moveOne)
+          discarded <- env.moves.discard(userId = user, moveId = moveOne, from = "kz-1", at = now)
+          owed <- env.moves.arrivalOwed(user, moveOne)
+          whileOwed <- env.moves.removeStaleArrivals(now.plusSeconds(100000))
+          there <- env.fixtures.arrival(user)
+          _ <- env.moves.arrivalRecorded(user, moveOne)
+          afterRecorded <- env.moves.removeStaleArrivals(now.plusSeconds(100000))
+          gone <- env.fixtures.arrival(user)
+        yield assertTrue(
+          discarded.isDefined,
+          owed.exists(_.event == UserMoveRepository.ArrivalEvent.Discarded),
+          whileOwed == 0,
+          there.isDefined,
+          afterRecorded == 1,
+          gone.isEmpty,
+        )
+      },
       test(
         "the cleanup removes a kept arrival older than the cut-off whether or not its user is here: nothing is left to guard past an envelope's life",
       ) {
@@ -753,6 +875,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       },
       test("the oldest families of refresh tokens are left out when the document is over the cap, and only what travels is tombstoned") {
         val capped = MoveShape.shape(liveOf(documentTwoFamilies), knowsAll, cap).get
+        val agentsGone = liveOf(documentTwoFamilies).userAgents.size // the devices are given up before any token
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentTwoFamilies)
@@ -767,7 +890,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             tokens = 1,
             sessions = 2,
             changed = false,
-            leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2),
+            leftOut = Map(MoveShape.LeftOut.UserAgentOverCap -> agentsGone, MoveShape.LeftOut.TokenOverCap -> 2),
           ),
           rows == 0,
           tombstones.map(_._1) == List(tokenId(5)),
@@ -1188,7 +1311,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           sessions <- env.fixtures.sessionTombstones
           users <- env.fixtures.departedUsers
           _ <- TestClock.setTime(now.plusSeconds(11))
-          removed <- env.departures.removeExpiredTombstones
+          removed <- env.departures.removeExpiredTombstones(movedBefore = Instant.EPOCH)
           left <- env.fixtures.departedUsers
         yield assertTrue(stored.map(_._1) == List(tokenId(2)), sessions.isEmpty, users.map(_._1) == List(heirUserOne), removed == 2, left.isEmpty)
       },
@@ -1405,7 +1528,11 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             tokens = 0,
             sessions = 1,
             changed = false,
-            leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 2, MoveShape.LeftOut.SessionOverCap -> 1),
+            leftOut = Map(
+              MoveShape.LeftOut.UserAgentOverCap -> liveOne.userAgents.size,
+              MoveShape.LeftOut.TokenOverCap -> 2,
+              MoveShape.LeftOut.SessionOverCap -> 1,
+            ),
           ),
           tombstones.map(_._1) == List(sessionOne.id),
         )
@@ -1547,15 +1674,18 @@ object UserMoveRepositorySpec:
         token(5, "family-c", userOne, tokenExpiry, rotated = false, cnf = None).copy(issuedAt = now.minusSeconds(10)),
     )
 
-  /** A cap the live rows of [[documentTwoFamilies]] are over and the newest family alone fits under. */
+  /** A cap the live rows of [[documentTwoFamilies]] are over and the newest family alone fits under, with no remembered device (those go first). */
   def cap: Int =
     UserMoveDocument.encode(
-      liveOf(documentTwoFamilies).copy(refreshTokens = liveOf(documentTwoFamilies).refreshTokens.filter(_.familyId == "family-c")),
+      liveOf(documentTwoFamilies).copy(
+        userAgents = Nil,
+        refreshTokens = liveOf(documentTwoFamilies).refreshTokens.filter(_.familyId == "family-c"),
+      ),
     ).length
 
   /** A cap the live rows of [[documentOne]] are over, with no refresh token, and the session of the later expiry alone fits under. */
   def capSessions: Int =
-    UserMoveDocument.encode(liveOne.copy(refreshTokens = Nil, sessions = List(sessionOne))).length
+    UserMoveDocument.encode(liveOne.copy(userAgents = Nil, refreshTokens = Nil, sessions = List(sessionOne))).length
 
   def digestOf(document: UserMoveDocument): String = UserMoveDocument.digest(document)
   def liveOne: UserMoveDocument = liveOf(documentOne)

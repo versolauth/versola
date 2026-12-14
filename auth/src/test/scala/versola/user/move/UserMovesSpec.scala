@@ -44,7 +44,7 @@ object UserMovesSpec extends UnitSpecBase:
       override def refreshAfterMiss = ZIO.unit
 
   /** One cell, with the collaborators of the service as stubs and an audit log of its own. */
-  private class Cell(id: Option[RoutingKey.CellId], known: Map[String, RsaKeyPair] = keys):
+  private class Cell(id: Option[RoutingKey.CellId], known: Map[String, RsaKeyPair] = keys, log: Option[AuditEvents] = None):
     val users = stub[UserRepository]
     val departures = stub[UserDepartureRepository]
     val moves = stub[UserMoveRepository]
@@ -57,7 +57,15 @@ object UserMovesSpec extends UnitSpecBase:
       ZIO.service[SecurityService].map: security =>
         val pair = id.flatMap(cell => keys.get(cell)).getOrElse(TestEnvConfig.authKeyPair)
         val config = TestEnvConfig.withKeyPairOf(TestEnvConfig.coreConfig, pair).copy(cellId = id)
-        UserMoves.make(config, users, departures, moves, CellEnvelope.Impl(config, security, registry(known)), DyingOnce(audit, dying), configuration)
+        UserMoves.make(
+          config,
+          users,
+          departures,
+          moves,
+          CellEnvelope.Impl(config, security, registry(known)),
+          log.getOrElse(DyingOnce(audit, dying)),
+          configuration,
+        )
 
   /** An audit log whose next record, once `armed`, is cut short: the process stops after the change was committed and before the event is queued. */
   private class DyingOnce(delegate: AuditEvents, armed: AtomicBoolean) extends AuditEvents:
@@ -66,6 +74,25 @@ object UserMovesSpec extends UnitSpecBase:
     override def recordBestEffort(draft: AuditDraft): UIO[Unit] =
       ZIO.suspendSucceed(if armed.getAndSet(false) then ZIO.die(RuntimeException("the process stopped")) else delegate.recordBestEffort(draft))
 
+  /** An audit log whose queue drops everything (a full queue under `drop`, as the log keeps no promise for it) and whose durable store keeps an
+    * event under its id once, and refuses while `failing` is set (the cell's database is not answering). */
+  private class DroppingQueue(failing: AtomicBoolean = AtomicBoolean(false)) extends AuditEvents:
+    private val stored = scala.collection.concurrent.TrieMap.empty[java.util.UUID, (AuditDraft, Instant)]
+    private val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+
+    override def record(draft: AuditDraft): IO[AuditUnavailable.type, Unit] = ZIO.unit
+
+    override def recordBestEffort(draft: AuditDraft): UIO[Unit] = ZIO.unit
+
+    override def recordDurably(draft: AuditDraft, id: java.util.UUID, at: Instant): Task[Unit] =
+      ZIO.suspendSucceed:
+        attempts.incrementAndGet()
+        if failing.get then ZIO.fail(RuntimeException("the audit log's table is not answering"))
+        else ZIO.succeed(stored.putIfAbsent(id, (draft, at))).unit
+
+    def events: Map[java.util.UUID, (AuditDraft, Instant)] = stored.toMap
+    def tries: Int = attempts.get
+
   /** The completion of the departure owes `owed` until it is recorded, as the repository keeps it. */
   private def owingMovedOut(cell: Cell, owed: MovedOut): UIO[Unit] =
     Ref.make(Option(owed)).flatMap: state =>
@@ -73,7 +100,7 @@ object UserMovesSpec extends UnitSpecBase:
 
   /** The arrival owes the event until it is recorded. */
   private def owingArrival(cell: Cell, event: ArrivalEvent = ArrivalEvent.MovedIn, from: String = "kz-1"): UIO[Unit] =
-    Ref.make(Option(OwedArrival(event, from))).flatMap: state =>
+    Ref.make(Option(OwedArrival(event = event, from = from, at = now))).flatMap: state =>
       cell.moves.arrivalOwed.returnsZIO(_ => state.get) *> cell.moves.arrivalRecorded.returnsZIO(_ => state.set(None))
 
   private def departure(to: String, state: DepartureState) =
@@ -262,7 +289,9 @@ object UserMovesSpec extends UnitSpecBase:
           kept.min.isAfter(droppedLatest.get),
           kept.contains(tokenAt(2999).issuedAt),
           !kept.contains(tokenAt(0).issuedAt),
-          written.copy(refreshTokens = Nil) == many.copy(refreshTokens = Nil),
+          // the remembered devices go before any token does
+          written.userAgents.isEmpty,
+          written.copy(refreshTokens = Nil, userAgents = Nil) == many.copy(refreshTokens = Nil, userAgents = Nil),
           result.digest == UserMoveDocument.digest(written),
           result.digest != UserMoveDocument.digest(many),
         )
@@ -327,7 +356,7 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- cell.moves.read.succeedsWith(Some(documentOne))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty))
-          _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = false, leftOut = Map.empty))
+          _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = false, leftOut = Map.empty, at = now))
           service <- cell.service
           result <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
           drafts <- cell.audit.recorded
@@ -351,7 +380,7 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- cell.moves.read.succeedsWith(Some(documentOne))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty))
-          _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = true, leftOut = Map.empty))
+          _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = true, leftOut = Map.empty, at = now))
           result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
           drafts <- cell.audit.recorded
           after <- counted
@@ -385,7 +414,7 @@ object UserMovesSpec extends UnitSpecBase:
           )
           _ <- owingMovedOut(
             cell,
-            MovedOut(cell = "kz-2", changed = false, leftOut = Map("token_over_cap" -> 3, "consent_unknown_client" -> 1)),
+            MovedOut(cell = "kz-2", changed = false, leftOut = Map("token_over_cap" -> 3, "consent_unknown_client" -> 1), at = now),
           )
           result <- cell.service.flatMap(_.complete(userId, moveOne, "digest", Instant.EPOCH)).either
           drafts <- cell.audit.recorded
@@ -419,8 +448,10 @@ object UserMovesSpec extends UnitSpecBase:
       },
       test("a completion repeated after the event was lost between the commit and the record records it, once, as the first completion wrote it") {
         val cell = Cell(Some(one))
-        def counted = Metric.counter("auth_move_rows_left_out_total").tagged("kind", "token_over_cap").value.map(_.count)
-        val owed = MovedOut(cell = "kz-2", changed = true, leftOut = Map("token_over_cap" -> 3))
+        // Another kind than the cases above count, and `changed = false`: the counters are the process's, and the cases of this suite run at
+        // the same time, so each reads a counter that no other writes.
+        def counted = Metric.counter("auth_move_rows_left_out_total").tagged("kind", "token_scope").value.map(_.count)
+        val owed = MovedOut(cell = "kz-2", changed = false, leftOut = Map("token_scope" -> 3), at = now)
         for
           before <- counted
           _ <- cell.moves.read.succeedsWith(Some(documentOne))
@@ -430,7 +461,7 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- cell.moves.complete.returnsZIO(_ =>
             calls.getAndUpdate(_ + 1).map(n =>
               if n == 0 then
-                Completed.Moved(toCell = "kz-2", tokens = 1, sessions = 0, changed = true, leftOut = Map(MoveShape.LeftOut.TokenOverCap -> 3))
+                Completed.Moved(toCell = "kz-2", tokens = 1, sessions = 0, changed = false, leftOut = Map(MoveShape.LeftOut.TokenScope -> 3))
               else Completed.AlreadyMoved("kz-2"),
             ),
           )
@@ -451,11 +482,44 @@ object UserMovesSpec extends UnitSpecBase:
           audited(
             drafts,
             AuthAuditKinds.UserMovedOut,
-            AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = true, leftOut = Map("token_over_cap" -> 3)),
+            AuthAuditDetails.UserMovedOut(cell = "kz-2", changedAfterExport = false, leftOut = Map("token_scope" -> 3)),
           ),
           cell.moves.movedOutRecorded.calls.size == 1,
           // the count of the rows left out is made with the event, once
           after - before == 3.0,
+        )
+      },
+      test(
+        "the event of a completion is stored in the log before the flag is cleared, under an id of the move and the kind, even when the queue drops every event",
+      ) {
+        val failing = AtomicBoolean(true)
+        val log = DroppingQueue(failing)
+        val cell = Cell(Some(one), log = Some(log))
+        val owed = MovedOut(cell = "kz-2", changed = false, leftOut = Map.empty, at = now)
+        for
+          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- knowing(cell)
+          _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 1, sessions = 0, changed = false, leftOut = Map.empty))
+          _ <- owingMovedOut(cell, owed)
+          service <- cell.service
+          // the log's storage does not answer: the completion fails, nothing is stored and the flag stays set
+          first <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
+          flagAfterFailure = cell.moves.movedOutRecorded.calls.size
+          _ = failing.set(false)
+          // the repeat stores the event, then clears the flag; a further repeat finds no flag and stores nothing more
+          second <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
+          third <- service.complete(userId, moveOne, "digest", Instant.EPOCH).either
+          id = UserMoves.eventId(AuthAuditKinds.UserMovedOut, userId, moveOne)
+        yield assertTrue(
+          first.isLeft,
+          flagAfterFailure == 0,
+          second.isRight,
+          third.isRight,
+          log.events.keySet == Set(id),
+          log.events(id)._1.kind == AuthAuditKinds.UserMovedOut,
+          // the time it is stored under is the time the row owes it at, so that a repeat is the same row
+          log.events(id)._2 == now,
+          cell.moves.movedOutRecorded.calls.size == 1,
         )
       },
       test("is refused for a user who is not leaving, or whose departure is of another move") {
@@ -535,6 +599,32 @@ object UserMovesSpec extends UnitSpecBase:
           repeat.isRight,
           again.isRight,
           audited(drafts, AuthAuditKinds.UserMovedIn, AuthAuditDetails.UserMoved(cell = "kz-1")),
+        )
+      },
+      test("the event of an arrival is stored in the log before the flag is cleared, and a failure of the log leaves the flag set for the repeat") {
+        val failing = AtomicBoolean(true)
+        val log = DroppingQueue(failing)
+        val first = Cell(Some(one))
+        val second = Cell(Some(two), log = Some(log))
+        for
+          calls <- Ref.make(0)
+          _ <- second.moves.write.returnsZIO(_ => calls.getAndUpdate(_ + 1).map(n => if n == 0 then Written.Inserted else Written.Replaced))
+          _ <- owingArrival(second)
+          _ <- knowing(second)
+          result <- exported(first)
+          service <- second.service
+          attempt <- service.arrive(envelope = result.envelope, userId = userId, from = "kz-1", moveId = moveOne).either
+          flagAfterFailure = second.moves.arrivalRecorded.calls.size
+          _ = failing.set(false)
+          repeat <- service.arrive(envelope = result.envelope, userId = userId, from = "kz-1", moveId = moveOne).either
+          id = UserMoves.eventId(AuthAuditKinds.UserMovedIn, userId, moveOne)
+        yield assertTrue(
+          attempt.isLeft,
+          flagAfterFailure == 0,
+          repeat.isRight,
+          log.events.keySet == Set(id),
+          log.events(id)._2 == now,
+          second.moves.arrivalRecorded.calls.size == 1,
         )
       },
       test("a catch-up for the same move replaces the rows and records no second event") {

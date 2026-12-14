@@ -36,7 +36,7 @@ import versola.oauth.session.model.{
 import versola.oauth.userinfo.model.RequestedClaims
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
-import versola.user.move.{DepartureRefusal, UserWriteFence}
+import versola.user.move.{DepartureRefusal, Pipeline, Step, UserWriteFence}
 import versola.util.MAC
 import versola.util.postgres.BasicCodecs
 import versola.util.revocation.{Revocation, RevocationKey}
@@ -99,72 +99,84 @@ class PostgresSessionRepository(xa: TransactorZIO)
       priorSession: Option[PriorSession],
   ): IO[Throwable | DepartureRefusal, Unit] =
     // The prior session's tokens are ended or carried over here too, and they are the rows of the prior session's user, who is another one when a
-    // different user signs in on the device: both fences are taken (sorted by id, see [[UserWriteFence]]). The owner is read first, and a prior
-    // session that is gone has none.
-    val priorOwner: Task[Option[UserId]] = priorSession match
-      case None => ZIO.none
-      case Some(prior) =>
-        xa.connectMeasured("find-prior-session-owner"):
-          sql"SELECT user_id FROM sso_sessions WHERE id = ${prior.id}".query[UserId].run().headOption
-    priorOwner.flatMap: owner =>
-      createFenced(id, session, ttl, idleTtl, priorSession, (session.userId :: owner.toList).distinct)
-
-  private def createFenced(
-      id: MAC.Of[SessionId],
-      session: SessionRecord,
-      ttl: Duration,
-      idleTtl: Option[Duration],
-      priorSession: Option[PriorSession],
-      users: List[UserId],
-  ): IO[Throwable | DepartureRefusal, Unit] =
+    // different user signs in on the device: then both fences are taken (sorted by id, see [[UserWriteFence]]). Which user that is, is read in
+    // the round trip of the fence of the signing-in user, and almost always is that same user; the one case that is not is the transaction
+    // started again with both (the account switch of a device, which is rare).
     Clock.instant.flatMap: now =>
       val idleExpiresAt = idleTtl.map(t => now.plusSeconds(t.toSeconds))
-      val priorId = priorSession.map(_.id)
-      UserWriteFence.transactMeasured(xa, "create-session")(users*):
-        // The new session continues the same browser session as the prior one (step-up,
-        // idle-slide re-issue): carry over the RPs already registered on it so none of them
-        // miss a later logout notification because of the rotation. Only when the same user is
-        // signed in: a different user (an account switch) starts with their own clients, since
-        // the previous user's RPs would otherwise be told about, and logged out by, their logout.
-        val priorClients = priorId.toList.flatMap: prior =>
-          sql"""SELECT clients FROM sso_sessions WHERE id = $prior AND user_id = ${session.userId}"""
-            .query[List[ClientEntry]].run().headOption.getOrElse(Nil)
+      def write(priorClients: List[ClientEntry])(using DbCon): Unit =
         val clients = (session.clients ++ priorClients).distinctBy(_.clientId)
-        sql"""
-          INSERT INTO sso_sessions (id, public_id, clients, user_id, user_agent_id, created_at, amr, expires_at, idle_expires_at)
-          VALUES (
-            $id,
-            ${session.publicId},
-            $clients,
-            ${session.userId},
-            ${session.userAgentId},
-            ${session.createdAt},
-            ${session.amr},
-            ${now.plusSeconds(ttl.toSeconds)},
-            $idleExpiresAt
-          )
-        """.update.run()
-        priorSession.foreach:
-          case PriorSession.Invalidate(prior) =>
-            // Single data-modifying CTE: expire the prior session, then expire only the
-            // refresh tokens that belonged to it (RETURNING short-circuits the second
-            // statement when the prior session was already expired).
-            sql"""
-              WITH expired_prior AS (
-                UPDATE sso_sessions SET expires_at = $now WHERE id = $prior AND expires_at > $now RETURNING id
-              )
-              UPDATE refresh_tokens SET expires_at = $now WHERE session_id IN (SELECT id FROM expired_prior)
-            """.update.run()
-          case PriorSession.MigrateTokens(prior, amr, authTime, acr) =>
-            sql"""
-              WITH expired_prior AS (
-                UPDATE sso_sessions SET expires_at = $now WHERE id = $prior AND expires_at > $now RETURNING id
-              )
-              UPDATE refresh_tokens
-              SET session_id = $id, amr = $amr, auth_time = $authTime, acr = $acr
-              WHERE session_id IN (SELECT id FROM expired_prior) AND expires_at > $now
-            """.update.run()
+        // The new session and the ending of the prior one are one message: two statements, one round trip.
+        Pipeline.run(List(insertSession(id, session, clients, now, ttl, idleExpiresAt)) ++ priorSession.map(endPrior(id, _, now)))
         ()
+      priorSession match
+        case None =>
+          // Nothing to read first: the session is written in the message of the fence.
+          val clients = session.clients.distinctBy(_.clientId)
+          UserWriteFence.transactWith(xa, "create-session")(session.userId)(insertSession(id, session, clients, now, ttl, idleExpiresAt))(_ => ())
+        case Some(prior) =>
+          val ownerStep = Step.query[UserId](sql"SELECT user_id FROM sso_sessions WHERE id = ${prior.id}")
+          // The new session continues the same browser session as the prior one (step-up, idle-slide re-issue): carry over the RPs already
+          // registered on it so none of them miss a later logout notification because of the rotation. Only when the same user is signed in:
+          // a different user (an account switch) starts with their own clients, since the previous user's RPs would otherwise be told about,
+          // and logged out by, their logout.
+          val priorClientsStep =
+            Step.query[List[ClientEntry]](sql"SELECT clients FROM sso_sessions WHERE id = ${prior.id} AND user_id = ${session.userId}")
+          UserWriteFence
+            .transactWith(xa, "create-session")(session.userId)(ownerStep, priorClientsStep): results =>
+              // A prior session that is gone has no owner.
+              results(ownerStep).headOption.filter(_ != session.userId) match
+                case Some(other) => throw PostgresSessionRepository.OtherOwner(other)
+                case None => write(results(priorClientsStep).headOption.getOrElse(Nil))
+            .catchSome:
+              case PostgresSessionRepository.OtherOwner(other) =>
+                UserWriteFence.transactWith(xa, "create-session-of-two-users")(session.userId, other)(priorClientsStep): results =>
+                  write(results(priorClientsStep).headOption.getOrElse(Nil))
+
+  private def insertSession(
+      id: MAC.Of[SessionId],
+      session: SessionRecord,
+      clients: List[ClientEntry],
+      now: Instant,
+      ttl: Duration,
+      idleExpiresAt: Option[Instant],
+  ): Step[Int] =
+    Step.update(sql"""
+      INSERT INTO sso_sessions (id, public_id, clients, user_id, user_agent_id, created_at, amr, expires_at, idle_expires_at)
+      VALUES (
+        $id,
+        ${session.publicId},
+        $clients,
+        ${session.userId},
+        ${session.userAgentId},
+        ${session.createdAt},
+        ${session.amr},
+        ${now.plusSeconds(ttl.toSeconds)},
+        $idleExpiresAt
+      )
+    """)
+
+  private def endPrior(id: MAC.Of[SessionId], prior: PriorSession, now: Instant): Step[Int] =
+    prior match
+      case PriorSession.Invalidate(prior) =>
+        // Single data-modifying CTE: expire the prior session, then expire only the
+        // refresh tokens that belonged to it (RETURNING short-circuits the second
+        // statement when the prior session was already expired).
+        Step.update(sql"""
+          WITH expired_prior AS (
+            UPDATE sso_sessions SET expires_at = $now WHERE id = $prior AND expires_at > $now RETURNING id
+          )
+          UPDATE refresh_tokens SET expires_at = $now WHERE session_id IN (SELECT id FROM expired_prior)
+        """)
+      case PriorSession.MigrateTokens(prior, amr, authTime, acr) =>
+        Step.update(sql"""
+          WITH expired_prior AS (
+            UPDATE sso_sessions SET expires_at = $now WHERE id = $prior AND expires_at > $now RETURNING id
+          )
+          UPDATE refresh_tokens
+          SET session_id = $id, amr = $amr, auth_time = $authTime, acr = $acr
+          WHERE session_id IN (SELECT id FROM expired_prior) AND expires_at > $now
+        """)
 
   override def findSession(id: MAC.Of[SessionId]): Task[Option[SessionRecord]] =
     Clock.instant.flatMap: now =>
@@ -179,25 +191,19 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   override def touch(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleTtl: Option[Duration]): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "touch-session")(userId):
-        touchRow(id, userId, clientId, idleTtl.map(ttl => now.plusSeconds(ttl.toSeconds)), now)
+      val touched = touchStep(id, userId, clientId, idleTtl.map(ttl => now.plusSeconds(ttl.toSeconds)), now)
+      UserWriteFence.transactWith(xa, "touch-session")(userId)(touched)(_ => ())
 
-  /** The one write of [[touch]]. It takes the fence the caller holds as an argument, which only [[UserWriteFence.transactMeasured]] makes, so
-    * that a write of a travelling session without the fence does not compile; and it names the user, so that it cannot touch another's row. */
-  private def touchRow(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleExpiresAt: Option[Instant], now: Instant)(using
-      DbCon,
-      Held,
-  ): Unit =
-    UserWriteFence.requireFor(userId)
+  /** The one write of [[touch]], sent in the round trip of the fence. It names the user, so that it cannot touch another's row. */
+  private def touchStep(id: MAC.Of[SessionId], userId: UserId, clientId: ClientId, idleExpiresAt: Option[Instant], now: Instant): Step[Int] =
     val joined = List(ClientEntry(clientId, now))
-    sql"""
+    Step.update(sql"""
       UPDATE sso_sessions
       SET idle_expires_at = CASE WHEN idle_expires_at IS NOT NULL AND $idleExpiresAt::timestamptz IS NOT NULL
                                  THEN $idleExpiresAt::timestamptz ELSE idle_expires_at END,
           clients = CASE WHEN clients @> jsonb_build_array(jsonb_build_object('clientId', $clientId)) THEN clients ELSE clients || $joined::jsonb END
       WHERE id = $id AND user_id = $userId AND expires_at > $now
-    """.update.run()
-    ()
+    """)
 
   override def findByUserId(userId: UserId): Task[List[StoredSession]] =
     for
@@ -391,28 +397,29 @@ class PostgresSessionRepository(xa: TransactorZIO)
             UNION ALL SELECT user_id FROM refresh_tokens WHERE session_id = $id LIMIT 1""".query[UserId].run().headOption
     .flatMap:
       case None => ZIO.none
-      case Some(owner) => invalidateAs(owner, id, revocation)
+      case Some(owner) => invalidateOwned(id, owner, revocation)
 
-  private def invalidateAs(
-      owner: UserId,
+  override def invalidateOwned(
       id: MAC.Of[SessionId],
+      owner: UserId,
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Option[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "invalidate-session")(owner):
-        val session = sql"""
-          UPDATE sso_sessions
-          SET expires_at = $now
-          WHERE id = $id
-            AND expires_at > $now
-            AND (idle_expires_at IS NULL OR idle_expires_at > $now)
-          RETURNING user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
-        """.query[SessionRecord].run().headOption
-        sql"""
-          UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id
-        """.update.run()
-        session.foreach(record => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
-        session
+      // Both writes are named by the user the fence is taken for, so that nothing of another user is written, whoever the caller took for the owner.
+      val session = Step.query[SessionRecord](sql"""
+        UPDATE sso_sessions
+        SET expires_at = $now
+        WHERE id = $id
+          AND user_id = $owner
+          AND expires_at > $now
+          AND (idle_expires_at IS NULL OR idle_expires_at > $now)
+        RETURNING user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
+      """)
+      val tokens = Step.update(sql"UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id AND user_id = $owner")
+      UserWriteFence.transactWith(xa, "invalidate-session")(owner)(session, tokens): results =>
+        val ended = results(session).headOption
+        ended.foreach(record => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
+        ended
 
   override def invalidateByPublicId(
       publicId: PublicSessionId,
@@ -423,26 +430,29 @@ class PostgresSessionRepository(xa: TransactorZIO)
       sql"SELECT user_id FROM sso_sessions WHERE public_id = $publicId".query[UserId].run().headOption
     .flatMap:
       case None => ZIO.none
-      case Some(owner) => invalidateByPublicIdAs(owner, publicId, revocation)
+      case Some(owner) => invalidateByPublicIdOwned(publicId, owner, revocation)
 
-  private def invalidateByPublicIdAs(
-      owner: UserId,
+  override def invalidateByPublicIdOwned(
       publicId: PublicSessionId,
+      owner: UserId,
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "invalidate-session-by-public-id")(owner):
-        val session = sql"""
-          UPDATE sso_sessions
-          SET expires_at = $now
-          WHERE public_id = $publicId
-          RETURNING id, user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
-        """.query[(MAC, SessionRecord)].run().headOption
-        session.foreach { case (id, record) =>
-          sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(record.publicId, record.userId, record.clients, now, revocation)
-        }
-        session
+      // The tokens are those of the session the public id names, found in the statement itself, so that nothing has to be read between the two.
+      val session = Step.query[(MAC, SessionRecord)](sql"""
+        UPDATE sso_sessions
+        SET expires_at = $now
+        WHERE public_id = $publicId AND user_id = $owner
+        RETURNING id, user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
+      """)
+      val tokens = Step.update(sql"""
+        UPDATE refresh_tokens SET expires_at = $now
+        WHERE user_id = $owner AND session_id IN (SELECT id FROM sso_sessions WHERE public_id = $publicId AND user_id = $owner)
+      """)
+      UserWriteFence.transactWith(xa, "invalidate-session-by-public-id")(owner)(session, tokens): results =>
+        val ended = results(session).headOption
+        ended.foreach((_, record) => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
+        ended
 
   override def invalidateByPublicIdForUser(
       publicId: PublicSessionId,
@@ -450,17 +460,20 @@ class PostgresSessionRepository(xa: TransactorZIO)
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "invalidate-session-by-public-id-for-user")(userId):
-        val sessionId = sql"""
-          UPDATE sso_sessions
-          SET expires_at = $now
-          WHERE public_id = $publicId AND user_id = $userId
-          RETURNING id, clients
-        """.query[(MAC, List[ClientEntry])].run().headOption
-        sessionId.foreach: (id, clients) =>
-          sql"""UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id""".update.run()
-          revokeSession(publicId, userId, clients, now, revocation)
-        sessionId.isDefined
+      val session = Step.query[List[ClientEntry]](sql"""
+        UPDATE sso_sessions
+        SET expires_at = $now
+        WHERE public_id = $publicId AND user_id = $userId
+        RETURNING clients
+      """)
+      val tokens = Step.update(sql"""
+        UPDATE refresh_tokens SET expires_at = $now
+        WHERE user_id = $userId AND session_id IN (SELECT id FROM sso_sessions WHERE public_id = $publicId AND user_id = $userId)
+      """)
+      UserWriteFence.transactWith(xa, "invalidate-session-by-public-id-for-user")(userId)(session, tokens): results =>
+        val ended = results(session).headOption
+        ended.foreach(clients => revokeSession(publicId, userId, clients, now, revocation))
+        ended.isDefined
 
   // ── refresh token methods ─────────────────────────────────────────────────
 
@@ -481,30 +494,32 @@ class PostgresSessionRepository(xa: TransactorZIO)
     * An unknown token leaves the second key NULL, which takes no lock. Nothing is lost: the
     * caller's own statements find no row either way.
     */
-  private def lockFamily(token: MAC.Of[RefreshToken])(using DbCon): Unit =
-    sql"""
+  private def lockFamilyStep(token: MAC.Of[RefreshToken]): Step[Unit] =
+    Step.run(sql"""
       SELECT 1 FROM pg_advisory_xact_lock(
         ${PostgresSessionRepository.RefreshTokenFamilyLockNamespace},
         (SELECT hashtext(family_id) FROM refresh_tokens WHERE id = $token)
       )
-    """.query[Int].run()
-    ()
+    """)
 
-  /** As [[lockFamily]], for a caller that already holds the family id and so needs no row to
+  /** As [[lockFamilyStep]], for a caller that already holds the family id and so needs no row to
     * resolve it. The same namespace and the same `hashtext(family_id)` key, so it contends
     * with the token-addressed form: a rotation locking through its predecessor and a
     * revocation locking by id exclude each other.
     *
-    * Unlike [[lockFamily]] the key is never NULL, so a family with no rows left still locks --
+    * Unlike [[lockFamilyStep]] the key is never NULL, so a family with no rows left still locks --
     * which is what a caller naming a family nothing has inserted into yet depends on.
     */
-  private def lockFamilyById(familyId: RefreshTokenFamilyId)(using DbCon): Unit =
-    sql"""
+  private def lockFamilyByIdStep(familyId: RefreshTokenFamilyId): Step[Unit] =
+    Step.run(sql"""
       SELECT 1 FROM pg_advisory_xact_lock(
         ${PostgresSessionRepository.RefreshTokenFamilyLockNamespace},
         hashtext($familyId)
       )
-    """.query[Int].run()
+    """)
+
+  private def lockFamilyById(familyId: RefreshTokenFamilyId)(using DbCon): Unit =
+    Pipeline.run(List(lockFamilyByIdStep(familyId)))
     ()
 
   override def createRefreshToken(
@@ -514,112 +529,113 @@ class PostgresSessionRepository(xa: TransactorZIO)
       idempotencyKey: Option[MAC],
   ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "create-refresh-token")(record.userId) {
-        previous match
-          case None =>
-            // A fresh chain: the family starts here, under the id the caller generated for it.
-            sql"""
-              INSERT INTO refresh_tokens (
-                id, family_id, session_id, public_session_id, user_id, client_id,
-                audience, authorization_details, scope, issued_at, expires_at, requested_claims,
-                ui_locales, nonce, amr, auth_time, acr, cnf
-              )
-              VALUES (
-                $refreshToken,
-                ${record.familyId},
-                ${record.sessionId},
-                ${record.publicSessionId},
-                ${record.userId},
-                ${record.clientId},
-                ${record.audience},
-                ${record.authorizationDetails},
-                ${record.scope},
-                ${record.issuedAt},
-                ${record.expiresAt},
-                ${record.requestedClaims},
-                ${record.uiLocales}::text[],
-                ${record.nonce},
-                ${record.amr},
-                ${record.authTime},
-                ${record.acr},
-                ${record.cnf}
-              )
-            """.update.run()
+      // The lock of the family and the write are sent in the round trip of the fence (see [[UserWriteFence.transactWith]]): a rotation is
+      // BEGIN + one message + COMMIT. A user who turns out to be leaving has the message rolled back with the transaction.
+      val write: Step[Int] = previous match
+        case None =>
+          // A fresh chain: the family starts here, under the id the caller generated for it.
+          Step.update(sql"""
+            INSERT INTO refresh_tokens (
+              id, family_id, session_id, public_session_id, user_id, client_id,
+              audience, authorization_details, scope, issued_at, expires_at, requested_claims,
+              ui_locales, nonce, amr, auth_time, acr, cnf
+            )
+            VALUES (
+              $refreshToken,
+              ${record.familyId},
+              ${record.sessionId},
+              ${record.publicSessionId},
+              ${record.userId},
+              ${record.clientId},
+              ${record.audience},
+              ${record.authorizationDetails},
+              ${record.scope},
+              ${record.issuedAt},
+              ${record.expiresAt},
+              ${record.requestedClaims},
+              ${record.uiLocales}::text[],
+              ${record.nonce},
+              ${record.amr},
+              ${record.authTime},
+              ${record.acr},
+              ${record.cnf}
+            )
+          """)
 
-          case Some(previousToken) =>
-            lockFamily(previousToken)
-
-            // Retire the predecessor, move the idempotency key onto it, and insert the
-            // successor -- one statement, one round trip.
-            //
-            // The successor's family comes off the row being retired, not off `record`: the
-            // caller's copy was read before the lock was taken, this one is read under it.
-            //
-            // `retired`'s row lock is what orders two rotations of the same token against each
-            // other: the second blocks there and then matches no row. Ordering a rotation
-            // against a revocation is the family lock's job (see `lockFamily`), not this row's.
-            // Nothing here has to be kept alive to be lockable -- which is why the root needs
-            // no expiry bump and is retained on the same terms as any other retired generation.
-            // The successor's `expires_at` is whatever `record` carries: the caller passes the
-            // predecessor's absolute expiry, so rotating never extends a family's lifetime.
-            //
-            // `expires_at` on the retired row is not "when this token stops working" --
-            // rotated_at already means that -- it is how long the row survives the cleanup
-            // sweep so a replay of this generation still resolves to its family.
-            val inserted = sql"""
-              WITH retired AS (
-                UPDATE refresh_tokens
-                SET rotated_at = $now,
-                    expires_at = ${now.plus(PostgresSessionRepository.ReplayDetectionWindow)},
-                    idempotency_key = $idempotencyKey
-                WHERE id = $previousToken AND rotated_at IS NULL AND expires_at > $now
-                RETURNING family_id
-              ),
-              cleared AS (
-                -- A key names the family's latest exchange and no other, so recognising it is
-                -- the same as asking whether the chain has moved on. Clearing it from wherever
-                -- it sat before is what lets a client retry more than once: each retry carries
-                -- the key forward, while any exchange under a different key -- the client
-                -- finally getting through -- strands the old one and takes reuse detection
-                -- back. Disjoint from `retired`'s target row by construction.
-                UPDATE refresh_tokens
-                SET idempotency_key = NULL
-                WHERE family_id = (SELECT family_id FROM retired)
-                  AND id <> $previousToken
-                  AND idempotency_key IS NOT NULL
-              )
-              INSERT INTO refresh_tokens (
-                id, family_id, session_id, public_session_id, user_id, client_id,
-                audience, authorization_details, scope, issued_at, expires_at, requested_claims,
-                ui_locales, nonce, amr, auth_time, acr, cnf
-              )
-              SELECT
-                $refreshToken,
-                retired.family_id,
-                ${record.sessionId},
-                ${record.publicSessionId},
-                ${record.userId},
-                ${record.clientId},
-                ${record.audience},
-                ${record.authorizationDetails},
-                ${record.scope},
-                ${record.issuedAt},
-                ${record.expiresAt},
-                ${record.requestedClaims},
-                ${record.uiLocales}::text[],
-                ${record.nonce},
-                ${record.amr},
-                ${record.authTime},
-                ${record.acr},
-                ${record.cnf}
-              FROM retired
-            """.update.run()
-
-            // Nothing retired means nothing inserted: the token was already exchanged, either
-            // earlier or by a concurrent request that just released the row lock.
-            if inserted == 0 then throw PostgresSessionRepository.RotationLost
+        case Some(previousToken) =>
+          // Retire the predecessor, move the idempotency key onto it, and insert the
+          // successor -- one statement.
+          //
+          // The successor's family comes off the row being retired, not off `record`: the
+          // caller's copy was read before the lock was taken, this one is read under it.
+          //
+          // `retired`'s row lock is what orders two rotations of the same token against each
+          // other: the second blocks there and then matches no row. Ordering a rotation
+          // against a revocation is the family lock's job (see `lockFamilyStep`), not this row's.
+          // Nothing here has to be kept alive to be lockable -- which is why the root needs
+          // no expiry bump and is retained on the same terms as any other retired generation.
+          // The successor's `expires_at` is whatever `record` carries: the caller passes the
+          // predecessor's absolute expiry, so rotating never extends a family's lifetime.
+          //
+          // `expires_at` on the retired row is not "when this token stops working" --
+          // rotated_at already means that -- it is how long the row survives the cleanup
+          // sweep so a replay of this generation still resolves to its family.
+          Step.update(sql"""
+            WITH retired AS (
+              UPDATE refresh_tokens
+              SET rotated_at = $now,
+                  expires_at = ${now.plus(PostgresSessionRepository.ReplayDetectionWindow)},
+                  idempotency_key = $idempotencyKey
+              WHERE id = $previousToken AND rotated_at IS NULL AND expires_at > $now
+              RETURNING family_id
+            ),
+            cleared AS (
+              -- A key names the family's latest exchange and no other, so recognising it is
+              -- the same as asking whether the chain has moved on. Clearing it from wherever
+              -- it sat before is what lets a client retry more than once: each retry carries
+              -- the key forward, while any exchange under a different key -- the client
+              -- finally getting through -- strands the old one and takes reuse detection
+              -- back. Disjoint from `retired`'s target row by construction.
+              UPDATE refresh_tokens
+              SET idempotency_key = NULL
+              WHERE family_id = (SELECT family_id FROM retired)
+                AND id <> $previousToken
+                AND idempotency_key IS NOT NULL
+            )
+            INSERT INTO refresh_tokens (
+              id, family_id, session_id, public_session_id, user_id, client_id,
+              audience, authorization_details, scope, issued_at, expires_at, requested_claims,
+              ui_locales, nonce, amr, auth_time, acr, cnf
+            )
+            SELECT
+              $refreshToken,
+              retired.family_id,
+              ${record.sessionId},
+              ${record.publicSessionId},
+              ${record.userId},
+              ${record.clientId},
+              ${record.audience},
+              ${record.authorizationDetails},
+              ${record.scope},
+              ${record.issuedAt},
+              ${record.expiresAt},
+              ${record.requestedClaims},
+              ${record.uiLocales}::text[],
+              ${record.nonce},
+              ${record.amr},
+              ${record.authTime},
+              ${record.acr},
+              ${record.cnf}
+            FROM retired
+          """)
+      // The lock comes first and serialises this rotation with every revocation of the family (see `lockFamilyStep`), so it is sent before the write.
+      val steps: List[Step[?]] = previous.toList.map(lockFamilyStep) :+ write
+      UserWriteFence.transactWith(xa, "create-refresh-token")(record.userId)(steps*): results =>
+        // Nothing retired means nothing inserted: the token was already exchanged, either
+        // earlier or by a concurrent request that just released the row lock.
+        if previous.isDefined && results(write) == 0 then throw PostgresSessionRepository.RotationLost
         ()
-      }.catchSome {
+      .catchSome {
         case PostgresSessionRepository.RotationLost =>
           ZIO.fail(RefreshAlreadyExchanged())
         case e: Throwable if PostgresSessionRepository.isSerializationOrUniqueViolationFailure(e) =>
@@ -739,34 +755,39 @@ class PostgresSessionRepository(xa: TransactorZIO)
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Option[RevokedFamily]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "revoke-refresh-token-family")(owner) {
-        // Taken before the family is even read, so everything below runs on a snapshot no
-        // rotation of this family can still be about to change: one in flight either commits
-        // first -- and has its freshly inserted successor expired by the update below -- or
-        // waits, and then finds the token it meant to rotate already dead.
-        lockFamily(token)
+      // The lock is taken before the family is even read (the first two statements are one message with the fence), so everything below runs
+      // on a snapshot no rotation of this family can still be about to change: one in flight either commits first -- and has its freshly
+      // inserted successor expired by the update below -- or waits, and then finds the token it meant to rotate already dead.
+      val lock = lockFamilyStep(token)
+      val family = Step.query[(RefreshTokenFamilyId, UserId)](sql"""
+        SELECT family_id, user_id
+        FROM refresh_tokens
+        WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL
+      """)
+      UserWriteFence.transactWith(xa, "revoke-refresh-token-family")(owner)(lock, family): found =>
+        found(family).headOption.map: (family, userId) =>
+          // The update and the record of the family are one message: two statements, one round trip.
+          Pipeline.run(
+            List(
+              Step.update(sql"""
+                UPDATE refresh_tokens
+                SET expires_at = $now
+                WHERE family_id = $family AND expires_at > $now
+              """),
+              PostgresAuthRevocationRepository.upsertStepForUser(
+                familyRevocation(family, now, revocation),
+                revocation.cause,
+                revocation.tenantId,
+                userId,
+              ),
+            ),
+          )
 
-        sql"""
-          SELECT family_id, user_id
-          FROM refresh_tokens
-          WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL
-        """.query[(RefreshTokenFamilyId, UserId)]
-          .run()
-          .headOption
-          .map: (family, userId) =>
-            sql"""
-              UPDATE refresh_tokens
-              SET expires_at = $now
-              WHERE family_id = $family AND expires_at > $now
-            """.update.run()
-            revokeFamilyTokens(family, userId, now, revocation)
-
-            // The access tokens the family issued are not enumerated, because they cannot be:
-            // the rows name no token, and a generation that has rotated away or been swept
-            // would be missing from any list built here. The caller pushes the family instead,
-            // which every one of them carries as its `fam` claim.
-            RevokedFamily(userId = userId, familyId = family)
-      }
+          // The access tokens the family issued are not enumerated, because they cannot be:
+          // the rows name no token, and a generation that has rotated away or been swept
+          // would be missing from any list built here. The caller pushes the family instead,
+          // which every one of them carries as its `fam` claim.
+          RevokedFamily(userId = userId, familyId = family)
 
   override def renewBoundToken(
       token: MAC.Of[RefreshToken],
@@ -839,19 +860,19 @@ class PostgresSessionRepository(xa: TransactorZIO)
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "delete-refresh-token-family")(userId):
-        // The same lock rotation takes, for the same reason `revokeFamily` takes it: without
-        // it this update only expires the rows its snapshot can see, and an exchange or
-        // rotation committing afterward leaves the family a live member. That member outlives
-        // the `fam` deny-list entry, so the grant this call is meant to end stays refreshable.
-        lockFamilyById(familyId)
-
-        sql"""
-          UPDATE refresh_tokens SET expires_at = $now
-          WHERE family_id = $familyId AND expires_at > $now
-        """.update.run()
-        revokeFamilyTokens(familyId, userId, now, revocation)
-      .unit
+      // The same lock rotation takes, for the same reason `revokeFamily` takes it: without
+      // it this update only expires the rows its snapshot can see, and an exchange or
+      // rotation committing afterward leaves the family a live member. That member outlives
+      // the `fam` deny-list entry, so the grant this call is meant to end stays refreshable.
+      // All of it, the fence included, is one message.
+      val lock = lockFamilyByIdStep(familyId)
+      val expire = Step.update(sql"""
+        UPDATE refresh_tokens SET expires_at = $now
+        WHERE family_id = $familyId AND expires_at > $now
+      """)
+      val record =
+        PostgresAuthRevocationRepository.upsertStepForUser(familyRevocation(familyId, now, revocation), revocation.cause, revocation.tenantId, userId)
+      UserWriteFence.transactWith(xa, "delete-refresh-token-family")(userId)(lock, expire, record)(_ => ()).unit
 
 object PostgresSessionRepository:
   def live: ZLayer[TransactorZIO, Throwable, SessionRepository] =
@@ -878,6 +899,9 @@ object PostgresSessionRepository:
 
   /** Signals a rotation that lost its race, from inside the transaction body. */
   private case object RotationLost extends RuntimeException("refresh token already exchanged")
+
+  /** Signals, from inside the transaction of `create`, that the prior session belongs to a user whose fence it does not hold. */
+  private final case class OtherOwner(owner: UserId) extends RuntimeException("the prior session of another user", null, false, false)
 
   /** The guaranteed *minimum* time a retired token's row survives rotation so a replay of that
     * generation still resolves to its family -- not a cutoff, because the two callers that read

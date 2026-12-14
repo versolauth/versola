@@ -85,7 +85,8 @@ case class UserMove(
 object MoveError:
   val DepartFailed = "depart_failed"
 
-  /** The source cell answered `503 depart_busy` to the departure: a write of the user's rows did not finish within the lock timeout. */
+  /** The source cell answered `503 depart_busy` to the departure: a write of the user's rows did not finish within the lock timeout. A wait, not a
+    * failure: it does not count as an attempt of the move. */
   val DepartBusy = "depart_busy"
 
   /** The source cell answered `404` to the departure: it does not hold the user. */
@@ -110,16 +111,30 @@ object MoveError:
   /** The target cell refused the envelope (`400`): the cell says it is not what the move named. */
   val ArriveRejected = "arrive_rejected"
 
-  /** The target cell refused the envelope as too large (`413`): the user's data is larger than a cell accepts, which is a document of 1 MiB in a
-    * request of 3 MiB (limits of `auth`, not settings). Repeating does not change it; revoking some of the user's sessions and refresh tokens, which
-    * are most of what a large document is made of, and moving the user again does. */
+  /** The target cell answered `413 too_large` to the arrival: its own word that the user's data is larger than a cell accepts, which is a document of
+    * 1 MiB in a request of 3 MiB (limits of `auth`, not settings). Only that code of the cell: a `413` with none is [[ArriveBlocked]]. Repeating does
+    * not change it. */
   val ArriveTooLarge = "arrive_too_large"
 
-  /** The source cell answered `413 too_large` to the export: the same, found before anything was sent to the target. */
+  /** The arrival was refused with a `413` that is not the cell's own (it carries no `too_large`): something between central and the cell, a proxy
+    * with a body-size limit, refused the size of the request. Says nothing of the user's data; repeating does not change it. */
+  val ArriveBlocked = "arrive_blocked"
+
+  /** The source cell answered `413 too_large` to the export: the user's own rows, the passkeys, the roles and the core data, which the export does not
+    * trim, are larger than a document may be (the export leaves out what it can, the oldest tokens and the sessions closest to expiry, first). Found before
+    * anything was sent to the target; repeating does not change it. */
   val ExportTooLarge = "export_too_large"
 
+  /** A cell answered `503 envelope_busy`: it is sealing or opening other users' envelopes and has no room for this one. A wait, not a failure: it does
+    * not count as an attempt of the move (the move stays at its phase, with this code, and is asked again in a moment). */
+  val EnvelopeBusy = "envelope_busy"
+
+  /** A call to a cell was not answered within the time it is given (`user-moves.call-timeout`, `user-moves.transfer-timeout`): retried like any
+    * other failure of a step, and counted. */
+  val CellTimeout = "cell_timeout"
+
   /** The target cell found the document does not fit its configuration (a role, client or scope it does not know): often a
-    * configuration that has not reached it yet, so retried like any step. */
+    * configuration that has not reached it yet, so retried like any step (and not [[permanent]]). */
   val InvalidDocument = "invalid_document"
 
   /** The user's rows kept changing at the source while they were handed over: the last delivery was not the last change. */
@@ -132,6 +147,15 @@ object MoveError:
     * between the claim and the creation of the user): the user and its identifiers are free again. */
   val ClaimReleased = "claim_released"
 
+  /** The codes a move is abandoned at once for, at the first failure: the cell's answer is about the user's data, the two cells or the path between
+    * them, and none of it changes by repeating the call. A user whose last move failed with one of these is what a drain or a rebalance cannot get past
+    * ([[blocking]]). */
+  val permanent: Set[String] = Set(ExportTooLarge, ArriveTooLarge, ArriveBlocked, TargetHasUser, ArriveRejected)
+
+  /** The codes of a failed move that make its user one the drain of the cell cannot move without somebody acting: the [[permanent]] ones, and the ones a
+    * move ends in when its attempts ran out on a refusal that is about the data, not the moment (the document the target does not accept). */
+  val blocking: Set[String] = permanent + InvalidDocument
+
   val all: Set[String] =
     Set(
       ClaimReleased,
@@ -141,7 +165,10 @@ object MoveError:
       ExportFailed,
       ArriveFailed,
       ArriveTooLarge,
+      ArriveBlocked,
       ExportTooLarge,
+      EnvelopeBusy,
+      CellTimeout,
       TargetHasUser,
       UserGone,
       FlipFailed,
@@ -185,4 +212,31 @@ object UserMoveResponse:
 
 case class UserMovesResponse(moves: Vector[UserMoveResponse]) derives JsonCodec
 
+/** A user a drain or a rebalance of a cell cannot move: the last move out of the cell failed for a reason that trying again does not change. */
+case class MoveBlocker(userId: UserId, error: String) derives JsonCodec, Schema
+
+/** The users of a cell that cannot be moved out: how many, and the first of them. */
+case class MoveBlockers(users: Long, first: Vector[MoveBlocker]) derives JsonCodec, Schema
+
+object MoveBlockers:
+  val none: MoveBlockers = MoveBlockers(users = 0L, first = Vector.empty)
+
+  /** How many of them the topology answer names. */
+  val Shown = 5
+
 case class StartUserMoveRequest(userId: UserId, cell: CellId) derives JsonCodec
+
+/** What an operator does with a move parked at `flipped` (`POST /users/moves/resolve`): `redeliver` reads the rows from the source cell again, hands them
+  * to the target and finishes the move; `retry` lets the processor try the keep now. */
+enum ResolveAction(val code: String):
+  case Redeliver extends ResolveAction("redeliver")
+  case Retry extends ResolveAction("retry")
+
+object ResolveAction:
+  def from(code: String): Either[String, ResolveAction] =
+    values.find(_.code == code).toRight(s"unknown action '$code', expected one of ${values.map(_.code).mkString(", ")}")
+
+  given JsonDecoder[ResolveAction] = JsonDecoder.string.mapOrFail(from)
+  given JsonEncoder[ResolveAction] = JsonEncoder.string.contramap(_.code)
+
+case class ResolveUserMoveRequest(userId: UserId, moveId: UUID, action: ResolveAction) derives JsonCodec

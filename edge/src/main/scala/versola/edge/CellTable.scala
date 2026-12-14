@@ -9,11 +9,12 @@ import zio.{Clock, Duration, Ref, Scope, Task, UIO, Unsafe, ZIO, ZLayer, duratio
 
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
+import java.nio.file.{Files, Path}
 import java.security.MessageDigest
 import java.security.cert.{CertificateFactory, X509Certificate}
 import java.util.HexFormat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
@@ -45,8 +46,11 @@ final case class EdgeCell(
   *
   * @param retired the cells that were deleted, each with the cell that answers for it now (versolauth/versola#557): central keeps the table
   *                free of chains, so the edge takes one step, and an heir that is not itself a cell of `cells` is not known
+  * @param unusable the ids of the cells central registered and this edge does not use, because a pin of the cell cannot be trusted
+  *                 ([[CellsSyncClient.Pins.unusable]]). They are not in `cells`, but they are not "no cell" either: a deployment whose
+  *                 every cell is left out has cells, and sending its users to the configured `auth` would let them past an operator's drain
   */
-final case class CellTopology(cells: Vector[EdgeCell], region: Option[String], retired: Map[String, String]):
+final case class CellTopology(cells: Vector[EdgeCell], region: Option[String], retired: Map[String, String], unusable: Set[String]):
   /** The cell an id names: the cell itself, or when it was deleted its heir, which is where what names it (a cookie, a token, a `421 moved`) is
     * sent. One step, never more; an id that no cell has and no deleted cell had is none. */
   def resolve(id: String): Option[EdgeCell] =
@@ -57,7 +61,7 @@ final case class CellTopology(cells: Vector[EdgeCell], region: Option[String], r
   def takingMutualTls: CellTopology = copy(cells = cells.filter(_.takesMutualTls))
 
 object CellTopology:
-  val empty: CellTopology = CellTopology(Vector.empty, None, Map.empty)
+  val empty: CellTopology = CellTopology(cells = Vector.empty, region = None, retired = Map.empty, unusable = Set.empty)
 
 /** Where a call goes, as far as the edge can tell before it is made. */
 enum CellRouting:
@@ -89,11 +93,21 @@ object CellRoutingError:
     * configured `auth`, which would let it past an operator's drain. */
   case object NoOpenCell extends CellRoutingError("every registered cell is closed, draining or has no weight, so none takes a new login")
 
+  /** Cells are registered and the call needs one that this edge does not use ([[CellTopology.unusable]]): every registered cell is left out,
+    * or the value names one that is. It is not an unknown cell (the value is genuine, and placing it elsewhere would start a second
+    * account) and not "no cells" (which would send it to the configured `auth`): the call is refused until the pins are fixed. */
+  final case class Unusable(cells: Set[String])
+    extends CellRoutingError(
+      s"cells ${cells.toList.sorted.mkString(", ")} are registered but not usable by this edge: " +
+        "a pinned certificate is a certificate authority or cannot be read",
+    )
+
   /** The closed `Observability` code of a refusal. */
   def code(error: CellRoutingError): String = error match
     case Unknown(_) => "cell_unknown"
     case Malformed(_) => "routing_key_malformed"
     case NoOpenCell => "cell_none_open"
+    case Unusable(_) => "cell_unusable"
 
   final case class Unknown(cell: String) extends CellRoutingError(s"the value names cell '$cell', which this deployment does not have")
   final case class Malformed(reason: String) extends CellRoutingError(s"the value announces a routing key and does not spell one: $reason")
@@ -106,7 +120,8 @@ object CellRouting:
     * @param aside the ids of the cells this edge could not reach lately ([[CellTable.aside]]); only a placement looks at them
     */
   def route(topology: CellTopology, routing: CellRouting, roll: Double, aside: Set[String]): Either[CellRoutingError, Option[EdgeCell]] =
-    if topology.cells.isEmpty then Right(None)
+    // No cell registered: the configured `auth`. Cells registered and every one left out for its pins is a refusal, not that.
+    if topology.cells.isEmpty then Either.cond(topology.unusable.isEmpty, None, CellRoutingError.Unusable(topology.unusable))
     else
       routing match
         case CellRouting.ByValue(presented) =>
@@ -118,7 +133,13 @@ object CellRouting:
   private def named(topology: CellTopology, id: Option[String]): Either[CellRoutingError, Option[EdgeCell]] =
     id match
       case None => Right(None)
-      case Some(id) => topology.resolve(id).map(Some(_)).toRight(CellRoutingError.Unknown(id))
+      case Some(id) =>
+        topology.resolve(id) match
+          case Some(cell) => Right(Some(cell))
+          case None =>
+            // a cell this edge leaves out for its pins (or whose heir it leaves out) is a cell of the deployment, not an unknown one
+            val left = (Set(id) ++ topology.retired.get(id)).intersect(topology.unusable)
+            Left(if left.nonEmpty then CellRoutingError.Unusable(left) else CellRoutingError.Unknown(id))
 
   /** Another cell for a request that was placed at `failed` and was not served there: placed again as a new request,
     * the cell that failed left out. `None` when no other cell takes users, in which case the answer stays the one the
@@ -195,22 +216,44 @@ object CellsSyncClient:
   val none: zio.ULayer[CellsSyncClient] =
     ZLayer.succeed[CellsSyncClient](new CellsSyncClient { override def getAll: Task[CellTopology] = ZIO.succeed(CellTopology.empty) })
 
+  /** The last answer central gave with a validator, and the cells made of it: sent back as `If-None-Match`, so that an unchanged table is a
+    * `304` with no body, which is answered with these cells. Only a `200` with an `ETag` is kept; anything else asks in full again. */
+  private final case class Known(etag: String, topology: CellTopology)
+
   case class Impl(httpClient: Client, config: EdgeConfig, centralSyncTokenService: CentralSyncTokenService) extends CellsSyncClient:
     private val CellsURL = config.syncUrl("cells")
+    private val pins = Pins()
+    private val known: Ref[Option[Known]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Option.empty[Known])(using u))
 
     override def getAll: Task[CellTopology] =
       for
         token <- centralSyncTokenService.getToken
-        request = Request.get(CellsURL).addHeader(Header.Authorization.Bearer(token))
-        body <- ZIO.scoped(centralSyncTokenService.syncRequest(httpClient, request).flatMap(_.bodyAs[CellsResponse]))
+        before <- known.get
+        request = Request.get(CellsURL)
+          .addHeader(Header.Authorization.Bearer(token))
+          .addHeaders(Headers(before.toList.map(held => Header.Custom("If-None-Match", held.etag))))
+        answer <- ZIO.scoped:
+          centralSyncTokenService.syncRequest(httpClient, request).flatMap: response =>
+            if response.status == Status.NotModified then ZIO.succeed(Left(response))
+            else response.bodyAs[CellsResponse].map(body => Right(response.rawHeader("ETag") -> body))
+        topology <- answer match
+          // Central says the table is the one it gave: no cell was parsed, no pin written, and nothing is retired (what was kept is in use).
+          case Left(_) => ZIO.fromOption(before.map(_.topology)).orElseFail(RuntimeException("central answered 304 to a request with no validator"))
+          case Right((etag, body)) => build(body).tap(topology => known.set(etag.map(Known(_, topology))))
+      yield topology
+
+    private def build(body: CellsResponse): Task[CellTopology] =
+      for
         unusable <-
-          ZIO.foreach(body.cells.toVector)(cell => ZIO.attemptBlocking(CellsSyncClient.unusablePins(cell.trustedCertificates)).map(cell.id -> _))
+          ZIO.foreach(body.cells.toVector)(cell => ZIO.attemptBlocking(pins.unusable(cell.trustedCertificates)).map(cell.id -> _))
         refused = unusable.collect { case (id, true) => id }.toSet
         _ <- warnOnChange(refused)
-        // Fail closed for such a cell: it is left out of the table, so nothing is sent to it (and a call that names it is an unknown cell), rather
-        // than reaching it with a trust that accepts whatever a certificate authority issued.
+        _ <- CellsSyncClient.unusableCells.set(refused.size.toDouble)
+        // Fail closed for such a cell: it is left out of the table, so nothing is sent to it (and a call that names it is refused as unusable,
+        // CellRoutingError.Unusable), rather than reaching it with a trust that accepts whatever a certificate authority issued.
         cells <- ZIO.foreach(body.cells.toVector.filterNot(cell => refused.contains(cell.id)))(toCell)
-      yield CellTopology(cells, body.region, body.retired.map(row => row.id -> row.heir).toMap)
+        _ <- ZIO.attemptBlocking(pins.retire())
+      yield CellTopology(cells = cells, region = body.region, retired = body.retired.map(row => row.id -> row.heir).toMap, unusable = refused)
 
     private val warned: Ref[Set[String]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Set.empty[String])(using u))
 
@@ -226,7 +269,7 @@ object CellsSyncClient:
       for
         internal <- url(cell.id, "internalUrl", cell.internalUrl)
         mtls <- ZIO.foreach(cell.mtlsUrl)(url(cell.id, "mtlsUrl", _))
-        trust <- ZIO.attemptBlocking(CellsSyncClient.pinned(cell.trustedCertificates))
+        trust <- ZIO.attemptBlocking(pins.pinned(cell.trustedCertificates))
         state <- ZIO.fromOption(CellsSyncClient.states.get(cell.state))
           .orElseFail(RuntimeException(s"central answered cell '${cell.id}' in the unknown state '${cell.state}'"))
       yield EdgeCell(cell.id, cell.regionId, cell.partitionId, internal, mtls, trust, state, cell.weight)
@@ -237,37 +280,67 @@ object CellsSyncClient:
   private[edge] val states: Map[String, EdgeCellState] =
     Map("open" -> EdgeCellState.Open, "closed" -> EdgeCellState.Closed, "draining" -> EdgeCellState.Draining)
 
-  /** The trust for a cell's pins: the PEMs central sent, written to a file of this process's own (zio-http reads
-    * trust from a path), once for each distinct set, so a refresh that changes nothing writes nothing and the same pins
-    * are the same value. The file is created by `createTempFile`, not under a name that could be guessed: a file
-    * waiting at a predictable path in a shared temporary directory would be taken for the pins. Removed on exit. */
-  private[edge] def pinned(pems: List[String]): Option[ClientSSLConfig] =
-    Option.when(pems.nonEmpty):
-      val bundle = pems.sorted.mkString("\n").getBytes(StandardCharsets.UTF_8)
-      val digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bundle))
-      pinFiles.computeIfAbsent(
-        digest,
-        _ =>
+  /** The number of registered cells this edge leaves out for their pins, as of the last table it read. Above zero the deployment is running on
+    * fewer cells than the operator registered, and with all of them it refuses what it would route to a cell. */
+  private val unusableCells = Metric.gauge("edge_cells_unusable")
+
+  /** What is made of the pins of the cells, kept between refreshes so that a refresh that changes nothing does no work and the same pins are the
+    * same value. One instance for one sync client: it is that client's memory.
+    *
+    * A pin is read once ([[unusable]]), not at every refresh for every cell. A set of pins is written once to a file of this process's own
+    * (zio-http reads trust from a path), created by `createTempFile`, not under a name that could be guessed: a file waiting at a predictable
+    * path in a shared temporary directory would be taken for the pins. [[retire]] removes what a refresh no longer uses, and the exit removes
+    * the rest. */
+  final class Pins:
+    private final case class Held[A](value: A, seen: AtomicLong)
+
+    private val generation = AtomicLong(0)
+    private val read = ConcurrentHashMap[String, Held[Boolean]]()
+    private val written = ConcurrentHashMap[String, Held[(ClientSSLConfig, Path)]]()
+
+    private def held[A](from: ConcurrentHashMap[String, Held[A]], key: String)(make: => A): A =
+      val entry = from.computeIfAbsent(key, _ => Held(make, AtomicLong(generation.get))).nn
+      entry.seen.set(generation.get)
+      entry.value
+
+    /** The trust for a cell's pins, `None` for a cell that pins nothing; the same value for the same set of pins. */
+    def pinned(pems: List[String]): Option[ClientSSLConfig] =
+      Option.when(pems.nonEmpty):
+        val bundle = pems.sorted.mkString("\n").getBytes(StandardCharsets.UTF_8)
+        val digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bundle))
+        held(written, digest):
           val path = Files.createTempFile("versola-cell-pins", ".pem").nn
           path.toFile.nn.deleteOnExit()
           Files.write(path, bundle)
-          ClientSSLConfig.FromCertFile(path.toString),
-      )
+          (ClientSSLConfig.FromCertFile(path.toString), path)
+        ._1
 
-  /** Whether a cell's pins cannot be used for its TLS: one is a certificate authority, which zio-http (it verifies no host name) would
-    * trust for any host it issued for, or one cannot be read, so that it cannot be checked. The same refusal as
-    * [[EdgeConfig.validated]] makes of the configuration's pins. */
-  private[edge] def unusablePins(pems: List[String]): Boolean =
-    val factory = CertificateFactory.getInstance("X.509").nn
-    pems.exists: pem =>
+    /** Whether a cell's pins cannot be used for its TLS: one is a certificate authority, which zio-http (it verifies no host name) would
+      * trust for any host it issued for, or one cannot be read, so that it cannot be checked. The same refusal as
+      * [[EdgeConfig.validated]] makes of the configuration's pins. */
+    def unusable(pems: List[String]): Boolean = pems.exists(pem => held(read, pem)(unusablePem(pem)))
+
+    /** The end of a refresh that read the table: what it did not use goes. A pin that was read for no cell is forgotten at once; a file
+      * of pins no cell has is removed one refresh later, so that a call that took its trust from the table just replaced is not left with
+      * a path that is gone. */
+    def retire(): Unit =
+      val now = generation.get
+      read.entrySet.nn.removeIf(_.nn.getValue.nn.seen.get < now)
+      written.entrySet.nn.removeIf: entry =>
+        val superseded = entry.nn.getValue.nn.seen.get < now - 1
+        // Best effort: a file that stays is removed at exit, and nothing reads it once no cell has its pins.
+        if superseded then Try(Files.deleteIfExists(entry.nn.getValue.nn.value._2))
+        superseded
+      generation.incrementAndGet()
+
+    private def unusablePem(pem: String): Boolean =
+      val factory = CertificateFactory.getInstance("X.509").nn
       Try:
         factory.generateCertificates(ByteArrayInputStream(pem.getBytes(StandardCharsets.UTF_8))).nn.asScala.toList
       .fold(
         _ => true,
         certificates => certificates.isEmpty || certificates.exists(_.asInstanceOf[X509Certificate].getBasicConstraints != -1),
       )
-
-  private val pinFiles = ConcurrentHashMap[String, ClientSSLConfig]()
 
   private case class CellResponse(
       id: String,
@@ -292,11 +365,18 @@ final class CellHealthBook:
   def aside: UIO[Set[String]] =
     for
       now <- Clock.nanoTime
-      (kept, expired) <- asideUntil.modify: all =>
-        val (stillAside, over) = all.partition((_, until) => until > now)
-        ((stillAside.keySet, over.keySet), stillAside)
-      // a cell that left the set is published as such here, the one place that notices it
-      _ <- ZIO.foreachDiscard(expired)(CellHealth.publish(_, isAside = false))
+      // Read first: nearly always the map is empty or nothing in it has expired, and every request asks, so it is not a write each time.
+      all <- asideUntil.get
+      kept <-
+        if all.valuesIterator.forall(_ > now) then ZIO.succeed(all.keySet)
+        else
+          for
+            (kept, expired) <- asideUntil.modify: all =>
+              val (stillAside, over) = all.partition((_, until) => until > now)
+              ((stillAside.keySet, over.keySet), stillAside)
+            // a cell that left the set is published as such here, the one place that notices it
+            _ <- ZIO.foreachDiscard(expired)(CellHealth.publish(_, isAside = false))
+          yield kept
     yield kept
 
   def didNotServe(cell: String): UIO[Unit] =

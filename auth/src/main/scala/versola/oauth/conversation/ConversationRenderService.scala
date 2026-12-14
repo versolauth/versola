@@ -451,6 +451,9 @@ object ConversationRenderService:
         case ConversationResult.ServiceUnavailable =>
           renderStep(record, ifNoneMatch = None, errorKey = Some("service_unavailable"))
 
+        case ConversationResult.HandoffTooLarge =>
+          renderStep(record, ifNoneMatch = None, errorKey = Some("handoff_too_large"))
+
         case ConversationResult.BadRequest | ConversationResult.WriteConflict =>
           ZIO.succeed(challenge)
 

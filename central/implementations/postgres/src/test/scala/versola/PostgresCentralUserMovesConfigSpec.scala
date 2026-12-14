@@ -40,8 +40,8 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
       for config <- load("")
       yield assertTrue(
         config.userMoves == UserMoveSettings(),
-        config.userMoves.parallel == 4,
-        config.userMoves.batchSize == 16,
+        config.userMoves.parallel == 12,
+        config.userMoves.batchSize == 64,
         config.userMoves.pollInterval == 1.second,
         config.userMoves.maxAttempts == 5,
         config.userMoves.retryAfter == 10.minutes,
@@ -62,9 +62,49 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
         config.userMoves.parkedFor == UserMoveSettings().parkedFor,
       )
     },
+    test("the time a call to a cell is given is a key of the moves: short for a call, long for the rows, and both can be set") {
+      for
+        defaults <- load("")
+        set <- load("""user-moves { call-timeout = "3 seconds", transfer-timeout = "2 minutes" }""")
+      yield assertTrue(
+        defaults.userMoves.callTimeout == 10.seconds,
+        defaults.userMoves.transferTimeout == 60.seconds,
+        set.userMoves.callTimeout == 3.seconds,
+        set.userMoves.transferTimeout == 2.minutes,
+        set.userMoves.maxAttempts == UserMoveSettings().maxAttempts,
+      )
+    },
+    test("the dead events of the user outbox are kept for a time, and cleaned up on a schedule, both with defaults and both keys of the block") {
+      for
+        defaults <- load("")
+        set <- load("""user-outbox { dead-retention = "7 days", dead-cleanup-every = "10 minutes" }""")
+      yield assertTrue(
+        defaults.userOutbox.deadRetention == 30.days,
+        defaults.userOutbox.deadCleanupEvery == 1.hour,
+        set.userOutbox.deadRetention == 7.days,
+        set.userOutbox.deadCleanupEvery == 10.minutes,
+        // the keys the block already had are kept
+        set.userOutbox.maxAttempts == 3,
+      )
+    },
     test("an empty block is the defaults") {
       for config <- load("user-moves {}")
       yield assertTrue(config.userMoves == UserMoveSettings())
+    },
+    test("a parallel above the ceiling, below 1, or above the batch size is refused at start, naming the key; the ceiling itself is accepted") {
+      def started(extra: String) =
+        load(extra).flatMap(config => ZIO.service[CentralConfig].provide(ZLayer.succeed(config) >>> CentralConfig.validated)).either
+      for
+        ceiling <- started(s"user-moves { parallel = ${UserMoveSettings.MaxParallel}, batch-size = 64 }")
+        above <- started(s"user-moves { parallel = ${UserMoveSettings.MaxParallel + 1}, batch-size = 64 }")
+        zero <- started("user-moves { parallel = 0 }")
+        small <- started("user-moves { parallel = 12, batch-size = 8 }")
+      yield assertTrue(
+        ceiling.isRight,
+        above.left.exists(_.getMessage.contains("user-moves.parallel")),
+        zero.left.exists(_.getMessage.contains("user-moves.parallel")),
+        small.left.exists(_.getMessage.contains("user-moves.batch-size")),
+      )
     },
     test("a value that is not a number is a configuration error, not a default") {
       for result <- load("user-moves { parallel = many }").either

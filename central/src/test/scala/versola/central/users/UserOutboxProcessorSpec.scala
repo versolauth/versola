@@ -70,8 +70,81 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           repo.deleteEvent.calls.isEmpty,
           repo.moveToDeadLetter.calls.isEmpty,
           warning.isDefined,
-          warning.exists(_.cause.failures.exists { case ex: Throwable => ex.getMessage.contains("500 boom") }),
+          // what failed (the status of auth's answer) and nothing it said
+          warning.exists(_.message().contains("Auth call failed: 500")),
+          !warning.exists(_.message().contains("boom")),
         )
+    },
+    test(
+      "a failed delivery and a dead-lettered one log the event type, its id and the user's id, and no identifier the event carries or the failure says",
+    ) {
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+      val email = "private.person@example.org"
+      for
+        _ <- repo.find.succeedsWith(Some(UserDirectoryRecord(userId, None)))
+        _ <- repo.claimDueEvents.succeedsWith(
+          Vector(
+            record.copy(event = OutboxEvent.UpsertUser(userId, eventId, Some(Email(email)), Some(Phone("+77001234567")), None)),
+            record.copy(attempts = config.maxAttempts - 1, event = OutboxEvent.UpsertUser(userId, eventId, Some(Email(email)), None, None)),
+          ),
+        )
+        // a failure whose message names the user, as a body or a decoded value would
+        _ <- client.upsertUser.failsWith(new RuntimeException(s"cannot upsert $email +77001234567"))
+        _ <- repo.rescheduleEvent.succeedsWith(())
+        _ <- repo.moveToDeadLetter.succeedsWith(())
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.processOnce
+        logs <- ZTestLogger.logOutput
+      yield
+        val text = logs.map(entry => entry.message() + " " + entry.cause.prettyPrint).mkString("\n")
+        assertTrue(
+          logs.exists(_.logLevel == zio.LogLevel.Warning),
+          logs.exists(_.logLevel == zio.LogLevel.Error),
+          text.contains(eventId.toString),
+          text.contains(userId.toString),
+          text.contains("UpsertUser"),
+          !text.contains(email),
+          !text.contains("+77001234567"),
+          // what is stored with the dead event is as free of it
+          !repo.moveToDeadLetter.calls.exists(_._2.contains(email)),
+        )
+    },
+    test("the dead events past the retention are deleted in batches and counted") {
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+      for
+        _ <- TestClock.setTime(java.time.Instant.parse("2027-03-01T00:00:00Z"))
+        // a full batch, then one that is not: the pass stops
+        _ <- repo.pruneDeadEvents.returnsZIOOnCall:
+          case 1 => ZIO.succeed(UserOutboxProcessor.PruneBatch)
+          case _ => ZIO.succeed(7)
+        _ <- repo.countDeadEvents.succeedsWith(42L)
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.pruneDead
+      yield assertTrue(
+        repo.pruneDeadEvents.calls.size == 2,
+        repo.pruneDeadEvents.calls.forall((before, limit) =>
+          before == java.time.Instant.parse("2027-03-01T00:00:00Z").minus(config.deadRetention) && limit == UserOutboxProcessor.PruneBatch,
+        ),
+        repo.countDeadEvents.calls.size == 1,
+      )
+    },
+    test("a failure to prune is logged and does not stop the loop") {
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+      for
+        _ <- repo.pruneDeadEvents.failsWith(new RuntimeException("database is down"))
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        _ <- processor.pruneDead
+        logs <- ZTestLogger.logOutput
+      yield assertTrue(logs.exists(_.logLevel == zio.LogLevel.Warning), repo.countDeadEvents.calls.isEmpty)
     },
     test("deletes the event on successful dispatch and emits no warning") {
       val repo = stub[UserRepository]
@@ -362,7 +435,8 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         assertTrue(
           repo.moveToDeadLetter.calls.length == 1,
           repo.moveToDeadLetter.calls.head._1 == eventId,
-          repo.moveToDeadLetter.calls.head._2 == "Permanent failure",
+          // the kind of the failure, not what it said
+          repo.moveToDeadLetter.calls.head._2 == "RuntimeException",
           repo.rescheduleEvent.calls.isEmpty,
           repo.deleteEvent.calls.isEmpty,
           error.isDefined,

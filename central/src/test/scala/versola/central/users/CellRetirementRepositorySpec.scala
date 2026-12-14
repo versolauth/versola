@@ -253,7 +253,7 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           yield assertTrue(
             result == RetireResult.Retired,
             stored.map(_.id) == Vector(cellId(2)),
-            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(cellId(1), cellId(2), later(3))),
+            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(cellId(1), Some(cellId(2)), later(3))),
             retirements.isEmpty,
           )
         },
@@ -266,16 +266,31 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             retired <- env.topology.getRetiredCells
           yield assertTrue(
             retired.filter(_.cellId.startsWith("retire-spec-")).map(row => row.cellId -> row.heir).toMap ==
-              Map(cellId(1) -> cellId(3), cellId(2) -> cellId(3)),
+              Map(cellId(1) -> Some(cellId(3)), cellId(2) -> Some(cellId(3))),
           )
         },
-        test("a cell deleted with no heir records nothing, and one that is not there is not deleted") {
+        test("a cell deleted with no heir is recorded with no heir, so that its id is taken all the same, and one that is not there is not deleted") {
           for
             _ <- cells(env, 1)
             result <- env.topology.retireCell(id = cellId(1), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
             retired <- env.topology.getRetiredCells
             missing <- env.topology.retireCell(id = cellId(1), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
-          yield assertTrue(result == RetireResult.Retired, !retired.exists(_.cellId.startsWith("retire-spec-")), missing == RetireResult.NoSuchCell)
+          yield assertTrue(
+            result == RetireResult.Retired,
+            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(cellId(1), None, t0)),
+            missing == RetireResult.NoSuchCell,
+          )
+        },
+        test("when the cell that answered for a deleted one is deleted with no heir, the row names nobody: no row names a cell that is gone") {
+          for
+            _ <- cells(env, 1, 2)
+            _ <- env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = true, unplacedHere = false, now = later(1))
+            _ <- env.topology.retireCell(id = cellId(2), heir = None, retirement = None, lost = false, unplacedHere = false, now = later(2))
+            retired <- env.topology.getRetiredCells
+          yield assertTrue(
+            retired.filter(_.cellId.startsWith("retire-spec-")).map(row => row.cellId -> row.heir).toMap ==
+              Map(cellId(1) -> None, cellId(2) -> None),
+          )
         },
         test("nothing is deleted when the retirement was cancelled, when the heir is not registered or is the cell itself") {
           for
@@ -448,7 +463,7 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             _ <-
               env.topology.retireCell(id = cellId(1), heir = Some(cellId(2)), retirement = None, lost = false, unplacedHere = false, now = later(7))
             retired <- env.topology.getRetiredCells
-          yield assertTrue(retired.exists(row => row.cellId == cellId(1) && row.heir == cellId(2) && row.retiredAt == later(7)))
+          yield assertTrue(retired.exists(row => row.cellId == cellId(1) && row.heir == Some(cellId(2)) && row.retiredAt == later(7)))
         },
       ),
     )

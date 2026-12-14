@@ -774,6 +774,9 @@ ingress:
   #   pages    -> edge:    /authorize /logout /challenge -- the pages of a sign-in, on a
   #                        host whose issuer address is an edge's (several cells). In
   #                        place of `oidc` on that host, never beside it
+  #   issuer   -> edge:    everything `oidc` is (the pages above and /token /par /introspect
+  #                        /revoke /userinfo /.well-known/): the issuer's host of a deployment
+  #                        of several cells. In place of `oidc`, `pages` and `endpoints`
   #   endpoints-> auth:    /token /par /introspect /revoke /userinfo /.well-known/ --
   #                        `oidc` without the pages, for a client that calls auth itself
   #   login    -> edge:    /login/ /complete /logout/
@@ -924,4 +927,18 @@ networkPolicy:
   # Same peer syntax as above.
   metricsFrom: []
   # More allowed peers for every port of auth and central, e.g. the load emulator's namespace.
+  # A further cell is a second release, and with the policy on neither release's auth/central accepts the other's
+  # unless both name it here (k8s/README.md, "The network between the releases"). In release 1 (central takes the
+  # further cell's auth):
+  #   extraIngress:
+  #     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola-kz2}}
+  #       podSelector: {matchLabels: {app.kubernetes.io/instance: versola-kz2, app.kubernetes.io/component: auth}}
+  # and in release 2 (auth takes release 1's central and edge):
+  #   extraIngress:
+  #     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola}}
+  #       podSelector:
+  #         matchLabels: {app.kubernetes.io/instance: versola}
+  #         matchExpressions: [{key: app.kubernetes.io/component, operator: In, values: [central, edge]}]
+  # Whatever stands between the releases must pass bodies up to 3 MiB (central -> cell arrivals), 2 MiB (tombstone
+  # import) and, from a cell to central, 100 KiB.
   extraIngress: []

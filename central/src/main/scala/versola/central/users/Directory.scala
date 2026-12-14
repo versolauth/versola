@@ -26,6 +26,18 @@ object IdentifierMac extends ByteArrayNewType
 /** An identifier as the directory holds it. */
 final case class DirectoryIdentifier(kind: IdentifierKind, mac: IdentifierMac)
 
+object DirectoryIdentifier:
+  /** The order every write of several identifiers locks and inserts them in: by kind, then by the MAC byte by byte. Two transactions that take overlapping
+    * identifiers in opposite orders wait for each other (`40P01`), so a repository sorts what it is given by this before it touches a row, whatever order the
+    * caller built it in. */
+  val storageOrder: Ordering[DirectoryIdentifier] = (a, b) =>
+    val byKind = a.kind.code.compareTo(b.kind.code)
+    if byKind != 0 then byKind
+    else
+      val left: Array[Byte] = a.mac
+      val right: Array[Byte] = b.mac
+      java.util.Arrays.compareUnsigned(left, right)
+
 /** A user and the cell that holds it; `None` is the one `auth` of an installation with no cell registered. */
 final case class UserDirectoryRecord(id: UserId, cellId: Option[CellId])
 

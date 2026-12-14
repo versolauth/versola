@@ -58,7 +58,8 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- rebalances.stop.succeedsWith(true)
         random <- ZIO.service[SecureRandom].provide(SecureRandom.live)
         fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-      yield CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, fiber)
+        signals <- MoveSignals.make
+      yield CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, fiber)
 
     /** The cell hands out `n` users, one per call, and then has no more. */
     def hasUsers(n: Int) =
@@ -187,7 +188,7 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
       for
         drain <- f.drain
         _ <- f.fingerprints.set(CellId("kz-2"), Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
-        _ <- f.hasUsers(8)
+        _ <- f.hasUsers(settings.parallel * 2)
         started <- drain.processOnce
       yield assertTrue(started == settings.parallel, f.moves.startDrain.calls.map(_._2).forall(_ == CellId("kz-3")))
     },
@@ -269,7 +270,7 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- TestRandom.feedDoubles(0.1, 0.5, 0.5, 0.5, 0.9, 0.5, 0.9, 0.5)
           _ <- rebalanceUsers(f, 4)
           _ <- drain.processOnce
-        yield assertTrue(f.moves.startRebalanceMove.calls.map(_._3) == List(CellId("kz-2"), CellId("kz-3"), CellId("kz-3"), CellId("kz-3")))
+        yield assertTrue(f.moves.startRebalanceMove.calls.map(_._3).take(4) == List(CellId("kz-2"), CellId("kz-3"), CellId("kz-3"), CellId("kz-3")))
       },
       test("a cell that is named and is not open takes nobody, and nothing is started") {
         val f = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana, CellState.Closed)), Vector(rebalanceOf(Some(CellId("kz-2")))))

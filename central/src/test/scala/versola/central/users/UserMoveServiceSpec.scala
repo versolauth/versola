@@ -60,7 +60,8 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val random = stub[SecureRandom]
     val retirements = stub[CellRetirementRepository]
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints, retirements, None)
+    val processor = stub[UserMoveProcessor]
+    val service = UserMoveService.Impl(users, moves, topology, random, fingerprints, retirements, None, UserMoveSettings(), processor)
     val ready: UIO[Unit] =
       retirements.all.succeedsWith(retiring) *> users.find.succeedsWith(held) *> topology.getCells.succeedsWith(
         registered,
@@ -70,6 +71,28 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
           case 1 => ZIO.succeed(firstMoveId)
           case _ => ZIO.succeed(secondMoveId)
 
+  private def parked(
+      moveId: UUID = firstMoveId,
+      attempts: Int = 5,
+      error: Option[String] = Some(MoveError.KeepFailed),
+      phase: MovePhase = MovePhase.Flipped,
+  ) =
+    UserMove(
+      userId = userId,
+      fromCell = CellId("kz-1"),
+      toCell = CellId("kz-2"),
+      phase = phase,
+      startedAt = Instant.EPOCH,
+      updatedAt = Instant.EPOCH,
+      attempts = attempts,
+      error = error,
+      reason = MoveReason.Admin,
+      notBefore = Instant.EPOCH,
+      departedAt = Some(Instant.EPOCH),
+      moveId = moveId,
+      digest = Some("d"),
+      liveAt = Some(Instant.EPOCH),
+    )
   private def refused(env: Env, to: String) = env.ready *> env.service.start(userId, CellId(to)).either
 
   def spec = suite("UserMoveService")(
@@ -213,6 +236,83 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
         otherPartition <- env.service.start(userId, CellId("uz-1")).either
       yield assertTrue(sameCell == Left(MoveRefusal.SameCell), otherPartition == Left(MoveRefusal.OtherPartition))
     },
+    suite("resolving a parked move")(
+      test("a user with no move has nothing to resolve") {
+        val env = Env()
+        for
+          _ <- env.moves.find.succeedsWith(None)
+          result <- env.service.resolve(userId, firstMoveId, ResolveAction.Retry).either
+        yield assertTrue(result == Left(MoveRefusal.NoMove), env.moves.unpark.calls.isEmpty, env.processor.redeliver.calls.isEmpty)
+      },
+      test("a move that is another one than the one named is not touched: it was finished and replaced") {
+        val env = Env()
+        for
+          _ <- env.moves.find.succeedsWith(Some(parked(moveId = secondMoveId)))
+          retry <- env.service.resolve(userId, firstMoveId, ResolveAction.Retry).either
+          redeliver <- env.service.resolve(userId, firstMoveId, ResolveAction.Redeliver).either
+        yield assertTrue(
+          retry == Left(MoveRefusal.MoveChanged),
+          redeliver == Left(MoveRefusal.MoveChanged),
+          env.moves.unpark.calls.isEmpty,
+          env.processor.redeliver.calls.isEmpty,
+        )
+      },
+      test("a move that is not parked is refused: at another phase, with another error, or with attempts left") {
+        val env = Env()
+        for
+          other <- ZIO.foreach(
+            List(
+              parked(phase = MovePhase.Arrived),
+              parked(phase = MovePhase.Done),
+              parked(error = Some(MoveError.CompleteFailed)),
+              parked(error = None),
+              parked(attempts = 4),
+            ),
+          )(move => env.moves.find.succeedsWith(Some(move)) *> env.service.resolve(userId, firstMoveId, ResolveAction.Retry).either)
+        yield assertTrue(
+          other.forall(_ == Left(MoveRefusal.NotParked)),
+          env.moves.unpark.calls.isEmpty,
+          env.processor.redeliver.calls.isEmpty,
+        )
+      },
+      test("retry makes the move due now, by the id named") {
+        val env = Env()
+        for
+          _ <- TestClock.setTime(Instant.parse("2027-02-01T10:00:00Z"))
+          _ <- env.moves.find.succeedsWith(Some(parked()))
+          _ <- env.moves.unpark.succeedsWith(true)
+          result <- env.service.resolve(userId, firstMoveId, ResolveAction.Retry).either
+        yield assertTrue(
+          result.isRight,
+          env.moves.unpark.calls == List((userId, firstMoveId, Instant.parse("2027-02-01T10:00:00Z"))),
+          env.processor.redeliver.calls.isEmpty,
+        )
+      },
+      test("retry of a move that was finished between the read and the write is refused as changed") {
+        val env = Env()
+        for
+          _ <- env.moves.find.succeedsWith(Some(parked()))
+          _ <- env.moves.unpark.succeedsWith(false)
+          result <- env.service.resolve(userId, firstMoveId, ResolveAction.Retry).either
+        yield assertTrue(result == Left(MoveRefusal.MoveChanged))
+      },
+      test("redeliver hands the parked move to the processor, and what the processor refuses is the answer") {
+        val env = Env()
+        val move = parked()
+        for
+          _ <- env.moves.find.succeedsWith(Some(move))
+          _ <- env.processor.redeliver.succeedsWith(())
+          done <- env.service.resolve(userId, firstMoveId, ResolveAction.Redeliver).either
+          _ <- env.processor.redeliver.failsWith(MoveRefusal.RedeliveryFailed(MoveError.CellTimeout))
+          failed <- env.service.resolve(userId, firstMoveId, ResolveAction.Redeliver).either
+        yield assertTrue(
+          done.isRight,
+          failed == Left(MoveRefusal.RedeliveryFailed(MoveError.CellTimeout)),
+          env.processor.redeliver.calls == List(move, move),
+          env.moves.unpark.calls.isEmpty,
+        )
+      },
+    ),
     test("the moves are listed as asked") {
       val env = Env()
       for

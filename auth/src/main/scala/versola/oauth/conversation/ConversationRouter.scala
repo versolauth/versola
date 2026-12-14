@@ -26,7 +26,7 @@ import versola.user.{UserDirectory, UserRepository}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.Observability
 import versola.util.{CoreConfig, Email, Phone, RoutingKey, SecureRandom}
-import zio.{Task, UIO, ZIO, ZLayer}
+import zio.{Cause, Task, UIO, ZIO, ZLayer}
 
 trait ConversationRouter:
   def getConversation(authId: AuthId): Task[Option[ConversationRecord]]
@@ -579,9 +579,17 @@ object ConversationRouter:
       else
         (conversation.registrationFlow, conversation.credential) match
           case (Some(flow), Some(credential)) =>
-            conversationService.registerVerifiedUser(authId, conversation, flow, credential).flatMap:
+            conversationService.registerVerifiedUser(authId, conversation, flow, credential, handed).flatMap:
               case RegistrationEntry.Registering(updated) => continue(updated)
               case RegistrationEntry.NotTaking(home) => notTaking(authId, conversation, credential, home, handed)
+              // The code was proven in another cell for an address that is held already: it does not make this person that user. The
+              // conversation is left with no credit for the code, and it ends as every other refusal of a handed registration does.
+              case RegistrationEntry.Refused(reason) =>
+                Observability.setError("registration_refused", Some(reason)) *>
+                  conversationService.accessDenied(
+                    authId,
+                    conversation.copy(amr = Map.empty, credential = None, registrationFlow = None, registrationStep = None),
+                  )
               case ConversationResult.WriteConflict => ZIO.succeed(ConversationResult.WriteConflict)
               case ConversationResult.ServiceUnavailable => ZIO.succeed(ConversationResult.ServiceUnavailable)
           case _ =>
@@ -673,7 +681,7 @@ object ConversationRouter:
                   case noKey: CellHandoff.NoKey =>
                     Observability.setError("handoff_key_missing", Some(noKey.getMessage)).as(ConversationResult.ServiceUnavailable)
                   case _: CellHandoff.TooLarge =>
-                    Observability.setError("handoff_too_large").as(ConversationResult.ServiceUnavailable)
+                    Observability.setError("handoff_too_large").as(ConversationResult.HandoffTooLarge)
                   case failure => ZIO.fail(failure)
                 },
                 // Gone whatever the browser does next: the sign-in continues in the other cell or not at all.
@@ -698,6 +706,11 @@ object ConversationRouter:
       )
       afterAuthenticationCredential(authId, identified, credential, proof)
 
+    /** The error code of a call to the directory that failed: `directory_timeout` when it did not answer within `directory-timeout`,
+      * `directory_unavailable` for any other failure. */
+    private def directoryErrorCode(cause: Cause[Throwable]): String =
+      if cause.failureOption.contains(UserDirectory.Timeout) then "directory_timeout" else "directory_unavailable"
+
     /** The cell `credential` goes to, when it is another than this one: the cell that holds the user, and for an address
       * nobody holds the cell central's keyed hash picks, so that the redirect does not say whether the address is
       * registered (versolauth/versola#1052). An `auth` that is no cell asks nothing: it is the only place a user can
@@ -714,7 +727,7 @@ object ConversationRouter:
           directory.homeOfAddress(credential).foldCauseZIO(
             cause =>
               ZIO.logWarningCause("Could not ask the directory which cell an address goes to; the step is refused", cause) *>
-                Observability.setError("directory_unavailable").as(Left(ConversationResult.ServiceUnavailable)),
+                Observability.setError(directoryErrorCode(cause)).as(Left(ConversationResult.ServiceUnavailable)),
             found => ZIO.right(found.filterNot(_ == own)),
           )
         case _ => ZIO.right(None)
@@ -740,7 +753,7 @@ object ConversationRouter:
               home.foldCauseZIO(
                 cause =>
                   ZIO.logWarningCause("Could not ask central which cell a sign-in belongs to; the step is refused", cause) *>
-                    Observability.setError("directory_unavailable").as(Some(ConversationResult.ServiceUnavailable)),
+                    Observability.setError(directoryErrorCode(cause)).as(Some(ConversationResult.ServiceUnavailable)),
                 {
                   // The conversation is ended by the controller once the seal is made (`end`): a request too large to
                   // seal keeps its conversation.
@@ -797,6 +810,9 @@ object ConversationRouter:
               runRegistrationStep(authId, updated, proof)
             case ConversationResult.WriteConflict =>
               ZIO.succeed(ConversationResult.WriteConflict)
+            // Only the creation of the user (`registerVerifiedUser`), which asks the directory, answers with these; positioning the registration does not.
+            case _: RegistrationEntry.NotTaking | _: RegistrationEntry.Refused =>
+              ZIO.fail(IllegalStateException("startRegistration answered an outcome of the creation of a user"))
         case None =>
           afterAuthenticationCredential(authId, conversation.withoutIdentityState, credential, proof)
 
@@ -918,7 +934,7 @@ object ConversationRouter:
     private def observeCredential(result: ConversationResult.Render): UIO[Unit] =
       result match
         case ConversationResult.BadRequest | ConversationResult.WriteConflict | ConversationResult.ServiceUnavailable |
-            ConversationResult.RenderStep(ConversationStep.AccessDenied) =>
+            ConversationResult.HandoffTooLarge | ConversationResult.RenderStep(ConversationStep.AccessDenied) =>
           AuthMetrics.stepFailed("credential")
         case _ =>
           AuthMetrics.stepPassed("credential")

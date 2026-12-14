@@ -23,3 +23,11 @@ CREATE TABLE af_sms_budget (
 
 -- Pruning deletes by age.
 CREATE INDEX af_sms_budget_minute_idx ON af_sms_budget (minute);
+
+-- The purge of a user's rows (the end of a move, a deletion: PostgresUserRepository.purge) finds the user's conversations and authorization
+-- codes by the user, and neither table has an index on it, so every purge read the whole table, which grows with every sign-in in flight.
+-- The conversation names a user twice (the user it is for, and the user of the session it was started from): the purge asks for each in a
+-- statement of its own, and each column is NULL for most rows (a conversation of nobody yet), which a partial index leaves out.
+CREATE INDEX auth_conversations_user_id_idx ON auth_conversations (user_id) WHERE user_id IS NOT NULL;
+CREATE INDEX auth_conversations_prior_session_user_id_idx ON auth_conversations (prior_session_user_id) WHERE prior_session_user_id IS NOT NULL;
+CREATE INDEX authorization_codes_user_id_idx ON authorization_codes (user_id);

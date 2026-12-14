@@ -48,7 +48,7 @@ info:
       `GET /configuration/cells/sync`, `GET /configuration/delivery-settings/sync` and the other `GET /configuration/*/sync` and `GET /configuration/*/registry` routes) refuse it again in the handler (`401`), so that the
       refusal does not rest on the group alone. A token that names an edge is accepted anywhere only as RS256 with `exp`, `iss` `edge`
       and `aud` `central`, which is what every edge signs.
-      `POST /users/registrations` claims the identifiers of a user a cell is registering and answers the user and the cell that holds it. A
+      `POST /users/registrations` claims the identifiers of a user a cell is registering and answers `{userId, cell, created}`: the user and the cell that holds it, and `created`, `true` when this claim took the identifiers for a new user and `false` when they were held already. A
       cell that takes no users (state other than `open`, or weight `0`) is refused when nobody holds the address: `409` with
       `{"error":"cell_not_taking","cell":"<the cell that takes it>"}`, or `{"error":"no_cell_takes_users"}` (no `cell`) when no cell does. The
       cell that is refused hands the verified registration to the one named. An address claimed before answers its owner, whichever cell asks, and
@@ -1735,14 +1735,14 @@ paths:
             The request is not a user id and a cell id, or the move cannot be made, with the error code of the request log:
             `user_without_cell` (the directory places the user in no cell: it has none and the configured `auth`'s cell, `auth.cell-id`, is not registered), `source_cell_not_registered`,
             `target_cell_not_registered`, `same_cell` (the target is the cell the user is in), `other_partition`
-            (the two cells are in different partitions), or `target_cell_draining`. A `closed` cell may be moved to.
+            (the two cells are in different partitions), or `target_cell_draining`. A `closed` cell may be moved to. The body of every refusal is JSON, `{"error": "<code>"}`.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
           description: No user with this id (`user_not_found`).
         '409':
           description: >-
-            A move of the user is in progress (`move_in_progress`; a finished or failed one is replaced), or the two cells are not
+            A move of the user is in progress (`move_in_progress`; a finished or failed one is replaced), the target cell is being retired (`target_cell_retiring`), or the two cells are not
             configured alike (`cell_settings_differ`, with `settings`: the names of the fingerprints that differ).
           content:
             application/json:
@@ -1755,6 +1755,53 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CellUnavailable'
+
+  /users/moves/resolve:
+    post:
+      tags: [Users]
+      summary: Get a parked move of a user out of the park
+      description: |
+        A move that the new cell answers `409 no_arrival` (or `arrival_discarded`) to after the flip is asked again 5 times and then every 6 hours, and stays
+        `flipped` with `error` `keep_failed` and `attempts` at the limit (it is "parked"): the directory names the new cell, which says it holds no arrival of
+        the move, and the old cell still holds the user as `leaving`. This is what an operator does with it, on the move named by `moveId` (so that a
+        move that was finished and replaced meanwhile is not touched):
+
+          - `retry`: the move is asked again at once, with the attempts counted again. Use it when the new cell has been looked at and is as it should be.
+          - `redeliver`: the rows are read from the old cell again (it still holds them), handed to the new cell as a new arrival of the same move, and the
+            move is finished (`keep`, then `complete`). Refused with `arrival_discarded` when the new cell discarded the arrival of this move for good (it refuses
+            it again); then only `retry` is possible after the new cell has been fixed, or the user is repaired by hand.
+
+        Audited as `user.resolve-move`. Requires `users:manage`.
+      operationId: resolveUserMove
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveUserMoveRequest'
+      responses:
+        '204':
+          description: Done. For `retry` the processor takes the move up at once; for `redeliver` the rows were delivered again and the move is finished.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The user has no move (`move_not_found`).
+        '409':
+          description: >-
+            `move_changed` (the user's move is another one than `moveId`: it was finished and replaced), `move_not_parked` (the move is not at `flipped` with
+            `keep_failed` and its attempts used up) or `arrival_discarded` (`redeliver` only: the new cell discarded the arrival of this move for good).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MoveRefused'
+        '502':
+          description: >-
+            `redelivery_failed` (`redeliver` only), with `reason`: the closed code of the step that failed (`export_failed`, `arrive_failed`,
+            `cell_unavailable`, `cell_timeout`, `envelope_busy`, `source_changed` and the others of `error` of a move). Nothing was finished; the move is still parked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MoveRefused'
 
   /users/moves:
     get:
@@ -3284,7 +3331,8 @@ paths:
         of inside that time holds history that exists nowhere else, and deleting it destroys it before its time: the request is then refused with
         `409 cell_holds_audit` (`users`, `more` when it is "at least", and `keptUntil`, the instant the history would have been kept until) unless it says `discardAudit=true`.
         The same two numbers are `auditHistory` of the cell in `GET /configuration/topology`, so that a console can warn first. `lost=true` needs
-        no confirmation: nothing can be read from a cell that is gone. The audit row of a deletion that discarded history records how many users' ("at least" when `more`).
+        no `discardAudit` (nothing can be read from a cell that is gone), but the count is taken all the same, from the directory's record of the departures and not from the cell,
+        and `lost=true` is audited as `discardAudit` is. The audit row of a deletion that discarded history records how many users' ("at least" when `more`).
       operationId: deleteCell
       parameters:
         - name: cellId
@@ -3441,8 +3489,10 @@ paths:
         Which users: not the oldest. A point is chosen at random, uniformly in time between the first and the last user
         id of the cell (the ids begin with the time they were made at), and the users from there on are taken in the order of
         their ids, wrapping to the start; users with a move that is not finished, and users whose last move failed less than
-        `user-moves.retry-after` ago, are skipped. A target that differs from `from` in settings (`GET /cell/fingerprints`)
-        or does not answer is not used.
+        `user-moves.retry-after` ago, are skipped, and so is a user whose last move, of this same rebalance, failed (a rebalance tries each user once;
+        the next rebalance, or a drain, tries again after `user-moves.retry-after`). A target that differs from `from` in settings (`GET /cell/fingerprints`)
+        or does not answer is not used. The users that cannot be moved for a reason that repeating does not change are named in `moveBlockers` of the
+        cell in `GET /configuration/topology`.
       operationId: rebalanceCell
       requestBody:
         required: true
@@ -8521,8 +8571,9 @@ components:
         retiredCells:
           type: array
           description: >-
-            The cells that were deleted, each with the cell that answers for it now. An id in it, as the cell or as the heir, is never registered again. Never
-            chained: when the heir is deleted in turn the rows that named it name its heir.
+            Every cell that was deleted, with the cell that answers for it now. An id in it, as the cell or as the heir, is never registered again. Never
+            chained: when the heir is deleted in turn the rows that named it name its heir. A cell deleted with no heir (the last of its partition, or
+            its heir deleted with none) is in the list all the same, with no `heir`: its id is taken, and nothing is routed anywhere for it.
           items:
             type: object
             properties:
@@ -8533,7 +8584,7 @@ components:
               retiredAt:
                 type: string
                 format: date-time
-            required: [cellId, heir, retiredAt]
+            required: [cellId, retiredAt]
       required: [partitions, regions, cells, retiredCells]
     CellRetirement:
       type: object
@@ -8588,6 +8639,14 @@ components:
               type: integer
               format: int64
               description: How many moves that leave the cell are not finished.
+            movedPerMinute:
+              type: number
+              format: double
+              description: >-
+                How many users left the cell per minute over the last five minutes (or since the first of them left, when that is less, and at least
+                30 seconds), read from the directory's record of departures, so that every instance of central answers the same. Present only for a cell that
+                is `draining` or has a move leaving it. Absent when nobody left the cell in the last two minutes: the rate is unknown, and nothing should be
+                estimated from it. The console divides `users` (or what a rebalance has left to move) by it for the time left.
             tokens:
               type: integer
               format: int64
@@ -8618,6 +8677,8 @@ components:
                 Set on a `draining` cell that cannot be emptied now: `no_open_cell` (no open cell of its partition with a weight above
                 0), `settings_differ` (the open cells are not configured as the cell is; the names are in `drainBlockedSettings`) or
                 `cell_unavailable` (they did not say what they are configured with). Nothing is started until one can take its users.
+            moveBlockers:
+              $ref: '#/components/schemas/MoveBlockers'
             drainBlockedSettings:
               type: array
               items:
@@ -8632,7 +8693,7 @@ components:
                 `sessions-secret`, `session-cookie-secret`, `user-agent-cookie-secret`, `antifraud-subject-secret`, `issuer`, `mutual-tls-external-url`) in which the cell differs from another cell of its
                 partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
                 compared.
-          required: [users, moving, drainBlockedSettings, settingsDiffer]
+          required: [users, moving, drainBlockedSettings, settingsDiffer, moveBlockers]
     CellHandoffKeyStatus:
       type: object
       description: >-
@@ -8702,6 +8763,50 @@ components:
         cell:
           $ref: '#/components/schemas/TopologyId'
       required: [userId, cell]
+    ResolveUserMoveRequest:
+      type: object
+      properties:
+        userId:
+          $ref: '#/components/schemas/UserId'
+        moveId:
+          type: string
+          format: uuid
+          description: The `moveId` of the parked move, as `GET /users/moves` gives it.
+        action:
+          type: string
+          enum: [redeliver, retry]
+      required: [userId, moveId, action]
+    MoveRefused:
+      type: object
+      properties:
+        error:
+          type: string
+          enum: [move_not_found, move_changed, move_not_parked, arrival_discarded, redelivery_failed]
+        reason:
+          type: string
+          description: With `redelivery_failed`, the closed code of the step that failed.
+      required: [error]
+    MoveBlockers:
+      type: object
+      description: >-
+        The users of a cell whose last move out of it failed for a reason that trying again does not change, so that a drain or a rebalance
+        of the cell does not empty it until each is looked at: `users` is how many, `first` the first few with the closed `error` code of the move
+        (`arrive_too_large`, `arrive_blocked`, `export_too_large`, `target_has_user`, `arrive_rejected`, `invalid_document`). Filter `GET /users/moves` with `cell` and `phase=failed` for all of them.
+      properties:
+        users:
+          type: integer
+          format: int64
+        first:
+          type: array
+          items:
+            type: object
+            properties:
+              userId:
+                $ref: '#/components/schemas/UserId'
+              error:
+                type: string
+            required: [userId, error]
+      required: [users, first]
     UserMove:
       type: object
       properties:
@@ -8750,6 +8855,9 @@ components:
             - source_changed
             - keep_failed
             - claim_released
+            - arrive_blocked
+            - envelope_busy
+            - cell_timeout
           description: >-
             The code of the last failure, or why the move was abandoned (`claim_released`: the old cell answered, on every attempt,
             that it has no such user, and the directory's claim for it, written more than an hour ago and with no event waiting for
@@ -8758,9 +8866,14 @@ components:
             old cell for the user, which was deleted; `source_changed`: the user's rows at the old cell kept changing while they
             were handed over). `departure_exists`: another move of the user is leaving the old cell. `depart_busy`: a change of the user's rows at the old cell did not finish in
             time for the move to begin; tried again like `depart_failed`. `arrive_rejected`: the new
-            cell refused the envelope (`400`); `arrive_too_large`: the new cell answered `413`, and `export_too_large`: the old cell did, to the export: the user's data is larger
-            than a cell accepts (a document of 1 MiB in a request of 3 MiB; fixed limits of `auth`, not settings). Repeating does not change it:
-            revoke some of the user's sessions and refresh tokens, which are most of what a large document is made of, and move the user again; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
+            cell refused the envelope (`400`); `arrive_too_large`: the new cell answered `413 too_large` (its own code), and `export_too_large`: the old cell did, to the export: the user's data is larger
+            than a cell accepts (a document of 1 MiB in a request of 3 MiB; fixed limits of `auth`, not settings). The export trims what can be rebuilt (devices), so
+            what is left is passkeys, roles or core data; repeating does not change it: reduce those and move the user again. `arrive_blocked`: a `413` with no
+            code of the cell's: something between central and the cell (a proxy, a gateway) refused the size of the request; check its body-size limit on that path
+            (arrivals are up to 3 MiB). `envelope_busy`: the cell answered `503 envelope_busy` (an envelope of the user is being made or read there); retried after a short wait and
+            not counted as an attempt, like `depart_busy`. `cell_timeout`: the cell did not answer within `user-moves.call-timeout` (10 s; `transfer-timeout`, 60 s, for the call that
+            carries the rows); retried like `cell_unavailable`. Of these `arrive_too_large`, `arrive_blocked`, `export_too_large`, `target_has_user`, `arrive_rejected` end the move
+            at once (they are permanent: more attempts would give the same answer), and `invalid_document` is tried again as before; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
             scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival; when it answers that it has no
             arrival of the move to keep (`409 no_arrival`), which repeating does not change, the move is asked again 5 times with
             the usual backoff and then every 6 hours, and stays `flipped` with this code and the attempts counted until an

@@ -27,7 +27,20 @@ trait UserService:
       roleIds: Set[RoleId],
   ): IO[Throwable | DepartureRefusal, UserRecord]
 
+  /** The account of a registration whose credential another cell verified (versolauth/versola#1052), which this cell may only create:
+    * fails with [[UserService.HandedRegistrationRefused]] when the credential is held already, according to central's claim or to this
+    * cell's own database, and then nothing is written for any user.
+    */
+  def registerHanded(
+      credential: Either[Email, Phone],
+      tenantId: TenantId,
+      roleIds: Set[RoleId],
+  ): IO[Throwable | UserService.HandedRegistrationRefused, UserRecord]
+
 object UserService:
+  /** A registration handed in by another cell would not create a user: the credential is held already. `reason` is for the error record. */
+  final case class HandedRegistrationRefused(reason: String) extends RuntimeException(reason)
+
   /** The credential is held by a user of another cell, which this cell cannot create or sign in. */
   final case class HomeCellElsewhere(cell: RoutingKey.CellId) extends RuntimeException(s"the user is held by cell '$cell'")
 
@@ -53,15 +66,36 @@ object UserService:
           Observability.setError("user_home_cell_elsewhere", Some(s"the credential belongs to a user of cell '$home'")) *>
             ZIO.fail(UserService.HomeCellElsewhere(home))
         user <- userRepository.register(claim.userId, credential, tenantId, roleIds)
-        _ <- audit.log(
-          AuditDraft(
-            kind = AuthAuditKinds.AccountRegistered,
-            outcome = AuditOutcome.success,
-            reason = None,
-            actor = None,
-            userId = Some(user.id),
-            target = None,
-            details = AuthAuditDetails.Account(via = "registration", detail = None),
-          ),
-        )
+        _ <- registered(user)
       yield user
+
+    override def registerHanded(
+        credential: Either[Email, Phone],
+        tenantId: TenantId,
+        roleIds: Set[RoleId],
+    ): IO[Throwable | UserService.HandedRegistrationRefused, UserRecord] =
+      for
+        claim <- directory.claim(credential)
+        // What is proven by a seal is that the credential was verified, not that it is nobody's: an account that exists is not
+        // continued from it, here or in the directory.
+        _ <- ZIO.fail(UserService.HandedRegistrationRefused("the credential is held by a user already")).unless(claim.created)
+        _ <- ZIO.foreachDiscard(claim.cell.filterNot(config.cellId.contains)): home =>
+          Observability.setError("user_home_cell_elsewhere", Some(s"the credential belongs to a user of cell '$home'")) *>
+            ZIO.fail(UserService.HomeCellElsewhere(home))
+        user <- userRepository.registerNew(claim.userId, credential, tenantId, roleIds)
+          .someOrFail(UserService.HandedRegistrationRefused("the credential is held by a user of this cell already"))
+        _ <- registered(user)
+      yield user
+
+    private def registered(user: UserRecord) =
+      audit.log(
+        AuditDraft(
+          kind = AuthAuditKinds.AccountRegistered,
+          outcome = AuditOutcome.success,
+          reason = None,
+          actor = None,
+          userId = Some(user.id),
+          target = None,
+          details = AuthAuditDetails.Account(via = "registration", detail = None),
+        ),
+      )

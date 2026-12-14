@@ -651,7 +651,8 @@ object SSOClient:
 
       for
         // A refresh token naming a cell this deployment does not have is one it never issued.
-        initial <- pick(CellRouting.ByValue(refreshToken)).catchSome { case _: CellRoutingError => ZIO.fail(InvalidGrant) }
+        initial <- pick(CellRouting.ByValue(refreshToken)).catchSome:
+          case _: (CellRoutingError.Unknown | CellRoutingError.Malformed) => ZIO.fail(InvalidGrant)
         result <- routed(initial): cell =>
           submit(cell, clientId, credential, "token", form, onNoAnswer = failure => failure): response =>
             if response.status.isSuccess then response.bodyAs[TokenResponse]
@@ -667,7 +668,8 @@ object SSOClient:
     ): IO[Throwable | SSOClient.UserInfoUnauthorized.type, Json.Obj] =
       for
         named <- cellOf(accessToken)
-        initial <- pick(CellRouting.ByHeader(named)).catchSome { case _: CellRoutingError => ZIO.fail(SSOClient.UserInfoUnauthorized) }
+        initial <- pick(CellRouting.ByHeader(named)).catchSome:
+          case _: (CellRoutingError.Unknown | CellRoutingError.Malformed) => ZIO.fail(SSOClient.UserInfoUnauthorized)
         result <- routed(initial)(userInfoAt(_, accessToken, binding))
       yield result
 

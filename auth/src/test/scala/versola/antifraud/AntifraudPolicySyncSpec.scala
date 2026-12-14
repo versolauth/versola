@@ -234,6 +234,33 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         env.whole == List((List(entry), 8L)),
       )
     },
+    test("the age of the copy is published as 0 from the start, before the first success, and as the time of the success after it") {
+      val env = Env()
+      def synced = Metric.gauge("antifraud_policy_synced_timestamp_seconds").value.map(_.value)
+      val at = Instant.parse("2026-12-01T10:00:00Z")
+      for
+        // the clock is set before the sync is built: its fiber sleeps from then, and the clock is not moved over it again
+        _ <- TestClock.setTime(at)
+        // another instance of the gauge may hold a time from an earlier case: the start sets it to 0
+        _ <- Metric.gauge("antifraud_policy_synced_timestamp_seconds").set(12345.0)
+        _ <- env.copyAt(settingsVersion = Some(4), listsVersion = 7)
+        _ <- env.source.state.failsWith(RuntimeException("central is down"))
+        sync <- ZIO.scoped(
+          AntifraudPolicySync.live.build.map(_.get[AntifraudPolicySync]).flatMap: sync =>
+            synced.map(value => (sync, value)),
+        ).provideSome[Scope](
+          ZLayer.succeed[AntifraudPolicySource](env.source),
+          ZLayer.succeed[AntifraudSettingsRepository](env.settings),
+          ZLayer.succeed[AntifraudListRepository](env.lists),
+          ZLayer.succeed(AntifraudTuningStore.Settings(refreshInterval = 1.hour)),
+        )
+        (_, whileDown) = sync
+        _ <- env.source.state.succeedsWith(PolicyState(settingsVersion = 4, settings = Some(tuning), listsVersion = 7, listsDigest = emptyDigest))
+        _ <- env.source.lists.succeedsWith(PolicyLists(version = 7, full = true, entries = Nil, removed = Nil, digest = emptyDigest))
+        _ <- env.sync.sync
+        afterSuccess <- synced
+      yield assertTrue(whileDown == 0.0, afterSuccess > 0.0)
+    },
     // versolauth/versola#1052: the lists are copied by delta.
     test("asks for the lists with the version of the copy") {
       val env = Env()
@@ -571,4 +598,4 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
         env.whole == List((List(entry), 8L)),
       )
     },
-  )
+  ) @@ TestAspect.sequential

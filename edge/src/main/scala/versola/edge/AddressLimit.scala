@@ -73,6 +73,9 @@ object AddressLimit:
     // The pages of a sign-in are auth's (IssuerFront): what is counted and refused on them is auth's to decide, with the
     // caller's address passed on.
     else if pattern == IssuerFront.Authorize || pattern == IssuerFront.Logout || pattern.startsWith(IssuerFront.Challenge) then Kind.Skip
+    // The endpoints a client calls on the issuer's address are auth's too (IssuerEndpoints): its own limits on client authentication and
+    // on the endpoints count what edge would, with the caller's address passed on, and a 401 of a token call is not a failed sign-in of edge's.
+    else if IssuerEndpoints.served(pattern) then Kind.Skip
     else if pattern.startsWith("/login/") || pattern == "/complete" || pattern.startsWith("/native/start/") ||
       pattern.startsWith("/native/complete/") || pattern.startsWith("/logout/")
     then Kind.Entry

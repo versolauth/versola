@@ -93,6 +93,7 @@ import versola.central.users.{
   AuthClient,
   CellDrain,
   CellFingerprints,
+  CellMetrics,
   CellRebalanceController,
   CellRebalanceRepository,
   CellRebalanceService,
@@ -100,6 +101,7 @@ import versola.central.users.{
   CellRetirementRepository,
   DirectoryKey,
   DirectoryPlacementProcessor,
+  MoveSignals,
   ServiceController,
   UserController,
   UserMoveController,
@@ -244,6 +246,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuditReportService &
       AuditSources &
       UserOutboxProcessor &
+      MoveSignals &
       UserMoveProcessor &
       DirectoryPlacementProcessor &
       HandoffKeyProcessor &
@@ -456,6 +459,10 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuditReportService.live >++>
       DirectoryKey.live >++>
       UserService.live >++>
+      // the processor and the drain loop wake one another through it
+      MoveSignals.live >++>
+      // before the service of moves: it hands a parked move to the processor to be delivered again
+      UserMoveProcessor.live >++>
       UserMoveService.live >++>
       CellRebalanceService.live >++>
       AntifraudListDigests.live >++>
@@ -464,10 +471,12 @@ object PostgresCentralApp extends VersolaApp("central"):
       AntifraudCountersService.live >++>
       AntifraudStatusService.live >++>
       UserOutboxProcessor.live >++>
-      UserMoveProcessor.live >++>
       DirectoryPlacementProcessor.live >++>
       HandoffKeyProcessor.live >++>
       CellDrain.live >++>
+      // the gauges an alert on a drain that does not empty is written from
+      CellMetrics.live >++>
+      CellMetrics.reporting >++>
       CellRetirementProcessor.live >++>
       // Renews the certificates central issued, for as long as it runs. A no-op where
       // `client-certificates` is not configured.

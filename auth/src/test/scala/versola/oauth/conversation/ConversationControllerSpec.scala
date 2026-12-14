@@ -701,10 +701,10 @@ object ConversationControllerSpec extends UnitSpecBase:
         expectedLocation = "/challenge/handoff?ui_locale=ru",
       ),
       notSentOnTestCase(
-        description = "keeps its conversation and answers the step's service unavailable when the request is too large to seal",
+        description = "keeps its conversation and answers with the page text of its own when the request is too large to seal",
         seal = Left(CellHandoff.TooLarge(9000)),
         ended = true,
-        expected = ConversationResult.ServiceUnavailable,
+        expected = ConversationResult.HandoffTooLarge,
       ),
       notSentOnTestCase(
         description = "keeps its conversation and answers the step's service unavailable when the home cell has no key to seal for",
@@ -729,10 +729,10 @@ object ConversationControllerSpec extends UnitSpecBase:
         expected = Left("/challenge/registration"),
       ),
       registrationTestCase(
-        description = "keeps its conversation and answers the step's service unavailable when the request is too large to seal",
+        description = "keeps its conversation and answers with the page text of its own when the request is too large to seal",
         seal = Left(CellHandoff.TooLarge(9000)),
         ended = true,
-        expected = Right(ConversationResult.ServiceUnavailable),
+        expected = Right(ConversationResult.HandoffTooLarge),
       ),
       registrationTestCase(
         description = "keeps its conversation and answers the step's service unavailable when the cell has no key to seal for",
@@ -974,25 +974,6 @@ object ConversationControllerSpec extends UnitSpecBase:
           ).addHeader(conversationCookie),
         )
       yield assertTrue(response.status == Status.InternalServerError)
-    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
-    test("requests without a conversation cookie are rejected with 400") {
-      for
-        client <- ZIO.service[Client]
-        router = stub[ConversationRouter]
-        configuration = stub[OAuthConfigurationService]
-        renderService = stub[ConversationRenderService]
-        tracing <- NoopTracing.layer.build
-        _ <- TestClient.addRoutes(
-          Observability.handleErrors(
-            ConversationController.routes.provideEnvironment(
-              ZEnvironment(router) ++ ZEnvironment(TestEnvConfig.coreConfig) ++ ZEnvironment(configuration) ++ ZEnvironment(
-                renderService,
-              ) ++ ZEnvironment(stub[CellHandoff]) ++ tracing,
-            ),
-          ),
-        )
-        response <- client.batched(Request.get(URL.empty / "challenge"))
-      yield assertTrue(response.status == Status.BadRequest)
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
     test("GET /challenge/passkey/options returns 400 when the router yields no options") {
       for
@@ -1347,6 +1328,31 @@ object ConversationControllerSpec extends UnitSpecBase:
           ).addHeader(conversationCookie),
         )
       yield assertTrue(response.status == Status.SeeOther, router.submit.calls.nonEmpty)
+    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
+    test("GET /challenge with no conversation cookie is answered with the page of a conversation that expired, not a bare 400") {
+      for
+        client <- ZIO.service[Client]
+        router = stub[ConversationRouter]
+        configuration = stub[OAuthConfigurationService]
+        renderService = stub[ConversationRenderService]
+        tracing <- NoopTracing.layer.build
+        _ <- renderService.renderExpiredUnknown.succeedsWith(Response.text("conversation-expired"))
+        _ <- TestClient.addRoutes(
+          Observability.handleErrors(
+            ConversationController.routes.provideEnvironment(
+              ZEnvironment(router) ++ ZEnvironment(TestEnvConfig.coreConfig) ++ ZEnvironment(configuration) ++ ZEnvironment(
+                renderService,
+              ) ++ ZEnvironment(stub[CellHandoff]) ++ tracing,
+            ),
+          ),
+        )
+        response <- client.batched(Request.get(URL.empty / "challenge"))
+        body <- response.body.asString
+      yield assertTrue(
+        response.status == Status.Ok,
+        body.contains("conversation-expired"),
+        renderService.renderExpiredUnknown.calls.size == 1,
+      )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
     test("GET /challenge with a malformed conversation cookie is rejected with 400") {
       for

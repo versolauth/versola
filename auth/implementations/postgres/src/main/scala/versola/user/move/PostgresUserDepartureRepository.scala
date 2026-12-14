@@ -12,6 +12,7 @@ import zio.{Chunk, Clock, Duration, IO, Task, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
+import scala.util.Try
 
 class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRepository, BasicCodecs:
 
@@ -52,7 +53,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
         sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
             VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving.value}, $at)
             ON CONFLICT (user_id) DO NOTHING""".update.run() > 0
-      if written then PostgresUserDepartureRepository.notifyChanged()
+      if written then PostgresUserDepartureRepository.notifyAdded(users = List(userId), tokens = false, sessions = false)
       written
     .catchSome:
       case failure if UserWriteFence.isLockTimeout(failure) => ZIO.fail(DepartureBusy)
@@ -248,28 +249,89 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
               WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ${row.userId})
                 AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_id = ${row.userId})
               ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""".update.run()
-      if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then PostgresUserDepartureRepository.notifyChanged()
+      if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then
+        PostgresUserDepartureRepository.notifyAdded(users = users.map(_.userId), tokens = rows.tokens.nonEmpty, sessions = rows.sessions.nonEmpty)
 
-  override def removeExpiredTombstones: Task[Int] =
+  override def removeExpiredTombstones(movedBefore: Instant): Task[Int] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("remove-expired-departed-rows"):
-        sql"DELETE FROM departed_refresh_tokens WHERE expires_at <= $now".update.run() +
-          sql"DELETE FROM departed_sessions WHERE expires_at <= $now".update.run() +
-          sql"DELETE FROM departed_users WHERE expires_at <= $now".update.run()
+      val batch = PostgresUserDepartureRepository.CleanupBatch
+      // One bounded statement in a transaction of its own, repeated while it fills the batch and for at most `CleanupBatchesPerPass` rounds of
+      // each kind: what is left waits for the next pass.
+      def drain(operation: String)(delete: DbTx ?=> Int): Task[Int] =
+        def loop(total: Int, rounds: Int): Task[Int] =
+          xa.transactMeasured(operation)(delete).flatMap: removed =>
+            if removed >= batch && rounds + 1 < PostgresUserDepartureRepository.CleanupBatchesPerPass then loop(total + removed, rounds + 1)
+            else ZIO.succeed(total + removed)
+        loop(total = 0, rounds = 0)
+      for
+        tokens <- drain("remove-expired-departed-refresh-tokens"):
+          sql"""DELETE FROM departed_refresh_tokens
+                WHERE id IN (SELECT id FROM departed_refresh_tokens WHERE expires_at <= $now LIMIT $batch)""".update.run()
+        sessions <- drain("remove-expired-departed-sessions"):
+          sql"""DELETE FROM departed_sessions
+                WHERE id IN (SELECT id FROM departed_sessions WHERE expires_at <= $now LIMIT $batch)""".update.run()
+        users <- drain("remove-expired-departed-users"):
+          sql"""DELETE FROM departed_users
+                WHERE user_id IN (SELECT user_id FROM departed_users WHERE expires_at <= $now LIMIT $batch)""".update.run()
+        // A literal `'moved'`, as in the other statements that read the partial index on it.
+        moved <- drain("remove-moved-departures"):
+          sql"""DELETE FROM user_departures
+                WHERE user_id IN (
+                  SELECT user_id FROM user_departures
+                  WHERE state = 'moved' AND at < $movedBefore AND moved_out_audit IS NULL
+                  LIMIT $batch
+                )""".update.run()
+      yield tokens + sessions + users + moved
 
 object PostgresUserDepartureRepository:
+  /** The most rows one statement of the cleanup of expired rows deletes. */
+  val CleanupBatch: Int = 5000
+
+  /** The most statements of one kind a pass of the cleanup runs: a pass deletes at most `CleanupBatch` times this many rows of a kind. */
+  val CleanupBatchesPerPass: Int = 200
+
   /** The most a count of the summary reads: see `summary`. */
   val SummaryCap: Int = 1000000
 
   /** The channel a write of a departure row, or of a tombstone, notifies on; [[PostgresDepartureNotifications]] listens on it. */
   val Channel = "user_departure"
 
-  /** In the transaction of the write: delivered when it commits, so that a reload which follows it reads the row. Only what adds a row is
-    * announced. A row that goes (a cancelled departure, an expired tombstone, a user that arrived) leaves the view holding more than it
-    * needs, which sends a request to the database and answers nothing wrongly; the next reload drops it. */
-  private[versola] def notifyChanged()(using DbCon): Unit =
-    sql"SELECT 1 FROM pg_notify($Channel, '')".query[Int].run()
+  /** The most users one notification names: a payload is limited to 8000 bytes, and a user takes 38 of them. */
+  private val UsersPerNotification = 100
+
+  /** In the transaction of the write: delivered when it commits, so that the view of [[UserDepartures]] takes in what the write added. Only what
+    * adds a row is announced. A row that goes (a cancelled departure, an expired tombstone, a user that arrived) leaves the view holding more
+    * than it needs, which sends a request to the database and answers nothing wrongly; the next reload drops it.
+    *
+    * The payload is a list of items separated by commas: `u:<user id>` for a user that has a departure row or a tombstone now, `t` for a refresh
+    * token tombstone stored, `s` for a browser session tombstone stored. A payload that this build cannot read (an item it does not know, an
+    * empty one that an older build sends) is read as "something changed" and the view is read again: [[parseNotification]]. */
+  private[versola] def notifyAdded(users: Seq[UUID], tokens: Boolean, sessions: Boolean)(using DbCon): Unit =
+    val flags = (if tokens then List("t") else Nil) ++ (if sessions then List("s") else Nil)
+    val groups = users.grouped(UsersPerNotification).toList match
+      case Nil => List(Nil)
+      case several => several
+    groups.zipWithIndex.foreach: (group, index) =>
+      // The flags go with the first notification only.
+      val items = (if index == 0 then flags else Nil) ++ group.map(user => s"u:$user")
+      sql"SELECT 1 FROM pg_notify($Channel, ${items.mkString(",")})".query[Int].run()
     ()
+
+  /** What a notification of [[Channel]] says; none when it cannot be read, which is a reason to read everything again. */
+  private[versola] def parseNotification(payload: String): Option[DepartureEvent] =
+    if payload.isBlank then None
+    else
+      payload
+        .split(',')
+        .toList
+        .map(_.trim)
+        .foldLeft(Option((Set.empty[UserId], false, false))):
+          case (Some((users, _, sessions)), "t") => Some((users, true, sessions))
+          case (Some((users, tokens, _)), "s") => Some((users, tokens, true))
+          case (Some((users, tokens, sessions)), item) if item.startsWith("u:") =>
+            Try(UUID.fromString(item.drop(2))).toOption.map(user => (users + UserId(user), tokens, sessions))
+          case _ => None
+        .map((users, tokens, sessions) => DepartureEvent.Added(users = users, tokens = tokens, sessions = sessions))
 
   def live: ZLayer[TransactorZIO, Nothing, UserDepartureRepository] =
     ZLayer.fromFunction(PostgresUserDepartureRepository(_))

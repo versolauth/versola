@@ -2,13 +2,14 @@ package versola.user.move
 
 import versola.oauth.client.model.TenantId
 import versola.user.move.MoveShape.LeftOut
-import versola.user.move.UserMoveRepositorySpec.{documentOne, documentUnusable, knowsAll, now, sessionOne, sessionTwo, tokenExpiry}
+import versola.user.move.UserMoveRepositorySpec.{agentOne, documentOne, documentUnusable, knowsAll, now, sessionOne, sessionTwo, tokenExpiry}
 import versola.util.UnitSpecBase
 import zio.Chunk
 import zio.json.ast.Json
 import zio.test.*
 
 import java.nio.ByteBuffer
+import java.util.UUID
 
 /** Which rows of a user travel (versolauth/versola#1051): the one rule the export leaves rows out by and the arrival refuses by. */
 object MoveShapeSpec extends UnitSpecBase:
@@ -21,6 +22,22 @@ object MoveShapeSpec extends UnitSpecBase:
       familyId = family,
       issuedAt = now.plusSeconds(issuedAt),
       expiresAt = tokenExpiry,
+    )
+
+  /** `documentOne` with no remembered devices: the order the tokens and sessions are given up in is judged with the devices out of the way. */
+  /** The devices the sessions of `documentOne` belong to. */
+  private val inUse = documentOne.sessions.map(_.userAgentId).toSet
+
+  private val bare = documentOne.copy(userAgents = Nil)
+
+  /** A remembered device that no session of `documentOne` names, with a user agent string of `rawLength` characters; `lastUsed` seconds
+    * after `now` is when its cookie expires. */
+  private def spareAgent(n: Int, lastUsed: Long, rawLength: Int = 700) =
+    agentOne.copy(
+      id = UUID.fromString(f"0198e5a0-0000-7000-8000-${n.toLong + 0x1000000L}%012x"),
+      raw = Some("M" * rawLength),
+      createdAt = now.minusSeconds(100000),
+      expiresAt = now.plusSeconds(lastUsed),
     )
 
   def spec = suite("MoveShape")(
@@ -92,7 +109,7 @@ object MoveShapeSpec extends UnitSpecBase:
       },
       test("leaves out the oldest families, the fewest that make it fit, and counts their rows") {
         val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
-        val document = documentOne.copy(refreshTokens = families)
+        val document = bare.copy(refreshTokens = families)
         // room for a fixed number of tokens: the size of the document with the 10 newest
         val tenNewest = document.copy(refreshTokens = families.drop(30))
         val cap = UserMoveDocument.encode(tenNewest).length
@@ -109,7 +126,7 @@ object MoveShapeSpec extends UnitSpecBase:
         val recent = tokenAt(1, "family-a", 100)
         val old = tokenAt(2, "family-a", 1)
         val other = tokenAt(3, "family-b", 50)
-        val document = documentOne.copy(refreshTokens = List(recent, old, other))
+        val document = bare.copy(refreshTokens = List(recent, old, other))
         val cap = UserMoveDocument.encode(document.copy(refreshTokens = List(recent, old))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         assertTrue(shaped.document.refreshTokens.map(_.id).toSet == Set(recent.id, old.id), shaped.leftOut == Map(LeftOut.TokenOverCap -> 1))
@@ -117,7 +134,7 @@ object MoveShapeSpec extends UnitSpecBase:
       test("with every refresh token gone and the document still over the cap, the sessions closest to expiry go, the fewest that make it fit") {
         val nearest = sessionTwo // idle in half an hour: the earlier of its two expiries
         val later = sessionOne.copy(publicId = "v1.kz-1.later", id = Chunk.fill(32)(78.toByte), idleExpiresAt = Some(now.plusSeconds(7200)))
-        val document = documentOne.copy(sessions = List(sessionOne, nearest, later))
+        val document = bare.copy(sessions = List(sessionOne, nearest, later))
         val withoutTokens = document.copy(refreshTokens = Nil)
         val cap = UserMoveDocument.encode(withoutTokens.copy(sessions = List(sessionOne, later))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
@@ -134,7 +151,7 @@ object MoveShapeSpec extends UnitSpecBase:
       },
       test("a session is given up only when the refresh tokens alone cannot make the document fit") {
         val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
-        val document = documentOne.copy(refreshTokens = families)
+        val document = bare.copy(refreshTokens = families)
         val cap = UserMoveDocument.encode(document.copy(refreshTokens = families.drop(30))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         assertTrue(shaped.document.sessions == documentOne.sessions, !shaped.leftOut.contains(LeftOut.SessionOverCap))
@@ -156,6 +173,97 @@ object MoveShapeSpec extends UnitSpecBase:
         val cap = UserMoveDocument.encode(MoveShape.unusable(document, knowsAll).document).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         assertTrue(!shaped.leftOut.contains(LeftOut.TokenOverCap), shaped.leftOut(LeftOut.TokenUnknownClient) == 1)
+      },
+    ),
+    suite("remembered devices")(
+      test(
+        "two thousand devices over the cap are left out before any token or session, the fewest that make it fit, spare ones before those of a session",
+      ) {
+        val spare = (0 until 2000).toList.map(n => spareAgent(n, lastUsed = n.toLong + 1))
+        val document = documentOne.copy(userAgents = documentOne.userAgents ++ spare)
+        val shaped = MoveShape.shape(document, knowsAll, Cap).get
+        val kept = shaped.document.userAgents
+        val keptSpare = kept.filterNot(agent => inUse.contains(agent.id))
+        val left = document.userAgents.filterNot(agent => kept.exists(_.id == agent.id))
+        assertTrue(
+          UserMoveDocument.encode(document).length > Cap,
+          UserMoveDocument.encode(shaped.document).length <= Cap,
+          // devices went, and only they
+          shaped.leftOut == Map(LeftOut.UserAgentOverCap -> left.size),
+          left.nonEmpty,
+          shaped.document.refreshTokens == document.refreshTokens,
+          shaped.document.sessions == document.sessions,
+          // the devices of the sessions stay, and so do the most recently used of the others: the least recently used went first
+          documentOne.userAgents.filter(agent => inUse.contains(agent.id)).forall(agent => kept.exists(_.id == agent.id)),
+          keptSpare.map(_.expiresAt).min.isAfter(left.map(_.expiresAt).max),
+          // the fewest: one device more would not have fit
+          UserMoveDocument.encode(shaped.document.copy(userAgents = kept :+ left.maxBy(_.expiresAt))).length > Cap,
+        )
+      },
+      test("eight thousand devices go whole when the document fits without any, and the tokens and sessions are not touched") {
+        val spare = (0 until 8000).toList.map(n => spareAgent(n, lastUsed = n.toLong + 1))
+        val document = documentOne.copy(userAgents = documentOne.userAgents ++ spare)
+        val shaped = MoveShape.shape(document, knowsAll, Cap).get
+        assertTrue(
+          UserMoveDocument.encode(document).length > 2 * Cap,
+          UserMoveDocument.encode(shaped.document).length <= Cap,
+          shaped.document.refreshTokens == document.refreshTokens,
+          shaped.document.sessions == document.sessions,
+          !shaped.leftOut.contains(LeftOut.TokenOverCap),
+          !shaped.leftOut.contains(LeftOut.SessionOverCap),
+          shaped.leftOut(LeftOut.UserAgentOverCap) + shaped.document.userAgents.size == document.userAgents.size,
+          shaped.document.userAgents.nonEmpty,
+          documentOne.userAgents.filter(agent => inUse.contains(agent.id)).forall(agent => shaped.document.userAgents.exists(_.id == agent.id)),
+        )
+      },
+      test("a device no session belongs to goes before one a session belongs to, whatever it was last used, and the least recently used first") {
+        val oldest = agentOne.copy(id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000d1"), expiresAt = now.plusSeconds(1))
+        val older = spareAgent(1, lastUsed = 10)
+        val newer = spareAgent(2, lastUsed = 20)
+        // the oldest device is the one of the session; the two others are spare
+        val withSession = sessionOne.copy(userAgentId = oldest.id)
+        val document = documentOne.copy(userAgents = List(oldest, older, newer), sessions = List(withSession), refreshTokens = Nil)
+        val withoutOlder = document.copy(userAgents = List(oldest, newer))
+        val withoutBoth = document.copy(userAgents = List(oldest))
+        val one = MoveShape.shape(document, knowsAll, UserMoveDocument.encode(withoutOlder).length).get
+        val two = MoveShape.shape(document, knowsAll, UserMoveDocument.encode(withoutBoth).length).get
+        assertTrue(
+          one.document.userAgents.map(_.id) == List(oldest.id, newer.id),
+          one.leftOut == Map(LeftOut.UserAgentOverCap -> 1),
+          two.document.userAgents.map(_.id) == List(oldest.id),
+          two.leftOut == Map(LeftOut.UserAgentOverCap -> 2),
+        )
+      },
+      test(
+        "devices are given up whole, then the tokens: with every device gone and the document still over the cap, tokens go and the devices are counted",
+      ) {
+        val spare = (0 until 5).toList.map(n => spareAgent(n, lastUsed = n.toLong + 1))
+        val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
+        val document = documentOne.copy(userAgents = documentOne.userAgents ++ spare, refreshTokens = families)
+        val cap = UserMoveDocument.encode(document.copy(userAgents = Nil, refreshTokens = families.drop(30))).length
+        val shaped = MoveShape.shape(document, knowsAll, cap).get
+        assertTrue(
+          shaped.document.userAgents.isEmpty,
+          shaped.leftOut(LeftOut.UserAgentOverCap) == document.userAgents.size,
+          shaped.leftOut(LeftOut.TokenOverCap) == 30,
+        )
+      },
+    ),
+    suite("bounds")(
+      test("every collection of the move document has a bound, so that a collection added to it must be given one") {
+        val collections = classOf[UserMoveDocument].getDeclaredFields.toList
+          .filter(field => classOf[scala.collection.Iterable[?]].isAssignableFrom(field.getType))
+          .map(_.getName)
+        assertTrue(
+          collections.nonEmpty,
+          collections.toSet == MoveShape.Bounds.keySet,
+          MoveShape.Bounds.values.forall:
+            case MoveShape.Bound.Limited(why) => why.nonEmpty
+            case MoveShape.Bound.Trimmed(_) => true,
+          // a trimmed collection is counted under a code of its own
+          MoveShape.Bounds.values.collect { case MoveShape.Bound.Trimmed(leftOut) => leftOut.code }.toSet ==
+            Set("token_over_cap", "session_over_cap", "user_agent_over_cap"),
+        )
       },
     ),
   )

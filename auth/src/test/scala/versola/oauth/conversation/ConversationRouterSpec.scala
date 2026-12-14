@@ -1022,6 +1022,34 @@ object ConversationRouterSpec extends UnitSpecBase:
           (noneResult, _) <- env.router.submitRegistered(authId, handedRegistration, None, None)
         yield assertTrue(result == denied, noneResult == denied, env.handoff.sealRegistration.calls.isEmpty)
       },
+      test("is refused, ends on the access-denied step, and gives the code no credit, when the address is held already") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val denied = ConversationResult.RenderStep(ConversationStep.AccessDenied)
+        for
+          _ <- taken(env)
+          _ <- env.configService.registrationFor.succeedsWith(Some(tenantRegistrationFlow))
+          _ <- env.conversationRepository.overwrite.succeedsWith(true)
+          _ <- env.otpConversationService.registerVerifiedUser.succeedsWith(RegistrationEntry.Refused("the credential is held by a user already"))
+          _ <- env.otpConversationService.accessDenied.succeedsWith(denied)
+          (result, _, code) <- logContext.locallyWith(identity)(
+            env.router.submitRegistered(authId, handedRegistration, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
+          )
+          ended = env.otpConversationService.accessDenied.calls.map(_._2)
+        yield assertTrue(
+          result == denied,
+          code.contains("registration_refused"),
+          // the registration is made through the create-only path
+          env.otpConversationService.registerVerifiedUser.calls.map(_._5) == List(true),
+          ended.size == 1,
+          ended.head.amr.isEmpty,
+          ended.head.credential.isEmpty,
+          ended.head.userId.isEmpty,
+          ended.head.registrationStep.isEmpty,
+          env.otpConversationService.offerSetPassword.calls.isEmpty,
+          env.otpConversationService.finish.calls.isEmpty,
+          env.handoff.sealRegistration.calls.isEmpty,
+        )
+      },
       test("is refused, and nothing is registered, for a request of another tenant than the one that verified it") {
         val env = Env(TestEnvConfig.cellCoreConfig)
         val denied = ConversationResult.RenderStep(ConversationStep.AccessDenied)
@@ -1203,6 +1231,33 @@ object ConversationRouterSpec extends UnitSpecBase:
           sealedTimes = env.handoff.seal.calls.size
         yield assertTrue(result == ConversationResult.ServiceUnavailable, prepared == 0, sealedTimes == 0)
       },
+      test(
+        "a directory that does not answer in time refuses the step as unavailable, under the code directory_timeout, and any other failure under directory_unavailable",
+      ) {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
+        val emailRecord = initialRecord.copy(
+          step = ConversationStep.Credential(List(PrimaryCredential.email), inlinePassword = false, passkey = false),
+          authFlow = otpAuthFlow.copy(primary = otpAuthFlow.primary.copy(credentials = List(PrimaryCredential.email)), otpType = OtpType.email),
+        )
+        def submitted = logContext.locallyWith(identity)(
+          env.router.submit(authId, submission, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
+        )
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(emailRecord))
+          _ <- env.userRepository.findByCredential.succeedsWith(None)
+          _ <- env.directory.homeOfAddress.failsWith(UserDirectory.Timeout)
+          (slow, _, slowCode) <- submitted
+          _ <- env.directory.homeOfAddress.failsWith(RuntimeException("central is down"))
+          (down, _, downCode) <- submitted
+        yield assertTrue(
+          slow == ConversationResult.ServiceUnavailable,
+          slowCode.contains("directory_timeout"),
+          down == ConversationResult.ServiceUnavailable,
+          downCode.contains("directory_unavailable"),
+          env.handoff.seal.calls.isEmpty,
+        )
+      },
       // versolauth/versola#1050: a home cell whose key this cell does not have is a cell it cannot hand a sign-in to.
       test("a cell whose home cell has no key refuses the step as it does for a directory that does not answer, and keeps the conversation") {
         val env = Env(TestEnvConfig.cellCoreConfig)
@@ -1230,7 +1285,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           registrations == 0,
         )
       },
-      test("a cell keeps the conversation too when the sealed request is too large for a cookie") {
+      test("a cell keeps the conversation too, and answers with a result of its own, when the sealed request is too large for a cookie") {
         val env = Env(TestEnvConfig.cellCoreConfig)
         val home = RoutingKey.CellId.parse("kz-2").toOption.get
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
@@ -1243,8 +1298,14 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.userRepository.findByCredential.succeedsWith(None)
           _ <- env.directory.homeOfAddress.succeedsWith(Some(home))
           _ <- env.handoff.seal.failsWith(CellHandoff.TooLarge(9000))
-          (result, _) <- env.router.submit(authId, submission, None, None)
-        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.conversationRepository.delete.calls.isEmpty)
+          (result, _, code) <- logContext.locallyWith(identity)(
+            env.router.submit(authId, submission, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
+          )
+        yield assertTrue(
+          result == ConversationResult.HandoffTooLarge,
+          code.contains("handoff_too_large"),
+          env.conversationRepository.delete.calls.isEmpty,
+        )
       },
       test("an auth that is no cell asks the directory nothing, and neither does a cell that finds the user itself") {
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")

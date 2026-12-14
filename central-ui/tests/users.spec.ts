@@ -952,13 +952,13 @@ test.describe('move to another cell', () => {
     await dialog.getByRole('button', { name: 'Move user' }).click();
 
     expect((await findRequest(api.requests, 'POST', '/users/move')).body).toEqual({ userId: danaId, cell: 'ru-1' });
-    // 400 is plain text: shown where the choice was made, and the dialog stays open to choose again.
-    await expect(dialog.getByRole('alert')).toContainText('the target cell is in another partition');
+    // 400 is JSON with the code, which the console has a text for: shown where the choice was made, and the dialog stays open to choose again.
+    await expect(dialog.getByRole('alert')).toContainText('The target cell is in another partition');
   });
 
   test('a refusal of 409, move_in_progress, is shown in the dialog', async ({ page }) => {
     await openRecord(page, { state: cellsState });
-    await page.route('**/users/move', route => route.fulfill({ status: 409, contentType: 'text/plain', body: 'a move of the user is in progress' }));
+    await page.route('**/users/move', route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'move_in_progress' }) }));
     await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
     await page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('button', { name: 'Move user' }).click();
     await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert')).toContainText('already in progress');
@@ -986,10 +986,20 @@ test.describe('move to another cell', () => {
 
   test('a refusal of 404 is shown in the dialog', async ({ page }) => {
     await openRecord(page, { state: cellsState });
-    await page.route('**/users/move', route => route.fulfill({ status: 404, contentType: 'text/plain', body: 'there is no such user' }));
+    await page.route('**/users/move', route => route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: 'user_not_found' }) }));
     await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
     await page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('button', { name: 'Move user' }).click();
-    await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert')).toContainText('there is no such user');
+    await expect(page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert')).toContainText('No user has this ID.');
+  });
+
+  test('a target that is being retired is refused with its own text, not the one of a draining target', async ({ page }) => {
+    await openRecord(page, { state: cellsState });
+    await page.route('**/users/move', route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'target_cell_retiring' }) }));
+    await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
+    await page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('button', { name: 'Move user' }).click();
+    const alert = page.getByRole('dialog', { name: 'Move to another cell' }).getByRole('alert');
+    await expect(alert).toContainText('is being retired');
+    await expect(alert).not.toContainText('drained');
   });
 
   test('a user of no cell shows no cell row and no move action', async ({ page }) => {

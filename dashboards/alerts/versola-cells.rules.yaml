@@ -1,0 +1,126 @@
+# Alert rules for the cells of a deployment (#547, #557): the moves of users between cells, the retirement of a cell, what edge does when it cannot send a request
+# to a cell, and the copy of the antifraud policy a cell keeps. Prometheus rule-group format: loaded as it is by Prometheus (`rule_files`) and by
+# VictoriaMetrics' vmalert (`-rule`). See dashboards/alerts/README.md. The board `versola` draws the same signals in "Cells — moves, retirement and routing".
+#
+# Every rule sums or takes the maximum by namespace. Central's gauges are set by every replica, hence `max`; edge's per pod, hence `max` by cell. The counters
+# are created by the first increment, so a single occurrence on a fresh pod is not seen by increase(); an occurrence that repeats is.
+#
+# Already alerted elsewhere, and not repeated here: a sign-in that was not handed to another cell because its request is too large
+# (HandoffRequestTooLarge, versola-handoff-keys.rules.yaml) and events the audit log lost (AuditEventsDropped, versola-audit.rules.yaml).
+# Not alerted, because nothing measures it yet: a user directory that cannot be read (the error code `directory_unavailable` is in the log line of the
+# request, not in a metric). A cell that is `draining` and does not empty is CellDrainStalled, from central_cell_users_remaining.
+groups:
+  - name: versola-cells
+    rules:
+      - alert: CellDrainStalled
+        expr: |
+          max by (namespace, cell) (central_cell_users_remaining) > 0
+          and
+          max by (namespace, cell) (central_cell_users_remaining) >= max by (namespace, cell) (central_cell_users_remaining offset 30m)
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cell {{ $labels.cell }} has not emptied by a single user for 30 minutes in {{ $labels.namespace }}"
+          description: "For 30 minutes the users still to be moved out of cell {{ $labels.cell }} (central_cell_users_remaining, the users the directory still places in a draining cell, or what a rebalance of it has not moved) did not decrease although it is above 0. Every instance of central sets the same value, so the maximum is taken. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+
+      - alert: UserMoveParked
+        expr: max by (namespace) (central_user_moves{phase="flipped"}) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A user's move has been flipped but not completed for 30 minutes in {{ $labels.namespace }}"
+          description: "For 30 minutes central has had a move at the phase flipped (central_user_moves{phase=\"flipped\"} above 0): the directory already names the target cell, which holds the user, and what is left is dropping the rows the source cell kept. A move is never rolled back from here. The user's own writes (a changed address or password, a new session) are refused while a move of theirs is unfinished (the admin API answers 409 for them). Open GET /users/moves: the move at phase flipped says in `error` what the last attempt failed with (complete_failed: the source cell did not answer or refused to drop its rows; cell_unavailable: central cannot reach it). Bring the source cell back; central tries again by itself and needs no other action. If the source cell is gone for good, delete it with lost=true."
+
+      - alert: UserMovesStalled
+        expr: |
+          sum by (namespace) (central_user_moves) > 0
+          unless on (namespace)
+          sum by (namespace) (increase(central_user_moves_finished_total[1h])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Users have been moving for an hour and none of the moves finished in {{ $labels.namespace }}"
+          description: "For an hour central has had moves in progress (central_user_moves above 0 at some phase) and none has finished, done or abandoned (central_user_moves_finished_total did not grow). A move takes seconds, so a drain or a rebalance that is running is stuck. Open GET /users/moves: the phase and `error` of the oldest moves say where (depart_failed or depart_busy: the source cell; arrive_failed or arrive_rejected: the target; envelope_busy or cell_timeout: a cell is slow). Look at the other alerts of this group: EdgeCellSetAside or UserMovesFailing usually names the cell. Also the sign of a drain that does not empty: a draining cell with users left whose moves never start is not measured, check GET /configuration/topology for `drainBlocked` of the cell."
+
+      - alert: UserMovesFailing
+        expr: sum by (namespace) (increase(central_user_moves_finished_total{outcome="failed"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Moves of users between cells were abandoned in {{ $labels.namespace }}"
+          description: "In the last 30 minutes central abandoned a move after its attempts were used up (central_user_moves_finished_total with outcome=\"failed\" grew); the user stays in the source cell and is served there. Open GET /users/moves with the failed moves: `error` is the closed code of the step that failed (depart_failed, export_failed, arrive_failed, arrive_too_large, export_too_large, target_has_user, invalid_document, source_changed, cell_unavailable, cell_timeout, and the others in the API description). Where it is one cell (cell_unavailable, cell_timeout) restore it; where it is the user's own data (arrive_too_large, export_too_large, invalid_document) that user cannot be moved until it is made smaller. A drain does not start the same user again before user-moves.retry-after."
+
+      - alert: UserMoveRedelivered
+        expr: sum by (namespace) (increase(central_user_move_redelivered_total[1h])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The rows of a moving user changed after they were taken in {{ $labels.namespace }}"
+          description: "In the last hour a source cell's rows of a user were not what the target cell had been given, although the source holds the user's lock from the departure on (central_user_move_redelivered_total grew). That is an invariant broken, not a load: some write reached the user's rows after the departure. Central delivered the new rows to the target and went on, so the user is not lost, but a path writes to a user it was told is leaving. Read the error lines of central that say the source's rows changed after the departure (they name the user, both cells and the redelivery) and auth_user_write_refused_total, which counts the writes the guard inside the transaction did stop. Find the write path that does not check the departure and report it; do not retry or restart anything."
+
+      - alert: UserMovedWithChangedRows
+        expr: sum by (namespace) (increase(auth_moved_out_changed_total[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A user's move was completed with rows that changed after the export in {{ $labels.namespace }}"
+          description: "In the last hour a cell completed the move of a user although the user's rows had changed since the export that travelled (auth_moved_out_changed_total grew): what was written in between did not move with the user. It is rare. Compare with UserMoveRedelivered, which counts the same breach on the side of central: when both fire it is one user. The user's audit events in the source cell say which write it was; ask the user to repeat it if it matters."
+
+      - alert: CellRetirementStalled
+        expr: max by (namespace) (central_cell_retirements{state="failed"}) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The retirement of a cell has been failing for 15 minutes in {{ $labels.namespace }}"
+          description: "For 15 minutes a cell retirement has been in the state failed (central_cell_retirements{state=\"failed\"} above 0): the tombstones of the cell are not reaching the heir, or the cell cannot be deleted at the end. GET /configuration/topology gives the cell's `retirement` with the closed error code of the last attempt (export_failed, import_failed or delete_failed: a cell did not answer or refused; cell_unavailable or heir_unavailable: the cell, or the heir, is not registered or not reached). Central tries again by itself. If the heir is the problem, cancel the retirement with DELETE /configuration/cells/retirements and start it with another heir; the cell stays registered and closed."
+
+      - alert: CellRetirementNotProgressing
+        expr: |
+          max by (namespace) (central_cell_retirements{state="running"}) > 0
+          unless on (namespace)
+          sum by (namespace) (increase(central_cell_retirement_tombstones_total[1h])) > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "A cell retirement has been running for 2 hours and has copied nothing in the last hour in {{ $labels.namespace }}"
+          description: "A cell retirement is running (central_cell_retirements{state=\"running\"} above 0) and central_cell_retirement_tombstones_total did not grow for an hour: no tombstones were copied to the heir. A cell with little left finishes in minutes, so this is a retirement that makes no progress without failing, usually because every batch is refused slowly or the deployment's central instances are not running. GET /configuration/topology shows the cell's `retirement` with how much was copied of the total; look at the warnings of central that name the cell. A retirement that is not needed is cancelled with DELETE /configuration/cells/retirements."
+
+      - alert: EdgeCellSetAside
+        expr: max by (namespace, cell) (edge_cell_set_aside) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge has left cell {{ $labels.cell }} out of placement for 5 minutes in {{ $labels.namespace }}"
+          description: "For 5 minutes an edge could not reach cell {{ $labels.cell }} (edge_cell_set_aside is 1: a refused or timed-out connection, or a 502, 503 or 504 from what stands in front of the cell, with no Retry-After). New sign-ins are placed in other cells; the users the cell holds get a page that says the service is unavailable, with Retry-After. Every edge decides for itself, so one edge that sees it and the others do not is a network path between that edge and the cell. Check that the cell's auth is up and ready, then the ingress or mesh in front of it, then the network policy between edge and the cell (a further cell is a second release: networkPolicy.extraIngress on both sides, see k8s/README.md). The gauge returns to 0 at the first request edge handles 30 seconds after the cell answers again."
+
+      - alert: EdgeCellsUnusable
+        expr: max by (namespace) (edge_cells_unusable) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge does not use a registered cell because of its pinned certificate in {{ $labels.namespace }}"
+          description: "For 5 minutes an edge has left out registered cells because a pinned certificate of the cell is a certificate authority or cannot be read (edge_cells_unusable above 0). Nothing is sent to such a cell, and what names it is refused with 503 (code cell_unusable), never sent elsewhere. When every registered cell is left out, every sign-in is refused. Open Cells in the console and replace the pin with the leaf certificate the cell's auth presents (not its CA); the edge warns once, in its log, with the cells' ids when the set changes."
+
+      - alert: EdgeIssuerRefusing
+        expr: sum by (namespace, code) (increase(edge_issuer_refused_total{code=~"cell_none_open|cell_unusable"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Edge refuses sign-ins because no cell can take them ({{ $labels.code }}) in {{ $labels.namespace }}"
+          description: "For 5 minutes edge answered pages of the sign-in with 503 and Retry-After because it has no cell to send them to (edge_issuer_refused_total with code {{ $labels.code }}). cell_none_open: cells are registered and every one is closed, draining or has no weight, so no new sign-in can start; open a cell or give one a weight in the console. cell_unusable: every registered cell is left out for its pinned certificate, see EdgeCellsUnusable. People see a page that says the service is temporarily unavailable. With cell_none_open only, a request that names a cell that is up (a person who is already signed in there) is not refused by this; with cell_unusable it is."
+
+      - alert: AntifraudPolicyNeverSynced
+        expr: count by (namespace) (antifraud_policy_synced_timestamp_seconds == 0) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An auth instance of a cell has never copied the antifraud policy from central in {{ $labels.namespace }}"
+          description: "For 15 minutes at least one auth instance has published antifraud_policy_synced_timestamp_seconds 0: it started and has not yet copied central's antifraud settings and lists. It enforces what it has, which is not central's current policy, so a deny entry or a switch to enforce set in central does not reach it. A cell in a region that cannot reach central is the usual cause, or the cell's credentials for central's sync. Find the instance (the series carries its pod) and read its warnings: 'could not copy the antifraud policy from central'. AntifraudPolicyCopyStale takes over once the first copy is made."

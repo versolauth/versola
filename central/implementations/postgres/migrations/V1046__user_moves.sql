@@ -55,6 +55,10 @@ CREATE INDEX user_moves_rebalance_idx ON user_moves (rebalance_id, phase) WHERE 
 CREATE INDEX user_moves_open_rebalance_idx ON user_moves (rebalance_id)
     WHERE rebalance_id IS NOT NULL AND phase NOT IN ('done', 'failed');
 
+-- The failed moves by the cell they left: what the topology answer reads to say which users a drain or a rebalance of the cell cannot move (a move that
+-- failed for a reason that repeating does not change). The failed moves are few against the table, which is mostly `done`.
+CREATE INDEX user_moves_failed_idx ON user_moves (from_cell, user_id) WHERE phase = 'failed';
+
 -- The moves newest first, which the console lists (`GET /users/moves`) with no filter: read from the index, with no sort of the whole table.
 CREATE INDEX user_moves_started_idx ON user_moves (started_at DESC, user_id);
 
@@ -123,9 +127,11 @@ CREATE UNIQUE INDEX cell_retirements_cell_idx ON cell_retirements (cell_id);
 
 -- A cell that was deleted, and the cell that answers for it now: an edge routes what names the deleted cell (a cookie, a token, a `421 moved`)
 -- to the heir, and an id in this table is never registered again. A row is never removed (a few bytes per cell). When the heir is deleted
--- in turn, the rows that named it are changed to name its heir, in the same transaction, so that the table has no chains.
+-- in turn, the rows that named it are changed to name its heir, in the same transaction, so that the table has no chains. `heir` is null for a cell
+-- that was deleted with none (the last of its partition, or lost): nothing answers for it, the row is only the record that the id is taken, and
+-- when such a cell was the heir of others, theirs are set to null as well.
 CREATE TABLE retired_cells (
     cell_id    TEXT        NOT NULL PRIMARY KEY,
-    heir       TEXT        NOT NULL,
+    heir       TEXT,
     retired_at TIMESTAMPTZ NOT NULL
 );

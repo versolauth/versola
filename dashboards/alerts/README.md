@@ -168,6 +168,37 @@ expressions were parsed and evaluated by a small evaluator over synthetic series
 two of six instances unable to sign from minute 90 to 150, 3 forged seals a minute from minute 100 to 112, a cells sync answered without the cell's key every minute from minute 60 to 65) and a healthy namespace beside it; each alert fired in the faulty namespace
 after its `for` and stayed silent in the healthy one. That evaluator is not PromQL: run `promtool check rules` on the file before loading it.
 
+## Cells
+
+`versola-cells.rules.yaml` (#547, #557): the moves of users between cells, the retirement of a cell, what edge does when it cannot send a request to a cell, and the copy of the antifraud policy a cell keeps. The rules group by namespace (central's gauges are set by every replica, hence `max`). The board [`versola`](../grafana/versola.json) draws the same series in "Cells — moves, retirement and routing"; each panel says its question and the action.
+
+| Alert | Fires when | For | Severity |
+| --- | --- | --- | --- |
+| `CellDrainStalled` | `central_cell_users_remaining` of a draining (or rebalancing) cell is above 0 and did not decrease in 30 minutes | none | warning |
+| `UserMoveParked` | `central_user_moves{phase="flipped"}` above 0: the directory names the target, and dropping the source's rows does not finish | 30m | warning |
+| `UserMovesStalled` | moves are in progress (`central_user_moves` above 0) and `central_user_moves_finished_total` did not grow in an hour | 30m | warning |
+| `UserMovesFailing` | `central_user_moves_finished_total{outcome="failed"}` grew in 30 minutes: a move was abandoned, the user stays in the source cell | none | warning |
+| `UserMoveRedelivered` | `central_user_move_redelivered_total` grew in an hour: a leaving user's rows changed after the departure, an invariant broken | none | critical |
+| `UserMovedWithChangedRows` | `auth_moved_out_changed_total` grew in an hour: a move completed with rows that changed after the export | none | warning |
+| `CellRetirementStalled` | `central_cell_retirements{state="failed"}` above 0 | 15m | warning |
+| `CellRetirementNotProgressing` | a retirement is running and `central_cell_retirement_tombstones_total` did not grow in an hour | 1h | warning |
+| `EdgeCellSetAside` | `edge_cell_set_aside` is 1 for a cell: an edge could not reach it and leaves it out of placement | 5m | warning |
+| `EdgeCellsUnusable` | `edge_cells_unusable` above 0: an edge leaves out registered cells because a pinned certificate is a certificate authority or cannot be read | 5m | warning |
+| `EdgeIssuerRefusing` | `edge_issuer_refused_total` with `code` `cell_none_open` or `cell_unusable` grew in 10 minutes: no cell can take a new sign-in | 5m | critical |
+| `AntifraudPolicyNeverSynced` | an `auth` instance publishes `antifraud_policy_synced_timestamp_seconds` 0: it has not copied central's antifraud policy yet | 15m | warning |
+
+`AntifraudPolicyCopyStale` (`versola-antifraud.rules.yaml`) ignores a gauge at 0 (an instance that has not copied yet is `AntifraudPolicyNeverSynced`'s, not a copy 56 years old).
+
+Not alerted here, because they are alerted elsewhere: a sign-in not handed to another cell because its request is too large (`HandoffRequestTooLarge`, above) and events the audit log lost (`AuditEventsDropped`). Not alerted because nothing measures it yet: a user directory that cannot be read (`directory_unavailable` is the code of the request's log line, and no metric counts error codes). A cell that is `draining` and does not empty is `CellDrainStalled`, from `central_cell_users_remaining{cell}` (set by every replica from the database, only for a cell that is draining or under a rebalance, and 0 once it stops) and `central_cells{state}`.
+
+The tests are in [`tests/versola-cells.rules.test.yaml`](tests/versola-cells.rules.test.yaml); each block has a faulty namespace and, where it matters, a healthy one beside it:
+
+```bash
+promtool test rules dashboards/alerts/tests/versola-cells.rules.test.yaml
+```
+
+The file and the tests were written where `promtool` was not installed: the expressions were parsed (PromQL syntax) but the tests were not run. Run `promtool check rules` and the test before loading the file.
+
 ## The limit on `/native/start` of `edge`
 
 `versola-edge-rate-limits.rules.yaml`: the limit per source address on `/native/start` (`rateLimits.nativeStart` of an edge, or the default while it

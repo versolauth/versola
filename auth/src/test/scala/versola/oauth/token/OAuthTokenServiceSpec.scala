@@ -765,7 +765,14 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           leaving <- env.refresh(service, presented).either
           _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Moved("kz-2"))
           moved <- env.refresh(service, presented).either
-        yield assertTrue(leaving == Left(TokenEndpointError.Leaving), moved == Left(TokenEndpointError.Moved("kz-2")))
+        yield assertTrue(
+          leaving == Left(TokenEndpointError.Leaving),
+          moved == Left(TokenEndpointError.Moved("kz-2")),
+          // The rotation is one fenced write: a refusal leaves the presented token unused, so the retry is not read as a reuse, and no family is revoked.
+          env.tokenRepo.createRefreshToken.calls.length == 2,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+          env.accessTokenRevocation.announceFamily.calls.isEmpty,
+        )
       },
       test("a renewal of a bound token the repository refuses because the move began after the check is answered the same way") {
         val env = new Env

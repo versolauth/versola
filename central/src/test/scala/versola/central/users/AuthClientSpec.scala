@@ -112,7 +112,9 @@ object AuthClientSpec extends ZIOSpecDefault:
     ).orDie)
 
   private def authClientLayer: ZLayer[Client & CentralConfig & AuthTokenService, Nothing, AuthClient] =
-    ZLayer.fromFunction((client: Client, config: CentralConfig, tokens: AuthTokenService) => AuthClient.Impl(client, config.auth.url, tokens, "auth"))
+    ZLayer.fromFunction((client: Client, config: CentralConfig, tokens: AuthTokenService) =>
+      AuthClient.Impl(client, config.auth.url, tokens, "auth", AuthClient.Timeouts.of(UserMoveSettings())),
+    )
 
   /** Verifies Bearer token for a void method (route returns 204 No Content). */
   private def mkTest(name: String, call: AuthClient => Task[Unit]) =
@@ -193,6 +195,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         override def refreshToken(audience: String): Task[String] = ZIO.succeed(token)
       ,
       "auth",
+      AuthClient.Timeouts.of(UserMoveSettings()),
     )
 
   def spec = suite("AuthClient")(
@@ -200,7 +203,93 @@ object AuthClientSpec extends ZIOSpecDefault:
     decodingSuite,
     retrySuite,
     tokenRefreshSuite,
+    callTimeoutSuite,
   ) @@ TestAspect.silentLogging
+
+  // ── A call of a move is given a time ───────────────────────────────────────
+  /** A cell that takes the request and never answers. */
+  private val hangingDriver: ZClient.Driver[Any, Scope, Throwable] = new ZClient.Driver[Any, Scope, Throwable]:
+    override def request(
+        version: Version,
+        method: Method,
+        url: URL,
+        headers: Headers,
+        body: Body,
+        sslConfig: Option[ClientSSLConfig],
+        proxy: Option[Proxy],
+    )(using trace: Trace): ZIO[Scope, Throwable, Response] = ZIO.never
+
+    override def socket[Env1 <: Any](
+        version: Version,
+        url: URL,
+        headers: Headers,
+        app: WebSocketApp[Env1],
+    )(using trace: Trace, ev: Scope =:= Scope): ZIO[Env1 & Scope, Throwable, Response] =
+      ZIO.dieMessage("WebSocket not used in AuthClient tests")
+
+  private val moveId = java.util.UUID.fromString("00000000-0000-7000-8000-0000000000a1")
+  private val timeouts = AuthClient.Timeouts(call = 2.seconds, transfer = 7.seconds)
+
+  private def hangingClient: UIO[AuthClient] =
+    ZIO.succeed(
+      AuthClient.Impl(
+        ZClient.fromDriver(hangingDriver),
+        TestCentralConfig.config.auth.url,
+        new AuthTokenService:
+          override def getToken(audience: String): Task[String] = ZIO.succeed("token")
+          override def refreshToken(audience: String): Task[String] = ZIO.succeed("token")
+        ,
+        "auth",
+        timeouts,
+      ),
+    )
+
+  private val callTimeoutSuite = suite("a call of a move to a cell is given a time, from the configuration")(
+    test("the keys are the settings of the moves, with a short time for a call and a long one for the rows") {
+      val settings = UserMoveSettings()
+      assertTrue(
+        AuthClient.Timeouts.of(settings) == AuthClient.Timeouts(call = settings.callTimeout, transfer = settings.transferTimeout),
+        settings.callTimeout == 10.seconds,
+        settings.transferTimeout == 60.seconds,
+      )
+    },
+    test("a call that is not answered fails with CellTimedOut after the time of a call, and not before") {
+      for
+        client <- hangingClient
+        fiber <- client.depart(CellId("kz-1"), userId, CellId("kz-2"), moveId).exit.fork
+        _ <- TestClock.adjust(1.second)
+        early <- fiber.poll
+        _ <- TestClock.adjust(2.seconds)
+        exit <- fiber.join
+      yield assertTrue(early.isEmpty, exit == Exit.fail(AuthClient.CellTimedOut(2.seconds)))
+    },
+    test("every call that carries a few bytes is given the time of a call") {
+      for
+        client <- hangingClient
+        calls = List(
+          client.keepArrival(CellId("kz-2"), userId, moveId),
+          client.completeDeparture(CellId("kz-1"), userId, moveId, "digest", java.time.Instant.EPOCH),
+          client.cancelDeparture(CellId("kz-1"), userId, moveId),
+          client.discardArrival(CellId("kz-2"), userId, CellId("kz-1"), moveId),
+          client.departuresSummary(CellId("kz-1")),
+        )
+        fibers <- ZIO.foreach(calls)(_.exit.fork)
+        _ <- TestClock.adjust(2.seconds)
+        exits <- ZIO.foreach(fibers)(_.join)
+      yield assertTrue(exits.forall(_ == Exit.fail(AuthClient.CellTimedOut(2.seconds))))
+    },
+    test("a call that carries the rows is given the long time: it is still waited for after the time of a call, and times out after its own") {
+      for
+        client <- hangingClient
+        exporting <- client.exportDeparture(CellId("kz-1"), userId, None).exit.fork
+        arrive <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit.fork
+        _ <- TestClock.adjust(3.seconds)
+        stillWaiting <- ZIO.foreach(List(exporting, arrive))(_.poll)
+        _ <- TestClock.adjust(5.seconds)
+        exits <- ZIO.foreach(List(exporting, arrive))(_.join)
+      yield assertTrue(stillWaiting.forall(_.isEmpty), exits.forall(_ == Exit.fail(AuthClient.CellTimedOut(7.seconds))))
+    },
+  )
 
   // ── Bearer token is attached to every outbound request ─────────────────────
   private val bearerSuite = suite("Bearer token added to every method")(
@@ -1224,7 +1313,13 @@ object AuthClientSpec extends ZIOSpecDefault:
           )(using trace: Trace, ev: Scope =:= Scope): ZIO[Env1 & Scope, Throwable, Response] =
             ZIO.dieMessage("WebSocket not used in AuthClient tests")
 
-        client = AuthClient.Impl(ZClient.fromDriver(driver), TestCentralConfig.config.auth.url, tokenService, "auth")
+        client = AuthClient.Impl(
+          ZClient.fromDriver(driver),
+          TestCentralConfig.config.auth.url,
+          tokenService,
+          "auth",
+          AuthClient.Timeouts.of(UserMoveSettings()),
+        )
         _ <- client.upsertUser(userId, version, None, None, None)
         isRefreshed <- refreshed.get
       yield assertTrue(isRefreshed)
@@ -1259,7 +1354,13 @@ object AuthClientSpec extends ZIOSpecDefault:
           )(using trace: Trace, ev: Scope =:= Scope): ZIO[Env1 & Scope, Throwable, Response] =
             ZIO.dieMessage("WebSocket not used in AuthClient tests")
 
-        client = AuthClient.Impl(ZClient.fromDriver(driver), TestCentralConfig.config.auth.url, tokenService, "kz-1")
+        client = AuthClient.Impl(
+          ZClient.fromDriver(driver),
+          TestCentralConfig.config.auth.url,
+          tokenService,
+          "kz-1",
+          AuthClient.Timeouts.of(UserMoveSettings()),
+        )
         _ <- client.upsertUser(userId, version, None, None, None)
         calls <- asked.get
       yield assertTrue(calls == List("get:kz-1", "refresh:kz-1"))

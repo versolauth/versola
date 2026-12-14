@@ -115,7 +115,9 @@ object AntifraudSettingsService:
         // The settings the cell would have are validated as any settings are: the bounds are auth's.
         _ <- authClient.checkAntifraudSettings(SettingsCheck(settings = Some(request.limits.applyTo(base)), patch = None))
         now <- Clock.instant
-        _ <- cellLimitsRepository.put(cell = request.cellId, limits = request.limits, actor = request.userId.toString, at = now)
+        stored <- cellLimitsRepository.put(cell = request.cellId, limits = request.limits, actor = request.userId.toString, at = now)
+        // the cell was deleted after the check above and before the write: the same refusal as if it had not been there
+        _ <- ZIO.fail(AntifraudListError.Invalid(s"cell '${request.cellId}' is not registered")).unless(stored)
       yield AntifraudCellOverride(cellId = request.cellId, limits = request.limits)
 
     override def deleteCellLimits(request: DeleteAntifraudCellLimitsRequest): IO[Failure, Unit] =

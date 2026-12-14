@@ -91,7 +91,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
           configuredCell = None,
           at = (_, id) => if id == kz1 then source else target,
           users = users,
-          topology = topology,
+          registry = TestCentralConfig.registryReading(topology),
         )
         processor <- (ZLayer.succeed(TestCentralConfig.config) ++ ZLayer.succeed[versola.central.users.UserRepository](users) ++
           ZLayer.succeed[AuthClient](client) ++ ZLayer.environment[Scope] >>> UserOutboxProcessor.live).build.map(_.get[UserOutboxProcessor])
@@ -157,7 +157,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
           configuredCell = None,
           at = (_, id) => if id == kz1 then source else target,
           users = users,
-          topology = topology,
+          registry = TestCentralConfig.registryReading(topology),
         )
         processor <- (ZLayer.succeed(TestCentralConfig.config) ++ ZLayer.succeed[versola.central.users.UserRepository](users) ++
           ZLayer.succeed[AuthClient](client) ++ ZLayer.environment[Scope] >>> UserOutboxProcessor.live).build.map(_.get[UserOutboxProcessor])

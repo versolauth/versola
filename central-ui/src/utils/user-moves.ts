@@ -1,4 +1,5 @@
-import type { UserMove, UserMoveError, UserMovePhase, UserMoveReason } from '../types';
+import type { CellMoveBlockers, UserMove, UserMoveError, UserMovePhase, UserMoveReason } from '../types';
+import { settingsText } from './rebalance';
 
 /** The phases of a move in the order it passes them; `failed` is a move abandoned before the directory was changed. */
 export const MOVE_PHASES: Array<{ id: UserMovePhase; label: string; text: string }> = [
@@ -31,13 +32,72 @@ export const MOVE_ERRORS: Record<UserMoveError, string> = {
   source_changed: 'The user\'s data kept changing in the old cell while it was being carried.',
   departure_exists: 'The old cell already has another move of this user under way.',
   arrive_rejected: 'The new cell refused the user\'s data.',
-  arrive_too_large: 'The user\'s data is larger than a cell accepts (1 MiB; this is not a setting). Revoke some of the user\'s sessions and refresh tokens, then move the user again.',
-  export_too_large: 'The user\'s data is larger than a cell accepts (1 MiB; this is not a setting). Revoke some of the user\'s sessions and refresh tokens, then move the user again.',
+  arrive_too_large: 'The new cell says the user\'s data is larger than a cell accepts (1 MiB; this is not a setting). Reduce the user\'s passkeys, roles or other core data, then move the user again.',
+  arrive_blocked: 'Something between central and the cell refused the size of the request; check the body-size limit on that path (arrivals are up to 3 MiB).',
+  // devices and the refresh tokens and sessions that can be rebuilt are left out of what is carried when it is too large, so what remains is the user\'s own data
+  export_too_large: 'The user\'s data is larger than a cell accepts (1 MiB; this is not a setting), even with the devices left out. What is left is passkeys, roles or other core data: reduce it, then move the user again.',
+  envelope_busy: 'A cell was busy with the user\'s data (it is being read or taken in). Central waits a moment and tries again; this does not count as a failed attempt.',
+  cell_timeout: 'A cell did not answer in time. Central tries again.',
   invalid_document: 'The new cell does not know a tenant, role or client the user\'s data names.',
   keep_failed: 'The new cell could not be told the move is final. Central retries until it succeeds.',
   cell_unavailable: 'A cell of the move is not registered or its address is not usable.',
   claim_released: 'The old cell has no such user: the directory held the address of a registration that never finished, and it was released.',
 };
+
+/** The codes of `MOVE_ERRORS` that trying again does not change: the move is abandoned at the first one (`MoveError.permanent` in central), and a drain
+ *  or a rebalance of the cell does not get past the user. `invalid_document` is the one that can be repaired (create the role, client or scope the
+ *  new cell lacks) and is counted with them for a drain. */
+export const BLOCKING_MOVE_ERRORS: UserMoveError[] = ['export_too_large', 'arrive_too_large', 'arrive_blocked', 'target_has_user', 'arrive_rejected', 'invalid_document'];
+
+/** `N users cannot be moved: <why>`: what a cell's card says of the users a drain or a rebalance cannot move out. `why` is the reason of the first of
+ *  them, with the others' when they differ. */
+export function moveBlockersText(blockers: CellMoveBlockers | undefined): string {
+  if (!blockers || blockers.users <= 0) return '';
+  const reasons = Array.from(new Set(blockers.first.map(blocker => errorLabel(blocker.error))));
+  const count = `${blockers.users} user${blockers.users === 1 ? '' : 's'} cannot be moved`;
+  return reasons.length ? `${count}: ${reasons.join(' ')}` : count;
+}
+
+/** What `POST /users/moves/resolve` is for: a move parked at `flipped` because the new cell keeps saying it has no arrival of the move to keep. */
+export const moveParked = (move: UserMove): boolean => move.phase === 'flipped' && move.error === 'keep_failed';
+
+export type ResolveAction = 'redeliver' | 'retry';
+
+/** What an operator is told of each refusal of `POST /users/move` and `POST /users/moves/resolve`, by the closed code central answers with in `error`.
+ *  The list is that of `MoveRefusal` in central (`UserMoveService.scala`). */
+export const MOVE_REFUSALS: Record<string, string> = {
+  user_not_found: 'No user has this ID.',
+  user_without_cell: 'The directory places this user in no cell, so there is nothing to move it from.',
+  source_cell_not_registered: 'The cell the user is in is not registered any more.',
+  target_cell_not_registered: 'The target cell is not registered.',
+  same_cell: 'The user is already in this cell. Choose another one.',
+  other_partition: 'The target cell is in another partition. A user is moved within its partition.',
+  target_cell_draining: 'The target cell is being drained: it takes no users. Choose another cell.',
+  target_cell_retiring: 'The target cell is being retired and is about to be deleted. Choose another cell.',
+  move_in_progress: 'A move of this user is already in progress. Wait until it is done or has failed.',
+  cell_settings_differ: 'The two cells are not configured alike, so the user is not moved between them until they agree.',
+  cell_unavailable: 'A cell did not say what it is configured with, so the move was not started. Try again when it answers.',
+  move_not_found: 'This user has no move.',
+  move_changed: 'The user\'s move is not the one shown: it finished or was replaced. Refresh the list.',
+  move_not_parked: 'This move is not parked: central is still trying it. Nothing to do yet.',
+  arrival_discarded: 'The new cell discarded the arrival of this move for good, so the rows cannot be delivered again. Fix the new cell, then use Try now.',
+  redelivery_failed: 'The rows could not be delivered again. The move stays as it was; look at the cells and try again.',
+};
+
+export function moveRefusalText(details: unknown): string | undefined {
+  if (!details || typeof details !== 'object') return undefined;
+  const { error, settings, reason } = details as { error?: unknown; settings?: unknown; reason?: unknown };
+  if (typeof error !== 'string') return undefined;
+  const base = MOVE_REFUSALS[error];
+  if (!base) return undefined;
+  if (error === 'cell_settings_differ' && Array.isArray(settings) && settings.length) {
+    return `The two cells are not configured alike (they differ in ${settingsText(settings.filter((name): name is string => typeof name === 'string'))}), so the user is not moved between them until they agree.`;
+  }
+  if (error === 'redelivery_failed' && typeof reason === 'string' && reason in MOVE_ERRORS) {
+    return `The rows could not be delivered again: ${errorLabel(reason as UserMoveError)} The move stays as it was.`;
+  }
+  return base;
+}
 
 export const phaseLabel = (phase: UserMovePhase): string => MOVE_PHASES.find(entry => entry.id === phase)?.label ?? phase;
 

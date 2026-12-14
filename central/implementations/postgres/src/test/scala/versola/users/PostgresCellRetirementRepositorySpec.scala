@@ -114,7 +114,7 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
             // either the cell 1 was deleted first and the retirement of 2 then recorded (2 is not its heir any more, the row names 2, which is there), or the
             // retirement of 2 was recorded first and the deletion of 1 into it was refused
             results == (RetireResult.Retired, RetirementStart.Started) || results == (RetireResult.HeirRetiring, RetirementStart.Started),
-            retired.forall(row => ids.contains(row.heir)),
+            retired.forall(row => row.heir.forall(ids.contains)),
             retirements.forall(row => ids.contains(row.cellId) && ids.contains(row.heir)),
           )
       } @@ TestAspect.withLiveClock,

@@ -15,6 +15,7 @@ import versola.central.configuration.topology.{
   RegionId,
   RegionRecord,
   RetireResult,
+  Topology,
   TopologyRepository,
 }
 import versola.central.users.RetiredCell
@@ -200,12 +201,26 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         sql"DELETE FROM cell_retirements WHERE cell_id = $id".update.run()
         sql"DELETE FROM cell_handoff_keys WHERE cell_id = $id".update.run()
         sql"DELETE FROM cells WHERE id = $id".update.run()
-        heir.foreach: named =>
-          // the rows that named the cell now name its heir, and the cell itself is recorded: the table has no chain
-          sql"UPDATE retired_cells SET heir = $named WHERE heir = $id".update.run()
-          sql"""INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES ($id, $named, $now)
-                ON CONFLICT (cell_id) DO UPDATE SET heir = excluded.heir, retired_at = excluded.retired_at""".update.run()
+        // the rows that named the cell now name its heir (nobody, when it has none), and the cell itself is recorded whether it has an heir or not,
+        // so that its id is never registered again: the table has no chain
+        sql"UPDATE retired_cells SET heir = $heir WHERE heir = $id".update.run()
+        sql"""INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES ($id, $heir, $now)
+              ON CONFLICT (cell_id) DO UPDATE SET heir = excluded.heir, retired_at = excluded.retired_at""".update.run()
         RetireResult.Retired
+
+  /** One transaction at REPEATABLE READ: the five tables are read from one snapshot. */
+  override def getTopology: Task[Topology] =
+    xa.repeatableRead.transactMeasured("get-topology"):
+      Topology(
+        partitions = sql"SELECT id FROM partitions ORDER BY id".query[PartitionRecord].run(),
+        regions = sql"SELECT id, partition_id FROM regions ORDER BY id".query[RegionRecord].run(),
+        cells = sql"""
+          SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+          FROM cells ORDER BY id
+        """.query[CellRecord].run(),
+        edgeRegions = sql"SELECT id, region_id FROM edges WHERE region_id IS NOT NULL".query[(EdgeId, RegionId)].run().toMap,
+        retired = sql"SELECT cell_id, heir, retired_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run(),
+      )
 
   override def getEdgeRegions: Task[Map[EdgeId, RegionId]] =
     xa.connectMeasured("get-edge-regions"):

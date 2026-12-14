@@ -38,38 +38,47 @@ object ConversationController extends Controller:
 
   val getFormRoute =
     Method.GET / "challenge" -> handler { (request: Request) =>
-      (
-        for
-          router <- ZIO.service[ConversationRouter]
-          formService <- ZIO.service[ConversationRenderService]
-          cookie <- extractCookie(request)
-          _ <- Observability.setAuth(cookie.authId.toString, cookie.clientId)
-          // A client that is gone from the sync (a suspended partner's) ends the conversations of its users cleanly, as an expired one,
-          // instead of reaching the steps that assume the client is there.
-          _ <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(cookie.clientId)).someOrFail(Error.ConversationExpired)
-          record <- router.getConversation(cookie.authId)
-          response <- record match
-            case None =>
-              formService.renderExpired(
-                cookie.clientId,
-                cookie.redirectUri,
-                cookie.state,
-                cookie.effectiveResponseMode,
-                UiLocales.resolve(request),
-              )
-            case Some(record) =>
-              val ifNoneMatch = request.headers.get(Header.IfNoneMatch)
-              formService.renderStep(
-                record.copy(uiLocales = UiLocales.resolve(request, hints = record.uiLocales.getOrElse(Nil))),
-                ifNoneMatch.map(_.renderedValue),
-              )
-        yield response
-      ).catchAll {
-        case Error.ConversationExpired => expiredResponse(request)
-        case Error.ServiceUnavailable => serviceUnavailableResponse(request)
-        case _: Error => ZIO.succeed(Response.badRequest)
-        case ex: Throwable => ZIO.fail(ex)
-      }
+      // A browser with no conversation cookie at all (it was never here, or the cookie is gone) is shown the page of a conversation that has
+      // ended, with no client's theme or link: nothing is known of the sign-in. A cookie that is there and does not verify stays a `400`.
+      if request.cookie(ConversationCookie.name).isEmpty then
+        ZIO.serviceWithZIO[ConversationRenderService](_.renderExpiredUnknown(UiLocales.resolve(request)))
+      else step(request)
+    }
+
+  private def step(
+      request: Request,
+  ): ZIO[ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService, Throwable, Response] =
+    (
+      for
+        router <- ZIO.service[ConversationRouter]
+        formService <- ZIO.service[ConversationRenderService]
+        cookie <- extractCookie(request)
+        _ <- Observability.setAuth(cookie.authId.toString, cookie.clientId)
+        // A client that is gone from the sync (a suspended partner's) ends the conversations of its users cleanly, as an expired one,
+        // instead of reaching the steps that assume the client is there.
+        _ <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(cookie.clientId)).someOrFail(Error.ConversationExpired)
+        record <- router.getConversation(cookie.authId)
+        response <- record match
+          case None =>
+            formService.renderExpired(
+              cookie.clientId,
+              cookie.redirectUri,
+              cookie.state,
+              cookie.effectiveResponseMode,
+              UiLocales.resolve(request),
+            )
+          case Some(record) =>
+            val ifNoneMatch = request.headers.get(Header.IfNoneMatch)
+            formService.renderStep(
+              record.copy(uiLocales = UiLocales.resolve(request, hints = record.uiLocales.getOrElse(Nil))),
+              ifNoneMatch.map(_.renderedValue),
+            )
+      yield response
+    ).catchAll {
+      case Error.ConversationExpired => expiredResponse(request)
+      case Error.ServiceUnavailable => serviceUnavailableResponse(request)
+      case _: Error => ZIO.succeed(Response.badRequest)
+      case ex: Throwable => ZIO.fail(ex)
     }
 
   val submitEmailRoute =
@@ -207,7 +216,7 @@ object ConversationController extends Controller:
       response <- ZIO.serviceWithZIO[CellHandoff](_.sealSubmission(record, home, cookie.content, passkeyRequest)).foldZIO(
         {
           case _: CellHandoff.TooLarge =>
-            Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+            Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.HandoffTooLarge, record, uiLocale)
           // This cell has no key it may sign a handoff with: nothing is sent and the conversation stays, as for a directory that does not answer.
           case noKey: CellHandoff.NoKey =>
             Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
@@ -250,7 +259,7 @@ object ConversationController extends Controller:
       response <- ZIO.serviceWithZIO[CellHandoff](_.sealRegistration(record, registered, home, cookie.content)).foldZIO(
         {
           case _: CellHandoff.TooLarge =>
-            Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+            Observability.setError("handoff_too_large") *> render.renderSubmit(ConversationResult.HandoffTooLarge, record, uiLocale)
           case noKey: CellHandoff.NoKey =>
             Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
               render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)

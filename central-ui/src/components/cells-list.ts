@@ -28,7 +28,8 @@ import './side-panel';
 import { ID_RULE, PUBLIC_KEYS_HINT, addressError, certificatesOf, parsePublicKeys, publicKeysText, validId } from '../utils/topology-input';
 import type { ApiError } from '../utils/central-api';
 import { heirCandidates, retirementFailureText, retirementPercent, retirementProgressText, retirementRefusalText } from '../utils/retirement';
-import { rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText } from '../utils/rebalance';
+import { moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftText } from '../utils/rebalance';
+import { moveBlockersText } from '../utils/user-moves';
 import './user-moves-list';
 
 type CellFilter = 'all' | CellState;
@@ -77,6 +78,8 @@ function deleteRefusal(error: unknown): DeleteRefusal {
 @customElement('versola-cells-list')
 export class VersolaCellsList extends LitElement {
   @property({ type: Boolean }) canManage = false;
+  /** `users:manage`: what a parked move is resolved with (`POST /users/moves/resolve`). */
+  @property({ type: Boolean }) canManageUsers = false;
   /** `antifraud:read` and `antifraud:operate`: the limits of a cell (see `versola-cell-limits`). */
   @property({ type: Boolean }) canReadLimits = false;
   @property({ type: Boolean }) canOperateLimits = false;
@@ -111,6 +114,8 @@ export class VersolaCellsList extends LitElement {
   @state() private rebalanceCount = '';
   @state() private rebalanceTarget = '';
   @state() private rebalanceError = '';
+  /** The failed moves out of a cell, which the moves list below shows once the operator follows the link of the users a cell cannot move. */
+  @state() private movesFocus?: { cell: string; phase: 'failed' };
   @state() private rebalanceSubmitted = false;
   @state() private isRebalancing = false;
   /** The cell the delete dialog is open for (a cell with another cell of its partition to hand its answers to). */
@@ -565,6 +570,8 @@ export class VersolaCellsList extends LitElement {
       publicKeys: keys ? parsePublicKeys(this.draftPublicKeys).keys! : existing!.publicKeys,
     };
 
+    if (mode !== 'create' && placement && existing && !(await this.confirmPlacement(existing, next))) return;
+
     this.isSaving = true;
     this.formError = '';
     try {
@@ -583,6 +590,33 @@ export class VersolaCellsList extends LitElement {
     } finally {
       this.isSaving = false;
     }
+  }
+
+  /** The two placements that cannot be taken back are confirmed: draining moves every user out, and the last open cell with a weight takes the sign-ins. */
+  private async confirmPlacement(existing: Cell, next: Cell): Promise<boolean> {
+    const risks = placementRisks(existing, next, this.cells, this.regions);
+    if (risks.drains) {
+      const users = this.cells.find(cell => cell.id === existing.id)?.users ?? 0;
+      const confirmed = await confirmDestructiveAction({
+        title: 'Drain the cell?',
+        messagePrefix: 'Set cell ',
+        messageSubject: existing.id,
+        messageSuffix: ` to Draining? Every user of this cell (${users}) will be moved to the other cells of its partition; this cannot be rolled back.`,
+        confirmLabel: 'Drain the cell',
+      });
+      if (!confirmed) return false;
+    }
+    if (risks.closesSignIn) {
+      const confirmed = await confirmDestructiveAction({
+        title: 'No cell would take sign-ins',
+        messagePrefix: 'Cell ',
+        messageSubject: existing.id,
+        messageSuffix: ' is the last open cell with a weight above 0 in its partition. No new sign-in can start after this, until a cell is open with a weight above 0 again.',
+        confirmLabel: 'Save anyway',
+      });
+      if (!confirmed) return false;
+    }
+    return true;
   }
 
   private async saveRegion() {
@@ -743,14 +777,18 @@ export class VersolaCellsList extends LitElement {
 
   /** The cell is gone for good with its users: central deletes it although the directory still places users in it. */
   private async handleDeleteLostCell(cell: CellStatus) {
+    // the audit history of the users that moved out of it is in its database, which is gone: the dialog says how much of it is lost
+    const audit = this.auditWarning(cell);
     const confirmed = await confirmDestructiveAction({
       title: 'Delete a lost cell',
       messagePrefix: 'Delete cell ',
       messageSubject: cell.id,
-      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. The ${cell.users} user(s) the directory still places in it stay in the directory and cannot sign in until they are deleted. A working cell is retired by moving its users out instead.`,
+      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. The ${cell.users} user(s) the directory still places in it stay in the directory and cannot sign in until they are deleted. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
       confirmLabel: 'Delete as lost',
+      acknowledgement: audit?.acknowledgement,
     });
     if (!confirmed) return;
+    // `lost` needs no `discardAudit`: the acknowledgement above is what confirms the history goes with it
     await this.deleteWith(cell, { lost: true });
   }
 
@@ -949,6 +987,20 @@ export class VersolaCellsList extends LitElement {
       `}></versola-record-card>`;
   }
 
+  /** The users a drain or a rebalance cannot get past: how many, why (the reasons of the first ones), and the link to their moves. */
+  private moveBlockers(cell: CellStatus) {
+    const text = moveBlockersText(cell.moveBlockers);
+    if (!text) return '';
+    return html`<div class="banner warn move-blockers" role="status" data-testid="move-blockers"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${text}</div>
+      <div>A drain or a rebalance leaves them where they are, and repeating the move does not help. <a href="#user-moves" @click=${(e: Event) => this.showFailedMoves(e, cell)}>Show the failed moves out of ${cell.id}</a></div></div></div>`;
+  }
+
+  private showFailedMoves(event: Event, cell: CellStatus) {
+    event.preventDefault();
+    this.movesFocus = { cell: cell.id, phase: 'failed' };
+    void this.updateComplete.then(() => this.renderRoot.querySelector('versola-user-moves')?.scrollIntoView({ block: 'start' }));
+  }
+
   /** Why a draining cell is waiting, by the closed code central gives. */
   private drainWaiting(cell: CellStatus) {
     const text = cell.drainBlocked === 'settings_differ'
@@ -967,8 +1019,10 @@ export class VersolaCellsList extends LitElement {
       <versola-record-card heading=${draining ? 'Drain progress' : 'Users and moves'}
         subheading=${draining ? 'The users of this cell are being moved to the other cells of its partition.' : 'The users the directory places in this cell, and the moves that leave it.'} .body=${html`
         ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
+        ${this.moveBlockers(cell)}
         ${this.row(draining ? 'Users left' : 'Users', html`${cell.users}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
+        ${draining ? this.timeLeftRows(cell.users, cell) : ''}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
         ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}
         ${cell.auditHistory && holdsAuditHistory(cell)
@@ -981,6 +1035,15 @@ export class VersolaCellsList extends LitElement {
           <div class="hint">Moves some of this cell's users to other cells of its partition. The cell keeps its state and keeps serving the rest.</div>`}></versola-record-row>` : ''}
       `}></versola-record-card>
       ${this.renderRebalanceCard(cell)}`;
+  }
+
+  /** The rate users leave the cell at, and the time the `remaining` users take at it: central's observed rate of the last minutes, so nothing is shown
+   *  while it is unknown (nobody left lately). */
+  private timeLeftRows(remaining: number, cell: CellStatus) {
+    const left = timeLeftText(remaining, cell.movedPerMinute);
+    if (!left) return '';
+    return html`${this.row('Rate', html`${moveRateText(cell.movedPerMinute)}<div class="hint">Over the last few minutes; the same on every instance of central.</div>`)}
+      ${this.row('Time left', html`${left}`)}`;
   }
 
   /** The latest rebalance of the cell: how far it has got, and a way to stop it while it runs. */
@@ -997,6 +1060,7 @@ export class VersolaCellsList extends LitElement {
         ${this.row('Moved', html`${rebalance.moved}`)}
         ${this.row('Failed', html`${rebalance.failed}${rebalance.failed > 0 ? html`<div class="hint">A user whose move failed is not tried again by this rebalance. See User moves below.</div>` : ''}`)}
         ${this.row('Remaining', html`${rebalance.remaining}`)}
+        ${running ? this.timeLeftRows(rebalance.remaining, cell) : ''}
         ${this.row('Started', html`${formatDateTime(rebalance.startedAt, localZone())}`)}
         ${running && this.canManage ? html`<versola-record-row .value=${html`<div class="progress-actions">
           <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Stop moving users out of ${cell.id}`} @click=${() => this.handleStopRebalance(rebalance)}>Stop</button></div>
@@ -1401,7 +1465,7 @@ export class VersolaCellsList extends LitElement {
           ${this.renderToolbar()}
           ${this.filteredCells.length === 0 ? html`<versola-empty-state heading="No cells match"></versola-empty-state>` : this.renderTable()}
         `}
-        ${this.cells.length > 0 ? html`<versola-user-moves .cells=${this.cells}></versola-user-moves>` : ''}
+        ${this.cells.length > 0 ? html`<versola-user-moves id="user-moves" .cells=${this.cells} .canResolve=${this.canManageUsers} .filterTo=${this.movesFocus}></versola-user-moves>` : ''}
         ${this.renderRegions()}
       `}
       ${panel}

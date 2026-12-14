@@ -481,6 +481,7 @@ object BootstrapService:
         endpointId("DELETE", "/users/refresh-tokens"),
         endpointId("POST", "/users/limits/reset"),
         endpointId("POST", "/users/move"),
+        endpointId("POST", "/users/moves/resolve"),
       ),
     ),
     (
@@ -1165,6 +1166,7 @@ object BootstrapService:
     "POST" -> "/users/password/reset",
     "GET" -> "/users/moves",
     "POST" -> "/users/move",
+    "POST" -> "/users/moves/resolve",
     "GET" -> "/antifraud/lists",
     "POST" -> "/antifraud/lists",
     "DELETE" -> "/antifraud/lists",

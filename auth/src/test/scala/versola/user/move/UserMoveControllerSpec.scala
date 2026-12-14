@@ -294,6 +294,26 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(answers.forall((status, text, code) => status == Status.BadRequest && text == s"""{"error":"$code"}"""))
       },
     ),
+    suite("POST /users/arrivals (busy)")(
+      test(
+        "is 503 with Retry-After and envelope_busy when the cell is opening too many envelopes at once, and the other refusals of an envelope have no Retry-After",
+      ) {
+        val service = stub[UserMoves]
+        for
+          _ = service.arrive.returnsWith(refusing(MoveError.Envelope(CellEnvelope.Refused.Busy)))
+          busy <- call(post("/users/arrivals", arrived), service)
+          busyBody <- body(busy)
+          _ = service.arrive.returnsWith(refusing(MoveError.Envelope(CellEnvelope.Refused.Forged)))
+          forged <- call(post("/users/arrivals", arrived), service)
+        yield assertTrue(
+          busy.status == Status.ServiceUnavailable,
+          busyBody == """{"error":"envelope_busy"}""",
+          busy.header(Header.RetryAfter).contains(Header.RetryAfter.ByDuration(1.second)),
+          forged.status == Status.BadRequest,
+          forged.header(Header.RetryAfter).isEmpty,
+        )
+      },
+    ),
     suite("POST /users/arrivals (size)")(
       test("is 413 for a request over the cap, by its declared length and by what it carries, and nothing is parsed or arrived") {
         val service = stub[UserMoves]
@@ -301,7 +321,13 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         for
           response <- call(post("/users/arrivals", s"""{"envelope":"$padding","userId":"$userId","from":"kz-1","moveId":"$move"}"""), service)
           text <- body(response)
-        yield assertTrue(response.status == Status.RequestEntityTooLarge, text == """{"error":"too_large"}""", service.arrive.calls.isEmpty)
+        yield assertTrue(
+          response.status == Status.RequestEntityTooLarge,
+          text == """{"error":"too_large"}""",
+          // the rest of the body is not read, so the connection is not reused
+          response.header(Header.Connection).contains(Header.Connection.Close),
+          service.arrive.calls.isEmpty,
+        )
       },
     ),
     suite("POST /users/arrivals/keep")(

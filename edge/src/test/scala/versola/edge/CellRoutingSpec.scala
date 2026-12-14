@@ -21,7 +21,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
   private val one = cell("kz-1", "almaty")
   private val two = cell("kz-2", "almaty")
   private val three = cell("kz-3", "astana")
-  private val topology = CellTopology(Vector(one, two, three), region = Some("almaty"), retired = Map.empty)
+  private val topology = CellTopology(Vector(one, two, three), region = Some("almaty"), retired = Map.empty, unusable = Set.empty)
 
   private def route(routing: CellRouting, roll: Double = 0.0, topology: CellTopology = topology, aside: Set[String] = Set.empty) =
     CellRouting.route(topology, routing, roll, aside)
@@ -87,7 +87,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
 
   private val mutualTls = ClientCredential.MutualTls(certificateMaterial)
 
-  private val cellPins = CellsSyncClient.pinned(List(TestCertificates.generate(ca = true).certificatePem))
+  private val cellPins = CellsSyncClient.Pins().pinned(List(TestCertificates.generate(ca = true).certificatePem))
 
   /** A cell with a mutual-TLS listener of its own, told apart from `auth` by the path prefix like the others. */
   private def secured(id: String) = cell(id, "almaty", mtls = Some(s"https://auth.mtls:9443/$id-mtls")).copy(trust = cellPins)
@@ -215,6 +215,35 @@ object CellRoutingSpec extends ZIOSpecDefault:
           route(CellRouting.Placement, 0.5, CellTopology.empty) == Right(None),
         )
       },
+      test(
+        "cells registered but none usable refuse every call, never the configured auth; a value that names a left-out cell is refused, not placed or unknown",
+      ) {
+        val noneUsable = CellTopology(cells = Vector.empty, region = Some("almaty"), retired = Map("kz-0" -> "kz-1"), unusable = Set("kz-1"))
+        val someUsable = topology.copy(unusable = Set("kz-9"))
+        val unusable = Left(CellRoutingError.Unusable(Set("kz-1")))
+        assertTrue(
+          route(CellRouting.Placement, 0.5, noneUsable) == unusable,
+          route(CellRouting.PlacementWithMutualTls, 0.5, noneUsable) == unusable,
+          route(CellRouting.ByValue("v1.kz-1.abc"), 0.5, noneUsable) == unusable,
+          route(CellRouting.ByHeader(Some("kz-1")), 0.5, noneUsable) == unusable,
+          // a value with no routing key is the legacy deployment's: with cells registered and unusable it is still not sent to the configured auth
+          route(CellRouting.ByHeader(None), 0.5, noneUsable) == unusable,
+          CellRoutingError.code(CellRoutingError.Unusable(Set("kz-1"))) == "cell_unusable",
+          // a cell that is registered and unusable is not an unknown one, and its deleted predecessor resolves to it
+          route(CellRouting.ByValue("v1.kz-9.abc"), 0.5, someUsable) == Left(CellRoutingError.Unusable(Set("kz-9"))),
+          route(
+            CellRouting.ByValue("v1.kz-0.abc"),
+            0.5,
+            someUsable.copy(retired = Map("kz-0" -> "kz-9")),
+          ) == Left(CellRoutingError.Unusable(Set("kz-9"))),
+          route(CellRouting.ByValue("v1.kz-8.abc"), 0.5, someUsable) == Left(CellRoutingError.Unknown("kz-8")),
+          // the cells that are usable keep serving
+          route(CellRouting.ByValue("v1.kz-2.abc"), 0.5, someUsable).toOption.flatten.map(_.id) == Some("kz-2"),
+          route(CellRouting.Placement, 0.5, someUsable).toOption.flatten.isDefined,
+          // nothing registered at all is the installation with no cells
+          route(CellRouting.Placement, 0.5, CellTopology.empty) == Right(None),
+        )
+      },
       test("a cell set aside takes no new request while another that answers has room, and weights hold among the rest") {
         val weighted = topology.copy(cells = Vector(one.copy(weight = 30), two.copy(weight = 70), three.copy(weight = 100)))
         def picks(aside: Set[String], rolls: List[Double]) =
@@ -252,14 +281,14 @@ object CellRoutingSpec extends ZIOSpecDefault:
         )
       },
       test("a request not served at a cell is placed again at another cell that takes users, never the same one") {
-        val two = CellTopology(Vector(one, this.two), Some("almaty"), Map.empty)
+        val two = CellTopology(Vector(one, this.two), Some("almaty"), Map.empty, Set.empty)
         assertTrue(
           CellRouting.placeElsewhere(topology, "kz-1", 0.0, Set.empty).map(_.id) == Some("kz-2"),
           CellRouting.placeElsewhere(topology, "kz-2", 0.0, Set.empty).map(_.id) == Some("kz-1"),
           // the others set aside: still tried, but not the one that failed
           CellRouting.placeElsewhere(two, "kz-1", 0.0, Set("kz-2")).map(_.id) == Some("kz-2"),
           // no other cell takes users
-          CellRouting.placeElsewhere(CellTopology(Vector(one), None, Map.empty), "kz-1", 0.0, Set.empty) == None,
+          CellRouting.placeElsewhere(CellTopology(Vector(one), None, Map.empty, Set.empty), "kz-1", 0.0, Set.empty) == None,
           CellRouting.placeElsewhere(two.copy(cells = Vector(one, this.two.copy(state = EdgeCellState.Closed))), "kz-1", 0.0, Set.empty) == None,
         )
       },
@@ -335,7 +364,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
       test(
         "a native pushed request placed at a cell that did not serve is placed once at another; one for a value is not, and a 503 with Retry-After is the cell's own",
       ) {
-        val two = CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty)
+        val two = CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty, Set.empty)
         val cells = table(two)
         for
           _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
@@ -370,7 +399,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
         yield assertTrue(pushed.status == Status.Created, seen == List("kz-2-mtls"))
       },
       test("a native cell answering 503 with Retry-After is serving: not set aside, not placed again") {
-        val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty))
+        val cells = table(CellTopology(Vector(secured("kz-1"), secured("kz-2")), Some("almaty"), Map.empty, Set.empty))
         for
           _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
           hosts <- serve(_ => leaving)
@@ -525,6 +554,18 @@ object CellRoutingSpec extends ZIOSpecDefault:
           unknown <- sso.exchangeRefreshToken(RefreshToken("v1.kz-9.abc"), ClientId("web-app"), secret).flip
           seen <- hosts.get
         yield assertTrue(seen == List("kz-1"), unknown == SSOClient.InvalidGrant)
+      },
+      test(
+        "a refresh token of a cell this edge leaves out for its pins is not an invalid grant: it fails as the outage it is, and nothing is called",
+      ) {
+        val left = CellTopology(cells = Vector.empty, region = None, retired = Map.empty, unusable = Set("kz-1"))
+        for
+          hosts <- serve(_ => Response.json(tokenJson))
+          client <- ZIO.service[Client]
+          sso = SSOClient.Impl(client, config, files, noIdentity, table(left))
+          refreshed <- sso.exchangeRefreshToken(RefreshToken("v1.kz-1.abc"), ClientId("web-app"), secret).flip
+          seen <- hosts.get
+        yield assertTrue(refreshed == CellRoutingError.Unusable(Set("kz-1")), seen.isEmpty)
       },
       test("a token of a deleted cell whose heir answers moved is asked once more, at the cell named: routing to the heir is not a replay") {
         val deleted = topology.copy(retired = Map("kz-0" -> "kz-1"))

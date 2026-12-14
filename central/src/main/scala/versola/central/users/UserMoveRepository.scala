@@ -56,6 +56,15 @@ trait UserMoveRepository:
     * `false` when the move is not at `Arrived` any more. */
   def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean]
 
+  /** The move at `Flipped` that is parked ([[UserMoveSettings.parked]]) is due now: `notBefore` becomes `now`, the attempts and the error stay as they are, so
+    * that a keep the target refuses again parks the move again at once. `false` when the move is not `Flipped` any more, or is not the move `moveId`. */
+  def unpark(userId: UserId, moveId: UUID, now: Instant): Task[Boolean]
+
+  /** The rows were handed to the target again after the flip, from the source that still holds the user as `leaving` (`POST /users/moves/resolve`): the move,
+    * which stays `Flipped`, has the digest and the instant of what the target holds now, no failed attempt, and is due now. `false` when the move is not
+    * `Flipped` any more, or is not the move `moveId`. */
+  def redeliveredFlipped(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant): Task[Boolean]
+
   /** Gives up the move: from `from`, one of `Leaving`, `Exported` and `Arrived` and never `Flipped`, `Done` or `Abandoning`, to
     * `Abandoning` with `error`, due at `notBefore`. Guarded by the phase the caller saw, and by it alone: of two instances that
     * reach for the same move (one to abandon it, the other to flip it) exactly one update succeeds, and only the instance whose did
@@ -85,6 +94,10 @@ trait UserMoveRepository:
     * and whether more departures than `cap` were there (the number is then "at least"). `None` when nobody left the cell. */
   def departuresOf(cell: CellId, since: Instant, cap: Int): Task[Option[CellDepartures]]
 
+  /** The users that left `cell` at or after `since`, read newest first and at most `cap` rows: how many distinct users, and when the first and the last of
+    * them left. What the rate of a drain is worked out from ([[UserMoveSettings.movedPerMinute]]). `None` when nobody left the cell since. */
+  def departureWindow(cell: CellId, since: Instant, cap: Int): Task[Option[DepartureWindow]]
+
   /** Deletes at most `limit` records of departures made before `before`, the oldest first. @return how many were deleted */
   def pruneFormerCells(before: Instant, limit: Int): Task[Int]
 
@@ -107,13 +120,19 @@ trait UserMoveRepository:
     * move was started: `cap` is reached, or there is nobody left to take. */
   def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]]
 
+  /** The users the directory places in `cell` whose last move left them in it, failed for a reason that repeating does not change ([[MoveError.blocking]]):
+    * how many there are, and the first `limit` of them (by user id) with the code. What a drain or a rebalance of the cell cannot get past. */
+  def blockedIn(cell: CellId, limit: Int): Task[MoveBlockers]
+
   /** The smallest and the largest id of the users the directory places in `cell`; none when it places nobody there. */
   def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]]
 
   /** Like [[startDrain]] for the rebalance `rebalanceId`, with reason `Rebalance`: at most `cap` moves with that reason that leave `from`
     * are unfinished at a time, and nothing is started once the rebalance has started what it was asked for or is no longer running.
     * The user is the first one the directory places in `from`, in the order of the id, from `point` on, and from the start of the
-    * cell's ids when there is none from there on; one that has no move, a `done` one, or one that failed at or before `retryBefore`.
+    * cell's ids when there is none from there on; one that has no move, a `done` one, or one that failed at or before `retryBefore` and not in this
+    * very rebalance (a user whose last move of this rebalance failed is not taken again by it, [[CellRebalanceStatus.remaining]]; a drain, which has no
+    * rebalance, and another rebalance may take it again).
     * The count of the rebalance is raised in the same transaction as the move is recorded. The target is read as for [[start]]: a target that is gone
     * or has a retirement starts nothing.
     *
@@ -167,6 +186,9 @@ case class FormerCell(cell: CellId, leftAt: Instant)
 
 /** What is left in a cell by the users that moved out of it: the number of users (at least that many when `more`), and when the last one left. */
 case class CellDepartures(users: Long, lastLeftAt: Instant, more: Boolean)
+
+/** The departures from a cell within a window, as [[UserMoveRepository.departureWindow]] reads them. */
+case class DepartureWindow(users: Long, firstLeftAt: Instant, lastLeftAt: Instant)
 
 object UserMoveRepository:
   /** The directory rows of a cell a candidate is looked for among at a time. */

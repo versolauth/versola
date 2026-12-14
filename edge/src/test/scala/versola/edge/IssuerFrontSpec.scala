@@ -27,7 +27,8 @@ object IssuerFrontSpec extends ZIOSpecDefault:
     EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), None, None, state, weight)
 
   // One open cell, so that placement has one answer; the second is reached only by what names it.
-  private val topology = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty)
+  private val topology =
+    CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty, unusable = Set.empty)
 
   private def b64(json: String) = Base64.getUrlEncoder.withoutPadding.encodeToString(json.getBytes("UTF-8"))
 
@@ -133,7 +134,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
 
   private def rolls = TestRandom.feedDoubles(List.fill(20)(0.0)*)
 
-  private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None, retired = Map.empty)
+  private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None, retired = Map.empty, unusable = Set.empty)
 
   private def hosts(seen: Ref[List[Request]]) = seen.get.map(_.reverse.map(_.url.path.segments.headOption.getOrElse("")))
 
@@ -232,7 +233,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         )
       },
       test("with no cell registered everything goes to the configured auth, and with none open a new request has nowhere to go") {
-        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty)
+        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty, Set.empty)
         assertTrue(
           where(routing("challenge", cookies = Map("__Host-SSO_CONVERSATION" -> "v1.kz-2.abc.def")), CellTopology.empty) == Right(None),
           where(routing("authorize"), CellTopology.empty) == Right(None),
@@ -429,14 +430,66 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           called <- seen.get
         yield assertTrue(response.status == Status.NotFound, called.isEmpty)
       },
-      test("registered cells that none takes answer a new request 503, and a body over the limit is refused unread by a cell") {
-        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty)
+      test("registered cells that none takes answer a new request 503 with Retry-After and a page, in the code of the refusal, and nothing is sent") {
+        val shut = CellTopology(Vector(cell("kz-1", EdgeCellState.Draining)), None, Map.empty, Set.empty)
+        def browser(request: Request) =
+          request.addHeader(Header.Accept(MediaType.text.html)).addHeader(Header.Custom("Accept-Language", "ru"))
         for
           (seen, call) <- front(shut)(_ => Response.ok)
-          placed <- call(Request.get(url("https://idp.example/authorize")))
-          large <- call(Request.post(url("https://idp.example/challenge/otp"), Body.fromString("a" * (IssuerFront.BodyLimit + 1))))
+          placed <- call(browser(Request.get(url("https://idp.example/authorize"))))
+          recorded <- logContext.get.map(_.get(Observability.error))
+          json <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Accept(MediaType.application.json)))
+          placedBody <- placed.body.asString
+          jsonBody <- json.body.asString
           called <- seen.get
-        yield assertTrue(placed.status == Status.ServiceUnavailable, large.status == Status.RequestEntityTooLarge, called.isEmpty)
+        yield assertTrue(
+          placed.status == Status.ServiceUnavailable,
+          placed.header(Header.RetryAfter).isDefined,
+          placed.header(Header.ContentType).exists(_.mediaType.subType == "html"),
+          placedBody.contains("Сервис временно недоступен"),
+          recorded.map(_.code).contains("cell_none_open"),
+          json.status == Status.ServiceUnavailable,
+          json.header(Header.RetryAfter).isDefined,
+          jsonBody == """{"error":"temporarily_unavailable"}""",
+          called.isEmpty,
+        )
+      },
+      test("registered cells that this edge does not use answer a new request 503 as well, never the configured auth") {
+        val none = CellTopology(cells = Vector.empty, region = None, retired = Map.empty, unusable = Set("kz-1"))
+        for
+          (seen, call) <- front(none)(_ => Response.ok)
+          placed <- call(Request.get(url("https://idp.example/authorize")))
+          recorded <- logContext.get.map(_.get(Observability.error))
+          called <- seen.get
+        yield assertTrue(
+          placed.status == Status.ServiceUnavailable,
+          placed.header(Header.RetryAfter).isDefined,
+          recorded.map(_.code).contains("cell_unusable"),
+          called.isEmpty,
+        )
+      },
+      test("a body over the limit is answered 413 with the page of its own, or JSON, and no cell is asked") {
+        for
+          (seen, call) <- front(topology)(_ => Response.ok)
+          large = Request.post(url("https://idp.example/challenge/otp"), Body.fromString("a" * (IssuerFront.BodyLimit + 1)))
+          page <- call(large.addHeader(Header.Accept(MediaType.text.html)))
+          recorded <- logContext.get.map(_.get(Observability.error))
+          json <- call(large.addHeader(Header.Accept(MediaType.application.json)))
+          pageBody <- page.body.asString
+          jsonBody <- json.body.asString
+          called <- seen.get
+        yield assertTrue(
+          page.status == Status.RequestEntityTooLarge,
+          pageBody.contains("The request is too large"),
+          page.header(Header.RetryAfter).isEmpty,
+          recorded.map(_.code).contains("issuer_body_too_large"),
+          json.status == Status.RequestEntityTooLarge,
+          jsonBody == """{"error":"request_too_large"}""",
+          called.isEmpty,
+        )
+      },
+      test("the limit is zio-http's own, which is what the server of edge is left at") {
+        assertTrue(IssuerFront.BodyLimit == 100 * 1024)
       },
     ).provideLayer(TestClient.layer ++ Scope.default) @@ TestAspect.silentLogging,
     suite("a cell that does not answer")(
@@ -659,7 +712,8 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         )
       },
       test("with no other cell that takes users there is no second attempt") {
-        val onlyOne = CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty)
+        val onlyOne =
+          CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty, unusable = Set.empty)
         for
           _ <- rolls
           (seen, call, cells) <- frontOf(table(onlyOne), unreachable = Set.empty)(_ => unavailable)
@@ -920,6 +974,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
     Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)),
     region = None,
     retired = Map("kz-0" -> "kz-1", "kz-8" -> "kz-7"),
+    unusable = Set.empty,
   )
 
   private val movedCookie = "__Host-SSO_SESSION=v1.kz-1.abc.def"

@@ -77,18 +77,34 @@ object CellOutageSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2ECo
               stopped <- ready(client).map(!_)
               // Cookieless starts, each placed by edge: whichever of the two cells it was first placed at, it is served by the cell that is up.
               cookies <- ZIO.foreach(List.range(0, Starts))(_ => started(front, s.loginClient))
+              // The issuer's own endpoints that carry no value to route by are placed the same way: a pushed authorization request and the discovery
+              // document are answered by the cell that is up, whichever cell they were placed at first (`IssuerEndpoints`, placed anew once).
+              pushed <- ZIO.foreach(List.range(0, Starts))(_ =>
+                front.auth.pushAuthorization(
+                  s.loginClient.clientId,
+                  s.loginClient.clientSecret,
+                  s.loginClient.redirectUri,
+                ).map(_.isInstanceOf[PushedAuthorizationResult.Success]),
+              )
+              discovered <- ZIO.foreach(List.range(0, Starts))(_ =>
+                client.batched(Request.get(URL.decode(s"${config.edgeUrl}/.well-known/openid-configuration").toOption.get)).map(_.status.code),
+              )
               // The cell is back. The window after which edge places at it again is its own and a start is only a try.
               _ <- s.startSecond
               placedAgain <- started(front, s.loginClient)
                 .repeat(Schedule.spaced(1.second) *> Schedule.recurUntil[String](_.startsWith(s"v1.${s.second.id}.")))
                 .timeoutFail(RuntimeException(s"no start was placed at ${s.second.id} again within $BackWithin"))(BackWithin)
-            yield (stopped, cookies, placedAgain)
+            yield (stopped, cookies, pushed, discovered, placedAgain)
             // The stand is shared by the specs of a run: the cell is started again whatever happened above.
           .tapError(_ => s.startSecond.ignore)
-          (stopped, cookies, placedAgain) = outcome
+          (stopped, cookies, pushed, discovered, placedAgain) = outcome
         yield assertTrue(stopped).label("the second cell does not answer") &&
           assertTrue(cookies.size == Starts && cookies.forall(_.startsWith(s"v1.${s.first.id}.")))
             .label(s"every start was served by the cell that is up: $cookies") &&
+          assertTrue(pushed.forall(identity)).label(s"every pushed authorization request at the issuer was answered while a cell is down: $pushed") &&
+          assertTrue(
+            discovered.forall(_ == 200),
+          ).label(s"the discovery document at the issuer was answered every time while a cell is down: $discovered") &&
           assertTrue(placedAgain.startsWith(s"v1.${s.second.id}."))
             .label(s"the cell that came back takes placements again: $placedAgain")
     },

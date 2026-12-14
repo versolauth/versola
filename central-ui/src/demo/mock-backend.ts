@@ -64,13 +64,17 @@ type CellDto = {
   silent?: boolean;
   /** The audit history of users that moved out of the cell, which only it holds: deleting it needs `discardAudit=true` (`409 cell_holds_audit` without). */
   auditHistory?: { users: number; more: boolean; keptUntil: string } | null;
+  /** The users the directory places in the cell whose last move failed for a reason that repeating does not change: how many and the first few. */
+  moveBlockers?: { users: number; first: Array<{ userId: string; error: string }> };
+  /** The users that left the cell per minute lately; absent when the rate is unknown. */
+  movedPerMinute?: number;
 };
 type CellRebalanceDto = {
   id: string; from: string; to?: string; count: number; moved: number; failed: number; remaining: number; state: 'running' | 'done' | 'stopped';
   startedAt: string; updatedAt: string;
 };
 type UserMoveDto = {
-  userId: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
+  userId: string; moveId?: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
   startedAt: string; updatedAt: string; attempts: number; error?: string;
 };
 type SecurityProfileDto = 'standard' | 'fapi2';
@@ -479,9 +483,11 @@ export type MockConfigState = {
   regions: Array<{ id: string; partitionId: string }>;
   cells: CellDto[];
   /** The deleted cells and the heirs that answer for them. */
-  retiredCells: Array<{ cellId: string; heir: string; retiredAt: string }>;
+  retiredCells: Array<{ cellId: string; heir?: string; retiredAt: string }>;
   /** The latest move of each user (`GET /users/moves`), and which cell the directory places each user in (what `POST /users/move` checks the target against). */
   moves: UserMoveDto[];
+  /** With a code, `POST /users/moves/resolve` with `redeliver` answers `502 redelivery_failed` with it as the reason. */
+  redeliveryFails?: string;
   userCells: Record<string, string>;
   /** The rebalances of cells (`GET /configuration/cells/rebalances`), newest first. */
   rebalances: CellRebalanceDto[];
@@ -708,6 +714,7 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     movingUsers: clone(overrides.movingUsers ?? defaultState.movingUsers),
     partners: clone(overrides.partners ?? defaultState.partners),
     partnerApprovals: clone(overrides.partnerApprovals ?? defaultState.partnerApprovals),
+    redeliveryFails: overrides.redeliveryFails,
     overloadRejection: overrides.overloadRejection,
     overloadDelayMs: overrides.overloadDelayMs,
     accessLogRejection: overrides.accessLogRejection,
@@ -1645,6 +1652,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
         settingsDiffer: cell.settingsDiffer ?? [],
         drainBlockedSettings: cell.drainBlockedSettings ?? [],
+        moveBlockers: cell.moveBlockers ?? { users: 0, first: [] },
       }));
       await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells: state.retiredCells }));
       return;
@@ -2767,26 +2775,44 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
 
     if (pathname === '/users/move' && method === 'POST') {
       const payload = body as { userId: string; cell: string };
-      const refuse = (status: number, text: string) => route.fulfill({ status, contentType: 'text/plain', body: text });
-      if (!state.users.some(candidate => candidate.id === payload.userId)) return refuse(404, 'there is no such user');
-      if (state.moves.some(move => move.userId === payload.userId && move.phase !== 'done' && move.phase !== 'failed')) return refuse(409, 'a move of the user is in progress');
+      // every refusal is JSON with a closed `error` code, as central answers
+      const refuse = (status: number, error: string) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error }) });
+      if (!state.users.some(candidate => candidate.id === payload.userId)) return refuse(404, 'user_not_found');
+      if (state.moves.some(move => move.userId === payload.userId && move.phase !== 'done' && move.phase !== 'failed')) return refuse(409, 'move_in_progress');
       const from = state.userCells[payload.userId];
-      if (!from) return refuse(400, 'the user is in no cell');
+      if (!from) return refuse(400, 'user_without_cell');
       const target = state.cells.find(cell => cell.id === payload.cell);
-      if (!target) return refuse(400, 'the target cell is not registered');
-      if (target.id === from) return refuse(400, 'the target cell is the cell the user is in');
+      if (!target) return refuse(400, 'target_cell_not_registered');
+      if (target.id === from) return refuse(400, 'same_cell');
       const regionOf = (cellId: string) => state.regions.find(region => region.id === state.cells.find(cell => cell.id === cellId)?.regionId);
-      if (regionOf(from)?.partitionId !== regionOf(target.id)?.partitionId) return refuse(400, 'the target cell is in another partition');
-      if (target.state === 'draining') return refuse(400, 'the target cell is being drained');
+      if (regionOf(from)?.partitionId !== regionOf(target.id)?.partitionId) return refuse(400, 'other_partition');
+      if (target.state === 'draining') return refuse(400, 'target_cell_draining');
+      if (target.retirement) return refuse(409, 'target_cell_retiring');
       const source = state.cells.find(cell => cell.id === from);
       const refuseJson = (status: number, answer: Record<string, unknown>) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(answer) });
       if (source?.silent || target.silent) return refuseJson(503, { error: 'cell_unavailable' });
       const differing = [...new Set([...(source?.settingsDiffer ?? []), ...(target.settingsDiffer ?? [])])].sort();
       if (differing.length) return refuseJson(409, { error: 'cell_settings_differ', settings: differing });
       const now = new Date().toISOString();
-      state.moves = [{ userId: payload.userId, from, to: target.id, phase: 'leaving', reason: 'admin', startedAt: now, updatedAt: now, attempts: 0 },
+      state.moves = [{ userId: payload.userId, moveId: `move-${state.moves.length + 1}`, from, to: target.id, phase: 'leaving', reason: 'admin', startedAt: now, updatedAt: now, attempts: 0 },
         ...state.moves.filter(move => move.userId !== payload.userId)];
       await route.fulfill({ status: 202, body: '' });
+      return;
+    }
+
+    // What an operator does with a move parked at `flipped` (the new cell keeps refusing the keep): `redeliver` hands the rows over again, `retry` makes it due now.
+    if (pathname === '/users/moves/resolve' && method === 'POST') {
+      const payload = body as { userId: string; moveId: string; action: 'redeliver' | 'retry' };
+      const refuse = (status: number, error: string, more: Record<string, unknown> = {}) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error, ...more }) });
+      const move = state.moves.find(candidate => candidate.userId === payload.userId);
+      if (!move) return refuse(404, 'move_not_found');
+      if (move.moveId !== payload.moveId) return refuse(409, 'move_changed');
+      if (move.phase !== 'flipped' || move.error !== 'keep_failed') return refuse(409, 'move_not_parked');
+      if (payload.action === 'redeliver' && state.redeliveryFails) return refuse(502, 'redelivery_failed', { reason: state.redeliveryFails });
+      // the target keeps the arrival now: the move completes
+      state.moves = state.moves.map(candidate => candidate.userId === payload.userId
+        ? { ...candidate, phase: 'done', attempts: 0, error: undefined, updatedAt: new Date().toISOString() } : candidate);
+      await route.fulfill({ status: 204, body: '' });
       return;
     }
 

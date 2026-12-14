@@ -1,5 +1,6 @@
 package versola.central.users
 
+import versola.central.TestCentralConfig
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{AuthFlow, AuthMethod, ClientApproval, ClientId, OAuthClientRecord, OAuthClientService}
 import versola.central.configuration.roles.RoleId
@@ -53,7 +54,16 @@ object UserServiceSpec extends UnitSpecBase:
     val secureRandom = stub[SecureRandom]
     val topology = stub[TopologyRepository]
     val moves = stub[UserMoveRepository]
-    val service = UserService.Impl(userRepository, authClient, oAuthClientService, secureRandom, key, topology, moves, configured)
+    val service = UserService.Impl(
+      userRepository,
+      authClient,
+      oAuthClientService,
+      secureRandom,
+      key,
+      TestCentralConfig.registryReading(topology),
+      moves,
+      configured,
+    )
     Unsafe.unsafe(u ?=> Runtime.default.unsafe.run(moves.find.succeedsWith(None))(using summon, u).getOrThrow())
 
   def spec = suite("UserService")(
@@ -217,7 +227,7 @@ object UserServiceSpec extends UnitSpecBase:
           env.service.indexRegistered(RegisteredUserRequest(email = None, phone = Some(Phone("+15551234567")), login = None, cell = Some(cell)))
         calls = env.userRepository.claim.calls
       yield assertTrue(
-        result == RegisteredUserResponse(userId = UserId(minted), cell = Some(cell)),
+        result == RegistrationClaimResponse(userId = UserId(minted), cell = Some(cell), created = true),
         calls.map(_._2) == List(UserDirectoryRecord(UserId(minted), Some(cell))),
         calls.map(_._1.map(_.kind)) == List(List(IdentifierKind.Phone)),
         // Only the MAC leaves the service, and it is the one a search for the same phone computes.
@@ -232,7 +242,7 @@ object UserServiceSpec extends UnitSpecBase:
         _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
         _ <- env.userRepository.claim.succeedsWith(owner)
         result <- env.service.indexRegistered(RegisteredUserRequest(email = Some(email), phone = None, login = None, cell = Some(cell)))
-      yield assertTrue(result == RegisteredUserResponse(userId = userId, cell = Some(CellId("kz-2"))))
+      yield assertTrue(result == RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-2")), created = false))
     },
     test("indexRegistered refuses a cell that is closed, draining or weightless for an address nobody holds, naming the cell that takes it") {
       val cells = Vector(
@@ -283,7 +293,7 @@ object UserServiceSpec extends UnitSpecBase:
         _ <- env.userRepository.findByIdentifier.succeedsWith(Some(owner))
         _ <- env.userRepository.claim.succeedsWith(owner)
         result <- env.service.indexRegistered(registration(Some(CellId("kz-1"))))
-      yield assertTrue(result == RegisteredUserResponse(userId = userId, cell = Some(CellId("kz-2"))))
+      yield assertTrue(result == RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-2")), created = false))
     },
     test("indexRegistered never refuses a caller that is no registered cell: the configured auth, with a cell named or none") {
       val env = Env()

@@ -44,7 +44,20 @@ case class CoreConfig(
     /** How often a cell reads the cells (and its own handoff key) from central, `cells-refresh-interval`: a replaced key reaches every instance
       * of every cell within this. Between [[CoreConfig.MinCellsRefreshInterval]] and [[CoreConfig.MaxCellsRefreshInterval]]; absent, 15 seconds. */
     cellsRefreshInterval: Option[Duration] = None,
+    /** How long a call to central's directory (which cell holds an address, a login or a user, the claim of a registration, ending a session another
+      * cell replaced) may take, `directory-timeout`: one that takes longer is answered as a directory that is not there, and the step is refused.
+      * Between [[CoreConfig.MinDirectoryTimeout]] and [[CoreConfig.MaxDirectoryTimeout]]; absent, 3 seconds. */
+    directoryTimeout: Option[Duration] = None,
 ):
+  def directoryTimeoutOrDefault: Duration = directoryTimeout.getOrElse(CoreConfig.DefaultDirectoryTimeout)
+
+  /** Why `directory-timeout` cannot be used, if it cannot. */
+  def directoryTimeoutProblem: Option[String] =
+    directoryTimeout.filter(value =>
+      value.compareTo(CoreConfig.MinDirectoryTimeout) < 0 || value.compareTo(CoreConfig.MaxDirectoryTimeout) > 0,
+    )
+      .map(_ => "directory-timeout must be between 500 milliseconds and 30 seconds")
+
   def cellsRefreshIntervalOrDefault: Duration = cellsRefreshInterval.getOrElse(CoreConfig.DefaultCellsRefreshInterval)
 
   /** Why `cells-refresh-interval` cannot be used, if it cannot. */
@@ -90,6 +103,9 @@ case class CoreConfig(
     s"${origin.stripSuffix("/")}$path"
 
 object CoreConfig:
+  val DefaultDirectoryTimeout: Duration = Duration.fromSeconds(3)
+  val MinDirectoryTimeout: Duration = Duration.fromMillis(500)
+  val MaxDirectoryTimeout: Duration = Duration.fromSeconds(30)
   val DefaultCellsRefreshInterval: Duration = Duration.fromSeconds(15)
   val MinCellsRefreshInterval: Duration = Duration.fromSeconds(5)
   val MaxCellsRefreshInterval: Duration = Duration.fromSeconds(300)

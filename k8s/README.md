@@ -450,6 +450,7 @@ nothing is exposed that is not listed — there is no catch-all group.
 |---|---|---|
 | `oidc` | auth | `/authorize` `/token` `/par` `/introspect` `/revoke` `/userinfo` `/logout` `/.well-known/` `/challenge` |
 | `pages` | edge | `/authorize` `/logout` `/challenge` — the pages of a sign-in, where the issuer's address is an edge's (see "Cells" below); in place of `oidc` on that host, never beside it |
+| `issuer` | edge | everything `oidc` is: `/authorize` `/logout` `/challenge` and `/token` `/par` `/introspect` `/revoke` `/userinfo` `/.well-known/`, each sent on to the cell it belongs to (see "Cells" below); in place of `oidc`, `pages` and `endpoints` on that host, never beside them |
 | `endpoints` | auth | `/token` `/par` `/introspect` `/revoke` `/userinfo` `/.well-known/` — `oidc` without the pages |
 | `login` | edge | `/login/` `/complete` `/logout/` |
 | `api` | edge | `/resources/` `/permissions/` |
@@ -485,22 +486,96 @@ of them fails loudly when it does not:
 | `cell-id` of each `auth` | `--cell-id` of `gen-env` | the cell's own id, different in every cell. Set it only once every instance runs a version that knows the `v1.<cell>.` prefix |
 | `mutual-tls.external-url` of every `auth` | `--mtls-domain` (VPS) or the generated value | the same in every cell, and what the edge has as `native.auth-mutual-tls-external-url`. It is the issuer's name for the mutual-TLS listener, not the address of one cell's: a mobile app signs it into its proof before anyone knows which cell will answer, so a cell that names its listener differently refuses the proof and the sign-in of its users fails at `/native/complete` |
 
-On the issuer's host list `pages` in place of `oidc`, so that `/authorize`, `/logout` and `/challenge`
-lead to edge:
+On the issuer's host list `issuer` in place of `oidc`, so that everything the discovery document advertises
+leads to edge, which sends each request to the cell it belongs to:
 
 ```
 --set 'ingress.hosts[0].host=id.example.com' \
---set 'ingress.hosts[0].routes={pages,login,api,native}'
+--set 'ingress.hosts[0].routes={issuer,login,api,native}'
 ```
 
-Edge does not serve `/token`, `/par`, `/userinfo`, `/introspect`, `/revoke` or discovery. A client that
-works through edge does not call them. A client that calls them itself needs an address of an `auth`:
-give that `auth` a host of its own with the `endpoints` group (with one cell, the same host may list
-`pages` and `endpoints` together, which is `oidc` split between edge and auth).
+Edge serves `/authorize`, `/logout` and `/challenge` for a browser, and `/token`, `/par`, `/introspect`,
+`/revoke`, `/userinfo` and the discovery and key documents for a relying party or a resource server (the
+`IssuerFront` and `IssuerEndpoints` of edge). A code or a refresh token goes to the cell its routing key
+names, an access token to the cell of its `cell` header, a pushed request is placed by weight, and a `421
+moved` of a cell is followed once. Two things are left to an address of an `auth`:
+
+- a client that authenticates by certificate (`tls_client_auth`, `self_signed_tls_client_auth`) or holds
+  a certificate-bound token uses the mutual-TLS address, not the issuer's: edge passes no header a client
+  wrote to `auth` on these routes (a tenant's certificate header would be forged by it), so `auth` refuses
+  such a call arriving here (`invalid_client`, `invalid_token`);
+- a host of an `auth` of its own with the `endpoints` group, for a client that is told to call that `auth`
+  (the pages stay with edge: `pages` on the issuer host).
+
+`pages` alone (the sign-in only) is still there for a host that keeps `endpoints` on an `auth`, and `oidc` is
+what a single-`auth` installation lists: it needs no edge on the issuer's host.
 
 One release of this chart runs one `auth`. A further cell is a further `auth` with its own database
 and its own `cell-id`, registered on the Cells screen of the console with the address the edge reaches
-it at; this chart does not render a second one.
+it at; this chart does not render a second one: a further cell is a second release of it (with
+`services.central.enabled: false` and `services.edge.enabled: false`, since central and edge exist once).
+
+**The network between the releases.** The calls between cells go across releases, and with
+`networkPolicy.enabled` a release's `auth` and `central` accept only that release's own pods, the
+ingress controller and `networkPolicy.extraIngress`. So with the policy on, nothing crosses unless both
+sides name the other, and nothing in the render says so:
+
+| From | To | What it carries | Opened by |
+| --- | --- | --- | --- |
+| release 1's `central` | release 2's `auth` | the moves of users, the arrivals and tombstones, the cell's own checks | `extraIngress` of release 2 |
+| release 1's `edge` | release 2's `auth` | the pages of a sign-in, `/token`, `/par`, `/userinfo`, the mutual-TLS listener | `extraIngress` of release 2 |
+| release 2's `auth` | release 1's `central` | the configuration sync, the user directory, the handoff keys | `extraIngress` of release 1 |
+
+A worked example, release 1 `versola` in the namespace `versola` and release 2 `versola-kz2` in the
+namespace `versola-kz2` (peers in `extraIngress` are NetworkPolicy peers; a `namespaceSelector` and a
+`podSelector` in one entry are both required, so the entry names the pods of one release and nothing else
+in its namespace; `extraIngress` is not limited by port):
+
+```yaml
+# values of release 1 (versola): central lets the further cell's auth in
+networkPolicy:
+  enabled: true
+  ingressControllerSelector: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}}
+  extraIngress:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola-kz2}}
+      podSelector: {matchLabels: {app.kubernetes.io/instance: versola-kz2, app.kubernetes.io/component: auth}}
+```
+
+```yaml
+# values of release 2 (versola-kz2): auth lets release 1's central and edge in
+services:
+  central: {enabled: false}
+  edge: {enabled: false}
+networkPolicy:
+  enabled: true
+  ingressControllerSelector: {namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}}
+  extraIngress:
+    - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola}}
+      podSelector:
+        matchLabels: {app.kubernetes.io/instance: versola}
+        matchExpressions: [{key: app.kubernetes.io/component, operator: In, values: [central, edge]}]
+```
+
+Egress is not restricted by the chart; if the cluster restricts it, allow the same paths there. The addresses
+are the cells' own: the `internalUrl` a cell is registered with is where central and the edge call it, and
+`central.url` of the further cell's `auth` is where it calls central, both by cluster DNS across the namespaces
+(`http://versola-kz2-auth.versola-kz2.svc:8080`, `http://versola-central.versola.svc:8090`) unless they cross a
+gateway.
+
+**Anything between the releases must pass the bodies the cells exchange.** A body is bounded in the services
+(zio-http's own 100 KiB, except the two routes below), and an ingress, a gateway or a mesh between them
+must allow at least the same, or a user cannot be moved and the cell's request is refused with `413` before it reaches the service:
+
+| Path | Largest body |
+| --- | --- |
+| central → cell, an arrival of a moved user (`POST /users/arrivals`) | 3 MiB |
+| central → cell, a tombstone import for a retired cell (`POST /cell/tombstones/import`) | 2 MiB |
+| cell → central, every call | 100 KiB |
+| edge → cell, the pages of a sign-in and the issuer's endpoints (`/token`, `/par`, ...) | 100 KiB |
+
+For ingress-nginx between them that is `nginx.ingress.kubernetes.io/proxy-body-size: 4m` on the cell's
+route (the default of 1 MiB refuses a user with many sessions); a mesh or gateway has its own limit
+(Envoy's per-route buffer, a gateway's request-size policy) to raise to the same.
 
 A cell is registered with its public key (`publicKeys`, a list of public RSA JWKs with a `kid`; a cell
 cannot be registered without one), and central knows the cell by that key: it is how it tells which
@@ -508,13 +583,35 @@ cell calls. `gen-env` writes it, with the cell's key pair, in every run: the pub
 is the file `auth.service-public-key.jwk` next to `auth.conf` in `.local/env/<target>/` (and is printed as
 a line to register it), and the private half is `AUTH_SERVICE_PRIVATE_KEY` with `AUTH_SERVICE_KEY_ID`.
 The first cell's key is also the one central's own configuration lists as `auth.public-keys`, so central
-accepts that `auth` before any cell is registered. **Each further cell has a pair of its own**: never
-copy the secrets of one cell to another, or central cannot tell them apart and refuses the second
-registration (no two cells share a key). Make a further cell's configuration with
+accepts that `auth` before any cell is registered. **Each further cell has a pair of its own**: central tells the cells
+apart by it and refuses a second registration of the same key (no two cells share a key), so never copy a cell's service key pair to another.
+A further cell is not a copy of the first one, and not a fresh run either: `gen-env` makes every secret fresh at random in every run, and
+central compares what each cell holds and refuses to move a user between cells that differ (`409 cell_settings_differ`, on a move or a drain). So
+a cell is made with `--shared-secrets-from=<the first cell's auth.generated-secrets.env>`, which takes the shared secrets from that file and
+generates the rest:
+
+| | Secrets and values | Why |
+| --- | --- | --- |
+| **The same in every cell** (copied by `--shared-secrets-from`) | `PASSWORDS_SECRET`, `REFRESH_TOKENS_SECRET`, `SESSIONS_SECRET`, `SESSION_COOKIE_SECRET`, `USER_AGENT_COOKIE_SECRET`, `ANTIFRAUD_SUBJECT_SECRET` | central compares them (`GET /cell/fingerprints`): a user moved to a cell that differs cannot sign in there, or loses the session that travels with them |
+| | `JWT_PRIVATE_KEY` | every cell signs tokens with the one key central publishes for the tenant; a cell finds its key among those, so a key of its own is no key central lists |
+| | `CLIENT_SECRETS_SECRET` | listed by the secret schema for `auth` and `central` together |
+| **The same, by flag** | the issuer (`--auth-url`, `jwt.issuer`) and the mutual-TLS external URL (`--mtls-domain`, `mutual-tls.external-url`) | central compares them too; they are not secrets and are not in the file |
+| **The cell's own** (always generated) | `AUTH_SERVICE_PRIVATE_KEY`, `AUTH_SERVICE_KEY_ID` (the pair central tells the cell by) | no two cells share a key |
+| | `POSTGRES_PASSWORD` | the cell's own database |
+| | `ACCESS_TOKENS_SECRET`, `AUTH_CODES_SECRET`, `CONVERSATION_COOKIE_SECRET`, `PAR_REQUESTS_SECRET`, `DPOP_NONCES_SECRET` | what a cell issues is redeemed in that cell (the routing key in front of a value names it), and central does not compare them |
+| | `cell-id` | `--cell-id` |
+| Central's, from `--central-public-jwk-file` | `CENTRAL_SERVICE_PUBLIC_JWK` | the one central that exists |
+
+`gen-env` refuses a further cell for the `vps` and `k8s` targets without `--shared-secrets-from`, and the flag without `--central-public-jwk-file`.
+The `docker-local` target takes the flag but does not need it: its secrets are placeholders that `versola-cli` resolves against the stand's one OpenBao, where an
+existing value wins over the generated one. Only the targets that write `auth.generated-secrets.env` (`docker-local`, `vps`, `k8s`) can use the flag.
+
+Make a further cell's configuration with
 
 ```bash
 scala-cli run scripts/gen-env.scala -- --target=k8s --cell-id=kz-2 \
   --central-public-jwk-file=<central.service-public-key.jwk written by the run that made central> \
+  --shared-secrets-from=<auth.generated-secrets.env written by the run that made the first cell> \
   --auth-url=<the same issuer address as the first cell> …
 ```
 

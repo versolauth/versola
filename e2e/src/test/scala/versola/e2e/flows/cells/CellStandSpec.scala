@@ -610,6 +610,244 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       _ <- ZIO.fail(RuntimeException(s"cell 2 did not enroll the passkey: ${finished.status} ${finished.body}")).unless(finished.status.isSuccess)
     yield credential
 
+  // ── the issuer's own endpoints, through edge only (versolauth/versola#547, #1044) ─────────────────────────────────────────────────
+
+  /** The code a sign-in through the issuer's address (edge) ends in, and the verifier it was started with: the browser is placed at the open cell and,
+    * for a user of another cell, handed over to it (the POST is repeated where the cell sends it). Nothing here names a cell. */
+  private def issuerCode(
+      front: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      user: LoginUser,
+      scope: String,
+  ): ZIO[E2EConfig & Client, Throwable, (String, String)] =
+    for
+      authorize <-
+        front.auth.authorize(scope = scope, clientId = Some(client.clientId), redirectUri = Some(client.redirectUri)).assertChallengeRedirect
+      cookie = authorize.conversationCookie.get
+      card <- front.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+      typed <- front.auth.submitLoginPassword(cookie, user.login, user.password, card.csrf)
+      form = Map("login" -> user.login, "password" -> user.password, "csrf" -> card.csrf)
+      finished <- if handoffCookieOf(typed.response).isDefined then repeated(typed, form, Some(cookie)) else ZIO.succeed(typed)
+      code <- finished.assertRedirect
+    yield (code, authorize.verifier)
+
+  /** A sign-in through the issuer's address, and the code exchanged at the issuer's address. */
+  private def issuerTokens(
+      front: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      user: LoginUser,
+      scope: String = "openid offline_access",
+      dpop: Option[DpopProver] = None,
+  ): ZIO[E2EConfig & Client, Throwable, TokenResult.Success] =
+    issuerCode(front, client, user, scope).flatMap: (code, verifier) =>
+      front.auth.token(
+        code,
+        verifier,
+        clientId = Some(client.clientId),
+        clientSecret = Some(client.clientSecret),
+        redirectUri = Some(client.redirectUri),
+        dpop = dpop,
+      ).success
+
+  /** A form POST at `base` + `path` with the client's Basic credentials, whatever it is answered: the status and the body as the caller sees them. */
+  private def formPosted(
+      base: String,
+      path: String,
+      form: List[(String, String)],
+      client: CellStand.RegisteredClient,
+      headers: List[(String, String)],
+  ): ZIO[Client, Throwable, (Status, String)] =
+    for
+      http <- ZIO.service[Client]
+      url <- ZIO.fromEither(URL.decode(s"$base$path")).mapError(RuntimeException(_))
+      body = form.map((name, value) => s"${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}").mkString("&")
+      request = Request.post(url, Body.fromString(body))
+        .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
+        .addHeader(Header.Authorization.Basic(client.clientId, client.clientSecret))
+        .addHeaders(zio.http.Headers(headers.map((name, value) => Header.Custom(name, value))))
+      response <- http.batched(request)
+      text <- response.body.asString
+    yield (response.status, text)
+
+  /** A sign-in through the issuer's address whose code is exchanged with a DPoP proof (RFC 9449), and the access token it returns. The proof names the
+    * issuer as the cells know it: `jwt.issuer` is the same in every cell, and is the staged `auth`'s address in this stand (as the comment of
+    * `CellStand.launch` says of the mutual-TLS listener); in a deployment it is the issuer's own address, which is edge's. The request goes through edge. */
+  private def issuerBoundToken(
+      front: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      user: LoginUser,
+      prover: DpopProver,
+  ): ZIO[E2EConfig & Client, Throwable, String] =
+    for
+      config <- ZIO.service[E2EConfig]
+      (code, verifier) <- issuerCode(front, client, user, "openid offline_access")
+      proof <- prover.proof(Method.POST, s"${config.authUrl}/token")
+      answered <- formPosted(
+        front.url,
+        "/token",
+        List("grant_type" -> "authorization_code", "code" -> code, "code_verifier" -> verifier, "redirect_uri" -> client.redirectUri),
+        client,
+        List("DPoP" -> proof),
+      )
+      _ <- ZIO.fail(RuntimeException(s"the bound exchange was refused: ${answered._1} ${answered._2}")).unless(answered._1 == Status.Ok)
+      token <- ZIO.fromOption(answered._2.fromJson[Json.Obj].toOption.flatMap(_.str("access_token"))).orElseFail(RuntimeException("no access token"))
+    yield token
+
+  /** `/userinfo` at the issuer's address under the `DPoP` scheme, with a proof that names the issuer (see [[issuerBoundToken]]) and the token. */
+  private def issuerUserinfoDpop(
+      front: CellStand.Cell,
+      accessToken: String,
+      prover: DpopProver,
+  ): ZIO[E2EConfig & Client, Throwable, (Status, String)] =
+    for
+      config <- ZIO.service[E2EConfig]
+      http <- ZIO.service[Client]
+      proof <- prover.proof(Method.GET, s"${config.authUrl}/userinfo", accessToken = Some(accessToken))
+      url <- ZIO.fromEither(URL.decode(s"${front.url}/userinfo")).mapError(RuntimeException(_))
+      response <- http.batched(
+        Request.get(url).addHeader(Header.Authorization.Unparsed("DPoP", accessToken)).addHeader(Header.Custom("DPoP", proof)),
+      )
+      text <- response.body.asString
+    yield (response.status, text)
+
+  private def tokenError(result: TokenResult): Option[String] = result match
+    case TokenResult.Failure(_, body) => body.fromJson[Json.Obj].toOption.flatMap(_.str("error"))
+    case _: TokenResult.Success => None
+
+  /** `/userinfo` through the issuer until it refuses the token: a revocation reaches the replicas of a cell by notification. */
+  private def awaitUserinfoRefused(front: CellStand.Cell, accessToken: String): Task[Status] =
+    front.auth.userinfo(accessToken).map(_.response.status)
+      .repeat(Schedule.spaced(200.millis) && Schedule.recurUntil[Status](_ == Status.Unauthorized))
+      .map(_._2)
+      .timeoutFail(RuntimeException("the issuer still honours the access token it was told to revoke"))(15.seconds)
+
+  /** What a client does with its tokens at the issuer's address, for a user of `owner`: exchange a code, rotate, introspect, ask userinfo (Bearer and
+    * DPoP), replay and revoke. */
+  private def issuerEndpointsOf(owner: CellStand.Cell) =
+    for
+      s <- stand
+      front <- front
+      user <- loginUserOf(s, owner)
+      client = s.loginClient
+      some = (Some(client.clientId), Some(client.clientSecret))
+      first <- issuerTokens(front, client, user)
+      rt1 <- ZIO.fromOption(first.refreshToken).orElseFail(RuntimeException("the issuer returned no refresh token"))
+      firstCell <- cellHeader(first.accessToken)
+      second <- front.auth.refresh(rt1, clientId = some._1, clientSecret = some._2).success
+      rt2 <- ZIO.fromOption(second.refreshToken).orElseFail(RuntimeException("the rotation returned no refresh token"))
+      secondCell <- cellHeader(second.accessToken)
+      introspectedRefresh <- front.auth.introspect(rt2, clientId = some._1, clientSecret = some._2).success
+      // Access-token introspection is scoped to the resources the caller holds, which a login client does not: what matters here is that the
+      // issuer answers as the cell does.
+      introspectedAccess <- front.auth.introspect(second.accessToken, clientId = some._1, clientSecret = some._2).success
+      atTheCell <- owner.auth.introspect(second.accessToken, clientId = some._1, clientSecret = some._2).success
+      info <- front.auth.userinfo(second.accessToken).success
+      prover <- DpopProver.make
+      bound <- issuerBoundToken(front, client, user, prover)
+      boundCnf <- segment(bound, 1).map(_.get("cnf").flatMap(_.asObject).flatMap(_.str("jkt")))
+      boundInfo <- issuerUserinfoDpop(front, bound, prover)
+      boundWithoutProof <- front.auth.userinfo(bound).map(_.response.status)
+      // The first token was rotated away: presenting it again is a replay.
+      replayed <- front.auth.refresh(rt1, clientId = some._1, clientSecret = some._2)
+      // Revocation, of an access token and of a refresh token, through the issuer.
+      third <- issuerTokens(front, client, user)
+      rt3 <- ZIO.fromOption(third.refreshToken).orElseFail(RuntimeException("the issuer returned no refresh token"))
+      revokedAccess <- front.auth.revoke(third.accessToken, client.clientId, client.clientSecret, tokenTypeHint = Some("access_token"))
+      refusedAfterRevoke <- awaitUserinfoRefused(front, third.accessToken)
+      revokedRefresh <- front.auth.revoke(rt3, client.clientId, client.clientSecret, tokenTypeHint = Some("refresh_token"))
+      refreshAfterRevoke <- front.auth.refresh(rt3, clientId = some._1, clientSecret = some._2)
+      introspectedAfterRevoke <- front.auth.introspect(rt3, clientId = some._1, clientSecret = some._2).success
+    yield assertTrue(firstCell.contains(owner.id), first.refreshToken.exists(_.startsWith(s"v1.${owner.id}.")))
+      .label(
+        s"a code exchanged at the issuer: the access token names ${owner.id} in its header, the refresh token carries its routing key: $firstCell ${first.refreshToken}",
+      ) &&
+      assertTrue(rt2 != rt1, rt2.startsWith(s"v1.${owner.id}."), secondCell.contains(owner.id))
+        .label(s"the rotation at the issuer is answered by ${owner.id}: $rt2 $secondCell") &&
+      assertTrue(introspectedRefresh.active).label("the refresh token introspects as active at the issuer") &&
+      assertTrue(introspectedAccess.active == atTheCell.active)
+        .label(s"the issuer introspects the access token as the cell does: ${introspectedAccess.active} against ${atTheCell.active}") &&
+      assertTrue(info.sub == user.userId).label(s"userinfo with Bearer at the issuer: ${info.sub}") &&
+      assertTrue(boundCnf.contains(prover.jkt), boundInfo._1 == Status.Ok, boundInfo._2.contains(user.userId.toString))
+        .label(s"a DPoP-bound token is asked at userinfo with its proof at the issuer: $boundCnf") &&
+      assertTrue(boundWithoutProof != Status.Ok).label(s"the bound token is refused at the issuer without a proof: $boundWithoutProof") &&
+      assertTrue(tokenError(replayed).contains("invalid_grant"), replayed.response.status == Status.BadRequest)
+        .label(s"the old refresh token replayed at the issuer is invalid_grant: ${replayed.response.status}") &&
+      assertTrue(revokedAccess.status.isSuccess, refusedAfterRevoke == Status.Unauthorized)
+        .label(s"a revoked access token is refused at the issuer: ${revokedAccess.status} then $refusedAfterRevoke") &&
+      assertTrue(revokedRefresh.status.isSuccess, tokenError(refreshAfterRevoke).contains("invalid_grant"), !introspectedAfterRevoke.active)
+        .label(
+          s"a revoked refresh token is invalid_grant and inactive at the issuer: ${revokedRefresh.status} ${tokenError(refreshAfterRevoke)} ${introspectedAfterRevoke.active}",
+        )
+
+  /** What the issuer does for a user of `from` who is moved to `to` while a client holds tokens of the cell it left: the client sees none of the move. */
+  private def issuerAfterMove(from: CellStand.Cell, to: CellStand.Cell) =
+    for
+      s <- stand
+      central <- ZIO.service[CentralApi]
+      front <- front
+      user <- loginUserOf(s, from)
+      client = s.loginClient
+      some = (Some(client.clientId), Some(client.clientSecret))
+      held <- issuerTokens(front, client, user)
+      rt1 <- ZIO.fromOption(held.refreshToken).orElseFail(RuntimeException("no refresh token"))
+      toRevoke <- issuerTokens(front, client, user)
+      forIntrospection <- issuerTokens(front, client, user)
+      rt3 <- ZIO.fromOption(forIntrospection.refreshToken).orElseFail(RuntimeException("no refresh token"))
+      forRevoke <- issuerTokens(front, client, user)
+      rt4 <- ZIO.fromOption(forRevoke.refreshToken).orElseFail(RuntimeException("no refresh token"))
+      // A code issued before the move and not yet exchanged.
+      (code, verifier) <- issuerCode(front, client, user, "openid offline_access")
+      _ <- moved(central, user.userId.toString, to.id)
+      // Refresh with a token of the cell the user left: the client is answered by the new cell, and nothing of the move is in the answer.
+      refreshed <- formPosted(front.url, "/token", List("grant_type" -> "refresh_token", "refresh_token" -> rt1), client, Nil)
+      refreshedJson = refreshed._2.fromJson[Json.Obj].toOption
+      newRefresh = refreshedJson.flatMap(_.str("refresh_token"))
+      newAccess = refreshedJson.flatMap(_.str("access_token"))
+      newCell <- ZIO.foreach(newAccess)(cellHeader).map(_.flatten)
+      newSub <- ZIO.foreach(newAccess)(subject).map(_.flatten)
+      introspected <- front.auth.introspect(rt3, clientId = some._1, clientSecret = some._2).success
+      info <- front.auth.userinfo(held.accessToken).map(_.response.status)
+      revokedAccess <- front.auth.revoke(toRevoke.accessToken, client.clientId, client.clientSecret, tokenTypeHint = Some("access_token"))
+      refusedAfterRevoke <- awaitUserinfoRefused(front, toRevoke.accessToken)
+      revokedRefresh <- front.auth.revoke(rt4, client.clientId, client.clientSecret, tokenTypeHint = Some("refresh_token"))
+      refreshAfterRevoke <- front.auth.refresh(rt4, clientId = some._1, clientSecret = some._2)
+      introspectedAfterRevoke <- front.auth.introspect(rt4, clientId = some._1, clientSecret = some._2).success
+      // The code issued before the move, exchanged after it.
+      exchanged <- formPosted(
+        front.url,
+        "/token",
+        List(
+          "grant_type" -> "authorization_code",
+          "code" -> code,
+          "code_verifier" -> verifier,
+          "redirect_uri" -> client.redirectUri,
+        ),
+        client,
+        Nil,
+      )
+    yield assertTrue(refreshed._1 == Status.Ok, !refreshed._2.contains("\"cell\""), !refreshed._2.contains("moved"))
+      .label(s"refresh at the issuer after the move is answered, with no cell and no 421: ${refreshed._1} ${refreshed._2.take(200)}") &&
+      assertTrue(
+        newRefresh.exists(_.startsWith(s"v1.${to.id}.")),
+        newCell.contains(to.id),
+        newSub.contains(user.userId.toString),
+      ).label(s"the new tokens name the new cell ${to.id}: $newRefresh $newCell") &&
+      assertTrue(introspected.active).label("a refresh token of the old cell introspects as active at the issuer after the move") &&
+      assertTrue(info == Status.Ok).label(s"userinfo at the issuer with an access token of the old cell after the move: $info") &&
+      assertTrue(revokedAccess.status.isSuccess, refusedAfterRevoke == Status.Unauthorized)
+        .label(s"revoke at the issuer after the move: ${revokedAccess.status}, then userinfo $refusedAfterRevoke") &&
+      assertTrue(revokedRefresh.status.isSuccess, tokenError(refreshAfterRevoke).contains("invalid_grant"), !introspectedAfterRevoke.active)
+        .label(s"a refresh token revoked at the issuer after the move: ${revokedRefresh.status} ${tokenError(refreshAfterRevoke)}") &&
+      assertTrue(
+        exchanged._1 == Status.BadRequest,
+        exchanged._2.contains("invalid_grant"),
+        !exchanged._2.contains("\"cell\""),
+        !exchanged._2.contains("moved"),
+      )
+        .label(
+          s"a code issued before the move is gone with the user's rows of the cell it left: invalid_grant at the issuer, never a 421 or a cell: ${exchanged._1} ${exchanged._2.take(200)}",
+        )
+
   def spec = suite("Two cells")(
     // The body limit is set by a middleware of the auth application (`RequestBodyLimits`), which a unit spec cannot see wired in: a build that drops it
     // would have every route take a body of any size.
@@ -929,7 +1167,10 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(session.startsWith(s"v1.${s.second.id}.")).label(s"cell 2's session cookie names it: $session") &&
         assertTrue(resumedCode.startsWith(s"v1.${s.second.id}."), resumedCell.contains(s.second.id))
           .label(s"the returning browser was sent to cell 2: $resumedCode") &&
-        assertTrue(notServed.forall(_ == Status.NotFound)).label(s"only the pages of a sign-in are served by edge: $notServed")
+        // The issuer's client endpoints are served by edge since the issuer is one address (`IssuerEndpoints`): `/userinfo` without a token is the cell's
+        // own 401, and `/token` is a POST. A path edge does not serve, and a method it does not serve, are still its 404.
+        assertTrue(notServed == List(Status.NotFound, Status.NotFound, Status.Unauthorized))
+          .label(s"edge serves the issuer's endpoints, and nothing else of the cell's: $notServed")
     },
     // Phase 2 step 5 (versolauth/versola#1046): a sign-in handed to the cell that holds the address.
     test("a user of cell 2 whose sign-in was placed in cell 1 is handed to cell 2 once the address is typed, and finishes there") {
@@ -1404,6 +1645,46 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         )).label(s"a second sign-in with the address goes from the closed cell straight to the open one: ${atClosed.location}") &&
         assertTrue(!atOpen.location.contains("/challenge/handoff"), againStep.csrf.nonEmpty)
           .label(s"and in the open cell it stays and asks for the code: ${atOpen.location}")
+    },
+    test(
+      "a registration handed to a cell creates a user only: an address a user holds by the time the seal is taken is refused, and that user is left as it is",
+    ) {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        front <- front
+        setup <- s.nextRegistration
+        other <- s.nextRegistration
+        result <- s.whileSecondClosedAtFullWeight:
+          for
+            // An address that is sent to the closed cell, whose verified registration it hands to cell 1.
+            found <- ZIO.iterate((0, Option.empty[(String, SubmitResult)]))(state => state._2.isEmpty && state._1 < 40):
+              case (tries, _) =>
+                for
+                  email <- CentralApi.email("handed")
+                  (_, _, typed) <- typedAt(s.first, setup, email)
+                yield (tries + 1, Option.when(handedTo(s.second, typed.response))((email, typed)))
+            (tries, chosen) = found
+            (email, typed) <- ZIO.fromOption(chosen).orElseFail(RuntimeException(s"none of $tries unheld addresses was sent to the closed cell"))
+            arrived <- visited(typed.response, None)
+            cookie <-
+              ZIO.fromOption(conversationCookieOf(arrived)).orElseFail(RuntimeException(s"cell 2 did not take the handoff: ${arrived.status}"))
+            step <- front.auth.getChallenge(cookie).assertStep(ConversationStep.Otp)
+            typedCode <- front.auth.submitOtp(cookie, fixedOtp, step.csrf)
+            // The registration is sealed by cell 2 and waits in the browser; meanwhile another browser registers the same address at cell 1.
+            holder <- register(s.first, other, email)
+            holderSub <- subject(holder.tokens.accessToken)
+            // The seal is taken now: the address is held.
+            refused <- visited(typedCode.response, Some(cookie))
+            afterwards <- central.get("/users", "email" -> email).flatMap(_.items("users"))
+          yield (tries, typedCode, refused, holderSub, afterwards)
+        (tries, typedCode, refused, holderSub, afterwards) = result
+      yield assertTrue(registrationHandedTo(s.first, typedCode.response))
+        .label(s"cell 2 handed the verified registration to cell 1 (after $tries tries): ${typedCode.location}") &&
+        assertTrue(!refused.location.contains("code="), !refused.location.startsWith(setup.redirectUri))
+          .label(s"cell 1 refuses it: no authorization code is issued: ${refused.status} ${refused.location}") &&
+        assertTrue(afterwards.flatMap(_.str("id")) == Chunk.fromIterable(holderSub))
+          .label(s"the address is still the one user that registered it: $afterwards")
     },
     // versolauth/versola#1048: what names the user only when it is submitted is repeated in the cell that holds the user.
     test("a login and password typed where the sign-in was placed are checked in the cell that holds the user, once, and not asked twice") {
@@ -2115,6 +2396,65 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             .label("the cell is gone") &&
           assertTrue(reportedCell(after, id).exists(_.str("missing").contains("cell_deleted")), after.get("partial").contains(Json.Arr()))
             .label(s"the report says the history before the move was in the deleted cell: ${after.objs("cells").map(_.toJson)}")
+    },
+    // The issuer is one address: a client reaches the cells through edge and needs nothing else (versolauth/versola#547, #1044).
+    test("a user of cell 1 at the issuer's address: code exchange, rotation, introspection, userinfo with and without DPoP, replay and revocation") {
+      stand.flatMap(s => issuerEndpointsOf(s.first))
+    },
+    test("a user of cell 2 at the issuer's address: code exchange, rotation, introspection, userinfo with and without DPoP, replay and revocation") {
+      stand.flatMap(s => issuerEndpointsOf(s.second))
+    },
+    test("a token of the client_credentials grant, asked at the issuer's address, names a cell and is introspected and revoked there") {
+      for
+        s <- stand
+        front <- front
+        auth <- ZIO.service[OAuthClient]
+        clientId = s"issuer-cc-${java.util.UUID.randomUUID().toString.replace("-", "").take(8)}"
+        registered <-
+          auth.registerClient(clientId, "Issuer client credentials", Set("http://localhost:3000"), allowedScopes = Set("openid", "email")).success
+        resource = s"https://$clientId.example.test"
+        _ <- auth.registerResource(s"res-$clientId", resource, audience = Set(clientId))
+        _ <- auth.syncConfiguration()
+        // Read by the cells on their own interval: asked until the cell the issuer placed the request at knows the client.
+        token <- front.auth.clientCredentials(clientId, registered.secret, scope = Some("email"), resources = Some(List(resource))).success
+          .retry(Schedule.spaced(1.second) && Schedule.recurs(40))
+        cell <- cellHeader(token.accessToken)
+        active <- front.auth.introspect(token.accessToken, Some(clientId), Some(registered.secret)).success
+        revoked <- front.auth.revoke(token.accessToken, clientId, registered.secret, tokenTypeHint = Some("access_token"))
+        inactive <- front.auth.introspect(token.accessToken, Some(clientId), Some(registered.secret)).success
+          .repeat(Schedule.spaced(200.millis) && Schedule.recurUntil[IntrospectResult.Success](!_.active))
+          .map(_._2)
+          .timeoutFail(RuntimeException("the issuer still reports the revoked access token active"))(15.seconds)
+      yield assertTrue(cell.contains(s.first.id)).label(s"the token names the cell the request was placed at: $cell") &&
+        assertTrue(active.active).label("the token introspects as active at the issuer") &&
+        assertTrue(revoked.status.isSuccess, !inactive.active).label(s"revoked at the issuer and then inactive: ${revoked.status}")
+    },
+    test(
+      "a user of cell 2 moved to cell 1: tokens issued before the move are refreshed, introspected, asked at userinfo and revoked at the issuer, and the client sees nothing of the move",
+    ) {
+      stand.flatMap(s => issuerAfterMove(s.second, s.first))
+    },
+    test(
+      "a user of cell 1 moved to cell 2: tokens issued before the move are refreshed, introspected, asked at userinfo and revoked at the issuer, and the client sees nothing of the move",
+    ) {
+      stand.flatMap(s => issuerAfterMove(s.first, s.second))
+    },
+    test("a /token request with two code parameters is refused by the cell, as when sent to the cell, and is not routed by either of the values") {
+      val request = List(
+        "grant_type" -> "authorization_code",
+        "code" -> "v1.local-2.first",
+        "code" -> "v1.local.second",
+        "code_verifier" -> ("v" * 43),
+        "redirect_uri" -> "http://localhost:3000",
+      )
+      for
+        s <- stand
+        front <- front
+        viaIssuer <- formPosted(front.url, "/token", request, s.loginClient, Nil)
+        atCell <- formPosted(s.first.url, "/token", request, s.loginClient, Nil)
+      yield assertTrue(viaIssuer._1 == Status.BadRequest, atCell._1 == Status.BadRequest)
+        .label(s"refused: ${viaIssuer._1} at the issuer, ${atCell._1} at the cell") &&
+        assertTrue(viaIssuer._2 == atCell._2).label(s"the issuer relays the cell's refusal: ${viaIssuer._2} against ${atCell._2}")
     },
     test("a draining cell is emptied into the open cell of its partition, and a user of it signs in there") {
       for

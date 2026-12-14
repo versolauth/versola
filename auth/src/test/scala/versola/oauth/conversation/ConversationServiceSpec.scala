@@ -28,6 +28,7 @@ import versola.util.*
 import versola.util.audit.AuditOutcome
 import zio.*
 import zio.json.ast.Json
+import zio.logging.logContext
 import zio.prelude.NonEmptyList
 import zio.test.*
 
@@ -383,7 +384,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.succeedsWith(newUser)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(
           result == RegistrationEntry.Registering(
             pending.copy(
@@ -405,7 +406,7 @@ object ConversationServiceSpec extends UnitSpecBase:
         for
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.failsWith(UserDirectory.CellNotTaking(taking))
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(result == RegistrationEntry.NotTaking(Some(taking)), env.conversationRepository.overwrite.calls.isEmpty)
       },
       test("reports that no cell takes users when the directory says so, and writes nothing") {
@@ -414,7 +415,7 @@ object ConversationServiceSpec extends UnitSpecBase:
         for
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.failsWith(UserDirectory.NoCellTakesUsers)
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(result == RegistrationEntry.NotTaking(None), env.conversationRepository.overwrite.calls.isEmpty)
       },
       test("does not take another failure of the registration for a refusal: an owner in another cell, or a directory that is down, fails") {
@@ -424,10 +425,45 @@ object ConversationServiceSpec extends UnitSpecBase:
         for
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.failsWith(UserService.HomeCellElsewhere(elsewhere))
-          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email)).either
+          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false).either
           _ <- env.userService.register.failsWith(RuntimeException("central is down"))
-          down <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email)).either
+          down <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false).either
         yield assertTrue(held == Left(UserService.HomeCellElsewhere(elsewhere)), down.isLeft, env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("a directory that does not answer the claim in time refuses the registration as unavailable under directory_timeout, and writes nothing") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.Timeout)
+          (result, code) <- logContext.locallyWith(identity)(
+            env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+              .zip(logContext.get.map(_.get(versola.util.http.Observability.error).map(_.code))),
+          )
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          code.contains("directory_timeout"),
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
+      },
+      test("a handed registration goes through the create-only path, and a refusal of it is reported with nothing written") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val newUser = UserRecord(userId, Some(email), None, None, Json.Obj(), None)
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.registerHanded.failsWith(UserService.HandedRegistrationRefused("held"))
+          refused <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+          _ <- env.userService.registerHanded.succeedsWith(newUser)
+          _ <- env.conversationRepository.overwrite.succeedsWith(true)
+          created <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+        yield assertTrue(
+          refused == RegistrationEntry.Refused("held"),
+          created.isInstanceOf[RegistrationEntry.Registering],
+          env.userService.register.calls.isEmpty,
+          env.userService.registerHanded.calls.size == 2,
+          env.conversationRepository.overwrite.calls.size == 1,
+        )
       },
       test("reports a write conflict when the conversation moved on") {
         val env = Env()
@@ -437,7 +473,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.succeedsWith(newUser)
           _ <- env.conversationRepository.overwrite.succeedsWith(false)
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(result == ConversationResult.WriteConflict)
       },
     ),

@@ -67,7 +67,8 @@ object AntifraudPolicySource:
   * Nothing on a request reads central. A cell that does not reach it goes on with its copy: what is enforced is what was
   * last copied, an entry still expires on this cell's clock, and an instance that starts reads the copy from its own
   * database. What it cannot do is learn of a change, which shows as the age of the last copy
-  * (`antifraud_policy_synced_timestamp_seconds`) and as `antifraud_policy_sync_failed_total`.
+  * (`antifraud_policy_synced_timestamp_seconds`, 0 from the start until the first success, so that an instance that never reaches
+  * central is a series that is old and not no series) and as `antifraud_policy_sync_failed_total`.
   */
 trait AntifraudPolicySync:
   /** One round: asks central and writes what changed. A failure is counted and logged, and leaves the copy as it is. */
@@ -96,6 +97,9 @@ object AntifraudPolicySync:
         lists <- ZIO.service[AntifraudListRepository]
         interval <- ZIO.serviceWith[AntifraudTuningStore.Settings](_.refreshInterval)
         sync = Impl(source, settings, lists)
+        // A cell that has never synced has a series at 0, as old as the epoch, and not none: an alert on the age of the copy cannot see a series
+        // that was never written, which is what a cell that cannot reach central at all is.
+        _ <- syncedGauge.set(0.0)
         // Bounded: a central that does not answer must not hold the start, the copy in the database is there for that.
         _ <- sync.sync.timeout(StartupTimeout)
         _ <- (ZIO.sleep(interval) *> sync.sync).forever.forkScoped

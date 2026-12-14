@@ -6,8 +6,9 @@ import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellId
 import versola.util.{DatabaseSpecBase, Email, Patch, Phone, Secret}
 import zio.test.*
-import zio.{Duration, ZIO}
+import zio.{Duration, Task, ZIO}
 
+import java.time.Instant
 import java.util.UUID
 
 /** The directory (versolauth/versola#1041) and the outbox to `auth`, held to by every storage. */
@@ -116,6 +117,41 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           result <- env.repository.claim(List(email, phone), user(userId3)).either
           third <- env.repository.find(userId3)
         yield assertTrue(result == Left(UserIndexConflict), third.isEmpty)
+      },
+      test(
+        "claims, creations and patches that take the same identifiers in opposite orders never fail on each other: every identifier is taken in one order",
+      ) {
+        val shared = List(email, phone, login)
+        def order(n: Int) = if n % 2 == 0 then shared else shared.reverse
+        for
+          claims <- ZIO.foreachPar(1 to 16)(n => env.repository.claim(order(n), user(UserId(eventId(n)))).either)
+          owner <- env.repository.findByIdentifier(phone)
+          // a creation that loses the identifiers is a conflict, never another failure; the others of the group repeat the claims above
+          creations <-
+            ZIO.foreachPar(20 to 35)(n => env.repository.create(user(UserId(eventId(n))), order(n), upsert(UserId(eventId(n)), n), eventId(n)).either)
+        yield assertTrue(
+          claims.forall(_.isRight),
+          claims.flatMap(_.toOption).map(_.id).distinct.size == 1,
+          owner.nonEmpty,
+          creations.forall(result => result == Left(UserConflict)),
+        )
+      },
+      test("replaceIdentifiers of users that set the same identifiers in opposite orders ends in a conflict for the loser and in no other failure") {
+        val first = UserId(eventId(61))
+        val second = UserId(eventId(62))
+        for
+          _ <- create(env, first)
+          _ <- create(env, second)
+          results <- ZIO.foreachPar(1 to 16)(n =>
+            env.repository.replaceIdentifiers(
+              id = if n % 2 == 0 then first else second,
+              set = if n % 2 == 0 then List(email, phone) else List(phone, email),
+              remove = Set.empty,
+              event = upsert(first, 200 + n),
+              eventId = eventId(200 + n),
+            ).either,
+          )
+        yield assertTrue(results.forall(result => result.isRight || result == Left(UserConflict)), results.exists(_.isRight))
       },
       test("replaceIdentifiers swaps the kinds it names, removes the kinds asked and keeps the rest") {
         for
@@ -252,6 +288,7 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       },
       test("placeUnplaced gives the cell to the users that have none, at most limit at a time, and leaves the others as they are") {
         for
+          _ <- env.fixtures.registerCells(cell)
           _ <- createIn(env, userId1, Some(otherCell), email)
           _ <- create(env, userId2, phone)
           _ <- create(env, userId3, login)
@@ -259,7 +296,20 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           second <- env.repository.placeUnplaced(cell, 10)
           third <- env.repository.placeUnplaced(cell, 10)
           users <- ZIO.foreach(List(userId1, userId2, userId3))(env.repository.find)
+          _ <- env.fixtures.removeCells(cell)
         yield assertTrue(first == 1, second == 1, third == 0, users.flatten.map(_.cellId) == List(Some(otherCell), Some(cell), Some(cell)))
+      },
+      test(
+        "placeUnplaced gives the cell to nobody once the cell is not registered: the check is in the write, not in what the caller read before it",
+      ) {
+        for
+          _ <- env.fixtures.registerCells(cell)
+          _ <- create(env, userId1, phone)
+          // the caller read the cells and found this one; the cell is deleted before the write
+          _ <- env.fixtures.removeCells(cell)
+          placed <- env.repository.placeUnplaced(cell, 10)
+          user <- env.repository.find(userId1)
+        yield assertTrue(placed == 0, user.flatMap(_.cellId).isEmpty)
       },
       test("place gives the cell to a user that has none, once, and not to a user that has one or to no user") {
         for
@@ -344,6 +394,82 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           due <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
         yield assertTrue(heldBack.isEmpty, due.map(_.attempts) == Vector(0))
       },
+      test("a dead event keeps its type and its user and no identifier: an upsert is stored as a note, the other kinds as they were") {
+        val secret = Email("private.person@example.org")
+        val withEmail = OutboxEvent.UpsertUser(userId = userId1, version = eventId(1), email = Some(secret), phone = None, login = None)
+        for
+          _ <- env.repository.create(user = user(userId1), identifiers = Nil, event = withEmail, eventId = eventId(1))
+          claimed <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(claimed)(record => env.repository.moveToDeadLetter(record.id, "RuntimeException"))
+          dead <- env.fixtures.deadRows
+        yield assertTrue(
+          dead.size == 1,
+          dead.head._1 == eventId(1),
+          dead.head._3 == "RuntimeException",
+          // what is kept says an event was there, and nothing of what it carried
+          !dead.head._2.contains(secret),
+          dead.head._2.contains("redacted"),
+        )
+      },
+      test(
+        "an event that carries no identifier is kept as it was when it is given up: the roles of a user are not personal data of the kind the others are",
+      ) {
+        for
+          _ <- create(env, userId1, email)
+          _ <- drainOutbox(env)
+          _ <- env.repository.enqueueRoleUpdate(userId1, TenantId("tenant-a"), Set(RoleId("role-a")), Set(RoleId("role-b")))
+          claimed <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(claimed)(record => env.repository.moveToDeadLetter(record.id, "RuntimeException"))
+          dead <- env.fixtures.deadRows
+        yield assertTrue(dead.size == 1, dead.head._2.contains("role-a"), dead.head._2.contains("role-b"))
+      },
+      test("the dead events older than the retention are deleted, at most limit at a time, and counted") {
+        val now = Instant.parse("2027-03-01T00:00:00Z")
+        for
+          _ <- create(env, userId1, email)
+          _ <- create(env, userId2, phone)
+          _ <- create(env, userId3, login)
+          claimed <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(claimed)(record => env.repository.moveToDeadLetter(record.id, "RuntimeException"))
+          counted <- env.repository.countDeadEvents
+          // two are old, one is recent
+          _ <- env.fixtures.failedAt(claimed(0).id, now.minusSeconds(40 * 86400))
+          _ <- env.fixtures.failedAt(claimed(1).id, now.minusSeconds(31 * 86400))
+          _ <- env.fixtures.failedAt(claimed(2).id, now.minusSeconds(86400))
+          first <- env.repository.pruneDeadEvents(now.minusSeconds(30 * 86400), 1)
+          afterFirst <- env.repository.countDeadEvents
+          second <- env.repository.pruneDeadEvents(now.minusSeconds(30 * 86400), 1000)
+          afterSecond <- env.repository.countDeadEvents
+          third <- env.repository.pruneDeadEvents(now.minusSeconds(30 * 86400), 1000)
+        yield assertTrue(counted == 3L, first == 1, afterFirst == 2L, second == 1, afterSecond == 1L, third == 0)
+      },
+      test("an event queued behind another is not claimed before the first is done, and is claimable at once when it is: deleted or given up") {
+        for
+          _ <- create(env, userId1, email)
+          _ <- env.repository.enqueueRoleUpdate(userId1, TenantId("tenant-a"), Set(RoleId("role-a")), Set.empty)
+          first <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          // the first is backing off: the one behind it waits
+          _ <- ZIO.foreachDiscard(first)(record => env.repository.rescheduleEvent(record.id, Duration.fromSeconds(120)))
+          waiting <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          // the first is delivered: the next is the first, and is due now, not when the first would have been
+          _ <- env.repository.rescheduleEvent(first.head.id, Duration.fromSeconds(0))
+          again <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- ZIO.foreachDiscard(again)(record => env.repository.rescheduleEvent(record.id, Duration.fromSeconds(120)))
+          _ <- env.repository.deleteEvent(first.head.id)
+          second <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+          // and the same when the first is given up
+          _ <- env.repository.enqueueRoleUpdate(userId1, TenantId("tenant-a"), Set(RoleId("role-b")), Set.empty)
+          _ <- ZIO.foreachDiscard(second)(record => env.repository.rescheduleEvent(record.id, Duration.fromSeconds(120)))
+          _ <- ZIO.foreachDiscard(second)(record => env.repository.moveToDeadLetter(record.id, "RuntimeException"))
+          third <- env.repository.claimDueEvents(10, Duration.fromSeconds(0))
+        yield assertTrue(
+          first.map(_.event).size == 1,
+          waiting.isEmpty,
+          again.map(_.id) == first.map(_.id),
+          second.size == 1 && second.head.id != first.head.id,
+          third.size == 1 && third.head.id != second.head.id,
+        )
+      },
       test("moveToDeadLetter takes the event out of the outbox for good") {
         for
           _ <- create(env, userId1, email)
@@ -355,4 +481,18 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
     )
 
 object UserRepositorySpec:
-  case class Env(repository: UserRepository)
+  /** What the cases need of the store that its own methods cannot produce or read. */
+  trait Fixtures:
+    /** Registers the cells (a cell is a row of its own), in a partition and a region of their own. */
+    def registerCells(cells: CellId*): Task[Unit]
+
+    /** Deletes the cells registered by [[registerCells]]: what a deletion of a cell does to the row the placement looks for. */
+    def removeCells(cells: CellId*): Task[Unit]
+
+    /** The rows of the dead letters: the id, the payload as stored and the error. */
+    def deadRows: Task[Vector[(UUID, String, String)]]
+
+    /** The dead event was given up at `at`. */
+    def failedAt(id: UUID, at: Instant): Task[Unit]
+
+  case class Env(repository: UserRepository, fixtures: Fixtures)

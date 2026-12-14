@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CellStatus, Region } from '../types';
-import { REBALANCE_COUNT_RULE, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText } from './rebalance';
+import { REBALANCE_COUNT_RULE, moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftText } from './rebalance';
 
 const cell = (id: string, regionId: string, state: CellStatus['state'] = 'open'): CellStatus =>
   ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state, weight: 100, publicKeys: [], users: 0, moving: 0 });
@@ -42,5 +42,58 @@ describe('rebalance input', () => {
     expect(rebalanceRefusalText(null)).toBeUndefined();
     // a setting name that is not a string is not shown
     expect(rebalanceRefusalText({ error: 'cell_settings_differ', settings: [1, 'issuer'] })).toContain('the issuer');
+  });
+});
+
+describe('placement risks', () => {
+  const kz1 = cell('kz-1', 'almaty');
+  const kz2 = cell('kz-2', 'astana');
+  const uz1 = cell('uz-1', 'tashkent');
+
+  it('warns when the cell is the last open one with a weight of its partition and will not be, and not when another is', () => {
+    expect(placementRisks(kz1, { ...kz1, state: 'closed' }, [kz1, uz1], regions)).toEqual({ closesSignIn: true, drains: false });
+    expect(placementRisks(kz1, { ...kz1, weight: 0 }, [kz1, uz1], regions).closesSignIn).toBe(true);
+    // a cell of another partition does not take this partition's sign-ins
+    expect(placementRisks(kz1, { ...kz1, state: 'closed' }, [kz1, kz2], regions).closesSignIn).toBe(false);
+    // another cell of the partition is open but has no weight, or is not open: it takes none either
+    expect(placementRisks(kz1, { ...kz1, state: 'closed' }, [kz1, { ...kz2, weight: 0 }], regions).closesSignIn).toBe(true);
+    expect(placementRisks(kz1, { ...kz1, state: 'closed' }, [kz1, { ...kz2, state: 'draining' }], regions).closesSignIn).toBe(true);
+    // a cell that took none before takes none after
+    expect(placementRisks({ ...kz1, state: 'closed' }, { ...kz1, state: 'draining' }, [{ ...kz1, state: 'closed' }], regions).closesSignIn).toBe(false);
+    // a change of weight that keeps it taking sign-ins is no risk
+    expect(placementRisks(kz1, { ...kz1, weight: 10 }, [kz1], regions)).toEqual({ closesSignIn: false, drains: false });
+  });
+
+  it('warns that draining moves every user, once, when the cell becomes draining', () => {
+    expect(placementRisks(kz1, { ...kz1, state: 'draining' }, [kz1, kz2], regions)).toEqual({ closesSignIn: false, drains: true });
+    expect(placementRisks({ ...kz1, state: 'draining' }, { ...kz1, state: 'draining', weight: 5 }, [kz1, kz2], regions).drains).toBe(false);
+  });
+});
+
+describe('the time a drain or a rebalance has left', () => {
+  it('is the users left over the rate, in the unit that reads best', () => {
+    expect(timeLeftText(30, 60)).toBe('less than a minute left at the current rate');
+    expect(timeLeftText(340, 120)).toBe('about 3 min left at the current rate');
+    expect(timeLeftText(1200, 10)).toBe('about 2 h left at the current rate');
+    expect(timeLeftText(1_000_000, 600)).toBe('about 28 h left at the current rate');
+    expect(timeLeftText(10_000_000, 600)).toBe('about 12 days left at the current rate');
+  });
+
+  it('says nothing when the rate is unknown, not positive or not a number, or when nobody is left', () => {
+    expect(timeLeftText(500, undefined)).toBe('');
+    expect(timeLeftText(500, 0)).toBe('');
+    expect(timeLeftText(500, -4)).toBe('');
+    expect(timeLeftText(500, Number.NaN)).toBe('');
+    expect(timeLeftText(500, Number.POSITIVE_INFINITY)).toBe('');
+    expect(timeLeftText(0, 60)).toBe('');
+    expect(timeLeftText(-1, 60)).toBe('');
+  });
+
+  it('shows the rate with a decimal below ten users a minute, and none above', () => {
+    expect(moveRateText(120.4)).toBe('about 120 users a minute');
+    expect(moveRateText(0.5)).toBe('about 0.5 users a minute');
+    expect(moveRateText(1)).toBe('about 1 user a minute');
+    expect(moveRateText(undefined)).toBe('');
+    expect(moveRateText(0)).toBe('');
   });
 });

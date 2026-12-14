@@ -239,13 +239,24 @@ object AntifraudSettingsServiceSpec extends UnitSpecBase:
           _ <- env.topology.getCells.succeedsWith(Vector(cellRecord("kz-1")))
           _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
           _ <- env.auth.checkAntifraudSettings.succeedsWith(withOverride)
-          _ <- env.cellLimits.put.succeedsWith(())
+          _ <- env.cellLimits.put.succeedsWith(true)
           put <- env.service.putCellLimits(PutAntifraudCellLimitsRequest(cellId = CellId("kz-1"), limits = cellOverride, userId = admin))
         yield assertTrue(
           put == AntifraudCellOverride(cellId = CellId("kz-1"), limits = cellOverride),
           env.auth.checkAntifraudSettings.calls == List(SettingsCheck(settings = Some(withOverride), patch = None)),
           env.cellLimits.put.calls == List((CellId("kz-1"), cellOverride, admin.toString, now)),
         )
+      },
+      test("a cell that was deleted between the check and the write is refused as one that is not registered, not as a failure of the write") {
+        val env = Env()
+        for
+          _ <- env.topology.getCells.succeedsWith(Vector(cellRecord("kz-1")))
+          _ <- env.repository.find.succeedsWith(Some(VersionedAntifraudSettings(tuned, 4)))
+          _ <- env.auth.checkAntifraudSettings.succeedsWith(withOverride)
+          // the storage answers false: the foreign key says the cell is gone
+          _ <- env.cellLimits.put.succeedsWith(false)
+          result <- env.service.putCellLimits(PutAntifraudCellLimitsRequest(cellId = CellId("kz-1"), limits = cellOverride, userId = admin)).either
+        yield assertTrue(result == Left(AntifraudListError.Invalid("cell 'kz-1' is not registered")), env.cellLimits.put.calls.size == 1)
       },
       test("auth's refusal of the limits (the bounds of the settings) comes through and nothing is stored") {
         val env = Env()

@@ -6,7 +6,7 @@ import versola.oauth.model.{AccessToken, Cnf, RefreshToken}
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{PublicSessionId, RefreshTokenFamilyId, RefreshTokenRecord, SessionId}
 import versola.user.model.UserId
-import versola.user.move.{DepartureFixtures, FencedWrites}
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
@@ -824,7 +824,19 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
     def tokens = repo.findToken(refreshToken1).zip(repo.findToken(refreshToken2)).zip(recorded(env))
     def cases(label: String)(write: IO[Any, Any], arrange: IO[Any, Any] = ZIO.unit) =
       FencedWrites.cases(label, env.departures, userId1)(arrange, write, tokens)
-    cases("createRefreshToken")(issued) ++
+    val refusedRotation =
+      test("a rotation refused because the user is leaving leaves the presented token unused: still live, not read as retired, no successor") {
+        for
+          _ <- issued
+          _ <- env.departures.leaving(userId1)
+          now <- Clock.instant
+          refused <- repo.createRefreshToken(refreshToken2, Some(refreshToken1), tokenRecord1(now, refreshTtl), None).either
+          presented <- repo.findToken(refreshToken1)
+          successor <- repo.findToken(refreshToken2)
+          retiredOwner <- repo.findRetiredTokenOwner(refreshToken1, clientId1)
+        yield assertTrue(refused == Left(DepartureRefusal.Leaving), presented.isDefined, successor.isEmpty, retiredOwner.isEmpty)
+      }
+    refusedRotation :: cases("createRefreshToken")(issued) ++
       cases("createRefreshToken that rotates a token")(
         Clock.instant.flatMap(now => repo.createRefreshToken(refreshToken2, Some(refreshToken1), tokenRecord1(now, refreshTtl), None)),
         arrange = issued,

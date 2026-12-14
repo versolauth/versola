@@ -6,7 +6,8 @@ import zio.http.codec.HttpCodecError
 import zio.http.codec.PathCodec.trailing
 import zio.json.*
 import zio.json.ast.Json
-import zio.{Cause, Chunk, Random, URLayer, ZIO, ZLayer}
+import zio.metrics.{Metric, MetricLabel}
+import zio.{Cause, Chunk, Random, UIO, URLayer, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -25,8 +26,9 @@ import java.util.Base64
   * not refused here: the request goes where a new one would, and `auth` answers with its own page.
   *
   * With no cell registered the requests go to the `auth` edge is configured with, so the issuer's address may be an
-  * edge's whether or not there are cells. The issuer's endpoints for clients (`/token`, `/par`, `/userinfo`, the rest)
-  * are not served: a client that calls them itself reaches `auth` at an address of its own.
+  * edge's whether or not there are cells. The endpoints a client calls itself (`/token`, `/par`, `/introspect`, `/revoke`,
+  * `/userinfo`, discovery and the JWKS) are served by [[IssuerEndpoints]] on the same address, by the same routing but with a
+  * header allow-list instead of the browser's cookies.
   */
 object IssuerFront extends Controller:
   type Env = Tracing & CellTable & IssuerFront.Upstream & EdgeConfig
@@ -52,8 +54,18 @@ object IssuerFront extends Controller:
   val Challenge = "/challenge"
   val Logout = "/logout"
 
-  /** The most of a request body that is read: the forms of the sign-in steps are far under it. */
-  val BodyLimit: Int = 256 * 1024
+  /** The most of a request body that edge sends on: the forms of the sign-in steps are far under it. It is zio-http's own bound for a body it
+    * aggregates, which the server of edge is left at (`Server.Config.default`, request streaming off): a larger body is answered `413`, bare, by
+    * the server before any route runs, so on the wire this is not reached and the bound is the library's. The check in [[forward]] keeps the
+    * bound where it is read, should the server ever be configured to hand over larger bodies, and answers with the page. */
+  val BodyLimit: Int = 100 * 1024
+
+  private val refusedTotal = Metric.counter("edge_issuer_refused_total")
+
+  /** A request of the issuer's pages that edge answered itself instead of sending it on. `code` is the `Observability` code of the answer, one of a
+    * closed set: `cell_none_open`, `cell_unusable` (no cell takes it), `cell_unreachable` (the cell it belongs to did not answer),
+    * `issuer_body_too_large`. */
+  private[edge] def refused(code: String): UIO[Unit] = refusedTotal.tagged(MetricLabel("code", code)).increment
 
   private val ConversationCookie = "__Host-SSO_CONVERSATION"
   private val SessionCookie = "__Host-SSO_SESSION"
@@ -172,7 +184,8 @@ object IssuerFront extends Controller:
 
   private def forward(config: EdgeConfig, request: Request): ZIO[Env, Throwable, Response] =
     request.body.asChunk.flatMap: body =>
-      if body.length > BodyLimit then Observability.setError("issuer_body_too_large").as(Response.status(Status.RequestEntityTooLarge))
+      if body.length > BodyLimit then
+        Observability.setError("issuer_body_too_large") *> refused("issuer_body_too_large").as(CellUnavailable.tooLarge(request))
       else
         val routing = routingOf(
           path = request.url.path.segments.toList,
@@ -186,7 +199,10 @@ object IssuerFront extends Controller:
           aside <- cells.aside
           answer <- decide(topology, routing, roll, aside) match
             case Left(error) =>
-              Observability.setError(CellRoutingError.code(error), Some(error.getMessage)).as(Response.status(Status.ServiceUnavailable))
+              // No cell takes the request: the same answer as for a cell that cannot be reached, a page or JSON with `Retry-After`, and the code
+              // of the refusal is the one in the log line.
+              Observability.setError(CellRoutingError.code(error), Some(error.getMessage)) *>
+                refused(CellRoutingError.code(error)).as(CellUnavailable.response(request))
             case Right(Decision(cell, placed)) =>
               val path = request.url.path.segments.toList
               val follow = followsMoved(request.method, path)
@@ -215,7 +231,8 @@ object IssuerFront extends Controller:
       case _ =>
         // The cause goes to the request's log line with its stack, as [[Observability.handleErrors]] records an unhandled failure.
         Observability.cause.set(Some(Cause.fail(error))) *>
-          Observability.setError(CellUnavailable.Code, Some(error.getClass.getSimpleName)).as(CellUnavailable.response(request))
+          Observability.setError(CellUnavailable.Code, Some(error.getClass.getSimpleName)) *>
+          refused(CellUnavailable.Code).as(CellUnavailable.response(request))
 
   /** The cookie of the session the request carries names a session that moved to another cell with its user: the cell it left answered `421
     * moved` (only to a request that presented the session cookie itself), and the request is sent again, once, to the cell it names, with the
@@ -258,7 +275,7 @@ object IssuerFront extends Controller:
     send(config, cell, request, body, follow).either.tap: result =>
       ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(unserved(result))
 
-  private def unserved(result: Either[Throwable, Response]): Boolean =
+  private[edge] def unserved(result: Either[Throwable, Response]): Boolean =
     result.fold(_ => true, response => CellHealth.refused(response.status, response.headers))
 
   private def send(

@@ -32,7 +32,83 @@ object PostgresUserDeparturesViewSpec extends PostgresSpec:
     condition.repeatUntil(identity).delay(25.millis)
       .timeoutFail(AssertionError(s"never became true: $label"))(15.seconds)
 
+  /** The repository, counting the loads of the view and the reads by user. */
+  private class Counting(xa: TransactorZIO, loads: Ref[Int], reads: Ref[Int]) extends PostgresUserDepartureRepository(xa):
+    override def snapshot(movedSince: Instant) = loads.update(_ + 1) *> super.snapshot(movedSince)
+    override def findAway(userId: UserId) = reads.update(_ + 1) *> super.findAway(userId)
+
   def spec = (suite("PostgresUserDeparturesView")(
+    test("a drain of 1000 moves is announced user by user and applied in place: no load of the view after the start, and a bystander costs no read") {
+      val drained = (1 to 1000).map(i => UserId(UUID.fromString(f"00000000-0000-0000-0000-${i}%012d"))).toList
+      (for
+        xa <- ZIO.service[TransactorZIO]
+        loads <- Ref.make(0)
+        reads <- Ref.make(0)
+        repository = Counting(xa, loads, reads)
+        notifications <- ZIO.service[DepartureNotifications]
+        service <- UserDepartures.make(repository, UserDepartures.Settings(), ZIO.succeed(1.hour))
+        _ <- service.reload
+        _ <- service.consume(notifications).forkScoped
+        _ <- eventually(listenerConnected, "listener connected")
+        // the first connection says it was (re)subscribed, which reads the view once more; settled before the drain starts
+        _ <- eventually(loads.get.map(_ >= 2), "the view read after the first subscription")
+        _ <- ZIO.sleep(300.millis)
+        loadsBefore <- loads.get
+        _ <- ZIO.foreachDiscard(drained)(user => repository.begin(user, "kz-2", UUID.randomUUID(), Instant.now()))
+        _ <- eventually(service.holds(drained.last), "the last announcement applied")
+        everyone <- ZIO.foreach(drained)(service.holds)
+        loadsAfter <- loads.get
+        bystander <- service.refuse(bystander).either
+        readsForBystander <- reads.get
+        refused <- service.refuse(drained(500)).either
+        readsForDrained <- reads.get
+      yield assertTrue(
+        everyone.forall(identity),
+        loadsAfter == loadsBefore,
+        bystander.isRight,
+        readsForBystander == 0,
+        refused == Left(DepartureRefusal.Leaving),
+        readsForDrained == 1,
+      )).provideSome[TransactorZIO & PostgresConfig & Scope](PostgresDepartureNotifications.live)
+    },
+    test("what a write announces arrives as it was written, in as many notifications as the payload allows") {
+      val users = (1 to 250).map(i => UUID.fromString(f"00000000-0000-0000-0000-${i}%012d")).toList
+      (for
+        xa <- ZIO.service[TransactorZIO]
+        notifications <- ZIO.service[DepartureNotifications]
+        events <- Ref.make(Chunk.empty[DepartureEvent])
+        _ <- notifications.notifications.tap(event => events.update(_ :+ event)).runDrain.forkScoped
+        _ <- eventually(listenerConnected, "listener connected")
+        _ <- xa.transact(PostgresUserDepartureRepository.notifyAdded(users, tokens = true, sessions = false))
+        _ <- eventually(
+          events.get.map(_.collect { case added: DepartureEvent.Added => added.users.size }.sum >= 250),
+          "every user announced",
+        )
+        added <- events.get.map(_.collect { case added: DepartureEvent.Added => added })
+      yield assertTrue(
+        added.size == 3,
+        added.flatMap(_.users).toSet == users.map(UserId(_)).toSet,
+        added.count(_.tokens) == 1,
+        added.forall(!_.sessions),
+      )).provideSome[TransactorZIO & PostgresConfig & Scope](PostgresDepartureNotifications.live)
+    },
+    test("what is announced is read as the kinds and the users it names, and what cannot be read is a change to read again") {
+      val first = UUID.fromString("00000000-0000-0000-0000-000000000001")
+      val second = UUID.fromString("00000000-0000-0000-0000-000000000002")
+      val parsed = List(
+        PostgresUserDepartureRepository.parseNotification(s"t,s,u:$first"),
+        PostgresUserDepartureRepository.parseNotification(s"u:$first,u:$second"),
+        PostgresUserDepartureRepository.parseNotification(""),
+        PostgresUserDepartureRepository.parseNotification("u:not-a-uuid"),
+        PostgresUserDepartureRepository.parseNotification("x"),
+        PostgresUserDepartureRepository.parseNotification(s"t,u:$first,nonsense"),
+      )
+      assertTrue(
+        parsed(0).contains(DepartureEvent.Added(Set(UserId(first)), tokens = true, sessions = true)),
+        parsed(1).contains(DepartureEvent.Added(Set(UserId(first), UserId(second)), tokens = false, sessions = false)),
+        parsed.drop(2).forall(_.isEmpty),
+      )
+    },
     test(
       "a departure that is begun through the repository is refused by the view once it is announced, and another user stays served without a read",
     ) {

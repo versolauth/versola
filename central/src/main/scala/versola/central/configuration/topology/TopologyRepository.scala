@@ -63,8 +63,9 @@ trait TopologyRepository:
     *
     *  - `retirement` is the retirement the deletion completes: its row is removed with the cell, and a deletion whose retirement is gone
     *    (cancelled) is not made;
-    *  - `heir` is recorded as `retired_cells(id, heir, now)`, and the rows that named `id` are changed to name `heir`, so that no row names
-    *    a cell that is gone. The heir has to be a registered cell other than `id`;
+    *  - the cell is recorded as `retired_cells(id, heir, now)` whether it has an heir or not (an id that was deleted is never registered again, and
+    *    [[createCell]] refuses it), and the rows that named `id` are changed to name `heir`, or nobody when there is none, so that no row names a
+    *    cell that is gone. An heir has to be a registered cell other than `id`;
     *  - the cell has to be `closed`, read under the lock of its row ([[RetireResult.NotClosed]]): a cell opened again after the caller looked is not deleted;
     *  - unless `lost`, the cell has to hold no user in the directory and be part of no unfinished move, checked in the same transaction. A user of no cell
     *    is held by the cell when `unplacedHere` (it is the cell of the configured `auth`, [[versola.central.users.UserPlacement]]). */
@@ -72,6 +73,18 @@ trait TopologyRepository:
 
   /** The region of every edge that has one. */
   def getEdgeRegions: Task[Map[EdgeId, RegionId]]
+
+  /** Partitions, regions, cells, edge regions and retired cells as one read, which is what a sync answer is made of: five reads of their own
+    * could be told a cell that was created and a region that was not yet deleted. The default is the five reads in turn (a fake has no
+    * transaction); the database's is one transaction that reads one snapshot. */
+  def getTopology: Task[Topology] =
+    for
+      partitions <- getPartitions
+      regions <- getRegions
+      cells <- getCells
+      edgeRegions <- getEdgeRegions
+      retired <- getRetiredCells
+    yield Topology(partitions = partitions, regions = regions, cells = cells, edgeRegions = edgeRegions, retired = retired)
 
   /** @return `false` when there is no such edge. */
   def setEdgeRegion(edgeId: EdgeId, regionId: Option[RegionId]): Task[Boolean]

@@ -46,6 +46,16 @@ enum OutboxEvent(val eventType: String) derives JsonCodec:
   ) extends OutboxEvent("DeleteUser")
 
 object OutboxEvent:
+  /** The event as it may be kept after it is dead, and as its error may be told: with no email, phone or login, which are personal data and which the
+    * outbox row held only to deliver them. The other events name a user, tenant and roles, or a cell, and are kept as they are (so that a dead one may be
+    * queued again by hand); one of an identifier is [[redactedPayload]]: delivering it again would give the user none. */
+  def keptWhenDead(event: OutboxEvent): Option[OutboxEvent] = event match
+    case _: OutboxEvent.UpsertUser | _: OutboxEvent.PatchUser => None
+    case other => Some(other)
+
+  /** The payload of a dead event of an identifier: says only that it was removed. It does not decode as an event, so it is never delivered. */
+  val redactedPayload: String = """{"redacted":true}"""
+
   /** The event with the version it is ordered by set to `version`; an event without a version is returned as it is. */
   def withVersion(event: OutboxEvent, version: UUID): OutboxEvent = event match
     case upsert: OutboxEvent.UpsertUser => upsert.copy(version = version)

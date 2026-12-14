@@ -49,8 +49,17 @@ trait UserMoveProcessor:
   def start(): URIO[Scope, Unit]
   def stop(): UIO[Unit]
 
+  /** What an operator asks for a move that is parked at `flipped` (`POST /users/moves/resolve`, `redeliver`): the target has no arrival to keep, and
+    * the source still holds the user as `leaving`, so the rows are read from the source again (at the instant the first export fixed), handed to the
+    * target as the arrival of this move, and the move is finished as the processor finishes any flipped move: keep, complete. The same calls as the
+    * steps of a move are made, and a delivery that goes through is stored (the digest, no park). The caller has checked that the move is parked.
+    * Fails with [[MoveRefusal.RedeliveryFailed]] (what went wrong, as the closed code a failed step is recorded under),
+    * [[MoveRefusal.ArrivalDiscarded]] when the target discarded this move for good (it refuses the arrival of its id again, so delivering cannot help)
+    * and [[MoveRefusal.MoveChanged]] when the move is not the stored one any more. */
+  def redeliver(move: UserMove): IO[MoveRefusal | Throwable, Unit]
+
 object UserMoveProcessor:
-  val live: ZLayer[UserMoveSettings & UserMoveRepository & AuthClient & AuditEvents & Scope, Nothing, UserMoveProcessor] =
+  val live: ZLayer[UserMoveSettings & UserMoveRepository & AuthClient & AuditEvents & MoveSignals & Scope, Nothing, UserMoveProcessor] =
     ZLayer:
       ZIO.acquireRelease(
         acquire =
@@ -59,8 +68,9 @@ object UserMoveProcessor:
             moves <- ZIO.service[UserMoveRepository]
             client <- ZIO.service[AuthClient]
             audit <- ZIO.service[AuditEvents]
+            signals <- ZIO.service[MoveSignals]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            processor: UserMoveProcessor = Live(settings, moves, client, audit, fiberRef)
+            processor: UserMoveProcessor = Live(settings, moves, client, audit, signals, fiberRef)
           yield processor,
       )(_.stop())
         // Outside `acquire` on purpose, as for `UserOutboxProcessor`: acquire is uninterruptible and so would be the fiber.
@@ -93,23 +103,42 @@ object UserMoveProcessor:
     (failed.step, failed.error) match
       case (_, _: AuthClient.CellNotRegistered) => MoveError.CellUnavailable
       case (_, SourceChangedError) => MoveError.SourceChanged
+      // a call that was not answered in time says nothing of the cell's answer
+      case (_, _: AuthClient.CellTimedOut) => MoveError.CellTimeout
       // only the cell's own word that it has no such user: a 404 of a proxy or of a route the cell does not have says nothing of the user
       case (Step.Depart, AuthClient.CellRefused(404, Some("user_not_found"))) => MoveError.SourceLacksUser
       case (Step.Depart, AuthClient.CellRefused(409, Some("departure_exists"))) => MoveError.DepartureExists
       case (Step.Depart, AuthClient.CellRefused(503, Some("depart_busy"))) => MoveError.DepartBusy
+      case (Step.Arrive, AuthClient.CellRefused(503, Some("envelope_busy"))) => MoveError.EnvelopeBusy
       case (Step.Arrive, AuthClient.CellRefused(409, _)) => MoveError.TargetHasUser
       case (Step.Arrive, AuthClient.CellRefused(400 | 413, Some("invalid_document"))) => MoveError.InvalidDocument
-      case (Step.Arrive, AuthClient.CellRefused(413, _)) => MoveError.ArriveTooLarge
+      // only the cell's own word that the user's data is too large: a 413 of a proxy in between says nothing of the user, only of the request
+      case (Step.Arrive, AuthClient.CellRefused(413, Some("too_large"))) => MoveError.ArriveTooLarge
+      case (Step.Arrive, AuthClient.CellRefused(413, _)) => MoveError.ArriveBlocked
       case (Step.Arrive, AuthClient.CellRefused(400, _)) => MoveError.ArriveRejected
       case (Step.Depart, _) => MoveError.DepartFailed
       // only the cell's own word that the user's data is too large: a 413 of a proxy says nothing of the user
       case (Step.Export | Step.Verify, AuthClient.CellRefused(413, Some("too_large"))) => MoveError.ExportTooLarge
+      case (Step.Export | Step.Verify, AuthClient.CellRefused(503, Some("envelope_busy"))) => MoveError.EnvelopeBusy
       case (Step.Export | Step.Verify, _) => MoveError.ExportFailed
       case (Step.Arrive, _) => MoveError.ArriveFailed
       case (Step.Flip, _) => MoveError.FlipFailed
       case (Step.Keep, _) => MoveError.KeepFailed
       // what is left after the flip, and what is undone by an abandoned move, which keeps the code it was abandoned for
       case (Step.Complete | Step.Cleanup, _) => MoveError.CompleteFailed
+
+  /** A failure the cell's own answer says repeating cannot change ([[MoveError.permanent]]): a move before its flip is abandoned at the first one, not
+    * after [[UserMoveSettings.maxAttempts]] tries with a backoff. */
+  private[users] def isPermanent(failed: StepFailed): Boolean = MoveError.permanent.contains(errorCode(failed))
+
+  /** A failure that is the cell saying it is busy, not that the step failed: `depart_busy` and `envelope_busy`. It is waited out and does not count as an
+    * attempt (the way [[AuthClient.UserLeavingCell]] does not in the outbox), so that a cell that is busy for a while does not make a move fail. */
+  private[users] def isBusy(failed: StepFailed): Boolean =
+    val code = errorCode(failed)
+    code == MoveError.DepartBusy || code == MoveError.EnvelopeBusy
+
+  /** How long a busy cell is left alone before the step is asked again. */
+  private[users] val BusyDelay: Duration = 2.seconds
 
   /** The most steps one pass takes of one move: a move has six phases, and a clean-up. */
   private[users] val MaxStepsPerPass = 12
@@ -132,23 +161,84 @@ object UserMoveProcessor:
       repo: UserMoveRepository,
       client: AuthClient,
       audit: AuditEvents,
+      signals: MoveSignals,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
   ) extends UserMoveProcessor:
 
     override def start(): URIO[Scope, Unit] =
-      // one fiber for both loops: stopping it stops both
+      // one fiber for the loops: stopping it stops them, and the moves being driven with it (they run in the scope the dispatching loop opens)
       ZIO.collectAllParDiscard(
-        List(tick.repeat(Schedule.spaced(settings.pollInterval)), pruneFormerCells.repeat(Schedule.spaced(settings.formerCellsEvery))),
+        List(
+          dispatching,
+          report.repeat(Schedule.spaced(settings.pollInterval)),
+          pruneFormerCells.repeat(Schedule.spaced(settings.formerCellsEvery)),
+        ),
       ).forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
 
     override def stop(): UIO[Unit] =
       fiberRef.get.flatMap(fiber => ZIO.foreachDiscard(fiber)(_.interrupt))
 
-    /** Everything that is due, until nothing is: a move that has just made progress is due again at once. */
+    override def redeliver(move: UserMove): IO[MoveRefusal | Throwable, Unit] =
+      (for
+        _ <- stillAt(Step.Arrive, move, MovePhase.Flipped)
+        // the source holds the user as `leaving` from the departure until the completion: what it reads now is what the target is to hold
+        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))
+        _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
+        now <- Clock.instant
+        // the digest of what the target holds now, and the park is over: if the rest below fails, the processor finishes the move
+        stored <- at(Step.Arrive, move)(repo.redeliveredFlipped(
+          userId = move.userId,
+          moveId = move.moveId,
+          digest = exported.digest,
+          liveAt = exported.liveAt,
+          now = now,
+        ))
+        _ <- ZIO.fail(StepFailed(Step.Arrive, MoveTakenOver, move)).unless(stored)
+        _ <- completing(move.copy(digest = Some(exported.digest), liveAt = Some(exported.liveAt)))
+      yield ()).mapError: failed =>
+        failed.error match
+          case MoveTakenOver => MoveRefusal.MoveChanged
+          case AuthClient.CellRefused(409, Some("arrival_discarded")) if failed.step == Step.Arrive => MoveRefusal.ArrivalDiscarded
+          case _ => MoveRefusal.RedeliveryFailed(errorCode(failed))
+
+    /** The loop that works: up to [[UserMoveSettings.batchSize]] moves are being driven at once by this instance, each on a fiber of its own, and a
+      * move that ends makes room for the next at once, so that one slow move (a user with a great many sessions, a cell that answers slowly) holds back no
+      * other. A claim that found as many as it asked for goes on without waiting; otherwise the loop waits for a signal ([[MoveSignals.workDue]]: the drain
+      * loop started a move, or a full instance has room again) and for at most [[UserMoveSettings.pollInterval]], which is what finds the moves that
+      * became due by the clock (a backoff that ran out, a lease that ended) and the moves another instance's drain loop started. */
+    private def dispatching: UIO[Nothing] =
+      ZIO.scoped:
+        for
+          running <- Ref.make(0)
+          scope <- ZIO.scope
+          loop = claimAndDrive(running, scope).flatMap(more => ZIO.unless(more)(signals.awaitWorkDue(settings.pollInterval)))
+          never <- loop.forever
+        yield never
+
+    /** Claims what is due, as many as there is room for, and starts a fiber in `scope` for each. @return whether to claim again at once: the claim was full */
+    private def claimAndDrive(running: Ref[Int], scope: Scope): UIO[Boolean] =
+      (for
+        free <- running.get.map(settings.batchSize - _)
+        now <- Clock.instant
+        due <- if free > 0 then repo.claimDue(now, free, settings.lease) else ZIO.succeed(Vector.empty[UserMove])
+        _ <- running.update(_ + due.size)
+        _ <- ZIO.foreachDiscard(due)(move => driven(move, running).forkIn(scope))
+      yield free > 0 && due.size == free).catchAllCause(cause => ZIO.logErrorCause("user_moves poll failed", cause).as(false))
+
+    /** One claimed move, to the end of its pass; then the drain loop is told a slot may be free, and the claim loop, if it was full, that it has room. */
+    private def driven(move: UserMove, running: Ref[Int]): UIO[Unit] =
+      drive(move).catchAllCause(cause => ZIO.logErrorCause(s"user move ${move.userId} could not be worked on", cause))
+        .ensuring:
+          running.modify(count => (count >= settings.batchSize, count - 1)).flatMap(wasFull =>
+            ZIO.when(wasFull)(signals.workDue),
+          ) *> signals.slotFreed
+
+    /** Everything that is due, until nothing is: a move that has just made progress is due again at once. A pass that waits for all it claimed; the loop
+      * that runs in a service is [[dispatching]], and this is what a test or a caller that needs the moves driven to the end of their pass uses. */
     private[users] def tick: UIO[Unit] =
       processOnce.repeatWhile(identity) *> report
 
-    /** One pass over the moves that are due. @return whether there was any */
+    /** One pass over the moves that are due, which ends when each of them has been driven as far as it goes. @return whether there was any */
     private[users] def processOnce: UIO[Boolean] =
       (for
         now <- Clock.instant
@@ -420,6 +510,24 @@ object UserMoveProcessor:
       val code = if failed.step == Step.Cleanup then move.error.getOrElse(errorCode(failed)) else errorCode(failed)
       def cleanedUpLater(abandoned: IO[StepFailed, Unit]): Task[Unit] = abandoned.catchAll(failure)
       if abandonedElsewhere then ZIO.unit
+      else if isBusy(failed) && failed.step != Step.Cleanup then
+        // the cell is busy, which is not a failure of the step: the code is recorded so that it shows, no attempt is counted, and nothing is logged (it
+        // repeats until the cell has room); the move waits a moment and asks again
+        Clock.instant.flatMap: now =>
+          repo.retry(
+            userId = move.userId,
+            moveId = move.moveId,
+            phase = move.phase,
+            attempts = move.attempts,
+            error = code,
+            now = now,
+            notBefore = now.plus(BusyDelay),
+          ).unit
+      else if isPermanent(failed) && beforeFlip(move.phase) then
+        ZIO.logWarning(
+          s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: ${failed.step} was refused for good ($code), the move is abandoned",
+        ) *>
+          cleanedUpLater(abandon(move, code))
       else if failed.error == SourceChangedError then
         ZIO.logWarning(
           s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: the source changed ${settings.maxRedeliveries + 1} times in a row",

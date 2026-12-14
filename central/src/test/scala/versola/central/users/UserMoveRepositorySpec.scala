@@ -457,6 +457,109 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           !again,
         )
       },
+      test(
+        "a parked move is made due by unpark, with its attempts and error as they were; another move, or one that is not flipped, is not touched",
+      ) {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+          _ <- env.moves.retry(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            phase = MovePhase.Flipped,
+            attempts = 7,
+            error = MoveError.KeepFailed,
+            now = later(2),
+            notBefore = later(21600),
+          )
+          otherMove <- env.moves.unpark(u1, UUID.randomUUID(), later(10))
+          unchanged <- env.moves.find(u1)
+          unparked <- env.moves.unpark(u1, moveIdOf(u1), later(10))
+          found <- env.moves.find(u1)
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(11),
+            notBefore = later(11),
+          )
+          afterDone <- env.moves.unpark(u1, moveIdOf(u1), later(12))
+        yield assertTrue(
+          !otherMove,
+          unchanged.map(_.notBefore).contains(later(21600)),
+          unparked,
+          found.map(m => (m.phase, m.attempts, m.error, m.notBefore)).contains((MovePhase.Flipped, 7, Some(MoveError.KeepFailed), later(10))),
+          !afterDone,
+        )
+      },
+      test("a redelivery after the flip stores what the target holds now, clears the failed attempts and makes the move due, still flipped") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+          _ <- env.moves.retry(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            phase = MovePhase.Flipped,
+            attempts = 7,
+            error = MoveError.KeepFailed,
+            now = later(2),
+            notBefore = later(21600),
+          )
+          otherMove <- env.moves.redeliveredFlipped(u1, UUID.randomUUID(), "digest-9", later(8), later(10))
+          done <- env.moves.redeliveredFlipped(u1, moveIdOf(u1), "digest-2", later(8), later(10))
+          found <- env.moves.find(u1)
+          _ <- env.moves.advance(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Flipped,
+            to = MovePhase.Done,
+            now = later(11),
+            notBefore = later(11),
+          )
+          afterDone <- env.moves.redeliveredFlipped(u1, moveIdOf(u1), "digest-3", later(12), later(12))
+        yield assertTrue(
+          !otherMove,
+          done,
+          found.map(m => (m.phase, m.digest, m.liveAt, m.attempts, m.error, m.notBefore)).contains(
+            (MovePhase.Flipped, Some("digest-2"), Some(later(8)), 0, None, later(10)),
+          ),
+          !afterDone,
+        )
+      },
+      test(
+        "the users a cell cannot move out are those the directory still places there whose last move failed for a reason that repeating does not change",
+      ) {
+        for
+          _ <- ZIO.foreachDiscard(List(u1, u2, u3))(placed(env, _, kz1))
+          _ <- placed(env, user(4), kz1)
+          _ <- placed(env, user(5), kz2)
+          _ <- ZIO.foreachDiscard(List(user(5), u1, u2, u3, user(4)))(id => env.moves.start(move(id)))
+          _ <- giveUp(env, u1, MovePhase.Leaving, MoveError.ArriveTooLarge, later(1))
+          // a reason that repeating may change
+          _ <- giveUp(env, u2, MovePhase.Leaving, MoveError.DepartFailed, later(1))
+          _ <- giveUp(env, u3, MovePhase.Leaving, MoveError.TargetHasUser, later(1))
+          // invalid_document is one a drain cannot get past either, until the cell lacks nothing
+          _ <- giveUp(env, user(4), MovePhase.Leaving, MoveError.InvalidDocument, later(1))
+          // the directory places this user in another cell, so it is not a user of this cell
+          _ <- giveUp(env, user(5), MovePhase.Leaving, MoveError.ArriveRejected, later(1))
+          all <- env.moves.blockedIn(kz1, 10)
+          one <- env.moves.blockedIn(kz1, 1)
+          none <- env.moves.blockedIn(kz3, 10)
+        yield assertTrue(
+          all.users == 3L,
+          all.first.map(b => (b.userId, b.error)) == Vector(
+            (u1, MoveError.ArriveTooLarge),
+            (u3, MoveError.TargetHasUser),
+            (user(4), MoveError.InvalidDocument),
+          ),
+          one.users == 3L,
+          one.first.map(_.userId) == Vector(u1),
+          none == MoveBlockers.none,
+        )
+      },
       test("an abandoning move is claimed like any unfinished one, and counted by phase and by cell") {
         for
           _ <- env.moves.start(move(u1))
@@ -719,6 +822,33 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           // the newest three are counted, and the answer says there were more
           capped.contains(CellDepartures(users = 3, lastLeftAt = later(14), more = true)),
           one.contains(CellDepartures(users = 1, lastLeftAt = later(14), more = true)),
+        )
+      },
+      test(
+        "the window of the departures of a cell gives how many users left within it and when the first and the last of them did, and reads no more than the cap",
+      ) {
+        val users = (1 to 5).toList.map(n => user(n))
+        for
+          _ <- ZIO.foreachDiscard(users.zipWithIndex): (id, n) =>
+            val at = later(100L + 10 * n)
+            placed(
+              env,
+              id,
+              kz1,
+            ) *> reach(env, id, MovePhase.Exported, MovePhase.Arrived) *> env.moves.flip(userId = id, moveId = moveIdOf(id), now = at, notBefore = at)
+          all <- env.moves.departureWindow(kz1, t0, 100)
+          since <- env.moves.departureWindow(kz1, later(115), 100)
+          capped <- env.moves.departureWindow(kz1, t0, 3)
+          other <- env.moves.departureWindow(kz2, t0, 100)
+          after <- env.moves.departureWindow(kz1, later(1000), 100)
+        yield assertTrue(
+          all.contains(DepartureWindow(users = 5, firstLeftAt = later(100), lastLeftAt = later(140))),
+          // the departures at 100 and 110 are before the start of the window
+          since.contains(DepartureWindow(users = 3, firstLeftAt = later(120), lastLeftAt = later(140))),
+          // the newest three, so that the span is the span of those
+          capped.contains(DepartureWindow(users = 3, firstLeftAt = later(120), lastLeftAt = later(140))),
+          other.isEmpty,
+          after.isEmpty,
         )
       },
       test("pruning deletes the departures before the instant, the oldest first, as many as the limit, and keeps the rest") {
@@ -1089,6 +1219,35 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- giveUp(env, user(1), MovePhase.Leaving, MoveError.DepartFailed, later(100))
             taken <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(800), retryBefore = later(200), point = user(1))
           yield assertTrue(taken.contains(user(1)))
+        },
+        test("a user whose last move failed in this rebalance is not offered again by it, and is by the next one") {
+          val r = rebalance(1, requested = 5)
+          val next = rebalance(2, requested = 5)
+          for
+            _ <- ZIO.foreachDiscard(1 to 2)(n => placed(env, user(n), kz1))
+            _ <- env.rebalances.create(r)
+            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(1)), cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            _ <- giveUpStarted(env, user(1), moveIdOf(user(1)), MovePhase.Leaving, MoveError.ArriveFailed, later(2))
+            // the retry time has passed, and still the rebalance that saw it fail leaves it alone: the next candidate is the other user, then nobody
+            second <-
+              env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(2)), cap = 9, now = later(900), retryBefore = later(800), point = user(1))
+            _ <- giveUpStarted(env, user(2), moveIdOf(user(2)), MovePhase.Leaving, MoveError.ArriveFailed, later(901))
+            third <-
+              env.moves.startRebalanceMove(r.id, kz1, kz2, UUID.randomUUID(), cap = 9, now = later(1800), retryBefore = later(1700), point = user(1))
+            // a cell has one running rebalance at a time
+            _ <- env.rebalances.stop(r.id, later(1799))
+            _ <- env.rebalances.create(next)
+            other <- env.moves.startRebalanceMove(
+              next.id,
+              kz1,
+              kz2,
+              UUID.randomUUID(),
+              cap = 9,
+              now = later(1801),
+              retryBefore = later(1700),
+              point = user(1),
+            )
+          yield assertTrue(first.contains(user(1)), second.contains(user(2)), third.isEmpty, other.contains(user(1)))
         },
         test("at most cap moves of the rebalance leave the cell at a time") {
           val r = rebalance(1, requested = 5)

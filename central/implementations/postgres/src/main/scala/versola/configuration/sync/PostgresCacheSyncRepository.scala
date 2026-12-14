@@ -21,9 +21,11 @@ class PostgresCacheSyncRepository(listener: PostgresNotificationListener) extend
 
   def getNotifications: Stream[Throwable, SyncEvent] =
     listener.notifications.collect:
-      // A reconnect needs no event of its own: every cache fed from here also reloads on a
-      // timer, so a change missed while the feed was down is picked up by the next reload
-      // rather than being lost until the next edit of the same record.
+      // A reconnect or a dropped notification (`NotificationEvent.Dropped`, counted in
+      // `db_notification_listener_queue_overflow_total`) needs no event of its own: every cache fed from
+      // here is a `ReloadingCache` that also reloads on `configuration-cache-refresh-interval`, so a
+      // change missed meanwhile is picked up by the next reload rather than being lost until the next
+      // edit of the same record.
       case NotificationEvent.Received(notification) =>
         PostgresCacheSyncRepository.parseNotification(notification.getName, notification.getParameter)
 

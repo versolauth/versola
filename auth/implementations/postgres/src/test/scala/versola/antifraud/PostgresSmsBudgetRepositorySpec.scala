@@ -2,6 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.user.move.RoundTrips
 import versola.util.postgres.PostgresSpec
 import zio.*
 import zio.test.*
@@ -10,11 +11,14 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 object PostgresSmsBudgetRepositorySpec extends PostgresSpec, SmsBudgetRepositorySpec:
 
+  // The connections are counted, for the cases below that say how many round trips a charge makes.
+  override val bootstrap = RoundTrips.transactor
+
   import SmsBudgetRepositorySpec.*
 
   override lazy val environment =
     ZLayer:
-      for xa <- ZIO.service[TransactorZIO]
+      for xa <- ZIO.succeed(RoundTrips.shared)
       yield SmsBudgetRepositorySpec.Env(PostgresSmsBudgetRepository(xa))
 
   override def beforeEach(env: SmsBudgetRepositorySpec.Env) =
@@ -26,6 +30,16 @@ object PostgresSmsBudgetRepositorySpec extends PostgresSpec, SmsBudgetRepository
   override def implementationCases(env: SmsBudgetRepositorySpec.Env) =
     val repository = env.repository
     List(
+      // It was four statements and the end of the transaction (the timeouts, the lock, the hour, the code): one message and the end now.
+      test(
+        "a charge is 2 round trips, kept or not: the timeouts, the lock, the hour and the code are one message, and the end is the commit or the rollback",
+      ) {
+        for
+          kept <- RoundTrips.counted(repository.charge(range, t0, _ => true))
+          refused <- RoundTrips.counted(repository.charge(range, t0, counts => counts.sent <= 1))
+          counts <- repository.counts(range, t0)
+        yield assertTrue(kept._1 == 2, kept._2.kept, refused._1 == 2, !refused._2.kept, counts == SmsCounts(1, 0))
+      },
       test("charges arriving at once on many connections are each decided on what the one before left: never more kept than the limit") {
         for
           results <- ZIO.foreachPar(1 to 60)(_ => repository.charge(range, t0, counts => counts.sent <= 10))

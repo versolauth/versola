@@ -6,6 +6,7 @@ import versola.central.configuration.topology.CellId
 import versola.util.{Email, Patch, Phone}
 import zio.{Duration, IO, Task}
 
+import java.time.Instant
 import java.util.UUID
 
 /** The directory of users (versolauth/versola#1041) and the outbox that carries central's changes of a user to `auth`.
@@ -104,8 +105,16 @@ trait UserRepository:
     * being moved). */
   def deferEvent(id: UUID, delay: Duration): Task[Unit]
 
-  /** Move a failed event to the dead letter table and delete it from the outbox.
+  /** Move a failed event to the dead letter table and delete it from the outbox. The dead row keeps the event type, the user id, the error and the time,
+    * and the event itself only where it names no identifier of a user ([[OutboxEvent.keptWhenDead]]): an email, a phone or a login is personal data
+    * and is not kept past the delivery that failed.
     * @param id The event ID
     * @param error Error message describing why the event failed
     */
   def moveToDeadLetter(id: UUID, error: String): Task[Unit]
+
+  /** Deletes at most `limit` dead events that failed before `before`. @return how many were deleted */
+  def pruneDeadEvents(before: Instant, limit: Int): Task[Int]
+
+  /** How many dead events there are. */
+  def countDeadEvents: Task[Long]

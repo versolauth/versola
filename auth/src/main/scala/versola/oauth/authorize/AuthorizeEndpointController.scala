@@ -165,8 +165,10 @@ object AuthorizeEndpointController extends Controller:
     *     [[CellHandoff.Refused.Malformed]] (no handoff cookie, or one the browser cut or a proxy changed) and [[CellHandoff.Refused.Forged]]
     *     (a seal that does not verify) get it too: a person who reaches this route with one is looking at a blank `400` otherwise, and the page
     *     is made of nothing the request carries but the verified conversation cookie, so garbage sent here learns nothing from it;
+    *     [[CellHandoff.Refused.Submission]] (a seal made to carry a submission, opened by a GET, which a browser that follows a link or reloads
+    *     can do) gets it as well;
     *   - a bare `400` for what only a request that was not made by a cell produces: for another use, not a cell, a seal
-    *     of the wrong kind for the method.
+    *     that carries no submission where a POST needs one.
     *
     * [[CellHandoff.Refused.Elsewhere]] is also decided from the routing key in front of the seal, which anyone can write: a request with
     * a key of another cell and nothing else gets the same page, one that is made only of what the browser's own conversation cookie says. */
@@ -175,7 +177,7 @@ object AuthorizeEndpointController extends Controller:
       Observability.setError("handoff_refused", Some(refused.reason)) *>
       (refused match
         case CellHandoff.Refused.Expired | CellHandoff.Refused.Replayed | CellHandoff.Refused.Elsewhere | CellHandoff.Refused.AnotherBrowser |
-            CellHandoff.Refused.Malformed | CellHandoff.Refused.Forged =>
+            CellHandoff.Refused.Malformed | CellHandoff.Refused.Forged | CellHandoff.Refused.Submission =>
           expiredPage(request, known)
         case _ => ZIO.succeed(Response.badRequest))
 

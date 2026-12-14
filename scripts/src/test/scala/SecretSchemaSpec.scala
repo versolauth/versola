@@ -341,6 +341,95 @@ object SecretSchemaSpec extends ZIOSpecDefault:
         )
       },
     ),
+    suite("a further cell's secrets (CellSecrets)")(
+      // `CellFingerprints.Names` of `auth`, written out by hand (tools does not depend on auth): the secrets in it, by the environment name they travel under.
+      // The other three of its names are not secrets: password-hashing is a constant, issuer is --auth-url, mutual-tls-external-url is --mtls-domain.
+      test("the secrets central compares across cells are the ones copied") {
+        val fingerprinted = Map(
+          "passwords-secret" -> "PASSWORDS_SECRET",
+          "refresh-tokens-secret" -> "REFRESH_TOKENS_SECRET",
+          "sessions-secret" -> "SESSIONS_SECRET",
+          "session-cookie-secret" -> "SESSION_COOKIE_SECRET",
+          "user-agent-cookie-secret" -> "USER_AGENT_COOKIE_SECRET",
+          "antifraud-subject-secret" -> "ANTIFRAUD_SUBJECT_SECRET",
+        )
+        assertTrue(CellSecrets.Fingerprinted.toSet == fingerprinted.values.toSet, CellSecrets.Fingerprinted.size == 6)
+      },
+      test("every auth secret of every target is either shared with the first cell or the cell's own: a new one has to be classified") {
+        val own = Set(
+          "ACCESS_TOKENS_SECRET",
+          "AUTH_CODES_SECRET",
+          "CONVERSATION_COOKIE_SECRET",
+          "PAR_REQUESTS_SECRET",
+          "DPOP_NONCES_SECRET",
+          "AUTH_SERVICE_PRIVATE_KEY",
+          "AUTH_SERVICE_KEY_ID",
+          "POSTGRES_PASSWORD",
+          "ADMIN_BOOTSTRAP_PASSWORD",
+          // the same in every cell, but taken from the file central's key came in (--central-public-jwk-file), not from the first cell's secrets
+          "CENTRAL_SERVICE_PUBLIC_JWK",
+        )
+        val shared = CellSecrets.Names.toSet
+        assertTrue(
+          shared.intersect(own).isEmpty,
+          List(SecretTarget.DockerLocal, SecretTarget.Vps, SecretTarget.K8s).forall(target =>
+            SecretSchema.keysFor(target, "auth").diff(shared ++ own).isEmpty && shared.subsetOf(SecretSchema.keysFor(target, "auth")),
+          ),
+        )
+      },
+      test("the key pair and the database password of a cell are never taken from the first cell") {
+        assertTrue(
+          !CellSecrets.Names.exists(name => name.startsWith("AUTH_SERVICE") || name == "POSTGRES_PASSWORD" || name == "ADMIN_BOOTSTRAP_PASSWORD"),
+        )
+      },
+      test("an env file is read as KEY=value lines, the value being all after the first =") {
+        val parsed = CellSecrets.parse("# a comment\nJWT_PRIVATE_KEY=abc==\n\n  PASSWORDS_SECRET=xyz\nnot a pair\n")
+        assertTrue(parsed == Map("JWT_PRIVATE_KEY" -> "abc==", "PASSWORDS_SECRET" -> "xyz"))
+      },
+      test("what writeGeneratedSecrets writes is what is read back") {
+        val written = CellSecrets.Names.zipWithIndex.map((name, at) => name -> s"value-$at==")
+        val content = written.map((k, v) => s"$k=$v").mkString("\n") + "\nAUTH_SERVICE_KEY_ID=auth-kz-1\n"
+        assertTrue(CellSecrets.sharedFrom(content, "auth.generated-secrets.env") == written.toMap)
+      },
+      test("a file without some of them is refused, naming the keys and none of the values") {
+        val content = CellSecrets.Names.filterNot(Set("PASSWORDS_SECRET", "JWT_PRIVATE_KEY")).map(name => s"$name=very-secret-$name").mkString("\n") +
+          "\nJWT_PRIVATE_KEY=\n"
+        val message = failureOf(CellSecrets.sharedFrom(content, "first/auth.generated-secrets.env"))
+        assertTrue(
+          message.exists(_.contains("PASSWORDS_SECRET")),
+          message.exists(_.contains("JWT_PRIVATE_KEY")),
+          message.exists(!_.contains("REFRESH_TOKENS_SECRET")),
+          message.exists(!_.contains("very-secret")),
+          message.exists(_.contains("first/auth.generated-secrets.env")),
+        )
+      },
+      test("a file that cannot be read is named") {
+        val message = failureOf(CellSecrets.read("/nonexistent/auth.generated-secrets.env"))
+        assertTrue(message.exists(_.contains("cannot read --shared-secrets-from /nonexistent/auth.generated-secrets.env")))
+      },
+      test("a further cell of vps or k8s without the flag is refused with the flag named; docker-local and local are not") {
+        val vps = CellSecrets.problem(extraCell = true, hasShared = false, target = "vps")
+        val k8s = CellSecrets.problem(extraCell = true, hasShared = false, target = "k8s")
+        assertTrue(
+          vps.exists(_.contains("--shared-secrets-from")),
+          vps.exists(_.contains("cell_settings_differ")),
+          vps.exists(_.contains("PASSWORDS_SECRET")),
+          k8s.exists(_.contains("target k8s")),
+          CellSecrets.problem(extraCell = true, hasShared = false, target = "docker-local").isEmpty,
+          CellSecrets.problem(extraCell = true, hasShared = false, target = "local").isEmpty,
+          CellSecrets.required(extraCell = true, target = "vps"),
+          !CellSecrets.required(extraCell = false, target = "vps"),
+        )
+      },
+      test("with the flag a further cell is accepted, and a first cell given the flag is refused") {
+        assertTrue(
+          CellSecrets.problem(extraCell = true, hasShared = true, target = "k8s").isEmpty,
+          CellSecrets.problem(extraCell = true, hasShared = true, target = "vps").isEmpty,
+          CellSecrets.problem(extraCell = false, hasShared = true, target = "k8s").exists(_.contains("--central-public-jwk-file")),
+          CellSecrets.problem(extraCell = false, hasShared = false, target = "k8s").isEmpty,
+        )
+      },
+    ),
     suite("problems")(
       test("a duplicate name") {
         assertTrue(SecretSchema.problems(List(sound, sound)).exists(_.contains("duplicate name A_SECRET")))

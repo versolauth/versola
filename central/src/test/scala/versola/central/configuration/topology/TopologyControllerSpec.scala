@@ -197,6 +197,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             settingsDiffer = Nil,
             retirement = None,
             auditHistory = None,
+            movedPerMinute = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString
@@ -275,6 +276,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 settingsDiffer = Nil,
                 retirement = None,
                 auditHistory = None,
+                movedPerMinute = None,
               ),
             ),
           ),
@@ -312,6 +314,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             settingsDiffer = Nil,
             retirement = None,
             auditHistory = None,
+            movedPerMinute = None,
           ))),
       verify = (response, _) =>
         for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
@@ -386,6 +389,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 settingsDiffer = List("issuer", "password-hashing"),
                 retirement = None,
                 auditHistory = None,
+                movedPerMinute = None,
               ),
             ),
           ),
@@ -505,6 +509,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 settingsDiffer = Nil,
                 retirement = None,
                 auditHistory = Some(CellAuditHistory(cell.id, 3, more = false, keptUntil = Instant.parse("2027-01-08T10:00:00Z"))),
+                movedPerMinute = None,
               ),
             ),
           ),
@@ -599,7 +604,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             Vector(almaty),
             Vector(cell),
             Map.empty,
-            Vector(RetiredCell(CellId("kz-0"), CellId("kz-1"), Instant.parse("2026-11-29T10:00:00Z"))),
+            Vector(RetiredCell(CellId("kz-0"), Some(CellId("kz-1")), Instant.parse("2026-11-29T10:00:00Z"))),
           ),
         ) *>
           stubs.topology.cellStatuses.succeedsWith(
@@ -628,6 +633,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
                   ),
                 ),
                 auditHistory = None,
+                movedPerMinute = None,
               ),
             ),
           ),

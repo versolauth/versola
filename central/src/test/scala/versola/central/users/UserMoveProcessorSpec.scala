@@ -40,7 +40,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       client = stub[AuthClient]
       fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       drafts <- Ref.make(Vector.empty[AuditDraft])
-    yield Fixture(moves, client, UserMoveProcessor.Live(settings, moves, client, RecordingAudit(drafts), fiber), drafts)
+      signals <- MoveSignals.make
+    yield Fixture(moves, client, UserMoveProcessor.Live(settings, moves, client, RecordingAudit(drafts), signals, fiber), drafts)
 
   private def newMove(phase: MovePhase, now: Instant) =
     UserMove(
@@ -116,17 +117,27 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- f.moves.flip(userId = id, moveId = UUID.fromString(f"00000000-0000-7000-8000-$n%012d"), now = now, notBefore = now)
       yield ()
   private def small(f: Fixture, batch: Int) =
-    Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(fiber =>
-      UserMoveProcessor.Live(
-        settings.copy(formerCellsBatch = batch),
-        f.moves,
-        f.client,
-        RecordingAudit(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[AuditDraft])(using _))),
-        fiber,
-      ),
+    for
+      fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+      signals <- MoveSignals.make
+    yield UserMoveProcessor.Live(
+      settings.copy(formerCellsBatch = batch),
+      f.moves,
+      f.client,
+      RecordingAudit(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[AuditDraft])(using _))),
+      signals,
+      fiber,
     )
   private def kept(f: Fixture) = f.moves.departuresOf(source, Instant.EPOCH, 1000).map(_.fold(0L)(_.users))
 
+  /** A move parked at `flipped`: the directory names the target, which says it has no arrival to keep, and the source still holds the user. */
+  private def parkedMove(f: Fixture) =
+    for
+      now <- Clock.instant
+      _ <- f.moves.place(userId, Some(source))
+      _ <- f.moves.start(newMove(MovePhase.Flipped, now).copy(attempts = settings.maxAttempts, error = Some(MoveError.KeepFailed)))
+      move <- f.moves.find(userId).someOrFailException
+    yield move
   def spec = suite("UserMoveProcessor")(
     suite("the phases in turn")(
       test("the source is told first and the rows are read at once: its answer means no write is in flight, so nothing is waited for") {
@@ -173,7 +184,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- untilDone(f, passes = 4)
           done <- f.moves.find(userId)
         yield assertTrue(
-          busy.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Leaving, 1, Some(MoveError.DepartBusy))),
+          // a busy source is waited for: the code shows, and no attempt is counted
+          busy.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Leaving, 0, Some(MoveError.DepartBusy))),
           done.map(_.phase).contains(MovePhase.Done),
         )
       },
@@ -957,8 +969,17 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("invalid_document")), MoveError.InvalidDocument),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("envelope_other_move")), MoveError.ArriveRejected),
           // too large is its own code: repeating does not make the data smaller, and revoking some of the user's sessions and tokens does
-          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, None), MoveError.ArriveTooLarge),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, Some("too_large")), MoveError.ArriveTooLarge),
+          // a 413 with no code of the cell's is something in between (a proxy, a gateway) refusing the size of the request, and says nothing of the user
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, None), MoveError.ArriveBlocked),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, Some("payload_too_large")), MoveError.ArriveBlocked),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, Some("invalid_document")), MoveError.InvalidDocument),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, Some("envelope_busy")), MoveError.EnvelopeBusy),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(503, Some("envelope_busy")), MoveError.EnvelopeBusy),
+          (UserMoveProcessor.Step.Verify, AuthClient.CellRefused(503, Some("envelope_busy")), MoveError.EnvelopeBusy),
+          (UserMoveProcessor.Step.Depart, AuthClient.CellRefused(503, Some("depart_busy")), MoveError.DepartBusy),
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellTimedOut(10.seconds), MoveError.CellTimeout),
+          (UserMoveProcessor.Step.Complete, AuthClient.CellTimedOut(10.seconds), MoveError.CellTimeout),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, None), MoveError.ArriveRejected),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, None), MoveError.ArriveFailed),
           (UserMoveProcessor.Step.Verify, AuthClient.CellRefused(503, None), MoveError.ExportFailed),
@@ -976,6 +997,202 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         val at = newMove(MovePhase.Leaving, Instant.EPOCH)
         val codes = cases.map((step, error, expected) => (UserMoveProcessor.errorCode(UserMoveProcessor.StepFailed(step, error, at)), expected))
         assertTrue(codes.forall(_ == _), codes.forall((code, _) => MoveError.all.contains(code)))
+      },
+    ),
+    suite("a refusal that repeating cannot change ends the move at once, and a busy cell is waited for")(
+      test("the permanent codes are the ones the cell's own word says cannot change, and the ones that can are not among them") {
+        def failed(step: UserMoveProcessor.Step, error: Throwable) =
+          UserMoveProcessor.StepFailed(step, error, newMove(MovePhase.Leaving, Instant.EPOCH))
+        assertTrue(
+          UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, Some("too_large")))),
+          UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(413, None))),
+          UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Export, AuthClient.CellRefused(413, Some("too_large")))),
+          UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(409, Some("user_exists")))),
+          UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("envelope_other_move")))),
+          // a cell that is slow, down or busy, and rows that may fit once a role exists, can change
+          !UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, Some("invalid_document")))),
+          !UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, None))),
+          !UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellTimedOut(10.seconds))),
+          !UserMoveProcessor.isPermanent(failed(UserMoveProcessor.Step.Depart, AuthClient.CellRefused(503, Some("depart_busy")))),
+          UserMoveProcessor.isBusy(failed(UserMoveProcessor.Step.Depart, AuthClient.CellRefused(503, Some("depart_busy")))),
+          UserMoveProcessor.isBusy(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, Some("envelope_busy")))),
+          !UserMoveProcessor.isBusy(failed(UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, None))),
+        )
+      },
+      test(
+        "each permanent refusal abandons the move at the first attempt: the arrival is discarded, the departure cancelled, and the user is where it was",
+      ) {
+        val cases = List(
+          ("arrive", AuthClient.CellRefused(413, Some("too_large")), MoveError.ArriveTooLarge),
+          ("arrive", AuthClient.CellRefused(413, None), MoveError.ArriveBlocked),
+          ("arrive", AuthClient.CellRefused(409, Some("user_exists")), MoveError.TargetHasUser),
+          ("arrive", AuthClient.CellRefused(400, Some("envelope_other_move")), MoveError.ArriveRejected),
+          ("export", AuthClient.CellRefused(413, Some("too_large")), MoveError.ExportTooLarge),
+        )
+        ZIO.foreach(cases): (step, refusal, code) =>
+          for
+            f <- fixture
+            _ <- cellsAnswer(f)
+            _ <- if step == "arrive" then f.client.arrive.failsWith(refusal) else f.client.exportDeparture.failsWith(refusal)
+            _ <- begun(f)
+            _ <- f.processor.processOnce
+            move <- f.moves.find(userId)
+            directory <- f.moves.cellOf(userId)
+          yield assertTrue(
+            move.map(m => (m.phase, m.error, m.attempts)).contains((MovePhase.Failed, Some(code), 0)),
+            if step == "arrive" then f.client.arrive.calls.size == 1 else f.client.exportDeparture.calls.size == 1,
+            f.client.discardArrival.calls == List((target, userId, source, moveId)),
+            f.client.cancelDeparture.calls == List((source, userId, moveId)),
+            directory.contains(source),
+          )
+        .map(_.reduce(_ && _))
+      },
+      test("a refusal of the rows (invalid_document) and a call that timed out are retried with the backoff, as before") {
+        for
+          timedOut <-
+            for
+              f <- fixture
+              _ <- cellsAnswer(f)
+              _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(10.seconds))
+              _ <- begun(f)
+              _ <- f.processor.processOnce
+              move <- f.moves.find(userId)
+            yield move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.CellTimeout)))
+          invalid <-
+            for
+              f <- fixture
+              _ <- cellsAnswer(f)
+              _ <- f.client.arrive.failsWith(AuthClient.CellRefused(400, Some("invalid_document")))
+              _ <- begun(f)
+              _ <- f.processor.processOnce
+              move <- f.moves.find(userId)
+            yield move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.InvalidDocument)))
+        yield assertTrue(timedOut, invalid)
+      },
+      test(
+        "a busy source or target is waited for any number of times and never counts: the move is not abandoned, and goes on once the cell has room",
+      ) {
+        val cases = List(
+          ("depart", MoveError.DepartBusy, AuthClient.CellRefused(503, Some("depart_busy")), MovePhase.Leaving),
+          ("arrive", MoveError.EnvelopeBusy, AuthClient.CellRefused(503, Some("envelope_busy")), MovePhase.Exported),
+          ("export", MoveError.EnvelopeBusy, AuthClient.CellRefused(503, Some("envelope_busy")), MovePhase.Leaving),
+        )
+        ZIO.foreach(cases): (step, code, busy, phase) =>
+          for
+            f <- fixture
+            _ <- cellsAnswer(f)
+            _ <- step match
+              case "depart" => f.client.depart.failsWith(busy)
+              case "arrive" => f.client.arrive.failsWith(busy)
+              case _ => f.client.exportDeparture.failsWith(busy)
+            _ <- begun(f)
+            // far more passes than the attempts a move has
+            _ <- ZIO.foreachDiscard(1 to settings.maxAttempts * 3)(_ =>
+              f.processor.processOnce *> TestClock.adjust(UserMoveProcessor.BusyDelay + 1.second),
+            )
+            waiting <- f.moves.find(userId)
+            _ <- step match
+              case "depart" => f.client.depart.succeedsWith(())
+              case "arrive" => f.client.arrive.succeedsWith(())
+              case _ => f.client.exportDeparture.succeedsWith(sealedRows)
+            _ <- untilDone(f, passes = 6)
+            done <- f.moves.find(userId)
+          yield assertTrue(
+            waiting.map(m => (m.attempts, m.error)).contains((0, Some(code))),
+            waiting.exists(_.phase != MovePhase.Failed),
+            done.map(_.phase).contains(MovePhase.Done),
+          )
+        .map(_.reduce(_ && _))
+      },
+      test("a busy cell is asked again after a short wait and not before: the move is due again after BusyDelay") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.depart.failsWith(AuthClient.CellRefused(503, Some("depart_busy")))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          asked <- ZIO.succeed(f.client.depart.calls.size)
+          _ <- f.processor.processOnce
+          early <- ZIO.succeed(f.client.depart.calls.size)
+          _ <- TestClock.adjust(UserMoveProcessor.BusyDelay + 1.second)
+          _ <- f.processor.processOnce
+        yield assertTrue(asked == 1, early == 1, f.client.depart.calls.size == 2)
+      },
+    ),
+    suite("delivering the rows of a parked move again")(
+      test("reads the rows from the source again, hands them to the target as the arrival of the same move, and finishes it") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          move <- parkedMove(f)
+          result <- f.processor.redeliver(move).either
+          done <- f.moves.find(userId)
+        yield assertTrue(
+          result.isRight,
+          // the instant the first export fixed is asked for again, so that what is read now is read as of then
+          f.client.exportDeparture.calls == List((source, userId, move.liveAt)),
+          f.client.arrive.calls == List((target, userId, source, moveId, envelope)),
+          f.client.keepArrival.calls == List((target, userId, moveId)),
+          f.client.completeDeparture.calls == List((source, userId, moveId, digest, liveAt)),
+          done.map(m => (m.phase, m.error, m.attempts)).contains((MovePhase.Done, None, 0)),
+        )
+      },
+      test("a target that discarded the arrival of this move for good is refused as arrival_discarded, and nothing else is done") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(409, Some("arrival_discarded")))
+          move <- parkedMove(f)
+          result <- f.processor.redeliver(move).either
+          still <- f.moves.find(userId)
+        yield assertTrue(
+          result == Left(MoveRefusal.ArrivalDiscarded),
+          f.client.keepArrival.calls.isEmpty,
+          f.client.completeDeparture.calls.isEmpty,
+          still.map(m => (m.phase, m.error, m.attempts)).contains((MovePhase.Flipped, Some(MoveError.KeepFailed), settings.maxAttempts)),
+        )
+      },
+      test("a step that fails is refused with its closed code, and the move stays parked") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.exportDeparture.failsWith(AuthClient.CellRefused(503, None))
+          move <- parkedMove(f)
+          exported <- f.processor.redeliver(move).either
+          _ <- f.client.exportDeparture.succeedsWith(sealedRows)
+          _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(10.seconds))
+          arrive <- f.processor.redeliver(move).either
+          still <- f.moves.find(userId)
+        yield assertTrue(
+          exported == Left(MoveRefusal.RedeliveryFailed(MoveError.ExportFailed)),
+          arrive == Left(MoveRefusal.RedeliveryFailed(MoveError.CellTimeout)),
+          f.client.completeDeparture.calls.isEmpty,
+          still.map(m => (m.phase, m.error)).contains((MovePhase.Flipped, Some(MoveError.KeepFailed))),
+        )
+      },
+      test("a move that was finished or replaced meanwhile is not touched: MoveChanged, and no row is delivered") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          move <- parkedMove(f)
+          result <- f.processor.redeliver(move.copy(moveId = UUID.fromString("00000000-0000-7000-8000-0000000000ff"))).either
+        yield assertTrue(result == Left(MoveRefusal.MoveChanged), f.client.arrive.calls.isEmpty, f.client.keepArrival.calls.isEmpty)
+      },
+      test("when the target takes the rows but the completion fails, the move is no longer parked and the processor finishes it") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.completeDeparture.failsWith(AuthClient.CellRefused(503, None))
+          move <- parkedMove(f)
+          result <- f.processor.redeliver(move).either
+          after <- f.moves.find(userId)
+        yield assertTrue(
+          result.isLeft,
+          // the digest of what the target holds now is stored with a fresh count, so that the processor completes it as any flipped move
+          after.map(m => (m.phase, m.digest, m.attempts)).exists((phase, digest, _) =>
+            phase == MovePhase.Flipped && digest.contains(sealedRows.digest),
+          ),
+        )
       },
     ),
     suite("two instances that reach for the same move")(

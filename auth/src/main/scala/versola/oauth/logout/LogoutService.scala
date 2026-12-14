@@ -97,7 +97,7 @@ object LogoutService:
           case Left(publicId) => sessionService.findOwner(publicId)
           case Right(rawId) => sessionService.find(rawId).map(_.map(_.record.userId))
         _ <- ZIO.foreachDiscard(owner)(departures.refuse)
-        result <- end("rp_logout", RevocationCause.Logout, identifier, postLogoutRedirectUri, state)
+        result <- end("rp_logout", RevocationCause.Logout, identifier, postLogoutRedirectUri, state, owner)
       yield result
 
     /** `auditCause` is what the audit log says ended the session; `revocation` is why the access
@@ -108,9 +108,13 @@ object LogoutService:
         identifier: Either[PublicSessionId, SessionId],
         postLogoutRedirectUri: Option[URL],
         state: Option[String],
+        knownOwner: Option[UserId],
     ): IO[Throwable | DepartureRefusal, LogoutResult] =
       for
-        session <- sessionService.invalidate(identifier, revocation)
+        // The user read to ask whether they are leaving is not read again; a session already swept has none, and is found by its tokens.
+        session <- knownOwner match
+          case Some(owner) => sessionService.invalidateOwned(identifier, owner, revocation)
+          case None => sessionService.invalidate(identifier, revocation)
 
         result <- session match
           // No session means there is no client to validate the redirect against; drop it
@@ -139,7 +143,7 @@ object LogoutService:
     override def invalidateSession(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean] =
       sessionService.listByUser(userId).map(_.exists(_.publicId == publicId)).flatMap:
         case false => ZIO.succeed(false)
-        case true => end(cause.code, cause, Left(publicId), None, None).as(true)
+        case true => end(cause.code, cause, Left(publicId), None, None, None).as(true)
 
     override def announceEnded(sessions: List[SessionRecord], cause: RevocationCause): Task[Unit] =
       ZIO.foreachDiscard(sessions): session =>
@@ -154,7 +158,7 @@ object LogoutService:
         case None => ZIO.succeed(false)
         case Some(device) =>
           ZIO.foreachDiscard(device.session)(session =>
-            end("user_agent_forgotten", RevocationCause.UserAgentForgotten, Left(session.publicId), None, None),
+            end("user_agent_forgotten", RevocationCause.UserAgentForgotten, Left(session.publicId), None, None, None),
           ) *>
             sessionService.forgetUserAgent(userId, userAgentId)
 

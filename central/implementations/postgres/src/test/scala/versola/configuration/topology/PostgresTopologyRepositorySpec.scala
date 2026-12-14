@@ -25,6 +25,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
       .serviceWithZIO[TransactorZIO](_.connect:
         sql"DELETE FROM cell_handoff_keys WHERE cell_id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM cells WHERE id LIKE 'topology-spec-%'".update.run()
+        sql"DELETE FROM retired_cells WHERE cell_id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM edges WHERE id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM regions WHERE id LIKE 'topology-spec-%'".update.run()
         sql"DELETE FROM partitions WHERE id LIKE 'topology-spec-%'".update.run())

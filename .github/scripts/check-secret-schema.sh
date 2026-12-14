@@ -240,11 +240,13 @@ for target in vps k8s; do
     cd "$work/cell-$target"
     if [ "$target" = "k8s" ]; then
       scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --target=k8s --cell-id=kz-2 \
-        --central-public-jwk-file="$central_jwk" </dev/null >/dev/null
+        --central-public-jwk-file="$central_jwk" \
+        --shared-secrets-from="$work/k8s/.local/env/k8s/auth.generated-secrets.env" </dev/null >/dev/null
     else
       ENV_NAME=ci-check AUTH_URL=https://ci.invalid POSTGRES_HOST=ci.invalid:5432 \
         scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --cell-id=kz-2 \
-        --central-public-jwk-file="$central_jwk" <<< "vps" >/dev/null
+        --central-public-jwk-file="$central_jwk" \
+        --shared-secrets-from="$work/vps/.local/env/vps/auth.generated-secrets.env" <<< "vps" >/dev/null
     fi
   )
   further="$work/cell-$target/.local/env/$target"

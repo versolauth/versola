@@ -5519,7 +5519,7 @@
     {
       "id": 105,
       "type": "row",
-      "title": "central — Change notifications",
+      "title": "Cells — moves, retirement and routing",
       "collapsed": false,
       "panels": [],
       "gridPos": {
@@ -5527,6 +5527,618 @@
         "w": 24,
         "x": 0,
         "y": 205
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "User moves by phase",
+      "description": "Question: are users moving through, and is one stuck? Moves that are not finished, by phase (leaving, exported, arrived, flipped, abandoning), as central last counted them; a drain or a rebalance fills it and it empties as the moves finish. Healthy: empty, or small and changing. Action: a move that stays at flipped for 30 minutes raises UserMoveParked (the source cell does not answer; open GET /users/moves and read `error`); a total that does not change while central_user_moves_finished_total stands still raises UserMovesStalled.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (phase) (central_user_moves{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "{{phase}}"
+        }
+      ],
+      "id": 106,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 206
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "User moves finished by outcome",
+      "description": "Question: do the moves end well? Moves finished per second, done (the user is in the target cell) or failed (abandoned after the attempts were used; the user stays in the source cell). Healthy: done only. Action: failed raises UserMovesFailing; GET /users/moves lists the failed moves with the closed code in `error` (a cell that does not answer is cell_unavailable or cell_timeout: restore it; arrive_too_large, export_too_large and invalid_document are the user's own data).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (outcome) (rate(central_user_moves_finished_total{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"}[$__rate_interval]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ],
+      "id": 107,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 206
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Users left to move out of cells",
+      "description": "Question: is a drain or a rebalance emptying its cell, and how long is left? For each cell that is draining, the users the directory still places in it; for each cell a rebalance is moving users out of, the users it has not moved yet. A line that falls is healthy: its slope is the rate, and the time left is the value over the slope (the cell's page in the console says it, from the same data). A cell has a line only while it is draining or rebalancing, and ends at 0. Action: a line that does not fall for 30 minutes while above 0 raises CellDrainStalled: GET /configuration/topology gives `drainBlocked` of the cell (no_open_cell, settings_differ, cell_unavailable) and `moveBlockers` (users whose move cannot succeed); GET /users/moves with the cell gives the phase and `error` of the oldest moves. A drain that is slower than wanted is raised with user-moves.parallel (12 by default, 32 at most), not by starting more drains.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (cell) (central_cell_users_remaining{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "{{cell}}"
+        }
+      ],
+      "id": 108,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 206
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cells by state",
+      "description": "Question: how many cells are open, closed and draining? The cells registered in each state, as central counts them. Healthy: the open cells are the ones that take sign-ins, and draining is empty except while a cell is being emptied. Action: a cell that stays draining while Users left to move out of cells does not fall is CellDrainStalled; no open cell at all is EdgeIssuerRefusing (no sign-in can start).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (state) (central_cells{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "{{state}}"
+        }
+      ],
+      "id": 109,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 214
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Moves that broke an invariant, rows left behind",
+      "description": "Question: did anything reach a user's rows while they were moving, or fail to travel with them? The first two lines must stay at 0: a source cell's rows of a leaving user changed after the departure (UserMoveRedelivered, critical) or a move completed with rows that changed after the export (UserMovedWithChangedRows). Rows left out (by kind) are rows that could not be used in the target or were over the document's cap: expected in small numbers. Writes stopped inside the transaction (by state, leaving or moved) are the guard doing its job when a move began between a request's two checks. Action: a rate on the first two lines means a write path does not check the departure; read the error lines of central that name the user and both cells.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(central_user_move_redelivered_total{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"}[$__rate_interval]))",
+          "legendFormat": "rows changed after the departure (central)"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(auth_moved_out_changed_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "completed with changed rows (cell)"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (kind) (rate(auth_move_rows_left_out_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "rows left out: {{kind}}"
+        },
+        {
+          "refId": "D",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (state) (rate(auth_user_write_refused_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "write stopped inside the transaction: {{state}}"
+        }
+      ],
+      "id": 110,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 214
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cell retirements",
+      "description": "Question: is a retirement of a cell making progress? Retirements by state (running, failed) and the tombstones copied to the heir per minute while one runs. Healthy: running with a copy rate above 0, then none. Action: failed for 15 minutes raises CellRetirementStalled (GET /configuration/topology shows the cell's retirement with the closed error code of the last attempt); running for an hour without a copy raises CellRetirementNotProgressing. A retirement that is not needed is cancelled with DELETE /configuration/cells/retirements.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (state) (central_cell_retirements{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"})",
+          "legendFormat": "{{state}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(central_cell_retirement_tombstones_total{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"}[$__rate_interval])) * 60",
+          "legendFormat": "tombstones copied / min"
+        }
+      ],
+      "id": 111,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 214
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Directory claims released",
+      "description": "Question: is the directory naming cells that hold no user? Claims central released because the cell the directory named had no user behind them (a registration that claimed an address and never created the user). Expected: rare, and only for claims older than an hour. Action: a steady count means registrations fail in a cell between the claim and the user: read the audit events user.claim_released for the cell, then that cell's auth log. Each one is also audited.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(increase(central_user_claims_released_total{namespace=\"$namespace\", app_kubernetes_io_component=\"central\"}[$__rate_interval]))",
+          "legendFormat": "claims released"
+        }
+      ],
+      "id": 112,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 222
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Cells edge leaves out",
+      "description": "Question: can edge reach every cell, and does it use all that are registered? Set aside is 1 for a cell an edge could not reach lately (30 seconds after the last failure); new sign-ins go to other cells, and the users the cell holds get a page with Retry-After. Left out for their pins counts registered cells edge does not use because a pinned certificate is a certificate authority or cannot be read. Placements moved away counts new sign-ins edge sent to another cell after the first did not serve. Healthy: all 0. Action: set aside for 5 minutes raises EdgeCellSetAside (check the cell's auth, the ingress or mesh in front of it, and networkPolicy.extraIngress between releases); left out for its pins raises EdgeCellsUnusable (replace the pin with the cell's leaf certificate in the console).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max by (cell) (edge_cell_set_aside{namespace=\"$namespace\", app_kubernetes_io_component=\"edge\"})",
+          "legendFormat": "set aside: {{cell}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(edge_cells_unusable{namespace=\"$namespace\", app_kubernetes_io_component=\"edge\"})",
+          "legendFormat": "left out for their pins (count)"
+        },
+        {
+          "refId": "C",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (cell) (rate(edge_cell_placements_moved_total{namespace=\"$namespace\", app_kubernetes_io_component=\"edge\"}[$__rate_interval]))",
+          "legendFormat": "placements moved away from {{cell}} / s"
+        }
+      ],
+      "id": 113,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 8,
+        "y": 222
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Sign-in pages edge refused",
+      "description": "Question: is edge turning sign-ins away itself? Pages of the sign-in that edge answered with 503 or 413 instead of sending them to a cell, by closed code: cell_none_open (every registered cell is closed, draining or weightless), cell_unusable (every registered cell is left out for its pins), cell_unreachable (the cell it belongs to did not answer), issuer_body_too_large (413, a body over 100 KiB). Healthy: empty. Action: cell_none_open or cell_unusable for 5 minutes raises EdgeIssuerRefusing (critical: nobody can start a sign-in): open a cell or fix the pin; cell_unreachable is one cell down, see the previous panel.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (code) (rate(edge_issuer_refused_total{namespace=\"$namespace\", app_kubernetes_io_component=\"edge\"}[$__rate_interval]))",
+          "legendFormat": "{{code}}"
+        }
+      ],
+      "id": 114,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 16,
+        "y": 222
+      }
+    },
+    {
+      "type": "timeseries",
+      "title": "Handoff refusals by reason",
+      "description": "Question: why are sign-ins that move between cells not handed over? A seal a cell refused (by reason: forged, expired, replayed, elsewhere, another_browser, malformed), and a sign-in not handed over because its request does not fit the seal (too_large, by the step: address, submission, registration). Healthy: empty. Action: too_large raises HandoffRequestTooLarge: find the client whose request is large (claims, authorization_details, resource) and have it send a smaller one; forged in numbers raises HandoffSealsForged (see the handoff keys row above).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 25,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (reason) (rate(auth_handoff_refused_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "refused: {{reason}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum by (kind) (rate(auth_handoff_too_large_total{namespace=\"$namespace\", app_kubernetes_io_component=\"auth\"}[$__rate_interval]))",
+          "legendFormat": "too_large: {{kind}}"
+        }
+      ],
+      "id": 115,
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 230
+      }
+    },
+    {
+      "id": 116,
+      "type": "row",
+      "title": "central — Change notifications",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 238
       }
     },
     {
@@ -5574,12 +6186,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 106,
+      "id": 117,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 206
+        "y": 239
       }
     },
     {
@@ -5625,12 +6237,12 @@
           "legendFormat": "received"
         }
       ],
-      "id": 107,
+      "id": 118,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 206
+        "y": 239
       }
     },
     {
@@ -5694,16 +6306,16 @@
           "legendFormat": "queue overflows"
         }
       ],
-      "id": 108,
+      "id": 119,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 214
+        "y": 247
       }
     },
     {
-      "id": 109,
+      "id": 120,
       "type": "row",
       "title": "central — Overload protection",
       "collapsed": true,
@@ -5770,12 +6382,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 110,
+          "id": 121,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 223
+            "y": 256
           }
         },
         {
@@ -5822,12 +6434,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 111,
+          "id": 122,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 223
+            "y": 256
           }
         },
         {
@@ -5895,12 +6507,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 112,
+          "id": 123,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 231
+            "y": 264
           }
         },
         {
@@ -5956,12 +6568,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 113,
+          "id": 124,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 231
+            "y": 264
           }
         }
       ],
@@ -5969,11 +6581,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 222
+        "y": 255
       }
     },
     {
-      "id": 114,
+      "id": 125,
       "type": "row",
       "title": "central — Calls to other services",
       "collapsed": true,
@@ -6021,12 +6633,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 115,
+          "id": 126,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 224
+            "y": 257
           }
         },
         {
@@ -6073,12 +6685,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 116,
+          "id": 127,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 224
+            "y": 257
           }
         },
         {
@@ -6124,12 +6736,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 117,
+          "id": 128,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 232
+            "y": 265
           }
         },
         {
@@ -6185,12 +6797,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 118,
+          "id": 129,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 232
+            "y": 265
           }
         },
         {
@@ -6246,12 +6858,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 119,
+          "id": 130,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 240
+            "y": 273
           }
         },
         {
@@ -6298,12 +6910,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 120,
+          "id": 131,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 240
+            "y": 273
           }
         },
         {
@@ -6371,12 +6983,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 121,
+          "id": 132,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 248
+            "y": 281
           }
         },
         {
@@ -6423,12 +7035,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 122,
+          "id": 133,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 248
+            "y": 281
           }
         },
         {
@@ -6475,12 +7087,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 123,
+          "id": 134,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 256
+            "y": 289
           }
         }
       ],
@@ -6488,11 +7100,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 223
+        "y": 256
       }
     },
     {
-      "id": 124,
+      "id": 135,
       "type": "row",
       "title": "central — Saturation",
       "collapsed": false,
@@ -6501,7 +7113,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 224
+        "y": 257
       }
     },
     {
@@ -6548,12 +7160,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 125,
+      "id": 136,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 225
+        "y": 258
       }
     },
     {
@@ -6617,12 +7229,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 126,
+      "id": 137,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 225
+        "y": 258
       }
     },
     {
@@ -6669,12 +7281,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 127,
+      "id": 138,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 225
+        "y": 258
       }
     },
     {
@@ -6738,16 +7350,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 128,
+      "id": 139,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 225
+        "y": 258
       }
     },
     {
-      "id": 129,
+      "id": 140,
       "type": "row",
       "title": "central — Runtime (per pod)",
       "collapsed": true,
@@ -6805,12 +7417,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 130,
+          "id": 141,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 234
+            "y": 267
           }
         },
         {
@@ -6856,12 +7468,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 131,
+          "id": 142,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 234
+            "y": 267
           }
         }
       ],
@@ -6869,11 +7481,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 233
+        "y": 266
       }
     },
     {
-      "id": 132,
+      "id": 143,
       "type": "row",
       "title": "edge — Resources (API proxying, /resources/*)",
       "collapsed": false,
@@ -6882,7 +7494,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 234
+        "y": 267
       }
     },
     {
@@ -6932,12 +7544,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 133,
+      "id": 144,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 235
+        "y": 268
       }
     },
     {
@@ -6987,12 +7599,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 134,
+      "id": 145,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 235
+        "y": 268
       }
     },
     {
@@ -7083,12 +7695,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 135,
+      "id": 146,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 243
+        "y": 276
       }
     },
     {
@@ -7134,12 +7746,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 136,
+      "id": 147,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 243
+        "y": 276
       }
     },
     {
@@ -7189,12 +7801,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 137,
+      "id": 148,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 251
+        "y": 284
       }
     },
     {
@@ -7244,12 +7856,12 @@
           "legendFormat": "{{resource}}"
         }
       ],
-      "id": 138,
+      "id": 149,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 251
+        "y": 284
       }
     },
     {
@@ -7318,12 +7930,12 @@
           "legendFormat": "edge itself"
         }
       ],
-      "id": 139,
+      "id": 150,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 259
+        "y": 292
       }
     },
     {
@@ -7430,12 +8042,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 140,
+      "id": 151,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 259
+        "y": 292
       }
     },
     {
@@ -7482,16 +8094,16 @@
           "legendFormat": "{{auth_call}}"
         }
       ],
-      "id": 141,
+      "id": 152,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 267
+        "y": 300
       }
     },
     {
-      "id": 142,
+      "id": 153,
       "type": "row",
       "title": "edge — Web apps (browser sign-in and sign-out)",
       "collapsed": false,
@@ -7500,7 +8112,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 275
+        "y": 308
       }
     },
     {
@@ -7550,12 +8162,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 143,
+      "id": 154,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 276
+        "y": 309
       }
     },
     {
@@ -7605,12 +8217,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 144,
+      "id": 155,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 276
+        "y": 309
       }
     },
     {
@@ -7701,12 +8313,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 145,
+      "id": 156,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 284
+        "y": 317
       }
     },
     {
@@ -7752,12 +8364,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 146,
+      "id": 157,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 284
+        "y": 317
       }
     },
     {
@@ -7807,12 +8419,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 147,
+      "id": 158,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 292
+        "y": 325
       }
     },
     {
@@ -7858,16 +8470,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 148,
+      "id": 159,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 292
+        "y": 325
       }
     },
     {
-      "id": 149,
+      "id": 160,
       "type": "row",
       "title": "edge — Mobile apps (/native/*)",
       "collapsed": false,
@@ -7876,7 +8488,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 300
+        "y": 333
       }
     },
     {
@@ -7926,12 +8538,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 150,
+      "id": 161,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 301
+        "y": 334
       }
     },
     {
@@ -7981,12 +8593,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 151,
+      "id": 162,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 301
+        "y": 334
       }
     },
     {
@@ -8077,12 +8689,12 @@
           "legendFormat": "p99.999"
         }
       ],
-      "id": 152,
+      "id": 163,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 309
+        "y": 342
       }
     },
     {
@@ -8128,12 +8740,12 @@
           "legendFormat": "{{method}} {{route}}"
         }
       ],
-      "id": 153,
+      "id": 164,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 309
+        "y": 342
       }
     },
     {
@@ -8183,12 +8795,12 @@
           "legendFormat": "{{method}} {{route}} {{status}}"
         }
       ],
-      "id": 154,
+      "id": 165,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 317
+        "y": 350
       }
     },
     {
@@ -8234,16 +8846,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 155,
+      "id": 166,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 317
+        "y": 350
       }
     },
     {
-      "id": 156,
+      "id": 167,
       "type": "row",
       "title": "edge — Token revocation",
       "collapsed": false,
@@ -8252,7 +8864,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 325
+        "y": 358
       }
     },
     {
@@ -8298,12 +8910,12 @@
           "legendFormat": "entries"
         }
       ],
-      "id": 157,
+      "id": 168,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 326
+        "y": 359
       }
     },
     {
@@ -8366,12 +8978,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 158,
+      "id": 169,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 326
+        "y": 359
       }
     },
     {
@@ -8433,12 +9045,12 @@
           "legendFormat": "failures"
         }
       ],
-      "id": 159,
+      "id": 170,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 334
+        "y": 367
       }
     },
     {
@@ -8493,16 +9105,16 @@
           "legendFormat": "local ring full"
         }
       ],
-      "id": 160,
+      "id": 171,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 334
+        "y": 367
       }
     },
     {
-      "id": 161,
+      "id": 172,
       "type": "row",
       "title": "edge — Rate limits",
       "collapsed": false,
@@ -8511,7 +9123,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 342
+        "y": 375
       }
     },
     {
@@ -8558,12 +9170,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 162,
+      "id": 173,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 343
+        "y": 376
       }
     },
     {
@@ -8610,12 +9222,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 163,
+      "id": 174,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 343
+        "y": 376
       }
     },
     {
@@ -8679,12 +9291,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 164,
+      "id": 175,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 351
+        "y": 384
       }
     },
     {
@@ -8747,12 +9359,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 165,
+      "id": 176,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 351
+        "y": 384
       }
     },
     {
@@ -8799,12 +9411,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 166,
+      "id": 177,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 359
+        "y": 392
       }
     },
     {
@@ -8860,12 +9472,12 @@
           "legendFormat": "pods serving traffic"
         }
       ],
-      "id": 167,
+      "id": 178,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 359
+        "y": 392
       }
     },
     {
@@ -8912,12 +9524,12 @@
           "legendFormat": "{{source}}"
         }
       ],
-      "id": 168,
+      "id": 179,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 367
+        "y": 400
       }
     },
     {
@@ -8973,12 +9585,12 @@
           "legendFormat": "{{policy}} would be refused"
         }
       ],
-      "id": 169,
+      "id": 180,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 367
+        "y": 400
       }
     },
     {
@@ -9042,12 +9654,12 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 170,
+      "id": 181,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 0,
-        "y": 375
+        "y": 408
       }
     },
     {
@@ -9110,16 +9722,16 @@
           "legendFormat": "{{policy}}"
         }
       ],
-      "id": 171,
+      "id": 182,
       "gridPos": {
         "h": 8,
         "w": 12,
         "x": 12,
-        "y": 375
+        "y": 408
       }
     },
     {
-      "id": 172,
+      "id": 183,
       "type": "row",
       "title": "edge — Overload protection",
       "collapsed": true,
@@ -9186,12 +9798,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 173,
+          "id": 184,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 384
+            "y": 417
           }
         },
         {
@@ -9238,12 +9850,12 @@
               "legendFormat": "{{tier}} ({{mode}})"
             }
           ],
-          "id": 174,
+          "id": 185,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 384
+            "y": 417
           }
         },
         {
@@ -9311,12 +9923,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 175,
+          "id": 186,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 392
+            "y": 425
           }
         },
         {
@@ -9372,12 +9984,12 @@
               "legendFormat": "{{pod}} executor lag"
             }
           ],
-          "id": 176,
+          "id": 187,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 392
+            "y": 425
           }
         }
       ],
@@ -9385,11 +9997,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 383
+        "y": 416
       }
     },
     {
-      "id": 177,
+      "id": 188,
       "type": "row",
       "title": "edge — Calls to other services",
       "collapsed": true,
@@ -9437,12 +10049,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 178,
+          "id": 189,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 385
+            "y": 418
           }
         },
         {
@@ -9489,12 +10101,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 179,
+          "id": 190,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 385
+            "y": 418
           }
         },
         {
@@ -9540,12 +10152,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 180,
+          "id": 191,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 393
+            "y": 426
           }
         },
         {
@@ -9601,12 +10213,12 @@
               "legendFormat": "{{peer}} limit"
             }
           ],
-          "id": 181,
+          "id": 192,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 393
+            "y": 426
           }
         },
         {
@@ -9662,12 +10274,12 @@
               "legendFormat": "{{peer}} wait"
             }
           ],
-          "id": 182,
+          "id": 193,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 401
+            "y": 434
           }
         },
         {
@@ -9714,12 +10326,12 @@
               "legendFormat": "{{peer}} {{reason}} ({{mode}})"
             }
           ],
-          "id": 183,
+          "id": 194,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 401
+            "y": 434
           }
         },
         {
@@ -9787,12 +10399,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 184,
+          "id": 195,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 409
+            "y": 442
           }
         },
         {
@@ -9839,12 +10451,12 @@
               "legendFormat": "{{peer}} ({{mode}})"
             }
           ],
-          "id": 185,
+          "id": 196,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 409
+            "y": 442
           }
         },
         {
@@ -9891,12 +10503,12 @@
               "legendFormat": "{{peer}}"
             }
           ],
-          "id": 186,
+          "id": 197,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 417
+            "y": 450
           }
         },
         {
@@ -9943,12 +10555,12 @@
               "legendFormat": "{{pod}} {{cache}}"
             }
           ],
-          "id": 187,
+          "id": 198,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 417
+            "y": 450
           }
         }
       ],
@@ -9956,11 +10568,11 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 384
+        "y": 417
       }
     },
     {
-      "id": 188,
+      "id": 199,
       "type": "row",
       "title": "edge — Saturation",
       "collapsed": false,
@@ -9969,7 +10581,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 385
+        "y": 418
       }
     },
     {
@@ -10016,12 +10628,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 189,
+      "id": 200,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 0,
-        "y": 386
+        "y": 419
       }
     },
     {
@@ -10085,12 +10697,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 190,
+      "id": 201,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 6,
-        "y": 386
+        "y": 419
       }
     },
     {
@@ -10137,12 +10749,12 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 191,
+      "id": 202,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 12,
-        "y": 386
+        "y": 419
       }
     },
     {
@@ -10206,16 +10818,16 @@
           "legendFormat": "{{pod}}"
         }
       ],
-      "id": 192,
+      "id": 203,
       "gridPos": {
         "h": 8,
         "w": 6,
         "x": 18,
-        "y": 386
+        "y": 419
       }
     },
     {
-      "id": 193,
+      "id": 204,
       "type": "row",
       "title": "edge — Runtime (per pod)",
       "collapsed": true,
@@ -10273,12 +10885,12 @@
               "legendFormat": "{{pod}} limit"
             }
           ],
-          "id": 194,
+          "id": 205,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 395
+            "y": 428
           }
         },
         {
@@ -10324,12 +10936,12 @@
               "legendFormat": "{{pod}}"
             }
           ],
-          "id": 195,
+          "id": 206,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 395
+            "y": 428
           }
         }
       ],
@@ -10337,7 +10949,7 @@
         "h": 1,
         "w": 24,
         "x": 0,
-        "y": 394
+        "y": 427
       }
     }
   ]

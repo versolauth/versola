@@ -11,10 +11,12 @@ import versola.central.users.{
   CellRetirement,
   CellRetirementRepository,
   FingerprintRefusal,
+  MoveBlockers,
   RetiredCell,
   RetirementStart,
   RetirementState,
   UserMoveRepository,
+  UserMoveSettings,
   UserRepository,
 }
 import versola.util.audit.AuditEvents
@@ -94,6 +96,10 @@ enum CellDeletion:
   * @param drainBlocked why a draining cell cannot be emptied now ([[CellDrain.NoOpenCell]], [[CellDrain.SettingsDiffer]],
   *   [[CellDrain.CellUnavailable]])
   * @param drainBlockedSettings with [[CellDrain.SettingsDiffer]], the names of the settings the draining cell differs in from the open cells
+  * @param moveBlockers the users whose last move out of the cell failed for a reason repeating does not change ([[MoveError.blocking]]): how many, and
+  *   the first few, so that a drain or a rebalance that cannot finish says why
+  * @param movedPerMinute how many users left the cell per minute over the last few minutes ([[UserMoveSettings.movedPerMinute]]), read from the database, so
+  *   that every instance says the same; none for a cell that is neither draining nor moving users, and when nobody left lately: the rate is then unknown
   * @param settingsDiffer the names of the settings in which the cell differs from another cell of its partition that answered; empty
   *   when it agrees with them, and for a cell that did not answer
   */
@@ -106,6 +112,8 @@ case class CellStatus(
     settingsDiffer: List[String],
     retirement: Option[CellRetirement],
     auditHistory: Option[CellAuditHistory],
+    moveBlockers: MoveBlockers = MoveBlockers.none,
+    movedPerMinute: Option[Double],
 )
 
 /** Partitions, regions and cells, and the region of an edge site (#557). The rules of what may be stored live here:
@@ -113,6 +121,10 @@ case class CellStatus(
   */
 trait TopologyService:
   def get: Task[Topology]
+
+  /** What [[get]] reads, as one read of one snapshot ([[TopologyRepository.getTopology]]): for an answer that is told to a caller together with
+    * its version, which two reads of two instants would not make. */
+  def snapshot: Task[Topology]
 
   def createPartition(record: PartitionRecord): IO[Throwable | TopologyError, Unit]
 
@@ -160,8 +172,9 @@ trait TopologyService:
     *
     * A cell that users moved out of within the audit retention still holds their audit history, which stays in its database and nowhere else
     * ([[AuditSources]]); deleting the cell destroys it. Without `discardAudit` that is refused ([[TopologyError.AuditHistoryKept]], with the number of
-    * users and the instant the history would have been kept until), with it the deletion goes on as it would. `lost` needs no confirmation: nothing
-    * can be read from a cell that is gone. No second check is made where a retirement deletes the cell: it starts only for a cell that holds no
+    * users and the instant the history would have been kept until), with it the deletion goes on as it would. `lost` needs no `discardAudit`: the history is
+    * as good as gone with the cell that held it. The count is still taken from the directory's record of the departures (`user_former_cells`, not from the
+    * cell, which may not answer), and a deletion that destroys history is audited with the same note as `discardAudit` ([[CellDeletion.Deleted]]). No second check is made where a retirement deletes the cell: it starts only for a cell that holds no
     * user and is part of no unfinished move, and a user can leave only a cell the directory places them in, so nobody can leave it while it waits and
     * the history only shrinks (its departures expire).
     *
@@ -207,7 +220,13 @@ object TopologyService:
   final case class HeldMemo(at: Instant, held: Held)
 
   /** The users a cell holds, what it says of its departures, and the audit history of the users that left it. */
-  final case class Held(users: Long, departures: Option[AuthClient.DeparturesSummary], history: Option[CellAuditHistory])
+  final case class Held(
+      users: Long,
+      departures: Option[AuthClient.DeparturesSummary],
+      history: Option[CellAuditHistory],
+      blockers: MoveBlockers = MoveBlockers.none,
+      movedPerMinute: Option[Double],
+  )
 
   /** How long a cell is given to report its departures before the topology answer goes without them. */
   val SummaryTimeout = 3.seconds
@@ -326,6 +345,8 @@ object TopologyService:
         retired <- repository.getRetiredCells
       yield Topology(partitions = partitions, regions = regions, cells = cells, edgeRegions = edgeRegions, retired = retired)
 
+    override def snapshot: Task[Topology] = repository.getTopology
+
     override def createPartition(record: PartitionRecord): IO[Throwable | TopologyError, Unit] =
       repository.createPartition(record).flatMap: created =>
         ZIO.fail(TopologyError.Conflict(s"partition '${record.id}' already exists")).unless(created).unit
@@ -358,10 +379,10 @@ object TopologyService:
         _ <- ZIO.fail(TopologyError.Invalid(s"region '${record.regionId}' does not exist")).unless(regions.exists(_.id == record.regionId))
         retired <- repository.getRetiredCells
         // A deleted cell's id is not used again, and neither is the id of a cell that was the heir of one: the heir may be deleted in turn with
-        // no heir of its own, and the row that names it would then point at a new cell that has nothing to do with the old one. The id of a cell
-        // that was deleted without ever being named in this table (registered by mistake, deleted with no heir) is free.
+        // no heir of its own, and the row that names it would then point at a new cell that has nothing to do with the old one. Every deleted cell
+        // is in the table, with an heir or without one.
         _ <- ZIO.fail(TopologyError.Conflict(s"cell id '${record.id}' belongs to a cell that was deleted, or answers for one, and is not used again"))
-          .when(retired.exists(row => row.cellId == record.id || row.heir == record.id))
+          .when(retired.exists(row => row.cellId == record.id || row.heir.contains(record.id)))
         _ <- checkKeys(record)
         now <- Clock.instant
         handoffKey <- CellHandoffKey.generate(
@@ -476,8 +497,10 @@ object TopologyService:
           .when(held > 0)
         _ <- ZIO.unless(lost)(checkNoMoves(id))
         // read after the two checks above: a user that left the cell before them is counted, and none can leave it after
-        history <- if lost then ZIO.none else auditHistoryOf(id)
-        _ <- ZIO.foreachDiscard(history)(kept => ZIO.fail(TopologyError.AuditHistoryKept(kept)).unless(discardAudit))
+        history <- auditHistoryOf(id)
+        // a lost cell is deleted with what it held, and the history of the users that left it goes with it: the console's dialog says how many
+        // (the cell's status), and the deletion is audited with the same note as `discardAudit`, with no second refusal for a cell that is gone
+        _ <- ZIO.foreachDiscard(history)(kept => ZIO.fail(TopologyError.AuditHistoryKept(kept)).unless(discardAudit || lost))
         discarded = history
         chosen <- ZIO.fromEither(CellHeirs.choose(current, cells, regions, under.map(_.cellId).toSet, heir))
         // the heir is asked for what the cell is configured with only when something is copied to it
@@ -635,7 +658,7 @@ object TopologyService:
         ).map(_.flatten.toMap)
         statuses <- ZIO.withParallelism(TopologyService.StatusParallelism)(ZIO.foreachPar(cells): cell =>
           for
-            held <- heldOf(cell.id)
+            held <- heldOf(cell.id, moving = cell.state == CellState.Draining || moving.getOrElse(cell.id, 0L) > 0)
             noOpen = CellDrain.blocked(cell, cells, regions)
             bySettings <-
               if noOpen.isDefined then ZIO.none
@@ -649,6 +672,8 @@ object TopologyService:
             settingsDiffer = differing.getOrElse(cell.id, Nil),
             retirement = retiring.find(_.cellId == cell.id),
             auditHistory = held.history,
+            moveBlockers = held.blockers,
+            movedPerMinute = held.movedPerMinute,
           ))
         // a cell that is gone is not kept
         _ <- memo.update(_.filter((id, _) => cells.exists(_.id == id)))
@@ -657,7 +682,7 @@ object TopologyService:
     /** The part of a cell's status that costs a count, a read of the departures and a call to the cell, as it was worked out within
       * [[UserMoveSettings.cellStatusTtl]], so that a console that polls does not repeat it. Only the status is memoised: the checks of a deletion
       * ([[deleteCell]]) read what they decide on themselves. */
-    private def heldOf(cell: CellId): Task[Held] =
+    private def heldOf(cell: CellId, moving: Boolean): Task[Held] =
       for
         now <- Clock.instant
         known <- memo.get.map(_.get(cell).filter(entry => now.isBefore(entry.at.plus(config.userMoves.cellStatusTtl))))
@@ -666,7 +691,17 @@ object TopologyService:
             count <- users.countInCell(cell, withUnplaced = config.auth.cellId.contains(cell))
             departures <- summaryOf(cell)
             history <- auditHistoryOf(cell)
-            held = Held(users = count, departures = departures, history = history)
+            blockers <- moves.blockedIn(cell, MoveBlockers.Shown)
+            // the rate is read for a cell that is being emptied, and only then: it is a read of the recent departures
+            rate <-
+              if moving then
+                moves.departureWindow(
+                  cell,
+                  now.minus(UserMoveSettings.RateWindow),
+                  UserMoveSettings.RateCap,
+                ).map(UserMoveSettings.movedPerMinute(_, now))
+              else ZIO.none
+            held = Held(users = count, departures = departures, history = history, blockers = blockers, movedPerMinute = rate)
             _ <- memo.update(_ + (cell -> HeldMemo(at = now, held = held)))
           yield held,
         )(entry => ZIO.succeed(entry.held))

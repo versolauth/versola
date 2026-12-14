@@ -64,8 +64,9 @@ case class CellRetirement(
     updatedAt: Instant,
 )
 
-/** A cell that was deleted, and the cell that answers for it now. */
-case class RetiredCell(cellId: CellId, heir: CellId, retiredAt: Instant) derives JsonCodec, Schema
+/** A cell that was deleted, and the cell that answers for it now; none when it was deleted with no heir (the last of its partition, or lost): nothing
+  * answers for it, and the row is only the record that its id is taken for good. */
+case class RetiredCell(cellId: CellId, heir: Option[CellId], retiredAt: Instant) derives JsonCodec, Schema
 
 /** A retirement as the console reads it. */
 case class CellRetirementResponse(

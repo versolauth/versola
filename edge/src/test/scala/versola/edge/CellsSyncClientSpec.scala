@@ -4,6 +4,7 @@ import versola.edge.model.EdgeId
 import versola.util.{Secret, TestCertificates}
 import zio.*
 import zio.http.*
+import zio.metrics.{Metric, MetricState}
 import zio.test.*
 
 import java.nio.file.{Files, Path}
@@ -104,24 +105,100 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
       yield assertTrue(
         topology.cells.map(_.id) == Vector("kz-1"),
         topology.cells.head.trust.isDefined,
-        !CellsSyncClient.unusablePins(List(leaf)),
-        CellsSyncClient.unusablePins(List(leaf, authority)),
-        CellsSyncClient.unusablePins(List(pem)),
-        !CellsSyncClient.unusablePins(Nil),
+        !CellsSyncClient.Pins().unusable(List(leaf)),
+        CellsSyncClient.Pins().unusable(List(leaf, authority)),
+        CellsSyncClient.Pins().unusable(List(pem)),
+        !CellsSyncClient.Pins().unusable(Nil),
       )
     },
+    test(
+      "when every registered cell is refused for its pins none is used, and the table says it had cells: nothing is routed to the configured auth",
+    ) {
+      val authority = TestCertificates.generate(ca = true).certificatePem
+      def json(pem: String) = s"""["${pem.replace("\n", "\\n")}"]"""
+      for
+        (topology, _) <- served(
+          s"""{"cells":[${cell("kz-1", pins = json(authority))},${cell("kz-2", pins = json(pem))}],"region":null,"retired":[]}""",
+        )
+        count <- Metric.gauge("edge_cells_unusable").value
+      yield assertTrue(
+        topology.cells.isEmpty,
+        topology.unusable == Set("kz-1", "kz-2"),
+        CellRouting.route(topology, CellRouting.Placement, 0.0, Set.empty) == Left(CellRoutingError.Unusable(Set("kz-1", "kz-2"))),
+        CellRouting.route(topology, CellRouting.ByValue("v1.kz-1.abc"), 0.0, Set.empty) == Left(CellRoutingError.Unusable(Set("kz-1", "kz-2"))),
+        count == MetricState.Gauge(2.0),
+      )
+    },
+    test("a table with no cell at all is the installation with no cells, and a usable cell leaves the count at zero") {
+      for
+        (empty, _) <- served("""{"cells":[],"region":null,"retired":[]}""")
+        (usable, _) <- served(s"""{"cells":[${cell("kz-1")}],"region":null,"retired":[]}""")
+        count <- Metric.gauge("edge_cells_unusable").value
+      yield assertTrue(
+        empty.unusable.isEmpty,
+        CellRouting.route(empty, CellRouting.Placement, 0.0, Set.empty) == Right(None),
+        usable.unusable.isEmpty,
+        count == MetricState.Gauge(0.0),
+      )
+    },
+    test("the table is asked again with the validator it was last given, and a 304 answers the cells it has; no validator, no conditional") {
+      val document = s"""{"cells":[${cell("kz-1")}],"region":"almaty","retired":[]}"""
+      for
+        seen <- Ref.make(List.empty[Request])
+        // the first answer carries a validator, the second is a 304 to it, the third (a changed table) a new validator, then no validator
+        answers <- Ref.make(List(
+          Response.json(document).addHeader(Header.Custom("ETag", "\"7\"")),
+          Response.status(Status.NotModified),
+          Response.json(s"""{"cells":[${cell("kz-1")},${cell("kz-2")}],"region":"almaty","retired":[]}""").addHeader(Header.Custom("ETag", "\"8\"")),
+          Response.json(document),
+          Response.json(document),
+        ))
+        _ <- TestClient.addRoutes(
+          Handler.fromFunctionZIO[Request](request =>
+            seen.update(request :: _) *> answers.modify(all => (all.head, all.tail)),
+          ).toRoutes,
+        )
+        client <- ZIO.service[Client]
+        sync = CellsSyncClient.Impl(client, config, centralSyncTokenService)
+        first <- sync.getAll
+        second <- sync.getAll
+        third <- sync.getAll
+        fourth <- sync.getAll
+        fifth <- sync.getAll
+        requests <- seen.get.map(_.reverse)
+      yield assertTrue(
+        requests.map(_.rawHeader("If-None-Match")) == List(None, Some("\"7\""), Some("\"7\""), Some("\"8\""), None),
+        second == first,
+        third.cells.map(_.id) == Vector("kz-1", "kz-2"),
+        fourth.cells.map(_.id) == Vector("kz-1"),
+        fifth == fourth,
+      )
+    },
+    test("the file of pins a cell no longer has is removed one refresh later, and the file of a cell that keeps them is never") {
+      val pins = CellsSyncClient.Pins()
+      val old = pathOf(pins.pinned(List(pem))).map(Path.of(_)).get
+      val kept = pathOf(pins.pinned(List(otherPem))).map(Path.of(_)).get
+      pins.retire()
+      pins.pinned(List(otherPem))
+      val afterOne = (Files.exists(old), Files.exists(kept))
+      pins.retire()
+      pins.pinned(List(otherPem))
+      pins.retire()
+      assertTrue(afterOne == (true, true), !Files.exists(old), Files.exists(kept))
+    },
     test("the pins of a cell become a trust file of this process's own, the same one for the same pins") {
-      val first = CellsSyncClient.pinned(List(pem, otherPem))
-      val again = CellsSyncClient.pinned(List(otherPem, pem))
-      val other = CellsSyncClient.pinned(List(pem))
+      val pins = CellsSyncClient.Pins()
+      val first = pins.pinned(List(pem, otherPem))
+      val again = pins.pinned(List(otherPem, pem))
+      val other = pins.pinned(List(pem))
       val written = pathOf(first).map(path => Files.readString(Path.of(path)))
       assertTrue(
         first == again,
         first != other,
-        CellsSyncClient.pinned(Nil).isEmpty,
+        pins.pinned(Nil).isEmpty,
         written.contains(List(pem, otherPem).sorted.mkString("\n")),
         // Not a name that could be guessed and planted in a shared temporary directory.
         !pathOf(first).exists(_.contains("versola-cell-pins-")),
       )
     },
-  ).provide(TestClient.layer) @@ TestAspect.silentLogging
+  ).provide(TestClient.layer) @@ TestAspect.silentLogging @@ TestAspect.sequential

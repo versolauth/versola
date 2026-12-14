@@ -632,6 +632,11 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       assertTrue(
         prod.contains("POST" -> "/users/move"),
         prod.contains("GET" -> "/users/moves"),
+        prod.contains("POST" -> "/users/moves/resolve"),
+        endpoints("users:manage").contains(endpointId("POST", "/users/moves/resolve")),
+        !endpoints("users:read").contains(endpointId("POST", "/users/moves/resolve")),
+        grantedBy("POST", "/users/moves/resolve") == List("users:manage"),
+        BootstrapService.centralInjects("POST", "/users/moves/resolve") == BootstrapService.actorInjects,
         endpoints("users:manage").contains(endpointId("POST", "/users/move")),
         endpoints("users:read").contains(endpointId("GET", "/users/moves")),
         // a read does not move anybody, and a write is not granted by the right to look

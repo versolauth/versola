@@ -30,7 +30,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("creates a user and assigns registration roles") {
       val env = Env()
       for
-        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(user.id, Some(TestEnvConfig.cellId)))
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(TestEnvConfig.cellId), created = true))
         _ <- env.userRepository.register.succeedsWith(user)
         result <- env.service.register(Left(email), tenantId, roleIds)
         registerCalls = env.userRepository.register.calls
@@ -52,7 +52,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val phoneUser = user.copy(email = None, phone = Some(phone))
       for
-        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(phoneUser.id, None))
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = phoneUser.id, cell = None, created = true))
         _ <- env.userRepository.register.succeedsWith(phoneUser)
         result <- env.service.register(Right(phone), tenantId, roleIds)
         repositoryCalls = env.userRepository.register.calls
@@ -69,7 +69,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val elsewhere = RoutingKey.CellId.parse("kz-2").toOption.get
       for
-        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(user.id, Some(elsewhere)))
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(elsewhere), created = true))
         result <- env.service.register(Left(email), tenantId, roleIds).either
         drafts <- env.audit.recorded
       yield assertTrue(
@@ -98,7 +98,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("an auth that is no cell creates the user whatever the claim says of cells, as before cells existed") {
       val env = Env(TestEnvConfig.coreConfig)
       for
-        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(user.id, None))
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = None, created = true))
         _ <- env.userRepository.register.succeedsWith(user)
         result <- env.service.register(Left(email), tenantId, roleIds)
       yield assertTrue(result == user)
@@ -114,6 +114,58 @@ object UserServiceSpec extends UnitSpecBase:
         result == Left(error),
         env.userRepository.register.calls.isEmpty,
         drafts.isEmpty,
+      )
+    },
+    // A registration handed in by another cell may only create the user.
+    test("a handed registration creates the user when the claim is fresh, with the roles, and records the registration") {
+      val env = Env()
+      for
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(TestEnvConfig.cellId), created = true))
+        _ <- env.userRepository.registerNew.succeedsWith(Some(user))
+        result <- env.service.registerHanded(Left(email), tenantId, roleIds)
+        drafts <- env.audit.recorded
+      yield assertTrue(
+        result == user,
+        env.userRepository.registerNew.calls == List((user.id, Left(email), tenantId, roleIds)),
+        env.userRepository.register.calls.isEmpty,
+        drafts.map(_.kind) == List(AuthAuditKinds.AccountRegistered),
+      )
+    },
+    test("a handed registration is refused, and writes nothing, when central says the credential was claimed before") {
+      val env = Env()
+      for
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(TestEnvConfig.cellId), created = false))
+        result <- env.service.registerHanded(Left(email), tenantId, roleIds).either
+        drafts <- env.audit.recorded
+      yield assertTrue(
+        result.left.exists(_.isInstanceOf[UserService.HandedRegistrationRefused]),
+        env.userRepository.registerNew.calls.isEmpty,
+        env.userRepository.register.calls.isEmpty,
+        drafts.isEmpty,
+      )
+    },
+    test("a handed registration is refused when this cell's insert finds the user, and records nothing") {
+      val env = Env()
+      for
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(TestEnvConfig.cellId), created = true))
+        _ <- env.userRepository.registerNew.succeedsWith(None)
+        result <- env.service.registerHanded(Left(email), tenantId, roleIds).either
+        drafts <- env.audit.recorded
+      yield assertTrue(
+        result.left.exists(_.isInstanceOf[UserService.HandedRegistrationRefused]),
+        env.userRepository.register.calls.isEmpty,
+        drafts.isEmpty,
+      )
+    },
+    test("a handed registration for a user another cell holds is refused as that, and writes nothing") {
+      val env = Env()
+      val elsewhere = RoutingKey.CellId.parse("kz-2").toOption.get
+      for
+        _ <- env.directory.claim.succeedsWith(UserDirectory.Claim(userId = user.id, cell = Some(elsewhere), created = true))
+        result <- env.service.registerHanded(Left(email), tenantId, roleIds).either
+      yield assertTrue(
+        result == Left(UserService.HomeCellElsewhere(elsewhere)),
+        env.userRepository.registerNew.calls.isEmpty,
       )
     },
   )

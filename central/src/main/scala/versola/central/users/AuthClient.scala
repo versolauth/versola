@@ -6,7 +6,7 @@ import versola.central.audit.{AuthAuditError, CentralAudit, UserAuditEventsQuery
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.topology.{CellId, TopologyRepository}
+import versola.central.configuration.topology.{CellId, CellRegistry}
 import versola.util.audit.AuditContext
 import versola.util.http.Observability
 import versola.util.{Email, Patch, Phone}
@@ -221,20 +221,20 @@ object AuthClient:
   val live: ZLayer[Client & CentralConfig, Throwable, AuthClient] =
     (AuthTokenService.live ++ ZLayer.environment[Client & CentralConfig]) >>> ZLayer.fromFunction(
       (client: Client, config: CentralConfig, tokens: AuthTokenService) =>
-        Impl(client, config.auth.url, tokens, AuthTokenService.audienceOfConfigured(config)),
+        Impl(client, config.auth.url, tokens, AuthTokenService.audienceOfConfigured(config), Timeouts.of(config.userMoves)),
     )
 
   /** Every call about a user goes to the cell that holds the user ([[CellAuthClient]]). Each `auth` is sent a token made for
     * it alone (#1050): the configured one for its `auth.cell-id` (`auth` when it has none), a cell for its id. */
-  val routed: ZLayer[Client & CentralConfig & UserRepository & TopologyRepository, Throwable, AuthClient] =
-    (AuthTokenService.live ++ ZLayer.environment[Client & CentralConfig & UserRepository & TopologyRepository]) >>> ZLayer.fromFunction:
-      (client: Client, config: CentralConfig, tokens: AuthTokenService, users: UserRepository, topology: TopologyRepository) =>
+  val routed: ZLayer[Client & CentralConfig & UserRepository & CellRegistry, Throwable, AuthClient] =
+    (AuthTokenService.live ++ ZLayer.environment[Client & CentralConfig & UserRepository & CellRegistry]) >>> ZLayer.fromFunction:
+      (client: Client, config: CentralConfig, tokens: AuthTokenService, users: UserRepository, registry: CellRegistry) =>
         CellAuthClient(
-          configured = Impl(client, config.auth.url, tokens, AuthTokenService.audienceOfConfigured(config)),
+          configured = Impl(client, config.auth.url, tokens, AuthTokenService.audienceOfConfigured(config), Timeouts.of(config.userMoves)),
           configuredCell = config.auth.cellId,
-          at = (url, cell) => Impl(client, url, tokens, cell),
+          at = (url, cell) => Impl(client, url, tokens, cell, Timeouts.of(config.userMoves)),
           users = users,
-          topology = topology,
+          registry = registry,
         )
 
   /** The name of the query parameter, and of the optional field of a body, that names the administrator on whose behalf central
@@ -264,6 +264,17 @@ object AuthClient:
 
   object CellRefused:
     def apply(status: Int): CellRefused = CellRefused(status, None)
+
+  /** A cell did not answer a call of a move within the time the call is given ([[Timeouts]]): recorded as `cell_timeout`, and retried like any other
+    * failure of a step. The call may have been carried out all the same, which every call of a move allows for (all are idempotent). */
+  final case class CellTimedOut(after: Duration) extends Exception(s"cell did not answer within $after")
+
+  /** How long a call of a move to a cell is given: `call` for the ones that carry a few bytes, `transfer` for the ones that carry the user's rows or
+    * a batch of tombstones. */
+  final case class Timeouts(call: Duration, transfer: Duration)
+
+  object Timeouts:
+    def of(settings: UserMoveSettings): Timeouts = Timeouts(call = settings.callTimeout, transfer = settings.transferTimeout)
 
   /** `GET /users/departures/export`: the sealed rows and their digest. */
   case class DepartureExport(envelope: String, digest: String, liveAt: Instant) derives JsonCodec
@@ -414,12 +425,14 @@ object AuthClient:
   /** @param base the `auth` the calls go to: the one central is configured with, or a cell's own address.
     * @param audience who the token is made for, the `aud` the `auth` at `base` checks: its cell id, or `auth` where it has none. A
     *   token is never sent to an `auth` it was not made for.
+    * @param timeouts how long each call of a move is given ([[Timeouts]]); the other calls are as long as the HTTP client allows
     */
   class Impl(
       httpClient: Client,
       base: URL,
       tokenService: AuthTokenService,
       audience: String,
+      timeouts: Timeouts,
   ) extends AuthClient:
     private val usersUrl: URL = base / "users"
     private val rolesUrl: URL = usersUrl / "roles"
@@ -670,25 +683,27 @@ object AuthClient:
 
     // One `auth` is addressed by the cell that holds it, so `cell` is not read: the cell is the `auth` at `base`.
     override def depart(cell: CellId, userId: UserId, to: CellId, moveId: UUID): Task[Unit] =
-      moveCall(Request(method = Method.POST, url = departuresUrl, body = Body.from(DepartPayload(userId, to, moveId))))(_ => ZIO.unit)
+      moveCall(Request(method = Method.POST, url = departuresUrl, body = Body.from(DepartPayload(userId, to, moveId))), timeouts.call)(_ => ZIO.unit)
 
     override def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[DepartureExport] =
       val url = (departuresUrl / "export").addQueryParam("userId", userId.toString)
-      moveCall(Request.get(liveAt.fold(url)(at => url.addQueryParam("liveAt", at.toString)))): response =>
+      moveCall(Request.get(liveAt.fold(url)(at => url.addQueryParam("liveAt", at.toString))), timeouts.transfer): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DepartureExport]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
 
     override def arrive(cell: CellId, userId: UserId, from: CellId, moveId: UUID, envelope: String): Task[Unit] =
       moveCall(
         Request(method = Method.POST, url = arrivalsUrl, body = Body.from(ArrivalPayload(envelope, userId, from, moveId))),
+        timeouts.transfer,
       )(_ => ZIO.unit)
 
     override def keepArrival(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
-      moveCall(Request(method = Method.POST, url = arrivalsUrl / "keep", body = Body.from(KeepPayload(userId, moveId))))(_ => ZIO.unit)
+      moveCall(Request(method = Method.POST, url = arrivalsUrl / "keep", body = Body.from(KeepPayload(userId, moveId))), timeouts.call)(_ => ZIO.unit)
 
     override def completeDeparture(cell: CellId, userId: UserId, moveId: UUID, digest: String, liveAt: Instant): Task[Unit] =
       moveCall(
         Request(method = Method.POST, url = departuresUrl / "complete", body = Body.from(CompletePayload(userId, moveId, digest, liveAt))),
+        timeouts.call,
       )(_ => ZIO.unit)
 
     override def cancelDeparture(cell: CellId, userId: UserId, moveId: UUID): Task[Unit] =
@@ -698,6 +713,7 @@ object AuthClient:
           url = departuresUrl.addQueryParam("userId", userId.toString).addQueryParam("moveId", moveId.toString),
           body = Body.empty,
         ),
+        timeouts.call,
         missingIsDone = true,
       )(_ => ZIO.unit)
 
@@ -711,11 +727,12 @@ object AuthClient:
             .addQueryParam("from", from.toString),
           body = Body.empty,
         ),
+        timeouts.call,
         missingIsDone = true,
       )(_ => ZIO.unit)
 
     override def departuresSummary(cell: CellId): Task[DeparturesSummary] =
-      moveCall(Request.get(departuresUrl / "summary")): response =>
+      moveCall(Request.get(departuresUrl / "summary"), timeouts.call): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DeparturesSummary]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
 
@@ -726,6 +743,7 @@ object AuthClient:
           url = base / "cell" / "tombstones" / "export",
           body = Body.from(TombstoneExportPayload(retirementId, to, after, limit)),
         ),
+        timeouts.transfer,
       ): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[TombstoneExport]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
@@ -737,10 +755,11 @@ object AuthClient:
           url = base / "cell" / "tombstones" / "import",
           body = Body.from(TombstoneImportPayload(envelope, retirementId, from, after)),
         ),
+        timeouts.transfer,
       )(_ => ZIO.unit)
 
     override def fingerprints(cell: CellId): Task[Map[String, String]] =
-      moveCall(Request.get(base / "cell" / "fingerprints")): response =>
+      moveCall(Request.get(base / "cell" / "fingerprints"), timeouts.call): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[FingerprintsResponse]).mapBoth(
             msg => new RuntimeException(s"Auth response decode failed: $msg"),
@@ -748,8 +767,9 @@ object AuthClient:
           )
 
     /** A call of a move: a status that is not a success fails with [[AuthClient.CellRefused]], which carries the status and the
-      * `error` code of the body, nothing else of it, and is not logged here (the processor of the move reports it once). */
-    private def moveCall[A](request: Request, missingIsDone: Boolean = false)(success: Response => Task[A]): Task[A] =
+      * `error` code of the body, nothing else of it, and is not logged here (the processor of the move reports it once). A cell that has not
+      * answered within `limit` (the whole call: the token, the connection, the body) fails it with [[AuthClient.CellTimedOut]]. */
+    private def moveCall[A](request: Request, limit: Duration, missingIsDone: Boolean = false)(success: Response => Task[A]): Task[A] =
       execute(request): response =>
         response.status match
           case Status.NotFound if missingIsDone => success(response)
@@ -758,6 +778,7 @@ object AuthClient:
             // a body that is not `{"error": ...}` (a proxy's page) has no code; the status is what is left
             response.body.asString.map(_.fromJson[AuthClient.Refusal].toOption.map(_.error)).orElseSucceed(None)
               .flatMap(code => ZIO.fail(AuthClient.CellRefused(status.code, code)))
+      .timeoutFail(AuthClient.CellTimedOut(limit))(limit)
 
     override def deleteUserOf(cell: Option[CellId], userId: UserId): Task[Unit] = deleteUser(userId)
 

@@ -1649,6 +1649,21 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
         yield assertTrue(response.status == Status.Ok) &&
           assertTrue(body.contains("service_unavailable"))
       },
+      test("renders step with the handoff_too_large error on HandoffTooLarge, which is not the service unavailable text") {
+        val env = Env()
+        for
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
+          _ <- env.configuration.getTheme.succeedsWith(Some(theme))
+          _ <- env.configuration.getForm.succeedsWith(Some(formRecord))
+          _ <- env.configuration.getLocales.succeedsWith(locales)
+          _ <- env.configuration.getTenantLogo.succeedsWith(None)
+          _ <- env.configuration.getPasswordRegex.succeedsWith(".*")
+          _ <- env.configuration.getPhoneRegions.succeedsWith(List(PhoneRegion("US", "+1", 10, "\\d{10}", true)))
+          response <- env.service.renderSubmit(ConversationResult.HandoffTooLarge, conversationRecord, None)
+          body <- response.body.asString
+        yield assertTrue(response.status == Status.Ok) &&
+          assertTrue(body.contains("handoff_too_large"), !body.contains("service_unavailable"))
+      },
       test("redirects with code and session cookie on Complete") {
         val env = Env()
         val code = AuthorizationCode(Array.fill(16)(1.toByte))

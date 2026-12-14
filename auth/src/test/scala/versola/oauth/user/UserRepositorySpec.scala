@@ -190,6 +190,35 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           second <- env.userRepository.register(userId2, Left(email1), TenantId("tenant-1"), Set.empty)
         yield assertTrue(first.id == second.id, second.id == userId1)
       },
+      test("registerNew creates the account, with its roles and the contact verified") {
+        for
+          user <- env.userRepository.registerNew(userId1, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          found <- env.userRepository.find(userId1)
+          roles <- env.userRepository.findRolesByUserAndTenant(userId1, TenantId("tenant-1"))
+        yield assertTrue(
+          user.map(_.id) == Some(userId1),
+          found.flatMap(_.email) == Some(email1),
+          isVerified(found, "email_verified"),
+          roles == List(RoleId("role-a")),
+        )
+      },
+      test("registerNew finds the credential held: it answers None and writes nothing, for the roles, the claims and the verification") {
+        for
+          _ <- seed(env, userId1, email = Some(email1))
+          before <- env.userRepository.find(userId1)
+          user <- env.userRepository.registerNew(userId2, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          after <- env.userRepository.find(userId1)
+          other <- env.userRepository.find(userId2)
+          roles <- env.userRepository.findRolesByUser(userId1)
+        yield assertTrue(user.isEmpty, other.isEmpty, before == after, roles.isEmpty, !isVerified(after, "email_verified"))
+      },
+      test("registerNew finds the same user id held: it answers None and adds no roles") {
+        for
+          _ <- env.userRepository.register(userId1, Left(email1), TenantId("tenant-1"), Set.empty)
+          user <- env.userRepository.registerNew(userId1, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          roles <- env.userRepository.findRolesByUser(userId1)
+        yield assertTrue(user.isEmpty, roles.isEmpty)
+      },
       test("an email registration comes back with email_verified already set, and stores it") {
         for
           user <- env.userRepository.register(userId1, Left(email1), TenantId("tenant-1"), Set.empty)

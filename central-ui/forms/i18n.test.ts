@@ -39,3 +39,20 @@ describe('form translations', () => {
     }
   }
 });
+
+describe('the text of a sign-in that cannot continue from here', () => {
+  // A cell that cannot hand a sign-in over answers with this key on the steps that submit a credential; those forms have to know it, or a user sees the raw key.
+  const withUnavailable = ['credential', 'password', 'otp'].filter(form => forms.includes(form));
+
+  it('is in the forms of the credential steps, in every locale, and says what to do', () => {
+    expect(withUnavailable.length).toBe(3);
+    for (const form of withUnavailable) {
+      const locales: Record<string, Record<string, string>> = JSON.parse(readFileSync(join(formsDir, form, `${form}.i18n.json`), 'utf8'));
+      for (const [locale, strings] of Object.entries(locales)) {
+        expect(strings.handoff_too_large, `${form}/${locale}`).toBeTruthy();
+        expect(strings.handoff_too_large, `${form}/${locale}`).not.toEqual(strings.service_unavailable);
+      }
+      expect(locales.en.handoff_too_large).toEqual('This sign-in cannot continue from here. Start it again from the application.');
+    }
+  });
+});

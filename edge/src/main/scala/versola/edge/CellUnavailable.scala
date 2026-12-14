@@ -5,10 +5,12 @@ import zio.http.*
 
 import java.nio.charset.StandardCharsets
 
-/** What a browser, or a script of a sign-in form, is answered when the cell its request belongs to cannot be reached: the connection was
-  * refused, timed out or reset before any answer, or edge's own guard of the calls to that cell turned the call away.
+/** What a browser, or a script of a sign-in form, is answered when edge cannot send its request to a cell: the cell it belongs to cannot be
+  * reached (the connection was refused, timed out or reset before any answer, or edge's own guard of the calls to that cell turned the call
+  * away), no cell takes it (every registered cell is closed, draining, weightless or not usable, [[CellRoutingError]]), or the request is too
+  * large to be sent on ([[tooLarge]]).
   *
-  * It is `503` with `Retry-After`, never a bare `500`, so that a person sees a page and a client knows to come back. Nothing here
+  * It is `503` with `Retry-After`, never a bare `500` or an empty `503`, so that a person sees a page and a client knows to come back. Nothing here
   * is read from the request but its `Accept` and `Accept-Language` headers, and nothing of it is echoed, so the page is static.
   * A sign-in form that submitted from script (`submitInline`) writes any answer that is not JSON in the inline shape into the page, which is
   * what the page below is for; a caller that asks for JSON only gets the error as `{"error":"temporarily_unavailable"}`.
@@ -23,9 +25,16 @@ object CellUnavailable:
 
   private final case class Text(language: String, title: String, description: String)
 
+  private val TooLargeCode = "request_too_large"
+
   private val English =
     Text("en", "Service temporarily unavailable", "The service could not be reached right now. Please try again in a few moments.")
   private val Russian = Text("ru", "Сервис временно недоступен", "Сейчас не удалось связаться с сервисом. Повторите попытку через несколько секунд.")
+
+  private val TooLargeEnglish =
+    Text("en", "The request is too large", "What was sent is more than this service accepts. Please go back and send less.")
+  private val TooLargeRussian =
+    Text("ru", "Запрос слишком большой", "Отправлено больше, чем принимает сервис. Вернитесь назад и отправьте меньше.")
 
   /** The first language of `Accept-Language`, by weight, that the page has; English when none is. */
   private[edge] def languageOf(header: Option[String]): String =
@@ -71,15 +80,34 @@ object CellUnavailable:
        |</html>
        |""".stripMargin
 
+  /** `503`, `Retry-After`, and for a caller that wants JSON only `{"error":"temporarily_unavailable"}`. */
   def response(request: Request): Response =
-    val base = Response
-      .status(Status.ServiceUnavailable)
+    answer(request, Status.ServiceUnavailable, English, Russian, """{"error":"temporarily_unavailable"}""")
       .addHeader(Header.RetryAfter.ByDuration(Duration.fromSeconds(RetryAfterSeconds.toLong)))
-      .addHeader(Header.CacheControl.NoStore)
+
+  /** `413`, in the same shapes: a page that says the request is too large, or `{"error":"request_too_large"}`. No `Retry-After`: sending
+    * the same request again does not help. */
+  def tooLarge(request: Request): Response =
+    answer(request, Status.RequestEntityTooLarge, TooLargeEnglish, TooLargeRussian, s"""{"error":"$TooLargeCode"}""")
+
+  /** The same two answers for an endpoint a client calls (`/token`, `/par`, ...), which is never given a page whatever it sends in `Accept`:
+    * JSON only, `no-store`, and for the first `Retry-After`. */
+  def endpointResponse: Response =
+    json(Status.ServiceUnavailable, """{"error":"temporarily_unavailable"}""")
+      .addHeader(Header.RetryAfter.ByDuration(Duration.fromSeconds(RetryAfterSeconds.toLong)))
+
+  def endpointTooLarge: Response = json(Status.RequestEntityTooLarge, s"""{"error":"$TooLargeCode"}""")
+
+  private def json(status: Status, body: String): Response =
+    Response.status(status).addHeader(Header.CacheControl.NoStore).copy(body = Body.fromString(body))
+      .addHeader(Header.ContentType(MediaType.application.json))
+
+  private def answer(request: Request, status: Status, english: Text, russian: Text, json: String): Response =
+    val base = Response.status(status).addHeader(Header.CacheControl.NoStore)
     if wantsJson(request.rawHeader(Header.Accept)) then
-      base.copy(body = Body.fromString("""{"error":"temporarily_unavailable"}""")).addHeader(Header.ContentType(MediaType.application.json))
+      base.copy(body = Body.fromString(json)).addHeader(Header.ContentType(MediaType.application.json))
     else
-      val text = if languageOf(request.rawHeader(Header.AcceptLanguage)) == "ru" then Russian else English
+      val text = if languageOf(request.rawHeader(Header.AcceptLanguage)) == "ru" then russian else english
       base
         .copy(body = Body.fromString(page(text)))
         .addHeader(Header.ContentType(MediaType.text.html, charset = Some(StandardCharsets.UTF_8)))

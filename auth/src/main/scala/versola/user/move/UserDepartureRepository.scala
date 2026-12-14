@@ -62,8 +62,11 @@ trait UserDepartureRepository:
     * under the arrival lock of each user, so an arrival of that user cannot interleave. Rows that have expired at `now` are not stored. */
   def importTombstones(rows: TombstoneRows, now: Instant): Task[Unit]
 
-  /** Removes what is left of tokens, sessions and users that have expired; how many rows in all. */
-  def removeExpiredTombstones: Task[Int]
+  /** Removes what is left of tokens, sessions and users that have expired, and the `moved` departures older than `movedBefore` whose
+    * `user.moved_out` event is no longer owed (one that is is kept: the event is written from it); how many rows in all. It deletes in
+    * batches, each one a transaction of its own and bounded, and ends after a bounded number of them: what is left is removed by the next
+    * pass, so that a backlog never holds one statement or one transaction for long. */
+  def removeExpiredTombstones(movedBefore: Instant): Task[Int]
 
 /** The part of the tombstone tables a request is asked about, in a form that is held in memory: the users `findAway` could answer for in
   * the time a request carries a user's id (a `leaving` row, a `moved` one from `movedSince` on, or a handed-over tombstone that has not expired),

@@ -235,12 +235,16 @@ trait ConversationService:
 
   /** Create the account after the entry credential has been verified and before account-bound
     * setup such as password or passkey enrollment.
+    *
+    * @param handed the verification was made by another cell and sealed to this one: the account may only be created, and a credential
+    *   that is held already is [[RegistrationEntry.Refused]] with nothing written
     */
   def registerVerifiedUser(
       authId: AuthId,
       conversation: ConversationRecord,
       flow: RegistrationFlow,
       credential: Either[Email, Phone],
+      handed: Boolean,
   ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type]
 
   /** Overwrite the conversation step to AccessDenied and return the render result. */
@@ -258,6 +262,12 @@ object RegistrationEntry:
     * @param home the cell that takes it; `None` when no cell takes users
     */
   case class NotTaking(home: Option[RoutingKey.CellId]) extends RegistrationEntry
+
+  /** A registration handed in by another cell would not have created a user: the credential is held already. Nothing was written.
+    *
+    * @param reason for the error record, never a credential
+    */
+  case class Refused(reason: String) extends RegistrationEntry
 
 object ConversationService:
   /** What the event log names the SMS budget as when, in `shadow`, it would have refused a code that went out. */
@@ -1659,13 +1669,18 @@ object ConversationService:
         conversation: ConversationRecord,
         flow: RegistrationFlow,
         credential: Either[Email, Phone],
+        handed: Boolean,
     ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type] =
       for
         client <- configService.get(conversation.clientId)
-        result <- userService.register(credential, client.tenantId, flow.roleIds).foldZIO(
+        result <- (if handed then userService.registerHanded(credential, client.tenantId, flow.roleIds)
+                   else userService.register(credential, client.tenantId, flow.roleIds)).foldZIO(
           {
+            case UserService.HandedRegistrationRefused(reason) => ZIO.succeed(RegistrationEntry.Refused(reason))
             case UserDirectory.CellNotTaking(home) => ZIO.succeed(RegistrationEntry.NotTaking(Some(home)))
             case UserDirectory.NoCellTakesUsers => ZIO.succeed(RegistrationEntry.NotTaking(None))
+            // Central did not answer the claim in time: nothing was written, and the registration is refused as for a directory that is not there.
+            case UserDirectory.Timeout => Observability.setError("directory_timeout").as(ConversationResult.ServiceUnavailable)
             // The credential is held by a user whose move has begun: nothing was written for it.
             case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
             case failure: Throwable => ZIO.fail(failure)

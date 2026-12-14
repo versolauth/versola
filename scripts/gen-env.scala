@@ -1139,9 +1139,84 @@ def genJwtSigningKey(rng: SecureRandom, today: String): EcKey = genEcKey(rng, s"
 /** The JWKS central is bootstrapped with: only the public half of the key auth holds. */
 def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
 
+/** What a further cell of a deployment takes from the first cell's secrets, and what it makes for itself (versolauth/versola#547).
+  *
+  * Central compares what each cell says it holds (`CellFingerprints.Names` in `auth`) and refuses to move a user between cells that differ
+  * (`cell_settings_differ`): a user moved to a cell that hashes passwords, MACs refresh tokens or signs session cookies under another secret
+  * cannot sign in there. gen-env makes every secret fresh at random in every run, whatever the target, so a further cell has to be given the
+  * first cell's values: `--shared-secrets-from=<the first cell's auth.generated-secrets.env>`. The file is the one `writeGeneratedSecrets`
+  * wrote for `auth` (`KEY=value` lines), so only the targets that write it (docker-local, vps, k8s) can use the flag.
+  *
+  * The service key pair, the cell id, the database password and every secret of a cell that only that cell uses are the cell's own, always
+  * generated here. The issuer (`--auth-url`) and `mutual-tls.external-url` (`--mtls-domain`) are fingerprinted too but are not secrets: they
+  * are flags, and are the same value in every run.
+  */
+object CellSecrets:
+  /** The secrets in `CellFingerprints.Names`, by the environment name they travel under. `password-hashing`, `issuer` and
+    * `mutual-tls-external-url` of that list are not secrets (see above). */
+  val Fingerprinted: List[String] = List(
+    "PASSWORDS_SECRET",
+    "REFRESH_TOKENS_SECRET",
+    "SESSIONS_SECRET",
+    "SESSION_COOKIE_SECRET",
+    "USER_AGENT_COOKIE_SECRET",
+    "ANTIFRAUD_SUBJECT_SECRET",
+  )
+
+  /** Equal across cells for a reason of their own, which central does not compare: `JWT_PRIVATE_KEY` is the key every cell signs its tokens with,
+    * and a cell finds it among the keys central publishes (`JwksService.resolveSigningKey`), so a key of its own is no key that central
+    * lists; `CLIENT_SECRETS_SECRET` is listed by the schema for `auth` and `central` together. */
+  val AlsoShared: List[String] = List("JWT_PRIVATE_KEY", "CLIENT_SECRETS_SECRET")
+
+  val Names: List[String] = Fingerprinted ++ AlsoShared
+
+  /** The `KEY=value` lines of an env file; a line without `=` or starting with `#` is skipped. The value is everything after the first `=`
+    * (a base64 key ends with `=`). */
+  def parse(content: String): Map[String, String] =
+    content.linesIterator.map(_.trim).filter(line => line.nonEmpty && !line.startsWith("#") && line.contains('=')).map { line =>
+      val at = line.indexOf('=')
+      line.substring(0, at) -> line.substring(at + 1)
+    }.toMap
+
+  /** The shared values in `content`. Fails naming the keys that are missing or empty, never a value. */
+  def sharedFrom(content: String, source: String): Map[String, String] =
+    val found = parse(content)
+    val missing = Names.filter(name => found.get(name).forall(_.isEmpty))
+    if missing.nonEmpty then
+      throw RuntimeException(
+        s"--shared-secrets-from $source does not hold ${missing.mkString(", ")}: it must be the auth.generated-secrets.env of the first cell",
+      )
+    Names.map(name => name -> found(name)).toMap
+
+  def read(file: String): Map[String, String] =
+    val content = scala.util.Try(java.nio.file.Files.readString(java.nio.file.Path.of(file))).fold(
+      e => throw RuntimeException(s"cannot read --shared-secrets-from $file: ${e.getMessage}"),
+      identity,
+    )
+    sharedFrom(content, file)
+
+  /** Whether the run must have the flag: a further cell for a target whose secrets are not one store's (vps and k8s). docker-local takes its
+    * values from the one OpenBao of the stand (an existing value wins over a generated one), so there a fresh value is replaced by the first
+    * cell's, and the flag is allowed but not required. A target that writes no secrets file cannot take it at all. */
+  def required(extraCell: Boolean, target: String): Boolean = extraCell && (target == "vps" || target == "k8s")
+
+  /** The refusal of a further cell for a target that needs the flag, or of the flag where it makes no sense. */
+  def problem(extraCell: Boolean, hasShared: Boolean, target: String): Option[String] =
+    if required(extraCell, target) && !hasShared then
+      Some(
+        s"a further cell (--central-public-jwk-file) of target $target needs --shared-secrets-from=<the first cell's auth.generated-secrets.env>: " +
+          s"every secret is generated fresh in each run, and central refuses to move a user between cells that differ (cell_settings_differ) in " +
+          s"${Fingerprinted.mkString(", ")}",
+      )
+    else if hasShared && !extraCell then Some("--shared-secrets-from is for a further cell: it goes with --central-public-jwk-file and --cell-id")
+    else None
+
 @main def genEnv(args: String*): Unit =
   cliArgs = parseCliArgs(args)
   val rng = SecureRandom()
+  // A further cell takes what central compares across cells from the first cell's secrets (CellSecrets); empty for any other run.
+  val sharedSecrets: Map[String, String] = cliArgs.get("shared-secrets-from").filter(_.nonEmpty).fold(Map.empty[String, String])(CellSecrets.read)
+  def sharedOr(name: String, generated: => String): String = sharedSecrets.getOrElse(name, generated)
 
   // ── Key pairs ─────────────────────────────────────────────────────────────────
   println("Generating EC (P-256) and RSA-2048 key pairs...")
@@ -1157,7 +1232,8 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // Only this key is published: an extra verify-only key whose private half nobody holds would
   // be confusing (develop.md, "Onboarding"). An operator who wants PS256 generates a key in
   // central and selects it for the tenant, which publishes it then.
-  val jwtKey = genJwtSigningKey(rng, today)
+  // A further cell signs with the first cell's key (CellSecrets.AlsoShared): only its private half is used by this run's auth.conf.
+  val jwtKey = sharedSecrets.get("JWT_PRIVATE_KEY").fold(genJwtSigningKey(rng, today))(shared => EcKey(shared, "", "", ""))
   // Edge key: central encrypts each edge's client secrets with the public half and
   // verifies the edge's sync tokens against it; the edge signs/decrypts with the private half.
   val generatedEdgeKey = genRsaKey(rng, s"edge-$today")
@@ -1171,22 +1247,26 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   val adminUserId = genUUIDv7(rng) // stable across restarts; seeded in both auth and central
 
   // ── Random secrets ────────────────────────────────────────────────────────────
-  val clientSecretsSecret = rand(rng, 16) // shared: auth + central (central: AES key of client secrets, signing keys, resource secrets at rest)
-  val directorySecret = rand(rng, 32)     // central only: the key of the identifier MACs in its directory of users is derived from it
+  val clientSecretsSecret = sharedOr(
+    "CLIENT_SECRETS_SECRET",
+    rand(rng, 16),
+  )                                   // shared: auth + central (central: AES key of client secrets, signing keys, resource secrets at rest)
+  val directorySecret = rand(rng, 32) // central only: the key of the identifier MACs in its directory of users is derived from it
   val accessTokensSecret = rand(rng, 32)
-  val refreshTokensSecret = rand(rng, 32)
+  val refreshTokensSecret = sharedOr("REFRESH_TOKENS_SECRET", rand(rng, 32))
   val authCodesSecret = rand(rng, 32)
-  val sessionsSecret = rand(rng, 32)
-  val passwordsSecret = rand(rng, 16)
+  val sessionsSecret = sharedOr("SESSIONS_SECRET", rand(rng, 32))
+  val passwordsSecret = sharedOr("PASSWORDS_SECRET", rand(rng, 16))
   val conversationCookieSecret = rand(rng, 32) // auth only: signs the __Host-SSO_CONVERSATION cookie
-  val sessionCookieSecret = rand(rng, 32)
-  val userAgentCookieSecret = rand(rng, 32) // auth only: signs the __Host-SSO_USER_AGENT_ID cookie
+  val sessionCookieSecret = sharedOr("SESSION_COOKIE_SECRET", rand(rng, 32))
+  val userAgentCookieSecret = sharedOr("USER_AGENT_COOKIE_SECRET", rand(rng, 32)) // auth only: signs the __Host-SSO_USER_AGENT_ID cookie
   val edgeTokenEncKey = rand(rng, 32)
   val edgeSessionsSecret = rand(rng, 32)
-  val edgeInternalSecret = rand(rng, 32)     // authorizes edge's non-prod /service/configuration/sync
-  val parRequestsSecret = rand(rng, 32)      // auth only: keys the stored request_uri references
-  val dpopNoncesSecret = rand(rng, 32)       // auth only: authenticates DPoP-Nonce values
-  val antifraudSubjectSecret = rand(rng, 32) // auth only: keys the hash of a destination in the antifraud event log
+  val edgeInternalSecret = rand(rng, 32) // authorizes edge's non-prod /service/configuration/sync
+  val parRequestsSecret = rand(rng, 32)  // auth only: keys the stored request_uri references
+  val dpopNoncesSecret = rand(rng, 32)   // auth only: authenticates DPoP-Nonce values
+  val antifraudSubjectSecret =
+    sharedOr("ANTIFRAUD_SUBJECT_SECRET", rand(rng, 32)) // auth only: keys the hash of a destination in the antifraud event log
   // Edge's own nonce space, kept apart from auth's: RFC 9449 §9 has the resource server
   // issue nonces under its own key, so a nonce minted by auth is not valid at edge.
   val edgeDpopNonceSalt = rand(rng, 32)
@@ -1352,6 +1432,12 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // is the one `central.service-public-key.jwk` of the run that made that central. Given that file, this run writes the auth side
   // (and the edge's) only, the way a remote edge's run does: a central.conf made here would carry a service key nobody trusts.
   val extraCell = cliArgs.get("central-public-jwk-file").exists(_.nonEmpty)
+  CellSecrets.problem(extraCell, sharedSecrets.nonEmpty, target).foreach(message => throw RuntimeException(message))
+  if extraCell && sharedSecrets.isEmpty then
+    println(
+      s"  WARNING: a further cell with target $target and no --shared-secrets-from: its secrets are fresh, so central will refuse to move users between " +
+        s"it and the first cell (cell_settings_differ) unless ${CellSecrets.Fingerprinted.mkString(", ")} are made equal by hand",
+    )
   // The cell this auth is (see cellIdLine below). Named in its key's kid: central refuses two cells with the same kid, and two
   // runs on one day would otherwise both say `auth-<date>`.
   val cellId: Option[String] = cliArgs.get("cell-id").filter(_.nonEmpty).orElse(if isLocal then Some("local-1") else None)
@@ -2099,6 +2185,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |# How often a cell reads the cells and its own handoff key from central: a replaced key reaches every
        |# instance of every cell within this. Between 5 seconds and 5 minutes.
        |# cells-refresh-interval = "15 seconds"
+       |
+       |# How long a cell waits for central to answer a directory call (which cell holds an address, a claim of a registration, ...) before the step is refused as unavailable. Between 500 milliseconds and 30 seconds.
+       |# directory-timeout = "3 seconds"
        |
        |# otel-exporter = "http://localhost:4317"
        |

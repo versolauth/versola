@@ -30,6 +30,12 @@ object EdgeAdmission:
     case (_, IssuerFront.Authorize) => Tier.Start
     case (_, IssuerFront.Logout) => Tier.Continuation
     case (_, p) if p.startsWith(IssuerFront.Challenge) => Tier.Continuation
+    // The endpoints a client calls on the issuer's address (IssuerEndpoints): a pushed request starts a login; a code or a refresh token
+    // exchanged and a revocation continue one; what a resource server asks about a token it holds, and discovery, rank with the proxied calls.
+    case (_, IssuerEndpoints.ParPath) => Tier.Start
+    case (_, IssuerEndpoints.TokenPath | IssuerEndpoints.RevokePath) => Tier.Continuation
+    case (_, IssuerEndpoints.IntrospectPath | IssuerEndpoints.UserInfoPath) => Tier.Critical
+    case (_, p) if p.startsWith(IssuerEndpoints.WellKnown) => Tier.Critical
     case (_, "/permissions/me") => Tier.Critical
     case (_, p) if p.startsWith("/resources/") => Tier.Critical
     case _ => Tier.Critical
@@ -39,4 +45,10 @@ object EdgeAdmission:
     pattern.startsWith("/service/") || pattern.startsWith("/logout/") || pattern.startsWith("/login/") ||
       pattern.startsWith("/native/") || pattern == "/complete" || pattern == "/permissions/me" ||
       pattern.startsWith("/resources/") || pattern == IssuerFront.Authorize || pattern == IssuerFront.Logout ||
-      pattern.startsWith(IssuerFront.Challenge)
+      pattern.startsWith(IssuerFront.Challenge) || Set(
+        IssuerEndpoints.TokenPath,
+        IssuerEndpoints.ParPath,
+        IssuerEndpoints.IntrospectPath,
+        IssuerEndpoints.RevokePath,
+        IssuerEndpoints.UserInfoPath,
+      ).contains(pattern) || pattern.startsWith(IssuerEndpoints.WellKnown)

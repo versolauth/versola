@@ -1,12 +1,15 @@
 package versola.user
 
+import versola.oauth.AuthMetrics
 import versola.oauth.client.CentralSyncTokenService
 import versola.oauth.session.model.SupersededSession
 import versola.user.model.{Login, UserId}
 import versola.util.{CoreConfig, Email, Phone, RoutingKey}
 import zio.http.{Body, Header, MediaType, Request, Response, Status}
 import zio.json.*
-import zio.{Task, URLayer, ZIO, ZLayer}
+import zio.{Task, ZIO, ZLayer}
+
+import scala.util.control.NoStackTrace
 
 /** The directory of the partition (versolauth/versola#1041): which user an identifier belongs to and which cell holds
   * that user. Each cell has its own database, so the uniqueness of a phone or an email across cells is decided there
@@ -50,8 +53,39 @@ object UserDirectory:
   /** The same refusal when no cell takes users (`409 no_cell_takes_users`). */
   case object NoCellTakesUsers extends RuntimeException("no cell takes users")
 
-  /** @param cell the cell that holds the user; `None` on an installation with no cell. */
-  final case class Claim(userId: UserId, cell: Option[RoutingKey.CellId])
+  /** A call to central's directory did not answer within `directory-timeout`: as a directory that cannot be reached, which the step is refused
+    * for, with the closed error code `directory_timeout`. */
+  case object Timeout extends RuntimeException("central did not answer the directory in time") with NoStackTrace
+
+  /** Central answered with a status that is no answer to what was asked (not a success, and not one of the refusals that are): the directory is
+    * not usable now. */
+  private[user] final case class UnexpectedStatus(description: String) extends RuntimeException(description)
+
+  /** Central answered what this build cannot read. */
+  private[user] final case class InvalidAnswer(description: String, cause: Option[Throwable])
+    extends RuntimeException(description, cause.orNull)
+
+  /** Why a call to the directory is unavailable: the label of `auth_directory_unavailable_total`, a closed set. */
+  enum Unavailable(val reason: String):
+    case TimedOut extends Unavailable("timeout")
+    case Unreachable extends Unavailable("unreachable")
+    case Refused extends Unavailable("refused")
+    case InvalidAnswered extends Unavailable("invalid_answer")
+
+  object Unavailable:
+    /** What a failure of a call to the directory is, or none when it is an answer (a cell that takes the address, or none that does) and not
+      * an unavailable directory. */
+    def of(failure: Throwable): Option[Unavailable] =
+      failure match
+        case Timeout => Some(TimedOut)
+        case _: CellNotTaking | NoCellTakesUsers => None
+        case _: UnexpectedStatus => Some(Refused)
+        case _: InvalidAnswer => Some(InvalidAnswered)
+        case _ => Some(Unreachable)
+
+  /** @param cell the cell that holds the user; `None` on an installation with no cell.
+    * @param created `true` when this claim took the credential for a new user, `false` when it was held already, by anyone. */
+  final case class Claim(userId: UserId, cell: Option[RoutingKey.CellId], created: Boolean)
 
   /** What central is asked: the credential, and the cell that asks. */
   private[user] case class ClaimRequest(email: Option[Email], phone: Option[Phone], cell: Option[String]) derives JsonCodec
@@ -59,7 +93,7 @@ object UserDirectory:
   /** The body of the `409` that refuses a claim. */
   private[user] case class ClaimRefusal(error: String, cell: Option[String]) derives JsonCodec
 
-  private[user] case class ClaimResponse(userId: UserId, cell: Option[String]) derives JsonCodec
+  private[user] case class ClaimResponse(userId: UserId, cell: Option[String], created: Boolean) derives JsonCodec
 
   private[user] case class HomeRequest(
       login: Option[Login],
@@ -70,8 +104,13 @@ object UserDirectory:
 
   private[user] case class HomeResponse(cell: String) derives JsonCodec
 
-  val live: URLayer[CoreConfig & CentralSyncTokenService, UserDirectory] =
-    ZLayer.fromFunction(Impl(_, _))
+  val live: ZLayer[CoreConfig & CentralSyncTokenService, Throwable, UserDirectory] =
+    ZLayer.fromZIO:
+      for
+        config <- ZIO.service[CoreConfig]
+        tokens <- ZIO.service[CentralSyncTokenService]
+        _ <- ZIO.foreachDiscard(config.directoryTimeoutProblem)(reason => ZIO.fail(IllegalArgumentException(reason)))
+      yield Impl(config, tokens)
 
   class Impl(
       config: CoreConfig,
@@ -83,16 +122,25 @@ object UserDirectory:
 
     private val SupersededUrl = config.central.url / "users" / "sessions" / "superseded"
 
+    /** The call, with the deadline every call to the directory has: a call that does not answer in time is [[Timeout]], and what it held is
+      * released. Time is the ZIO clock's. */
+    private def within[A](call: Task[A]): Task[A] =
+      call.timeoutFail(Timeout)(config.directoryTimeoutOrDefault).tapError: failure =>
+        // Here, where every call to the directory ends, and not in what the step does with the failure: the count is of the directory not
+        // answering, whichever step asked.
+        ZIO.foreachDiscard(Unavailable.of(failure))(why => AuthMetrics.directoryUnavailable(why.reason))
+
     override def sessionSuperseded(session: SupersededSession): Task[Unit] =
-      ZIO.scoped:
-        centralSyncTokenService.syncRequest(
-          Request
-            .post(SupersededUrl, Body.fromString(session.toJson))
-            .addHeader(Header.ContentType(MediaType.application.json)),
-        ).flatMap: response =>
-          ZIO.fail(new Exception(s"Ending a superseded session failed with ${response.status}"))
-            .unless(response.status.isSuccess || response.status == Status.NotFound)
-            .unit
+      within:
+        ZIO.scoped:
+          centralSyncTokenService.syncRequest(
+            Request
+              .post(SupersededUrl, Body.fromString(session.toJson))
+              .addHeader(Header.ContentType(MediaType.application.json)),
+          ).flatMap: response =>
+            ZIO.fail(UnexpectedStatus(s"Ending a superseded session failed with ${response.status}"))
+              .unless(response.status.isSuccess || response.status == Status.NotFound)
+              .unit
 
     override def homeOfLogin(login: Login): Task[Option[RoutingKey.CellId]] =
       home(HomeRequest(login = Some(login), userId = None, email = None, phone = None))
@@ -104,44 +152,50 @@ object UserDirectory:
       home(HomeRequest(login = None, userId = None, email = credential.left.toOption, phone = credential.toOption))
 
     private def home(request: HomeRequest): Task[Option[RoutingKey.CellId]] =
-      ZIO.scoped:
-        for
-          response <- centralSyncTokenService.syncRequest(
-            Request
-              .post(HomeUrl, Body.fromString(request.toJson))
-              .addHeader(Header.ContentType(MediaType.application.json)),
-          )
-          found <-
-            if response.status == Status.NotFound then ZIO.none
-            else if !response.status.isSuccess then ZIO.fail(new Exception(s"Asking for a home cell failed with ${response.status}"))
-            else
-              response.body.asJsonFromCodec[HomeResponse].flatMap: answered =>
-                ZIO.fromEither(RoutingKey.CellId.parse(answered.cell))
-                  .mapBoth(reason => new Exception(s"central answered an invalid cell: $reason"), Some(_))
-        yield found
+      within:
+        ZIO.scoped:
+          for
+            response <- centralSyncTokenService.syncRequest(
+              Request
+                .post(HomeUrl, Body.fromString(request.toJson))
+                .addHeader(Header.ContentType(MediaType.application.json)),
+            )
+            found <-
+              if response.status == Status.NotFound then ZIO.none
+              else if !response.status.isSuccess then ZIO.fail(UnexpectedStatus(s"Asking for a home cell failed with ${response.status}"))
+              else
+                answer[HomeResponse](response).flatMap: answered =>
+                  ZIO.fromEither(RoutingKey.CellId.parse(answered.cell))
+                    .mapBoth(reason => InvalidAnswer(s"central answered an invalid cell: $reason", None), Some(_))
+          yield found
 
     /** A cell id central answers and this build cannot read is a failure, not "no cell": the user would be created
       * here although it is held elsewhere. */
     private def read(claim: ClaimResponse): Task[Claim] =
       ZIO.foreach(claim.cell)(id =>
-        ZIO.fromEither(RoutingKey.CellId.parse(id)).mapError(reason => new Exception(s"central answered an invalid cell: $reason")),
+        ZIO.fromEither(RoutingKey.CellId.parse(id)).mapError(reason => InvalidAnswer(s"central answered an invalid cell: $reason", None)),
       )
-        .map(Claim(claim.userId, _))
+        .map(cell => Claim(userId = claim.userId, cell = cell, created = claim.created))
 
     override def claim(credential: Either[Email, Phone]): Task[Claim] =
       val request = ClaimRequest(email = credential.left.toOption, phone = credential.toOption, cell = config.cellId.map(identity[String]))
-      ZIO.scoped:
-        for
-          response <- centralSyncTokenService.syncRequest(
-            Request
-              .post(RegistrationsUrl, Body.fromString(request.toJson))
-              .addHeader(Header.ContentType(MediaType.application.json)),
-          )
-          _ <- refused(response).when(response.status == Status.Conflict)
-          _ <- ZIO.unless(response.status.isSuccess):
-            ZIO.fail(new Exception(s"Claiming registration failed with ${response.status}"))
-          claim <- response.body.asJsonFromCodec[ClaimResponse].flatMap(read)
-        yield claim
+      within:
+        ZIO.scoped:
+          for
+            response <- centralSyncTokenService.syncRequest(
+              Request
+                .post(RegistrationsUrl, Body.fromString(request.toJson))
+                .addHeader(Header.ContentType(MediaType.application.json)),
+            )
+            _ <- refused(response).when(response.status == Status.Conflict)
+            _ <- ZIO.unless(response.status.isSuccess):
+              ZIO.fail(UnexpectedStatus(s"Claiming registration failed with ${response.status}"))
+            claim <- answer[ClaimResponse](response).flatMap(read)
+          yield claim
+
+    /** The body of an answer, or an [[InvalidAnswer]]. */
+    private def answer[A: JsonCodec](response: Response): Task[A] =
+      response.body.asJsonFromCodec[A].mapError(failure => InvalidAnswer("central answered what this build cannot read", Some(failure)))
 
     /** What a `409` says: the cell that takes the address, or that none does. Any other `409` (the identifiers belong to more than
       * one user) is a failure like any other. */
@@ -149,7 +203,7 @@ object UserDirectory:
       response.body.asJsonFromCodec[ClaimRefusal].option.flatMap:
         case Some(ClaimRefusal("cell_not_taking", Some(cell))) =>
           ZIO.fromEither(RoutingKey.CellId.parse(cell))
-            .mapBoth(reason => new Exception(s"central answered an invalid cell: $reason"), CellNotTaking(_))
+            .mapBoth(reason => InvalidAnswer(s"central answered an invalid cell: $reason", None), CellNotTaking(_))
             .flatMap(ZIO.fail(_))
         case Some(ClaimRefusal("no_cell_takes_users", _)) => ZIO.fail(NoCellTakesUsers)
         case _ => ZIO.unit

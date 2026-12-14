@@ -21,9 +21,11 @@ import versola.central.users.{
 }
 import versola.util.SecureRandom
 import versola.util.postgres.BasicCodecs
+import zio.json.EncoderOps
 import zio.{Duration, IO, Schedule, Task, ZLayer}
 
 import java.sql.SQLException
+import java.time.Instant
 import java.util.UUID
 
 class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) extends UserRepository, BasicCodecs:
@@ -63,9 +65,15 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
   override def placeUnplaced(cell: CellId, limit: Int): Task[Int] =
     xa.connectMeasured("place-unplaced-users"):
       // the partial index `user_directory_unplaced_idx` holds exactly these rows; a row another transaction has locked (a change of that user is
-      // being made) is left for the next call
+      // being made) is left for the next call.
+      // The cell has to be registered at the moment of the write, decided by this statement and not by what the caller read before it: the cell's row is
+      // locked `FOR SHARE` for the statement, so a deletion of the cell (`retireCell` locks the row `FOR UPDATE`, then reads whether the directory places
+      // anybody in the cell) either waits for this write to commit and then finds the users it placed and refuses, or has committed first and the row is
+      // not there. No users are left on a cell that was deleted between a read of the cells and this write. Not a foreign key: `cell_id` names the cell
+      // an `auth` calls itself, which may run before the operator registers it, and a lost cell is deleted while its users stay in the directory.
       sql"""UPDATE user_directory SET cell_id = $cell
-            WHERE user_id IN (SELECT user_id FROM user_directory WHERE cell_id IS NULL ORDER BY user_id LIMIT $limit FOR UPDATE SKIP LOCKED)""".update.run()
+            WHERE user_id IN (SELECT user_id FROM user_directory WHERE cell_id IS NULL ORDER BY user_id LIMIT $limit FOR UPDATE SKIP LOCKED)
+              AND EXISTS (SELECT 1 FROM cells WHERE id = $cell FOR SHARE)""".update.run()
 
   override def place(id: UserId, cell: CellId): Task[Boolean] =
     xa.connectMeasured("place-user"):
@@ -94,9 +102,28 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
     sql"INSERT INTO identifier_directory (kind, mac, user_id) VALUES (${identifier.kind.code}, ${identifier.mac}, $id)".update.run()
     ()
 
+  /** A user's events are delivered in the order they were queued, so an event is not due before the ones queued ahead of it: it is due at the latest
+    * of now and the time those are due at. Only the first event of a user is ever claimed ([[claimDueEvents]] says so itself, and that is what makes this
+    * safe), and a later one that is "due" would be read and rejected by every poll for as long as the first waits: with the first of many users
+    * backing off (`auth` down), that is every poll reading every user's later events. The times of the later events follow the first
+    * ([[parkSuccessors]], [[promoteSuccessor]]). */
   private def enqueueEventSql(userId: UserId, id: UUID, event: OutboxEvent)(using DbCon): Unit =
     sql"""INSERT INTO user_outbox (id, user_id, event_type, payload, attempts, next_attempt_at)
-          VALUES ($id, $userId, ${event.eventType}, $event::jsonb, 0, NOW())""".update.run()
+          VALUES ($id, $userId, ${event.eventType}, $event::jsonb, 0,
+                  GREATEST(NOW(), COALESCE((SELECT MAX(next_attempt_at) FROM user_outbox WHERE user_id = $userId), NOW())))""".update.run()
+    ()
+
+  /** The events queued after `id` are not due before the event is (it was rescheduled or deferred to `seconds` from now). */
+  private def parkSuccessors(id: UUID, seconds: Long)(using DbCon): Unit =
+    sql"""UPDATE user_outbox SET next_attempt_at = GREATEST(next_attempt_at, NOW() + ($seconds || ' seconds')::interval)
+          WHERE user_id = (SELECT user_id FROM user_outbox WHERE id = $id) AND id > $id""".update.run()
+    ()
+
+  /** The event after the one that was removed is the first of its user now, and is due. Not a matter of correctness (the first event of a user is the one
+    * with no event ahead of it, whatever the times say): if a writer queued it meanwhile with the time of the removed one, it waits at most until that time. */
+  private def promoteSuccessor(userId: UserId)(using DbCon): Unit =
+    sql"""UPDATE user_outbox SET next_attempt_at = LEAST(next_attempt_at, NOW())
+          WHERE id = (SELECT id FROM user_outbox WHERE user_id = $userId ORDER BY id LIMIT 1)""".update.run()
     ()
 
   override def create(
@@ -105,22 +132,32 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       event: OutboxEvent,
       eventId: UUID,
   ): IO[UserConflict | Throwable, Unit] =
-    xa.transactMeasured("create-user"):
-      insertUserSql(user, Some(eventId))
-      identifiers.foreach(insertIdentifierSql(user.id, _))
-      enqueueEventSql(user.id, eventId, event)
+    retryingDeadlock:
+      xa.transactMeasured("create-user"):
+        insertUserSql(user, Some(eventId))
+        // in the order every writer of identifiers takes them in: two creations with identifiers in common would wait for each other otherwise
+        identifiers.sorted(using DirectoryIdentifier.storageOrder).foreach(insertIdentifierSql(user.id, _))
+        enqueueEventSql(user.id, eventId, event)
     .mapError:
       case e if PostgresUserRepository.isUniqueViolation(e) => UserConflict
       case e => e
 
   override def claim(identifiers: List[DirectoryIdentifier], candidate: UserDirectoryRecord): IO[UserIndexConflict | Throwable, UserDirectoryRecord] =
-    attemptClaim(identifiers, candidate)
+    attemptClaim(identifiers.sorted(using DirectoryIdentifier.storageOrder), candidate)
       // Two claims of an identifier nobody held: one inserts it, the other fails on the primary key and, asked
-      // again, reads the row that won.
-      .retry(Schedule.recurWhile[Throwable](PostgresUserRepository.isUniqueViolation) && Schedule.recurs(3))
+      // again, reads the row that won. The identifiers are locked and inserted in one order, whatever order the caller named them in, so that two claims
+      // of the same identifiers do not wait for each other; a deadlock that happens all the same (a claim and a change of the identifiers of the
+      // user that holds them) is the other one's victim, and asked again.
+      .retry(Schedule.recurWhile[Throwable](error =>
+        PostgresUserRepository.isUniqueViolation(error) || PostgresUserRepository.isDeadlock(error),
+      ) && Schedule.recurs(3))
       .mapError:
         case PostgresUserRepository.IndexConflict => UserIndexConflict
         case e => e
+
+  /** A transaction chosen as the victim of a deadlock (`40P01`) did nothing and is asked again, a few times. */
+  private def retryingDeadlock[A](transaction: Task[A]): Task[A] =
+    transaction.retry(Schedule.recurWhile[Throwable](PostgresUserRepository.isDeadlock) && Schedule.recurs(3))
 
   private def attemptClaim(identifiers: List[DirectoryIdentifier], candidate: UserDirectoryRecord): Task[UserDirectoryRecord] =
     xa.transactMeasured("claim-user-identifiers"):
@@ -145,13 +182,15 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       event: OutboxEvent,
       eventId: UUID,
   ): IO[UserNotFound | UserConflict | Throwable, Unit] =
-    xa.transactMeasured("patch-user"):
-      // Lock the user row to prevent lost updates and serialize events; the event id is decided after it, so that it follows the previous event
-      val previous = lockLastEventId(id).getOrElse(throw PostgresUserRepository.NotFound)
-      val replaced = (remove ++ set.map(_.kind)).map(_.code).toList
-      if replaced.nonEmpty then sql"DELETE FROM identifier_directory WHERE user_id = $id AND kind = ANY($replaced)".update.run()
-      set.foreach(insertIdentifierSql(id, _))
-      enqueueOrdered(id = id, previous = previous, drawn = eventId, event = event)
+    retryingDeadlock:
+      xa.transactMeasured("patch-user"):
+        // Lock the user row to prevent lost updates and serialize events; the event id is decided after it, so that it follows the previous event
+        val previous = lockLastEventId(id).getOrElse(throw PostgresUserRepository.NotFound)
+        val replaced = (remove ++ set.map(_.kind)).map(_.code).toList
+        if replaced.nonEmpty then sql"DELETE FROM identifier_directory WHERE user_id = $id AND kind = ANY($replaced)".update.run()
+        // in the order every writer of identifiers takes them in, as for a claim
+        set.sorted(using DirectoryIdentifier.storageOrder).foreach(insertIdentifierSql(id, _))
+        enqueueOrdered(id = id, previous = previous, drawn = eventId, event = event)
     .mapError:
       case PostgresUserRepository.NotFound => UserNotFound
       case e if PostgresUserRepository.isUniqueViolation(e) => UserConflict
@@ -223,41 +262,62 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
         .run()
 
   override def deleteEvent(id: UUID): Task[Unit] =
-    xa.connectMeasured("delete-event"):
-      sql"DELETE FROM user_outbox WHERE id = $id".update.run()
+    xa.transactMeasured("delete-event"):
+      sql"DELETE FROM user_outbox WHERE id = $id RETURNING user_id".query[UserId].run().headOption.foreach(promoteSuccessor)
     .unit
 
   override def rescheduleEvent(id: UUID, delay: Duration): Task[Unit] =
     val seconds = delay.toSeconds
-    xa.connectMeasured("reschedule-event"):
+    xa.transactMeasured("reschedule-event"):
       sql"""UPDATE user_outbox SET
               attempts = attempts + 1,
               next_attempt_at = NOW() + ($seconds || ' seconds')::interval
             WHERE id = $id""".update.run()
+      parkSuccessors(id, seconds)
     .unit
 
   override def deferEvent(id: UUID, delay: Duration): Task[Unit] =
     val seconds = delay.toSeconds
-    xa.connectMeasured("defer-event"):
+    xa.transactMeasured("defer-event"):
       sql"""UPDATE user_outbox SET
               next_attempt_at = NOW() + ($seconds || ' seconds')::interval
             WHERE id = $id""".update.run()
+      parkSuccessors(id, seconds)
     .unit
+
+  private case class Queued(userId: UserId, eventType: String, payload: OutboxEvent, attempts: Int) derives DbCodec
 
   override def moveToDeadLetter(id: UUID, error: String): Task[Unit] =
     xa.transactMeasured("move-event-to-dead-letter"):
-      sql"""INSERT INTO user_outbox_dead (id, user_id, event_type, payload, attempts, failed_at, error)
-            SELECT id, user_id, event_type, payload, attempts, NOW(), $error
-            FROM user_outbox
-            WHERE id = $id""".update.run()
-      sql"DELETE FROM user_outbox WHERE id = $id".update.run()
+      sql"SELECT user_id, event_type, payload, attempts FROM user_outbox WHERE id = $id FOR UPDATE".query[Queued].run().headOption.foreach: queued =>
+        // what is kept of an event that names an identifier is a note that it was there: an email, a phone or a login is not kept once the delivery has failed
+        val kept = OutboxEvent.keptWhenDead(queued.payload).fold(OutboxEvent.redactedPayload)(_.toJson)
+        sql"""INSERT INTO user_outbox_dead (id, user_id, event_type, payload, attempts, failed_at, error)
+              VALUES ($id, ${queued.userId}, ${queued.eventType}, $kept::jsonb, ${queued.attempts}, NOW(), $error)""".update.run()
+        sql"DELETE FROM user_outbox WHERE id = $id".update.run()
+        promoteSuccessor(queued.userId)
     .unit
+
+  override def pruneDeadEvents(before: Instant, limit: Int): Task[Int] =
+    xa.connectMeasured("prune-dead-events"):
+      sql"""DELETE FROM user_outbox_dead WHERE ctid IN (
+              SELECT ctid FROM user_outbox_dead WHERE failed_at < $before LIMIT $limit)""".update.run()
+
+  override def countDeadEvents: Task[Long] =
+    xa.connectMeasured("count-dead-events"):
+      sql"SELECT COUNT(*) FROM user_outbox_dead".query[Long].run().head
 
 object PostgresUserRepository:
   val live: ZLayer[TransactorZIO & SecureRandom, Nothing, UserRepository] =
     ZLayer.fromFunction(PostgresUserRepository(_, _))
 
   private val UniqueViolationSqlState = "23505"
+
+  private val DeadlockSqlState = "40P01"
+
+  private def isDeadlock(t: Throwable): Boolean = t match
+    case sql: SQLException => sql.getSQLState == DeadlockSqlState
+    case _ => Option(t.getCause).exists(isDeadlock)
 
   private def isUniqueViolation(t: Throwable): Boolean = t match
     case sql: SQLException => sql.getSQLState == UniqueViolationSqlState

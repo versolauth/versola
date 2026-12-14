@@ -54,6 +54,16 @@ object AuthMetrics:
         case DepartureRefusal.Moved(_) => "moved",
     )).increment
 
+  private val directoryUnavailableTotal = Metric.counter("auth_directory_unavailable_total")
+
+  /** A call to central's directory (which cell holds an address, the claim of a registration, ...) was answered as unavailable, so that the step it
+    * belongs to was refused or failed. `reason` is a `UserDirectory.Unavailable.reason`, a closed set: `timeout` (no answer within `directory-timeout`),
+    * `unreachable` (the call did not get to central or did not come back), `refused` (central answered with a status that is not an answer), `invalid_answer`
+    * (central answered what this build cannot read). A rise of `timeout` or `unreachable` is central or the network between; of `refused`, central
+    * failing; of `invalid_answer`, a version that does not match. */
+  def directoryUnavailable(reason: String): UIO[Unit] =
+    directoryUnavailableTotal.tagged(label("reason", reason)).increment
+
   private val handoffRefusedTotal = Metric.counter("auth_handoff_refused_total")
 
   /** A seal another cell handed this one was refused. `reason` is a `CellHandoff.Refused.code`, a closed set: a rise of `forged` is a seal that was

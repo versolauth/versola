@@ -54,17 +54,17 @@ trait UserMoveRepository:
     * rows, until [[arrivalRecorded]]. */
   def arrivalOwed(userId: UserId, moveId: UUID): Task[Option[UserMoveRepository.OwedArrival]]
 
-  /** The event [[arrivalOwed]] answered is recorded: nothing is owed any more. */
+  /** The event [[arrivalOwed]] answered is stored in the audit log: nothing is owed any more. */
   def arrivalRecorded(userId: UserId, moveId: UUID): Task[Unit]
 
   /** The audit event `user.moved_out` the completion of this departure owes, set in the transaction of the completion, until [[movedOutRecorded]]. */
   def movedOutOwed(userId: UserId, moveId: UUID): Task[Option[UserMoveRepository.MovedOut]]
 
-  /** The event [[movedOutOwed]] answered is recorded: nothing is owed any more. */
+  /** The event [[movedOutOwed]] answered is stored in the audit log: nothing is owed any more. */
   def movedOutRecorded(userId: UserId, moveId: UUID): Task[Unit]
 
   /** Removes the arrivals that are older than `olderThan` (a `pending` one only when its user is not here: it is a move in
-    * progress while it is); how many. A `kept` or `discarded` one has nothing left to guard past the life of an envelope (10 minutes,
+    * progress while it is; none that still owes its audit event, which is written from the row); how many. A `kept` or `discarded` one has nothing left to guard past the life of an envelope (10 minutes,
     * `CellEnvelope.Purpose.lifetimeOf`), which `olderThan` is far beyond, so it goes whether its user is here or not. */
   def removeStaleArrivals(olderThan: Instant): Task[Int]
 
@@ -84,8 +84,10 @@ trait UserMoveRepository:
 
 object UserMoveRepository:
   /** What the completion of a departure says of itself in the event `user.moved_out`: where the user went, whether what was written after
-    * the export did not travel, and how many rows of each kind (`MoveShape.LeftOut.code`) were left out. */
-  case class MovedOut(cell: String, changed: Boolean, leftOut: Map[String, Int])
+    * the export did not travel, and how many rows of each kind (`MoveShape.LeftOut.code`) were left out.
+    *
+    * @param at when the departure was completed: the time the event is stored under, which does not change while it is owed */
+  case class MovedOut(cell: String, changed: Boolean, leftOut: Map[String, Int], at: Instant)
 
   /** The event an arrival owes: its rows were written (`user.moved_in`) or removed (`user.arrival_discarded`). */
   enum ArrivalEvent(val value: String):
@@ -95,8 +97,10 @@ object UserMoveRepository:
   object ArrivalEvent:
     def parse(value: String): Option[ArrivalEvent] = values.find(_.value == value)
 
-  /** The event an arrival owes, and the cell it came from, which the event names. */
-  case class OwedArrival(event: ArrivalEvent, from: String)
+  /** The event an arrival owes, and the cell it came from, which the event names.
+    *
+    * @param at when the arrival last changed: the time the event is stored under */
+  case class OwedArrival(event: ArrivalEvent, from: String, at: Instant)
 
   enum Written:
     /** Nothing of the user was here: the rows are in, and the arrival is `pending`. */

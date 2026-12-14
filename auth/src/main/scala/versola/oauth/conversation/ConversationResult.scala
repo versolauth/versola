@@ -28,6 +28,11 @@ object ConversationResult:
 
   case object ServiceUnavailable extends Render
 
+  /** What the sign-in holds is more than can be handed to another cell (the seal does not fit a cookie): the conversation stays where it is,
+    * and the step says that this sign-in cannot continue from here and is to be started again from the application. Not a failure of
+    * the service, which "service unavailable" says and a retry would answer the same. */
+  case object HandoffTooLarge extends Render
+
   case class RenderStep(step: ConversationStep) extends Render
 
   /** The request needs a proof before a code is sent: nothing was sent, and the conversation stays where it was. Only a

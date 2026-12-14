@@ -196,6 +196,16 @@ The script first asks for the environment **Name** (default `local`):
   credentials. Files are written to `.local/env/<name>/` (`auth.conf`, `central.conf`,
   `edge.conf`).
 
+**A further cell** (`--cell-id=<id> --central-public-jwk-file=<central.service-public-key.jwk of the first run>`) writes `auth.conf`
+and `auth.generated-secrets.env` for one more `auth` of an installation that already runs, and no `central.conf`. Every secret is generated fresh in every run, on
+every target, and central refuses to move a user between cells whose `passwords-secret`, `refresh-tokens-secret`, `sessions-secret`,
+`session-cookie-secret`, `user-agent-cookie-secret`, `antifraud-subject-secret`, issuer or mutual-TLS external URL differ (`cell_settings_differ`). So a
+further cell for `vps` and `k8s` also takes `--shared-secrets-from=<auth.generated-secrets.env of the first cell>`, which copies those six secrets,
+`JWT_PRIVATE_KEY` (the key central publishes the tenant's tokens under) and `CLIENT_SECRETS_SECRET`; the service key pair, the cell id, the database
+password and the secrets only that cell uses are still generated for it. `docker-local` takes the flag but does not need it (its
+placeholders resolve against the stand's one OpenBao, where an existing value wins), and the run fails without it for `vps` and `k8s`. The issuer and the mutual-TLS external URL are
+the same by `--auth-url` and `--mtls-domain`. The table of what is shared and what is the cell's own is in `k8s/README.md`.
+
 ---
 
 ## Docker images
@@ -264,6 +274,21 @@ see `MutualTlsListenerSpec`. The `docker-local`/`vps`/`k8s` configs do carry the
 issue the certificate it names -- see [Certificate storage and rotation](#certificate-storage-and-rotation-440).
 
 The ports are configured via `PORT`, `DPORT`, `APORT`, and `MPORT` environment variables.
+
+### Request body limits
+
+A request body is bounded by the server before a route runs; a larger one is answered `413` and no route sees it. Every listener of every service
+is zio-http's `Server.Config.default`, which reads a body whole and refuses one over 100 KiB, except where a service says otherwise:
+
+| Service and listener | Largest body |
+| --- | --- |
+| `edge`, every listener (the pages of a sign-in and the issuer's endpoints, `/native/*`, the resource proxy, the mutual-TLS listener) | 100 KiB. `IssuerFront.BodyLimit` is the same figure; the server answers first, with a bare `413`, and edge's own check (the page "The request is too large", or `{"error":"request_too_large"}` on the issuer's endpoints, `issuer_body_too_large`) is reached only if the server were configured for larger bodies |
+| `central`, every listener | 100 KiB |
+| `auth`, every route but the two below | 100 KiB (`RequestBodyLimits.DefaultMax`, kept by a middleware because auth's server hands bodies over as a stream) |
+| `auth`, `POST /users/arrivals` (central moving a user in) | 3 MiB (`UserMoveController.MaxArrivalBody`) |
+| `auth`, `POST /cell/tombstones/import` (central retiring a cell) | 2 MiB (`TombstoneController.MaxImportBody`) |
+
+Whatever stands in front of a service (an ingress, a gateway, a mesh) needs a limit of its own at least as large; between cells, `k8s/README.md` ("The network between the releases") says which.
 
 ### Client certificates through EST (RFC 7030)
 

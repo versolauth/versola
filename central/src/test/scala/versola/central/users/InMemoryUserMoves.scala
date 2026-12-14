@@ -104,6 +104,14 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
   override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean] =
     change(userId, moveId, MovePhase.Arrived)(_.copy(digest = Some(digest), updatedAt = now))
 
+  override def unpark(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Flipped)(_.copy(updatedAt = now, notBefore = now))
+
+  override def redeliveredFlipped(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Flipped)(
+      _.copy(digest = Some(digest), liveAt = Some(liveAt), updatedAt = now, attempts = 0, error = None, notBefore = now),
+    )
+
   override def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
     if from == MovePhase.Leaving || from == MovePhase.Exported || from == MovePhase.Arrived then
       change(userId, moveId, from)(_.copy(phase = MovePhase.Abandoning, error = Some(error), updatedAt = now, notBefore = notBefore))
@@ -149,6 +157,13 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
         CellDepartures(users = counted.map((user, _, _) => user).distinct.size.toLong, lastLeftAt = latest, more = rows.size > cap),
       )
 
+  override def departureWindow(cell: CellId, since: Instant, cap: Int): Task[Option[DepartureWindow]] =
+    state.get.map: s =>
+      val newest =
+        s.former.filter((_, from, at) => from == cell && !at.isBefore(since)).sortBy((_, _, at) => at)(using Ordering[Instant].reverse).take(cap)
+      newest.headOption.map: (_, _, latest) =>
+        DepartureWindow(users = newest.map((user, _, _) => user).distinct.size.toLong, firstLeftAt = newest.last._3, lastLeftAt = latest)
+
   override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
     write: s =>
       val doomed = s.former.filter((_, _, at) => at.isBefore(before)).sortBy((_, _, at) => at).take(limit)
@@ -171,7 +186,37 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
     state.get.map(_.moves.values.exists(m => m.phase.unfinished && (m.fromCell == cell || m.toCell == cell)))
 
   override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
-    ZIO.dieMessage("the drain is not under test with this repository")
+    // one step of the state, as the database's advisory lock makes it one transaction: the count and the insert cannot be told apart from a single one
+    write: s =>
+      val active = s.moves.values.count(m => m.fromCell == from && m.reason == MoveReason.Drain && m.phase.unfinished)
+      def takable(user: UserId) =
+        s.moves.get(user).forall(m => m.phase == MovePhase.Done || (m.phase == MovePhase.Failed && !m.updatedAt.isAfter(retryBefore)))
+      val candidate =
+        if active >= cap then None
+        else s.directory.collect { case (user, Some(cell)) if cell == from && takable(user) => user }.toVector.sortBy(_.toString).headOption
+      candidate match
+        case None => (None, s)
+        case Some(user) =>
+          val move = UserMove(
+            userId = user,
+            fromCell = from,
+            toCell = to,
+            phase = MovePhase.Leaving,
+            startedAt = now,
+            updatedAt = now,
+            attempts = 0,
+            error = None,
+            reason = MoveReason.Drain,
+            notBefore = now,
+            departedAt = None,
+            moveId = moveId,
+            digest = None,
+            liveAt = None,
+          )
+          (Some(user), put(s, move))
+
+  override def blockedIn(cell: CellId, limit: Int): Task[MoveBlockers] =
+    ZIO.dieMessage("the blockers of a drain are not under test with this repository")
 
   override def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]] =
     ZIO.dieMessage("the rebalance is not under test with this repository")

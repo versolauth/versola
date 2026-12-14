@@ -114,8 +114,23 @@ trait SessionRepository:
     * says nothing new about the tokens issued under it. */
   def invalidate(id: MAC.Of[SessionId], revocation: RevocationTerms): IO[Throwable | DepartureRefusal, Option[SessionRecord]]
 
+  /** [[invalidate]] for a caller that has read the session's user in the same request (logout reads it to ask whether the user is leaving):
+    * the user is not read again, and nothing of any other user is written. */
+  def invalidateOwned(
+      id: MAC.Of[SessionId],
+      owner: UserId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Option[SessionRecord]]
+
   def invalidateByPublicId(
       publicId: PublicSessionId,
+      revocation: RevocationTerms,
+  ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]]
+
+  /** [[invalidateByPublicId]] for a caller that has read the session's user, as [[invalidateOwned]]. */
+  def invalidateByPublicIdOwned(
+      publicId: PublicSessionId,
+      owner: UserId,
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, Option[(MAC.Of[SessionId], SessionRecord)]]
 

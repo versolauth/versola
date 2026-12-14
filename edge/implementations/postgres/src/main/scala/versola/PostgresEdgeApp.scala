@@ -25,6 +25,7 @@ import versola.edge.{
   EdgeReplicas,
   EdgeService,
   InternalSurface,
+  IssuerEndpoints,
   IssuerFront,
   JwksService,
   OAuthClientService,
@@ -53,7 +54,6 @@ import zio.config.magnolia.{DeriveConfig, deriveConfig}
 import zio.config.typesafe.*
 import zio.http.*
 import zio.http.Client
-import zio.http.Server.RequestStreaming
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 object PostgresEdgeApp extends VersolaApp("edge"):
@@ -128,6 +128,7 @@ object PostgresEdgeApp extends VersolaApp("edge"):
         EdgeController.routes,
         NativeController.routes,
         IssuerFront.routes,
+        IssuerEndpoints.routes,
       ).reduce(_ ++ _),
       AddressLimit.Listener.Plain,
     )

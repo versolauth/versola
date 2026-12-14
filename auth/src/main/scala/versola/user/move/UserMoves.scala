@@ -12,8 +12,9 @@ import versola.user.move.UserMoveRepository.{Completed, Written}
 import versola.util.audit.{AuditDetails, AuditDraft, AuditEvents, AuditKind, AuditOutcome}
 import versola.util.http.Observability
 import versola.util.{CoreConfig, RoutingKey}
-import zio.{Clock, IO, Schedule, Scope, Task, UIO, ZIO, ZLayer, durationInt}
+import zio.{Clock, Duration, IO, Schedule, Scope, Task, UIO, ZIO, ZLayer, durationInt}
 
+import java.nio.charset.StandardCharsets
 import java.time.{Duration as JDuration, Instant}
 import java.util.UUID
 
@@ -108,8 +109,17 @@ object UserMoves:
   /** What an export answers: the sealed rows, the digest of the rows that were sealed, and the instant they were judged live at. */
   final case class Exported(envelope: String, digest: String, liveAt: Instant)
 
+  /** The id an audit event of a move is stored under: the same for the same user, move and kind, so that the event is in the log once
+    * however often it is written. Not random and not time-ordered, as the ids of the other events are, which nothing reads the order of. */
+  private[move] def eventId(kind: AuditKind, userId: UserId, moveId: UUID): UUID =
+    UUID.nameUUIDFromBytes(s"user-move:${kind.value}:$userId:$moveId".getBytes(StandardCharsets.UTF_8))
+
   /** How often the tombstones of expired refresh tokens and sessions and the stale arrivals are removed. */
   val CleanupEvery = 1.hour
+
+  /** The least time a `moved` departure is kept after the move, whatever the access token lifetimes are: it is what answers `moved` for the
+    * user's id, and the user's operators may read it. */
+  val MovedRetention: Duration = 24.hours
 
   /** How long an arrival is remembered after its user is gone: past an envelope's life the move id cannot be replayed with it. */
   val ArrivalMemory: JDuration = JDuration.ofHours(24)
@@ -133,17 +143,33 @@ object UserMoves:
         audit <- ZIO.service[AuditEvents]
         configuration <- ZIO.service[OAuthConfigurationService]
         // Rows past their expiry answer nothing, and are removed in the background. A failed run is tried again at the next.
-        _ <- (departures.removeExpiredTombstones *>
-          Clock.instant.flatMap(now => moves.removeStaleArrivals(now.minus(ArrivalMemory))))
+        _ <- cleanup(departures, moves, configuration)
           .catchAllCause(cause =>
             ZIO.logWarningCause(
-              "Could not remove the expired tombstones of moved refresh tokens and sessions or the stale arrivals; tried again later",
+              "Could not remove the expired tombstones, the moved departures or the stale arrivals of moves; tried again later",
               cause,
             ),
           )
           .repeat(Schedule.spaced(CleanupEvery))
           .forkScoped
       yield Impl(config, users, departures, moves, envelope, audit, configuration)
+
+  /** One pass of the cleanup: the tombstones that expired, the `moved` departures that nothing asks about any more, and the arrivals no envelope
+    * can be replayed for. A `moved` departure answers `moved` for the user's id (what an access token issued before the move carries) for
+    * as long as such a token can live, the widest access token lifetime the view of departures reads, and is kept for [[MovedRetention]]
+    * at the least. */
+  private[move] def cleanup(
+      departures: UserDepartureRepository,
+      moves: UserMoveRepository,
+      configuration: OAuthConfigurationService,
+  ): Task[Unit] =
+    for
+      window <- configuration.widestAccessTokenTtl
+      now <- Clock.instant
+      kept = if window.compareTo(MovedRetention) > 0 then window else MovedRetention
+      _ <- departures.removeExpiredTombstones(movedBefore = now.minus(kept))
+      _ <- moves.removeStaleArrivals(now.minus(ArrivalMemory))
+    yield ()
 
   def make(
       config: CoreConfig,
@@ -170,9 +196,11 @@ object UserMoves:
 
     private val central = Some((AuthActors.service, Some("central")))
 
-    private def audited(kind: AuditKind, userId: UserId, details: AuditDetails): IO[Throwable, Unit] =
-      audit.log(
-        AuditDraft(
+    /** Stores the event in the audit log before it answers, under an id derived from the move and the kind and the time the row owes it at,
+      * so that a repeat stores it once ([[AuditEvents.recordDurably]]); fails when it could not be stored. */
+    private def audited(kind: AuditKind, userId: UserId, moveId: UUID, at: Instant, details: AuditDetails): IO[Throwable, Unit] =
+      audit.recordDurably(
+        draft = AuditDraft(
           kind = kind,
           outcome = AuditOutcome.success,
           reason = None,
@@ -181,6 +209,8 @@ object UserMoves:
           target = Some(("user", userId.toString)),
           details = details,
         ),
+        id = UserMoves.eventId(kind = kind, userId = userId, moveId = moveId),
+        at = at,
       )
 
     override def begin(userId: UserId, to: String, moveId: UUID): IO[Throwable | MoveError, Unit] =
@@ -235,17 +265,21 @@ object UserMoves:
           case Completed.NotLeaving => refuse(MoveError.NotLeaving)
       yield ()
 
-    /** The event of a completion is recorded once: it is written with the completion (`movedOutOwed`) and cleared after it is recorded, so a
-      * completion repeated after a failure in between records it, and one that is repeated after it was recorded does not. A failure
-      * between the recording and the clearing records it twice, never none: the log's queue is memory, and this cannot be made exact. */
+    /** The event of a completion is stored once. It is owed from the completion (`movedOutOwed`, written with it) until it is stored in the
+      * audit log, and only then is the debt cleared: a failure to store it leaves it owed, and the next completion call (central repeats
+      * it) stores it. The write is made in the log's storage and not through its in-memory queue, which drops events when it is full and
+      * loses what it holds if the node stops, so that clearing the debt after it loses nothing. A failure between the write and the
+      * clearing stores it a second time under the same id and time, which the log keeps once. */
     private def recordMovedOut(userId: UserId, moveId: UUID): IO[Throwable, Unit] =
       moves.movedOutOwed(userId, moveId).flatMap:
         case None => ZIO.unit
         case Some(owed) =>
           audited(
-            AuthAuditKinds.UserMovedOut,
-            userId,
-            AuthAuditDetails.UserMovedOut(cell = owed.cell, changedAfterExport = owed.changed, leftOut = owed.leftOut),
+            kind = AuthAuditKinds.UserMovedOut,
+            userId = userId,
+            moveId = moveId,
+            at = owed.at,
+            details = AuthAuditDetails.UserMovedOut(cell = owed.cell, changedAfterExport = owed.changed, leftOut = owed.leftOut),
           ) *>
             moves.movedOutRecorded(userId, moveId) *>
             AuthMetrics.movedOutChanged.when(owed.changed) *>
@@ -256,10 +290,11 @@ object UserMoves:
       moves.arrivalOwed(userId, moveId).flatMap:
         case None => ZIO.unit
         case Some(owed) =>
-          val (kind, cell) = owed.event match
-            case UserMoveRepository.ArrivalEvent.MovedIn => (AuthAuditKinds.UserMovedIn, owed.from)
-            case UserMoveRepository.ArrivalEvent.Discarded => (AuthAuditKinds.UserArrivalDiscarded, owed.from)
-          audited(kind, userId, AuthAuditDetails.UserMoved(cell = cell)) *> moves.arrivalRecorded(userId, moveId)
+          val kind = owed.event match
+            case UserMoveRepository.ArrivalEvent.MovedIn => AuthAuditKinds.UserMovedIn
+            case UserMoveRepository.ArrivalEvent.Discarded => AuthAuditKinds.UserArrivalDiscarded
+          audited(kind = kind, userId = userId, moveId = moveId, at = owed.at, details = AuthAuditDetails.UserMoved(cell = owed.from)) *>
+            moves.arrivalRecorded(userId, moveId)
 
     override def cancel(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit] =
       for

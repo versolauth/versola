@@ -33,6 +33,17 @@ trait UserRepository:
       roleIds: Set[RoleId],
   ): IO[Throwable | DepartureRefusal, UserRecord]
 
+  /** The account of a credential nobody holds, and nothing else: `None` when the credential is held already, and then nothing is
+    * written for the user that holds it (no verified claim, no roles). It is for a registration whose proof of the credential was
+    * made elsewhere, which may create an account and may not act on one that exists. The account comes back as [[register]] gives it.
+    */
+  def registerNew(
+      userId: UserId,
+      credential: Either[Email, Phone],
+      tenantId: TenantId,
+      roleIds: Set[RoleId],
+  ): Task[Option[UserRecord]]
+
   def find(id: UserId): Task[Option[UserRecord]]
 
   def findByLogin(login: Login): Task[Option[UserRecord]]

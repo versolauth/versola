@@ -180,13 +180,13 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         body = Body.fromString(registeredRequestBody),
       ).addHeader(Header.ContentType(MediaType.application.json)),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = None)),
+      setup = service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = None, created = true)),
       authorization = internalAuthorization,
       verify = (response, service) =>
-        for body <- response.body.asJson[RegisteredUserResponse]
+        for body <- response.body.asJson[RegistrationClaimResponse]
         yield assertTrue(
           service.indexRegistered.calls == List(registeredRequest),
-          body == RegisteredUserResponse(userId = userId, cell = None),
+          body == RegistrationClaimResponse(userId = userId, cell = None, created = true),
         ),
     ),
     // versolauth/versola#1050: the cell of a new claim is the caller's, from the key of its token
@@ -194,7 +194,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a registration by the auth of a cell is claimed in that cell, whatever the body says of it: none",
       request = registration(registeredRequestBody),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = Some(CellId("kz-1")))),
+      setup =
+        service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-1")), created = true)),
       authorization = cellAuthorization,
       cells = List(kz1, kz2),
       verify = (_, service) =>
@@ -204,7 +205,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a registration by the auth of a cell that names the same cell is claimed in it",
       request = registration(s"""{"email":"$email","cell":"kz-1"}"""),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = Some(CellId("kz-1")))),
+      setup =
+        service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-1")), created = true)),
       authorization = cellAuthorization,
       cells = List(kz1, kz2),
       verify = (_, service) =>
@@ -222,7 +224,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a registration by the configured auth that names a cell that is not registered is claimed in that cell",
       request = registration(s"""{"email":"$email","cell":"kz-9"}"""),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = Some(CellId("kz-9")))),
+      setup =
+        service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-9")), created = true)),
       authorization = internalAuthorization,
       cells = List(kz1, kz2),
       verify = (_, service) =>
@@ -240,7 +243,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a registration by the configured auth that names no cell is claimed in none, with cells registered or not",
       request = registration(registeredRequestBody),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = None)),
+      setup = service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = None, created = true)),
       authorization = internalAuthorization,
       cells = List(kz1, kz2),
       verify = (_, service) => ZIO.succeed(assertTrue(service.indexRegistered.calls == List(registeredRequest))),
@@ -544,7 +547,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         body = Body.fromString(s"""{"email":"$email","login":"jdoe"}"""),
       ).addHeader(Header.ContentType(MediaType.application.json)),
       expectedStatus = Status.Ok,
-      setup = service => service.indexRegistered.succeedsWith(RegisteredUserResponse(userId = userId, cell = None)),
+      setup = service => service.indexRegistered.succeedsWith(RegistrationClaimResponse(userId = userId, cell = None, created = true)),
       authorization = internalAuthorization,
       verify = (_, service) =>
         ZIO.succeed(assertTrue(

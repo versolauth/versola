@@ -268,6 +268,25 @@ object SessionServiceSpec extends UnitSpecBase:
           env.repository.invalidateByPublicId.calls == List((publicId, termsOf(RevocationCause.AdminRevoked))),
         )
       },
+      test(
+        "with the user the caller read, the repository is asked to end the session of that user by the key it was given, and does not read the user again",
+      ) {
+        val env = Env()
+        for
+          _ <- env.security.mac.succeedsWith(mac)
+          _ <- env.repository.invalidateOwned.succeedsWith(Some(record))
+          _ <- env.repository.invalidateByPublicIdOwned.succeedsWith(Some((mac, record)))
+          byCookie <- env.service.invalidateOwned(Right(rawId), userId, RevocationCause.Logout)
+          byHint <- env.service.invalidateOwned(Left(publicId), userId, RevocationCause.Logout)
+        yield assertTrue(
+          byCookie.contains(SessionInfo(mac, record)),
+          byHint.contains(SessionInfo(mac, record)),
+          env.repository.invalidateOwned.calls == List((mac, userId, termsOf(RevocationCause.Logout))),
+          env.repository.invalidateByPublicIdOwned.calls == List((publicId, userId, termsOf(RevocationCause.Logout))),
+          env.repository.invalidate.calls.isEmpty,
+          env.repository.invalidateByPublicId.calls.isEmpty,
+        )
+      },
       test("ends every session of a user with the cause it was given") {
         val env = Env()
         for

@@ -16,7 +16,7 @@ import zio.{UIO, ZIO}
 object UserMoveController extends AuditedController:
   type Env = Tracing & UserMoveService & ResourceService
 
-  def endpoints = List(startMoveEndpoint, listMovesEndpoint)
+  def endpoints = List(startMoveEndpoint, listMovesEndpoint, resolveMoveEndpoint)
 
   /** Starts the move, which is done in the background: `202`. The refusals are the codes of [[MoveRefusal]]. */
   val startMoveEndpoint =
@@ -28,6 +28,23 @@ object UserMoveController extends AuditedController:
         _ <- Observability.setUserId(body.userId.toString)
         _ <- ZIO.serviceWithZIO[UserMoveService](_.start(body.userId, body.cell))
       yield Response.status(Status.Accepted))
+        .catchAll:
+          case refusal: MoveRefusal => refused(refusal)
+          case error: Throwable => ZIO.fail(error)
+    }
+
+  /** Gets a parked move out of the park (`{"userId", "moveId", "action": "redeliver" | "retry"}`): `204` when it was done (`retry`: the processor
+    * takes the move up at once; `redeliver`: the rows were delivered again and the move is finished). The refusals are the codes of [[MoveRefusal]]
+    * (`move_not_found`, `move_changed`, `move_not_parked`, `arrival_discarded`, `redelivery_failed`), as JSON with a closed `error`. */
+  val resolveMoveEndpoint =
+    (Method.POST / "users" / "moves" / "resolve").audited(Audit.user("user", Audit.action("resolve-move"))) -> handler { (request: Request) =>
+      (for
+        _ <- authorizeBasic(request)
+        body <- request.bodyAs[ResolveUserMoveRequest]
+        _ <- Audit.target(body.userId)
+        _ <- Observability.setUserId(body.userId.toString)
+        _ <- ZIO.serviceWithZIO[UserMoveService](_.resolve(body.userId, body.moveId, body.action))
+      yield Response.status(Status.NoContent))
         .catchAll:
           case refusal: MoveRefusal => refused(refusal)
           case error: Throwable => ZIO.fail(error)
@@ -47,14 +64,16 @@ object UserMoveController extends AuditedController:
 
   private def refused(refusal: MoveRefusal): UIO[Response] =
     val status = refusal match
-      case MoveRefusal.NoSuchUser => Status.NotFound
-      case MoveRefusal.InProgress | MoveRefusal.TargetRetiring | _: MoveRefusal.SettingsDiffer => Status.Conflict
+      case MoveRefusal.NoSuchUser | MoveRefusal.NoMove => Status.NotFound
+      case MoveRefusal.InProgress | MoveRefusal.TargetRetiring | MoveRefusal.MoveChanged | MoveRefusal.NotParked |
+          MoveRefusal.ArrivalDiscarded | _: MoveRefusal.SettingsDiffer => Status.Conflict
       case _: MoveRefusal.CellUnavailable => Status.ServiceUnavailable
+      case _: MoveRefusal.RedeliveryFailed => Status.BadGateway
       case _ => Status.BadRequest
-    val body = refusal match
-      // the settings are names of fingerprints, never values
-      case MoveRefusal.SettingsDiffer(settings) =>
-        Response.json(Json.Obj("error" -> Json.Str(refusal.code), "settings" -> Json.Arr(settings.map(Json.Str(_))*)).toJson)
-      case _: MoveRefusal.CellUnavailable => Response.json(Json.Obj("error" -> Json.Str(refusal.code)).toJson)
-      case _ => Response.text(refusal.message)
+    // every refusal is JSON with a closed `error` code, which the console has a text for; nothing else is put in it but names of settings and the code of a step
+    val fields = refusal match
+      case MoveRefusal.SettingsDiffer(settings) => List("settings" -> Json.Arr(settings.map(Json.Str(_))*))
+      case MoveRefusal.RedeliveryFailed(reason) => List("reason" -> Json.Str(reason))
+      case _ => Nil
+    val body = Response.json(Json.Obj(("error" -> Json.Str(refusal.code)) :: fields*).toJson)
     Observability.setError(refusal.code, Some(refusal.message)).as(body.status(status))

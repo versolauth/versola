@@ -162,6 +162,9 @@ test('edits the placement and keeps the addresses; edits the addresses and keeps
   await expect(placement.getByRole('alert')).toContainText('A whole number, 0 or more.');
   await placement.getByLabel('Weight *').fill('0');
   await placement.getByRole('button', { name: 'Save placement' }).click();
+  // kz-1 is the only open cell with a weight, and Draining moves every user out: both are confirmed
+  await page.getByRole('dialog', { name: 'Drain the cell?' }).getByRole('button', { name: 'Drain the cell' }).click();
+  await page.getByRole('dialog', { name: 'No cell would take sign-ins' }).getByRole('button', { name: 'Save anyway' }).click();
   expect((await findRequest(api.requests, 'PUT', '/configuration/cells')).body).toEqual({ ...cell('kz-1', 'almaty', 'draining', 0) });
   await expect(page.locator('versola-data-table').getByRole('row').filter({ hasText: 'kz-1' })).toContainText('Draining');
 
@@ -396,6 +399,50 @@ test('shows the users and the moves under way in the table, and how far a drain 
   await expect(progress).toContainText('12');
   await expect(progress).toContainText('the last expires');
   await expect(progress).not.toContainText('The drain is waiting');
+});
+
+test('shows the rate a drain moves users at and the time left at it, and nothing when the rate is unknown', async ({ page }) => {
+  const draining = (extra: Record<string, unknown>) => ({
+    ...busy, cells: busy.cells.map(item => item.id === 'kz-2' ? { ...item, users: 1200, ...extra } : item),
+  });
+  // 1200 users at 10 a minute: 2 hours
+  await loadAdminApp(page, { path: cellsPath, state: draining({ movedPerMinute: 10 }) });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const progress = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(progress.getByText('Rate', { exact: true })).toBeVisible();
+  await expect(progress).toContainText('about 10 users a minute');
+  await expect(progress.getByText('Time left', { exact: true })).toBeVisible();
+  await expect(progress).toContainText('about 2 h left at the current rate');
+  expect(await axe(page)).toEqual([]);
+
+  // central leaves the rate out when nobody left the cell lately: no estimate is made
+  await loadAdminApp(page, { path: cellsPath, state: draining({}) });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const unknown = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(unknown).toContainText('Users left');
+  await expect(unknown.getByText('Time left', { exact: true })).toHaveCount(0);
+  await expect(unknown).not.toContainText('left at the current rate');
+});
+
+test('a running rebalance shows the time left for the users it has not moved, from the rate of the cell', async ({ page }) => {
+  const running = { id: '00000000-0000-7000-8000-000000000001', from: 'kz-1', count: 600, moved: 0, failed: 0, remaining: 600, state: 'running', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:05:00Z' };
+  const state = (extra: Record<string, unknown>) => ({
+    ...busy, rebalances: [running], cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, ...extra } : item),
+  });
+  await loadAdminApp(page, { path: cellsPath, state: state({ movedPerMinute: 20 }) });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  const progress = panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' });
+  // 600 users at 20 a minute: half an hour
+  await expect(progress).toContainText('about 30 min left at the current rate');
+
+  await loadAdminApp(page, { path: cellsPath, state: state({}) });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).not.toContainText('left at the current rate');
+
+  // a rebalance that is over has nothing left to estimate
+  await loadAdminApp(page, { path: cellsPath, state: { ...state({ movedPerMinute: 20 }), rebalances: [{ ...running, state: 'done', moved: 600, remaining: 0 }] } });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Moving users out' })).not.toContainText('left at the current rate');
 });
 
 test('says that a drain cannot proceed when no open cell can take the users', async ({ page }) => {
@@ -920,12 +967,32 @@ test('a cell alone in its partition that holds audit history is deleted only aft
   await expect(page.locator('versola-data-table').first()).not.toContainText('kz-3');
 });
 
-test('a lost cell needs no confirmation of the audit history: nothing can be read from it, and the request does not carry the flag', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: cellsPath, state: { ...withAuditHistory(), cells: withAuditHistory().cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) } });
+test('a lost cell that holds audit history asks for its acknowledgement and one that holds none does not; neither request carries discardAudit', async ({ page }) => {
+  // The history of the users who moved out is in the lost cell's database, which cannot be read: central counts them from its own table, the
+  // dialog tells the operator how many lose it and has it acknowledged, and the request still carries `lost=true` alone.
+  const lostWithHistory = { ...withAuditHistory(), cells: withAuditHistory().cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) };
+  const api = await loadAdminApp(page, { path: cellsPath, state: lostWithHistory });
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
-  await page.getByRole('button', { name: 'Delete as lost' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete a lost cell' });
+  await expect(dialog).toContainText('The activity of 3 users before they moved out of this cell is stored in its database and nowhere else');
+  await expect(dialog.getByRole('button', { name: 'Delete as lost' })).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: 'Delete the audit history of 3 users with the cell' }).check();
+  await dialog.getByRole('button', { name: 'Delete as lost' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', lost: 'true' });
+});
+
+test('a lost cell that holds no audit history of moved users is deleted without an acknowledgement, with lost=true alone', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) } });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete a lost cell' });
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Delete as lost' })).toBeEnabled();
+  await dialog.getByRole('button', { name: 'Delete as lost' }).click();
 
   await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', lost: 'true' });
 });
@@ -1554,3 +1621,178 @@ for (const scheme of ['light', 'dark'] as const) {
     expect(await axe(page)).toEqual([]);
   });
 }
+
+// ── what cannot be taken back is confirmed ──
+
+const savePlacement = async (page: import('@playwright/test').Page, cellId: string, state: string, weight: string) => {
+  await page.getByRole('button', { name: `Open cell ${cellId}` }).click();
+  await panel(page, cellId).getByRole('button', { name: 'Edit placement' }).click();
+  const placement = panel(page, 'Edit placement');
+  await placement.getByLabel('State').selectOption(state);
+  await placement.getByLabel('Weight *').fill(weight);
+  await placement.getByRole('button', { name: 'Save placement' }).click();
+};
+const putCells = (api: { requests: Array<{ method: string; pathname: string }> }) => api.requests.filter(request => request.method === 'PUT' && request.pathname === '/configuration/cells');
+
+test('closing the last open cell with a weight asks first, says no new sign-in can start, and sends nothing when it is declined', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: topology });
+  await savePlacement(page, 'kz-1', 'closed', '100');
+
+  const dialog = page.getByRole('dialog', { name: 'No cell would take sign-ins' });
+  await expect(dialog).toContainText('No new sign-in can start after this');
+  await expect(page.getByRole('dialog', { name: 'Drain the cell?' })).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(putCells(api)).toEqual([]);
+
+  await panel(page, 'Edit placement').getByRole('button', { name: 'Save placement' }).click();
+  await page.getByRole('dialog', { name: 'No cell would take sign-ins' }).getByRole('button', { name: 'Save anyway' }).click();
+  expect((await findRequest(api.requests, 'PUT', '/configuration/cells')).body).toEqual({ ...cell('kz-1', 'almaty', 'closed', 100) });
+});
+
+test('a placement that leaves another open cell with a weight is saved without asking', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...topology, cells: topology.cells.map(item => item.id === 'kz-3' ? { ...item, state: 'open' as const } : item) } });
+  await savePlacement(page, 'kz-1', 'closed', '100');
+  expect((await findRequest(api.requests, 'PUT', '/configuration/cells')).body).toEqual({ ...cell('kz-1', 'almaty', 'closed', 100) });
+  // The record panel of the cell is itself a dialog (it is what the save returns to), so the absence of a question is asked by the questions' own names.
+  await expect(page.getByRole('dialog', { name: 'No cell would take sign-ins' })).toHaveCount(0);
+  await expect(page.getByRole('dialog', { name: 'Drain the cell?' })).toHaveCount(0);
+  await expect(sidePanelDialog(page, 'kz-1')).toBeVisible();
+});
+
+test('setting Draining says every user of the cell will be moved and that it cannot be rolled back, and declining sends nothing', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, state: 'open' as const } : item) } });
+  await savePlacement(page, 'kz-1', 'draining', '100');
+
+  const dialog = page.getByRole('dialog', { name: 'Drain the cell?' });
+  await expect(dialog).toContainText('Every user of this cell (1200) will be moved');
+  await expect(dialog).toContainText('cannot be rolled back');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(putCells(api)).toEqual([]);
+
+  await panel(page, 'Edit placement').getByRole('button', { name: 'Save placement' }).click();
+  await page.getByRole('dialog', { name: 'Drain the cell?' }).getByRole('button', { name: 'Drain the cell' }).click();
+  expect((await findRequest(api.requests, 'PUT', '/configuration/cells')).body).toEqual({ ...cell('kz-1', 'almaty', 'draining', 100) });
+});
+
+// ── a cell that is lost: what is destroyed with it ──
+
+test('the dialog of a lost cell says how many users lose their audit history, needs it acknowledged, and sends lost=true only', async ({ page }) => {
+  const history = { users: 3, more: false, keptUntil: '2027-06-01T00:00:00Z' };
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, users: 7, auditHistory: history } : item) } });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete a lost cell' });
+  await expect(dialog).toContainText('The activity of 3 users before they moved out of this cell is stored in its database and nowhere else');
+  await expect(dialog.getByRole('button', { name: 'Delete as lost' })).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: 'Delete the audit history of 3 users with the cell' }).check();
+  await dialog.getByRole('button', { name: 'Delete as lost' }).click();
+
+  await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', lost: 'true' });
+});
+
+test('the dialog of a lost cell that holds no audit history of moved users says nothing of it', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) } });
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete a lost cell' });
+  await expect(dialog).not.toContainText('audit history');
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+});
+
+// ── users that cannot be moved ──
+
+const blocked = {
+  ...busy,
+  cells: busy.cells.map(item => item.id === 'kz-1'
+    ? { ...item, moveBlockers: { users: 2, first: [{ userId: '33333333-3333-3333-3333-333333333333', error: 'export_too_large' }, { userId: '55555555-5555-5555-5555-555555555555', error: 'target_has_user' }] } }
+    : item),
+};
+
+test('a cell that has users it cannot move says how many and why, and the link shows the failed moves out of it', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: blocked });
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+
+  const notice = panel(page, 'kz-1').getByTestId('move-blockers');
+  await expect(notice).toContainText('2 users cannot be moved: ');
+  await expect(notice).toContainText('even with the devices left out');
+  await expect(notice).toContainText('The new cell already has this user');
+  // no cell without such users says it
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await expect(panel(page, 'kz-3').getByTestId('move-blockers')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await panel(page, 'kz-1').getByTestId('move-blockers').getByRole('link', { name: 'Show the failed moves out of kz-1' }).click();
+  const moves = page.getByRole('region', { name: 'User moves' });
+  await expect.poll(async () => (await findRequest(api.requests, 'GET', '/users/moves')).searchParams).toMatchObject({ phase: 'failed', cell: 'kz-1' });
+  await expect(moves.getByLabel('Filter moves by cell')).toHaveValue('kz-1');
+  await expect(moves.getByRole('row')).toHaveCount(2);
+});
+
+// ── a move parked at flipped ──
+
+const parked = {
+  ...busy,
+  moves: busy.moves.map(item => item.userId.startsWith('2222')
+    ? { ...item, moveId: 'move-parked', error: 'keep_failed', attempts: 7 }
+    : item),
+};
+const parkedRow = (page: import('@playwright/test').Page) => page.getByRole('region', { name: 'User moves' }).getByRole('row').filter({ hasText: '2222' });
+const resolveRequests = (api: { requests: Array<{ method: string; pathname: string }> }) =>
+  api.requests.filter(request => request.method === 'POST' && request.pathname === '/users/moves/resolve') as unknown as Array<{ body: unknown }>;
+
+test('a parked move offers Deliver again and Try now, each after a confirmation, and sends the move it was shown', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: parked });
+  await expect(parkedRow(page)).toContainText('7 failed attempts');
+
+  await parkedRow(page).getByRole('button', { name: /^Deliver the rows of .* again$/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Deliver the rows again?' });
+  await expect(dialog).toContainText('kz-1');
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(resolveRequests(api)).toEqual([]);
+
+  await parkedRow(page).getByRole('button', { name: /^Deliver the rows of .* again$/ }).click();
+  await page.getByRole('dialog', { name: 'Deliver the rows again?' }).getByRole('button', { name: 'Deliver again' }).click();
+  await expect.poll(() => resolveRequests(api).map(request => request.body)).toEqual([
+    { userId: '22222222-2222-2222-2222-222222222222', moveId: 'move-parked', action: 'redeliver' },
+  ]);
+  await expect(page.getByTestId('resolve-done')).toContainText('delivered to kz-1 again');
+  // the move completed, so the buttons are gone
+  await expect(parkedRow(page)).not.toContainText('Try now');
+});
+
+test('Try now sends the retry action', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: parked });
+  await parkedRow(page).getByRole('button', { name: /^Try the move of .* now$/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'Try the move now?' });
+  await expect(dialog).toContainText('kz-1');
+  await dialog.getByRole('button', { name: 'Try now' }).click();
+  await expect.poll(() => resolveRequests(api).map(request => request.body)).toEqual([
+    { userId: '22222222-2222-2222-2222-222222222222', moveId: 'move-parked', action: 'retry' },
+  ]);
+});
+
+test('a refusal of the resolve is shown by its code, and a failed redelivery says why', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...parked, redeliveryFails: 'cell_timeout' } });
+  await parkedRow(page).getByRole('button', { name: /^Deliver the rows of .* again$/ }).click();
+  await page.getByRole('dialog', { name: 'Deliver the rows again?' }).getByRole('button', { name: 'Deliver again' }).click();
+  await expect(page.getByTestId('resolve-error')).toContainText('The rows could not be delivered again: A cell did not answer in time');
+  expect(resolveRequests(api)).toHaveLength(1);
+
+  await page.route('**/users/moves/resolve', route => route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'move_changed' }) }));
+  await parkedRow(page).getByRole('button', { name: /^Try the move of .* now$/ }).click();
+  await page.getByRole('dialog', { name: 'Try the move now?' }).getByRole('button', { name: 'Try now' }).click();
+  await expect(page.getByTestId('resolve-error')).toContainText('not the one shown');
+});
+
+test('only a move parked at flipped for keep_failed has the actions, and a console without users:manage has none', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: busy });
+  await expect(page.getByRole('region', { name: 'User moves' }).getByRole('button', { name: /^Deliver the rows/ })).toHaveCount(0);
+});
+
+test('a console without users:manage shows a parked move and no way to resolve it', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...parked, myPermissions: readOnly } });
+  await expect(parkedRow(page)).toContainText('7 failed attempts');
+  await expect(parkedRow(page).getByRole('button', { name: /^Deliver the rows/ })).toHaveCount(0);
+  await expect(parkedRow(page).getByRole('button', { name: /^Try the move/ })).toHaveCount(0);
+});

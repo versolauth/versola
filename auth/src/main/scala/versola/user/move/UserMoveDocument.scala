@@ -209,10 +209,12 @@ object UserMoveDocument:
       if document.version != Version then Left(DocumentError.UnsupportedVersion(document.version))
       else if document.user.id != document.userId then Left(DocumentError.Invalid)
       else if !document.revocations.forall(revocationOf(document.userId)) then Left(DocumentError.Invalid)
-      // A session or a device named twice is not one this build exports, and an insert of it would fail half way.
+      // A session, a device or a revocation named twice is not one this build exports, and an insert of it would fail half way.
       else if document.sessions.map(session => key(session.id)).distinct.size != document.sessions.size ||
         document.sessions.map(_.publicId).distinct.size != document.sessions.size ||
-        document.userAgents.map(_.id).distinct.size != document.userAgents.size
+        document.userAgents.map(_.id).distinct.size != document.userAgents.size ||
+        // A revocation is one row to a key, and the arrival writes them several to a statement, which may not name a row twice.
+        document.revocations.map(_.key).distinct.size != document.revocations.size
       then Left(DocumentError.Invalid)
       else Right(document)
 

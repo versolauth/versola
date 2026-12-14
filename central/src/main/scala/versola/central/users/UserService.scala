@@ -4,7 +4,7 @@ import versola.central.CentralConfig
 import versola.central.configuration.clients.{ClientId, OAuthClientService}
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.topology.{CellId, CellPlacement, CellRecord, CellState, TopologyRepository}
+import versola.central.configuration.topology.{CellId, CellPlacement, CellRecord, CellRegistry, CellState}
 import versola.util.{Email, Patch, Phone, SecureRandom}
 import zio.json.ast.Json
 import zio.{Duration, IO, Random, Task, ZIO, ZLayer, duration2DurationOps}
@@ -62,7 +62,7 @@ trait UserService:
     */
   def indexRegistered(
       request: RegisteredUserRequest,
-  ): IO[UserIndexConflict | CellNotTaking | NoCellTakesUsers | Throwable, RegisteredUserResponse]
+  ): IO[UserIndexConflict | CellNotTaking | NoCellTakesUsers | Throwable, RegistrationClaimResponse]
 
   /** The user that holds the identifiers and the cell that holds the user, without claiming anything; `None` when
     * nobody holds them, or when they belong to more than one user (which a claim reports, not a lookup). */
@@ -193,7 +193,7 @@ object UserService:
   private[users] def rendezvousScore(weight: Int, u: Double): Double = -weight.toDouble / math.log(u)
 
   val live: ZLayer[
-    UserRepository & AuthClient & OAuthClientService & SecureRandom & DirectoryKey & TopologyRepository & UserMoveRepository & CentralConfig,
+    UserRepository & AuthClient & OAuthClientService & SecureRandom & DirectoryKey & CellRegistry & UserMoveRepository & CentralConfig,
     Nothing,
     UserService,
   ] =
@@ -204,7 +204,7 @@ object UserService:
           clients: OAuthClientService,
           random: SecureRandom,
           key: DirectoryKey,
-          topology: TopologyRepository,
+          registry: CellRegistry,
           moves: UserMoveRepository,
           config: CentralConfig,
       ) =>
@@ -214,7 +214,7 @@ object UserService:
           oAuthClientService = clients,
           secureRandom = random,
           directoryKey = key,
-          topology = topology,
+          registry = registry,
           moves = moves,
           configuredCell = config.auth.cellId,
         ),
@@ -226,7 +226,7 @@ object UserService:
       oAuthClientService: OAuthClientService,
       secureRandom: SecureRandom,
       directoryKey: DirectoryKey,
-      topology: TopologyRepository,
+      registry: CellRegistry,
       moves: UserMoveRepository,
       configuredCell: Option[CellId],
   ) extends UserService:
@@ -234,7 +234,7 @@ object UserService:
       * for every answer below that names a cell. */
     private def placed(record: UserDirectoryRecord): Task[UserDirectoryRecord] =
       if record.cellId.isDefined || configuredCell.isEmpty then ZIO.succeed(record)
-      else topology.getCells.map(cells => UserPlacement.placed(record = record, configured = configuredCell, registered = cells))
+      else registry.all.map(cells => UserPlacement.placed(record = record, configured = configuredCell, registered = cells))
 
     private def placedOpt(record: Option[UserDirectoryRecord]): Task[Option[UserDirectoryRecord]] = ZIO.foreach(record)(placed)
 
@@ -391,7 +391,7 @@ object UserService:
         version <- secureRandom.nextUUIDv7
         // Placed like a registration is, by the weights of the open cells; with no cell that takes users the user is in
         // the `auth` central is configured with. The outbox then carries the user to the cell it was placed in.
-        cells <- topology.getCells
+        cells <- registry.all
         roll <- Random.nextDouble
         _ <- userRepository.create(
           user = UserDirectoryRecord(
@@ -406,7 +406,7 @@ object UserService:
 
     override def indexRegistered(
         request: RegisteredUserRequest,
-    ): IO[UserIndexConflict | CellNotTaking | NoCellTakesUsers | Throwable, RegisteredUserResponse] =
+    ): IO[UserIndexConflict | CellNotTaking | NoCellTakesUsers | Throwable, RegistrationClaimResponse] =
       val claimed = identifiers(request.email, request.phone, request.login)
       for
         _ <- refusedUnlessTaking(request.cell, claimed)
@@ -418,7 +418,7 @@ object UserService:
           candidate = UserDirectoryRecord(id, cellId = request.cell),
         )
         home <- placed(owner)
-      yield RegisteredUserResponse(userId = home.id, cell = home.cellId)
+      yield RegistrationClaimResponse(userId = home.id, cell = home.cellId, created = owner.id == id)
 
     /** A registration is made only in a cell that takes users. A caller that is a registered cell and does not (not open, or weight 0)
       * is refused for an address nobody holds, and told which cell takes it; an address that is held answers its owner as before.
@@ -429,7 +429,7 @@ object UserService:
         claimed: List[DirectoryIdentifier],
     ): IO[CellNotTaking | NoCellTakesUsers | Throwable, Unit] =
       ZIO.foreachDiscard(caller): id =>
-        topology.getCells.flatMap: cells =>
+        registry.all.flatMap: cells =>
           cells.find(_.id == id) match
             case Some(cell) if !(cell.state == CellState.Open && cell.weight > 0) =>
               ZIO.foreach(claimed)(userRepository.findByIdentifier).flatMap: owners =>
@@ -450,13 +450,13 @@ object UserService:
       def ofAddress(identifier: DirectoryIdentifier): Task[Option[CellId]] =
         userRepository.findByIdentifier(identifier).flatMap(placedOpt).flatMap:
           case Some(owner) => ZIO.succeed(owner.cellId)
-          case None => topology.getCells.map(cells => UserService.observableCell(cells, identifier.mac))
+          case None => registry.all.map(cells => UserService.observableCell(cells, identifier.mac))
       (request.login, request.userId, request.email, request.phone) match
         case (Some(login), None, None, None) =>
           val identifier = directoryKey.login(login)
           userRepository.findByIdentifier(identifier).flatMap(placedOpt).flatMap:
             case Some(owner) => ZIO.succeed(owner.cellId)
-            case None => topology.getCells.map(cells => UserService.decoyCell(cells.map(_.id), identifier.mac))
+            case None => registry.all.map(cells => UserService.decoyCell(cells.map(_.id), identifier.mac))
         case (None, Some(userId), None, None) => userRepository.find(userId).flatMap(placedOpt).map(_.flatMap(_.cellId))
         case (None, None, Some(email), None) => ofAddress(directoryKey.email(email))
         case (None, None, None, Some(phone)) => ofAddress(directoryKey.phone(phone))

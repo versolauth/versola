@@ -220,6 +220,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       (CellHandoff.Refused.Elsewhere, true),
       (CellHandoff.Refused.Malformed, true),
       (CellHandoff.Refused.Forged, true),
+      (CellHandoff.Refused.Submission, true),
       (CellHandoff.Refused.Purpose, false),
       (CellHandoff.Refused.NotACell, false),
     ).map: (reason, page) =>
@@ -1289,15 +1290,17 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     ),
     suite("GET /challenge/handoff with a submission seal")(
       controllerTestCase(
-        description = "is refused with a bare 400, since a GET has no submission to go with it",
+        description =
+          "is refused with the expired page of its client, not a bare 400: a browser that follows a link or reloads can send it; it is not spent and the cookie is expired",
         request = handoffGet(),
-        expectedStatus = Status.BadRequest,
-        verify = bareBody,
+        expectedStatus = Status.Ok,
+        verify = body(ExpiredKnownPage),
         setup = services =>
-          services.handoff.open.succeedsWith(opened(payload(submission = Some(submission(cookie = handedCookie))), "sub-1")),
+          services.handoff.open.succeedsWith(opened(payload(submission = Some(submission(cookie = handedCookie))), "sub-1")) *>
+            services.parser.validate.succeedsWith(baseRequest),
         expiresHandoff = true,
         // refused before the id is taken: a seal that is no use here is not spent
-        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && noPage(services),
+        verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty) && pageOf(services, known = true),
       ),
     ),
   )

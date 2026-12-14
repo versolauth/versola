@@ -273,6 +273,67 @@ object PostgresNotificationListenerSpec extends ZIOSpecDefault:
         after.count - before.count >= 3.0,
       )
     },
+    test("a notification dropped because the subscriber never caught up is signalled to it, ahead of the next event it pulls") {
+      // A subscriber held in its handler for the opening Resubscribed while five notifications arrive into a delivery queue of two: the
+      // overflow is counted, and once the subscriber pulls again the drop is told before the events that follow it.
+      val overflow =
+        Metric.counter("db_notification_listener_queue_overflow_total").tagged(MetricLabel("db_system", "postgresql"))
+      for
+        config <- ZIO.service[PostgresConfig]
+        listener = PostgresNotificationListener(config, List(channel), pollTimeout = 50.millis, deliveryCapacity = 2)
+        before <- overflow.value
+        latch <- Promise.make[Nothing, Unit]
+        events <- Ref.make(Chunk.empty[NotificationEvent])
+        fiber <- listener.notifications.runForeach {
+          case NotificationEvent.Resubscribed => latch.await
+          case event => events.update(_ :+ event)
+        }.fork
+        _ <- ZIO.sleep(300.millis)
+        _ <- ZIO.foreachDiscard(1 to 5)(i => notify(s"signal-$i").delay(150.millis))
+        _ <- ZIO.sleep(300.millis)
+        dropped <- overflow.value.map(_.count - before.count)
+        _ <- latch.succeed(())
+        _ <- ZIO.sleep(500.millis)
+        collected <- events.get
+        _ <- fiber.interrupt
+      yield assertTrue(
+        dropped >= 3.0,
+        collected.count(_ == NotificationEvent.Dropped) == 1,
+        // told ahead of the next event, not after it
+        collected.headOption.contains(NotificationEvent.Dropped),
+        collected.drop(1).headOption.exists(_.isInstanceOf[NotificationEvent.Received]),
+      )
+    },
+    test("a burst larger than the queue between the poll and the delivery is signalled as a drop too, once") {
+      val overflow =
+        Metric.counter("db_notification_listener_queue_overflow_total").tagged(MetricLabel("db_system", "postgresql"))
+      val sent = 50
+      for
+        config <- ZIO.service[PostgresConfig]
+        listener = PostgresNotificationListener(config, List(channel), pollTimeout = 5.seconds, queueCapacity = 3)
+        before <- overflow.value
+        events <- Ref.make(Chunk.empty[NotificationEvent])
+        fiber <- listener.notifications.runForeach(event => events.update(_ :+ event)).fork
+        _ <- ZIO.sleep(300.millis)
+        _ <- ZIO.foreachDiscard(1 to sent)(i => notify(s"poll-burst-$i"))
+        _ <- ZIO.sleep(1.second)
+        dropped <- overflow.value.map(_.count - before.count)
+        collected <- events.get
+        _ <- fiber.interrupt
+      yield assertTrue(dropped > 0.0, collected.count(_ == NotificationEvent.Dropped) >= 1)
+    },
+    test("nothing is signalled as dropped while nothing is dropped") {
+      for
+        listener <- PostgresNotificationListener.make(List(channel))
+        events <- Ref.make(Chunk.empty[NotificationEvent])
+        fiber <- listener.notifications.runForeach(event => events.update(_ :+ event)).fork
+        _ <- ZIO.sleep(300.millis)
+        _ <- ZIO.foreachDiscard(1 to 5)(i => notify(s"quiet-$i").delay(100.millis))
+        _ <- ZIO.sleep(300.millis)
+        collected <- events.get
+        _ <- fiber.interrupt
+      yield assertTrue(!collected.contains(NotificationEvent.Dropped), collected.count(_.isInstanceOf[NotificationEvent.Received]) == 5)
+    },
     test("reconnects ahead of the backlog a subscriber has not caught up on") {
       // The two failure modes compound here: the subscriber is far enough behind to have
       // filled delivery, and then the connection under it dies. Both happen inside the

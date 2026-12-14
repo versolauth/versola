@@ -5,8 +5,11 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.CellId
 import versola.central.users.{
   CellDepartures,
+  DepartureWindow,
   FlipResult,
   FormerCell,
+  MoveBlocker,
+  MoveBlockers,
   MoveError,
   MovePhase,
   MoveReason,
@@ -38,7 +41,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private case class PhaseCount(phase: MovePhase, total: Long) derives DbCodec
   private case class CellCount(cell: CellId, total: Long) derives DbCodec
   private case class DepartureCount(users: Long, latest: Option[Instant], rows: Long) derives DbCodec
+  private case class WindowCount(users: Long, earliest: Option[Instant], latest: Option[Instant]) derives DbCodec
   private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
+  private case class Blocked(userId: UserId, error: String) derives DbCodec
   private case class Batch(found: Option[UserId], last: Option[UserId], size: Int) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
@@ -125,6 +130,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""UPDATE user_moves SET digest = $digest, updated_at = $now
             WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived'""".update.run() > 0
 
+  override def unpark(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
+    xa.connectMeasured("unpark-user-move"):
+      sql"""UPDATE user_moves SET not_before = $now, updated_at = $now
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'flipped'""".update.run() > 0
+
+  override def redeliveredFlipped(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant): Task[Boolean] =
+    xa.connectMeasured("redelivered-flipped-user-move"):
+      sql"""UPDATE user_moves SET digest = $digest, live_at = $liveAt, updated_at = $now, attempts = 0, error = NULL, not_before = $now
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'flipped'""".update.run() > 0
+
   override def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("begin-abandon-user-move"):
       // the phase is named twice on purpose: what the caller saw, and the phases a move may still be given up from; a flipped
@@ -177,6 +192,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
         .query[DepartureCount].run().headOption.flatMap: counted =>
           counted.latest.map(latest => CellDepartures(users = counted.users, lastLeftAt = latest, more = counted.rows > cap))
 
+  override def departureWindow(cell: CellId, since: Instant, cap: Int): Task[Option[DepartureWindow]] =
+    xa.connectMeasured("find-user-departure-window"):
+      // newest first by the (cell_id, left_at) index and no more than `cap` rows, so a drain that moved millions costs a bounded read
+      sql"""SELECT COUNT(DISTINCT user_id), MIN(left_at), MAX(left_at)
+            FROM (SELECT user_id, left_at FROM user_former_cells WHERE cell_id = $cell AND left_at >= $since ORDER BY left_at DESC LIMIT $cap) newest"""
+        .query[WindowCount].run().headOption.flatMap: counted =>
+          counted.earliest.zip(counted.latest).map((earliest, latest) =>
+            DepartureWindow(users = counted.users, firstLeftAt = earliest, lastLeftAt = latest),
+          )
+
   override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
     xa.connectMeasured("prune-user-former-cells"):
       sql"""DELETE FROM user_former_cells WHERE ctid IN (
@@ -218,6 +243,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             WHERE phase NOT IN ('done', 'failed') AND (from_cell = $cell OR to_cell = $cell)"""
         .query[Long].run().head > 0
 
+  override def blockedIn(cell: CellId, limit: Int): Task[MoveBlockers] =
+    val codes = MoveError.blocking.toList.sorted
+    xa.connectMeasured("blocked-users-of-cell"):
+      // `user_moves_failed_idx` holds the failed moves by the cell they left; the join keeps the users the directory still places there
+      val total = sql"""SELECT COUNT(*) FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
+                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND m.error = ANY($codes)""".query[Long].run().head
+      val first = sql"""SELECT m.user_id, m.error FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
+                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND m.error = ANY($codes)
+                        ORDER BY m.user_id LIMIT $limit""".query[Blocked].run()
+      MoveBlockers(users = total, first = first.map(row => MoveBlocker(row.userId, row.error)).toVector)
+
   override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
     xa.transactMeasured("start-drain-move"):
       startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point = None)
@@ -257,6 +293,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       point: Option[UserId],
   )(using DbTx): Option[UserId] =
     val lockKey = s"drain:$from"
+    // a user whose last move failed in this very rebalance is not taken again by it; the nil id is no rebalance's, so a drain skips nobody
+    val thisRebalance = rebalance.getOrElse(UUID(0L, 0L))
     sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($lockKey))) AS locked".query[Int].run()
     val wanted = rebalance.forall: id =>
       sql"SELECT requested, started, state FROM cell_rebalances WHERE id = $id FOR UPDATE".query[RebalanceProgress].run().headOption
@@ -278,7 +316,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                               ORDER BY user_id LIMIT ${UserMoveRepository.CandidateBatch}
                             )
                             SELECT (SELECT n.user_id FROM nxt n LEFT JOIN user_moves m ON m.user_id = n.user_id
-                                    WHERE m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= $retryBefore)
+                                    WHERE m.user_id IS NULL OR m.phase = 'done'
+                                       OR (m.phase = 'failed' AND m.updated_at <= $retryBefore AND m.rebalance_id IS DISTINCT FROM $thisRebalance)
                                     ORDER BY n.user_id LIMIT 1),
                                    (SELECT user_id FROM nxt ORDER BY user_id DESC LIMIT 1),
                                    (SELECT COUNT(*) FROM nxt)""".query[Batch].run().head

@@ -79,7 +79,7 @@ groups:
           description: "The oldest pod works with settings that are {{ $value | humanizeDuration }} old, so it ignores a switch from shadow to enforce. A refresh that hangs moves no failure counter. Normal age is a few seconds."
 
       - alert: AntifraudPolicyCopyStale
-        expr: time() - min by (namespace) (antifraud_policy_synced_timestamp_seconds) > 600
+        expr: time() - min by (namespace) (antifraud_policy_synced_timestamp_seconds > 0) > 600
         for: 5m
         labels:
           severity: warning

@@ -318,12 +318,25 @@ oidc:
 # The issuer's address is an edge's (a deployment of several cells, versolauth/versola#547): the pages of a sign-in
 # go to edge, which sends each request to the cell its cookie or its `request_uri` names and places a new one
 # (IssuerFront). Listed INSTEAD of `oidc` on that host, never beside it: both name /authorize, /logout and /challenge.
-# Edge does not serve the endpoints a client calls (/token, /par, /userinfo, /introspect, /revoke, discovery): a client
-# that calls them itself is given an address of an auth, which is the `endpoints` group on a host of that auth.
+# It serves the pages only: a client that calls /token, /par, /userinfo, /introspect, /revoke and discovery itself
+# is given either an address of an auth (the `endpoints` group on a host of that auth) or the `issuer` group below.
 pages:
   - {path: /authorize, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
   - {path: /logout, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
   - {path: /challenge, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
+# Everything `oidc` is, served by edge (IssuerFront and IssuerEndpoints), which sends each request to the cell it
+# belongs to: the issuer's host of a deployment of several cells, where a relying party or a resource server needs no
+# address but the issuer's. Listed INSTEAD of `oidc`, `pages` and `endpoints` on that host, never beside them.
+issuer:
+  - {path: /authorize, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /logout, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /challenge, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /token, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /par, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /introspect, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /revoke, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /userinfo, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /.well-known/, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
 # What `oidc` is without the pages: the endpoints of auth a client calls itself.
 endpoints:
   - {path: /token, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}

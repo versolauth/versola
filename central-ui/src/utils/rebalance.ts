@@ -52,8 +52,43 @@ export function rebalanceRefusalText(details: unknown): string | undefined {
     case 'drain_running': return 'This cell is being drained, which moves all its users.';
     case 'cell_settings_differ': return `The cells are not configured alike${names.length ? `: they differ in ${settingsText(names)}` : ''}. Users are not moved between them until they agree.`;
     case 'cell_unavailable': return 'A cell did not say what it is configured with, so nothing is started. Try again when it answers.';
+    // the codes of a refused change of the topology; central says why in the body, which the screens that show it keep as it is
+    case 'topology_invalid': return 'The change is not valid.';
+    case 'topology_missing': return 'What the change names is not registered.';
+    case 'topology_conflict': return 'The change conflicts with what is registered.';
     case 'rebalance_not_running': return 'This rebalance is not running any more.';
     default: return undefined;
   }
 }
 
+
+/** What saving the placement of an existing cell does that cannot be taken back, from the cell as it is and as it will be:
+ *  - `closesSignIn`: it is the last open cell with a weight above 0 of its partition, and will not be one (central starts new sign-ins only in such a cell);
+ *  - `drains`: it becomes `draining`, which moves every user of the cell out. */
+export function placementRisks(existing: Cell, next: Cell, cells: Cell[], regions: Region[]): { closesSignIn: boolean; drains: boolean } {
+  const partitionOf = (cell: Cell) => regions.find(region => region.id === cell.regionId)?.partitionId;
+  const takesSignIn = (cell: Cell) => cell.state === 'open' && cell.weight > 0;
+  const partition = partitionOf(existing);
+  const others = cells.filter(cell => cell.id !== existing.id && partitionOf(cell) === partition);
+  const closesSignIn = takesSignIn(existing) && !takesSignIn(next) && !others.some(takesSignIn);
+  return { closesSignIn, drains: next.state === 'draining' && existing.state !== 'draining' };
+}
+
+/** `about 3 h left at the current rate`: how long the `remaining` users take at `perMinute` users a minute; `''` when the rate is unknown (central
+ *  leaves it out when nobody left the cell lately) or there is nobody left, so that nothing is promised from nothing. */
+export function timeLeftText(remaining: number, perMinute: number | undefined): string {
+  if (perMinute === undefined || !Number.isFinite(perMinute) || perMinute <= 0 || !Number.isFinite(remaining) || remaining <= 0) return '';
+  const minutes = remaining / perMinute;
+  if (minutes < 1) return 'less than a minute left at the current rate';
+  if (minutes < 60) return `about ${Math.round(minutes)} min left at the current rate`;
+  const hours = minutes / 60;
+  if (hours < 48) return `about ${Math.round(hours)} h left at the current rate`;
+  return `about ${Math.round(hours / 24)} days left at the current rate`;
+}
+
+/** `about 120 users a minute`, with a decimal below ten; `''` when the rate is unknown. */
+export function moveRateText(perMinute: number | undefined): string {
+  if (perMinute === undefined || !Number.isFinite(perMinute) || perMinute <= 0) return '';
+  const shown = perMinute < 10 ? (Math.round(perMinute * 10) / 10).toString() : Math.round(perMinute).toString();
+  return `about ${shown} user${shown === '1' ? '' : 's'} a minute`;
+}

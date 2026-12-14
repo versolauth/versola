@@ -3,10 +3,10 @@ package versola.central.configuration.topology
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.{EdgeId, EdgeService}
 import versola.central.configuration.resources.ResourceService
-import versola.central.users.{CellRetirementResponse, RetiredCell}
+import versola.central.users.{CellRetirementResponse, MoveBlockers, RetiredCell}
 import versola.central.{Caller, CentralConfig, SecretTransport, authorizeAuth, authorizeBasic}
-import versola.util.SecurityService
 import versola.util.http.{Observability, Unauthorized}
+import versola.util.{Base64, SecurityService}
 import zio.http.{Header, Method, Request, Response, Status, handler}
 import zio.json.ast.Json
 import zio.json.{EncoderOps, JsonCodec}
@@ -14,6 +14,8 @@ import zio.metrics.Metric
 import zio.schema.*
 import zio.{Cause, Clock, Duration, IO, UIO, ZIO}
 
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -328,6 +330,11 @@ case class TopologyResponse(
   * @param drainBlockedSettings the names of the settings the draining cell differs in from the open cells, with `settings_differ`
   * @param settingsDiffer the names of the settings in which the cell differs from another cell of its partition that answered; empty
   *   when it agrees with them
+  * @param moveBlockers the users whose last move out of the cell failed for a reason repeating does not change (`arrive_too_large`, `arrive_blocked`,
+  *   `export_too_large`, `target_has_user`, `arrive_rejected`, `invalid_document`): how many (`users`) and the first few with the code (`first`); a drain or
+  *   a rebalance does not empty the cell while there are any
+  * @param movedPerMinute how many users left the cell per minute over the last five minutes: read from the database, so every instance gives the same number;
+  *   absent for a cell that is not being emptied, and when nobody left in the last two minutes (the rate is then unknown, and the console estimates nothing)
   * @param handoffKey which key the cell signs a hand-over with, from central's memory; absent for a cell that has none in force. Never the key
   */
 case class CellResponse(
@@ -350,6 +357,8 @@ case class CellResponse(
     retirement: Option[CellRetirementResponse],
     auditHistory: Option[CellAuditHistoryResponse],
     handoffKey: Option[HandoffKeyStatus],
+    moveBlockers: MoveBlockers,
+    movedPerMinute: Option[Double],
 ) derives Schema, JsonCodec
 
 /** What an operator needs to know of the handoff key of a cell, and nothing of the key: neither the public JWK nor the private half.
@@ -401,6 +410,8 @@ object CellResponse:
         CellAuditHistoryResponse(users = history.users, more = history.more, keptUntil = history.keptUntil),
       ),
       handoffKey = handoffKey,
+      moveBlockers = status.fold(MoveBlockers.none)(_.moveBlockers),
+      movedPerMinute = status.flatMap(_.movedPerMinute),
     )
 
 case class RotateHandoffKeyRequest(cellId: CellId) derives Schema, JsonCodec
@@ -455,7 +466,8 @@ object CellsSyncResponse:
             weight = cell.weight,
           ),
       region = region,
-      retired = topology.retired.map(cell => RetiredCellSync(id = cell.cellId, heir = cell.heir)),
+      // a cell deleted with no heir has nobody to route what names it to: the edge is not told of it (the id is taken for good all the same, in central)
+      retired = topology.retired.flatMap(cell => cell.heir.map(heir => RetiredCellSync(id = cell.cellId, heir = heir))),
     )
 
 /** A cell as an `auth` is told of it (`GET /configuration/cells/sync`, #1050): the state, the weight and the region, the public
@@ -512,6 +524,10 @@ object AuthCellsSyncResponse:
 /** The version of a cells sync answer as an HTTP validator: a strong entity tag. */
 object CellsSyncVersion:
   def etag(version: String): String = s"\"$version\""
+
+  /** The version of a body: a digest of it, for an answer that has no snapshot of its own to take a digest of. */
+  def of(body: String): String =
+    Base64.urlEncode(MessageDigest.getInstance("SHA-256").digest(body.getBytes(StandardCharsets.UTF_8))).take(32)
 
   /** Whether an `If-None-Match` value (a list of tags, weak ones compared weakly as the RFC says for this header) names `version`. */
   def matches(ifNoneMatch: Option[String], version: String): Boolean =

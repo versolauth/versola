@@ -10,11 +10,16 @@ import versola.central.users.{
   CellDepartures,
   CellRetirement,
   CellRetirementRepository,
+  DepartureWindow,
   FakeCellFingerprints,
+  MoveBlocker,
+  MoveBlockers,
   RetiredCell,
   RetirementStart,
   RetirementState,
+  UserId,
   UserMoveRepository,
+  UserMoveSettings,
   UserRepository,
 }
 import versola.central.{CentralConfig, TestCentralConfig}
@@ -129,15 +134,18 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         retired: Vector[RetiredCell] = Vector.empty,
         retiring: Vector[CellRetirement] = Vector.empty,
         departures: Map[CellId, CellDepartures] = Map.empty,
+        windows: Map[CellId, DepartureWindow] = Map.empty,
     ): UIO[Unit] =
-      moves.departuresOf.returnsZIO(args => ZIO.succeed(departures.get(args._1))) *> repository.getRetiredCells.succeedsWith(
-        retired,
-      ) *> retirements.all.succeedsWith(retiring) *>
+      moves.departuresOf.returnsZIO(args => ZIO.succeed(departures.get(args._1))) *>
+        moves.departureWindow.returnsZIO(args => ZIO.succeed(windows.get(args._1))) *> repository.getRetiredCells.succeedsWith(
+          retired,
+        ) *> retirements.all.succeedsWith(retiring) *>
         repository.getPartitions.succeedsWith(Vector(kz)) *>
         repository.getRegions.succeedsWith(regions) *>
         repository.getCells.succeedsWith(cells) *>
         repository.getEdgeRegions.succeedsWith(edgeRegions) *>
-        edges.getAllEdges.succeedsWith(registeredEdges)
+        edges.getAllEdges.succeedsWith(registeredEdges) *>
+        moves.blockedIn.succeedsWith(MoveBlockers.none)
 
   private def summary(tokens: Long) =
     AuthClient.DeparturesSummary(
@@ -476,7 +484,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             env.repository.retireCell.calls.size == 2,
           )
         },
-        test("does not hold a cell that is lost: nothing can be read from it, and nobody is asked") {
+        test(
+          "does not hold a cell that is lost, and says how many users' history goes with it, counted from the directory and not asked of the cell",
+        ) {
           val env = new Env
           val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
           for
@@ -486,7 +496,26 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             )
             _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
             result <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false).either
-          yield assertTrue(result == Right(CellDeletion.Deleted(None)), env.moves.departuresOf.calls.isEmpty)
+          yield assertTrue(
+            // the same answer a deletion with discardAudit gives, so that the controller writes the same note
+            result == Right(
+              CellDeletion.Deleted(
+                Some(CellAuditHistory(cell = closed.id, users = 3, more = false, keptUntil = Instant.parse("2027-01-10T10:00:00Z"))),
+              ),
+            ),
+            env.moves.departuresOf.calls.size == 1,
+            env.auth.departuresSummary.calls.isEmpty,
+            env.repository.retireCell.calls.size == 1,
+          )
+        },
+        test("a lost cell that no user left has no history to discard") {
+          val env = new Env
+          val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+          for
+            _ <- env.stored(cells = Vector(closed))
+            _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+            result <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false).either
+          yield assertTrue(result == Right(CellDeletion.Deleted(None)))
         },
         test("is not asked about when no user left a cell: the deletion goes on as it did") {
           val env = new Env
@@ -698,6 +727,60 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.auth.departuresSummary.calls.isEmpty,
         )
       },
+      test("the users of a cell whose last move failed for good are in its status, with their codes, as many as are asked for") {
+        val env = new Env
+        val draining = cell.copy(id = CellId("kz-3"), state = CellState.Draining)
+        val blocked = MoveBlockers(
+          users = 7,
+          first = Vector(
+            MoveBlocker(UserId(java.util.UUID.fromString("00000000-0000-0000-0000-000000000001")), "arrive_too_large"),
+            MoveBlocker(UserId(java.util.UUID.fromString("00000000-0000-0000-0000-000000000002")), "target_has_user"),
+          ),
+        )
+        for
+          _ <- env.stored(cells = Vector(draining))
+          _ <- env.moves.blockedIn.succeedsWith(blocked)
+          _ <- env.users.countInCell.succeedsWith(9L)
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(draining.id).moveBlockers == blocked,
+          env.moves.blockedIn.calls == List((draining.id, MoveBlockers.Shown)),
+        )
+      },
+      test(
+        "a cell that is being emptied has the rate users leave it at, from the departures of the last minutes, and a cell that is not has none and costs no read",
+      ) {
+        val env = new Env
+        val draining = cell.copy(id = CellId("kz-3"), state = CellState.Draining)
+        val rebalancing = cell.copy(id = CellId("kz-4"), regionId = astana.id)
+        val idle = cell.copy(id = CellId("kz-5"), regionId = astana.id)
+        for
+          now <- Clock.instant
+          _ <- env.stored(
+            cells = Vector(draining, rebalancing, idle),
+            windows = Map(
+              draining.id -> DepartureWindow(users = 120, firstLeftAt = now.minusSeconds(120), lastLeftAt = now.minusSeconds(1)),
+              rebalancing.id -> DepartureWindow(users = 30, firstLeftAt = now.minusSeconds(60), lastLeftAt = now.minusSeconds(1)),
+              idle.id -> DepartureWindow(users = 500, firstLeftAt = now.minusSeconds(60), lastLeftAt = now.minusSeconds(1)),
+            ),
+          )
+          _ <- env.users.countInCell.succeedsWith(10L)
+          // the open cell has a move leaving it: a rebalance
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map(rebalancing.id -> 2L))
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(draining.id).movedPerMinute.contains(60.0),
+          statuses(rebalancing.id).movedPerMinute.contains(30.0),
+          statuses(idle.id).movedPerMinute.isEmpty,
+          env.moves.departureWindow.calls.map(_._1).toSet == Set(draining.id, rebalancing.id),
+          env.moves.departureWindow.calls.forall((_, since, cap) =>
+            cap == UserMoveSettings.RateCap && since == now.minus(UserMoveSettings.RateWindow),
+          ),
+        )
+      },
       test("the status of a cell: its users, its unfinished moves, what it reports, and why a draining one is stuck") {
         val env = new Env
         val draining = cell.copy(id = CellId("kz-3"), state = CellState.Draining)
@@ -719,6 +802,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             settingsDiffer = Nil,
             retirement = None,
             auditHistory = None,
+            movedPerMinute = None,
           ),
           // the cell that does not answer is not an error of the request, and a cell that is not draining is never "blocked"
           statuses(silent.id) == CellStatus(
@@ -730,6 +814,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             settingsDiffer = Nil,
             retirement = None,
             auditHistory = None,
+            movedPerMinute = None,
           ),
         )
       },
@@ -1263,7 +1348,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       test("an id of a cell that was deleted is not registered again, and a cell that was not is") {
         val env = new Env
         for
-          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), CellId("kz-3"), Instant.EPOCH)))
+          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           again <- env.service.createCell(cell).either
           fresh <- env.service.createCell(cell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
@@ -1272,11 +1357,19 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       test("the id of a cell that answered for a deleted one is not registered again either, and one deleted with no heir row is") {
         val env = new Env
         for
-          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), CellId("kz-3"), Instant.EPOCH)))
+          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           heir <- env.service.createCell(cell.copy(id = CellId("kz-3"))).either
           freed <- env.service.createCell(cell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
         yield assertTrue(conflict(heir), freed.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-4")))
+      },
+      test("the id of a cell that was deleted with no heir is not registered again either: every deleted id is taken") {
+        val env = new Env
+        for
+          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), None, Instant.EPOCH)))
+          _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
+          again <- env.service.createCell(cell).either
+        yield assertTrue(conflict(again), env.repository.createCell.calls.isEmpty)
       },
       test("a retirement is cancelled by its id, and one that is not there is missing") {
         val env = new Env

@@ -83,13 +83,33 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       liveAt = None,
     )
 
+  private val parkedId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
+  private def resolveBody(action: String) = s"""{"userId":"$userId","moveId":"$parkedId","action":"$action"}"""
+  private def resolve(body: String) =
+    Request(method = Method.POST, url = URL.root / "users" / "moves" / "resolve", body = Body.fromString(body))
+      .addHeader(Header.ContentType(MediaType.application.json))
+
+  private def resolveRefusal(description: String, refusal: MoveRefusal, status: Status) =
+    testCase(
+      description = description,
+      request = resolve(resolveBody("retry")),
+      expectedStatus = status,
+      setup = _.moves.resolve.failsWith(refusal),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str(refusal.code))))),
+    )
+
   private def refusal(description: String, refusal: MoveRefusal, status: Status) =
     testCase(
       description = description,
       request = post(startBody),
       expectedStatus = status,
       setup = _.moves.start.failsWith(refusal),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body == refusal.message)),
+      // every refusal is JSON with a closed `error` code, which the console has a text for
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str(refusal.code))), response.status == status),
+        ),
     )
 
   def spec = suite("move endpoints")(
@@ -109,6 +129,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
     refusal("a draining cell is 400", MoveRefusal.TargetDraining, Status.BadRequest),
     refusal("a source cell that is not registered is 400", MoveRefusal.SourceNotRegistered, Status.BadRequest),
     refusal("a move in progress is 409", MoveRefusal.InProgress, Status.Conflict),
+    refusal("a target that is being retired is 409 target_cell_retiring", MoveRefusal.TargetRetiring, Status.Conflict),
     testCase(
       description = "cells that differ in settings are 409 cell_settings_differ with the names of the settings",
       request = post(startBody),
@@ -129,6 +150,48 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       setup = _.moves.start.failsWith(MoveRefusal.CellUnavailable(CellId("kz-2"))),
       verify = (response, _) =>
         response.body.asString.map(body => assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str("cell_unavailable"))))),
+    ),
+    testCase(
+      description = "a parked move is resolved and answered 204 with nothing in the body",
+      request = resolve(resolveBody("retry")),
+      expectedStatus = Status.NoContent,
+      setup = _.moves.resolve.succeedsWith(()),
+      verify = (response, stubs) =>
+        response.body.asString.map(body => assertTrue(body.isEmpty, stubs.moves.resolve.calls == List((userId, parkedId, ResolveAction.Retry)))),
+    ),
+    testCase(
+      description = "redeliver is asked of the service as redeliver",
+      request = resolve(resolveBody("redeliver")),
+      expectedStatus = Status.NoContent,
+      setup = _.moves.resolve.succeedsWith(()),
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.moves.resolve.calls == List((userId, parkedId, ResolveAction.Redeliver)))),
+    ),
+    resolveRefusal("a user with no move is 404 move_not_found", MoveRefusal.NoMove, Status.NotFound),
+    resolveRefusal("a move that is another one is 409 move_changed", MoveRefusal.MoveChanged, Status.Conflict),
+    resolveRefusal("a move that is not parked is 409 move_not_parked", MoveRefusal.NotParked, Status.Conflict),
+    resolveRefusal("an arrival the target discarded is 409 arrival_discarded", MoveRefusal.ArrivalDiscarded, Status.Conflict),
+    testCase(
+      description = "a redelivery that failed is 502 redelivery_failed, with the closed code of the step in reason and nothing else",
+      request = resolve(resolveBody("redeliver")),
+      expectedStatus = Status.BadGateway,
+      setup = _.moves.resolve.failsWith(MoveRefusal.RedeliveryFailed("arrive_failed")),
+      verify = (response, _) =>
+        response.body.asString.map(body =>
+          assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj("error" -> Json.Str("redelivery_failed"), "reason" -> Json.Str("arrive_failed")))),
+        ),
+    ),
+    testCase(
+      description = "an action that is not one is refused before the service is asked",
+      request = resolve(resolveBody("abandon")),
+      expectedStatus = Status.BadRequest,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.moves.resolve.calls.isEmpty)),
+    ),
+    testCase(
+      description = "resolving a move without the console's credential is 401, and nothing is asked",
+      request = resolve(resolveBody("retry")),
+      authorized = false,
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.moves.resolve.calls.isEmpty)),
     ),
     testCase(
       description = "a body that is not a user and a cell is refused before the service is asked",

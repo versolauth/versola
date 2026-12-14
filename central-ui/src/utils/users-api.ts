@@ -14,6 +14,7 @@ import type {
 import { centralResourcePath, resolveBaseUrl } from './central-api';
 import { parseUserAuditReport, type UserAuditReport } from './user-audit';
 import { rebalanceRefusalText } from './rebalance';
+import { moveRefusalText, type ResolveAction } from './user-moves';
 
 type UserSearchRecordDto = {
   id: string;
@@ -500,6 +501,15 @@ export class UserMoveRefusal extends Error {
   }
 }
 
+/** What a refusal of `POST /users/move` or `POST /users/moves/resolve` says, from the status and the body: JSON `{"error": code}` for every one, so the text
+ *  is chosen by the code ([[moveRefusalText]]); a body that is not JSON is shown as it is. */
+function moveRefusal(response: Response, text: string, fallback: string): UserMoveRefusal {
+  let details: unknown;
+  try { details = JSON.parse(text); } catch { /* a text refusal */ }
+  const message = moveRefusalText(details) ?? rebalanceRefusalText(details) ?? (text || fallback);
+  return new UserMoveRefusal(message, response.status);
+}
+
 /** Starts the move of a user to another cell; central answers `202` and carries it out in the background. */
 export async function moveUser(userId: string, cell: string): Promise<void> {
   const response = await fetch(proxyUrl('/users/move').toString(), {
@@ -509,15 +519,20 @@ export async function moveUser(userId: string, cell: string): Promise<void> {
     body: JSON.stringify({ userId, cell }),
   });
   if (response.ok) return;
-  const text = (await response.text()).trim();
-  // 409 `cell_settings_differ` and 503 `cell_unavailable` are JSON; the other 409 (`move_in_progress`) is text
-  let details: unknown;
-  try { details = JSON.parse(text); } catch { /* a text refusal */ }
-  const known = rebalanceRefusalText(details);
-  const message = response.status === 404 ? (text || 'No user has this ID.')
-    : response.status === 409 ? (known ?? 'A move of this user is already in progress. Wait until it is done or has failed.')
-    : (known ?? (text || `Move failed (${response.status})`));
-  throw new UserMoveRefusal(message, response.status);
+  throw moveRefusal(response, (await response.text()).trim(), `Move failed (${response.status})`);
+}
+
+/** What an operator does with a move that is parked at `flipped` (`POST /users/moves/resolve`): `redeliver` hands the rows to the new cell again from the
+ *  old cell that still holds them, `retry` makes the move due now. `204` on success. */
+export async function resolveMove(userId: string, moveId: string, action: ResolveAction): Promise<void> {
+  const response = await fetch(proxyUrl('/users/moves/resolve').toString(), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    credentials: 'include',
+    body: JSON.stringify({ userId, moveId, action }),
+  });
+  if (response.ok) return;
+  throw moveRefusal(response, (await response.text()).trim(), `The move was not changed (${response.status})`);
 }
 
 /** The latest move of each user, newest first; `cell` limits them to those from or to it. */

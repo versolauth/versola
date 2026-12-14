@@ -2,7 +2,7 @@ package versola.central.users
 
 import versola.central.configuration.topology.{CellId, CellPlacement, CellRecord, CellState, RegionRecord, TopologyRepository}
 import versola.util.SecureRandom
-import zio.{Clock, Fiber, Random, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer}
+import zio.{Clock, Fiber, Random, Ref, Scope, Task, UIO, URIO, ZIO, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -34,7 +34,7 @@ object CellDrain:
   val CellUnavailable = "cell_unavailable"
 
   val live: ZLayer[
-    UserMoveSettings & TopologyRepository & UserMoveRepository & CellRebalanceRepository & CellFingerprints & SecureRandom & Scope,
+    UserMoveSettings & TopologyRepository & UserMoveRepository & CellRebalanceRepository & CellFingerprints & SecureRandom & MoveSignals & Scope,
     Nothing,
     CellDrain,
   ] =
@@ -48,8 +48,9 @@ object CellDrain:
             rebalances <- ZIO.service[CellRebalanceRepository]
             fingerprints <- ZIO.service[CellFingerprints]
             secureRandom <- ZIO.service[SecureRandom]
+            signals <- ZIO.service[MoveSignals]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            drain: CellDrain = Live(settings, topology, moves, rebalances, fingerprints, secureRandom, fiberRef)
+            drain: CellDrain = Live(settings, topology, moves, rebalances, fingerprints, secureRandom, signals, fiberRef)
           yield drain,
       )(_.stop()).tap(_.start())
 
@@ -98,11 +99,16 @@ object CellDrain:
       rebalances: CellRebalanceRepository,
       fingerprints: CellFingerprints,
       secureRandom: SecureRandom,
+      signals: MoveSignals,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
   ) extends CellDrain:
 
+    /** A pass, and then a wait that ends at once when the processor ends a move on this instance ([[MoveSignals.slotFreed]]: the slot is filled by the next
+      * candidate without waiting for the poll) and otherwise after [[UserMoveSettings.pollInterval]], which finds the slots other instances' processors
+      * freed and the cells and rebalances that began meanwhile. How many moves leave a cell at a time is the store's to say, so a pass that is signalled
+      * more often than a slot is free starts nothing and costs the reads of the topology. */
     override def start(): URIO[Scope, Unit] =
-      processOnce.repeat(Schedule.spaced(settings.pollInterval)).unit.forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
+      (processOnce *> signals.awaitSlotFreed(settings.pollInterval)).forever.forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
 
     override def stop(): UIO[Unit] =
       fiberRef.get.flatMap(fiber => ZIO.foreachDiscard(fiber)(_.interrupt))
@@ -119,7 +125,10 @@ object CellDrain:
               moves.startDrain(cell.id, target, moveId, settings.parallel, now, now.minus(settings.retryAfter))
         running <- rebalances.running
         rebalanced <- ZIO.foreach(running)(rebalance(_, cells, regions))
-      yield drained.sum + rebalanced.sum).catchAllCause(cause => ZIO.logErrorCause("cell drain failed", cause).as(0))
+        started = drained.sum + rebalanced.sum
+        // the processor takes what was started now, not at its next poll
+        _ <- ZIO.when(started > 0)(signals.workDue)
+      yield started).catchAllCause(cause => ZIO.logErrorCause("cell drain failed", cause).as(0))
 
     /** The cells of `targets` that agree with `cell` in what the users' rows depend on; one that differs or does not answer is left out
       * (fail closed), and so is not used for a user. */

@@ -58,6 +58,17 @@ class PostgresUserRepository(
             case None => ZIO.fail(IllegalStateException("a user disappeared while its credential was registered"))
     attempt(remaining = 2)
 
+  override def registerNew(
+      userId: UserId,
+      credential: Either[Email, Phone],
+      tenantId: TenantId,
+      roleIds: Set[RoleId],
+  ): Task[Option[UserRecord]] =
+    xa.transactMeasured("register-new-user"):
+      insertNew(userId, credential).map: user =>
+        addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
+        user
+
   private def addRoles(userId: UserId, tenantId: TenantId, roleIds: Set[RoleId])(using DbCon): Unit =
     if roleIds.nonEmpty then
       sql"""insert into user_roles (user_id, tenant_id, role_id)
@@ -303,7 +314,9 @@ object PostgresUserRepository:
             union select phone from users where id = $id and phone is not null
           )""".update.run()
     // A conversation that started from this user's session is as dead as the session.
-    sql"delete from auth_conversations where user_id = $id or prior_session_user_id = $id".update.run()
+    // Two statements, one for each column, which the planner uses an index of each for: an OR of the two reads the whole table.
+    sql"delete from auth_conversations where user_id = $id".update.run()
+    sql"delete from auth_conversations where prior_session_user_id = $id".update.run()
     sql"delete from authorization_codes where user_id = $id".update.run()
     sql"delete from refresh_tokens where user_id = $id".update.run()
     sql"delete from sso_sessions where user_id = $id".update.run()

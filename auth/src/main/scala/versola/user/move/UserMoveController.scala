@@ -1,5 +1,6 @@
 package versola.user.move
 
+import versola.oauth.handoff.CellEnvelope
 import versola.user.authorizeInternal
 import versola.user.model.UserId
 import versola.util.CoreConfig
@@ -52,6 +53,8 @@ object UserMoveController extends Controller:
   )
 
   private def status(error: MoveError): Status = error match
+    // Nothing was decrypted for the envelope, which may be a good one: the cell is busy, and the same request is sent again.
+    case MoveError.Envelope(CellEnvelope.Refused.Busy) => Status.ServiceUnavailable
     case MoveError.NotACell | MoveError.InvalidCell | MoveError.Envelope(_) | MoveError.Document(_) | MoveError.EnvelopeOtherCell |
         MoveError.EnvelopeOtherUser | MoveError.EnvelopeOtherMove =>
       Status.BadRequest
@@ -62,8 +65,17 @@ object UserMoveController extends Controller:
     case MoveError.TooLarge => Status.RequestEntityTooLarge
     case MoveError.NoCellKey | MoveError.DepartBusy => Status.ServiceUnavailable
 
+  /** How soon a request refused as `envelope_busy` is worth repeating, in seconds. */
+  private val BusyRetryAfter = 1
+
   private def refused(error: MoveError): Response =
-    Response.json(Json.Obj("error" -> Json.Str(error.code)).toJson).status(status(error))
+    val response = Response.json(Json.Obj("error" -> Json.Str(error.code)).toJson).status(status(error))
+    error match
+      case MoveError.Envelope(CellEnvelope.Refused.Busy) => response.addHeader(Header.RetryAfter.ByDuration(BusyRetryAfter.seconds))
+      // The rest of the body is not read, so the connection cannot carry another request: the client is told so and does not reuse it
+      // (as `RequestBodyLimits` does for every other route).
+      case MoveError.TooLarge => response.addHeader(Header.Connection.Close)
+      case _ => response
 
   /** The error is already in the request's error context ([[UserMoves]] set it where it decided); only the answer is made here. */
   private def answered(effect: ZIO[Env, Throwable | MoveError, Response]): ZIO[Env, Throwable, Response] =

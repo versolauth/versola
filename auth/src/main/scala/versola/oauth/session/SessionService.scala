@@ -67,6 +67,14 @@ trait SessionService:
    *  under it unacceptable, and the two must not come apart. */
   def invalidate(id: Either[PublicSessionId, SessionId], cause: RevocationCause): IO[Throwable | DepartureRefusal, Option[SessionInfo]]
 
+  /** [[invalidate]] for a caller that has just read the session's user (`owner`) from the same identifier: the repository does not read it again.
+   *  An `owner` that is not the session's ends nothing. */
+  def invalidateOwned(
+      id: Either[PublicSessionId, SessionId],
+      owner: UserId,
+      cause: RevocationCause,
+  ): IO[Throwable | DepartureRefusal, Option[SessionInfo]]
+
   /** Invalidates a public session id only when it belongs to the supplied user. */
   def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean]
 
@@ -218,6 +226,21 @@ object SessionService:
             for
               mac <- macOf(rawId)
               record <- repository.invalidate(mac, terms)
+            yield record.map(SessionInfo(mac, _))
+
+    override def invalidateOwned(
+        id: Either[PublicSessionId, SessionId],
+        owner: UserId,
+        cause: RevocationCause,
+    ): IO[Throwable | DepartureRefusal, Option[SessionInfo]] =
+      sessionTerms(cause).flatMap: terms =>
+        id match
+          case Left(publicId) =>
+            repository.invalidateByPublicIdOwned(publicId, owner, terms).map(_.map(SessionInfo(_, _)))
+          case Right(rawId) =>
+            for
+              mac <- macOf(rawId)
+              record <- repository.invalidateOwned(mac, owner, terms)
             yield record.map(SessionInfo(mac, _))
 
     override def invalidateForUser(publicId: PublicSessionId, userId: UserId, cause: RevocationCause): IO[Throwable | DepartureRefusal, Boolean] =

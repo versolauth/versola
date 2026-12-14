@@ -8,7 +8,7 @@ import versola.central.configuration.partners.PartnerRegistry
 import versola.central.configuration.permissions.PermissionService
 import versola.central.configuration.resources.{ResourceRecord, ResourceService}
 import versola.central.configuration.roles.RoleService
-import versola.central.configuration.topology.{CellRegistry, CellsSyncResponse, TopologyService}
+import versola.central.configuration.topology.{CellRegistry, CellsSyncResponse, CellsSyncVersion, TopologyService}
 import versola.central.configuration.{
   AuthorizationPresetSyncResponse,
   GetAuthorizationPresetsSyncResponse,
@@ -72,15 +72,23 @@ object EdgeSyncController extends Controller:
     }
 
   /** The cells of the deployment and the region the calling edge is in (#557), for an edge to route a call to the
-    * cell that holds its user and to look for an open cell in its own region first. Served to the operator's own
+    * cell that holds its user and to look for an open cell in its own region first. The answer has an `ETag` (a digest of the body, so of what this
+    * edge would be told, its region included); a caller that sends it as `If-None-Match` and finds it current is answered `304` with no body. The edge's
+    * sync client does this already ([[versola.edge.CellsSyncClient]]). Served to the operator's own
     * edges only ([[authorizeEdge]]): a partner's edge keeps one address for the issuer and is not told the cells.
     */
   val cellsEndpoint =
     Method.GET / "edge" / "sync" / "cells" -> handler { (request: Request) =>
       for
         edgeId <- authorizeEdge(request)
-        topology <- ZIO.serviceWithZIO[TopologyService](_.get)
-      yield Response.json(CellsSyncResponse.of(topology, region = topology.edgeRegions.get(edgeId)).toJson)
+        // one read of one snapshot ([[TopologyRepository.getTopology]]): the answer and its version are of the same instant
+        topology <- ZIO.serviceWithZIO[TopologyService](_.snapshot)
+        json = CellsSyncResponse.of(topology, region = topology.edgeRegions.get(edgeId)).toJson
+        version = CellsSyncVersion.of(json)
+        tag = Header.Custom("ETag", CellsSyncVersion.etag(version))
+      yield
+        if CellsSyncVersion.matches(request.headers.get("If-None-Match"), version) then Response.status(Status.NotModified).addHeader(tag)
+        else Response.json(json).addHeader(tag)
     }
 
   val resourcesEndpoint =

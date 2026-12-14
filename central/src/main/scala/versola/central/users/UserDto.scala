@@ -40,6 +40,17 @@ case class RegisteredUserRequest(
   */
 case class RegisteredUserResponse(userId: UserId, cell: Option[CellId]) derives JsonCodec, Schema
 
+/** What a registration claim answers: who holds the identifiers now, and whether this claim is the one that created the
+  * holder.
+  *
+  * @param cell the cell that holds the user: the caller's own for a new claim, the owner's for identifiers claimed
+  *   before. Absent for a user of an installation with no cell.
+  * @param created `true` when this claim took the identifiers for a new user, `false` when they were held already (by the
+  *   caller's earlier, unfinished registration or by anyone else). A cell that registers a user on a proof another cell
+  *   made accepts only `true`.
+  */
+case class RegistrationClaimResponse(userId: UserId, cell: Option[CellId], created: Boolean) derives JsonCodec, Schema
+
 /** The body of the `409` that refuses a registration in a cell that does not take users. `cell` is the cell that does, and is
   * absent when none does.
   */

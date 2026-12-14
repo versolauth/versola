@@ -85,6 +85,14 @@ object TestCentralConfig:
       override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = ZIO.succeed(keys)
       override def sync(): Task[Unit] = ZIO.unit
 
+  /** A registry that reads the cells from a stubbed repository at each call, for a test that sets them with `getCells.succeedsWith`: nothing is
+    * reached when the test does not ask for the cells (`getCells.calls` stays empty). Its keys are none. */
+  def registryReading(repository: versola.central.configuration.topology.TopologyRepository): CellRegistry =
+    new CellRegistry:
+      override def all: UIO[Vector[CellRecord]] = repository.getCells.orDie
+      override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = ZIO.succeed(Map.empty)
+      override def sync(): Task[Unit] = ZIO.unit
+
   /** A handoff key for a cell, as a test that only needs the cell to exist writes one with it: the key id names the cell, which no real one does. */
   def handoffKeyOf(cell: CellId): CellHandoffKey =
     CellHandoffKey(

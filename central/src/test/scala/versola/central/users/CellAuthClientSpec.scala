@@ -2,7 +2,7 @@ package versola.central.users
 
 import com.nimbusds.jwt.SignedJWT
 import versola.central.antifraud.*
-import versola.central.configuration.topology.{CellId, CellRecord, CellState, RegionId, TopologyRepository}
+import versola.central.configuration.topology.{CellId, CellRecord, CellRegistry, CellState, RegionId, TopologyRepository}
 import versola.central.{CentralConfig, TestCentralConfig}
 import versola.util.UnitSpecBase
 import zio.*
@@ -71,7 +71,7 @@ object CellAuthClientSpec extends UnitSpecBase:
         ofCells(url.encode)
       ,
       users = users,
-      topology = topology,
+      registry = TestCentralConfig.registryReading(topology),
     )
 
     def held(by: Option[String]) = users.find.succeedsWith(Some(UserDirectoryRecord(userId, by.map(CellId(_)))))
@@ -399,6 +399,79 @@ object CellAuthClientSpec extends UnitSpecBase:
         listed <- env.client.antifraudStatusOfCells
       yield assertTrue(listed == Nil)
     },
+    test("a cell registered just now is called once the registry has applied one notification, and the client reads no database for it") {
+      val repository = stub[TopologyRepository]
+      val users = stub[UserRepository]
+      val configured = stub[AuthClient]
+      val kz3 = stub[AuthClient]
+      val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
+      ZIO.scoped:
+        for
+          _ <- repository.getHandoffKeys.succeedsWith(Vector.empty)
+          _ <- repository.getCells.returnsZIOOnCall:
+            case 1 => ZIO.succeed(cells)
+            case _ => ZIO.succeed(cells :+ cell("kz-3", "http://kz-3.internal:9003"))
+          _ <- kz3.depart.succeedsWith(())
+          registry <- CellRegistry.live.build.provideSome[Scope](
+            ZLayer.succeed[TopologyRepository](repository),
+            ZLayer.succeed(TestCentralConfig.config),
+          ).map(_.get[CellRegistry])
+          client = CellAuthClient(configured, None, (_, _) => kz3, users, registry)
+          before <- client.depart(CellId("kz-3"), userId, CellId("kz-1"), moveId).either
+          // what the notification of the registration does on every replica
+          _ <- registry.sync()
+          after <- client.depart(CellId("kz-3"), userId, CellId("kz-1"), moveId).either
+        yield assertTrue(
+          before == Left(AuthClient.CellNotRegistered(CellId("kz-3"))),
+          after.isRight,
+          kz3.depart.calls == List((CellId("kz-3"), userId, CellId("kz-1"), moveId)),
+          // the two reads are the registry's own (the load and the notification): the calls did not read the cells
+          repository.getCells.calls.size == 2,
+        )
+    },
+    test("the client of a cell that was deleted, or whose address changed, is dropped when the registry changes, and no other") {
+      val repository = stub[TopologyRepository]
+      val users = stub[UserRepository]
+      val configured = stub[AuthClient]
+      val made = new java.util.concurrent.atomic.AtomicInteger(0)
+      val clients = Vector.fill(4)(stub[AuthClient])
+      val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
+      ZIO.scoped:
+        for
+          _ <- repository.getHandoffKeys.succeedsWith(Vector.empty)
+          _ <- repository.getCells.returnsZIOOnCall:
+            case 1 => ZIO.succeed(cells)
+            // kz-1 moved to another address, kz-2 is gone
+            case 2 => ZIO.succeed(Vector(cell("kz-1", "http://kz-1.other:9003")))
+            case _ => ZIO.succeed(Vector.empty)
+          registry <- CellRegistry.live.build.provideSome[Scope](
+            ZLayer.succeed[TopologyRepository](repository),
+            ZLayer.succeed(TestCentralConfig.config),
+          ).map(_.get[CellRegistry])
+          _ <- ZIO.foreachDiscard(clients)(_.cancelDeparture.succeedsWith(()))
+          client = CellAuthClient(configured, None, (_, _) => clients(made.getAndIncrement()), users, registry)
+          _ <- client.cancelDeparture(CellId("kz-1"), userId, moveId)
+          _ <- client.cancelDeparture(CellId("kz-2"), userId, moveId)
+          _ <- client.cancelDeparture(CellId("kz-2"), userId, moveId)
+          two = client.clientCount
+          // a client is made once for an address, however many calls go to it
+          madeBefore = made.get
+          _ <- registry.sync()
+          _ <- client.cancelDeparture(CellId("kz-1"), userId, moveId)
+          afterChange = client.clientCount
+          _ <- registry.sync()
+          gone <- client.cancelDeparture(CellId("kz-1"), userId, moveId).either
+          afterDelete = client.clientCount
+        yield assertTrue(
+          two == 2,
+          madeBefore == 2,
+          // the client of the old address and the one of the deleted cell are gone; the one of the new address is kept
+          afterChange == 1,
+          made.get == 3,
+          gone == Left(AuthClient.CellNotRegistered(CellId("kz-1"))),
+          afterDelete == 0,
+        )
+    },
     test("every auth is sent a token made for it alone: the audience of a cell is its id, of the configured auth its cell id, or `auth`") {
       val users = stub[UserRepository]
       val topology = stub[TopologyRepository]
@@ -435,11 +508,17 @@ object CellAuthClientSpec extends UnitSpecBase:
           http = ZClient.fromDriver(driver(seen))
           _ <- topology.getCells.succeedsWith(cells)
           client = CellAuthClient(
-            configured = AuthClient.Impl(http, config.auth.url, tokens, AuthTokenService.audienceOfConfigured(config)),
+            configured = AuthClient.Impl(
+              http,
+              config.auth.url,
+              tokens,
+              AuthTokenService.audienceOfConfigured(config),
+              AuthClient.Timeouts.of(UserMoveSettings()),
+            ),
             configuredCell = config.auth.cellId,
-            at = (url, cell) => AuthClient.Impl(http, url, tokens, cell),
+            at = (url, cell) => AuthClient.Impl(http, url, tokens, cell, AuthClient.Timeouts.of(UserMoveSettings())),
             users = users,
-            topology = topology,
+            registry = TestCentralConfig.registryReading(topology),
           )
           // one to each cell by its id, one to the configured auth, then the nudge to every cell
           _ <- client.deleteUserOf(Some(CellId("kz-1")), userId)

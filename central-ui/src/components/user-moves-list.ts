@@ -3,9 +3,10 @@ import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, chipStyles, formStyles } from '../styles/components';
 import type { Cell, UserMove, UserMovePhase, UserMoveReason } from '../types';
-import { fetchUserMoves } from '../utils/users-api';
+import { fetchUserMoves, resolveMove, UserMoveRefusal } from '../utils/users-api';
+import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { formatDateTime, localZone } from '../utils/date-format';
-import { MOVE_PHASES, MOVE_REASONS, errorLabel, phaseLabel, reasonLabel } from '../utils/user-moves';
+import { MOVE_PHASES, MOVE_REASONS, errorLabel, moveParked, phaseLabel, reasonLabel, type ResolveAction } from '../utils/user-moves';
 import { statusIcon } from './status-icon';
 import type { DataTableColumn } from './data-table';
 import './data-table';
@@ -25,8 +26,16 @@ type PhaseFilter = 'all' | UserMovePhase;
 export class VersolaUserMoves extends LitElement {
   /** The registered cells, for the cell filter. */
   @property({ attribute: false }) cells: Cell[] = [];
+  /** The administrator may resolve a parked move (`users:manage`): without it the buttons are not shown. */
+  @property({ type: Boolean }) canResolve = false;
+
+  /** What a screen that links here asks to see (the Cells screen: the failed moves out of a cell): applied each time it is a new object. */
+  @property({ attribute: false }) filterTo?: { cell: string; phase: UserMovePhase };
 
   @state() private moves: UserMove[] = [];
+  @state() private resolving = '';
+  @state() private resolveError = '';
+  @state() private resolved = '';
   @state() private phase: PhaseFilter = 'all';
   @state() private cell = '';
   /** Who started the move: asked for by an administrator, a drain, or moving part of a cell. Central has no such filter, so it is applied here. */
@@ -80,6 +89,12 @@ export class VersolaUserMoves extends LitElement {
         color: var(--text-secondary);
       }
 
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: var(--spacing-xs);
+      }
+
       .note {
         display: block;
         margin-top: var(--spacing-xs);
@@ -88,6 +103,15 @@ export class VersolaUserMoves extends LitElement {
       }
     `,
   ];
+
+  protected willUpdate(changed: Map<PropertyKey, unknown>) {
+    if (changed.has('filterTo') && this.filterTo) {
+      this.cell = this.filterTo.cell;
+      this.phase = this.filterTo.phase;
+      this.reason = '';
+      void this.load();
+    }
+  }
 
   connectedCallback() {
     super.connectedCallback();
@@ -107,6 +131,35 @@ export class VersolaUserMoves extends LitElement {
       this.moves = [];
     } finally {
       if (seq === this.loadSeq) this.isLoading = false;
+    }
+  }
+
+  /** What a parked move is given: the rows handed to the new cell again, or the move made due now. Both are confirmed: the first writes to a cell. */
+  private async resolve(move: UserMove, action: ResolveAction) {
+    const redeliver = action === 'redeliver';
+    const confirmed = await confirmDestructiveAction({
+      title: redeliver ? 'Deliver the rows again?' : 'Try the move now?',
+      messagePrefix: redeliver
+        ? 'Central hands the data of user '
+        : 'Central tries the last step of the move of user ',
+      messageSubject: move.userId,
+      messageSuffix: redeliver
+        ? ` to ${move.to} again, from ${move.from}, which still holds it. Use it when ${move.to} lost the arrival. The move stays flipped until ${move.to} keeps it.`
+        : ` to ${move.to} now, instead of waiting for the next try. It stays flipped if ${move.to} still refuses it.`,
+      confirmLabel: redeliver ? 'Deliver again' : 'Try now',
+    });
+    if (!confirmed) return;
+    this.resolving = move.userId;
+    this.resolveError = '';
+    this.resolved = '';
+    try {
+      await resolveMove(move.userId, move.moveId, action);
+      this.resolved = redeliver ? `The rows of ${move.userId} were delivered to ${move.to} again.` : `The move of ${move.userId} is due now.`;
+      await this.load();
+    } catch (error) {
+      this.resolveError = error instanceof UserMoveRefusal || error instanceof Error ? error.message : 'The move was not changed';
+    } finally {
+      this.resolving = '';
     }
   }
 
@@ -135,6 +188,13 @@ export class VersolaUserMoves extends LitElement {
       { id: 'started', label: 'Started', class: 'muted', cell: move => formatDateTime(move.startedAt, zone) },
       { id: 'updated', label: 'Updated', class: 'muted', cell: move => formatDateTime(move.updatedAt, zone) },
     ];
+    // a column of actions only when a move shown is parked: nothing else can be done to a move
+    if (this.canResolve && this.shown.some(moveParked)) {
+      columns.push({ id: 'actions', label: 'Actions', srOnly: true, cell: move => moveParked(move) ? html`<div class="actions">
+        <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Deliver the rows of ${move.userId} again`} ?disabled=${this.resolving === move.userId} @click=${() => this.resolve(move, 'redeliver')}>Deliver again</button>
+        <button type="button" class="btn btn-secondary btn-sm" aria-label=${`Try the move of ${move.userId} now`} ?disabled=${this.resolving === move.userId} @click=${() => this.resolve(move, 'retry')}>Try now</button>
+      </div>` : nothing });
+    }
     return html`
       <versola-data-table
         .columns=${columns}
@@ -167,6 +227,8 @@ export class VersolaUserMoves extends LitElement {
         </div>
         ${flipped.length ? html`<div class="banner warn" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${flipped.length} move${flipped.length === 1 ? ' is' : 's are'} flipped but not complete</div>
           <div>The directory names the new cell, so the move is never rolled back, but the old cell does not serve these users until it completes. Central retries; one that stays here needs attention.</div></div></div>` : nothing}
+        ${this.resolveError ? html`<div class="banner warn" role="alert" data-testid="resolve-error"><div class="banner-text">${this.resolveError}</div></div>` : nothing}
+        ${this.resolved ? html`<div class="banner ok" role="status" data-testid="resolve-done"><div class="banner-text">${this.resolved}</div></div>` : nothing}
         ${this.isLoading ? html`<versola-loading-cards .count=${1}></versola-loading-cards>`
           : this.errorMessage ? html`<versola-error-card heading="Could not load moves" .message=${this.errorMessage} @retry=${() => this.load()}></versola-error-card>`
           : this.shown.length === 0 ? html`<versola-empty-state heading="No moves" text="No user has been moved between cells${this.phase === 'all' && !this.cell && !this.reason ? '' : ' with this filter'}."></versola-empty-state>`

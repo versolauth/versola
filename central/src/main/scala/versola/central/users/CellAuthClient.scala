@@ -5,15 +5,16 @@ import versola.central.audit.{AuthAuditError, UserAuditEventsQuery, UserAuditEve
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.topology.{CellId, CellRecord, TopologyRepository}
+import versola.central.configuration.topology.{CellId, CellRecord, CellRegistry}
 import versola.util.{Email, Patch, Phone}
 import zio.http.URL
 import zio.json.ast.Json
-import zio.{Cause, IO, Task, ZIO}
+import zio.{Cause, IO, Task, UIO, ZIO}
 
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 
 /** Central's calls to `auth` once there are several of them (versolauth/versola#547, Phase 2 step 3): a call about a user
   * goes to the cell that holds the user, which central's own directory says (versolauth/versola#1041), so no cell is
@@ -32,16 +33,35 @@ import java.util.concurrent.ConcurrentHashMap
   *
   * @param configuredCell the cell id the configured `auth` has, if any
   * @param at the client of a cell at its internal address, which sends the cell, and the cell only, a token made for it
-  *   (the cell's id is the audience, #1050); one is kept for each cell and address
+  *   (the cell's id is the audience, #1050); one is kept for each registered cell and address, and is dropped when the cell is deleted or its address changes
+  * @param registry the registered cells, as every replica has them in memory
   */
 final class CellAuthClient(
     configured: AuthClient,
     configuredCell: Option[CellId],
     at: (URL, CellId) => AuthClient,
     users: UserRepository,
-    topology: TopologyRepository,
+    registry: CellRegistry,
 ) extends AuthClient:
   private val clients = ConcurrentHashMap[(CellId, String), AuthClient]()
+
+  /** The registered cells the clients were last compared against: the registry hands out the same vector until a notification replaces it. */
+  private val seen = AtomicReference[Vector[CellRecord]](Vector.empty)
+
+  /** How many clients are kept: one for each registered cell and address that was called, and no more. */
+  private[users] def clientCount: Int = clients.size
+
+  /** The cells as the registry has them (read from its memory, not from the database: a cell registered or changed is here within one notification),
+    * and, when they are not the ones the clients were last compared against, the clients of a cell that is not registered any more, or at another
+    * address, are dropped. */
+  private def current: UIO[Vector[CellRecord]] =
+    registry.all.tap: cells =>
+      ZIO.succeed:
+        if seen.get().ne(cells) then
+          seen.set(cells)
+          val live = cells.map(cell => (cell.id, cell.internalUrl)).toSet
+          clients.keySet().removeIf(key => !live.contains(key))
+          ()
 
   private def clientOf(cell: CellRecord): Task[AuthClient] =
     ZIO.fromEither(URL.decode(cell.internalUrl))
@@ -58,7 +78,7 @@ final class CellAuthClient(
 
   /** The `auth` of a cell: its own client when it is registered, the configured `auth` when the cell is the one that `auth` is. */
   private def ofCell(cell: CellId): Task[AuthClient] =
-    topology.getCells.map(_.find(_.id == cell)).flatMap:
+    current.map(_.find(_.id == cell)).flatMap:
       case Some(registered) => clientOf(registered)
       case None if configuredCell.contains(cell) => ZIO.succeed(configured)
       case None => ZIO.fail(AuthClient.CellNotRegistered(cell))
@@ -93,7 +113,7 @@ final class CellAuthClient(
   /** The client of a cell that is registered; a call of a move is not routed by the user and never falls back to the configured
     * `auth`, which would be the wrong database. */
   private def registered(cell: CellId): Task[AuthClient] =
-    topology.getCells.map(_.find(_.id == cell)).flatMap:
+    current.map(_.find(_.id == cell)).flatMap:
       case None => ZIO.fail(AuthClient.CellNotRegistered(cell))
       case Some(record) => clientOf(record).mapError(_ => AuthClient.CellNotRegistered(cell))
 
@@ -247,7 +267,7 @@ final class CellAuthClient(
   override def antifraudStatus: IO[AntifraudListError | Throwable, AntifraudInstanceStatus] = configured.antifraudStatus
 
   override def antifraudStatusOfCells: Task[List[AntifraudCellStatus]] =
-    topology.getCells.flatMap: cells =>
+    current.flatMap: cells =>
       ZIO.foreachPar(cells.toList): cell =>
         clientOf(cell).flatMap(_.antifraudStatus).fold(
           {
@@ -263,7 +283,7 @@ final class CellAuthClient(
 
   /** Every registered cell, and the configured `auth` unless it is one of them (it is when `configuredCell` is registered). */
   private def every: Task[Vector[AuthClient]] =
-    topology.getCells.flatMap: cells =>
+    current.flatMap: cells =>
       ZIO.foreach(cells)(clientOf).map: ofCells =>
         if configuredCell.exists(own => cells.exists(_.id == own)) then ofCells else ofCells :+ this.configured
 

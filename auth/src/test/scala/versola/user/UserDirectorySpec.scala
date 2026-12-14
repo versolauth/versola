@@ -9,8 +9,10 @@ import zio.*
 import zio.http.*
 import zio.json.*
 import zio.json.ast.Json
+import zio.metrics.{Metric, MetricLabel}
 import zio.test.*
 
+import java.time.Instant
 import java.util.UUID
 
 /** The claim of a credential in central's directory (versolauth/versola#1041), as `auth` sends and reads it. */
@@ -38,14 +40,35 @@ object UserDirectorySpec extends ZIOSpecDefault:
       json <- ZIO.fromEither(body.fromJson[Json.Obj]).mapError(RuntimeException(_))
     yield (request, json)
 
+  /** A central that never answers. */
+  private val silent: CentralSyncTokenService = new CentralSyncTokenService:
+    override def getToken: UIO[String] = ZIO.dieMessage("Unused in test")
+    override def liveRequest(request: Request): ZIO[Scope, Throwable, Response] = ZIO.never
+    override def syncRequest(request: Request): ZIO[Scope, Throwable, Response] = ZIO.never
+
+  /** What a call to a central that never answers does: still running a millisecond before `wait`, and the exit a millisecond after it. */
+  private def failsAfter[A](config: versola.util.CoreConfig, wait: Duration)(call: UserDirectory => Task[A]) =
+    for
+      fiber <- call(UserDirectory.Impl(config, silent)).exit.fork
+      _ <- TestClock.adjust(wait.minus(1.milli))
+      early <- fiber.poll
+      _ <- TestClock.adjust(2.millis)
+      exit <- fiber.join
+    yield (early, exit)
+
+  private def unavailableCounts =
+    ZIO.foreach(UserDirectory.Unavailable.values.toList)(why =>
+      Metric.counter("auth_directory_unavailable_total").tagged(MetricLabel("reason", why.reason)).value.map(why.reason -> _.count),
+    ).map(_.toMap)
+
   def spec = suite("UserDirectory")(
     test("a cell claims the credential under its own cell id and reads the user and the cell that holds it") {
       for
-        (client, seen) <- central(Response.json(UserDirectory.ClaimResponse(userId, Some("kz-1")).toJson))
+        (client, seen) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = Some("kz-1"), created = true).toJson))
         claim <- UserDirectory.Impl(TestEnvConfig.cellCoreConfig, tokenService(client)).claim(Right(phone))
         (request, body) <- sent(seen)
       yield assertTrue(
-        claim == UserDirectory.Claim(userId, Some(TestEnvConfig.cellId)),
+        claim == UserDirectory.Claim(userId = userId, cell = Some(TestEnvConfig.cellId), created = true),
         request.method == Method.POST,
         request.url.path.encode.contains("users/registrations"),
         body.get("phone").contains(Json.Str(phone)),
@@ -55,21 +78,57 @@ object UserDirectorySpec extends ZIOSpecDefault:
     },
     test("an auth that is no cell names none, and a user of no cell is read as such") {
       for
-        (client, seen) <- central(Response.json(UserDirectory.ClaimResponse(userId, None).toJson))
+        (client, seen) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = None, created = true).toJson))
         claim <- UserDirectory.Impl(TestEnvConfig.coreConfig, tokenService(client)).claim(Left(Email("user@example.com")))
         (_, body) <- sent(seen)
       yield assertTrue(
-        claim == UserDirectory.Claim(userId, None),
+        claim == UserDirectory.Claim(userId = userId, cell = None, created = true),
         body.get("cell").forall(_ == Json.Null),
         body.get("email").contains(Json.Str("user@example.com")),
       )
     },
     test("the owner's cell is read even when it is another than the caller's") {
       for
-        (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId, Some("kz-2")).toJson))
+        (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = Some("kz-2"), created = true).toJson))
         claim <- UserDirectory.Impl(TestEnvConfig.cellCoreConfig, tokenService(client)).claim(Right(phone))
       yield assertTrue(claim.cell.map(identity[String]).contains("kz-2"))
     },
+    test("a claim central says it did not create is read as such: the credential was held already") {
+      for
+        (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = Some("kz-1"), created = false).toJson))
+        claim <- UserDirectory.Impl(TestEnvConfig.cellCoreConfig, tokenService(client)).claim(Right(phone))
+      yield assertTrue(!claim.created, claim.userId == userId)
+    },
+    suite("the deadline of a call")(
+      test("a call that central never answers fails with the timeout after the default 3 seconds, for each kind of call") {
+        val config = TestEnvConfig.cellCoreConfig
+        val superseded = SupersededSession(userId = userId, sessionId = PublicSessionId("kz-1.session-1"))
+        for
+          claim <- failsAfter(config, 3.seconds)(_.claim(Right(phone)))
+          home <- failsAfter(config, 3.seconds)(_.homeOfAddress(Right(phone)))
+          ended <- failsAfter(config, 3.seconds)(_.sessionSuperseded(superseded))
+        yield assertTrue(
+          List(claim, home, ended).forall((early, _) => early.isEmpty),
+          List(claim, home, ended).forall((_, exit) => exit.causeOption.flatMap(_.failureOption).contains(UserDirectory.Timeout)),
+        )
+      },
+      test("the key sets the deadline: a call fails after the time it says and not before") {
+        val config = TestEnvConfig.cellCoreConfig.copy(directoryTimeout = Some(1.second))
+        for
+          (early, exit) <- failsAfter(config, 1.second)(_.claim(Left(Email("user@example.com"))))
+        yield assertTrue(early.isEmpty, exit.causeOption.flatMap(_.failureOption).contains(UserDirectory.Timeout))
+      },
+      test("a call that answers in time is not cut, and a deadline outside the allowed range is refused when the directory is built") {
+        val tooShort = TestEnvConfig.cellCoreConfig.copy(directoryTimeout = Some(100.millis))
+        val tooLong = TestEnvConfig.cellCoreConfig.copy(directoryTimeout = Some(2.minutes))
+        for
+          (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = None, created = true).toJson))
+          answered <- UserDirectory.Impl(TestEnvConfig.cellCoreConfig, tokenService(client)).claim(Right(phone))
+          short <- ZIO.scoped(UserDirectory.live.build).provide(ZLayer.succeed(tooShort), ZLayer.succeed(tokenService(client))).exit
+          long <- ZIO.scoped(UserDirectory.live.build).provide(ZLayer.succeed(tooLong), ZLayer.succeed(tokenService(client))).exit
+        yield assertTrue(answered.userId == userId, short.isFailure, long.isFailure)
+      },
+    ),
     // versolauth/versola#1052
     test("the home of an address is asked by the address alone, for a phone and for an email, and the cell is read") {
       for
@@ -147,7 +206,7 @@ object UserDirectorySpec extends ZIOSpecDefault:
     },
     test("fails when central names a cell that is not a cell id, rather than creating the user here") {
       for
-        (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId, Some("KZ.1")).toJson))
+        (client, _) <- central(Response.json(UserDirectory.ClaimResponse(userId = userId, cell = Some("KZ.1"), created = true).toJson))
         malformed <- UserDirectory.Impl(TestEnvConfig.cellCoreConfig, tokenService(client)).claim(Right(phone)).exit
       yield assertTrue(malformed.isFailure)
     },
@@ -241,4 +300,52 @@ object UserDirectorySpec extends ZIOSpecDefault:
         yield assertTrue(refused.isFailure)
       },
     ),
+    suite("auth_directory_unavailable_total")(
+      test("counts each way the directory is unavailable by its reason, once per call: timeout, refused, invalid_answer, unreachable") {
+        val config = TestEnvConfig.cellCoreConfig
+        val unreachable: CentralSyncTokenService = new CentralSyncTokenService:
+          override def getToken: UIO[String] = ZIO.dieMessage("Unused in test")
+          override def liveRequest(request: Request): ZIO[Scope, Throwable, Response] = ZIO.fail(java.io.IOException("connection refused"))
+          override def syncRequest(request: Request): ZIO[Scope, Throwable, Response] = ZIO.fail(java.io.IOException("connection refused"))
+        for
+          before <- unavailableCounts
+          _ <- failsAfter(config, 3.seconds)(_.homeOfAddress(Right(phone)))
+          (refusing, _) <- central(Response.status(Status.InternalServerError))
+          _ <- UserDirectory.Impl(config, tokenService(refusing)).homeOfAddress(Right(phone)).exit
+          (unreadable, _) <- central(Response.json(UserDirectory.HomeResponse("not a cell").toJson))
+          _ <- UserDirectory.Impl(config, tokenService(unreadable)).homeOfAddress(Right(phone)).exit
+          _ <- UserDirectory.Impl(config, unreachable).homeOfAddress(Right(phone)).exit
+          after <- unavailableCounts
+        yield assertTrue(
+          after("timeout") - before("timeout") == 1.0,
+          after("refused") - before("refused") == 1.0,
+          after("invalid_answer") - before("invalid_answer") == 1.0,
+          after("unreachable") - before("unreachable") == 1.0,
+        )
+      },
+      test(
+        "counts a timeout for every kind of call, and the claim central refuses as no cell takes users or does not take this one is no failure of the directory",
+      ) {
+        val config = TestEnvConfig.cellCoreConfig
+        for
+          before <- unavailableCounts
+          _ <- failsAfter(config, 3.seconds)(_.claim(Right(phone)))
+          _ <- failsAfter(config, 3.seconds)(_.sessionSuperseded(SupersededSession(userId = userId, sessionId = PublicSessionId("kz-1.session-1"))))
+          (notTaking, _) <- central(Response.json("""{"error":"cell_not_taking","cell":"kz-2"}""").status(Status.Conflict))
+          _ <- UserDirectory.Impl(config, tokenService(notTaking)).claim(Right(phone)).exit
+          (noCell, _) <- central(Response.json("""{"error":"no_cell_takes_users"}""").status(Status.Conflict))
+          _ <- UserDirectory.Impl(config, tokenService(noCell)).claim(Right(phone)).exit
+          after <- unavailableCounts
+        yield assertTrue(
+          after("timeout") - before("timeout") == 2.0,
+          UserDirectory.Unavailable.values.map(_.reason).filterNot(_ == "timeout").forall(reason => after(reason) == before(reason)),
+        )
+      },
+      test("the reasons are a closed set") {
+        assertTrue(UserDirectory.Unavailable.values.map(_.reason).toList == List("timeout", "unreachable", "refused", "invalid_answer"))
+      },
+    ),
   ).provide(TestClient.layer) @@ TestAspect.silentLogging
+  // The counter is the process's and the cases above move it too (each is a failing call), so what is read around a case is its own only when
+  // no other case of this spec runs at the same time; no other spec builds a directory.
+    @@ TestAspect.sequential

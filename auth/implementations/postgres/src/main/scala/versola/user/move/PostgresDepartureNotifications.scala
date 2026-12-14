@@ -10,7 +10,9 @@ class PostgresDepartureNotifications(listener: PostgresNotificationListener) ext
   override def notifications: Stream[Throwable, DepartureEvent] =
     listener.notifications.map:
       case NotificationEvent.Resubscribed => DepartureEvent.Resubscribed
-      case NotificationEvent.Received(_) => DepartureEvent.Changed
+      case NotificationEvent.Dropped => DepartureEvent.Overflowed
+      case NotificationEvent.Received(notification) =>
+        PostgresUserDepartureRepository.parseNotification(notification.getParameter).getOrElse(DepartureEvent.Changed)
 
 object PostgresDepartureNotifications:
   def live: ZLayer[PostgresConfig & Scope, Throwable, DepartureNotifications] =
