@@ -129,8 +129,13 @@ components:
       description: |
         Sent by an edge in front of the cells on every request it forwards to a cell, and by nothing else; an edge removes a value a client sent.
         It says that the edge makes the second hop of a sign-in that belongs to another cell (see `HandoffDirective`). A request without it is never
-        answered with a directive: where a sign-in would be handed over, a request to `/authorize` is answered with the client's
-        `error=temporarily_unavailable` redirect and the other endpoints with `503`, and `auth_handoff_unforwarded_total` counts it.
+        answered with a directive, and `auth_handoff_unforwarded_total` counts what would have been handed over. What happens instead depends on
+        where the request is:
+        - a `login_hint` at `/authorize` that a user of another cell holds is answered with the client's `error=temporarily_unavailable` redirect
+          (the conversation it started is ended);
+        - a step under `/challenge` (an address, a login and password, a passkey, a verified registration) that belongs to another cell is answered
+          with the step's "service unavailable" page, and the conversation stays as it was;
+        - a browser session that lives in another cell (`sso`) is read as no session: the request goes on as a sign-in in this cell, without it.
       schema:
         type: string
         const: '1'
@@ -598,7 +603,8 @@ components:
         there). The body is `{"error":"handoff","cell":"<cell id>","seal":"<compact JWS>","replay":false,"fallback":"<absolute URL>"|null}`, with
         `Cache-Control: no-store`. The edge posts the seal to `POST /cell/handoff` of that cell and answers the browser with what the cell answers; the
         directive never reaches a browser. `fallback` is the client's own `error=temporarily_unavailable` redirect, which the edge answers with when
-        it cannot hand the sign-in over. Nothing is set in the browser by this response.
+        it cannot hand the sign-in over; a request that started at `/authorize` (a `login_hint`, or a browser session of another cell) carries it, a
+        step under `/challenge` has none. Nothing is set in the browser by this response.
       content:
         application/json:
           schema:

@@ -93,6 +93,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       pushed: Boolean = false,
       uiLocale: Option[String] = None,
       superseded: Option[SupersededSession] = None,
+      ip: Option[String] = None,
   ) =
     CellHandoff.Payload(
       params = Map("client_id" -> List("test-client")),
@@ -104,17 +105,20 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       passkeyRequest = passkey,
       registered = registered,
       superseded = superseded,
+      ip = ip,
     )
 
   private def opened(purpose: CellHandoff.Purpose, payload: CellHandoff.Payload) =
     CellHandoff.Opened(purpose = purpose, payload = payload, jti = "jti-1", expiresAt = Instant.ofEpochSecond(1000L))
 
-  private def envelope(seal: String = "the.seal.jws", body: Option[String] = None, contentType: Option[String] = None) =
-    HandoffForward.Envelope(seal = seal, body = body.map(text => Base64.urlEncode(text.getBytes(StandardCharsets.UTF_8))), contentType = contentType)
+  private def envelope(seal: String = "the.seal.jws", body: Option[String] = None) =
+    HandoffForward.Envelope(seal = seal, body = body.map(text => Base64.urlEncode(text.getBytes(StandardCharsets.UTF_8))))
 
-  private val formType = Some("application/x-www-form-urlencoded")
-
-  private def intake(sent: HandoffForward.Envelope, conversation: Option[String] = Some(firstCellsCookie), more: List[Cookie.Request] = Nil): Request =
+  private def intake(
+      sent: HandoffForward.Envelope,
+      conversation: Option[String] = Some(firstCellsCookie),
+      more: List[Cookie.Request] = Nil,
+  ): Request =
     val cookies = conversation.map(Cookie.Request(ConversationCookie.name, _)).toList ++ more
     val request = Request.post(URL.root / "cell" / "handoff", Body.fromString(sent.toJson)).addHeader(Header.ContentType(MediaType.application.json))
     NonEmptyChunk.fromIterableOption(cookies).fold(request)(all => request.addHeader(Header.Cookie(all)))
@@ -137,6 +141,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       started: Services => UIO[Unit] = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
       verifyServices: Services => TestResult = _ => assertCompletes,
+      copies: Int = 1,
+      verifyAll: List[Response] => TestResult = _ => assertCompletes,
   ) =
     test(description) {
       for
@@ -178,7 +184,10 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         )
         _ <- services.registry.all.succeedsWith(Nil)
         _ <- open.fold(services.handoff.open.failsWith(_), services.handoff.open.succeedsWith(_))
-        _ <- services.assertions.recordIfAbsent.succeedsWith(taken)
+        // of several copies of one request the store of seals answers true to the first to ask and false to the others, as it does where it is atomic
+        _ <-
+          if copies > 1 then Ref.make(true).map(first => services.assertions.recordIfAbsent.returnsWith(first.getAndSet(false))).unit
+          else services.assertions.recordIfAbsent.succeedsWith(taken)
         _ <- validated.fold(services.parser.validate.failsWith(_), services.parser.validate.succeedsWith(_))
         _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
         _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
@@ -186,6 +195,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         _ <- services.configService.getPhoneRegions.succeedsWith(Nil)
         _ <- started(services)
         _ <- services.router.supersedes.succeedsWith(())
+        _ <- services.router.end.succeedsWith(true)
         _ <- services.router.submitHanded.succeedsWith(
           (ConversationResult.RenderStep(ConversationRouterSpec.initialRecord.step), ConversationRouterSpec.initialRecord),
         )
@@ -193,9 +203,13 @@ object CellHandoffControllerSpec extends UnitSpecBase:
           (ConversationResult.RenderStep(ConversationRouterSpec.initialRecord.step), ConversationRouterSpec.initialRecord),
         )
         _ <- services.renderService.renderSubmit.succeedsWith(Response.seeOther(URL.root / "challenge"))
-        response <- client.batched(request)
+        responses <- ZIO.foreachPar(List.fill(copies)(()))(_ => client.batched(request))
+        response = responses.head
         result <- verify(response)
-      yield assertTrue(response.status == expectedStatus) && result && verifyServices(services)
+      yield
+        (if copies == 1 then assertTrue(response.status == expectedStatus) else assertCompletes) && result && verifyServices(services) && verifyAll(
+          responses,
+        )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
   private def body(expected: String)(response: Response) = response.body.asString.map(text => assertTrue(text == expected))
@@ -215,13 +229,19 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       (CellHandoff.Refused.TooLarge, false),
     ).map: (reason, page) =>
       intakeCase(
-        description = s"a seal refused as ${reason.code} is answered with ${if page then "the expired page of its client" else "a bare 400"} and the code in the refusal header",
+        description = s"a seal refused as ${reason.code} is answered with ${
+            if page then "the expired page of its client" else if reason == CellHandoff.Refused.TooLarge then "a bare 413" else "a bare 400"
+          } and the code in the refusal header",
         request = intake(envelope()),
-        expectedStatus = if page then Status.Ok else Status.BadRequest,
+        expectedStatus =
+          if page then Status.Ok else if reason == CellHandoff.Refused.TooLarge then Status.RequestEntityTooLarge else Status.BadRequest,
         open = Left(reason),
         verify = response =>
           (if page then body(ExpiredKnownPage)(response) else response.body.asString.map(text => assertTrue(text.isEmpty))).map(shape =>
-            shape && assertTrue(refusedHeader(response).contains(reason.code), response.header(Header.CacheControl).exists(_.renderedValue.contains("no-store"))),
+            shape && assertTrue(
+              refusedHeader(response).contains(reason.code),
+              response.header(Header.CacheControl).exists(_.renderedValue.contains("no-store")),
+            ),
           ),
         verifyServices = services =>
           assertTrue(
@@ -235,7 +255,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
   val spec = suite("CellHandoffController")(
     suite("an address")(
       intakeCase(
-        description = "starts the request here with its address as the login hint, as at /authorize, takes the seal once and sends the browser to the step with the cookie of the conversation",
+        description =
+          "starts the request here with its address as the login hint (of an address seal alone), as at /authorize, takes the seal once and sends the browser to the step with the cookie of the conversation",
         request = intake(envelope()),
         expectedStatus = Status.SeeOther,
         open = Right(opened(CellHandoff.Purpose.Address, payload(superseded = Some(superseded)))),
@@ -265,7 +286,10 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         open = Right(opened(CellHandoff.Purpose.Address, payload(inline = true))),
         verify = response =>
           response.body.asString.map(text =>
-            assertTrue(text.fromJson[InlineStep] == Right(InlineStep(next = Some("/challenge"), challenge = None, otp = false)), startedCookie(response)),
+            assertTrue(
+              text.fromJson[InlineStep] == Right(InlineStep(next = Some("/challenge"), challenge = None, otp = false)),
+              startedCookie(response),
+            ),
           ),
       ),
       intakeCase(
@@ -300,7 +324,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       ),
       intakeCase(
         description = "refuses a request that carries a body: an address seal has none to replay",
-        request = intake(envelope(body = Some(form), contentType = formType)),
+        request = intake(envelope(body = Some(form))),
         expectedStatus = Status.BadRequest,
         open = Right(opened(CellHandoff.Purpose.Address, payload())),
         verify = response => ZIO.succeed(assertTrue(refusedHeader(response).contains("body"))),
@@ -309,30 +333,45 @@ object CellHandoffControllerSpec extends UnitSpecBase:
     ),
     suite("a submission")(
       intakeCase(
-        description = "has the conversation it starts check the login and password from the body the browser sent, whose CSRF token is not looked at, and the locale the form was submitted in",
-        request = intake(envelope(body = Some(form), contentType = formType)),
+        description =
+          "has the conversation it starts check the login and password from the body the browser sent, whose CSRF token is not looked at, and the locale the form was submitted in",
+        request = intake(envelope(body = Some(form))),
         expectedStatus = Status.SeeOther,
-        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes)), uiLocale = Some("kk"), superseded = Some(superseded)))),
-        started = _.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        open = Right(opened(
+          CellHandoff.Purpose.Submission,
+          payload(body = Some(CellHandoff.bodyDigest(formBytes)), uiLocale = Some("kk"), superseded = Some(superseded)),
+        )),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
         verify = response => ZIO.succeed(assertTrue(startedCookie(response))),
         verifyServices = services =>
           assertTrue(
-            // started as at /authorize and not as a hint handed over: the address is not in it
-            services.authService.authorize.calls.size == 1 && services.authService.authorizeHanded.calls.isEmpty,
+            // started as a request that was handed here, so that it is not handed on; the address is not in it
+            services.authService.authorizeHanded.calls.size == 1 && services.authService.authorize.calls.isEmpty,
             services.router.submitHanded.calls.map(c => (c._1, c._2, c._3, c._4)) ==
-              List((authId, LoginPasswordSubmission(versola.user.model.Login("user"), versola.auth.model.Password("s3cret"), "first-cells-csrf"), None, Some("kk"))),
+              List((
+                authId,
+                LoginPasswordSubmission(versola.user.model.Login("user"), versola.auth.model.Password("s3cret"), "first-cells-csrf"),
+                None,
+                Some("kk"),
+              )),
             // before the submission is checked
             services.router.supersedes.calls == List((authId, superseded)),
           ),
       ),
       intakeCase(
         description = "has a passkey checked with the assertion request the seal carries",
-        request = intake(envelope(body = Some(passkeyForm), contentType = formType)),
+        request = intake(envelope(body = Some(passkeyForm))),
         expectedStatus = Status.SeeOther,
         open = Right(
-          opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(Chunk.fromArray(passkeyForm.getBytes(StandardCharsets.UTF_8)))), passkey = Some(passkeyRequest))),
+          opened(
+            CellHandoff.Purpose.Submission,
+            payload(
+              body = Some(CellHandoff.bodyDigest(Chunk.fromArray(passkeyForm.getBytes(StandardCharsets.UTF_8)))),
+              passkey = Some(passkeyRequest),
+            ),
+          ),
         ),
-        started = _.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
         verifyServices = services =>
           assertTrue(
             services.router.submitHanded.calls.size == 1,
@@ -341,15 +380,16 @@ object CellHandoffControllerSpec extends UnitSpecBase:
           ),
       ),
       intakeCase(
-        description = "refuses a body that is not the one the seal was made for, however well the seal is signed: a changed password is not sent on, and the seal is not spent",
-        request = intake(envelope(body = Some(form.replace("s3cret", "other")), contentType = formType)),
+        description =
+          "refuses a body that is not the one the seal was made for, however well the seal is signed: a changed password is not sent on, and the seal is not spent",
+        request = intake(envelope(body = Some(form.replace("s3cret", "other")))),
         expectedStatus = Status.BadRequest,
         open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
         verify = response => ZIO.succeed(assertTrue(refusedHeader(response).contains("body"))),
         verifyServices = services =>
           assertTrue(
             services.assertions.recordIfAbsent.calls.isEmpty,
-            services.authService.authorize.calls.isEmpty,
+            services.authService.authorizeHanded.calls.isEmpty,
             services.router.submitHanded.calls.isEmpty,
           ),
       ),
@@ -363,7 +403,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       ),
       intakeCase(
         description = "refuses the right body with the wrong conversation cookie: another browser, and the seal is not spent",
-        request = intake(envelope(body = Some(form), contentType = formType), conversation = Some("another-browsers-cookie")),
+        request = intake(envelope(body = Some(form)), conversation = Some("another-browsers-cookie")),
         expectedStatus = Status.Ok,
         open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
         verify = response => ZIO.succeed(assertTrue(refusedHeader(response).contains("another_browser"))),
@@ -373,7 +413,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         description = "refuses a body that is not base64url as malformed, before the seal is opened for it",
         request = Request.post(
           URL.root / "cell" / "handoff",
-          Body.fromString(HandoffForward.Envelope(seal = "the.seal.jws", body = Some("not base64!"), contentType = formType).toJson),
+          Body.fromString(HandoffForward.Envelope(seal = "the.seal.jws", body = Some("not base64!")).toJson),
         ).addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(ConversationCookie.name, firstCellsCookie)))),
         expectedStatus = Status.Ok,
         open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
@@ -381,15 +421,139 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.router.submitHanded.calls.isEmpty),
       ),
     ),
+    suite("what the seal says and the request does not")(
+      intakeCase(
+        description = "two requests that present one seal at once start exactly one sign-in: the other is refused as presented before",
+        request = intake(envelope(body = Some(form))),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        copies = 2,
+        verifyAll = responses =>
+          assertTrue(
+            responses.map(_.status).sortBy(_.code) == List(Status.Ok, Status.SeeOther),
+            responses.count(startedCookie) == 1,
+            responses.count(response => refusedHeader(response).contains("replayed")) == 1,
+          ),
+        verifyServices = services =>
+          assertTrue(
+            services.authService.authorizeHanded.calls.size == 1,
+            services.router.submitHanded.calls.size == 1,
+          ),
+      ),
+      intakeCase(
+        description = "uses the address of the client the seal carries, and not any header of the request the edge posted",
+        request = intake(envelope(body =
+          Some(form),
+        )).addHeader(Header.Custom("X-Real-IP", "203.0.113.99")).addHeader(Header.Custom("X-Forwarded-For", "203.0.113.98")),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes)), ip = Some("198.51.100.7")))),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        verifyServices = services => assertTrue(services.router.submitHanded.calls.map(_._5) == List(Some("198.51.100.7"))),
+      ),
+      intakeCase(
+        description = "has a seal without an address read none, whatever the request says",
+        request = intake(envelope(body = Some(form))).addHeader(Header.Custom("X-Real-IP", "203.0.113.99")),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        verifyServices = services => assertTrue(services.router.submitHanded.calls.map(_._5) == List(None)),
+      ),
+      intakeCase(
+        description = "uses the address the seal carries for a registration as well",
+        request = intake(envelope()).addHeader(Header.Custom("X-Real-IP", "203.0.113.99")),
+        expectedStatus = Status.SeeOther,
+        open = Right(
+          opened(
+            CellHandoff.Purpose.Registration,
+            payload(
+              registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant)),
+              ip = Some("198.51.100.7"),
+            ),
+          ),
+        ),
+        verifyServices = services => assertTrue(services.router.submitRegistered.calls.map(_._4) == List(Some("198.51.100.7"))),
+      ),
+      intakeCase(
+        description = "reads the session cookie of this cell as no session for a seal of an address, so that it never answers with a code",
+        request = intake(envelope()),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Address, payload())),
+        validated = Right(baseRequest.copy(
+          sessionId = Some(SessionId(Array.fill(32)(1.toByte))),
+          sessionCell = Some(RoutingKey.CellId.parse("kz-1").toOption.get),
+        )),
+        verifyServices = services =>
+          assertTrue(services.authService.authorizeHanded.calls.map(r => (r.sessionId, r.sessionCell)) == List((None, None))),
+      ),
+      intakeCase(
+        description = "reads the session cookie of this cell as no session for a submission whose cookie names another cell",
+        request = intake(envelope(body = Some(form))),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
+        validated = Right(baseRequest.copy(
+          sessionId = Some(SessionId(Array.fill(32)(1.toByte))),
+          sessionCell = Some(RoutingKey.CellId.parse("kz-9").toOption.get),
+        )),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        verifyServices = services =>
+          assertTrue(services.authService.authorizeHanded.calls.map(r => (r.sessionId, r.sessionCell)) == List((None, None))),
+      ),
+      intakeCase(
+        description = "keeps the session cookie for a seal of the browser's session (sso), which is what it is for",
+        request = intake(envelope()),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Sso, payload(cookie = None))),
+        validated = Right(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte))), sessionCell = None)),
+        started = _.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        verifyServices = services => assertTrue(services.authService.authorize.calls.map(_.sessionId.isDefined) == List(true)),
+      ),
+      intakeCase(
+        description = "reads the body as a form whatever type the envelope claims: no multipart is parsed",
+        request = Request.post(
+          URL.root / "cell" / "handoff",
+          Body.fromString(s"""{"seal":"the.seal.jws","body":"${Base64.urlEncode(
+              form.getBytes(StandardCharsets.UTF_8),
+            )}","contentType":"multipart/form-data; boundary=x"}"""),
+        ).addHeader(Header.Cookie(NonEmptyChunk(Cookie.Request(ConversationCookie.name, firstCellsCookie)))),
+        expectedStatus = Status.SeeOther,
+        open = Right(opened(CellHandoff.Purpose.Submission, payload(body = Some(CellHandoff.bodyDigest(formBytes))))),
+        started = _.authService.authorizeHanded.succeedsWith(AuthorizeResponse.Initialize(authId)),
+        verifyServices = services =>
+          assertTrue(
+            services.router.submitHanded.calls.map(_._2) ==
+              List(LoginPasswordSubmission(versola.user.model.Login("user"), versola.auth.model.Password("s3cret"), "first-cells-csrf")),
+          ),
+      ),
+    ),
     suite("a registration")(
       intakeCase(
-        description = "starts the request here and has the conversation it starts take what the first cell verified, with the cookie of that conversation",
+        description =
+          "validates the request without a login hint, even from a seal that carries one: the conversation must not begin knowing the user of an address that is held by now",
         request = intake(envelope()),
         expectedStatus = Status.SeeOther,
         open = Right(
           opened(
             CellHandoff.Purpose.Registration,
-            payload(registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant)), superseded = Some(superseded)),
+            payload(registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant))).copy(
+              params = Map("client_id" -> List("test-client"), "login_hint" -> List("user@example.com")),
+            ),
+          ),
+        ),
+        verifyServices = services => assertTrue(services.parser.validate.calls.map(_._1.keySet) == List(Set("client_id"))),
+      ),
+      intakeCase(
+        description =
+          "starts the request here and has the conversation it starts take what the first cell verified, with the cookie of that conversation",
+        request = intake(envelope()),
+        expectedStatus = Status.SeeOther,
+        open = Right(
+          opened(
+            CellHandoff.Purpose.Registration,
+            payload(
+              registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant)),
+              superseded = Some(superseded),
+            ),
           ),
         ),
         verify = response => ZIO.succeed(assertTrue(startedCookie(response))),
@@ -405,7 +569,10 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         request = intake(envelope()),
         expectedStatus = Status.Ok,
         open = Right(
-          opened(CellHandoff.Purpose.Registration, payload(inline = true, registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant)))),
+          opened(
+            CellHandoff.Purpose.Registration,
+            payload(inline = true, registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant))),
+          ),
         ),
         verify = response =>
           response.body.asString.map(text => assertTrue(text.fromJson[InlineStep].exists(_.next.contains("/challenge")), startedCookie(response))),
@@ -415,7 +582,10 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         request = intake(envelope(), conversation = Some("another-browsers-cookie")),
         expectedStatus = Status.Ok,
         open = Right(
-          opened(CellHandoff.Purpose.Registration, payload(registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant)))),
+          opened(
+            CellHandoff.Purpose.Registration,
+            payload(registered = Some(CellHandoff.RegisteredPayload(Some(Email("user@example.com")), None, verified, tenant))),
+          ),
         ),
         verify = response => ZIO.succeed(assertTrue(refusedHeader(response).contains("another_browser"))),
         verifyServices = services => assertTrue(services.assertions.recordIfAbsent.calls.isEmpty, services.router.submitRegistered.calls.isEmpty),
@@ -424,13 +594,15 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         description = "a seal that carries no credential, or two, is one no cell made: refused, and nobody is registered",
         request = intake(envelope()),
         expectedStatus = Status.Ok,
-        open = Right(opened(CellHandoff.Purpose.Registration, payload(registered = Some(CellHandoff.RegisteredPayload(None, None, verified, tenant))))),
+        open =
+          Right(opened(CellHandoff.Purpose.Registration, payload(registered = Some(CellHandoff.RegisteredPayload(None, None, verified, tenant))))),
         verifyServices = services => assertTrue(services.router.submitRegistered.calls.isEmpty),
       ) @@ TestAspect.silentLogging,
     ),
     suite("a request that was handed whole")(
       intakeCase(
-        description = "an authorize seal is started with its address as the login hint and needs no cookie of the browser's: there was none in the first cell",
+        description =
+          "an authorize seal is started with its address as the login hint and needs no cookie of the browser's: there was none in the first cell",
         request = intake(envelope(), conversation = None),
         expectedStatus = Status.SeeOther,
         open = Right(opened(CellHandoff.Purpose.Authorize, payload(cookie = None, pushed = true, superseded = Some(superseded)))),
@@ -443,7 +615,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
           ),
       ),
       intakeCase(
-        description = "an sso seal is started as at /authorize with the browser's own session cookie, which an edge forwards with the request, and is not handed on",
+        description =
+          "an sso seal is started as at /authorize with the browser's own session cookie, which an edge forwards with the request, and is not handed on",
         request = intake(envelope(), conversation = None, more = List(Cookie.Request(SessionCookie.name, "browsers-session-cookie"))),
         expectedStatus = Status.SeeOther,
         open = Right(opened(CellHandoff.Purpose.Sso, payload(cookie = None, pushed = true))),
@@ -459,7 +632,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
           ),
       ),
       intakeCase(
-        description = "a sign-in that would be handed on again is not: no directive is made at the second hop, and the client is told temporarily_unavailable",
+        description =
+          "a sign-in that would be handed on again is not: no directive is made at the second hop, and the client is told temporarily_unavailable",
         request = intake(envelope(), conversation = None),
         expectedStatus = Status.SeeOther,
         open = Right(opened(CellHandoff.Purpose.Authorize, payload(cookie = None))),
@@ -474,7 +648,9 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         verify = response =>
           ZIO.succeed(
             assertTrue(
-              response.header(Header.Location).exists(h => h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable")),
+              response.header(Header.Location).exists(h =>
+                h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable"),
+              ),
               response.headers(Header.SetCookie).isEmpty,
             ),
           ),
@@ -488,7 +664,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
         started = services =>
           ZIO.succeed(
             services.authService.authorize.returns(call =>
-              ZIO.succeed(if call.sessionId.isDefined then AuthorizeResponse.SessionElsewhere(RoutingKey.CellId.parse("kz-3").toOption.get) else AuthorizeResponse.Initialize(authId)),
+              ZIO.succeed(if call.sessionId.isDefined then AuthorizeResponse.SessionElsewhere(RoutingKey.CellId.parse("kz-3").toOption.get)
+              else AuthorizeResponse.Initialize(authId)),
             ),
           ),
         verifyServices = services => assertTrue(services.handoff.seal.calls.isEmpty),
@@ -496,7 +673,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
     ),
     suite("the request's parameters")(
       intakeCase(
-        description = "are validated as those of any authorization request: one this cell does not accept is answered as at /authorize, and the seal is not spent",
+        description =
+          "are validated as those of any authorization request: one this cell does not accept is answered as at /authorize, and the seal is not spent",
         request = intake(envelope()),
         expectedStatus = Status.BadRequest,
         open = Right(opened(CellHandoff.Purpose.Address, payload())),
@@ -509,7 +687,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
           ),
       ),
       intakeCase(
-        description = "a sign-in that cannot be started after its seal was taken is answered with the expired page of its client, and the cause is recorded",
+        description =
+          "a sign-in that cannot be started after its seal was taken is answered with the expired page of its client, and the cause is recorded",
         request = intake(envelope()),
         expectedStatus = Status.Ok,
         open = Right(opened(CellHandoff.Purpose.Address, payload())),
@@ -537,8 +716,8 @@ object CellHandoffControllerSpec extends UnitSpecBase:
       ),
       intakeCase(
         description = "that is over what an edge sends is refused as too large before it is read, and no seal is opened",
-        request = intake(envelope(body = Some("x" * HandoffForward.MaxEnvelopeBytes), contentType = formType)),
-        expectedStatus = Status.BadRequest,
+        request = intake(envelope(body = Some("x" * HandoffForward.MaxEnvelopeBytes))),
+        expectedStatus = Status.RequestEntityTooLarge,
         open = Right(opened(CellHandoff.Purpose.Submission, payload())),
         verify = response => ZIO.succeed(assertTrue(refusedHeader(response).contains("too_large"))),
         verifyServices = services => assertTrue(services.handoff.open.calls.isEmpty),

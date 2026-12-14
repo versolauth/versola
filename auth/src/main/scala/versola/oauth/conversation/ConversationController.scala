@@ -1,10 +1,10 @@
 package versola.oauth.conversation
 
 import versola.auth.model.{OtpCode, PasskeyName, Password}
+import versola.oauth.AuthMetrics
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PhoneRegion, ScopeToken}
 import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep, Error}
-import versola.oauth.AuthMetrics
 import versola.oauth.handoff.{CellHandoff, HandoffDirective}
 import versola.oauth.model.ConversationCookie
 import versola.user.model.Login
@@ -193,6 +193,7 @@ object ConversationController extends Controller:
               inline = inline,
               raw = raw,
               uiLocale = uiLocale,
+              ip = ip,
             )
           case ConversationResult.Elsewhere(home, passkeyRequest) =>
             handOver(
@@ -207,6 +208,7 @@ object ConversationController extends Controller:
               inline = inline,
               raw = raw,
               uiLocale = uiLocale,
+              ip = ip,
             )
           case ConversationResult.RegistrationElsewhere(home, registered, conversation) =>
             handOver(
@@ -221,6 +223,7 @@ object ConversationController extends Controller:
               inline = inline,
               raw = raw,
               uiLocale = uiLocale,
+              ip = ip,
             )
           case rendered => conversationRenderService.renderSubmit(rendered, record, uiLocale)
       yield result match
@@ -260,9 +263,13 @@ object ConversationController extends Controller:
       inline: Boolean,
       raw: Chunk[Byte],
       uiLocale: Option[String],
-  ): ZIO[CellHandoff & ConversationRouter & ConversationRenderService, Throwable | Error, Response] =
+      ip: Option[String],
+  ): ZIO[CellHandoff & ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable | Error, Response] =
     for
       render <- ZIO.service[ConversationRenderService]
+      // The redirect URI as the client registered it, which is what the cell that takes the request accepts (`CellHandoff.withRegisteredRedirect`).
+      client <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(record.clientId))
+      registeredRedirects = client.fold(Set.empty[String])(_.redirectUris)
       cookie <- ZIO.fromOption(request.cookie(ConversationCookie.name)).orElseFail(Error.BadRequest)
       response <-
         if !HandoffDirective.forwarded(request) then
@@ -276,7 +283,12 @@ object ConversationController extends Controller:
                 CellHandoff.Sealing(
                   to = home,
                   purpose = purpose,
-                  params = CellHandoff.paramsOf(record, credential),
+                  // The address is the login hint of an `address` seal only: the conversation that starts for it knows its user. A registration carries the credential it verified
+                  // in `registered`, and a conversation that began knowing the user would skip the check that the address is not held (a held address is refused).
+                  params = CellHandoff.withRegisteredRedirect(
+                    CellHandoff.paramsOf(record, credential.filter(_ => purpose == CellHandoff.Purpose.Address)),
+                    registeredRedirects,
+                  ),
                   pushed = false,
                   uiLocale = uiLocale,
                   inline = inline,
@@ -286,6 +298,7 @@ object ConversationController extends Controller:
                   passkeyRequest = passkeyRequest,
                   registered = registered,
                   conversation = Some(record),
+                  ip = ip,
                 ),
               ),
             ).either
@@ -294,6 +307,12 @@ object ConversationController extends Controller:
               case Left(noKey: CellHandoff.NoKey) =>
                 Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
                   render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+              // The conversation has been handed over as often as one may be, or a passkey assertion that was handed once is presented again: nothing is sent.
+              case Left(CellHandoff.BudgetExhausted) =>
+                AuthMetrics.handoffBudget(purpose.wire) *> Observability.setError("handoff_budget") *>
+                  render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+              case Left(CellHandoff.AssertionUsed) =>
+                Observability.setError("handoff_assertion_used") *> ZIO.fail(Error.ConversationExpired)
               case Left(failure) => ZIO.fail(failure)
               case Right(seal) =>
                 ZIO.serviceWithZIO[ConversationRouter](_.keep(authId, record)).flatMap:
@@ -305,20 +324,20 @@ object ConversationController extends Controller:
     yield response
 
   /** A registration another cell verified and handed to this one, for the conversation `authId` this cell has just started for it
-    * (`AuthorizeEndpointController.registeredRoute`). */
+    * (`AuthorizeEndpointController.registeredRoute`). `ip` is the sealed address of the client. */
   def registered(
       request: Request,
       authId: AuthId,
       clientId: ClientId,
       registered: CellHandoff.Registered,
       inline: Boolean,
-  ): ZIO[ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable, Response] =
+      ip: Option[String],
+  ): ZIO[ConversationRouter & ConversationRenderService, Throwable, Response] =
     (for
       router <- ZIO.service[ConversationRouter]
       conversationRenderService <- ZIO.service[ConversationRenderService]
       _ <- Observability.setAuth(authId.toString, clientId)
-      ipHeader <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getIpHeader(clientId))
-      ip = ClientIp.fromRequest(request, ipHeader)
+      // The address the first cell read from the client's request, which is sealed: the request of this one is the edge's own.
       _ <- ZIO.foreachDiscard(ip)(Observability.setIp)
       uiLocale = UiLocales.submitted(request)
       (result, record) <- router.submitRegistered(authId, registered, uiLocale, ip)
@@ -335,13 +354,13 @@ object ConversationController extends Controller:
       authId: AuthId,
       clientId: ClientId,
       passkeyRequest: Option[String],
+      ip: Option[String],
   ): ZIO[ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable, Response] =
     (for
       router <- ZIO.service[ConversationRouter]
       conversationRenderService <- ZIO.service[ConversationRenderService]
       _ <- Observability.setAuth(authId.toString, clientId)
-      ipHeader <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getIpHeader(clientId))
-      ip = ClientIp.fromRequest(request, ipHeader)
+      // The address the first cell read from the client's request, which is sealed: the request of this one is the edge's own.
       _ <- ZIO.foreachDiscard(ip)(Observability.setIp)
       body <- (passkeyRequest match
         case None => request.formAs[LoginPasswordSubmission]

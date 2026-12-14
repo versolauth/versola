@@ -945,7 +945,9 @@ object ConversationRouterSpec extends UnitSpecBase:
         env.conversationRepository.overwrite.calls.isEmpty,
       )
     },
-    test("the conversation that was kept re-emits the same registration when the same code is submitted again, and does not drift a step on each retry") {
+    test(
+      "the conversation that was kept re-emits the same registration when the same code is submitted again, and does not drift a step on each retry",
+    ) {
       val env = Env(TestEnvConfig.cellCoreConfig)
       def submitted = env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None).map(_._1)
       def keptOf(result: ConversationResult.Render) = result match
@@ -1204,7 +1206,9 @@ object ConversationRouterSpec extends UnitSpecBase:
         )
       },
       // versolauth/versola#1046: a cell that does not find the address asks the directory before it treats it as new.
-      test("a cell hands the sign-in to the cell that holds the address: nothing is sent or written here, the controller seals it and keeps the conversation") {
+      test(
+        "a cell hands the sign-in to the cell that holds the address: nothing is sent or written here, the controller seals it and keeps the conversation",
+      ) {
         val env = Env(TestEnvConfig.cellCoreConfig)
         val home = RoutingKey.CellId.parse("kz-2").toOption.get
         val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")

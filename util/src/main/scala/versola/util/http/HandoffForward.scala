@@ -54,12 +54,12 @@ object HandoffForward:
     *   answers with when it cannot hand the sign-in over
     */
   final case class Directive(error: String, cell: String, seal: String, replay: Boolean, @jsonExplicitNull fallback: Option[String])
-      derives JsonCodec
+    derives JsonCodec
 
   /** What an edge posts to [[Intake]].
     *
     * @param seal as in [[Directive]]
-    * @param body the body of the original request as base64url, only when [[Directive.replay]]
-    * @param contentType the `Content-Type` of the original request, with its body
+    * @param body the body of the original request as base64url, only when [[Directive.replay]]; the cell reads it as an
+    *   `application/x-www-form-urlencoded` form whatever the request that carried it said, since the seal covers the bytes and not their type
     */
-  final case class Envelope(seal: String, @jsonExplicitNull body: Option[String], @jsonExplicitNull contentType: Option[String]) derives JsonCodec
+  final case class Envelope(seal: String, @jsonExplicitNull body: Option[String]) derives JsonCodec

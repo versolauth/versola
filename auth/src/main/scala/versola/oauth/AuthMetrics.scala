@@ -97,6 +97,21 @@ object AuthMetrics:
   def handoffTaken(purpose: String): UIO[Unit] =
     handoffTakenTotal.tagged(label("purpose", purpose)).increment
 
+  private val handoffCellUnknownTotal = Metric.counter("auth_handoff_cell_unknown_total")
+
+  /** A browser's session names a cell that central does not list, so no request can be handed to it: the request goes on as a sign-in without the
+    * session, as for an unknown cookie. `purpose` is the purpose the seal would have had. A rise is a session of a cell that was deleted without a
+    * heir, or a cell this auth has not read yet. */
+  def handoffCellUnknown(purpose: String): UIO[Unit] =
+    handoffCellUnknownTotal.tagged(label("purpose", purpose)).increment
+
+  private val handoffBudgetTotal = Metric.counter("auth_handoff_budget_total")
+
+  /** A sign-in that stays in this cell was handed over as often as one may be ([[versola.oauth.handoff.CellHandoff.HandoffsPerConversation]]): the
+    * person is told the step is unavailable. `purpose` is the purpose of the seal that was refused. */
+  def handoffBudget(purpose: String): UIO[Unit] =
+    handoffBudgetTotal.tagged(label("purpose", purpose)).increment
+
   def authorizeOutcome(response: AuthorizeResponse): UIO[Unit] =
     response match
       case _: AuthorizeResponse.Authorized => authorize("silent")

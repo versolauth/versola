@@ -1,8 +1,8 @@
 package versola.oauth.authorize.model
 
 import versola.oauth.conversation.model.{AuthId, ConversationRecord}
-import versola.util.{Email, Phone, RoutingKey}
 import versola.oauth.model.AuthorizationCode
+import versola.util.{Email, Phone, RoutingKey}
 import zio.http.URL
 
 sealed trait AuthorizeResponse

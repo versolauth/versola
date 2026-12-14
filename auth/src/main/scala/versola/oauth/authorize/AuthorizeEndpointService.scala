@@ -477,7 +477,10 @@ object AuthorizeEndpointService:
         // told, here. A cell that has no cells to hand to has no limit of its own to apply (a request this cell was handed was held to it already).
         _ <- ZIO
           .fail(Error.ParametersTooLarge(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode))
-          .when(config.cellId.isDefined && !handed && CellHandoff.paramsOf(conversation, None).toJson.getBytes(StandardCharsets.UTF_8).length > CellHandoff.MaxParametersBytes)
+          .when(config.cellId.isDefined && !handed && CellHandoff.paramsOf(
+            conversation,
+            None,
+          ).toJson.getBytes(StandardCharsets.UTF_8).length > CellHandoff.MaxParametersBytes)
         authConversationTtl <- configurationService.getAuthConversationTtl(request.clientId)
         _ <- conversationRepository.create(authId, conversation, authConversationTtl)
         _ <- AuthMetrics.conversationStarted(conversation)

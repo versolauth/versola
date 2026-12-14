@@ -9,8 +9,9 @@ import versola.oauth.session.SessionRepository
 import versola.oauth.session.model.{PublicSessionId, SupersededSession}
 import versola.user.given
 import versola.user.model.UserId
-import versola.util.{Base64, CoreConfig, Dpop, Email, Es256Jwt, JWT, Phone, RoutingKey}
 import versola.util.http.HandoffForward
+import versola.util.{Base64, CoreConfig, Dpop, Email, Es256Jwt, JWT, Phone, RoutingKey}
+import zio.http.URL
 import zio.json.*
 import zio.json.ast.Json
 import zio.{Chunk, Clock, Duration, IO, Task, UIO, ZIO, ZLayer, durationInt}
@@ -77,12 +78,33 @@ object CellHandoff:
     * own sessions: the session and its user. The cell where the sign-in finishes has the session ended through central, and this cell
     * ends it on that request only when it has this record ([[handedSessionKey]]). Without it any cell could have any session of any
     * user ended by naming it; with it, a session is ended only after its own cell gave it up. */
-  val HandedSessions = "cell-handed-session"
+  val HandedSessions = "cell handed session"
 
   /** How long after a handoff the session it replaces may be ended on the word of another cell: the time a sign-in is given to
     * finish in the cell it was handed to. Bounded by what the store of such records holds (`PostgresClientAssertionRepository`);
     * a sign-in that takes longer leaves the session to expire, as one that cannot be ended for any other reason does. */
   val HandedSessionLifetime: Duration = 15.minutes
+
+  /** What the id of a seal is recorded under by the cell that takes it, once. A name with spaces, as the others ([[HandedSessions]]). */
+  val HandedSeals = "cell handoff"
+
+  /** What the slots of the hand-offs of one conversation are recorded under ([[HandoffsPerConversation]]). Like [[HandedSessions]] and the name the ids of
+    * seals are recorded under, a name with spaces: no client id has one (`^[a-z][a-z0-9-]*$`), so the record of none of a client's assertions is one of these. */
+  val HandoffSlots = "cell handoff slots"
+
+  /** The most a sign-in that stays in a cell may be handed over: each of its requests that the other cell takes is one, and a person who types
+    * addresses of other cells again and again, or a script, is refused after this many. The conversation of the first cell keeps its step. */
+  val HandoffsPerConversation: Int = 5
+
+  /** The hand-offs of a conversation are all taken: the sign-in stays where it is, and the person is told the step is unavailable. */
+  case object BudgetExhausted extends RuntimeException("the sign-in has been handed over as often as one may be")
+
+  /** What the bodies of passkey assertions handed over are recorded under ([[AssertionUsed]]); a name with spaces, as the others. */
+  val HandedAssertions = "cell handed assertions"
+
+  /** A passkey assertion that was handed over once is presented again in the conversation that stays behind: an assertion is good once, as in a cell
+    * of one, and is not sent again. */
+  case object AssertionUsed extends RuntimeException("the passkey assertion was handed over before")
 
   def handedSessionKey(userId: UserId, sessionId: PublicSessionId): String = s"$userId:$sessionId"
 
@@ -137,6 +159,8 @@ object CellHandoff:
     * @param registered what the first cell verified, for a registration
     * @param superseded the session the browser had in the first cell when the sign-in was started there, which a sign-in that finishes in the
     *   receiving cell replaces: that cell has it ended through central once the sign-in is finished, as the first cell would have ended it itself
+    * @param ip the address of the client as the first cell read it by the header the tenant names, for every purpose: the request the receiving cell is
+    *   posted comes from the edge, and no header of it is the client's, so this is the address its audit and antifraud records have
     */
   final case class Payload(
       params: Map[String, List[String]],
@@ -148,6 +172,7 @@ object CellHandoff:
       passkeyRequest: Option[String],
       registered: Option[RegisteredPayload],
       superseded: Option[SupersededSession],
+      ip: Option[String],
   ) derives JsonCodec:
 
     /** Whether the payload has what its purpose requires and nothing that purpose has no use for: a seal that does not is not one a cell makes. */
@@ -160,7 +185,7 @@ object CellHandoff:
 
   /** What the first cell says of a credential it verified, as it is carried: exactly one of the email and the phone number. */
   final case class RegisteredPayload(email: Option[Email], phone: Option[Phone], verified: PassedFactorRecord, tenantId: TenantId)
-      derives JsonCodec:
+    derives JsonCodec:
     /** `None` unless exactly one of the email and the phone number is there. */
     def registered: Option[Registered] =
       (email, phone) match
@@ -195,7 +220,20 @@ object CellHandoff:
       passkeyRequest: Option[String],
       registered: Option[Registered],
       conversation: Option[ConversationRecord],
+      ip: Option[String],
   )
+
+  /** `params` with the `redirect_uri` as the client registered it. A request is accepted only when its `redirect_uri` is, character for character, one the
+    * client registered (RFC 6749 §3.1.2.3), and the one a cell holds is a parsed URL, which writes itself back normalized (`%20` in a query as `+`): sent like
+    * that, the cell that is handed the request would refuse a redirect the first cell accepted. The registered string that normalizes to the same URL is
+    * the one the request was accepted with. */
+  def withRegisteredRedirect(params: Map[String, List[String]], registered: Set[String]): Map[String, List[String]] =
+    params.get("redirect_uri") match
+      case Some(List(written)) if !registered.contains(written) =>
+        registered
+          .find(candidate => URL.decode(candidate).toOption.exists(_.encode == written))
+          .fold(params)(exact => params.updated("redirect_uri", List(exact)))
+      case _ => params
 
   /** What a seal keeps of a conversation cookie. */
   def cookieDigest(content: String): String =
@@ -286,9 +324,12 @@ object CellHandoff:
               tenantId = registered.tenantId,
             ),
           superseded = superseded,
+          ip = sealing.ip,
         )
         // What the purpose requires is made here, not left to the cell that opens the seal to find missing.
-        _ <- ZIO.fail(IllegalStateException(s"a ${sealing.purpose.wire} seal is not made of what it requires")).unless(payload.completeFor(sealing.purpose))
+        _ <- ZIO.fail(
+          IllegalStateException(s"a ${sealing.purpose.wire} seal is not made of what it requires"),
+        ).unless(payload.completeFor(sealing.purpose))
         body <- ZIO.fromEither(payload.toJsonAST).mapError(IllegalStateException(_))
         jws <- JWT.serialize(
           claims = JWT.Claims(
@@ -302,10 +343,35 @@ object CellHandoff:
         )
         // Every seal is measured: how large the requests of the clients come.
         _ <- AuthMetrics.handoffSealed(sealing.purpose.wire, jws.length)
-        _ <- ZIO.fail(IllegalStateException(s"a seal of ${jws.length} characters is over what an edge sends")).when(jws.length > HandoffForward.MaxSealChars)
-        // Recorded once the value is known to be one that can be sent: a value that is not sent leaves no record.
+        _ <- ZIO.fail(
+          IllegalStateException(s"a seal of ${jws.length} characters is over what an edge sends"),
+        ).when(jws.length > HandoffForward.MaxSealChars)
+        // Taken once the value is known to be one that can be sent: a value that is not sent leaves no record, and uses no slot.
+        _ <- ZIO.foreachDiscard(sealing.cookie)(takeSlot)
+        _ <- ZIO.foreachDiscard(sealing.body.filter(_ => sealing.passkeyRequest.isDefined))(takeAssertion(_))
         _ <- recording
       yield jws
+
+    /** One of the [[HandoffsPerConversation]] slots of the conversation whose cookie is `content`, kept as long as a conversation is (the longest it can live
+      * is under what the store keeps a record, 24 minutes): [[BudgetExhausted]] when they are all taken. The slots are records of what is seen once,
+      * which is what the store is for, so that no table is added and no field of the conversation changes. */
+    private def takeSlot(content: String): Task[Unit] =
+      val digest = cookieDigest(content)
+      def free(now: Instant)(taken: Boolean, slot: Int): Task[Boolean] =
+        if taken then ZIO.succeed(true)
+        else records.recordIfAbsent(clientId = HandoffSlots, jti = s"$digest:$slot", expiresAt = now.plus(HandedSessionLifetime))
+      for
+        now <- Clock.instant
+        taken <- ZIO.foldLeft(1 to HandoffsPerConversation)(false)(free(now))
+        _ <- ZIO.fail(BudgetExhausted).unless(taken)
+      yield ()
+
+    /** Records the assertion a passkey submission carries as handed over: the conversation that stays behind has the challenge it answered still, so the
+      * second presentation of the same assertion would be a second sign-in. */
+    private def takeAssertion(body: Chunk[Byte]): Task[Unit] =
+      Clock.instant.flatMap: now =>
+        records.recordIfAbsent(clientId = HandedAssertions, jti = bodyDigest(body), expiresAt = now.plus(HandedSessionLifetime))
+          .flatMap(fresh => ZIO.fail(AssertionUsed).unless(fresh).unit)
 
     /** The session this sign-in replaces, as the home cell can name it: the one handed here with the sign-in, or this cell's own, by its
       * public id, and what is to be done to record it as handed over ([[CellHandoff.HandedSessions]]), which the caller does only once the value

@@ -56,5 +56,5 @@ object ProxyHeaders:
     def dropped(header: Header): Boolean =
       val name = header.headerName.toLowerCase
       ConnectionSpecific.contains(name) || named.contains(name) || Forwarding.contains(name) || Control.contains(name) ||
-        name.startsWith(ForwardingPrefix)
+      name.startsWith(ForwardingPrefix)
     Headers(headers.iterator.filterNot(dropped).toList)

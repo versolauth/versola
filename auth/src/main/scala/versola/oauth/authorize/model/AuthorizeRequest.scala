@@ -6,8 +6,8 @@ import versola.oauth.model.{CodeChallenge, CodeChallengeMethod, Nonce, State}
 import versola.oauth.session.model.SessionId
 import versola.oauth.userinfo.model.RequestedClaims
 import versola.util.{Email, Phone, RoutingKey}
-import zio.json.EncoderOps
 import zio.http.URL
+import zio.json.EncoderOps
 import zio.prelude.{NonEmptyList, NonEmptySet}
 
 private[authorize] case class AuthorizeRequest(

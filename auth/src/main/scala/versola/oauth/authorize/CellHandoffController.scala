@@ -10,8 +10,8 @@ import versola.oauth.conversation.{ConversationController, ConversationRenderSer
 import versola.oauth.handoff.CellHandoff
 import versola.oauth.model.ConversationCookie
 import versola.oauth.session.model.SupersededSession
-import versola.util.{Base64, CoreConfig}
 import versola.util.http.{Controller, HandoffForward, Observability}
+import versola.util.{Base64, CoreConfig}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -53,6 +53,8 @@ object CellHandoffController extends Controller:
         case CellHandoff.Refused.Expired | CellHandoff.Refused.Replayed | CellHandoff.Refused.Elsewhere | CellHandoff.Refused.AnotherBrowser |
             CellHandoff.Refused.Malformed | CellHandoff.Refused.Forged =>
           expiredPage(request, known)
+        // What no honest edge sends: too large is `413`, as a body over the limit is on every route of this auth, the rest a bare `400`.
+        case CellHandoff.Refused.TooLarge => ZIO.succeed(Response.status(Status.RequestEntityTooLarge))
         case _ => ZIO.succeed(Response.badRequest)
       ).map(_.addHeader(HandoffForward.RefusedHeader, refused.code).addHeader(Header.CacheControl.NoStore))
 
@@ -97,13 +99,13 @@ object CellHandoffController extends Controller:
         case (None, None) => render.renderExpiredUnknown(UiLocales.resolve(request))
     yield response
 
-  /** What the id of a seal is recorded under in the store of client assertions, which is a set of values taken once until they expire and nothing
-    * more. No client id has a space, so no assertion of a client shares the name. */
-  private val HandedSeals = "cell handoff"
-
   /** Records the id of a seal that was opened, for as long as the seal could still be opened. `false` when it was recorded before. */
   private def recordTaken(opened: CellHandoff.Opened): ZIO[ClientAssertionRepository, Throwable, Boolean] =
-    ZIO.serviceWithZIO[ClientAssertionRepository](_.recordIfAbsent(clientId = HandedSeals, jti = opened.jti, expiresAt = opened.expiresAt))
+    ZIO.serviceWithZIO[ClientAssertionRepository](_.recordIfAbsent(
+      clientId = CellHandoff.HandedSeals,
+      jti = opened.jti,
+      expiresAt = opened.expiresAt,
+    ))
 
   /** The body of the intake, read as a stream bounded by [[HandoffForward.MaxEnvelopeBytes]] and decoded. */
   private def envelope(request: Request): IO[CellHandoff.Refused, HandoffForward.Envelope] =
@@ -111,16 +113,18 @@ object CellHandoffController extends Controller:
       _ <- ZIO.fail(CellHandoff.Refused.TooLarge).when(request.body.knownContentLength.exists(_ > HandoffForward.MaxEnvelopeBytes))
       bytes <- request.body.asStream.take(HandoffForward.MaxEnvelopeBytes.toLong + 1).runCollect.orElseFail(CellHandoff.Refused.Malformed)
       _ <- ZIO.fail(CellHandoff.Refused.TooLarge).when(bytes.length > HandoffForward.MaxEnvelopeBytes)
-      decoded <- ZIO.fromEither(String(bytes.toArray, StandardCharsets.UTF_8).fromJson[HandoffForward.Envelope]).orElseFail(CellHandoff.Refused.Malformed)
+      decoded <-
+        ZIO.fromEither(String(bytes.toArray, StandardCharsets.UTF_8).fromJson[HandoffForward.Envelope]).orElseFail(CellHandoff.Refused.Malformed)
     yield decoded
 
-  /** The request the browser made, as this cell is to take it: what the edge posted carries the body and its type, and the locale the person picked on the
-    * page, which is a query parameter and does not come with the body. Everything else (cookies, user agent, the address the edge saw) is the
+  /** The request the browser made, as this cell is to take it: what the edge posted carries the body, which is always read as a form (the content type of
+    * the envelope is not asked, so no other type is ever parsed, as multipart is), and the locale the person picked on the page, which is a query
+    * parameter and does not come with the body. Everything else (cookies, user agent, the address the edge saw) is the
     * intake request's, which the edge builds from the browser's. */
-  private def replayed(request: Request, body: Option[Chunk[Byte]], contentType: Option[String], uiLocale: Option[String]): Request =
+  private def replayed(request: Request, body: Option[Chunk[Byte]], uiLocale: Option[String]): Request =
     val located = request.updateURL(UiLocales.withLocale(_, uiLocale.filter(UiLocales.isValid)))
     body.fold(located): bytes =>
-      val typed = contentType.flatMap(value => MediaType.forContentType(value)).getOrElse(MediaType.application.`x-www-form-urlencoded`)
+      val typed = MediaType.application.`x-www-form-urlencoded`
       located.copy(body = Body.fromChunk(bytes).contentType(typed)).removeHeader(Header.ContentType).addHeader(Header.ContentType(typed))
 
   private def take(request: Request): ZIO[Env, Throwable, Response] =
@@ -162,30 +166,39 @@ object CellHandoffController extends Controller:
       yield body
     checked match
       case Left(refused) => refusal(refused, request, Known.Sealed(payload.params))
-      case Right(body) => start(replayed(request, body, sent.contentType, payload.uiLocale), opened)
+      case Right(body) => start(replayed(request, body, payload.uiLocale), opened)
 
   private def start(request: Request, opened: CellHandoff.Opened): ZIO[Env, Throwable, Response] =
     val payload = opened.payload
-    ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(payload.params.view.mapValues(Chunk.fromIterable).toMap, request)).foldZIO(
+    // A registration is of the credential it carries (`registered`), whoever holds it by now: a login hint would start the conversation knowing the user of that
+    // address, which no check that the address is not held would then run for.
+    val params = if opened.purpose == CellHandoff.Purpose.Registration then payload.params - "login_hint" else payload.params
+    ZIO.serviceWithZIO[AuthorizeRequestParser](_.validate(params.view.mapValues(Chunk.fromIterable).toMap, request)).foldZIO(
       {
         // The request is not one this cell would start, and is answered as the request at `/authorize` is: an error of the client's, or a plain 400.
         case error: Error => AuthorizeEndpointController.answered(ZIO.fail(error))
         case failure => ZIO.fail(failure)
       },
-      authorizeRequest =>
-        // Taken once the request is known to be one this cell would start, and before anything is started for it.
-        recordTaken(opened).flatMap:
-          case false => refusal(CellHandoff.Refused.Replayed, request, Known.Validated(authorizeRequest))
-          case true =>
-            AuthMetrics.handoffTaken(opened.purpose.wire) *>
-              AuthorizeEndpointController.answered(finish(request, opened, authorizeRequest))
-                // The seal is gone and the person cannot present it again: a failure to start what it was for is a sign-in that cannot go on.
-                .catchAllCause: cause =>
-                  cause.failureOption match
-                    case _ if cause.isInterruptedOnly => ZIO.failCause(cause)
-                    case _ =>
-                      Observability.errorResponse(cause.failureOption.getOrElse(cause.squash)) *>
-                        expiredPage(request, Known.Validated(authorizeRequest)),
+      validated =>
+        // Only a seal made for the session of the browser (`sso`) may be answered from the session cookie this request brings, which is the browser's: for
+        // every other purpose the sign-in starts as a new one, whatever session cookie the browser holds, so that no cookie of this cell makes a code of
+        // an address, a submission, a registration or a request that was handed here.
+        val authorizeRequest = if opened.purpose == CellHandoff.Purpose.Sso then validated else validated.copy(sessionId = None, sessionCell = None)
+        // The address of the client is the one the first cell sealed: this request comes from the edge.
+        ZIO.foreachDiscard(opened.payload.ip)(Observability.setIp) *>
+          // Taken once the request is known to be one this cell would start, and before anything is started for it.
+          recordTaken(opened).flatMap:
+            case false => refusal(CellHandoff.Refused.Replayed, request, Known.Validated(authorizeRequest))
+            case true =>
+              AuthMetrics.handoffTaken(opened.purpose.wire) *>
+                AuthorizeEndpointController.answered(finish(request, opened, authorizeRequest))
+                  // The seal is gone and the person cannot present it again: a failure to start what it was for is a sign-in that cannot go on.
+                  .catchAllCause: cause =>
+                    cause.failureOption match
+                      case _ if cause.isInterruptedOnly => ZIO.failCause(cause)
+                      case _ =>
+                        Observability.errorResponse(cause.failureOption.getOrElse(cause.squash)) *>
+                          expiredPage(request, Known.Validated(authorizeRequest)),
     )
 
   /** Starts the sign-in as `/authorize` does and goes on with it as the purpose says. */
@@ -195,33 +208,49 @@ object CellHandoffController extends Controller:
       // A sign-in from an address that a user of this cell holds: the conversation starts with the address as its login hint, and the browser is sent
       // to it (`303 /challenge`).
       case CellHandoff.Purpose.Address =>
-        authorized(authorizeRequest, payload.pushed, handed = true, payload.superseded): (_, _, started) =>
-          ZIO.succeed(if payload.inline then ConversationController.inlineAnswer(None, started) else started)
+        authorized(authorizeRequest = authorizeRequest, pushed = payload.pushed, handed = true, superseded = payload.superseded, ip = payload.ip):
+          (_, _, started) =>
+            ZIO.succeed(if payload.inline then ConversationController.inlineAnswer(None, started) else started)
       // What a person typed that names a user of this cell: checked in the conversation that starts, so that they are not asked twice.
       case CellHandoff.Purpose.Submission =>
-        authorized(authorizeRequest, payload.pushed, handed = false, payload.superseded): (authId, clientId, started) =>
-          ConversationController.handed(request, authId, clientId, payload.passkeyRequest).map(withStartedCookie(_, started))
+        authorized(authorizeRequest = authorizeRequest, pushed = payload.pushed, handed = true, superseded = payload.superseded, ip = payload.ip):
+          (authId, clientId, started) =>
+            ConversationController.handed(request, authId, clientId, payload.passkeyRequest, payload.ip).map(withStartedCookie(_, started))
       // What another cell verified, for a registration this cell takes.
       case CellHandoff.Purpose.Registration =>
         payload.registered.flatMap(_.registered) match
           case None => ZIO.fail(IllegalStateException("a registration seal carries no registration"))
           case Some(registered) =>
-            authorized(authorizeRequest, payload.pushed, handed = true, payload.superseded): (authId, clientId, started) =>
-              ConversationController.registered(request, authId, clientId, registered, payload.inline).map(withStartedCookie(_, started))
+            authorized(
+              authorizeRequest = authorizeRequest,
+              pushed = payload.pushed,
+              handed = true,
+              superseded = payload.superseded,
+              ip = payload.ip,
+            ): (authId, clientId, started) =>
+              ConversationController.registered(request, authId, clientId, registered, payload.inline, payload.ip).map(withStartedCookie(_, started))
       // The request as it was made, for the cell the browser's session lives in, which starts it as at `/authorize`: the session cookie is the browser's, and the
       // request has been handed once, so it is not handed on.
       case CellHandoff.Purpose.Authorize | CellHandoff.Purpose.Sso =>
-        authorized(authorizeRequest, payload.pushed, handed = opened.purpose == CellHandoff.Purpose.Authorize, if opened.purpose == CellHandoff.Purpose.Authorize then payload.superseded else None)((_, _, started) => ZIO.succeed(started))
+        val asAuthorize = opened.purpose == CellHandoff.Purpose.Authorize
+        authorized(
+          authorizeRequest = authorizeRequest,
+          pushed = payload.pushed,
+          handed = asAuthorize,
+          superseded = payload.superseded.filter(_ => asAuthorize),
+          ip = payload.ip,
+        )((_, _, started) => ZIO.succeed(started))
 
   private def authorized(
       authorizeRequest: AuthorizeRequest,
       pushed: Boolean,
       handed: Boolean,
       superseded: Option[SupersededSession],
+      ip: Option[String],
   )(
       finish: (AuthId, ClientId, Response) => ZIO[Env, Throwable, Response],
   ): ZIO[Env, Throwable | Error, Response] =
-    AuthorizeEndpointController.authorizeAnd(authorizeRequest, par = pushed, handed = handed): (authId, started) =>
+    AuthorizeEndpointController.authorizeAnd(authorizeRequest, par = pushed, handed = handed, ip = ip): (authId, started) =>
       ZIO.foreachDiscard(superseded)(session => ZIO.serviceWithZIO[ConversationRouter](_.supersedes(authId, session))) *>
         finish(authId, authorizeRequest.clientId, started)
 

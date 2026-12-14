@@ -96,17 +96,35 @@ object HandoffRelay:
       case other => depth < 8 && look(other.getCause, depth + 1)
     look(failure, 0)
 
-  /** The redirect target a directive carries, when it is an absolute `http` or `https` URL: what a cell wrote, and not trusted for more than that. */
-  private[edge] def fallbackOf(directive: HandoffForward.Directive): Option[URL] =
-    directive.fallback.filter(_.forall(c => c > ' ' && c != '\u007f')).flatMap(URL.decode(_).toOption).filter: url =>
-      url.isAbsolute && url.scheme.exists(scheme => scheme == Scheme.HTTP || scheme == Scheme.HTTPS)
+  /** The longest `fallback` taken: a redirect URI the client registered, `error`, `state` (held to 128 characters) and `iss`. */
+  private[edge] val MaxFallbackChars = 4096
 
-  /** The envelope edge posts: the seal, and the body and its type when the directive says the body is to be sent with it. */
-  private[edge] def envelopeOf(directive: HandoffForward.Directive, request: Request, body: Chunk[Byte]): HandoffForward.Envelope =
+  /** The hosts to which `http` is allowed, which is how a client in development is registered; every other redirect is `https`. */
+  private val LoopbackHosts = Set("localhost", "127.0.0.1", "[::1]", "::1")
+
+  /** The redirect target a directive carries: what a cell wrote, and not trusted for more than that. It is taken only when it is an absolute `https`
+    * URL (or `http` to a loopback host), with no user information (`https://client@attacker/` is a redirect to the attacker), no control character,
+    * space or backslash (a browser reads `\` as `/`), and no longer than [[MaxFallbackChars]]. Anything else is no fallback, and the browser is given the `503`. */
+  private[edge] def fallbackOf(directive: HandoffForward.Directive): Option[URL] =
+    def withoutUserInfo(value: String): Boolean =
+      val afterScheme = value.indexOf("://") match
+        case -1 => value
+        case at => value.drop(at + 3)
+      !afterScheme.takeWhile(c => c != '/' && c != '?' && c != '#').contains('@')
+    directive.fallback
+      .filter(value => value.length <= MaxFallbackChars && value.forall(c => c > ' ' && c != '\u007f' && c != '\\') && withoutUserInfo(value))
+      .flatMap(URL.decode(_).toOption)
+      .filter: url =>
+        url.isAbsolute && url.host.exists(_.nonEmpty) &&
+          (url.scheme.contains(Scheme.HTTPS) || (url.scheme.contains(Scheme.HTTP) && url.host.exists(host =>
+            LoopbackHosts.contains(host.toLowerCase),
+          )))
+
+  /** The envelope edge posts: the seal, and the body when the directive says the body is to be sent with it. */
+  private[edge] def envelopeOf(directive: HandoffForward.Directive, body: Chunk[Byte]): HandoffForward.Envelope =
     HandoffForward.Envelope(
       seal = directive.seal,
       body = Option.when(directive.replay)(Base64.getUrlEncoder.withoutPadding.encodeToString(body.toArray)),
-      contentType = Option.when(directive.replay)(request.rawHeader(Header.ContentType)).flatten,
     )
 
   /** The request to the target: the intake of the cell, with the allow-list of what the browser sent. Cookies as they were, less edge's own session. */
@@ -162,7 +180,7 @@ object HandoffRelay:
             case None => failed(Outcome.TargetUnknown, fallback, None)
             case Some(target) if answering.exists(_.id == target.id) => failed(Outcome.TargetSame, fallback, None)
             case Some(target) =>
-              val envelope = envelopeOf(directive, request, body)
+              val envelope = envelopeOf(directive, body)
               val outgoingRequest = outgoing(config, target, request, envelope)
               if outgoingRequest.body.knownContentLength.exists(_ > HandoffForward.MaxEnvelopeBytes) then failed(Outcome.TooLarge, fallback, None)
               else
@@ -173,8 +191,7 @@ object HandoffRelay:
                         case None => failed(Outcome.Failed, fallback, None)
                         case Some(Left(failure)) =>
                           failed(if notConnected(failure) then Outcome.Unreachable else Outcome.Failed, fallback, Some(failure))
-                        case Some(Right(response)) => answered(cells, target, response, fallback, failed)
-                      )
+                        case Some(Right(response)) => answered(cells, target, response, fallback, failed))
 
   /** What the target answered. `421` is never passed on, and an answer that says no cell is there to serve (an ingress's) is a failure, as it is
     * for any request. */
@@ -189,8 +206,9 @@ object HandoffRelay:
     else if CellHealth.refused(response.status, response.headers) then
       cells.didNotServe(target.id) *> failed(Outcome.Failed, fallback, None)
     else
+      // The cell says why it refused so that this edge can count it; the browser is not told, it has the page.
       val refused = response.headers.get(HandoffForward.RefusedHeader).isDefined
-      count(if refused then Outcome.Refused else Outcome.Relayed).as(response)
+      count(if refused then Outcome.Refused else Outcome.Relayed).as(response.removeHeader(HandoffForward.RefusedHeader))
 
   /** One try, and one more after [[RetryAfterMillis]] when no connection was made. A cell that could not be connected to is set aside as for any request. */
   private def hop(cells: CellTable, target: EdgeCell, outgoing: Request): ZIO[IssuerFront.Upstream, Nothing, Either[Throwable, Response]] =

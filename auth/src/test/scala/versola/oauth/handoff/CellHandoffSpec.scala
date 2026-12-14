@@ -217,6 +217,7 @@ object CellHandoffSpec extends UnitSpecBase:
       passkeyRequest = passkeyRequest,
       registered = registered,
       superseded = None,
+      ip = None,
     ).toJsonAST.toOption.get
 
   private val verifiedAt = Instant.ofEpochSecond(1_000)
@@ -230,7 +231,6 @@ object CellHandoffSpec extends UnitSpecBase:
 
   private val passkey =
     Some("""{"challenge":"yBO3RR9k3zWpZQ1p0y2v8hLWZ0fE5jvD0cT3qk0jVqQ","rpId":"example.com","timeout":60000,"userVerification":"preferred"}""")
-
 
   private val formBody = "login=user&password=secret"
   private val bodyBytes = Chunk.fromArray(formBody.getBytes(StandardCharsets.UTF_8))
@@ -252,6 +252,7 @@ object CellHandoffSpec extends UnitSpecBase:
       passkeyRequest = Option.when(purpose == CellHandoff.Purpose.Submission)(passkey.get),
       registered = Option.when(purpose == CellHandoff.Purpose.Registration)(registered),
       conversation = Option.when(purpose != CellHandoff.Purpose.Sso)(rec),
+      ip = Some("198.51.100.7"),
     )
 
   private def address(handoff: CellHandoff, rec: ConversationRecord = record): Task[String] =
@@ -456,8 +457,9 @@ object CellHandoffSpec extends UnitSpecBase:
         for
           second <- at(Some("kz-2"))
           byEmail <- sealedFor(CellHandoff.Purpose.Registration)(identity).flatMap(second.open)
-          byPhone <- sealedFor(CellHandoff.Purpose.Registration)(_.copy(registered = Some(registered.copy(credential = Right(Phone("+15551234567"))))))
-            .flatMap(second.open)
+          byPhone <-
+            sealedFor(CellHandoff.Purpose.Registration)(_.copy(registered = Some(registered.copy(credential = Right(Phone("+15551234567"))))))
+              .flatMap(second.open)
         yield assertTrue(
           byEmail.purpose == CellHandoff.Purpose.Registration,
           byEmail.payload.registered.flatMap(_.registered) == Some(registered),
@@ -503,7 +505,17 @@ object CellHandoffSpec extends UnitSpecBase:
           bodyOnSso <- sealedFor(CellHandoff.Purpose.Sso)(_.copy(body = Some(bodyBytes))).either
           complete <- ZIO.foreach(CellHandoff.Purpose.values.toList)(purpose => sealedFor(purpose)(identity).either)
         yield assertTrue(
-          Vector(noCookieAddress, noCookieSubmission, noCookieRegistration, noBody, noRegistration, bodyOnAddress, registrationOnAddress, passkeyOnAuthorize, bodyOnSso)
+          Vector(
+            noCookieAddress,
+            noCookieSubmission,
+            noCookieRegistration,
+            noBody,
+            noRegistration,
+            bodyOnAddress,
+            registrationOnAddress,
+            passkeyOnAuthorize,
+            bodyOnSso,
+          )
             .forall(_.left.exists(_.isInstanceOf[IllegalStateException])),
           complete.forall(_.isRight),
         )
@@ -520,7 +532,13 @@ object CellHandoffSpec extends UnitSpecBase:
           ("authorize", payloadJson(cookie = None, body = bodyDigest)),
           ("sso", payloadJson(cookie = None, passkeyRequest = passkey)),
           ("registration", payloadJson(cookie = digest, registered = Some(CellHandoff.RegisteredPayload(None, None, verifiedByCode, tenant)))),
-          ("registration", payloadJson(cookie = digest, registered = Some(CellHandoff.RegisteredPayload(Some(email), Some(Phone("+15551234567")), verifiedByCode, tenant)))),
+          (
+            "registration",
+            payloadJson(
+              cookie = digest,
+              registered = Some(CellHandoff.RegisteredPayload(Some(email), Some(Phone("+15551234567")), verifiedByCode, tenant)),
+            ),
+          ),
         )
         for
           second <- at(Some("kz-2"))
@@ -826,6 +844,86 @@ object CellHandoffSpec extends UnitSpecBase:
           )
       },
     ),
+    suite("the address, the budget and the names of the records")(
+      test("every purpose seals the address of the client, which the home cell reads back, and none when the first cell read none") {
+        for
+          first <- at(Some("kz-1"))
+          second <- at(Some("kz-2"))
+          read <- ZIO.foreach(CellHandoff.Purpose.values.toList)(purpose =>
+            first.seal(sealing(purpose).copy(ip = Some("198.51.100.7"))).flatMap(second.payloadOf(_)).map(_.ip),
+          )
+          none <- first.seal(sealing(CellHandoff.Purpose.Address).copy(ip = None)).flatMap(second.payloadOf(_)).map(_.ip)
+        yield assertTrue(read.forall(_.contains("198.51.100.7")), none.isEmpty)
+      },
+      test("a conversation is handed over at most five times, then the sixth is refused and no seal is made; another conversation is not counted") {
+        for
+          first <- at(Some("kz-1"))
+          made <- ZIO.foreach(1 to CellHandoff.HandoffsPerConversation)(_ => first.seal(sealing(CellHandoff.Purpose.Address)).either)
+          sixth <- first.seal(sealing(CellHandoff.Purpose.Address)).either
+          another <- first.seal(sealing(CellHandoff.Purpose.Address).copy(cookie = Some("another-conversations-cookie"))).either
+        yield assertTrue(made.forall(_.isRight), sixth == Left(CellHandoff.BudgetExhausted), another.isRight)
+      },
+      test("a seal that is not made uses no slot: one over the cap, five times, leaves the budget whole") {
+        val large = record.copy(state = Some(State("s" * HandoffForward.MaxSealChars)))
+        for
+          first <- at(Some("kz-1"))
+          _ <- ZIO.foreach(1 to 6)(_ => address(first, large).either)
+          made <- ZIO.foreach(1 to CellHandoff.HandoffsPerConversation)(_ => address(first).either)
+        yield assertTrue(made.forall(_.isRight))
+      },
+      test("a seal that names no conversation cookie (authorize, sso) is not counted") {
+        for
+          first <- at(Some("kz-1"))
+          made <- ZIO.foreach(1 to 8)(_ => first.seal(sealing(CellHandoff.Purpose.Authorize)).either)
+        yield assertTrue(made.forall(_.isRight))
+      },
+      test("a passkey assertion is handed over once: the same body again is refused, and another assertion is not") {
+        for
+          first <- at(Some("kz-1"))
+          one <- submission(first).either
+          again <- submission(first).either
+          other <- first.seal(sealing(CellHandoff.Purpose.Submission).copy(body =
+            Some(Chunk.fromArray("login=user&password=secret&n=2".getBytes(StandardCharsets.UTF_8))),
+          )).either
+        yield assertTrue(one.isRight, again == Left(CellHandoff.AssertionUsed), other.isRight)
+      },
+      test("a store of records that is down refuses the hand-over: the slots cannot be counted, and nothing is sealed (fail closed)") {
+        val down = new ClientAssertionRepository:
+          override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
+          override def isRecorded(clientId: String, jti: String) = ZIO.succeed(false)
+        for
+          first <- at(Some("kz-1"), records = down)
+          refused <- address(first).either
+        yield assertTrue(refused.left.exists(_.getMessage == "down"))
+      },
+      test("a login and password submission may be handed over again: no assertion is recorded for it") {
+        for
+          first <- at(Some("kz-1"))
+          one <- first.seal(sealing(CellHandoff.Purpose.Submission).copy(passkeyRequest = None)).either
+          again <- first.seal(sealing(CellHandoff.Purpose.Submission).copy(passkeyRequest = None)).either
+        yield assertTrue(one.isRight, again.isRight)
+      },
+      test("the redirect URI is carried as the client registered it when the parsed URL writes itself differently, and as it is otherwise") {
+        val registered = Set("https://example.com/callback?a=b&c=d%20e", "https://example.com/cb")
+        val parsed = Map("redirect_uri" -> List("https://example.com/callback?a=b&c=d+e"), "client_id" -> List("c"))
+        assertTrue(
+          CellHandoff.withRegisteredRedirect(parsed, registered)("redirect_uri") == List("https://example.com/callback?a=b&c=d%20e"),
+          CellHandoff.withRegisteredRedirect(
+            Map("redirect_uri" -> List("https://example.com/cb")),
+            registered,
+          )("redirect_uri") == List("https://example.com/cb"),
+          // nothing registered names it: left as it is, and the other cell refuses it as it would any request
+          CellHandoff.withRegisteredRedirect(parsed, Set("https://other.example/cb")) == parsed,
+        )
+      },
+      test(
+        "no record of what is seen once is under a name a client id can have (^[a-z][a-z0-9-]*$), so a client's assertion never collides with one",
+      ) {
+        val clientId = "^[a-z][a-z0-9-]*$".r
+        val names = List(CellHandoff.HandedSessions, CellHandoff.HandedSeals, CellHandoff.HandoffSlots, CellHandoff.HandedAssertions)
+        assertTrue(names.forall(name => clientId.findFirstIn(name).isEmpty), names.distinct.size == names.size)
+      },
+    ),
     suite("the size of a seal")(
       test("every seal is measured by its purpose, and one over the cap is measured and not made") {
         val large = record.copy(state = Some(State("s" * HandoffForward.MaxSealChars)))
@@ -889,7 +987,9 @@ object CellHandoffSpec extends UnitSpecBase:
       ) {
         val sessions = stub[SessionRepository]
         val failing = new ClientAssertionRepository:
-          override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
+          override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) =
+            // the record of the handed session is what is down; the slots of the conversation are kept elsewhere in the same store and are taken
+            if clientId == CellHandoff.HandedSessions then ZIO.fail(RuntimeException("down")) else ZIO.succeed(true)
           override def isRecorded(clientId: String, jti: String) = ZIO.succeed(false)
         for
           _ <- sessions.findSession.succeedsWith(Some(priorSession))

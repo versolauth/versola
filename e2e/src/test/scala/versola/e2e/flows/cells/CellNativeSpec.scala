@@ -18,9 +18,6 @@ import java.util.UUID
   * before anyone knew which cell would answer is accepted there, because every cell names that listener alike
   * (`mutual-tls.external-url`).
   */
-// TODO(versolauth/versola#557): the handoff cookie and the `307` to `/challenge/handoff` asserted here are removed. A native client's
-// authorization request whose address another cell holds must be answered with the redirect the target cell makes, through edge, or, with
-// no cell to take it, with the client's `error=temporarily_unavailable` redirect; no handoff cookie is set.
 object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFixture & UpstreamStub & E2EConfig & Client & CellStand]:
 
   private val UpstreamPort = 9117
@@ -176,22 +173,11 @@ object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeF
           },
         ).orElseFail(RuntimeException(s"no conversation was started for the pushed request: ${authorized.status}"))
         card <- front.getChallenge(firstCookie).assertStep(ConversationStep.Credential)
-        // The login typed is cell 2's: cell 1 has the browser repeat the submission there, and cell 2 finishes.
+        // The login typed is cell 2's: cell 1 answers edge with a directive, edge posts the seal and this body to cell 2 and relays its answer, so the one POST
+        // of the device's browser is answered by cell 2 itself, with the redirect that carries the code.
         typed <- front.submitLoginPassword(firstCookie, login, password, card.csrf)
-        handedUrl <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${typed.location}")).mapError(RuntimeException(_))
-        // What cell 1 sealed travels in a cookie the browser sends back with the repeated POST.
-        seal <- ZIO.fromOption(
-          typed.response.headers.getAll(Header.SetCookie).collectFirst {
-            case h if h.value.name == "__Secure-SSO_HANDOFF" && h.value.content.nonEmpty => h.value.content
-          },
-        ).orElseFail(RuntimeException(s"cell 1 set no handoff cookie: ${typed.response.status}"))
-        finished <- client.batched(
-          Request.post(handedUrl, form("login" -> login, "password" -> password, "csrf" -> card.csrf))
-            .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-            .addHeader(Header.Custom("Cookie", s"__Host-SSO_CONVERSATION=$firstCookie; __Secure-SSO_HANDOFF=$seal")),
-        )
-        back <- ZIO.fromOption(finished.header(Header.Location).map(_.url))
-          .orElseFail(RuntimeException(s"cell 2 did not finish the sign-in: ${finished.status}"))
+        back <- ZIO.fromOption(typed.response.header(Header.Location).map(_.url))
+          .orElseFail(RuntimeException(s"cell 2 did not finish the sign-in: ${typed.response.status} ${typed.location}"))
         param = (name: String) =>
           ZIO.fromOption(back.queryParams.getAll(name).headOption).orElseFail(RuntimeException(s"the redirect carries no $name: ${back.encode}"))
         code <- param("code")
@@ -219,8 +205,12 @@ object CellNativeSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeF
         refreshedHeader <- segment(refreshedTokens.accessToken, 0)
       yield assertTrue(started.request_uri.contains(s"v1.${s.first.id}."), firstCookie.startsWith(s"v1.${s.first.id}."))
         .label(s"the request was pushed to cell 1 and the sign-in started there: ${started.request_uri}") &&
-        assertTrue(typed.response.status == Status.TemporaryRedirect, typed.location == "/challenge/handoff", seal.startsWith(s"v1.${s.second.id}."))
-          .label(s"the submission was handed to cell 2: ${typed.response.status} ${typed.location}") &&
+        assertTrue(
+          typed.response.status == Status.SeeOther,
+          !typed.location.contains("/challenge/handoff"),
+          typed.response.headers.getAll(Header.SetCookie).forall(_.value.name != "__Secure-SSO_HANDOFF"),
+          typed.response.headers.get("X-Versola-Handoff-Refused").isEmpty,
+        ).label(s"the submission was handed to cell 2 by edge, and the browser sees only its answer: ${typed.response.status} ${typed.location}") &&
         assertTrue(code.startsWith(s"v1.${s.second.id}.")).label(s"cell 2 issued the code: $code") &&
         assertTrue(header.str("cell").contains(s.second.id), claims.str("sub").contains(userId.toString))
           .label(s"edge exchanged it at cell 2, for the user cell 2 holds: ${header.str("cell")}") &&

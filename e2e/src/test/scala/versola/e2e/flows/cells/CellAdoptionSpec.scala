@@ -138,17 +138,6 @@ object CellAdoptionSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2E
       client <- ZIO.service[Client]
     yield OAuthClient(client, config.copy(authUrl = config.edgeUrl))
 
-  private val HandoffCookie = "__Secure-SSO_HANDOFF"
-
-  private def withCookies(request: Request, conversation: Option[String], handoff: Option[String]): Request =
-    val held = conversation.map(value => s"__Host-SSO_CONVERSATION=$value").toList ++ handoff.map(value => s"$HandoffCookie=$value").toList
-    if held.isEmpty then request else request.addHeader(Header.Custom("Cookie", held.mkString("; ")))
-
-  private def handoffCookieOf(response: Response): Option[String] =
-    response.headers.getAll(Header.SetCookie).collectFirst {
-      case h if h.value.name == HandoffCookie && h.value.content.nonEmpty => h.value.content
-    }
-
   private def conversationCookieOf(response: Response): Option[String] =
     response.headers.getAll(Header.SetCookie).collectFirst {
       case h if h.value.name == "__Host-SSO_CONVERSATION" && h.value.content.nonEmpty => h.value.content
@@ -158,26 +147,6 @@ object CellAdoptionSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2E
     response.headers.getAll(Header.SetCookie).collectFirst {
       case h if h.value.name == "__Host-SSO_SESSION" && h.value.content.nonEmpty => h.value.content
     }
-
-  /** What a browser does with a redirect of the issuer: a GET through edge with the cookies it holds. */
-  private def visited(from: Response, conversation: Option[String]): ZIO[E2EConfig & Client, Throwable, Response] =
-    for
-      config <- ZIO.service[E2EConfig]
-      client <- ZIO.service[Client]
-      url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${from.location}")).mapError(RuntimeException(_))
-      response <- client.batched(withCookies(Request.get(url), conversation, handoffCookieOf(from)))
-    yield response
-
-  /** The same POST at the address a `307` names, through edge, with the handoff cookie that answer set. */
-  private def repeated(sentOn: SubmitResult, form: Map[String, String], conversation: String): ZIO[E2EConfig & Client, Throwable, SubmitResult] =
-    for
-      config <- ZIO.service[E2EConfig]
-      client <- ZIO.service[Client]
-      url <- ZIO.fromEither(URL.decode(s"${config.edgeUrl}${sentOn.location}")).mapError(RuntimeException(_))
-      body = form.map((name, value) => s"${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}").mkString("&")
-      request = Request.post(url, Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-      response <- client.batched(withCookies(request, Some(conversation), handoffCookieOf(sentOn.response)))
-    yield SubmitResult(response)
 
   /** The end of a sign-in at the issuer's address: the code, the verifier it was started with, and the session cookie the browser got. */
   private final case class Signed(code: String, verifier: String, sessionCookie: Option[String])
@@ -194,7 +163,7 @@ object CellAdoptionSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2E
             issuer.submitOtp(cookie, FixedOtp, challenge.csrf).flatMap(steps(issuer, cookie, _, newPassword, left - 1))
           case other => ZIO.fail(RuntimeException(s"the administrator's sign-in stopped at ${other.map(_.value)}"))
 
-  /** Login and password, through edge (or at `at`, an `auth` itself); a sign-in handed to another cell is followed. `newPassword`: the steps after the password (the
+  /** Login and password, through edge (or at `at`, an `auth` itself); a sign-in handed to another cell is carried over by edge. `newPassword`: the steps after the password (the
     * administrator's: a new password on the first sign-in, then a code) are answered, with this password and the fixed code. */
   private def signInPassword(
       client: AppClient,
@@ -210,15 +179,14 @@ object CellAdoptionSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2E
       cookie = authorize.conversationCookie.get
       card <- issuer.getChallenge(cookie).assertStep(ConversationStep.Credential)
       typed <- issuer.submitLoginPassword(cookie, login, password, card.csrf)
-      handed <-
-        if handoffCookieOf(typed.response).isDefined then
-          repeated(typed, Map("login" -> login, "password" -> password, "csrf" -> card.csrf), cookie)
-        else ZIO.succeed(typed)
-      finished <- newPassword.fold(ZIO.succeed(handed))(steps(issuer, cookie, handed, _))
+      // A sign-in that belongs to another cell is carried over by edge in the same request (the browser sees the answer of that cell, with its conversation
+      // cookie): there is nothing to follow.
+      held = conversationCookieOf(typed.response).getOrElse(cookie)
+      finished <- newPassword.fold(ZIO.succeed(typed))(steps(issuer, held, typed, _))
       code <- finished.assertRedirect
     yield Signed(code, authorize.verifier, finished.sessionCookie)
 
-  /** An address or a number and then the code, through edge; a handoff and a registration step are followed. */
+  /** An address or a number and then the code, through edge; a handoff and a registration are carried over by edge. */
   private def signInCode(
       client: AppClient,
       scope: String,
@@ -230,19 +198,13 @@ object CellAdoptionSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2E
       cookie = authorize.conversationCookie.get
       card <- issuer.getChallenge(cookie).assertStep(ConversationStep.Credential)
       typed <- submit(issuer, cookie, card.csrf)
-      held <-
-        if handoffCookieOf(typed.response).isDefined then
-          visited(typed.response, None).flatMap(arrived =>
-            ZIO.fromOption(conversationCookieOf(arrived)).orElseFail(RuntimeException(s"the handoff was not taken: ${arrived.status}")),
-          )
-        else ZIO.succeed(cookie)
+      // An address of another cell is carried over by edge in the same request: the answer is that cell's step with its conversation cookie.
+      held = conversationCookieOf(typed.response).getOrElse(cookie)
       otp <- issuer.getChallenge(held).assertStep(ConversationStep.Otp)
       submitted <- issuer.submitOtp(held, FixedOtp, otp.csrf)
-      finished <-
-        if submitted.location.startsWith("/challenge/registration") then visited(submitted.response, Some(held)).map(SubmitResult(_))
-        else ZIO.succeed(submitted)
-      code <- finished.assertRedirect
-    yield Signed(code, authorize.verifier, finished.sessionCookie.orElse(submitted.sessionCookie))
+      // A registration another cell verified is taken by the cell that registers it in the same request, which edge carries over.
+      code <- submitted.assertRedirect
+    yield Signed(code, authorize.verifier, submitted.sessionCookie)
 
   private def byEmail(client: AppClient, email: String, scope: String = Offline) =
     signInCode(client, scope, (issuer, cookie, csrf) => issuer.submitEmail(cookie, email, csrf))

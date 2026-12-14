@@ -160,7 +160,10 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
           _ <- call(step("challenge/otp", "code" -> "1"))
           _ <- call(Request.get(url("https://idp.example/authorize?client_id=web")).addHeader(Header.Custom("Cookie", conversation)))
           _ <- call(step("challenge/otp", "code" -> "1").addHeader(forged))
-          _ <- call(Request.get(url("https://idp.example/logout")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-1.abc.def")).addHeader(forged))
+          _ <- call(Request.get(url("https://idp.example/logout")).addHeader(Header.Custom(
+            "Cookie",
+            "__Host-SSO_SESSION=v1.kz-1.abc.def",
+          )).addHeader(forged))
           all <- sent(seen)
           counted = all.map(_.headers.toList.count(_.headerName.equalsIgnoreCase(HandoffForward.Header)))
         yield assertTrue(counted == List(1, 1, 1, 0))
@@ -182,11 +185,13 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
           requests.map(cellOf) == List("kz-1", "kz-2"),
           requests(1).method == Method.POST,
           requests(1).url.path.encode == "/kz-2/cell/handoff",
-          envelope == HandoffForward.Envelope(seal = "a.b.c", body = None, contentType = None),
+          envelope == HandoffForward.Envelope(seal = "a.b.c", body = None),
           after.count - before.count == 1.0,
         )
       },
-      test("what is sent is an allow-list: the browser's cookies, its language and agent, and not the control header, the authorization or a forwarding field") {
+      test(
+        "what is sent is an allow-list: the browser's cookies, its language and agent, and not the control header, the authorization or a forwarding field",
+      ) {
         for
           (seen, call) <- front(both)(cells(directive("kz-2")))
           _ <- call(
@@ -224,7 +229,6 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
           replayed = envelope.body.map(encoded => String(Base64.getUrlDecoder.decode(encoded), "UTF-8"))
         yield assertTrue(
           replayed.contains(original),
-          envelope.contentType.exists(_.startsWith("application/x-www-form-urlencoded")),
           envelope.seal == "a.b.c",
         )
       },
@@ -273,7 +277,8 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
       },
       test("a second directive from the target is not followed and not passed on: one hop, and the browser is told to come back") {
         for
-          (seen, call) <- front(both)(request => if request.url.path.encode.endsWith(HandoffForward.Intake) then directive("kz-1") else directive("kz-2"))
+          (seen, call) <-
+            front(both)(request => if request.url.path.encode.endsWith(HandoffForward.Intake) then directive("kz-1") else directive("kz-2"))
           before <- handoffs("second_directive").value
           answer <- call(step("challenge/email", "email" -> "a@b.c"))
           after <- handoffs("second_directive").value
@@ -287,7 +292,8 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
       test("any 421 from the target is a failure and is not passed on, the cell's own `moved` included") {
         for
           (seen, call) <- front(both)(request =>
-            if request.url.path.encode.endsWith(HandoffForward.Intake) then Response.json("""{"error":"moved","cell":"kz-1"}""").status(Status.MisdirectedRequest)
+            if request.url.path.encode.endsWith(HandoffForward.Intake) then
+              Response.json("""{"error":"moved","cell":"kz-1"}""").status(Status.MisdirectedRequest)
             else directive("kz-2"),
           )
           answer <- call(step("challenge/email", "email" -> "a@b.c"))
@@ -344,7 +350,8 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
       test("a request that started at /authorize goes to the redirect the directive carries, and not to a page") {
         val fallback = "https://client.example/cb?error=temporarily_unavailable&state=s"
         for
-          (seen, call) <- front(both, connect = (_, _) => Some(IOException("Connection reset by peer")))(cells(directive("kz-2", fallback = Some(fallback))))
+          (seen, call) <-
+            front(both, connect = (_, _) => Some(IOException("Connection reset by peer")))(cells(directive("kz-2", fallback = Some(fallback))))
           answer <- withClock(call(Request.get(url("https://idp.example/authorize?client_id=web"))))
         yield assertTrue(
           answer.status == Status.SeeOther,
@@ -355,12 +362,70 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
       },
       test("a fallback that is not an absolute http or https URL is not followed: the 503 stands") {
         for
-          answers <- ZIO.foreach(List("/relative", "javascript:alert(1)", "https://client.example/cb\r\nSet-Cookie: a=b", "")): fallback =>
-            front(both, connect = (_, _) => Some(IOException("Connection reset by peer")))(cells(directive("kz-2", fallback = Some(fallback)))).flatMap:
-              (_, call) => withClock(call(Request.get(url("https://idp.example/authorize?client_id=web"))))
+          answers <- ZIO.foreach(List(
+            "/relative",
+            "javascript:alert(1)",
+            "https://client.example/cb\r\nSet-Cookie: a=b",
+            "",
+            // userinfo, a plain http to a host that is no loopback, a space, a backslash, and more than a redirect is
+            "https://user:secret@client.example/cb",
+            "https://user@client.example/cb",
+            "http://client.example/cb",
+            "https://client.example/cb with space",
+            "https://client.example\\@evil.example/cb",
+            "https://client.example/" + "a" * 5000,
+          )): fallback =>
+            front(
+              both,
+              connect = (_, _) => Some(IOException("Connection reset by peer")),
+            )(cells(directive("kz-2", fallback = Some(fallback)))).flatMap: (_, call) =>
+              withClock(call(Request.get(url("https://idp.example/authorize?client_id=web"))))
         yield assertTrue(answers.forall(_.status == Status.ServiceUnavailable))
       },
-      test("an answer of the target that says it refused the seal is passed on as it is, and counted") {
+      test("a fallback to a loopback address over plain http is followed, as a client in development registers it") {
+        val fallback = "http://localhost:3000/cb?error=temporarily_unavailable"
+        for
+          (_, call) <-
+            front(both, connect = (_, _) => Some(IOException("Connection reset by peer")))(cells(directive("kz-2", fallback = Some(fallback))))
+          answer <- withClock(call(Request.get(url("https://idp.example/authorize?client_id=web"))))
+        yield assertTrue(answer.status == Status.SeeOther, answer.header(Header.Location).exists(_.url.encode == fallback))
+      },
+      test(
+        "a path that climbs out of /challenge, or doubles a slash, is not forwarded to any cell, in any encoding: the intake of a handoff is not served from outside",
+      ) {
+        val paths = List(
+          "/challenge/../cell/handoff",
+          "/challenge/%2e%2e/cell/handoff",
+          "/challenge/%2E%2E/cell/handoff",
+          "/challenge/./../cell/handoff",
+          "/challenge/..%2fcell/handoff",
+          "/challenge/%2e%2e%2fcell%2fhandoff",
+          "//cell/handoff",
+          "/cell/handoff",
+        )
+        for
+          (seen, call) <- front(both)(cells(directive("kz-2")))
+          answers <- ZIO.foreach(paths): path =>
+            call(Request.post(
+              URL.decode(s"https://idp.example$path").toOption.get,
+              Body.fromString("{}"),
+            ).addHeader(Header.Custom("Cookie", conversation)))
+          requests <- sent(seen)
+        yield assertTrue(answers.forall(_.status == Status.NotFound), requests.isEmpty)
+      },
+      test("a doubled slash under /challenge is read as the step it names and forwarded as that, never as the intake") {
+        for
+          (seen, call) <- front(both)(cells(directive("kz-2")))
+          _ <- call(Request.post(
+            URL.decode("https://idp.example/challenge//cell/handoff").toOption.get,
+            Body.fromString("{}"),
+          ).addHeader(Header.Custom("Cookie", conversation)))
+          requests <- sent(seen)
+        yield assertTrue(requests.forall(request => request.url.path.segments.toList.drop(1).take(2) == List("challenge", "cell")))
+      },
+      test(
+        "an answer of the target that says it refused the seal is counted and passed on, without the header that said so: the browser is not told the code",
+      ) {
         val page = Response.text("expired").status(Status.Ok).addHeader(Header.Custom(HandoffForward.RefusedHeader, "expired"))
         for
           (seen, call) <- front(both)(request => if request.url.path.encode.endsWith(HandoffForward.Intake) then page else directive("kz-2"))
@@ -368,7 +433,12 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
           answer <- call(step("challenge/email", "email" -> "a@b.c"))
           body <- answer.body.asString
           after <- handoffs("refused").value
-        yield assertTrue(answer.status == Status.Ok, body == "expired", after.count - before.count == 1.0)
+        yield assertTrue(
+          answer.status == Status.Ok,
+          body == "expired",
+          after.count - before.count == 1.0,
+          answer.headers.get(HandoffForward.RefusedHeader).isEmpty,
+        )
       },
       test("a gateway error without Retry-After from the target is a failure; one with it is the cell's own answer") {
         for
@@ -382,7 +452,11 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
             else directive("kz-2"),
           )
           leaving <- leavingCall(step("challenge/email", "email" -> "a@b.c"))
-        yield assertTrue(gateway.status == Status.ServiceUnavailable, gateway.header(Header.RetryAfter).isDefined, leaving.header(Header.RetryAfter).isDefined)
+        yield assertTrue(
+          gateway.status == Status.ServiceUnavailable,
+          gateway.header(Header.RetryAfter).isDefined,
+          leaving.header(Header.RetryAfter).isDefined,
+        )
       },
       test("the time of a hop is measured") {
         val seconds = Metric.histogram("edge_issuer_handoff_seconds", HandoffRelay.boundaries)

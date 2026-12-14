@@ -39,7 +39,7 @@ object HandoffForwardSpec extends ZIOSpecDefault:
       assertTrue(plain.toJson.contains("\"fallback\":null"), plain.toJson.fromJson[HandoffForward.Directive] == Right(plain))
     },
     test("an envelope reads back, and one that lacks the seal is refused") {
-      val envelope = HandoffForward.Envelope(seal = "a.b.c", body = Some("Zm9v"), contentType = Some("application/x-www-form-urlencoded"))
+      val envelope = HandoffForward.Envelope(seal = "a.b.c", body = Some("Zm9v"))
       assertTrue(
         envelope.toJson.fromJson[HandoffForward.Envelope] == Right(envelope),
         """{"body":"Zm9v"}""".fromJson[HandoffForward.Envelope].isLeft,

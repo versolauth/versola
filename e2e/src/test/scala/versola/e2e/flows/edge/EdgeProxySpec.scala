@@ -14,9 +14,9 @@ import zio.test.*
   * forwarded path, the surviving headers, and above all whether the browser's session cookie
   * stays on edge's side of the hop.
   */
-// TODO(versolauth/versola#557): add the cases of the handoff that edge forwards: a request edge forwards to a cell carries
-// `X-Versola-Forward-Handoff: 1` and one that came with the header has it stripped; a `421` `handoff` directive is followed once, to the target
-// cell's `/cell/handoff`, and never reaches the browser; `/cell/handoff` is not served from the outside.
+// The sign-in that edge carries from one cell to another (`X-Versola-Forward-Handoff` on what edge forwards and stripped from what a client sends, the `421`
+// directive followed once to the target cell's `/cell/handoff` and never shown to a browser, `/cell/handoff` not served at the issuer's address, in any
+// spelling of the path) is shown with two cells running, in `versola.e2e.flows.cells.CellStandSpec`.
 object EdgeProxySpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFixture & UpstreamStub & EdgeSession]:
 
   private val config = EdgeFixture.Config(

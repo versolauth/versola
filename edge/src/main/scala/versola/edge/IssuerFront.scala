@@ -179,10 +179,17 @@ object IssuerFront extends Controller:
         ),
     )
 
+  /** Whether every segment of the path is a name: none is empty, `.` or `..`, and none holds a separator or a control character once decoded. */
+  private[edge] def plain(segments: List[String]): Boolean =
+    segments.forall(segment => segment.nonEmpty && segment != "." && segment != ".." && !segment.exists(c => c == '/' || c == '\\' || c.isControl))
+
   private def serve(request: Request): ZIO[Env, Throwable, Response] =
     ZIO.serviceWithZIO[EdgeConfig]: config =>
       // A partner's edge is not in front of the operator's issuer.
       if config.mode != EdgeMode.FirstParty then Observability.setError("issuer_path_not_served").as(Response.notFound)
+      // A path under `/challenge` that climbs out of it (`..`, in any encoding the segments are read from) is not one of the steps: forwarded, a cell that reads
+      // it as `/cell/handoff` would take the intake of a handoff from the outside, which only an edge's second hop may reach.
+      else if !plain(request.url.path.segments.toList) then Observability.setError("issuer_path_not_served").as(Response.notFound)
       else forward(config, request)
 
   private def forward(config: EdgeConfig, request: Request): ZIO[Env, Throwable, Response] =
@@ -336,7 +343,10 @@ object IssuerFront extends Controller:
         .removeHeader(HandoffForward.Header)
         .addHeaders(Headers(Option.when(cookies.nonEmpty)(Header.Custom("Cookie", cookies)).toList))
         .addHeaders(Headers(Option.when(follow)(Header.Custom(MovedReplay.Header, MovedReplay.Value)).toList))
-        .addHeaders(Headers(Option.when(handoffMarked(request.url.path.segments.toList))(Header.Custom(HandoffForward.Header, HandoffForward.Value)).toList))
+        .addHeaders(Headers(Option.when(handoffMarked(request.url.path.segments.toList))(Header.Custom(
+          HandoffForward.Header,
+          HandoffForward.Value,
+        )).toList))
       val outgoing = Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
       ZIO.scoped(client.request(outgoing).flatMap(response => response.body.asChunk.map(relayed(response, _))))
 

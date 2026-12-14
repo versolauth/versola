@@ -19,8 +19,8 @@ import zio.*
 import zio.http.*
 import zio.internal.stacktracer.SourceLocation
 import zio.json.*
-import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.metrics.{Metric, MetricLabel}
+import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
 
 import java.time.Instant
@@ -355,46 +355,47 @@ object ConversationControllerSpec extends UnitSpecBase:
 
   /** Each of the three is refused alike without an edge that forwards: a 421 shown to a browser is a dead end, and nobody would follow it. */
   private def unforwardedCases =
-  List(
-    (
-      "a login and password",
-      URL.empty / "challenge" / "login-password",
-      Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
-      ConversationResult.Elsewhere(home, None),
-      "submission",
-    ),
-    (
-      "an address",
-      URL.empty / "challenge" / "email",
-      Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
-      ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
-      "address",
-    ),
-    (
-      "a registration",
-      URL.empty / "challenge" / "otp",
-      Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
-      ConversationResult.RegistrationElsewhere(home, registered, kept),
-      "registration",
-    ),
-  ).map: (what, target, form, result, purpose) =>
-    handOverTestCase(
-      description = s"$what for another cell, from a request that no forwarding edge carried, gets no directive: the step's service unavailable, nothing sealed, the conversation as it was",
-      target = target,
-      form = form,
-      result = result,
-      forwarded = false,
-      seal = Right("the.sealed.jws"),
-      written = true,
-      unforwarded = Some(purpose),
-    ) { handed =>
-      assertTrue(
-        handed.response.status == Status.SeeOther,
-        handed.handoff.seal.calls.isEmpty,
-        handed.router.keep.calls.isEmpty && handed.router.end.calls.isEmpty,
-        handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
-      )
-    }
+    List(
+      (
+        "a login and password",
+        URL.empty / "challenge" / "login-password",
+        Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        ConversationResult.Elsewhere(home, None),
+        "submission",
+      ),
+      (
+        "an address",
+        URL.empty / "challenge" / "email",
+        Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
+        ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
+        "address",
+      ),
+      (
+        "a registration",
+        URL.empty / "challenge" / "otp",
+        Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
+        ConversationResult.RegistrationElsewhere(home, registered, kept),
+        "registration",
+      ),
+    ).map: (what, target, form, result, purpose) =>
+      handOverTestCase(
+        description =
+          s"$what for another cell, from a request that no forwarding edge carried, gets no directive: the step's service unavailable, nothing sealed, the conversation as it was",
+        target = target,
+        form = form,
+        result = result,
+        forwarded = false,
+        seal = Right("the.sealed.jws"),
+        written = true,
+        unforwarded = Some(purpose),
+      ) { handed =>
+        assertTrue(
+          handed.response.status == Status.SeeOther,
+          handed.handoff.seal.calls.isEmpty,
+          handed.router.keep.calls.isEmpty && handed.router.end.calls.isEmpty,
+          handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
+        )
+      }
 
   val spec = suite("ConversationController")(
     scriptSubmitTestCase(
@@ -636,7 +637,8 @@ object ConversationControllerSpec extends UnitSpecBase:
     // versolauth/versola#557: a sign-in that belongs to another cell is handed to it by the edge that forwards the request.
     suite("a sign-in that another cell holds")(
       handOverTestCase(
-        description = "a login and password for a user of another cell is answered to the edge as a 421 directive that replays the body, sealed over the request's own conversation cookie",
+        description =
+          "a login and password for a user of another cell is answered to the edge as a 421 directive that replays the body, sealed over the request's own conversation cookie",
         target = URL.empty / "challenge" / "login-password",
         form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
         result = ConversationResult.Elsewhere(home, None),
@@ -700,7 +702,8 @@ object ConversationControllerSpec extends UnitSpecBase:
         assertTrue(sealing.passkeyRequest.contains("""{"challenge":"c"}"""), sealing.uiLocale.contains("ru"))
       },
       handOverTestCase(
-        description = "an address that another cell holds is sealed as an address, with the address as the login hint, the conversation as it stands and no body to replay",
+        description =
+          "an address that another cell holds is sealed as an address, with the address as the login hint, the conversation as it stands and no body to replay",
         target = URL.empty / "challenge" / "email",
         form = Form.fromStrings("email" -> handedEmail, "csrf" -> ""),
         result = ConversationResult.Handoff(home = home, credential = Left(handedEmail), conversation = kept),
@@ -730,10 +733,15 @@ object ConversationControllerSpec extends UnitSpecBase:
         written = true,
       ) { handed =>
         // the directive is the edge's and is not shaped for a script: it is the same 421 as for a form
-        assertTrue(handed.handoff.seal.calls.head.inline, handed.response.status == Status.MisdirectedRequest, handed.response.header(Header.Location).isEmpty)
+        assertTrue(
+          handed.handoff.seal.calls.head.inline,
+          handed.response.status == Status.MisdirectedRequest,
+          handed.response.header(Header.Location).isEmpty,
+        )
       },
       handOverTestCase(
-        description = "the code of a registration this cell does not take is sealed with what was verified, over the conversation as it stands, and not replayed",
+        description =
+          "the code of a registration this cell does not take is sealed with what was verified, over the conversation as it stands, and not replayed",
         target = URL.empty / "challenge" / "otp",
         form = Form.fromStrings("code" -> otpCode.toString, "csrf" -> ""),
         result = ConversationResult.RegistrationElsewhere(home, registered, kept),
@@ -746,6 +754,8 @@ object ConversationControllerSpec extends UnitSpecBase:
           handed.response.status == Status.MisdirectedRequest,
           sealing.purpose == CellHandoff.Purpose.Registration,
           sealing.registered.contains(registered),
+          // the credential is in `registered`; as the login hint it would start the conversation knowing the user of a held address, and skip the check
+          !sealing.params.contains("login_hint"),
           sealing.body.isEmpty,
           sealing.cookie.contains(conversationCookie.value.head.content),
           sealing.conversation.contains(kept),
@@ -767,6 +777,34 @@ object ConversationControllerSpec extends UnitSpecBase:
           handed.router.keep.calls.isEmpty,
           handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
         )
+      },
+      handOverTestCase(
+        description =
+          "keeps its conversation and answers the step's service unavailable when the conversation has been handed over as often as one may be, and counts it",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, None),
+        forwarded = true,
+        seal = Left(CellHandoff.BudgetExhausted),
+        written = true,
+      ) { handed =>
+        assertTrue(
+          handed.response.status == Status.SeeOther,
+          handed.router.keep.calls.isEmpty,
+          handed.render.renderSubmit.calls.map(_._1) == List(ConversationResult.ServiceUnavailable),
+        )
+      },
+      handOverTestCase(
+        description =
+          "answers a passkey assertion that was handed over before as the conversation that has ended: nothing is sealed twice, and the conversation is not written again",
+        target = URL.empty / "challenge" / "login-password",
+        form = Form.fromStrings("login" -> "user", "password" -> "s3cret", "csrf" -> ""),
+        result = ConversationResult.Elsewhere(home, Some("""{"challenge":"c"}""")),
+        forwarded = true,
+        seal = Left(CellHandoff.AssertionUsed),
+        written = true,
+      ) { handed =>
+        assertTrue(handed.router.keep.calls.isEmpty, handed.render.renderSubmit.calls.isEmpty, handed.response.status != Status.MisdirectedRequest)
       },
       handOverTestCase(
         description = "gets no directive when another request has written the conversation first: one submission, one seal",

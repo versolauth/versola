@@ -27,9 +27,10 @@ import versola.util.http.{HandoffForward, MovedReplay, NoopTracing, Observabilit
 import versola.util.{Email, Phone, RoutingKey, UnitSpecBase}
 import zio.*
 import zio.http.*
+import zio.json.*
 import zio.logging.LogFilter
 import zio.logging.LogFormat.{cause, label, level, line, logAnnotation, quoted, space}
-import zio.json.*
+import zio.metrics.{Metric, MetricLabel}
 import zio.prelude.NonEmptySet
 import zio.test.*
 
@@ -107,6 +108,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         tracing <- NoopTracing.layer.build
         services = Services(parser, authService, configService, handoff, registry, router, sessions)
         _ <- registry.all.succeedsWith(Nil)
+        _ <- configService.find.succeedsWith(None)
         _ <- TestClient.addRoutes(
           Observability.middleware(Observability.handleErrors(AuthorizeEndpointController.routes))
             .provideEnvironment(
@@ -162,7 +164,9 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
       request = request,
       expectedStatus = expectedStatus,
       setup = services =>
-        services.parser.parse.succeedsWith(request_) *> services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900)) *>
+        services.parser.parse.succeedsWith(request_) *> services.configService.getAuthConversationTtl.succeedsWith(
+          zio.Duration.fromSeconds(900),
+        ) *> services.configService.getIpHeader.succeedsWith("X-Real-IP") *>
           setup(services),
       verify = verify,
       verifyServices = verifyServices,
@@ -180,6 +184,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.SessionMoved("kz-2"))
           yield (),
         verify = resp =>
@@ -201,6 +206,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ = services.authService.authorize.returns:
               case request if request.sessionId.isDefined => ZIO.succeed(AuthorizeResponse.SessionMoved("kz-2"))
               case _ => ZIO.succeed(AuthorizeResponse.Initialize(authId))
@@ -223,6 +229,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte)))))
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ = services.authService.authorize.returns:
               case request if request.sessionId.isDefined => ZIO.succeed(AuthorizeResponse.SessionMoved("kz-2"))
               case _ => ZIO.succeed(AuthorizeResponse.Initialize(authId))
@@ -238,6 +245,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verify = resp => ZIO.succeed(assertTrue(resp.header(Header.Location).exists(_.url.path.encode.contains("challenge")))),
@@ -251,6 +259,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
             _ <- services.sessions.homeCookie.succeedsWith(
               Some(SessionCookie(SessionId(Array.fill(32)(1.toByte)), 1.hour, config.security.sessionCookieSecret, config.cellId)),
@@ -274,6 +283,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
             _ <- services.sessions.homeCookie.succeedsWith(None)
           yield (),
@@ -307,6 +317,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verify = resp =>
@@ -323,6 +334,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest.copy(loginHint = Some(Left(versola.util.Email("user@example.com")))))
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verifyServices = services => assertTrue(services.authService.authorizeHanded.calls.isEmpty, services.authService.authorize.calls.size == 1),
@@ -337,6 +349,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(
               AuthorizeResponse.Authorized(AuthorizationCode.issue(Some(TestEnvConfig.cellId), Array.fill(32)(1.toByte)), None),
             )
@@ -354,6 +367,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Authorized(authCode, None))
           yield (),
         verify = resp =>
@@ -366,11 +380,17 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
     // versolauth/versola#557: a sign-in that belongs to another cell is handed to it by the edge that forwards the request.
     suite("a sign-in that belongs to another cell")(
       handoffCase(
-        description = "an address in login_hint that another cell holds is sealed for it and answered to the forwarding edge as a 421 directive with the client's redirect as the fallback",
+        description =
+          "an address in login_hint that another cell holds is sealed for it and answered to the forwarding edge as a 421 directive with the client's redirect as the fallback",
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.MisdirectedRequest,
         setup = services =>
-          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(otherCell, Left(hintedEmail), authId, ConversationRouterSpec.initialRecord)) *>
+          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(
+            otherCell,
+            Left(hintedEmail),
+            authId,
+            ConversationRouterSpec.initialRecord,
+          )) *>
             services.handoff.seal.succeedsWith("the.sealed.jws") *> services.router.end.succeedsWith(true),
         verify = resp =>
           for
@@ -403,40 +423,62 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request = forwarded(Request.get(URL.decode("/authorize?request_uri=urn:ietf:params:oauth:request_uri:abc").toOption.get)),
         expectedStatus = Status.MisdirectedRequest,
         setup = services =>
-          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(otherCell, Left(hintedEmail), authId, ConversationRouterSpec.initialRecord)) *>
+          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(
+            otherCell,
+            Left(hintedEmail),
+            authId,
+            ConversationRouterSpec.initialRecord,
+          )) *>
             services.handoff.seal.succeedsWith("the.sealed.jws") *> services.router.end.succeedsWith(true),
         verifyServices = services => assertTrue(services.handoff.seal.calls.head.pushed),
       ),
       handoffCase(
-        description = "a request that no forwarding edge carried is not given a directive: the client is told temporarily_unavailable, nothing is sealed, the conversation is not ended",
+        description =
+          "a request that no forwarding edge carried is not given a directive: the client is told temporarily_unavailable, nothing is sealed, and the conversation, which no browser holds, is ended",
         request = Request.get(URL.root / "authorize"),
         expectedStatus = Status.SeeOther,
         setup = services =>
-          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(otherCell, Left(hintedEmail), authId, ConversationRouterSpec.initialRecord)),
+          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(
+            otherCell,
+            Left(hintedEmail),
+            authId,
+            ConversationRouterSpec.initialRecord,
+          )) *> services.router.end.succeedsWith(true),
         verify = resp =>
           ZIO.succeed(
             assertTrue(
-              resp.header(Header.Location).exists(h => h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable")),
+              resp.header(Header.Location).exists(h =>
+                h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable"),
+              ),
               resp.headers(Header.SetCookie).isEmpty,
             ),
           ),
-        verifyServices = services => assertTrue(services.handoff.seal.calls.isEmpty, services.router.end.calls.isEmpty),
+        verifyServices = services => assertTrue(services.handoff.seal.calls.isEmpty, services.router.end.calls.size == 1),
         verifyLogs = logs => assertTrue(logs.exists(_.contains("handoff_unforwarded"))),
       ),
       handoffCase(
-        description = "a cell with no key to sign with answers the client temporarily_unavailable and keeps the conversation: nothing is handed over",
+        description =
+          "a cell with no key to sign with answers the client temporarily_unavailable and ends the conversation that no browser holds: nothing is handed over",
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.SeeOther,
         setup = services =>
-          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(otherCell, Left(hintedEmail), authId, ConversationRouterSpec.initialRecord)) *>
-            services.handoff.seal.failsWith(CellHandoff.NoKey("kz-1")),
+          services.authService.authorize.succeedsWith(AuthorizeResponse.HandedOff(
+            otherCell,
+            Left(hintedEmail),
+            authId,
+            ConversationRouterSpec.initialRecord,
+          )) *>
+            services.handoff.seal.failsWith(CellHandoff.NoKey("kz-1")) *> services.router.end.succeedsWith(true),
         verify = resp =>
-          ZIO.succeed(assertTrue(resp.header(Header.Location).exists(h => h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable")))),
-        verifyServices = services => assertTrue(services.router.end.calls.isEmpty),
+          ZIO.succeed(assertTrue(resp.header(Header.Location).exists(h =>
+            h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=temporarily_unavailable"),
+          ))),
+        verifyServices = services => assertTrue(services.router.end.calls.size == 1),
         verifyLogs = logs => assertTrue(logs.exists(_.contains("handoff_key_missing"))),
       ),
       handoffCase(
-        description = "a session that lives in another cell hands the request to it as an sso directive, with the request as it was made and no fallback",
+        description =
+          "a session that lives in another cell hands the request to it as an sso directive, with the request as it was made and the client\'s temporarily_unavailable redirect as the fallback",
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.MisdirectedRequest,
         setup = services =>
@@ -446,7 +488,13 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request_ = baseRequest.copy(prompt = Set(Prompt.consent), maxAge = Some(60L)),
         verify = resp =>
           resp.body.asString.map(_.fromJson[HandoffForward.Directive]).map: directive =>
-            assertTrue(directive == Right(HandoffForward.Directive(error = "handoff", cell = "kz-2", seal = "the.sealed.jws", replay = false, fallback = None))),
+            assertTrue(
+              directive.map(d => (d.error, d.cell, d.seal, d.replay)) == Right(("handoff", "kz-2", "the.sealed.jws", false)),
+              // a request that goes wrong on the second hop has no page to return to: the client is told, as for any request that starts at /authorize
+              directive.toOption.flatMap(_.fallback).exists(url =>
+                url.startsWith("https://example.com/callback?") && url.contains("error=temporarily_unavailable"),
+              ),
+            ),
         verifyServices = services =>
           val sealing = services.handoff.seal.calls.head
           assertTrue(
@@ -460,7 +508,8 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           ),
       ),
       handoffCase(
-        description = "with no forwarding edge a session in another cell is read as no session, which is what an unknown cookie is: the request is run again without it",
+        description =
+          "with no forwarding edge a session in another cell is read as no session, which is what an unknown cookie is: the request is run again without it",
         request = Request.get(URL.root / "authorize"),
         expectedStatus = Status.SeeOther,
         setup = services =>
@@ -480,7 +529,8 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           ),
       ),
       handoffCase(
-        description = "a session in a cell central does not list is read as no session too, even with the forwarding edge: nothing is sealed for an unknown cell",
+        description =
+          "a session in a cell central does not list is read as no session too, even with the forwarding edge: nothing is sealed for an unknown cell",
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.SeeOther,
         setup = services =>
@@ -491,6 +541,9 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
               ),
             ),
         request_ = baseRequest.copy(sessionId = Some(SessionId(Array.fill(32)(1.toByte))), sessionCell = Some(otherCell)),
+        // counted, so that an operator can see sessions of a cell central does not list (at least: the counter is the process's)
+        verify = _ =>
+          Metric.counter("auth_handoff_cell_unknown_total").tagged(MetricLabel("purpose", "sso")).value.map(value => assertTrue(value.count >= 1.0)),
         verifyServices = services => assertTrue(services.handoff.seal.calls.isEmpty, services.authService.authorize.calls.size == 2),
       ),
       handoffCase(
@@ -516,7 +569,9 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         setup = services =>
           services.authService.authorize.failsWith(Error.ParametersTooLarge(clientId, redirectUri, None, ResponseMode.Query)),
         verify = resp =>
-          ZIO.succeed(assertTrue(resp.header(Header.Location).exists(h => h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=invalid_request")))),
+          ZIO.succeed(assertTrue(resp.header(Header.Location).exists(h =>
+            h.renderedValue.startsWith("https://example.com/callback?") && h.renderedValue.contains("error=invalid_request"),
+          ))),
         verifyLogs = logs => assertTrue(logs.exists(_.contains("invalid_request"))),
       ),
     ),
@@ -547,6 +602,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verify = resp =>
@@ -563,6 +619,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Authorized(authCode, None))
           yield (),
         verify = resp =>
@@ -584,6 +641,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
               prompt = Set(Prompt.login),
             ))
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verifyAudit = drafts =>
@@ -609,6 +667,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verifyAudit = drafts => assertTrue(drafts.map(_.details).collect { case d: AuthAuditDetails.AuthorizeRequest => d.par } == List(true)),
@@ -659,6 +718,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
           for
             _ <- services.parser.parse.succeedsWith(baseRequest)
             _ <- services.configService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+            _ <- services.configService.getIpHeader.succeedsWith("X-Real-IP")
             _ <- services.authService.authorize.succeedsWith(AuthorizeResponse.Initialize(authId))
           yield (),
         verify = resp => ZIO.succeed(assertTrue(resp.header(Header.SetCookie).nonEmpty)),

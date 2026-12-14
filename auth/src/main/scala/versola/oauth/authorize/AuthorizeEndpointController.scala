@@ -12,9 +12,9 @@ import versola.oauth.handoff.{CellHandoff, CellRegistry, HandoffDirective}
 import versola.oauth.model.{AuthorizationCode, ConversationCookie, SessionCookie}
 import versola.oauth.session.SessionService
 import versola.user.move.DepartureResponses
-import versola.util.{CoreConfig, Email, Phone, RoutingKey}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome, AuditUnavailableException}
 import versola.util.http.{Controller, MovedReplay, Observability}
+import versola.util.{ClientIp, CoreConfig, Email, Phone, RoutingKey}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -42,9 +42,15 @@ object AuthorizeEndpointController extends Controller:
           parsedRequest <- parser.parse(request)
           // A pushed request was consumed by the parse and cannot be sent again: its session cookie is read as no session instead.
           follow = followsMoved(request) && !pushed(request)
-          response <- authorizeAnd(parsedRequest, pushed(request), followMoved = follow, forwarded = HandoffDirective.forwarded(request))(
-            (_, started) => ZIO.succeed(started),
-          )
+          // The address the tenant's header names, which a seal carries to the cell that takes the sign-in: the request that cell is posted has edge's own.
+          ipHeader <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getIpHeader(parsedRequest.clientId))
+          response <- authorizeAnd(
+            parsedRequest,
+            pushed(request),
+            followMoved = follow,
+            forwarded = HandoffDirective.forwarded(request),
+            ip = ClientIp.fromRequest(request, ipHeader),
+          )((_, started) => ZIO.succeed(started))
           answer <- withHomeCookie(request, response)
         yield answer
     }
@@ -154,6 +160,7 @@ object AuthorizeEndpointController extends Controller:
   /** @param handed the request was handed here by another cell, which has chosen where the address goes
     * @param forwarded the request came through an edge that makes the second hop of a handoff ([[HandoffDirective.forwarded]]); only then is the
     *   answer to a request that belongs to another cell a directive, and not the client's `temporarily_unavailable`
+    * @param ip the address of the client by the tenant's header, which a seal made for this request carries to the cell that takes it
     * @param onStarted what answers a request that started a conversation, given its id and the redirect to its first
     *   step, which carries its cookie
     */
@@ -163,6 +170,7 @@ object AuthorizeEndpointController extends Controller:
       handed: Boolean = false,
       followMoved: Boolean = false,
       forwarded: Boolean = false,
+      ip: Option[String] = None,
   )(
       onStarted: (AuthId, Response) => ZIO[R, Throwable, Response],
   ) =
@@ -185,16 +193,22 @@ object AuthorizeEndpointController extends Controller:
         // cell. Otherwise it is read as no session, which is what an unknown cookie is, and the sign-in goes on here.
         case AuthorizeResponse.SessionElsewhere(cell) =>
           val signIn = started(request.copy(sessionId = None, sessionCell = None)).map(Right(_))
-          if !cells.exists(_.id == cell) then signIn
+          // A session of a cell central does not list is read as no session, as before; it is counted so that an operator can see it happen.
+          if !cells.exists(_.id == cell) then AuthMetrics.handoffCellUnknown(CellHandoff.Purpose.Sso.wire) *> signIn
           else if !forwarded then AuthMetrics.handoffUnforwarded(CellHandoff.Purpose.Sso.wire) *> signIn
           else
-            sealFor(purpose = CellHandoff.Purpose.Sso, home = cell, params = request.parameters, pushed = par, conversation = None).flatMap:
-              case Some(seal) => ZIO.succeed(Left(HandoffDirective.response(cell = cell, seal = seal, replay = false, fallback = None)))
+            sealFor(purpose = CellHandoff.Purpose.Sso, home = cell, params = request.parameters, pushed = par, conversation = None, ip = ip).flatMap:
+              // A request that goes wrong on the second hop has no page to return to (`prompt=none` in a hidden frame, for one): the client is told, as for any request
+              // that started at `/authorize`.
+              case Some(seal) =>
+                unavailableRedirect(request).map(redirect =>
+                  Left(HandoffDirective.response(cell = cell, seal = seal, replay = false, fallback = Some(redirect.encode))),
+                )
               case None => signIn
         // The address the request named is a user of another cell: the request is sealed for it, and the edge makes the second hop.
         case AuthorizeResponse.HandedOff(home, credential, authId, conversation) =>
           auditSuccess(request, par) *>
-            handOffAuthorize(request, par, forwarded, home, credential, authId, conversation).map(Left(_))
+            handOffAuthorize(request, par, forwarded, home, credential, authId, conversation, ip).map(Left(_))
         case other => ZIO.succeed(Right(other))
       response <- handled match
         case Left(directive) => ZIO.succeed(directive)
@@ -212,52 +226,52 @@ object AuthorizeEndpointController extends Controller:
   )(
       onStarted: (AuthId, Response) => ZIO[R, Throwable, Response],
   ): ZIO[AuditEvents & R, Throwable, Response] =
-      // A request sent on to the cell its session moved to is recorded there, by the cell that answers it.
-      val audited = answered match
-        case AuthorizeResponse.SessionMoved(_) => ZIO.unit
-        case _ => auditSuccess(request, par)
-      audited.as(answered).flatMap:
-        case AuthorizeResponse.Authorized(code, idToken) =>
-          responseService.redirect(
-            request.clientId,
-            request.redirectUri,
-            request.responseMode,
-            AuthorizeRedirect.successParams(AuthorizationCode.present(code), request.state, idToken, config.jwt.issuer),
-          ).map(Response.seeOther)
+    // A request sent on to the cell its session moved to is recorded there, by the cell that answers it.
+    val audited = answered match
+      case AuthorizeResponse.SessionMoved(_) => ZIO.unit
+      case _ => auditSuccess(request, par)
+    audited.as(answered).flatMap:
+      case AuthorizeResponse.Authorized(code, idToken) =>
+        responseService.redirect(
+          request.clientId,
+          request.redirectUri,
+          request.responseMode,
+          AuthorizeRedirect.successParams(AuthorizationCode.present(code), request.state, idToken, config.jwt.issuer),
+        ).map(Response.seeOther)
 
-        case _: (AuthorizeResponse.HandedOff | AuthorizeResponse.SessionElsewhere) =>
-          ZIO.fail(IllegalStateException("a handoff was not answered with its directive"))
+      case _: (AuthorizeResponse.HandedOff | AuthorizeResponse.SessionElsewhere) =>
+        ZIO.fail(IllegalStateException("a handoff was not answered with its directive"))
 
-        // The session cookie names a session that moved with its user (versolauth/versola#1051). The cookie is the secret this is answered for: no
-        // request without a valid one is told where a user is. An edge in front sends the request again to the cell named, once. With none in
-        // front, a browser cannot follow a 421, so the request was run again as if it carried no session (above) and starts a new sign-in, as
-        // one with an unknown cookie does.
-        case AuthorizeResponse.SessionMoved(cell) =>
-          if followMoved then
-            Observability.setError("moved") *> AuthMetrics.movedAnswered("authorize") *>
-              ZIO.succeed(DepartureResponses.moved(cell).addHeader(Header.CacheControl.NoStore))
-          else ZIO.fail(IllegalStateException("a moved session was not read as no session"))
+      // The session cookie names a session that moved with its user (versolauth/versola#1051). The cookie is the secret this is answered for: no
+      // request without a valid one is told where a user is. An edge in front sends the request again to the cell named, once. With none in
+      // front, a browser cannot follow a 421, so the request was run again as if it carried no session (above) and starts a new sign-in, as
+      // one with an unknown cookie does.
+      case AuthorizeResponse.SessionMoved(cell) =>
+        if followMoved then
+          Observability.setError("moved") *> AuthMetrics.movedAnswered("authorize") *>
+            ZIO.succeed(DepartureResponses.moved(cell).addHeader(Header.CacheControl.NoStore))
+        else ZIO.fail(IllegalStateException("a moved session was not read as no session"))
 
-        case AuthorizeResponse.Initialize(authId) =>
-          onStarted(
-            authId,
-            Response.seeOther(URL.root / "challenge")
-              .addCookie(
-                ConversationCookie.responseCookie(
-                  ConversationCookie(
-                    authId,
-                    request.clientId,
-                    redirectUri = request.redirectUri.encode,
-                    state = request.state,
-                    responseMode = Some(request.responseMode),
-                    useFragment = None,
-                  ),
-                  authConversationTtl,
-                  config.security.conversationCookieSecret,
-                  config.cellId,
+      case AuthorizeResponse.Initialize(authId) =>
+        onStarted(
+          authId,
+          Response.seeOther(URL.root / "challenge")
+            .addCookie(
+              ConversationCookie.responseCookie(
+                ConversationCookie(
+                  authId,
+                  request.clientId,
+                  redirectUri = request.redirectUri.encode,
+                  state = request.state,
+                  responseMode = Some(request.responseMode),
+                  useFragment = None,
                 ),
+                authConversationTtl,
+                config.security.conversationCookieSecret,
+                config.cellId,
               ),
-          )
+            ),
+        )
 
   /** The seal for `home`, or none when this cell has no key to sign with: nothing can be handed over then, which is recorded as `handoff_key_missing`
     * and left to the caller to answer. */
@@ -267,6 +281,19 @@ object AuthorizeEndpointController extends Controller:
       params: Map[String, List[String]],
       pushed: Boolean,
       conversation: Option[ConversationRecord],
+      ip: Option[String],
+  ): ZIO[CellHandoff & OAuthConfigurationService, Throwable, Option[String]] =
+    ZIO.serviceWithZIO[OAuthConfigurationService](_.find(ClientId(params.get("client_id").flatMap(_.headOption).getOrElse("")))).flatMap: client =>
+      val exact = CellHandoff.withRegisteredRedirect(params, client.fold(Set.empty[String])(_.redirectUris))
+      sealWith(purpose, home, exact, pushed, conversation, ip)
+
+  private def sealWith(
+      purpose: CellHandoff.Purpose,
+      home: RoutingKey.CellId,
+      params: Map[String, List[String]],
+      pushed: Boolean,
+      conversation: Option[ConversationRecord],
+      ip: Option[String],
   ): ZIO[CellHandoff, Throwable, Option[String]] =
     ZIO.serviceWithZIO[CellHandoff](
       _.seal(
@@ -282,10 +309,22 @@ object AuthorizeEndpointController extends Controller:
           passkeyRequest = None,
           registered = None,
           conversation = conversation,
+          ip = ip,
         ),
       ),
     ).map(Some(_)).catchSome:
       case noKey: CellHandoff.NoKey => Observability.setError("handoff_key_missing", Some(noKey.getMessage)).as(None)
+
+  /** The redirect to the client with `error=temporarily_unavailable`: what a request that started at `/authorize` is answered with when it cannot be handed to
+    * the cell it belongs to, and what an edge that cannot make the second hop answers with ([[HandoffForward.Directive.fallback]]). */
+  private def unavailableRedirect(request: AuthorizeRequest): ZIO[AuthorizationResponseService & CoreConfig, Throwable, URL] =
+    val unavailable = Error.TemporarilyUnavailable(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode)
+    for
+      config <- ZIO.service[CoreConfig]
+      responseService <- ZIO.service[AuthorizationResponseService]
+      redirect <-
+        responseService.redirect(unavailable.clientId, unavailable.uri, unavailable.responseMode, unavailable.errorParams(config.jwt.issuer))
+    yield redirect
 
   /** The answer to a request whose `login_hint` is an address of a user of another cell. The client's own `error=temporarily_unavailable`, as the
     * redirect the edge answers with when it cannot hand the sign-in over ([[HandoffForward.Directive.fallback]]); and the answer itself, where no
@@ -299,14 +338,13 @@ object AuthorizeEndpointController extends Controller:
       credential: Either[Email, Phone],
       authId: AuthId,
       conversation: ConversationRecord,
-  ): ZIO[CellHandoff & ConversationRouter & AuthorizationResponseService & CoreConfig, Throwable, Response] =
-    val unavailable = Error.TemporarilyUnavailable(request.clientId, request.redirectUri, request.state, responseMode = request.responseMode)
+      ip: Option[String],
+  ): ZIO[CellHandoff & ConversationRouter & AuthorizationResponseService & CoreConfig & OAuthConfigurationService, Throwable, Response] =
     for
-      config <- ZIO.service[CoreConfig]
-      responseService <- ZIO.service[AuthorizationResponseService]
-      redirect <- responseService.redirect(unavailable.clientId, unavailable.uri, unavailable.responseMode, unavailable.errorParams(config.jwt.issuer))
-      // the failed outcome is the closed code set where the decision was made (handoff_unforwarded, handoff_key_missing), not the client's error
-      refuse = ZIO.succeed(Response.seeOther(redirect))
+      redirect <- unavailableRedirect(request)
+      // the failed outcome is the closed code set where the decision was made (handoff_unforwarded, handoff_key_missing), not the client's error; the
+      // conversation this request started was never given to a browser, so it is ended here as it is when the request is handed
+      refuse = ZIO.serviceWithZIO[ConversationRouter](_.end(authId, conversation)) *> ZIO.succeed(Response.seeOther(redirect))
       response <-
         if !forwarded then
           AuthMetrics.handoffUnforwarded(CellHandoff.Purpose.Authorize.wire) *> Observability.setError("handoff_unforwarded") *> refuse
@@ -317,6 +355,7 @@ object AuthorizeEndpointController extends Controller:
             params = CellHandoff.paramsOf(conversation, Some(credential)),
             pushed = par,
             conversation = Some(conversation),
+            ip = ip,
           ).flatMap:
             case None => refuse
             case Some(seal) =>

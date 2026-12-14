@@ -29,8 +29,17 @@ info:
     endpoint carries no `X-Versola-Forward-Handoff`, so a sign-in that would be handed on again is refused (`handoff_unforwarded`).
 
     **Refusals.** A refusal sets `X-Versola-Handoff-Refused: <code>` (which the edge counts and relays) and `Cache-Control: no-store`, and no
-    cookie. A seal that expired, was used, was made for another cell or another browser, or is not one is answered with the page of a sign-in that
-    cannot go on (`200`, the page is shown to the person); one that no edge could have made (`purpose`, `not_a_cell`, `too_large`, `body`) is a bare `400`.
+    cookie. Which refusal is answered how:
+    - the page of a sign-in that cannot go on (`200`, shown to the person, with the client's way back where the client is known): `expired`, `replayed`
+      (presented before), `elsewhere` (made for another cell), `another_browser`, `malformed`, `forged` (not a cell's seal);
+    - a bare `400` with an empty body: `purpose`, `not_a_cell`, `body` (what no edge sends: the body is not the one the seal was made for, or comes with
+      a seal that has none);
+    - a bare `413` with an empty body: `too_large` (the envelope is over 512 KiB, or the seal over 256 KiB).
+    The body of the request is always read as a form (`application/x-www-form-urlencoded`), whatever its `Content-Type`.
+
+    **The address of the client.** The request this endpoint is posted comes from the edge, so no header of it is the client's. The cell that made the
+    seal puts the address it read by the tenant's header in the seal (for every purpose), and this cell uses that one for the audit and antifraud
+    records of the sign-in it starts.
   license:
     name: Versola Community License v1.0
     url: https://github.com/versolauth/versola/blob/main/LICENCE.md
@@ -63,7 +72,6 @@ paths:
             example:
               seal: "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtlLTEifQ.eyJpc3MiOiJrei0xIn0.c2lnbmF0dXJl"
               body: null
-              contentType: null
       responses:
         "200":
           description: |
@@ -76,13 +84,18 @@ paths:
           description: The sign-in was started here. To `/challenge` (or to the client, when it is complete), with the cookie of the new conversation.
         "400":
           description: |
-            The request is not one an edge makes, or the request's parameters are not accepted as at `/authorize`. A refusal sets
-            `X-Versola-Handoff-Refused`; for the parameters the answer is that of `/authorize`.
+            The request is not one an edge makes (`purpose`, `not_a_cell`, `body`: an empty body), or the request's parameters are not accepted as at
+            `/authorize` (the answer is that of `/authorize`). A refusal sets `X-Versola-Handoff-Refused`.
           headers:
             X-Versola-Handoff-Refused:
               $ref: "#/components/headers/Refused"
         "413":
-          description: The envelope is over 512 KiB; it is not read in full.
+          description: |
+            `too_large`: the envelope is over 512 KiB (it is not read in full), or the seal in it is over 256 KiB. `X-Versola-Handoff-Refused: too_large`
+            is set; the body is empty.
+          headers:
+            X-Versola-Handoff-Refused:
+              $ref: "#/components/headers/Refused"
 
 components:
   headers:
@@ -104,6 +117,3 @@ components:
         body:
           type: [string, 'null']
           description: The body of the browser's request as base64url, only for a seal of purpose `submission`, which carries its digest.
-        contentType:
-          type: [string, 'null']
-          description: The `Content-Type` of that body.
