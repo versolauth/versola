@@ -636,7 +636,11 @@ object ConversationRenderService:
         locales <- configuration.getLocales
         errorMessage = errorOverride.orElse(stepErrorKey(step))
         _ <- Observability.setStep(formId)
-        _ <- ZIO.foreachDiscard(errorMessage)(Observability.setError(_))
+        // An override is what the page shows for an outcome decided elsewhere, and the code of that decision stays in the log; the error of a step
+        // is the outcome itself.
+        _ <- errorOverride match
+          case Some(shown) => Observability.setErrorUnlessSet(shown)
+          case None => ZIO.foreachDiscard(errorMessage)(Observability.setError(_))
       yield formOpt.map { form =>
         val activeCodes = locales.locales.map(_.code).toSet + locales.default
         val (chosenLocale, translations) = pickTranslations(form, locale, locales.default, activeCodes)

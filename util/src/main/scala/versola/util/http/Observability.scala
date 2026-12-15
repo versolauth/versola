@@ -104,6 +104,12 @@ object Observability:
   def setError(code: String, description: Option[String] = None): UIO[Unit] =
     logContext.update(_.annotate(error, ErrorDetails(code, description)))
 
+  /** [[setError]] for a place that only draws an outcome another place decided: the code set where the decision was made says more than the one
+    * the person is shown (`handoff_unforwarded`, `user_leaving` behind the page's `service_unavailable`), so it is kept; `code` is recorded only
+    * when nothing was. */
+  def setErrorUnlessSet(code: String): UIO[Unit] =
+    logContext.update(context => if context.get(error).isDefined then context else context.annotate(error, ErrorDetails(code, None)))
+
   /** Fills in the antifraud context of the request currently being handled; like [[updateAuth]], called mid-flow as
     * the check and the outcome become known. */
   def updateAntifraud(initial: AntifraudDetails)(f: AntifraudDetails => AntifraudDetails): UIO[Unit] =

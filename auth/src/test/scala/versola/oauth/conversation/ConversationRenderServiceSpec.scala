@@ -14,11 +14,13 @@ import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMetho
 import versola.oauth.session.model.{ClientEntry, PublicSessionId, SessionId, SessionInfo, SessionRecord, UserAgentDetails, UserAgentId}
 import versola.user.model.UserId
 import versola.util.*
+import versola.util.http.Observability
 import versola.util.theme.{Background, BrandColor, Mode, Surface, ThemeCss, ThemeOverrides, ThemeTokens}
 import zio.*
 import zio.http.*
 import zio.json.*
 import zio.json.ast.Json
+import zio.logging.logContext
 import zio.test.*
 
 import java.nio.charset.StandardCharsets
@@ -1653,6 +1655,26 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           body <- response.body.asString
         yield assertTrue(response.status == Status.Ok) &&
           assertTrue(body.contains("service_unavailable"))
+      },
+      // The page says "service unavailable" whatever the cause; the log line keeps the code of the place that decided (an alert's text sends the
+      // operator to it), and has `service_unavailable` only when nothing more exact was recorded.
+      test(
+        "a step drawn as unavailable keeps the error code recorded where the outcome was decided, and records service_unavailable when there is none",
+      ) {
+        val env = Env()
+        val rendered = env.service.renderSubmit(ConversationResult.ServiceUnavailable, conversationRecord, None) *>
+          logContext.get.map(_.get(Observability.error).map(_.code))
+        for
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
+          _ <- env.configuration.getTheme.succeedsWith(Some(theme))
+          _ <- env.configuration.getForm.succeedsWith(Some(formRecord))
+          _ <- env.configuration.getLocales.succeedsWith(locales)
+          _ <- env.configuration.getTenantLogo.succeedsWith(None)
+          _ <- env.configuration.getPasswordRegex.succeedsWith(".*")
+          _ <- env.configuration.getPhoneRegions.succeedsWith(List(PhoneRegion("US", "+1", 10, "\\d{10}", true)))
+          decided <- logContext.locallyWith(identity)(Observability.setError("handoff_unforwarded") *> rendered)
+          undecided <- logContext.locallyWith(identity)(rendered)
+        yield assertTrue(decided.contains("handoff_unforwarded"), undecided.contains("service_unavailable"))
       },
       test("redirects with code and session cookie on Complete") {
         val env = Env()
