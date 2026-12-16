@@ -14,10 +14,10 @@ import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.PublicSessionId
 import versola.user.UserRepository
-import versola.user.model.UserId
+import versola.user.model.{UserId, UserRecord}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.{BadRequest, Controller, Observability, Unauthorized}
-import versola.util.{Base64, CoreConfig, Secret}
+import versola.util.{Base64, CoreConfig, Email, Phone, Secret}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -241,18 +241,31 @@ object AccountSettingsController extends Controller:
   private def accountView(
       userId: UserId,
       sessionId: PublicSessionId,
-  ): ZIO[SessionService & PasskeyRepository & PasswordService & OAuthConfigurationService, Throwable, StepView.AccountSettings] =
+  ): ZIO[
+    SessionService & PasskeyRepository & PasswordService & OAuthConfigurationService & UserRepository,
+    Throwable,
+    StepView.AccountSettings,
+  ] =
     for
+      user <- ZIO.serviceWithZIO[UserRepository](_.find(userId))
       sessions <- listSessions(userId, sessionId)
       passkeys <- listPasskeys(userId)
       hasPassword <- ZIO.serviceWithZIO[PasswordService](_.hasPassword(userId))
       passwordRegex <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasswordRegex)
     yield StepView.AccountSettings(
+      user = user.flatMap(accountUser),
       sessions = sessions,
       passkeys = passkeys,
       hasPassword = hasPassword,
       passwordRegex = passwordRegex,
     )
+
+  /** The name is the user's own `name` claim; the email or phone number is masked as on the consent card, so the
+    * page can be open on a screen someone else sees. A user with neither is not named at all. */
+  private def accountUser(record: UserRecord): Option[StepView.AccountUser] =
+    val name = record.nameClaim.map(_.trim)
+    val identifier = record.email.map(Email.mask).orElse(record.phone.map(Phone.mask))
+    Option.when(name.isDefined || identifier.isDefined)(StepView.AccountUser(name = name, identifier = identifier))
 
   private def listSessions(userId: UserId, sessionId: PublicSessionId): ZIO[SessionService, Throwable, List[StepView.AccountSession]] =
     ZIO.serviceWithZIO[SessionService](_.listByUser(userId)).map:

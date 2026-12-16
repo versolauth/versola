@@ -186,8 +186,16 @@ object ConversationRenderService:
         createdAt: Instant,
     ) derives JsonCodec
 
+    /** Whose account the Security page is, shown above its sections like the consent card shows it. */
+    case class AccountUser(
+        name: Option[String],
+        /** The email or phone number, masked. */
+        identifier: Option[String],
+    ) derives JsonCodec
+
     @jsonHint("auth-settings")
     case class AccountSettings(
+        user: Option[AccountUser],
         sessions: List[AccountSession],
         passkeys: List[AccountPasskey],
         hasPassword: Boolean,
