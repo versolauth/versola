@@ -415,6 +415,38 @@ function AccountSettingsForm(props: { config: FormConfig }) {
   onMount(() => document.addEventListener('keydown', onKeyDown));
   onCleanup(() => document.removeEventListener('keydown', onKeyDown));
 
+  // On a phone the card is as tall as every other form's card and what is under the heading scrolls inside it
+  // (auth-settings.css). While something is still below the lower edge the list fades there and a button scrolls to it.
+  let scroller: HTMLDivElement | undefined;
+  let content: HTMLDivElement | undefined;
+  const [scrolls, setScrolls] = createSignal(false);
+  const [moreBelow, setMoreBelow] = createSignal(false);
+  const [moreAbove, setMoreAbove] = createSignal(false);
+  const measure = () => {
+    if (!scroller) return;
+    setScrolls(scroller.scrollHeight > scroller.clientHeight + 4);
+    setMoreBelow(scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4);
+    setMoreAbove(scroller.scrollTop > 4);
+  };
+  const showMore = () => scroller?.scrollBy({ top: Math.max(scroller.clientHeight - 48, 48), behavior: 'smooth' });
+  // A row that opens under the lower edge of the scroll box would open out of sight: bring it up above the faded
+  // edge, as far as its top allows.
+  const revealOpened = (event: Event) => {
+    const fold = event.currentTarget as HTMLDetailsElement;
+    if (!fold.open || !scroller) return;
+    const [row, box] = [fold.getBoundingClientRect(), scroller.getBoundingClientRect()];
+    if (row.bottom > box.bottom) scroller.scrollTop += Math.min(row.bottom - box.bottom + 60, row.top - box.top - 8);
+  };
+  onMount(() => {
+    measure();
+    if (!scroller || !content || typeof ResizeObserver === 'undefined') return;
+    // The box changes with the window, its content with every row that opens and every passkey added or removed.
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    observer.observe(content);
+    onCleanup(() => observer.disconnect());
+  });
+
   const passkeyName = (passkey: AccountPasskey) => passkey.name || t().unnamed_passkey;
   const sessionCount = () => plural(t(), 'sessions_count', sessions().length, currentLocale());
 
@@ -423,9 +455,20 @@ function AccountSettingsForm(props: { config: FormConfig }) {
       <PageBrand logo={props.config.logo} />
       <div class="container account-container">
         <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
-        <h1>{t().page_title}</h1>
+        <h1 id="account-title">{t().page_title}</h1>
         <UserBadge user={step.user} />
 
+        <div class="account-frame">
+        <div
+          class="account-scroll"
+          classList={{ 'account-scroll-more': moreBelow(), 'account-scroll-above': moreAbove() }}
+          ref={scroller}
+          onScroll={measure}
+          tabindex={scrolls() ? 0 : undefined}
+          role={scrolls() ? 'group' : undefined}
+          aria-labelledby={scrolls() ? 'account-title' : undefined}
+        >
+        <div class="account-scroll-content" ref={content}>
         <Show when={stepUpError()}>
           {(error) => (
             <div class="error-text account-notice" role="alert">
@@ -528,7 +571,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
         <section class="account-section" aria-labelledby="account-other-title">
           <h2 class="account-label" id="account-other-title">{t().other_title}</h2>
           <div class="account-group">
-            <details class="account-fold">
+            <details class="account-fold" onToggle={revealOpened}>
               <summary>
                 <span class="account-fold-title">{t().sessions_title}</span>
                 <span class="account-fold-value">{sessions().length === 0 ? t().no_sessions : sessionCount()}</span>
@@ -574,7 +617,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
             </details>
 
             <Show when={step.hasPassword}>
-              <details class="account-fold">
+              <details class="account-fold" onToggle={revealOpened}>
                 <summary>
                   <span class="account-fold-title">{t().password_title}</span>
                   <span class="account-fold-value">{t().password_row_action}</span>
@@ -635,6 +678,15 @@ function AccountSettingsForm(props: { config: FormConfig }) {
         <button type="button" class="btn btn-secondary account-go-back" onClick={() => history.back()}>
           {t().go_back_button}
         </button>
+        </div>
+        </div>
+        <Show when={moreBelow()}>
+          <button type="button" class="account-more" onClick={showMore}>
+            {t().more_below}
+            <Icon class="account-more-arrow" stroke={2.4}><path d="M6 9l6 6 6-6" /></Icon>
+          </button>
+        </Show>
+        </div>
 
         <Show when={deletionRequest()}>
           {(request) => (

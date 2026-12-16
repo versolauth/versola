@@ -27,7 +27,11 @@ export function ActionMenu(props: {
   };
   const show = (index = 0) => {
     setOpen(true);
-    queueMicrotask(() => focusOption(index));
+    queueMicrotask(() => {
+      focusOption(index);
+      // Inside a box that scrolls (the account page on a phone) a menu under the last row opens below its edge.
+      list?.scrollIntoView({ block: 'nearest' });
+    });
   };
   const close = (returnFocus: boolean) => {
     setOpen(false);

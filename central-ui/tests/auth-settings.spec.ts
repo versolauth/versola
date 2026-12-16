@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { build } from 'esbuild';
 import { solidPlugin } from 'esbuild-plugin-solid';
 import { readFile } from 'node:fs/promises';
+import { renderForm, translations } from './form-harness';
 
 const accountUrl = '/resources/auth/settings';
 const formConfig = {
@@ -27,7 +28,7 @@ const formConfig = {
     add_another_passkey_button: 'Add another passkey', passkey_added: 'Added {date}', passkey_added_note: 'Passkey added',
     passkey_actions: 'Actions for {name}', rename_label: 'Passkey name', passkeys_unsupported: 'This browser cannot add a passkey',
     other_title: 'Other', sessions_count_one: '{count} active', sessions_count_other: '{count} active',
-    session_signed_in: 'Signed in {date}', password_row_action: 'Change', go_back_button: 'Go back',
+    session_signed_in: 'Signed in {date}', password_row_action: 'Change', go_back_button: 'Go back', more_below: 'More below',
     step_up_unavailable: 'This action is not available for your account right now',
     step_up_failed: 'We could not confirm your sign-in',
     password_title: 'Password', current_password_label: 'Current password', new_password_label: 'New password',
@@ -643,17 +644,31 @@ async function layoutProblems(page: Page) {
       // checkVisibility also knows the content of a folded <details>, which still has a box.
       return rect.width > 0 && rect.height > 0 && el.checkVisibility({ visibilityProperty: true });
     };
+    // On a phone the sections scroll inside the card: what is scrolled out of the box is not drawn, and takes no part.
+    const drawn = (el: Element) => {
+      const box = el.closest('.account-scroll')?.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return !box || el.closest('[role="menu"]') !== null || (rect.bottom > box.top + 0.5 && rect.top < box.bottom - 0.5);
+    };
     const pieces = [...document.querySelectorAll('button, input, summary, [role="menuitem"], .account-row-title, .account-row-subtitle, .account-badge, .user-badge-text, .account-fold-title, .account-fold-value')]
-      .filter(visible);
+      .filter(el => visible(el) && drawn(el));
+    // The part of a piece that is drawn: a row half under the edge of the scroll box ends at that edge.
+    const shown = (el: Element) => {
+      const box = el.closest('[role="menu"]') ? undefined : el.closest('.account-scroll')?.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return { left: rect.left, right: rect.right, top: Math.max(rect.top, box?.top ?? rect.top), bottom: Math.min(rect.bottom, box?.bottom ?? rect.bottom) };
+    };
     const overlaps: string[] = [];
     for (let i = 0; i < pieces.length; i++) {
       for (let j = i + 1; j < pieces.length; j++) {
         const [a, b] = [pieces[i], pieces[j]];
         if (a.contains(b) || b.contains(a)) continue;
-        // A menu is drawn over the page on purpose, and the eye sits inside its password field.
+        // A menu is drawn over the page on purpose, and the eye sits inside its password field. So is "More below" on a
+        // phone: it lies on the faded edge of the scroll box (a test below holds it to that edge).
         if (a.closest('[role="menu"]') || b.closest('[role="menu"]')) continue;
+        if (a.matches('.account-more') || b.matches('.account-more')) continue;
         if (a.closest('.password-field') && a.closest('.password-field') === b.closest('.password-field')) continue;
-        const [p, q] = [a.getBoundingClientRect(), b.getBoundingClientRect()];
+        const [p, q] = [shown(a), shown(b)];
         if (p.left < q.right - 0.5 && q.left < p.right - 0.5 && p.top < q.bottom - 0.5 && q.top < p.bottom - 0.5) {
           overlaps.push(`${a.textContent?.trim() || a.className} × ${b.textContent?.trim() || b.className}`);
         }
@@ -751,3 +766,134 @@ for (const scheme of ['light', 'dark'] as const) {
     });
   }
 }
+
+// On a phone the card is the same box as every other form's card, so the tenant's logo has the same place above it;
+// what does not fit scrolls inside the card.
+test.describe('on a phone', () => {
+  const key = (i: number) => ({ id: `k${i}`, name: `Passkey ${i + 1}`, backedUp: true, createdAt: '2026-12-01T09:33:00Z' });
+  const keys = (count: number) => Array.from({ length: count }, (_, i) => key(i));
+  const logo = { light: 'data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 40%22/%3E', dark: 'data:image/svg+xml;utf8,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 160 40%22/%3E' };
+  const boxes = (page: Page) => page.evaluate(() => {
+    const box = (selector: string) => {
+      const rect = document.querySelector(selector)!.getBoundingClientRect();
+      return { top: Math.round(rect.top), height: Math.round(rect.height) };
+    };
+    return { card: box('.container'), brand: box('.page-brand'), logo: box('.page-brand > *'), pageScrolls: document.documentElement.scrollHeight > window.innerHeight };
+  });
+  const scroller = (page: Page) => page.locator('.account-scroll');
+  const more = (page: Page) => page.getByRole('button', { name: 'More below', exact: true });
+  const goBack = (page: Page) => page.getByRole('button', { name: 'Go back', exact: true });
+
+  for (const [width, height] of [[390, 844], [390, 656], [320, 568]]) {
+    test(`the card and the logo above it are where the sign-in code form has them, with no, one and five passkeys (${width}x${height})`, async ({ page }) => {
+      await page.setViewportSize({ width, height });
+      await renderForm(page, 'otp', { t: (await translations('otp')).en, locale: 'en', locales: ['en'], logo, step: { type: 'otp', length: 6, resendAfter: 0, destination: 'u***@example.com' } });
+      const reference = await boxes(page);
+      expect(reference.pageScrolls).toBe(false);
+      for (const count of [0, 1, 5]) {
+        await loadAccountForm(page, withStep({ passkeys: keys(count) }, { logo }));
+        expect(await boxes(page), `${count} passkeys`).toEqual(reference);
+        await openFold(page, 'Sessions');
+        await openFold(page, 'Password');
+        expect(await boxes(page), `${count} passkeys, both rows open`).toEqual(reference);
+      }
+    });
+  }
+
+  test('what does not fit scrolls inside the card: the list fades, a button says there is more and scrolls to it', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    await expect(more(page)).toBeVisible();
+    await expect(scroller(page)).toHaveClass(/account-scroll-more/);
+    await expect(goBack(page)).not.toBeInViewport();
+    // The heading and the user stay; only what is under them moves.
+    const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
+    for (let press = 0; press < 6 && await more(page).isVisible(); press++) {
+      const before = await scroller(page).evaluate(el => el.scrollTop);
+      await more(page).click();
+      await expect.poll(() => scroller(page).evaluate(el => el.scrollTop)).toBeGreaterThan(before);
+      await expect.poll(() => scroller(page).evaluate(el => new Promise(done => { const at = el.scrollTop; setTimeout(() => done(el.scrollTop === at), 120); }))).toBe(true);
+    }
+    await expect(more(page)).toBeHidden();
+    await expect(scroller(page)).not.toHaveClass(/account-scroll-more/);
+    await expect(scroller(page)).toHaveClass(/account-scroll-above/);
+    await expect(goBack(page)).toBeInViewport();
+    expect((await page.getByRole('heading', { level: 1 }).boundingBox())!.y).toBe(heading.y);
+    expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(false);
+  });
+
+  test('"More below" lies on the faded edge only, and is not there when everything fits', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    const [button, box] = [(await more(page).boundingBox())!, (await scroller(page).boundingBox())!];
+    expect(button.y).toBeGreaterThanOrEqual(box.y + box.height - 56);
+    expect(button.y + button.height).toBeLessThanOrEqual(box.y + box.height);
+
+    await loadAccountForm(page, withStep({ passkeys: keys(1), sessions: [formConfig.step.sessions[0]] }));
+    await expect(goBack(page)).toBeInViewport();
+    await expect(more(page)).toHaveCount(0);
+    await expect(scroller(page)).not.toHaveAttribute('tabindex');
+    await expect(scroller(page)).not.toHaveAttribute('role');
+  });
+
+  test('a row opened at the lower edge and a menu under the last visible passkey come into view', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loadAccountForm(page, withStep({ passkeys: keys(2) }));
+    await openFold(page, 'Password');
+    await expect(page.getByLabel('Current password', { exact: true })).toBeInViewport({ ratio: 1 });
+    await expect(page.getByLabel('New password', { exact: true })).toBeInViewport({ ratio: 1 });
+
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    const inside = async (name: string) => {
+      const [item, box] = [(await page.getByRole('menuitem', { name, exact: true }).boundingBox())!, (await scroller(page).boundingBox())!];
+      // Above the faded edge and "More below", not under them.
+      return item.y >= box.y && item.y + item.height <= box.y + box.height - 56;
+    };
+    await passkeyMenu(page, 'Passkey 4').click();
+    await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible();
+    await expect.poll(() => inside('Rename')).toBe(true);
+    await expect.poll(() => inside('Delete')).toBe(true);
+  });
+
+  test('the keyboard reaches what is below the edge, and the scroll box says what it is', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 656 });
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    await expect(page.getByRole('group', { name: 'Security', exact: true })).toHaveAttribute('tabindex', '0');
+    await goBack(page).focus();
+    await expect(goBack(page)).toBeInViewport({ ratio: 1 });
+    // Nothing is drawn outside the scroll box, so a focus ring at its side is not cut.
+    const [row, box] = [(await page.locator('.account-fold > summary').first().boundingBox())!, (await scroller(page).boundingBox())!];
+    expect(row.x - box.x).toBeGreaterThanOrEqual(5);
+    expect(box.x + box.width - row.x - row.width).toBeGreaterThanOrEqual(5);
+  });
+
+  for (const [name, height, rootFont] of [['a short window', 360, 16], ['text twice the size', 656, 32]] as const) {
+    test(`with ${name} the scroll box keeps 14rem and the card grows instead`, async ({ page }) => {
+      await page.setViewportSize({ width: 390, height });
+      await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+      await page.addStyleTag({ content: `html { font-size: ${rootFont}px } body { font-size: 1rem }` });
+      await expect.poll(() => scroller(page).evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThanOrEqual(14 * rootFont - 1);
+      expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(true);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
+      await goBack(page).scrollIntoViewIfNeeded();
+      await expect(goBack(page)).toBeInViewport();
+    });
+  }
+
+  test('says "Еще ниже" in Russian', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await loadAccountForm(page, withStep({ passkeys: keys(3) }, await russian()));
+    await expect(page.getByRole('button', { name: 'Еще ниже', exact: true })).toBeVisible();
+  });
+
+  for (const scheme of ['light', 'dark'] as const) {
+    test(`has no axe violations with the list scrolling (${scheme})`, async ({ page }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ colorScheme: scheme });
+      await loadAccountForm(page, withStep({ passkeys: keys(5), user: { name: 'Alex Morgan', identifier: 'a•••x@example.com' } }));
+      await expect(more(page)).toBeVisible();
+      const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+      expect(results.violations.map(v => `${v.id}: ${v.nodes.map(node => `${node.target} ${node.failureSummary}`).join(' | ')}`)).toEqual([]);
+    });
+  }
+});

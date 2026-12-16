@@ -1,6 +1,7 @@
 /* The account page is a card like the sign-in forms, but its content has no fixed height: a list of passkeys,
- * sections that open. The card grows with it and the page scrolls, so nothing is ever inside a second scroll box
- * and a menu that opens under the last row is not clipped. */
+ * sections that open. On a wide window the card grows with it and the page scrolls, so nothing is inside a second
+ * scroll box. A phone is the exception (the block at the end of this file): the card keeps the height of every other
+ * form's card, so the tenant's logo has the same place above it, and what is under the heading scrolls inside. */
 .account-container {
   justify-content: flex-start;
 }
@@ -327,6 +328,103 @@
   width: auto;
   padding: 10px 16px;
   font-size: 0.9rem;
+}
+/* What scrolls inside the card on a phone, and the button that says there is more below. On a wide window these
+ * wrappers make no box: the sections are laid out by the card itself, as they were before the wrappers. */
+.account-frame,
+.account-scroll,
+.account-scroll-content {
+  display: contents;
+}
+.account-scroll:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: var(--rf);
+}
+.account-more {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--invert);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 16px -6px rgba(0, 0, 0, 0.5);
+}
+.account-more:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.account-more-arrow {
+  width: 14px;
+  height: 14px;
+}
+/* Phones: the card is as tall as the other forms' cards (common.css gives it that min-height) and the tenant's logo
+ * keeps its place above it. The heading and the user stay; the sections scroll under them, down to the card's lower
+ * edge. The scroll box takes what is left of the card and never less than 14rem (the heading of a section and about
+ * two rows): where the rest leaves less (a short window, large text) the card grows by the difference and the page
+ * scrolls to it. A scroll box hides rows where scrollbars are invisible, so the hidden part is said twice: the box
+ * fades at the edge that hides something and a button scrolls on. Both go away at the end. */
+@media (max-width: 520px) {
+  .account-container {
+    padding-bottom: 0;
+  }
+  .account-frame {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 14rem;
+    display: flex;
+    flex-direction: column;
+  }
+  .account-scroll-content {
+    display: flex;
+    flex-direction: column;
+  }
+  /* Wider than the card's column by the room a focus ring needs: a scroll box clips what is drawn outside it. */
+  .account-scroll {
+    display: block;
+    flex: 1 1 0;
+    min-height: 0;
+    margin: 0 -8px;
+    padding: 4px 8px 24px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+  }
+  .account-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .account-scroll {
+    --fade-above: 0px;
+    --fade-below: 0px;
+    -webkit-mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
+    mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
+  }
+  .account-scroll-above {
+    --fade-above: 20px;
+  }
+  .account-scroll-more {
+    --fade-below: 56px;
+  }
+  /* A menu brought into view stops above the faded edge and its button, not under them. */
+  .account-scroll .locale-options {
+    scroll-margin-bottom: 60px;
+  }
+  .account-scroll .account-section:last-of-type {
+    margin-bottom: 20px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .account-chevron,
