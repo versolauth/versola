@@ -6,7 +6,7 @@ import versola.oauth.client.model.TenantId
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
 import versola.user.move.{DepartureRefusal, Step, UserWriteFence}
-import versola.util.postgres.TableName
+import versola.util.postgres.{Fragments, TableName}
 import versola.util.revocation.{
   PostgresRevocationRepository,
   Revocation,
@@ -168,7 +168,7 @@ object PostgresAuthRevocationRepository:
       val rows = group.map: carried =>
         val tenant: Option[String] = carried.tenantId.map(identity[String])
         sql"(${carried.revocation.key.encoded}, NOW(), ${carried.revocation.expiresAt}, ${carried.revocation.issuedBefore}, ${carried.cause}, $tenant, $user)"
-      sql"$UpsertInsert VALUES ${rows.reduce((left, right) => sql"$left, $right")} $UpsertOnConflict".update.run()
+      sql"$UpsertInsert VALUES ${Fragments.joined(rows, sql", ")} $UpsertOnConflict".update.run()
     ()
 
   /** A revocation of a move document, with the cause text its old cell stored and the tenant that limits the feed an edge pulls. */

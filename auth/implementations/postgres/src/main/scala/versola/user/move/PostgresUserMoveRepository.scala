@@ -8,7 +8,7 @@ import versola.user.PostgresUserRepository
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{ArrivalEvent, Completed, MovedOut, OwedArrival, Written}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Fragments}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import zio.json.*
 import zio.json.ast.Json
@@ -101,7 +101,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private def exists(query: Frag)(using DbCon): Boolean = query.query[Int].run().nonEmpty
 
   /** The values of a row, or of a list, put together with `separator`. */
-  private def joined(parts: Seq[Frag], separator: Frag): Frag = parts.reduce((left, right) => sql"$left$separator$right")
+  private def joined(parts: Seq[Frag], separator: Frag): Frag = Fragments.joined(parts, separator)
 
   private val Comma: Frag = sql", "
 
