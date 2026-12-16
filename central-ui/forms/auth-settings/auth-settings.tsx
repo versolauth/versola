@@ -455,9 +455,6 @@ function AccountSettingsForm(props: { config: FormConfig }) {
       <PageBrand logo={props.config.logo} />
       <div class="container account-container">
         <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
-        <h1 id="account-title">{t().page_title}</h1>
-        <UserBadge user={step.user} />
-
         <div class="account-frame">
         <div
           class="account-scroll"
@@ -469,6 +466,12 @@ function AccountSettingsForm(props: { config: FormConfig }) {
           aria-labelledby={scrolls() ? 'account-title' : undefined}
         >
         <div class="account-scroll-content" ref={content}>
+        {/* Inside what scrolls, and pinned to its top edge while the card is tall enough to spare the room (auth-settings.css). */}
+        <div class="account-head">
+          <h1 id="account-title">{t().page_title}</h1>
+          <UserBadge user={step.user} />
+        </div>
+
         <Show when={stepUpError()}>
           {(error) => (
             <div class="error-text account-notice" role="alert">

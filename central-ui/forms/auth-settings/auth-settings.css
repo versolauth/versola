@@ -333,7 +333,8 @@
  * wrappers make no box: the sections are laid out by the card itself, as they were before the wrappers. */
 .account-frame,
 .account-scroll,
-.account-scroll-content {
+.account-scroll-content,
+.account-head {
   display: contents;
 }
 .account-scroll:focus-visible {
@@ -372,21 +373,24 @@
   height: 14px;
 }
 /* Phones: the card is as tall as the other forms' cards (common.css gives it that min-height) and the tenant's logo
- * keeps its place above it. The heading and the user stay; the sections scroll under them, down to the card's lower
- * edge. The scroll box takes what is left of the card and never less than 14rem (the heading of a section and about
- * two rows): where the rest leaves less (a short window, large text) the card grows by the difference and the page
- * scrolls to it. A scroll box hides rows where scrollbars are invisible, so the hidden part is said twice: the box
- * fades at the edge that hides something and a button scrolls on. Both go away at the end. */
+ * keeps its place above it. Everything under the language button scrolls inside the card, down to its lower edge.
+ * While the card is tall enough the heading and the user stay pinned at the top and the sections move under them; on
+ * a short card (a small phone, large text) they would leave no room for the first section's button, so there they
+ * scroll away with the rest. The scroll box never gets less than 14rem: where the window leaves less, the card grows
+ * by the difference and the page scrolls to it. A scroll box hides rows where scrollbars are invisible, so the hidden
+ * part is said twice: the box fades at the edge that hides something and a button scrolls on. Both go away at the end. */
 @media (max-width: 520px) {
   .account-container {
     padding-bottom: 0;
   }
+  /* A size container, so the rules below can ask how tall the room for the sections is, in the text's own units. */
   .account-frame {
     position: relative;
     flex: 1 1 0;
     min-height: 14rem;
     display: flex;
     flex-direction: column;
+    container-type: size;
   }
   .account-scroll-content {
     display: flex;
@@ -394,29 +398,79 @@
   }
   /* Wider than the card's column by the room a focus ring needs: a scroll box clips what is drawn outside it. */
   .account-scroll {
+    --fade-above: 0px;
+    --fade-below: 0px;
     display: block;
     flex: 1 1 0;
     min-height: 0;
     margin: 0 -8px;
-    padding: 4px 8px 24px;
+    padding: 0 8px 24px;
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;
+    /* What the keyboard brings into view stops under the pinned heading, not behind it. */
+    scroll-padding-top: 8rem;
+    -webkit-mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
+    mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
   }
   .account-scroll::-webkit-scrollbar {
     display: none;
   }
-  .account-scroll {
-    --fade-above: 0px;
-    --fade-below: 0px;
-    -webkit-mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
-    mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
-  }
-  .account-scroll-above {
-    --fade-above: 20px;
-  }
   .account-scroll-more {
     --fade-below: 56px;
+  }
+  .account-head {
+    display: flow-root;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 0 -8px;
+    padding: 0 8px;
+    background: var(--sheet);
+  }
+  /* What has scrolled under the pinned heading fades into it instead of being cut by its edge. */
+  .account-scroll-above .account-head::after {
+    content: '';
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 16px;
+    background: linear-gradient(var(--sheet), transparent);
+    pointer-events: none;
+  }
+  /* 27rem: the heading and the user (about 7.5rem) and under them the tallest first section, the card that offers a
+   * passkey with its button (about 19.5rem at 320 px). */
+  @container (max-height: 27rem) {
+    .account-head {
+      position: static;
+    }
+    .account-scroll {
+      scroll-padding-top: 0;
+    }
+    .account-scroll-above {
+      --fade-above: 20px;
+    }
+    .account-scroll-above .account-head::after {
+      content: none;
+    }
+    /* The first screen of a short card has to hold the button that adds a passkey: the card that offers it gives up
+     * its picture, which says nothing the heading does not, and some of its padding. */
+    .account-head h1 {
+      margin-bottom: 12px;
+    }
+    .account-promo {
+      padding: 16px;
+    }
+    .account-promo .account-icon {
+      display: none;
+    }
+    .account-promo-title {
+      margin-top: 0;
+    }
+    .account-promo-text {
+      margin-bottom: 14px;
+    }
   }
   /* A menu brought into view stops above the faded edge and its button, not under them. */
   .account-scroll .locale-options {
