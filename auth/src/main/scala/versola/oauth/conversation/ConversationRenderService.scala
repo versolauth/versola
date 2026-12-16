@@ -198,6 +198,8 @@ object ConversationRenderService:
         user: Option[AccountUser],
         sessions: List[AccountSession],
         passkeys: List[AccountPasskey],
+        /** Whether a passkey can be added: the client's tenant has passkey settings. The page offers no button without them. */
+        passkeysEnabled: Boolean,
         hasPassword: Boolean,
         passwordRegex: String,
     ) extends StepView

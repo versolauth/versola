@@ -55,7 +55,7 @@ object AccountSettingsController extends Controller:
         userId <- request.queryZIO[UserId]("userId")
         clientId <- request.queryZIO[ClientId]("clientId")
         sessionId <- request.queryZIO[PublicSessionId]("sessionId")
-        view <- accountView(userId, sessionId)
+        view <- accountView(userId, clientId, sessionId)
         requestedLocales <- request.queryZIO[Option[String]]("ui_locales")
         uiLocales = UiLocales.resolve(request, hints = requestedLocales.fold(List.empty[String])(UiLocales.split))
         response <- ZIO.serviceWithZIO[ConversationRenderService](_.renderAccount(clientId, view, uiLocales))
@@ -240,6 +240,7 @@ object AccountSettingsController extends Controller:
 
   private def accountView(
       userId: UserId,
+      clientId: ClientId,
       sessionId: PublicSessionId,
   ): ZIO[
     SessionService & PasskeyRepository & PasswordService & OAuthConfigurationService & UserRepository,
@@ -250,12 +251,14 @@ object AccountSettingsController extends Controller:
       user <- ZIO.serviceWithZIO[UserRepository](_.find(userId))
       sessions <- listSessions(userId, sessionId)
       passkeys <- listPasskeys(userId)
+      passkeySettings <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasskeySettings(clientId))
       hasPassword <- ZIO.serviceWithZIO[PasswordService](_.hasPassword(userId))
       passwordRegex <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasswordRegex)
     yield StepView.AccountSettings(
       user = user.flatMap(accountUser),
       sessions = sessions,
       passkeys = passkeys,
+      passkeysEnabled = passkeySettings.isDefined,
       hasPassword = hasPassword,
       passwordRegex = passwordRegex,
     )

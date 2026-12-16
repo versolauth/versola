@@ -516,6 +516,29 @@ test('a browser without passkeys keeps the list but offers no way to add one', a
   await expect(empty.getByRole('button', { name: /Add/ })).toHaveCount(0);
 });
 
+test('a tenant without passkey settings is offered no passkey: no section when the user has none, the list without Add when they have', async ({ page }) => {
+  await loadAccountForm(page, withStep({ passkeys: [], passkeysEnabled: false }));
+  await expect(page.getByRole('region', { name: 'Passkeys' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /passkey/i })).toHaveCount(0);
+  // The rest of the page is there.
+  await expect(fold(page, 'Sessions')).toBeVisible();
+
+  const kept = await page.context().newPage();
+  await loadAccountForm(kept, withStep({ passkeysEnabled: false }));
+  await expect(passkeyMenu(kept, 'Old name')).toBeVisible();
+  await expect(kept.getByRole('button', { name: /Add/ })).toHaveCount(0);
+  await expect(kept.getByText('This browser cannot add a passkey')).toHaveCount(0);
+});
+
+test('a passkey can be added when the server says so, and when an older server says nothing', async ({ page }) => {
+  await loadAccountForm(page, withStep({ passkeys: [], passkeysEnabled: true }));
+  await expect(page.getByRole('button', { name: 'Add a passkey', exact: true })).toBeVisible();
+
+  const older = await page.context().newPage();
+  await loadAccountForm(older, withStep({ passkeys: [] }));
+  await expect(older.getByRole('button', { name: 'Add a passkey', exact: true })).toBeVisible();
+});
+
 test('one passkey is a row with its name, the day it was added and its actions behind one button', async ({ page }) => {
   await loadAccountForm(page);
   const row = page.getByRole('region', { name: 'Passkeys' }).getByRole('listitem');

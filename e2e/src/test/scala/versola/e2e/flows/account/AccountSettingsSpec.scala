@@ -64,6 +64,13 @@ object AccountSettingsSpec extends E2ESpec:
         step <- auth.accountPage(caller).flatMap(_.formStep)
       yield assertTrue(!step.fields.exists((name, value) => name == "user" && value != Json.Null))
     },
+    test("tells the page a passkey can be added for a client whose tenant has passkey settings") {
+      for
+        (s, auth) <- setup(Flows.Id.LoginPassword)
+        caller <- login(s, auth)
+        step <- auth.accountPage(caller).flatMap(_.formStep)
+      yield assertTrue(step.fields.collectFirst { case ("passkeysEnabled", Json.Bool(enabled)) => enabled }.contains(true))
+    },
     test("lists sessions and flags the current one") {
       for
         (s, auth) <- setup(Flows.Id.LoginPassword)

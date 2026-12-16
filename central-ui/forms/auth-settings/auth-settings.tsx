@@ -38,6 +38,8 @@ type AccountSettingsStep = {
   user?: BadgeUser;
   sessions: AccountSession[];
   passkeys: AccountPasskey[];
+  /** Whether the tenant has passkey settings, so one can be added. A server that predates the field sends none: taken as yes, as before. */
+  passkeysEnabled?: boolean;
   hasPassword: boolean;
   passwordRegex: string;
 };
@@ -174,6 +176,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
   // first, regardless of the order the backend returns sessions in.
   const sortedSessions = createMemo(() => [...sessions()].sort((a, b) => Number(b.current) - Number(a.current)));
   const [passkeys, setPasskeys] = createSignal(step.passkeys ?? []);
+  const passkeysEnabled = step.passkeysEnabled !== false;
   const [busySessionId, setBusySessionId] = createSignal<string | null>(null);
   const [busyPasskeyId, setBusyPasskeyId] = createSignal<string | null>(null);
   const [renamingId, setRenamingId] = createSignal<string | null>(null);
@@ -431,6 +434,8 @@ function AccountSettingsForm(props: { config: FormConfig }) {
           )}
         </Show>
 
+        {/* A tenant without passkey settings cannot add one, so the page does not offer it; passkeys made earlier stay listed. */}
+        <Show when={passkeysEnabled || passkeys().length > 0}>
         <section class="account-section" aria-labelledby="account-passkeys-title">
           <h2 class="account-label" id="account-passkeys-title">{t().passkeys_title}</h2>
           <Show when={passkeys().length === 0 && passkeysSupported()}>
@@ -503,19 +508,22 @@ function AccountSettingsForm(props: { config: FormConfig }) {
             <Show when={addedPasskeyId()}>
               <p class="account-note" role="status">{t().passkey_added_note}</p>
             </Show>
-            <Show
-              when={passkeysSupported()}
-              fallback={<p class="account-note">{t().passkeys_unsupported}</p>}
-            >
-              <button type="button" class="btn btn-secondary" disabled={enrolling()} onClick={() => enroll()}>
-                {t().add_another_passkey_button}
-              </button>
+            <Show when={passkeysEnabled}>
+              <Show
+                when={passkeysSupported()}
+                fallback={<p class="account-note">{t().passkeys_unsupported}</p>}
+              >
+                <button type="button" class="btn btn-secondary" disabled={enrolling()} onClick={() => enroll()}>
+                  {t().add_another_passkey_button}
+                </button>
+              </Show>
             </Show>
           </Show>
           <Show when={enrollError()}>
             <div class="error-text account-enroll-error" role="alert">{t().enroll_failed}</div>
           </Show>
         </section>
+        </Show>
 
         <section class="account-section" aria-labelledby="account-other-title">
           <h2 class="account-label" id="account-other-title">{t().other_title}</h2>

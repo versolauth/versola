@@ -246,6 +246,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
       ),
       controllerTestCase(
@@ -284,6 +285,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           val (_, sessionService, passkeyRepository, _, _, renderService, _, _) = stubs
@@ -303,6 +305,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           ZIO.succeed(assertTrue(
@@ -320,6 +323,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           ZIO.succeed(assertTrue(
@@ -340,6 +344,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           ZIO.succeed(assertTrue(
@@ -360,11 +365,48 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           ZIO.succeed(assertTrue(
             stubs._5.find.calls == List(userId),
             stubs._6.renderAccount.calls.map(_._2.user) == List(None),
+          )),
+      ),
+      controllerTestCase(
+        description = "tells the page a passkey can be added when the client's tenant has passkey settings",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(Some(passkeySettings)) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._1.getPasskeySettings.calls == List(clientId),
+            stubs._6.renderAccount.calls.map(_._2.passkeysEnabled) == List(true),
+          )),
+      ),
+      controllerTestCase(
+        description = "tells the page no passkey can be added when the tenant has no passkey settings, and still lists the ones the user has",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._6.renderAccount.calls.map(_._2.passkeysEnabled) == List(false),
+            stubs._6.renderAccount.calls.map(_._2.passkeys.size) == List(1),
           )),
       ),
     ),
