@@ -88,10 +88,13 @@ object ConsentFlowSpec extends E2ESpec:
         assertTrue(consent.html.contains("consent-scopes-container"))
           .label("the requested scopes must be rendered in their own region") &&
         // A box that scrolls inside the card hides the scopes below its edge on screens whose scrollbars are
-        // invisible, and a consent screen must show everything it asks for: the card grows with the list and
-        // the page scrolls instead.
-        assertTrue(!consent.html.contains("overflow-y: auto"))
-          .label("the scopes region must not hide some scopes behind a scroll box")
+        // invisible. Only the phone layout has one (the card keeps the height of the other forms' cards there),
+        // and it never hides silently: the list fades at its edge and a button counts the scopes still below.
+        // Everywhere else the card grows with the list and the page scrolls.
+        assertTrue(consent.html.split("overflow-y: auto", -1).length - 1 == 1)
+          .label("only the phone layout's scope list may scroll inside the card") &&
+        assertTrue(consent.html.contains("consent-scopes-more") && consent.html.contains("more_below"))
+          .label("a scope list that scrolls must say that, and how many, scopes are below its edge")
     },
     test("the consent screen shows all client scopes when scope is omitted") {
       for
