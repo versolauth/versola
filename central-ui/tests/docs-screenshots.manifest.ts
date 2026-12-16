@@ -49,6 +49,8 @@ type LoginShot = {
   extraCss?: string;
   logo?: { light: string; dark: string };
   width?: number;
+  /** Grows the window to the document: for a page taller than one frame (the account page with a section open). */
+  fullPage?: boolean;
   act?: Act;
 };
 export type DocsShot = FrameShot | CropShot | LoginShot;
@@ -1533,11 +1535,42 @@ const asDataUri = (svg: string) => `data:image/svg+xml;utf8,${encodeURIComponent
 const tenantLogo = { light: asDataUri(tenantLogoBodies[tenantLogoLight]), dark: asDataUri(tenantLogoBodies[tenantLogoDark]) };
 const typePhone: Act = page => page.locator('.phone-input').fill('7012345678');
 
+// The account page (forms/auth-settings): what edge serves at /resources/{resourceId}/settings.
+const accountUser = { name: 'Anna Petrova', identifier: 'a•••a@example.com' };
+const thisSession = { id: 's1', browser: 'Safari', os: 'iOS', createdAt: '2026-12-08T09:32:00Z', expiresAt: '2027-03-08T09:32:00Z', current: true };
+const otherSessions = [
+  { id: 's2', browser: 'Chrome', os: 'Windows', createdAt: '2026-12-01T18:05:00Z', expiresAt: '2027-03-01T18:05:00Z', current: false },
+  { id: 's3', browser: 'Firefox', os: 'Linux', createdAt: '2026-11-20T07:40:00Z', expiresAt: '2027-02-20T07:40:00Z', current: false },
+];
+const phonePasskey = { id: 'k1', name: 'iPhone', backedUp: true, createdAt: '2026-12-08T09:33:00Z' };
+const account = (step: Record<string, unknown>) =>
+  ({ type: 'auth-settings', user: accountUser, sessions: [thisSession], passkeys: [], hasPassword: true, passwordRegex: '^.{8,}$', ...step });
+const openRow = (title: string): Act => async page => {
+  await page.locator('details.account-fold summary', { hasText: title }).click();
+  // Nothing keeps the focus ring of the row that was just pressed.
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+};
+
 const loginShots: DocsShot[] = [
   { name: 'login/sign-in', kind: 'login', form: 'credential', step: phoneSignIn, act: typePhone },
   { name: 'login/sign-in-brand', kind: 'login', form: 'credential', step: phoneSignIn, extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#b4348a', shape: 'sharp' } })), act: typePhone },
   { name: 'login/sign-in-idp-logo', kind: 'login', form: 'credential', step: phoneSignIn, logo: tenantLogo, act: typePhone },
   { name: 'login/consent', kind: 'login', form: 'consent', step: { ...scenario('consent', 'typical').step, clientName: 'Storefront', logoUri: partnerLogo, user: { name: 'Anna Petrova' } } },
+  { name: 'login/account-no-passkey', kind: 'login', form: 'auth-settings', step: account({}) },
+  { name: 'login/account-no-passkey-phone', kind: 'login', form: 'auth-settings', width: 390, step: account({}) },
+  {
+    name: 'login/account-passkey-menu-phone', kind: 'login', form: 'auth-settings', width: 390, step: account({ passkeys: [phonePasskey] }),
+    act: async page => {
+      await page.getByRole('button', { name: 'Actions for iPhone', exact: true }).click();
+      await expect(page.getByRole('menuitem', { name: 'Rename', exact: true })).toBeVisible();
+    },
+  },
+  { name: 'login/account-sessions', kind: 'login', form: 'auth-settings', fullPage: true, step: account({ passkeys: [phonePasskey], sessions: [thisSession, ...otherSessions] }), act: openRow('Sessions') },
+  { name: 'login/account-password', kind: 'login', form: 'auth-settings', fullPage: true, step: account({ passkeys: [phonePasskey] }), act: openRow('Password') },
+  {
+    name: 'login/account-brand', kind: 'login', form: 'auth-settings', logo: tenantLogo, step: account({ passkeys: [phonePasskey] }),
+    extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#b4348a', shape: 'sharp' } })),
+  },
 ];
 
 export const docsShots: DocsShot[] = [...consoleShots, ...loginShots];

@@ -76,7 +76,7 @@ async function loginShot(page: Page, shot: Extract<DocsShot, { kind: 'login' }>,
   await renderForm(page, shot.form, { step: shot.step, ...(shot.logo ? { logo: shot.logo } : {}) }, shot.extraCss ? { extraCss: shot.extraCss } : {});
   await shot.act?.(page);
   await page.waitForTimeout(300);
-  await page.screenshot({ path: file(shot.name, theme), animations: 'disabled' });
+  await page.screenshot({ path: file(shot.name, theme), animations: 'disabled', fullPage: shot.fullPage });
 }
 
 for (const shot of docsShots) {

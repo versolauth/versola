@@ -141,6 +141,42 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Who the page is about: an avatar with their initial, their name, and their masked email or phone under it. */
+.user-badge {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 24px;
+}
+.user-badge-avatar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--field);
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 0.95rem;
+}
+.user-badge-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+.user-badge-name {
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+.user-badge-identifier {
+  font-size: 0.86rem;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* The brand zone: above the card on a desktop, and on a phone the brand-coloured space over the
  * sheet. It lives on the page, not in the card, so the logo never competes with the title. */
 #versola-form-root {
