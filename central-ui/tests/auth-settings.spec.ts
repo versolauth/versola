@@ -717,9 +717,14 @@ test('a language stored without the new strings shows them in English instead of
   const old = { page_title: 'Қауіпсіздік', passkeys_title: 'Кіру кілттері', sessions_title: 'Сеанстар' };
   await loadAccountForm(page, { ...formConfig, locale: 'kk', locales: ['en', 'kk'], t: old, allT: { en: all.en, kk: old } });
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Қауіпсіздік');
-  // Chromium has no Kazakh dates: the day is written in the device's language, never as the bare pattern "2026 M01 1".
+  // An engine with Kazakh month names (Firefox) writes the day in Kazakh. Chromium has none: there the day is written in
+  // the device's language, never as the bare pattern "2026 M01 1".
   const row = page.getByRole('region', { name: 'Кіру кілттері' }).getByRole('listitem');
-  await expect(row).toContainText(`Added ${await page.evaluate(() => new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(new Date('2026-01-01T00:00:00Z')))}`);
+  const day = await page.evaluate(() => {
+    const named = !/^M?\d+$/.test(new Intl.DateTimeFormat('kk', { month: 'long' }).format(new Date('2026-01-01T00:00:00Z')));
+    return new Intl.DateTimeFormat(named ? 'kk' : undefined, { dateStyle: 'long' }).format(new Date('2026-01-01T00:00:00Z'));
+  });
+  await expect(row).toContainText(`Added ${day}`);
   await expect(row).not.toContainText('M01');
   await expect(page.locator('summary', { hasText: 'Сеанстар' })).toContainText('2 active');
   await expect(page.getByRole('button', { name: all.en.add_another_passkey_button, exact: true })).toBeVisible();
