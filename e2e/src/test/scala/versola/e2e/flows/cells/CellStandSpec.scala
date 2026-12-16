@@ -26,7 +26,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
   // In non-prod the OTP is always the first N digits of "1234567890"; default length is 6.
   private val fixedOtp = "123456"
 
-  private val UpstreamPort = 9116
+  private val UpstreamPort = 9118
 
   /** `cells-refresh-interval` of the stand's cells: the default, 15 seconds. The stand's generated configs are not edited to shorten it. */
   private val CellsRefreshInterval: Duration = 15.seconds
