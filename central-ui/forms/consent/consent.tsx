@@ -1,6 +1,6 @@
 import { render } from 'solid-js/web';
 import { createSignal, onCleanup, onMount, Show } from 'solid-js';
-import { PageBrand } from '../shared/brand';
+import { ClientBadge, PageBrand } from '../shared/brand';
 import { pickClientName } from '../shared/client-name';
 import { LocaleSelector, createTranslations } from '../shared/locale';
 import type { BaseFormConfig } from '../shared/config';
@@ -38,23 +38,6 @@ declare global {
   interface Window {
     __VERSOLA_FORM__?: FormConfig;
   }
-}
-
-// The partner's icon at the top of the card: its logo, or its initial on a tile in the theme colour
-// when it has none (or it fails to load). Icon only, never a text logo.
-function ClientIcon(props: { logoUri?: string; name?: string }) {
-  const [failed, setFailed] = createSignal(false);
-  const initial = () => Array.from(props.name?.trim() ?? '')[0]?.toLocaleUpperCase();
-  return (
-    <Show
-      when={props.logoUri && !failed()}
-      fallback={<Show when={initial()}>{(letter) => <div class="consent-icon consent-icon-initial" aria-hidden="true">{letter()}</div>}</Show>}
-    >
-      <div class="consent-icon" aria-hidden="true">
-        <img src={props.logoUri} alt="" referrerpolicy="no-referrer" onError={() => setFailed(true)} />
-      </div>
-    </Show>
-  );
 }
 
 function UserBadge(props: { user: NonNullable<ConsentStep['user']>; label: string }) {
@@ -134,7 +117,13 @@ function ConsentForm(props: { config: FormConfig }) {
       <PageBrand logo={props.config.logo} />
     <div class="container">
       <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
-      <ClientIcon logoUri={step.logoUri} name={clientName()} />
+      {/* The same badge, in the same place, as on the sign-in screens before this one. Consent is only ever asked
+          for a partner's app, and a consent step names the app itself (the Forms preview has no other source). */}
+      <ClientBadge
+        client={{ name: step.clientName, names: step.clientNames, logo: step.logoUri, partner: true }}
+        locale={currentLocale()}
+        defaultLocale={props.config.defaultLocale}
+      />
       <h1>{t().title}</h1>
       <p class="consent-description">
         {descriptionParts().map((part, index) => index % 2 === 1 ? <strong class="consent-client">{part}</strong> : part)}

@@ -1028,9 +1028,9 @@ test.describe('consent, with the seeded scope catalog', () => {
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
       await expect(page.getByRole('button', { name: t.allow_button })).toBeInViewport({ ratio: 1 });
       await expect(page.getByRole('button', { name: t.deny_button })).toBeInViewport({ ratio: 1 });
-      const icon = (await page.locator('.consent-icon').boundingBox())!;
+      const badge = (await page.locator('.client-badge').boundingBox())!;
       const tools = (await page.locator('.locale-selector').boundingBox())!;
-      expect(icon.x + icon.width).toBeLessThan(tools.x);
+      expect(badge.y).toBeGreaterThanOrEqual(tools.y + tools.height);
     });
 
     for (const scheme of ['light', 'dark'] as const) {
@@ -1077,23 +1077,88 @@ test.describe('consent, with the seeded scope catalog', () => {
 
   const logo = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="%23c33"/></svg>';
 
-  test('shows the partner\'s icon inside the card, its initial when there is none, and never a text logo there', async ({ page }) => {
+  test('shows the partner\'s app with the shared badge: its icon and name, its initial when there is no logo or it fails', async ({ page }) => {
     await renderForm(page, 'consent', { step: { ...step, logoUri: logo } });
-    await expect(page.locator('.container .consent-icon img')).toBeVisible();
+    await expect(page.locator('.container .client-badge-icon img')).toBeVisible();
+    await expect(page.locator('.container .client-badge-name')).toHaveText('Acme');
 
     const bare = await page.context().newPage();
     await renderForm(bare, 'consent', { step });
-    await expect(bare.locator('.container .consent-icon-initial')).toHaveText('A');
+    await expect(bare.locator('.container .client-badge-initial')).toHaveText('A');
 
     const broken = await page.context().newPage();
     await renderForm(broken, 'consent', { step: { ...step, logoUri: '/missing-logo.png' } });
-    await expect(broken.locator('.container .consent-icon-initial')).toHaveText('A');
+    await expect(broken.locator('.container .client-badge-initial')).toHaveText('A');
+    await expect(broken.locator('.container .client-badge-name')).toHaveText('Acme');
 
     // The brand above the card is the identity provider's, never the partner's.
     for (const p of [page, bare, broken]) {
       await expect(p.locator('.container .page-wordmark')).toHaveCount(0);
-      await expect(p.locator('.page-brand .consent-icon, .page-brand-initial')).toHaveCount(0);
+      await expect(p.locator('.page-brand .client-badge, .page-brand-initial')).toHaveCount(0);
     }
+  });
+
+  test('an app with no name and no logo that loads gets no badge, and the sentence still says who asks', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 656 });
+    const { t } = await renderForm(page, 'consent', { step: { ...step, clientName: undefined, logoUri: '/missing-logo.png' } });
+
+    await expect(page.locator('.client-badge')).toHaveCount(0);
+    await expect(page.locator('.consent-description')).toHaveText(t.description.replace('{client}', t.unknown_client));
+    await expect(page.locator('.consent-description')).toBeInViewport({ ratio: 1 });
+    expect((await page.locator('.consent-description').boundingBox())!.height).toBeGreaterThan(10);
+  });
+
+  // A user who comes from the code screen finds the app in the same spot on the consent screen.
+  for (const viewport of [{ width: 390, height: 656 }, { width: 1280, height: 900 }]) {
+    test(`the badge is where the sign-in screens put it at ${viewport.width} wide`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await renderForm(page, 'otp', {
+        step: { type: 'otp', channel: 'sms', recipient: '+7 *** *** 12 34', length: 6, resendAfter: 30 },
+        client: { name: 'Acme', logo, partner: true },
+      });
+      const card = (await page.locator('.container').boundingBox())!;
+      const there = (await page.locator('.client-badge').boundingBox())!;
+      const iconThere = (await page.locator('.client-badge-icon').boundingBox())!;
+
+      const consent = await page.context().newPage();
+      await consent.setViewportSize(viewport);
+      await renderForm(consent, 'consent', { step: { ...step, logoUri: logo } });
+      const consentCard = (await consent.locator('.container').boundingBox())!;
+      const here = (await consent.locator('.client-badge').boundingBox())!;
+      const iconHere = (await consent.locator('.client-badge-icon').boundingBox())!;
+
+      expect(Math.round(here.x - consentCard.x)).toBe(Math.round(there.x - card.x));
+      if (viewport.width <= 520) {
+        expect(Math.round(here.y - consentCard.y)).toBe(Math.round(there.y - card.y));
+      } else {
+        // A wide card centres content shorter than itself (common.css), so its top edge is not a fixed point there:
+        // the badge is the first thing in the card on both screens, at the same distance above the heading.
+        const gap = async (p: Page) => (await p.locator('.container h1').boundingBox())!.y - (await p.locator('.client-badge').boundingBox())!.y;
+        expect(Math.round(await gap(consent))).toBe(Math.round(await gap(page)));
+        expect(await consent.locator('.container').evaluate(el => Array.from(el.children).filter(c => getComputedStyle(c).position !== 'absolute')[0]?.className)).toBe('client-badge');
+      }
+      expect([iconHere.width, iconHere.height]).toEqual([iconThere.width, iconThere.height]);
+      await expect(consent.locator('.client-badge-name')).toHaveCSS('font-weight', await page.locator('.client-badge-name').evaluate(el => getComputedStyle(el).fontWeight));
+    });
+  }
+
+  test('on a phone the badge names the app and the sentence is kept for a screen reader only; a wide window shows both', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 656 });
+    const { t } = await renderForm(page, 'consent', { step: { ...step, logoUri: logo } });
+    const sentence = page.locator('.consent-description');
+
+    await expect(page.locator('.client-badge-name')).toBeInViewport({ ratio: 1 });
+    await expect(sentence).toHaveText(t.description.replace('{client}', 'Acme'));
+    const box = (await sentence.boundingBox())!;
+    expect(box.width).toBeLessThanOrEqual(1);
+    expect(box.height).toBeLessThanOrEqual(1);
+    // Not display:none or aria-hidden: it is in the accessibility tree, between the heading and the list.
+    expect(await sentence.evaluate(el => getComputedStyle(el).display !== 'none' && getComputedStyle(el).visibility !== 'hidden' && !el.closest('[aria-hidden="true"]'))).toBe(true);
+    await expect(page.getByRole('paragraph').filter({ hasText: 'Acme wants to access your account.' })).toHaveCount(1);
+
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expect(sentence).toBeInViewport({ ratio: 1 });
+    expect((await sentence.boundingBox())!.height).toBeGreaterThan(10);
   });
 
   test('puts the identity provider\'s logo, not the partner\'s, in the brand zone', async ({ page }) => {
