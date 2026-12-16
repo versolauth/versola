@@ -1556,6 +1556,7 @@ const loginShots: DocsShot[] = [
   { name: 'login/sign-in-brand', kind: 'login', form: 'credential', step: phoneSignIn, extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#b4348a', shape: 'sharp' } })), act: typePhone },
   { name: 'login/sign-in-idp-logo', kind: 'login', form: 'credential', step: phoneSignIn, logo: tenantLogo, act: typePhone },
   { name: 'login/consent', kind: 'login', form: 'consent', step: { ...scenario('consent', 'typical').step, clientName: 'Storefront', logoUri: partnerLogo, user: { name: 'Anna Petrova' } } },
+  { name: 'login/consent-phone', kind: 'login', form: 'consent', width: 390, step: { ...scenario('consent', 'everything').step, clientName: 'Storefront', logoUri: partnerLogo, user: { name: 'Anna Petrova' } } },
   { name: 'login/account-no-passkey', kind: 'login', form: 'auth-settings', step: account({}) },
   { name: 'login/account-no-passkey-phone', kind: 'login', form: 'auth-settings', width: 390, step: account({}) },
   {

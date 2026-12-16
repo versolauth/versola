@@ -874,15 +874,176 @@ test.describe('consent, with the seeded scope catalog', () => {
   ];
   const step = { type: 'consent', clientName: 'Acme', allowPartial: true, denyUri: '/d', scopes };
 
-  test('shows every requested scope instead of hiding some behind a scroll box', async ({ page }) => {
-    await page.setViewportSize({ width: 390, height: 640 });
-    await renderForm(page, 'consent', { step });
+  // A wide window, and a phone too short to hold a useful list, keep the old rule: the card grows and the page scrolls.
+  for (const viewport of [{ width: 1280, height: 640 }, { width: 390, height: 560 }]) {
+    test(`shows every requested scope without a scroll box at ${viewport.width}x${viewport.height}`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await renderForm(page, 'consent', { step });
 
-    const box = page.locator('.consent-scopes-container');
-    expect(await box.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
-    await expect(page.locator('.consent-scope')).toHaveCount(6);
-    await page.getByLabel('Basic profile information').scrollIntoViewIfNeeded();
-    await expect(page.getByLabel('Basic profile information')).toBeInViewport();
+      const box = page.locator('.consent-scopes-container');
+      expect(await box.evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+      await expect(box).not.toHaveAttribute('tabindex');
+      await expect(page.locator('.consent-more')).toHaveCount(0);
+      await expect(page.locator('.consent-scope')).toHaveCount(6);
+      await page.getByLabel('Basic profile information').scrollIntoViewIfNeeded();
+      await expect(page.getByLabel('Basic profile information')).toBeInViewport();
+    });
+  }
+
+  test.describe('on a phone', () => {
+    const phone = { width: 390, height: 656 };
+    const legal = { policyUri: 'https://acme.example/privacy', tosUri: 'https://acme.example/terms' };
+    const box = (page: Page) => page.locator('.consent-scopes-container');
+    /** Scopes whose lower edge is under the list's own: counted from the boxes, not read from the form. */
+    const hiddenBelow = (page: Page) => box(page).evaluate(el => {
+      const edge = el.getBoundingClientRect().bottom;
+      return Array.from(el.querySelectorAll('.consent-scope')).filter(item => item.getBoundingClientRect().bottom > edge + 4).length;
+    });
+    const pageScrolls = (page: Page) => page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight);
+    const pinned = async (page: Page, t: Record<string, string>) => {
+      await expect(page.getByRole('button', { name: t.allow_button })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('button', { name: t.deny_button })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('link', { name: t.policy_link })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('link', { name: t.tos_link })).toBeInViewport({ ratio: 1 });
+      expect(await pageScrolls(page)).toBe(false);
+    };
+
+    test('two scopes fit: both buttons and the legal links are on the screen and nothing scrolls', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { t } = await renderForm(page, 'consent', { step: { ...step, ...legal, scopes: scopes.slice(0, 2), user: { name: 'Anna Petrova' } } });
+
+      await pinned(page, t);
+      expect(await box(page).evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(0);
+      await expect(page.locator('.consent-more')).toHaveCount(0);
+      await expect(box(page)).not.toHaveClass(/consent-scopes-more/);
+      await expect(box(page)).not.toHaveAttribute('tabindex');
+      for (const item of await page.locator('.consent-scope').all()) await expect(item).toBeInViewport({ ratio: 1 });
+      // The card is the height of every other form's card (common.css: min(82dvh, 640px)).
+      expect(Math.round((await page.locator('.container').boundingBox())!.height)).toBe(Math.round(Math.min(phone.height * 0.82, 640)));
+    });
+
+    test('a longer list scrolls inside the card: the buttons stay put and a counter says how many scopes are below', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { t } = await renderForm(page, 'consent', { step: { ...step, ...legal, user: { name: 'Anna Petrova' } } });
+
+      await pinned(page, t);
+      const hidden = await hiddenBelow(page);
+      expect(hidden).toBeGreaterThan(0);
+      expect(hidden).toBeLessThan(6);
+      await expect(page.locator('.consent-more')).toHaveText(t.more_below.replace('{count}', String(hidden)));
+      await expect(box(page)).toHaveClass(/consent-scopes-more/);
+      expect(await box(page).evaluate(el => getComputedStyle(el).maskImage || getComputedStyle(el).webkitMaskImage)).toContain('linear-gradient');
+      await expect(page.locator('.consent-scope')).toHaveCount(6);
+    });
+
+    test('the counter counts down while scrolling and is gone at the end of the list, with the fade', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { t } = await renderForm(page, 'consent', { step: { ...step, ...legal } });
+      const before = await hiddenBelow(page);
+
+      await box(page).evaluate(el => { el.scrollTop = el.scrollHeight / 3; });
+      await expect.poll(() => hiddenBelow(page)).toBeLessThan(before);
+      const midway = await hiddenBelow(page);
+      if (midway > 0) await expect(page.locator('.consent-more')).toHaveText(t.more_below.replace('{count}', String(midway)));
+
+      await box(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect(page.locator('.consent-more')).toHaveCount(0);
+      await expect(box(page)).not.toHaveClass(/consent-scopes-more/);
+      await expect(page.getByLabel('Basic profile information')).toBeInViewport({ ratio: 1 });
+      await pinned(page, t);
+
+      // Scrolling back up brings both back: the hidden part is said whenever there is one.
+      await box(page).evaluate(el => { el.scrollTop = 0; });
+      await expect(page.locator('.consent-more')).toHaveText(t.more_below.replace('{count}', String(before)));
+    });
+
+    test('pressing the counter scrolls to the scopes it counts', async ({ page }) => {
+      await page.setViewportSize(phone);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      await renderForm(page, 'consent', { step });
+      const before = await hiddenBelow(page);
+
+      await page.locator('.consent-more').click();
+      await expect.poll(() => hiddenBelow(page)).toBeLessThan(before);
+      expect(await box(page).evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    });
+
+    test('the list is reachable from the keyboard even when no scope can be unticked', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { t } = await renderForm(page, 'consent', { step: { ...step, allowPartial: false, scopes: scopes.map(s => ({ ...s, deselectable: false })) } });
+
+      await expect(box(page)).toHaveAttribute('tabindex', '0');
+      await expect(page.getByRole('group', { name: t.scopes_label })).toBeVisible();
+      await box(page).focus();
+      await page.keyboard.press('End');
+      await expect(page.locator('.consent-more')).toHaveCount(0);
+      await expect(page.getByLabel('Basic profile information')).toBeInViewport({ ratio: 1 });
+    });
+
+    test('a scope the user unticks below the fold is left out of what is granted', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { submitted, t } = await renderForm(page, 'consent', { step });
+
+      await page.getByLabel('Basic profile information').uncheck();
+      await page.getByRole('button', { name: t.allow_button }).click();
+      await expectSubmissions(submitted, 1);
+      expect(submitted[0].fields.get('scope')).toBe('openid address email offline_access phone');
+    });
+
+    test('the counter is in Russian without the letter «ё», and a short name stays on the line of its "Required" tag', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const ru = scopes.map((s, index) => index === 0 ? { ...s, descriptionLocalizations: { ru: 'Подтверждение входа' }, claimLocalizations: [{ ru: 'Что это вы и как вы вошли' }] } : s);
+      const { all } = await renderForm(page, 'consent', { step: { ...step, scopes: ru }, locale: 'ru', t: (await translations('consent')).ru });
+
+      await expect(page.locator('.consent-more')).toHaveText(all.ru.more_below.replace('{count}', String(await hiddenBelow(page))));
+      expect(Object.values(all.ru).join(' ')).not.toMatch(/ё/i);
+      const first = page.locator('.consent-scope').first();
+      const name = (await first.locator('.consent-scope-name').boundingBox())!;
+      const tag = (await first.locator('.consent-scope-required').boundingBox())!;
+      expect(name.height).toBeLessThan(30);
+      expect(name.x + name.width).toBeLessThanOrEqual(tag.x);
+      expect(Math.abs(name.y + name.height / 2 - (tag.y + tag.height / 2))).toBeLessThan(6);
+    });
+
+    test('an error and long names take room from the list, never from the buttons', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const long = scopes.map(s => ({ ...s, description: `${s.description} for the whole household and every device signed in to it`, descriptionLocalizations: {} }));
+      const { t } = await renderForm(page, 'consent', {
+        step: { ...step, ...legal, clientName: 'Acme Household Shopping and Delivery Services', scopes: long, user: { name: 'Anna Petrova' } },
+        error: 'invalid_consent',
+      });
+
+      await expect(page.getByRole('alert')).toHaveText(t.invalid_consent);
+      await pinned(page, t);
+      expect(await hiddenBelow(page)).toBeGreaterThan(0);
+      await box(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect(page.locator('.consent-more')).toHaveCount(0);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+    });
+
+    test('stays usable at 320 wide: no sideways scroll and the buttons are on the screen', async ({ page }) => {
+      await page.setViewportSize({ width: 320, height: 640 });
+      const { t } = await renderForm(page, 'consent', { step: { ...step, user: { name: 'Anna Petrova' } } });
+
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+      await expect(page.getByRole('button', { name: t.allow_button })).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole('button', { name: t.deny_button })).toBeInViewport({ ratio: 1 });
+      const icon = (await page.locator('.consent-icon').boundingBox())!;
+      const tools = (await page.locator('.locale-selector').boundingBox())!;
+      expect(icon.x + icon.width).toBeLessThan(tools.x);
+    });
+
+    for (const scheme of ['light', 'dark'] as const) {
+      test(`has no axe violations with a scrolling list in the ${scheme} scheme`, async ({ page }) => {
+        await page.setViewportSize(phone);
+        await page.emulateMedia({ colorScheme: scheme });
+        await renderForm(page, 'consent', { step: { ...step, ...legal, user: { name: 'Anna Petrova' } } });
+        await expect(page.locator('.consent-more')).toBeVisible();
+
+        const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+        expect(results.violations.map(v => `${v.id}: ${v.help} (${v.nodes.length} nodes)`)).toEqual([]);
+      });
+    }
   });
 
   test('draws a scope the user cannot drop as a plain ticked one, not dimmed', async ({ page }) => {

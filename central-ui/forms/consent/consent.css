@@ -16,9 +16,21 @@
 .consent-icon-initial { padding: 0; background: var(--brand); color: var(--on-brand); font-size: 1.5rem; font-weight: 750; }
 .consent-description { color: var(--text-muted); line-height: 1.55; margin: -14px 0 22px; }
 .consent-client { color: var(--ink); font-weight: 700; }
-/* The whole card grows with the list: a scroll box inside it hides requested access on screens
- * whose scrollbars are invisible, and a consent screen must show everything it asks for. */
-.consent-scopes-container { margin: 0 0 20px; text-align: left; }
+/* On a wide window the whole card grows with the list and the page scrolls: nothing the client asks for is ever out of sight.
+ * A phone is the exception (the block at the end of this file): the card keeps the height of every other form's card, so
+ * "Allow" stays on the screen, and the list scrolls inside it. A scroll box hides requested access where scrollbars are
+ * invisible, so the hidden part is always said twice: the list fades at its lower edge, and a button counts the scopes
+ * still below it and scrolls to them. Both go away at the end of the list. */
+.consent-scopes-frame { position: relative; margin: 0 0 20px; }
+.consent-scopes-container { text-align: left; }
+.consent-scopes-container:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; border-radius: var(--rf); }
+.consent-more {
+  position: absolute; left: 50%; bottom: 6px; transform: translateX(-50%); z-index: 1;
+  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 6px 14px; border: 0; border-radius: 999px;
+  background: var(--ink); color: var(--invert); font: inherit; font-size: 0.8rem; font-weight: 650; white-space: nowrap; cursor: pointer;
+  box-shadow: 0 6px 16px -6px rgba(0, 0, 0, 0.5);
+}
+.consent-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .consent-scopes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .consent-scope { background: var(--field); border-radius: var(--rf); }
 .consent-scope-label { display: flex; align-items: center; gap: 14px; padding: 14px 16px; cursor: pointer; }
@@ -56,6 +68,37 @@
 .btn-quiet:hover:not(:disabled) { border-color: transparent; color: var(--ink); }
 .consent-legal { color: var(--text-muted); font-size: 0.85rem; margin: 18px 0 0; }
 .consent-legal a { color: var(--text-muted); font-weight: 500; }
+/* Phones tall enough for it (the height is in em, so it also steps aside for a large default font): the card is as tall
+ * as the other forms' cards, its header is compact, the buttons and the legal links stay at its lower edge and only
+ * the list scrolls. On a shorter window the card grows and the page scrolls, as on a wide one. */
+@media (max-width: 520px) and (min-height: 37.5em) {
+  .container { height: min(82dvh, 640px); min-height: 0; padding-top: 62px; padding-bottom: 14px; }
+  .consent-icon { position: absolute; left: min(var(--card-pad), 22px); top: 16px; width: 36px; height: 36px; margin: 0; padding: 5px; border-radius: 10px; }
+  .consent-icon-initial { padding: 0; font-size: 1.05rem; }
+  h1 { font-size: 1.45rem; margin: 0 0 8px; }
+  .consent-description { margin: 0 0 12px; font-size: 0.95rem; line-height: 1.4; }
+  .consent-user { margin: 0 0 12px; }
+  .consent-grant { flex: 1; min-height: 0; gap: 12px; margin: 0; }
+  .consent-scopes-frame { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; }
+  .consent-scopes-container { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+  .consent-scopes-container::-webkit-scrollbar { display: none; }
+  .consent-scopes-more {
+    -webkit-mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
+    mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
+  }
+  .consent-deny { margin: 0; }
+  .btn-quiet { height: 40px; }
+  .consent-legal { margin: 4px 0 0; font-size: 0.75rem; text-align: center; }
+}
+/* A phone's row is narrow: the claims run under the "Required" tag instead of wrapping beside it. */
+@media (max-width: 520px) {
+  .consent-scope-label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; padding: 12px; }
+  .consent-scope-label > span:not(.consent-scope-required) { display: contents; }
+  .consent-scope-label input[type='checkbox'] { grid-row: 1 / span 2; align-self: center; margin-right: 2px; }
+  .consent-scope-name { grid-column: 2; align-self: center; }
+  .consent-scope-claims { grid-column: 2 / -1; }
+  .consent-scope-required { grid-column: 3; grid-row: 1; align-self: center; margin: 0; padding: 2px 7px; font-size: 0.68rem; }
+}
 @media (prefers-reduced-motion: reduce) {
   .consent-scope-label input[type='checkbox']::after { transition: none; }
 }
