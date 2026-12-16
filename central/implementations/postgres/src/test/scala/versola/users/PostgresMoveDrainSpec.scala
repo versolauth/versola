@@ -184,7 +184,14 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
         _ <- drainLoop(settings, moves, signals)
         _ <- drainLoop(settings, moves, other)
         // no move finishes, so the slots stay taken: each loop is told a slot is free over and over, at the same time as the other
-        _ <- ZIO.foreachParDiscard(1 to 20)(n => (if n % 2 == 0 then signals else other).slotFreed *> moment)
+        pressed = ZIO.foreachParDiscard(1 to 20)(n => (if n % 2 == 0 then signals else other).slotFreed *> moment)
+        _ <- pressed
+        // the loops are waited for until the slots are full (how long that takes is the machine's), and pressed again after: never more
+        _ <- ZIO.iterate(0)(tries => tries < 500)(tries =>
+          moves.unfinishedFromCounts.flatMap: counts =>
+            if counts.get(kz1).exists(_ >= parallel) then ZIO.succeed(500) else (signals.slotFreed *> other.slotFreed *> moment).as(tries + 1),
+        )
+        _ <- pressed
         _ <- moment
         unfinished <- moves.unfinishedFromCounts
         listed <- moves.list(Some(kz1), None, 100)

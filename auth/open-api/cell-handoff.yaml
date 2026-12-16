@@ -70,7 +70,7 @@ paths:
             schema:
               $ref: "#/components/schemas/Envelope"
             example:
-              seal: "eyJhbGciOiJFUzI1NiIsImtpZCI6ImtlLTEifQ.eyJpc3MiOiJrei0xIn0.c2lnbmF0dXJl"
+              seal: eyJhbGciOiJFUzI1NiIsImtpZCI6ImtlLTEifQ...
               body: null
       responses:
         "200":

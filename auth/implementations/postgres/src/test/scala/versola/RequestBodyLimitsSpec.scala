@@ -9,7 +9,9 @@ import zio.logging.logContext
 import zio.stream.ZStream
 import zio.test.*
 
-import java.io.IOException
+import java.io.{BufferedReader, IOException, InputStreamReader}
+import java.net.Socket
+import java.nio.charset.StandardCharsets
 
 /** Against a real server with the configuration `auth` starts with: the arrival of a moved user (a sealed document of up to
   * `UserMoves.MaxDocumentBytes`, a few MiB in JSON) and the import of tombstones are taken up to the bound of their controller, and every
@@ -55,6 +57,30 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
       ),
     )
 
+  /** The status a server answers a request that declares `declared` bytes and sends `sent` of them, over a plain socket.
+    *
+    * A refusal is answered before the body was read to its end and the connection is closed. A client that is still sending when that
+    * happens may see the connection reset in place of the answer, so the tests of a refusal send only what the server reads before it
+    * answers, and nothing is left in flight. */
+  private def refusal(config: Server.Config, path: String, declared: Int, sent: Int = 0, method: String = "POST"): Task[Status] =
+    (for
+      port <- Server.install(routes.handleError(error => Response.internalServerError(error.getMessage)))
+      code <- ZIO.attemptBlocking {
+        val socket = Socket("localhost", port)
+        try
+          socket.setSoTimeout(20000)
+          val out = socket.getOutputStream
+          out.write(s"$method $path HTTP/1.1\r\nHost: localhost\r\nContent-Length: $declared\r\n\r\n".getBytes(StandardCharsets.US_ASCII))
+          out.write(Array.fill(sent)('x'.toByte))
+          out.flush()
+          val line = BufferedReader(InputStreamReader(socket.getInputStream, StandardCharsets.US_ASCII)).readLine()
+          Option(line).map(_.split(' ')(1).toInt).getOrElse(throw IOException("the server closed the connection without an answer"))
+        finally socket.close()
+      }
+    yield Status.fromInt(code)).provide(
+      ZLayer.succeed(config.port(0)) ++ ZLayer.succeed(NettyConfig.defaultWithFastShutdown) >>> Server.customized,
+    )
+
   private def bytes(size: Int): Body = Body.fromChunk(Chunk.fill(size)('x'.toByte))
 
   private val real = PostgresOAuthApp.serverConfig
@@ -77,15 +103,15 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
     test("another route is held to the 100 KiB it always had: just under is taken, just over is 413") {
       for
         under <- post(real, "/token", bytes(RequestBodyLimits.DefaultMax))
-        over <- post(real, "/token", bytes(RequestBodyLimits.DefaultMax + 1))
-      yield assertTrue(under == (Status.Ok, RequestBodyLimits.DefaultMax.toString), over._1 == Status.RequestEntityTooLarge)
+        over <- refusal(real, "/token", declared = RequestBodyLimits.DefaultMax + 1)
+      yield assertTrue(under == (Status.Ok, RequestBodyLimits.DefaultMax.toString), over == Status.RequestEntityTooLarge)
     },
     test("a body of another route that does not declare its length is bounded too") {
       post(real, "/token", Body.fromStreamChunked(ZStream.fromChunk(Chunk.fill(RequestBodyLimits.DefaultMax + 1)('x'.toByte))))
         .map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("the routes under /users/arrivals are not the arrival: a keep request of 1.5 MiB is 413") {
-      post(real, "/users/arrivals/keep", bytes(1536 * 1024)).map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
+      refusal(real, "/users/arrivals/keep", declared = 1536 * 1024).map(status => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("an import of tombstones of 700 KiB is taken: it was cut at 100 KiB by the server default") {
       post(real, "/cell/tombstones/import", bytes(700 * 1024)).map((status, text) => assertTrue(status == Status.Ok, text == (700 * 1024).toString))
@@ -116,23 +142,15 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
         .map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("an import is not an arrival: a body of arrival size is over the import bound") {
-      post(real, "/cell/tombstones/import", bytes(ArrivalLimit)).map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
+      // The import reads its own body and answers after one byte over its bound: that much is sent, and no more.
+      refusal(real, "/cell/tombstones/import", declared = ArrivalLimit, sent = ImportLimit + 1)
+        .map(status => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("the arrival path with a trailing slash is not the arrival: 1.5 MiB is 413") {
-      post(real, "/users/arrivals/", bytes(1536 * 1024)).map((status, _) => assertTrue(status == Status.RequestEntityTooLarge))
+      refusal(real, "/users/arrivals/", declared = 1536 * 1024).map(status => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("another method on the arrival path is held to 100 KiB") {
-      ZIO.scoped(
-        (for
-          port <- Server.install(routes.handleError(error => Response.internalServerError(error.getMessage)))
-          client <- (ZLayer.succeed(ZClient.Config.default) ++ ZLayer.succeed(NettyConfig.defaultWithFastShutdown) ++ DnsResolver.default >>>
-            ZClient.live).build.map(_.get[Client])
-          url = URL.decode(s"http://localhost:$port/users/arrivals").toOption.get
-          response <- client.request(Request.put(url, bytes(1536 * 1024)))
-        yield assertTrue(response.status == Status.RequestEntityTooLarge)).provideSome[Scope](
-          ZLayer.succeed(real.port(0)) ++ ZLayer.succeed(NettyConfig.defaultWithFastShutdown) >>> Server.customized,
-        ),
-      )
+      refusal(real, "/users/arrivals", declared = 1536 * 1024, method = "PUT").map(status => assertTrue(status == Status.RequestEntityTooLarge))
     },
     test("a body that cannot be read is a 400 with its own error code") {
       val failing = Body.fromStreamChunked(ZStream.fail(IOException("connection reset")))
@@ -158,4 +176,5 @@ object RequestBodyLimitsSpec extends ZIOSpecDefault:
         Some(Header.ContentType(MediaType.application.`x-www-form-urlencoded`)),
       ).map((status, text) => assertTrue(status == Status.Ok, text == "b"))
     },
-  )
+    // A request that is never answered fails its test by name, and does not hold the build until the job is cancelled.
+  ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(2.minutes)
