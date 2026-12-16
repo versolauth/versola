@@ -14,6 +14,7 @@ object OAuthClientSpec extends ZIOSpecDefault:
     authDiagnosticsUrl = "http://auth-diagnostics.test",
     centralUrl = "http://central.test",
     edgeUrl = "http://edge.test",
+    edgeDiagnosticsUrl = "http://edge-diagnostics.test",
     adminLogin = "admin",
     adminPassword = "password",
     adminNewPassword = "new-password",

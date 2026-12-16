@@ -15,6 +15,8 @@ final case class E2EConfig(
     centralUrl: String,
     /** Edge's public listener, which proxies the Account Settings resource back to auth. */
     edgeUrl: String,
+    /** Edge's diagnostics listener (`DPORT`), which serves its `/metrics`. */
+    edgeDiagnosticsUrl: String,
     adminLogin: String,
     adminPassword: String,
     adminNewPassword: String,
@@ -79,6 +81,7 @@ object E2EConfig:
       authDiagnosticsUrl <- env("AUTH_DIAGNOSTICS_URL", "http://localhost:9004")
       centralUrl <- env("CENTRAL_URL", "http://localhost:9001")
       edgeUrl <- env("EDGE_URL", "http://localhost:9005")
+      edgeDiagnosticsUrl <- env("EDGE_DIAGNOSTICS_URL", "http://localhost:9006")
       adminLogin <- env("E2E_LOGIN", "admin")
       adminPassword <- env("E2E_PASSWORD", "Admin1234!")
       adminNewPassword <- env("E2E_NEW_PASSWORD", "Admin5678!")
@@ -121,6 +124,7 @@ object E2EConfig:
       authDiagnosticsUrl,
       centralUrl,
       edgeUrl,
+      edgeDiagnosticsUrl,
       adminLogin,
       adminPassword,
       adminNewPassword,

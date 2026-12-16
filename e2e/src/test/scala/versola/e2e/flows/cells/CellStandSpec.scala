@@ -177,9 +177,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       case h if h.value.name == "__Host-SSO_USER_AGENT_ID" && h.value.content.nonEmpty => h.value.content
     }
 
-  /** The diagnostics listeners of cell 2 (which `CellStand` starts it on, as `CellOutageSpec` has it) and of the staged edge (`DPORT` of the stand). */
+  /** The diagnostics listener of cell 2 (which `CellStand` starts it on, as `CellOutageSpec` has it). */
   private val SecondMetrics = "http://localhost:9052/metrics"
-  private val EdgeMetrics = "http://localhost:9206/metrics"
 
   /** The sum of the samples of the counter `name` whose labels include `labels`, from the exposition at `url`. A line is `name{labels} value
     * timestamp`, so the value is the first number after the labels; a counter that was never incremented has no line and counts as 0. */
@@ -207,8 +206,8 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       second <- counterAt(SecondMetrics, name, labels)
     yield first + second
 
-  private def edgeCounter(name: String, labels: Map[String, String]): ZIO[Client, Throwable, Double] =
-    counterAt(EdgeMetrics, name, labels)
+  private def edgeCounter(name: String, labels: Map[String, String]): ZIO[E2EConfig & Client, Throwable, Double] =
+    ZIO.serviceWithZIO[E2EConfig](config => counterAt(s"${config.edgeDiagnosticsUrl}/metrics", name, labels))
 
   /** The count a test starts from. The diagnostics endpoint serves a snapshot the service publishes every second, so a read made right after another
     * test's requests can miss what that test counted, and the difference this test measures would then include it: the read waits out one publication. */
