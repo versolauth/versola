@@ -60,11 +60,13 @@
 .btn-quiet:hover:not(:disabled) { border-color: transparent; color: var(--ink); }
 .consent-legal { color: var(--text-muted); font-size: 0.85rem; margin: 18px 0 0; }
 .consent-legal a { color: var(--text-muted); font-weight: 500; }
-/* Phones tall enough for it (the height is in em, so it also steps aside for a large default font): the card is as tall
- * as the other forms' cards, its header is compact, the buttons and the legal links stay at its lower edge and only
- * the list scrolls. On a shorter window the card grows and the page scrolls, as on a wide one. */
-@media (max-width: 520px) and (min-height: 37.5em) {
-  .container { height: min(82dvh, 640px); min-height: 0; padding-bottom: 14px; }
+/* Phones: the card is as tall as the other forms' cards (common.css gives it that min-height), its header is compact,
+ * the buttons and the legal links stay at its lower edge and only the list scrolls. The list takes what is left of the
+ * card and never less than 9rem (about two rows): where the rest leaves less than that (a short window, large text, an
+ * error block, a long app name) the card grows by the difference and the page scrolls to it. No window height is
+ * tested: the rule follows the content, so it holds for any font size. */
+@media (max-width: 520px) {
+  .container { padding-bottom: 14px; }
   .client-badge { margin: 0 0 16px; }
   h1 { font-size: 1.45rem; margin: 0 0 18px; }
   .consent-description { margin: -8px 0 16px; font-size: 0.95rem; line-height: 1.4; }
@@ -72,9 +74,9 @@
    * list. It is hidden from the eye only: a screen reader still reads it, in its place. */
   .client-badge ~ .consent-description { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .consent-user { margin: 0 0 20px; }
-  .consent-grant { flex: 1; min-height: 0; gap: 12px; margin: 0; }
-  .consent-scopes-frame { flex: 1; min-height: 0; display: flex; flex-direction: column; margin: 0; }
-  .consent-scopes-container { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+  .consent-grant { flex: 1 0 auto; gap: 12px; margin: 0; }
+  .consent-scopes-frame { flex: 1 1 0; min-height: 9rem; display: flex; flex-direction: column; margin: 0; }
+  .consent-scopes-container { flex: 1 1 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
   .consent-scopes-container::-webkit-scrollbar { display: none; }
   .consent-scopes-more {
     -webkit-mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
@@ -83,9 +85,7 @@
   .consent-deny { margin: 0; }
   .btn-quiet { height: 40px; }
   .consent-legal { margin: 4px 0 0; font-size: 0.75rem; text-align: center; }
-}
-/* A phone's row is narrow: the claims run under the "Required" tag instead of wrapping beside it. */
-@media (max-width: 520px) {
+  /* A phone's row is narrow: the claims run under the "Required" tag instead of wrapping beside it. */
   .consent-scope-label { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; padding: 11px 14px; }
   .consent-scope-label > span:not(.consent-scope-required) { display: contents; }
   .consent-scope-label input[type='checkbox'] { grid-row: 1 / span 2; align-self: center; margin-right: 2px; }

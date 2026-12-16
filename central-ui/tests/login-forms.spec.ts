@@ -874,8 +874,8 @@ test.describe('consent, with the seeded scope catalog', () => {
   ];
   const step = { type: 'consent', clientName: 'Acme', allowPartial: true, denyUri: '/d', scopes };
 
-  // A wide window, and a phone too short to hold a useful list, keep the old rule: the card grows and the page scrolls.
-  for (const viewport of [{ width: 1280, height: 640 }, { width: 390, height: 560 }]) {
+  // A wide window keeps the old rule, however short it is: the card grows and the page scrolls.
+  for (const viewport of [{ width: 1280, height: 640 }, { width: 600, height: 480 }]) {
     test(`shows every requested scope without a scroll box at ${viewport.width}x${viewport.height}`, async ({ page }) => {
       await page.setViewportSize(viewport);
       await renderForm(page, 'consent', { step });
@@ -1020,6 +1020,33 @@ test.describe('consent, with the seeded scope catalog', () => {
       await expect(page.locator('.consent-more')).toHaveCount(0);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
     });
+
+    // The list never gets less than 9rem: where the card's other parts leave less, the card grows and the page scrolls.
+    for (const squeezed of [
+      { name: 'a short window', viewport: { width: 390, height: 480 }, rem: 16 },
+      { name: 'text one and a half times larger', viewport: phone, rem: 24 },
+      { name: 'text twice larger', viewport: phone, rem: 32 },
+    ]) {
+      test(`${squeezed.name}: the list keeps two rows of room, the card grows instead, and the buttons are reached by scrolling the page`, async ({ page }) => {
+        await page.setViewportSize(squeezed.viewport);
+        const { t } = await renderForm(page, 'consent', { step: { ...step, ...legal, user: { name: 'Anna Petrova' } } }, {
+          extraCss: `html { font-size: ${squeezed.rem}px } body { font-size: 1rem }`,
+        });
+
+        expect(Math.round((await box(page).boundingBox())!.height)).toBeGreaterThanOrEqual(9 * squeezed.rem);
+        expect(await hiddenBelow(page)).toBeGreaterThan(0);
+        await expect(page.locator('.consent-more')).toBeVisible();
+        // Nothing spills out of the card, and nothing needs a sideways scroll.
+        const card = (await page.locator('.container').boundingBox())!;
+        const last = (await page.getByRole('link', { name: t.tos_link }).boundingBox())!;
+        expect(last.y + last.height).toBeLessThanOrEqual(card.y + card.height);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
+        for (const control of [page.getByRole('button', { name: t.allow_button }), page.getByRole('button', { name: t.deny_button }), page.getByRole('link', { name: t.policy_link })]) {
+          await control.scrollIntoViewIfNeeded();
+          await expect(control).toBeInViewport({ ratio: 1 });
+        }
+      });
+    }
 
     test('stays usable at 320 wide: no sideways scroll and the buttons are on the screen', async ({ page }) => {
       await page.setViewportSize({ width: 320, height: 640 });
