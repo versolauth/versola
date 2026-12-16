@@ -162,7 +162,10 @@ const DotsIcon = () => (
 );
 
 function AccountSettingsForm(props: { config: FormConfig }) {
-  const { t, locale: currentLocale, changeLocale } = createTranslations(props.config);
+  const { t: localized, locale: currentLocale, changeLocale } = createTranslations(props.config);
+  // A language an operator added before this version has none of its new strings; the page reads them in
+  // English then, where a missing one would otherwise be a blank label or a failed render.
+  const t = () => ({ ...(props.config.allT?.en ?? {}), ...localized() });
   const step = props.config.step;
   const base = apiBase();
 

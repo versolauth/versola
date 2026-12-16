@@ -6,7 +6,10 @@ export function formatDay(value: string, locale: string, time = false): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   try {
-    return new Intl.DateTimeFormat(locale, time ? { dateStyle: 'long', timeStyle: 'short' } : { dateStyle: 'long' }).format(date);
+    // A browser may accept a language it has no month names for (Chrome and Kazakh) and print the bare pattern,
+    // "2026 M01 8"; the device's own language reads better than that.
+    const known = /^M?\d+$/.test(new Intl.DateTimeFormat(locale, { month: 'long' }).format(date)) ? undefined : locale;
+    return new Intl.DateTimeFormat(known, time ? { dateStyle: 'long', timeStyle: 'short' } : { dateStyle: 'long' }).format(date);
   } catch (_) {
     return date.toLocaleDateString();
   }

@@ -687,6 +687,22 @@ test('in Russian at 390px the empty state fits too, and no string of the page ha
   expect(Object.entries(ru.t as Record<string, string>).filter(([, text]) => /[ёЁ]/.test(text)).map(([key]) => key)).toEqual([]);
 });
 
+test('a language stored without the new strings shows them in English instead of failing', async ({ page }) => {
+  const problems: string[] = [];
+  page.on('pageerror', error => problems.push(error.message));
+  const all = JSON.parse(await readFile(new URL('../forms/auth-settings/auth-settings.i18n.json', import.meta.url), 'utf8'));
+  const old = { page_title: 'Қауіпсіздік', passkeys_title: 'Кіру кілттері', sessions_title: 'Сеанстар' };
+  await loadAccountForm(page, { ...formConfig, locale: 'kk', locales: ['en', 'kk'], t: old, allT: { en: all.en, kk: old } });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Қауіпсіздік');
+  // Chromium has no Kazakh dates: the day is written in the device's language, never as the bare pattern "2026 M01 1".
+  const row = page.getByRole('region', { name: 'Кіру кілттері' }).getByRole('listitem');
+  await expect(row).toContainText(`Added ${await page.evaluate(() => new Intl.DateTimeFormat(undefined, { dateStyle: 'long' }).format(new Date('2026-01-01T00:00:00Z')))}`);
+  await expect(row).not.toContainText('M01');
+  await expect(page.locator('summary', { hasText: 'Сеанстар' })).toContainText('2 active');
+  await expect(page.getByRole('button', { name: all.en.add_another_passkey_button, exact: true })).toBeVisible();
+  expect(problems).toEqual([]);
+});
+
 // ── Accessibility ────────────────────────────────────────────────────────
 
 for (const scheme of ['light', 'dark'] as const) {
