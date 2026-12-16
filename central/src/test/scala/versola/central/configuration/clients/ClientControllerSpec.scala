@@ -674,6 +674,24 @@ object ClientControllerSpec extends ZIOSpecDefault, ZIOStubs:
         ),
     ),
     controllerTestCase(
+      description = "seal the secrets of one answer under one wrapped key, so the caller unwraps once: every secret differs after it",
+      request = Request.get(
+        (URL.empty / "configuration" / "clients" / "sync")
+          .addQueryParam("tenantId", tenantId.toString),
+      ).addHeader(Header.Authorization.Bearer(syncToken)),
+      expectedStatus = Status.Ok,
+      setup = service =>
+        service.getClientsForSync.succeedsWith(clients),
+      verify = (response, _, _) =>
+        for
+          payload <- response.body.asJson[GetOAuthClientsSyncResponse]
+          secrets = payload.clients.flatMap(client => client.secret.toList ++ client.previousSecret.toList).map(Base64.urlDecode)
+          // 256 bytes: the session key wrapped to the 2048-bit key of the test's auth
+          wrapped = secrets.map(_.take(256).toVector).distinct
+          sealedParts = secrets.map(_.drop(256).toVector).distinct
+        yield assertTrue(secrets.size >= 2, wrapped.size == 1, sealedParts.size == secrets.size),
+    ),
+    controllerTestCase(
       description =
         "encrypt the synced secrets of a registered cell to that cell's key: neither the configured auth's key nor another cell's opens them",
       request = Request.get(

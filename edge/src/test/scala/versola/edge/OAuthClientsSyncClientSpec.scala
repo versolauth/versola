@@ -3,14 +3,16 @@ package versola.edge
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.RSAKey
 import versola.edge.model.{ClientCredential, ClientId, EdgeId, PermissionId}
-import versola.util.{Base64, Secret, SecurityService, TestCertificates}
+import versola.util.{Base64, Salt, Secret, SecureRandom, SecurityService, TestCertificates}
 import zio.*
 import zio.http.*
 import zio.json.*
 import zio.test.*
 
-import java.security.KeyPairGenerator
 import java.security.interfaces.RSAPublicKey
+import java.security.{KeyPairGenerator, PrivateKey, PublicKey}
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.SecretKey
 
 object OAuthClientsSyncClientSpec extends ZIOSpecDefault:
 
@@ -46,6 +48,8 @@ object OAuthClientsSyncClientSpec extends ZIOSpecDefault:
       override def decryptRsa(data: Array[Byte], key: java.security.PrivateKey) = ZIO.dieMessage("Unused in test")
       override def decryptRsaHybrid(data: Array[Byte], key: java.security.PrivateKey) =
         ZIO.succeed(decryptedByCiphertext(Base64.urlEncode(data)))
+      override def hybridOpener(key: java.security.PrivateKey) =
+        ZIO.succeed((data: Array[Byte]) => ZIO.succeed(decryptedByCiphertext(Base64.urlEncode(data))))
       override def mac(macInput: Secret, key: Array[Byte]) = ZIO.dieMessage("Unused in test")
       override def hashPassword(pw: Secret, salt: versola.util.Salt, pepper: Secret.Bytes16) =
         ZIO.dieMessage("Unused in test")
@@ -361,6 +365,55 @@ object OAuthClientsSyncClientSpec extends ZIOSpecDefault:
   def spec = suite("OAuthClientsSyncClient")(
     signingSuite,
     certificateSuite,
+    test("an answer sealed to the key before a switch is read with it, at one private-key operation for each key and not for each secret") {
+      for
+        real <- ZIO.service[SecurityService].provide(SecureRandom.live, SecurityService.live)
+        newest <- real.generateRsaKeyPair
+        older <- real.generateRsaKeyPair
+        seal <- real.hybridSealer(older.publicKey)
+        records <- ZIO.foreach((1 to 40).toVector): n =>
+          seal(s"secret-$n".getBytes("UTF-8").nn).map: sealedSecret =>
+            SyncClientRecordMirror(
+              id = ClientId(s"client-$n"),
+              secret = Some(Base64.urlEncode(sealedSecret)),
+              accessTokenTtl = 15.minutes,
+              permissions = Set.empty,
+              requireSignedRequestObject = false,
+              requirePushedAuthorizationRequests = false,
+              edgeSigningKey = None,
+              edgeClientCertificate = None,
+              applicationType = "web",
+              redirectUris = Set.empty,
+              edgeCertificateSubject = None,
+            )
+        _ <- TestClient.addRoutes(Handler.succeed(Response.json(SyncResponseMirror(records).toJson)).toRoutes)
+        client <- ZIO.service[Client]
+        privateKeyOperations = AtomicInteger(0)
+        counting = new SecurityService:
+          override def encryptAes256(data: Array[Byte], key: SecretKey) = real.encryptAes256(data, key)
+          override def decryptAes256(data: Array[Byte], key: SecretKey) = real.decryptAes256(data, key)
+          override def encryptRsa(data: Array[Byte], key: PublicKey) = real.encryptRsa(data, key)
+          override def decryptRsa(data: Array[Byte], key: PrivateKey) =
+            ZIO.succeed(privateKeyOperations.incrementAndGet()) *> real.decryptRsa(data, key)
+          override def mac(macInput: Secret, key: Array[Byte]) = real.mac(macInput, key)
+          override def hashPassword(password: Secret, salt: Salt, pepper: Secret.Bytes16) = real.hashPassword(password, salt, pepper)
+          override def generateRsaKeyPair = real.generateRsaKeyPair
+          override def generateEcKeyPair = real.generateEcKeyPair
+        twoKeys = new CentralSyncTokenService:
+          override def getToken: UIO[String] = ZIO.succeed(syncToken)
+          override def decryptionKeys(fallback: PrivateKey): UIO[List[PrivateKey]] = ZIO.succeed(List(newest.privateKey, older.privateKey))
+        service = OAuthClientsSyncClient.Impl(client, config, counting, twoKeys, noEnrollment)
+        clients <- service.getAll
+      yield assertTrue(
+        clients.size == 40,
+        (clients(ClientId("client-17")).credential match
+          case ClientCredential.ClientSecret(secret) => secret.sameElements("secret-17".getBytes("UTF-8"))
+          case _ => false
+        ),
+        // the newest key fails once and is not tried again for this answer; the older one unwraps once
+        privateKeyOperations.get == 2,
+      )
+    },
     test("decrypts every client with a secret and drops clients missing one") {
       val secretACiphertext = Base64.urlEncode(Array.fill(32)(30.toByte))
       val body = SyncResponseMirror(

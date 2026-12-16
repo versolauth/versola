@@ -38,10 +38,12 @@ object OAuthClientSyncClient:
         response <- ZIO.scoped:
           centralSyncTokenService.syncRequest(Request.get(ClientsURL)).flatMap(_.bodyAs[OAuthClientsSyncResponse])
         clients <- ZIO.foreach(response.clients)(decodeClient)
+        // One opener for the answer: central seals its secrets under one session key, so it is unwrapped once and not per client.
+        open <- securityService.hybridOpener(config.central.privateKey)
         decryptedClients <- ZIO.foreach(clients.flatten) { client =>
           for
-            secret <- ZIO.foreach(client.secret)(decryptSecret)
-            previousSecret <- ZIO.foreach(client.previousSecret)(decryptSecret)
+            secret <- ZIO.foreach(client.secret)(decryptSecret(open))
+            previousSecret <- ZIO.foreach(client.previousSecret)(decryptSecret(open))
           yield OAuthClientRecord(
             id = client.id,
             tenantId = client.tenantId,
@@ -88,10 +90,10 @@ object OAuthClientSyncClient:
           val id = json.asObject.flatMap(_.get("id")).flatMap(_.asString).getOrElse("<no id>")
           ZIO.logWarning(s"Skipped a client that does not decode in the sync response: '$id'").as(None)
 
-    private def decryptSecret(value: String): Task[Secret] =
+    private def decryptSecret(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[Secret] =
       for
         encrypted <- ZIO.attempt(Base64.urlDecode(value))
-        decrypted <- securityService.decryptRsaHybrid(encrypted, config.central.privateKey)
+        decrypted <- open(encrypted)
       yield Secret(decrypted)
 
     private case class OAuthClientRecordWithEncryptedSecrets(

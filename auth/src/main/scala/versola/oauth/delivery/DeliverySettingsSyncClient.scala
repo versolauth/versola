@@ -56,13 +56,14 @@ object DeliverySettingsSyncClient:
 
     private def toFetched(wire: SyncWire): Task[Fetched] =
       for
-        smtp <- ZIO.foreach(wire.smtp)(block => smtpBlock(block, wire.smtpPassword))
-        otpProvider <- ZIO.foreach(wire.otpProvider)(block => otpProviderBlock(block, wire.otpProviderPassword))
+        open <- securityService.hybridOpener(config.central.privateKey)
+        smtp <- ZIO.foreach(wire.smtp)(block => smtpBlock(block, wire.smtpPassword, open))
+        otpProvider <- ZIO.foreach(wire.otpProvider)(block => otpProviderBlock(block, wire.otpProviderPassword, open))
       yield Fetched(smtp = smtp, otpProvider = otpProvider)
 
-    private def smtpBlock(block: SmtpWire, encryptedPassword: Option[String]): Task[Saved[SmtpSettings]] =
+    private def smtpBlock(block: SmtpWire, encryptedPassword: Option[String], open: Array[Byte] => Task[Array[Byte]]): Task[Saved[SmtpSettings]] =
       for
-        password <- ZIO.foreach(encryptedPassword)(decrypt)
+        password <- ZIO.foreach(encryptedPassword)(decrypt(open))
       yield Saved(
         settings = SmtpSettings(
           host = block.host.trim,
@@ -76,9 +77,13 @@ object DeliverySettingsSyncClient:
         enabled = block.enabled,
       )
 
-    private def otpProviderBlock(block: OtpProviderWire, encryptedPassword: Option[String]): Task[Saved[SmsProviderSettings]] =
+    private def otpProviderBlock(
+        block: OtpProviderWire,
+        encryptedPassword: Option[String],
+        open: Array[Byte] => Task[Array[Byte]],
+    ): Task[Saved[SmsProviderSettings]] =
       for
-        password <- ZIO.foreach(encryptedPassword)(decrypt)
+        password <- ZIO.foreach(encryptedPassword)(decrypt(open))
       yield Saved(
         settings = SmsProviderSettings(
           method = Method.fromString(block.method),
@@ -90,10 +95,10 @@ object DeliverySettingsSyncClient:
         enabled = block.enabled,
       )
 
-    private def decrypt(value: String): Task[String] =
+    private def decrypt(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[String] =
       for
         encrypted <- ZIO.attempt(Base64.urlDecode(value))
-        decrypted <- securityService.decryptRsaHybrid(encrypted, config.central.privateKey)
+        decrypted <- open(encrypted)
       yield String(decrypted, StandardCharsets.UTF_8)
 
   private given JsonCodec[Email] = JsonCodec.string.transformOrFail(value => Email.from(value).left.map(_ => "not an email address"), identity)

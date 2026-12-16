@@ -45,13 +45,14 @@ object ResourceSyncClient:
         response <- ZIO.scoped:
           centralSyncTokenService.syncRequest(Request.get(RegistryURL)).flatMap(_.bodyAs[RegistryResponse])
         records = response.resources.map(r => ResourceRecord(r.resourceId, r.tenantId, r.resource, r.audience, r.internal))
-        authSecrets <- ZIO.foreach(response.authResourceSecret.toList ++ response.authResourcePreviousSecret)(decryptSecret)
+        open <- securityService.hybridOpener(config.central.privateKey)
+        authSecrets <- ZIO.foreach(response.authResourceSecret.toList ++ response.authResourcePreviousSecret)(decryptSecret(open))
       yield SyncResult(records, authSecrets)
 
-    private def decryptSecret(value: String): Task[Secret] =
+    private def decryptSecret(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[Secret] =
       for
         encrypted <- ZIO.attempt(Base64.urlDecode(value))
-        decrypted <- securityService.decryptRsaHybrid(encrypted, config.central.privateKey)
+        decrypted <- open(encrypted)
       yield Secret(decrypted)
 
     private case class RegistryEntry(

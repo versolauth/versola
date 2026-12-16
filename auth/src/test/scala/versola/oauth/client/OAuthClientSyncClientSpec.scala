@@ -10,6 +10,10 @@ import zio.json.*
 import zio.json.ast.Json
 import zio.test.*
 
+import java.security.{PrivateKey, PublicKey}
+import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.SecretKey
+
 object OAuthClientSyncClientSpec extends ZIOSpecDefault:
   private case class SignedClaims(iss: String, sub: String, aud: List[String]) derives JsonDecoder
 
@@ -89,7 +93,21 @@ object OAuthClientSyncClientSpec extends ZIOSpecDefault:
         client.request(request.addHeader(Header.Authorization.Bearer(token))),
   )
 
-  private val securityLayer = ZLayer.make[SecurityService](SecureRandom.live, SecurityService.live)
+  /** The private-key operations of the spec's [[SecurityService]]: what a sync costs. */
+  private val privateKeyOperations = AtomicInteger(0)
+
+  private val securityLayer = ZLayer.make[SecurityService](SecureRandom.live, SecurityService.live).map: environment =>
+    val underlying = environment.get[SecurityService]
+    ZEnvironment[SecurityService](new SecurityService:
+      override def encryptAes256(data: Array[Byte], key: SecretKey) = underlying.encryptAes256(data, key)
+      override def decryptAes256(data: Array[Byte], key: SecretKey) = underlying.decryptAes256(data, key)
+      override def encryptRsa(data: Array[Byte], key: PublicKey) = underlying.encryptRsa(data, key)
+      override def decryptRsa(data: Array[Byte], key: PrivateKey) =
+        ZIO.succeed(privateKeyOperations.incrementAndGet()) *> underlying.decryptRsa(data, key)
+      override def mac(secret: Secret, key: Array[Byte]) = underlying.mac(secret, key)
+      override def hashPassword(password: Secret, salt: Salt, pepper: Secret.Bytes16) = underlying.hashPassword(password, salt, pepper)
+      override def generateRsaKeyPair = underlying.generateRsaKeyPair
+      override def generateEcKeyPair = underlying.generateEcKeyPair)
 
   private def encryptedTo(pair: RsaKeyPair, secret: Secret): ZIO[SecurityService, Throwable, String] =
     ZIO.serviceWithZIO[SecurityService](_.encryptRsaHybrid(secret, pair.publicKey)).map(Base64.urlEncode)
@@ -242,4 +260,25 @@ object OAuthClientSyncClientSpec extends ZIOSpecDefault:
         warnings.forall(!_.contains("triangle-with-secret-marker")),
       )
     },
-  ).provide(TestClient.layer, configLayer, tokenLayer, securityLayer, OAuthClientSyncClient.live)
+    test("an answer whose secrets central sealed under one key costs one private-key operation, for any number of clients") {
+      for
+        security <- ZIO.service[SecurityService]
+        seal <- security.hybridSealer(TestEnvConfig.authKeyPair.publicKey)
+        clients <- ZIO.foreach((1 to 300).toVector): n =>
+          for
+            secret <- seal(Secret.fromString(s"secret-$n")).map(Base64.urlEncode)
+            previous <- seal(Secret.fromString(s"previous-$n")).map(Base64.urlEncode)
+          yield serviceClient.copy(id = ClientId(s"client-$n"), secret = Some(secret), previousSecret = Some(previous))
+        _ <- TestClient.addRoutes(Handler.succeed(Response.json(EncodedClientsSyncResponse(clients).toJson)).toRoutes)
+        before <- ZIO.succeed(privateKeyOperations.get)
+        service <- ZIO.service[OAuthClientSyncClient]
+        result <- service.getAll
+        after <- ZIO.succeed(privateKeyOperations.get)
+      yield assertTrue(
+        result.size == 300,
+        result(ClientId("client-7")).secret.exists(_.sameElements(Secret.fromString("secret-7"))),
+        result(ClientId("client-300")).previousSecret.exists(_.sameElements(Secret.fromString("previous-300"))),
+        after - before == 1,
+      )
+    },
+  ).provide(TestClient.layer, configLayer, tokenLayer, securityLayer, OAuthClientSyncClient.live) @@ TestAspect.sequential
