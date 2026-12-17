@@ -134,7 +134,7 @@ enum CertificateRelevance:
     case CertificateRelevance.Authentication => client.authenticatesWithCertificate
     // An edge-fronted native client authenticates with a certificate yet binds no token to
     // it, and a client that binds without authenticating by certificate needs it read too.
-    case CertificateRelevance.TokenIssuance => client.authenticatesWithCertificate || client.bindsAccessTokens
+    case CertificateRelevance.TokenIssuance => client.bindsAccessTokens || client.authenticatesWithCertificate
 
 /** The endpoints that authenticate a client, and the path each is served at.
   *
@@ -155,8 +155,8 @@ enum AuthenticatedEndpoint(val path: String):
 
   def audience(issuer: String, profile: SecurityProfile): JwtAudience =
     profile match
-      case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)
       case SecurityProfile.standard => JwtAudience.AnyOf(acceptedAudiences(issuer))
+      case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)
 
 object ClientAuthentication:
   def live: ZLayer[OAuthConfigurationService & ClientAssertionService & CoreConfig & ClientAuthFailures, Nothing, ClientAuthentication] =
@@ -239,9 +239,7 @@ object ClientAuthentication:
             // certificate, and accepting a signature from them would hand the client a
             // second credential it never registered.
             case Some(client) if client.authMethod == AuthMethod.private_key_jwt =>
-              oauthClientService.getSecurityProfile(client.id)
-                .map(endpoint.audience(config.jwt.issuer, _))
-                .flatMap(clientAssertionService.verify(client, assertion, _))
+              verifyAssertion(client, assertion, endpoint)
                 .mapError {
                   case error: Throwable => error
                   case _: ClientAssertionService.Error => ()
@@ -280,9 +278,18 @@ object ClientAuthentication:
                 .tapError(_ => failures.failed(clientId, "invalid_credentials", AuthMethod.client_secret.toString))
       ).tap(client => refuse("profile_refused", client.authMethod.toString).whenZIO(refusedByProfile(client)))
 
+    private def verifyAssertion(
+        client: OAuthClientRecord,
+        assertion: String,
+        endpoint: AuthenticatedEndpoint,
+    ): IO[Throwable | ClientAssertionService.Error, Unit] =
+      for
+        profile <- oauthClientService.getSecurityProfile(client.id)
+        _ <- clientAssertionService.verify(client, assertion, endpoint.audience(config.jwt.issuer, profile))
+      yield ()
+
     /** FAPI 2.0 has no public clients. The profile is read only for a public client, so a
       * confidential one costs no lookup. */
     private def refusedByProfile(client: OAuthClientRecord): UIO[Boolean] =
-      if client.isPublic then
-        oauthClientService.getSecurityProfile(client.id).map(_ == SecurityProfile.fapi2)
-      else ZIO.succeed(false)
+      ZIO.when(client.isPublic)(oauthClientService.getSecurityProfile(client.id).map(_ == SecurityProfile.fapi2))
+        .map(_.contains(true))

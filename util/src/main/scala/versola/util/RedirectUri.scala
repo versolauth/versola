@@ -4,6 +4,8 @@ import zio.http.{Scheme, URL}
 import zio.json.{JsonDecoder, JsonEncoder}
 import zio.schema.Schema
 
+import java.util.Locale
+
 /**
  * OAuth 2.1 compliant redirect URI
  *
@@ -39,11 +41,11 @@ object RedirectUri:
   private def validateScheme(url: URL, originalUri: String): Either[String, RedirectUri] =
     url.scheme match
       case Some(scheme) if scheme == Scheme.HTTP =>
-        url.host match
-          case Some(host) if isLoopback(host) =>
-            Right(RedirectUri(originalUri))
-          case _ =>
-            Left("HTTP scheme only allowed for localhost, 127.0.0.1 or [::1]")
+        Either.cond(
+          url.host.exists(isLoopback),
+          RedirectUri(originalUri),
+          "HTTP scheme only allowed for localhost, 127.0.0.1 or [::1]",
+        )
 
       case Some(_) =>
         Right(RedirectUri(originalUri))
@@ -86,11 +88,11 @@ object RedirectUri:
     * label count is checked against the separator count rather than taken from it.
     */
   def isPrivateUseScheme(scheme: String): Boolean =
-    val lower = scheme.toLowerCase
-    val labels = lower.split('.')
-    val everyLabelKept = labels.length == lower.count(_ == '.') + 1
+    val normalized = scheme.toLowerCase(Locale.ROOT)
+    val labels = normalized.split('.')
+    val everyLabelKept = labels.length == normalized.count(_ == '.') + 1
     val reverseDomainName = labels.length > 1 && everyLabelKept && labels.forall(isSchemeLabel)
-    lower != "http" && lower != "https" && reverseDomainName
+    normalized != "http" && normalized != "https" && reverseDomainName
 
   /** One label of a scheme, held to RFC 3986 §3.1: `ALPHA *( ALPHA / DIGIT / "+" / "-" )`,
     * the period that separates labels having been split on already. */

@@ -101,7 +101,7 @@ case class OAuthClientRecord(
   /** A native app whose requests go through edge: edge authenticates as the client with its own
     * certificate (`tls_client_auth`), though the app itself runs on the user's device. */
   def isEdgeFrontedNative: Boolean =
-    applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
+    authMethod == AuthMethod.tls_client_auth && applicationType == ApplicationType.native
 
   /** Whether a secret is what authenticates this client. A client that holds one without
     * registering the method is not authenticated by it -- the secret is a leftover, and

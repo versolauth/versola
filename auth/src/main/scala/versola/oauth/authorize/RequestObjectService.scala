@@ -73,7 +73,7 @@ object RequestObjectService:
         // question for a request object as for an assertion -- how long an observed one stays
         // replayable -- so it is the same setting rather than a second one to keep in step.
         maxLifetime <- configurationService.getClientAssertionMaxLifetime(clientId)
-        profile <- configurationService.getSecurityProfile(clientId)
+        securityProfile <- configurationService.getSecurityProfile(clientId)
         now <- Clock.instant
 
         claims <- RequestObject.verify(
@@ -81,13 +81,13 @@ object RequestObjectService:
           keys = keys,
           allowedAlgorithms = allowedAlgorithms,
           clientId = clientId,
-          audience = audienceFor(profile),
+          audience = audienceFor(securityProfile),
           now = now,
           maxLifetime = maxLifetime,
-          requireNotBefore = profile == SecurityProfile.fapi2,
+          requireNotBefore = securityProfile == SecurityProfile.fapi2,
         ).mapError(reason => Error.InvalidRequestObject(reason.toString))
 
-        _ <- guardAgainstReplay(clientId, profile, claims)
+        _ <- guardAgainstReplay(clientId, securityProfile, claims)
       yield RequestObject.parameters(claims)
 
     /** Refuses an object whose `jti` was already spent. Under `fapi2` an object without a `jti`
@@ -114,7 +114,7 @@ object RequestObjectService:
     private def audienceFor(profile: SecurityProfile): JwtAudience =
       val issuer = config.jwt.issuer
       profile match
-        case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)
         case SecurityProfile.standard =>
           val base = issuer.stripSuffix("/")
-          JwtAudience.AnyOf(Set(issuer, base, base + "/authorize"))
+          JwtAudience.AnyOf(Set(issuer, base, s"$base/authorize"))
+        case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)

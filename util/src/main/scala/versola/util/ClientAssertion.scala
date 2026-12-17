@@ -12,6 +12,7 @@ import zio.{Duration, IO, Task, ZIO, durationInt}
 
 import java.security.PrivateKey
 import java.time.Instant
+import java.util.Date
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 
@@ -145,7 +146,7 @@ object ClientAssertion:
     * a server accept up to 10 seconds and refuse beyond 60; the larger bound is used, and the
     * boundary itself is accepted. [[RequestObject]] applies the same tolerance.
     */
-  val FutureLeeway: Duration = 60.seconds
+  val FutureLeeway: Duration = 1.minute
 
   /** The `sub` the assertion names, read without verifying anything.
     *
@@ -222,8 +223,8 @@ object ClientAssertion:
       sub <- requireClaim(claims.getSubject, "sub")
       jti <- requireClaim(claims.getJWTID, "jti")
       expiresAt <- requireClaim(claims.getExpirationTime, "exp").map(_.toInstant)
-      notBefore <- optionalClaim(claims.getNotBeforeTime, "nbf").map(_.map(_.toInstant))
-      issuedAt <- optionalClaim(claims.getIssueTime, "iat").map(_.map(_.toInstant))
+      notBefore <- optionalInstant(claims.getNotBeforeTime, "nbf")
+      issuedAt <- optionalInstant(claims.getIssueTime, "iat")
       aud <- readAudience(jwt)
 
       // RFC 7523 §3: for client authentication both name the client, which is what makes the
@@ -249,7 +250,15 @@ object ClientAssertion:
       now: Instant,
       maxLifetime: Duration,
   ): IO[Error, Assertion] =
-    verify(token, keys, allowedAlgorithms, clientId, JwtAudience.AnyOf(acceptedAudiences), now, maxLifetime)
+    verify(
+      token = token,
+      keys = keys,
+      allowedAlgorithms = allowedAlgorithms,
+      clientId = clientId,
+      audience = JwtAudience.AnyOf(acceptedAudiences),
+      now = now,
+      maxLifetime = maxLifetime,
+    )
 
   /** The `aud` claim with its JSON shape kept: `Left` for a string, `Right` for an array.
     * Read from the raw payload because Nimbus' claim set turns a string into a one-element
@@ -275,6 +284,9 @@ object ClientAssertion:
     */
   private def optionalClaim[A](value: => A, name: String): IO[Error, Option[A]] =
     ZIO.attempt(Option(value)).orElseFail(Error.MalformedClaim(name))
+
+  private def optionalInstant(date: => Date, name: String): IO[Error, Option[Instant]] =
+    optionalClaim(date, name).map(_.map(_.toInstant))
 
   private def verifyAlgorithm(jwt: SignedJWT, allowedAlgorithms: Set[Algorithm]): IO[Error, Algorithm] =
     ZIO.fromOption(Option(jwt.getHeader.getAlgorithm).flatMap(Algorithm.fromJws))
