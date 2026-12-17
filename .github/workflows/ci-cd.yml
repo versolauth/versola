@@ -81,10 +81,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up JDK 25
+      - name: Set up JDK 27
+        id: jdk
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          java-version: '25.0.5+8'
+          java-version: '27.0.1'
           force-download: true
           distribution: 'temurin'
           cache: 'sbt'
@@ -92,6 +93,13 @@ jobs:
       - name: Set up Scala CLI
         if: github.event_name != 'release'
         uses: VirtusLab/scala-cli-setup@9d61091a7d9d19f69faa59b31cdbc6ef2537eccc # v1
+      # scala-cli-setup installs a JDK 17 of its own and makes it JAVA_HOME for every later step, so without this the tests and
+      # the staged services ran on 17 while the images run 27. Put the JDK set up above back.
+      - name: Keep the JDK set up above
+        if: github.event_name != 'release'
+        run: |
+          echo "JAVA_HOME=${{ steps.jdk.outputs.path }}" >> "$GITHUB_ENV"
+          echo "${{ steps.jdk.outputs.path }}/bin" >> "$GITHUB_PATH"
 
       # sbt's incremental compile state (classes, test classes and zinc's analysis), restored from the
       # last push to main so a PR recompiles what it changed instead of everything: `unit-tests` and
@@ -99,7 +107,7 @@ jobs:
       # Only a push to main writes it (see "Save compile cache" in `unit-tests`), so a PR can read it
       # but never put anything into it. Not used on release/workflow_dispatch: what those publish is
       # built from a clean tree. The key carries the ISO week, so a stale-state bug in zinc costs at
-      # most a week and then a clean build replaces it; bump `compile-v1` when something zinc cannot
+      # most a week and then a clean build replaces it; bump `compile-v2` when something zinc cannot
       # see changes (the JDK that compiles, scalac flags passed from outside the build files).
       - name: Compile cache week
         id: week
@@ -118,9 +126,9 @@ jobs:
             */target/streams
             */implementations/*/target/scala-*
             */implementations/*/target/streams
-          key: compile-v1-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
+          key: compile-v2-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
           restore-keys: |
-            compile-v1-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-
+            compile-v2-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-
 
       # The built forms are needed before the first sbt step, not only before staging: the base
       # stylesheet every theme is composed on (forms/common.css) is copied by `build:forms` into
@@ -219,7 +227,7 @@ jobs:
             */target/streams
             */implementations/*/target/scala-*
             */implementations/*/target/streams
-          key: compile-v1-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
+          key: compile-v2-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
 
       - name: Run tests
         if: github.event_name != 'push'
@@ -261,7 +269,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh cache list --repo "$GITHUB_REPOSITORY" --key compile-v1- --sort created_at --order desc \
+          gh cache list --repo "$GITHUB_REPOSITORY" --key compile-v2- --sort created_at --order desc \
             --limit 100 --json id --jq '.[2:][].id' |
             while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
 
@@ -361,10 +369,11 @@ jobs:
             exit 1
           fi
 
-      - name: Set up JDK 25
+      - name: Set up JDK 27
+        id: jdk
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          java-version: '25.0.5+8'
+          java-version: '27.0.1'
           force-download: true
           distribution: 'temurin'
           cache: 'sbt'
@@ -372,6 +381,13 @@ jobs:
       - name: Set up Scala CLI
         if: github.event_name != 'release'
         uses: VirtusLab/scala-cli-setup@9d61091a7d9d19f69faa59b31cdbc6ef2537eccc # v1
+      # scala-cli-setup installs a JDK 17 of its own and makes it JAVA_HOME for every later step, so without this the tests and
+      # the staged services ran on 17 while the images run 27. Put the JDK set up above back.
+      - name: Keep the JDK set up above
+        if: github.event_name != 'release'
+        run: |
+          echo "JAVA_HOME=${{ steps.jdk.outputs.path }}" >> "$GITHUB_ENV"
+          echo "${{ steps.jdk.outputs.path }}/bin" >> "$GITHUB_PATH"
 
       # sbt's incremental compile state (classes, test classes and zinc's analysis), restored from the
       # last push to main so a PR recompiles what it changed instead of everything: `unit-tests` and
@@ -379,7 +395,7 @@ jobs:
       # Only a push to main writes it (see "Save compile cache" in `unit-tests`), so a PR can read it
       # but never put anything into it. Not used on release/workflow_dispatch: what those publish is
       # built from a clean tree. The key carries the ISO week, so a stale-state bug in zinc costs at
-      # most a week and then a clean build replaces it; bump `compile-v1` when something zinc cannot
+      # most a week and then a clean build replaces it; bump `compile-v2` when something zinc cannot
       # see changes (the JDK that compiles, scalac flags passed from outside the build files).
       - name: Compile cache week
         id: week
@@ -398,9 +414,9 @@ jobs:
             */target/streams
             */implementations/*/target/scala-*
             */implementations/*/target/streams
-          key: compile-v1-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
+          key: compile-v2-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-${{ github.sha }}
           restore-keys: |
-            compile-v1-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-
+            compile-v2-${{ runner.os }}-${{ steps.week.outputs.week }}-${{ hashFiles('build.sbt', 'project/*.sbt', 'project/*.scala', 'project/build.properties') }}-
 
       - name: Enforce measured DB access in production code
         shell: bash
@@ -1560,6 +1576,8 @@ jobs:
 
       - name: Set up Scala CLI
         uses: VirtusLab/scala-cli-setup@9d61091a7d9d19f69faa59b31cdbc6ef2537eccc # v1
+        with:
+          jvm: 'temurin:27'
 
       - name: Check chart secret vars match gen-env
         run: .github/scripts/check-chart-secret-vars.sh
