@@ -422,6 +422,28 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (_, service) => ZIO.succeed(assertTrue(service.updateResource.calls == List(updateRequestBody))),
     ),
     controllerTestCase(
+      description = "create a resource whose id or address another resource already has is 409, not 500",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "configuration" / "resources",
+        body = Body.fromString(createRequestBody.toJson),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.createResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.createResource.calls == List(createRequestBody))),
+    ),
+    controllerTestCase(
+      description = "change a resource to an address another resource of the tenant already has is 409, not 500",
+      request = Request(
+        method = Method.PUT,
+        url = URL.empty / "configuration" / "resources",
+        body = Body.fromString(updateRequestBody.toJson),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.updateResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.updateResource.calls == List(updateRequestBody))),
+    ),
+    controllerTestCase(
       description = "delete resource",
       request = Request(
         method = Method.DELETE,

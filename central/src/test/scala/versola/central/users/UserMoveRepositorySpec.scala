@@ -17,6 +17,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
   private val u1 = user(1)
   private val u2 = user(2)
   private val u3 = user(3)
+  private val u4 = user(4)
+  private val u5 = user(5)
+  private val zeroId = UserId(UUID(0L, 0L))
   private val kz1 = CellId("kz-1")
   private val kz2 = CellId("kz-2")
   private val kz3 = CellId("kz-3")
@@ -117,9 +120,64 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           started <- env.moves.start(move(u1))
           found <- env.moves.find(u1)
           other <- env.moves.find(u2)
-          unfinished <- env.moves.unfinished(u1)
-          unfinishedOther <- env.moves.unfinished(u2)
+          unfinished <- env.moves.holdsWrites(u1)
+          unfinishedOther <- env.moves.holdsWrites(u2)
         yield assertTrue(started == MoveStart.Started, found.contains(move(u1)), other.isEmpty, unfinished, !unfinishedOther)
+      },
+      test("a move that is kept holds nothing: the user's writes are served, the move is still unfinished, and the outbox of the user is delivered") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.flip(userId = u1, moveId = moveIdOf(u1), now = later(1), notBefore = later(1))
+          flippedHolds <- env.moves.holdsWrites(u1)
+          held <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
+          kept <-
+            env.moves.advance(userId = u1, moveId = moveIdOf(u1), from = MovePhase.Flipped, to = MovePhase.Kept, now = later(2), notBefore = later(2))
+          keptHolds <- env.moves.holdsWrites(u1)
+          stillUnfinished <- env.moves.involvesUnfinished(kz1)
+          released <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
+          found <- env.moves.find(u1)
+        yield assertTrue(
+          flippedHolds,
+          held.isEmpty,
+          kept,
+          !keptHolds,
+          stillUnfinished,
+          released.map(_.userId) == Vector(u1),
+          found.map(_.phase).contains(MovePhase.Kept),
+        )
+      },
+      test(
+        "the users the directory places in a deleted cell are released, with their identifiers and the events waiting for the cell, in batches; the others are left",
+      ) {
+        val lost = CellId("move-spec-lost")
+        val orphans = List(u1, u2, u3)
+        for
+          _ <- ZIO.foreachDiscard(orphans)(placed(env, _, lost))
+          _ <- placed(env, u4, kz1)
+          _ <- env.fixtures.deleted(lost)
+          first <- env.moves.releaseOrphans(2)
+          second <- env.moves.releaseOrphans(2)
+          third <- env.moves.releaseOrphans(2)
+          left <- ZIO.foreach(List(u1, u2, u3, u4))(env.users.find)
+          events <- ZIO.foreach(List(u1, u2, u3, u4))(env.users.pendingEvents)
+          claimedAgain <- env.users.claim(List(key.email(Email(s"$u1@example.com"))), UserDirectoryRecord(u5, Some(kz1)))
+        yield assertTrue(
+          first == 2,
+          second == 1,
+          third == 0,
+          left.map(_.isDefined) == List(false, false, false, true),
+          events.map(_.isEmpty) == List(true, true, true, false),
+          // the address of a released user is free again
+          claimedAgain.id == u5,
+        )
+      },
+      test("with no deleted cell, nobody is released") {
+        for
+          _ <- placed(env, u1, kz1)
+          released <- env.moves.releaseOrphans(10)
+          row <- env.users.find(u1)
+        yield assertTrue(released == 0, row.isDefined)
       },
       test("a move of a user whose move is unfinished is not started, and the move is left as it was") {
         for
@@ -247,7 +305,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
           flipped <- env.moves.flip(userId = u1, moveId = earlier, now = later(1), notBefore = later(1))
           arrived <- env.moves.arrived(userId = u1, moveId = earlier, digest = "digest-2", liveAt = later(1), now = later(1), notBefore = later(1))
-          redelivered <- env.moves.redelivered(userId = u1, moveId = earlier, digest = "digest-2", now = later(1))
+          redelivered <- env.moves.redelivered(userId = u1, moveId = earlier, digest = "digest-2", now = later(1), notBefore = later(61))
           abandoned <- env.moves.abandoned(userId = u1, moveId = earlier, now = later(1))
           found <- env.moves.find(u1)
           row <- env.users.find(u1)
@@ -261,11 +319,11 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         )
       },
       test("a drain finds the user to move behind more users with an unfinished move than one batch of candidates holds") {
-        val behind = UserMoveRepository.CandidateBatch * 2 + 5
+        val behind = env.bounds.batch * 2 + 5
         for
           _ <- ZIO.foreachDiscard(1 to behind + 1)(n => placed(env, user(n), kz1))
           _ <- ZIO.foreachDiscard(1 to behind)(n => env.moves.start(move(user(n), to = kz3)))
-          taken <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 1, now = later(1), retryBefore = t0)
+          taken <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 1, now = later(1), retryBefore = t0, point = zeroId)
         yield assertTrue(taken.contains(user(behind + 1)))
       },
       test("a failure is counted against the phase it was at: a move that has moved on is not touched") {
@@ -319,7 +377,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             notBefore = later(5),
           )
           abandoning <- env.moves.find(u1)
-          stillUnfinished <- env.moves.unfinished(u1)
+          stillUnfinished <- env.moves.holdsWrites(u1)
           twice <- env.moves.beginAbandon(
             userId = u1,
             moveId = moveIdOf(u1),
@@ -330,7 +388,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           )
           finished <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(6))
           failed <- env.moves.find(u1)
-          unfinished <- env.moves.unfinished(u1)
+          unfinished <- env.moves.holdsWrites(u1)
           again <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(7))
         yield assertTrue(
           !wrong,
@@ -419,7 +477,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- env.moves.start(move(u1))
           early <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-1", liveAt = later(1), now = later(1), notBefore = later(1))
-          earlyRedelivery <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-x", now = later(1))
+          earlyRedelivery <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-x", now = later(1), notBefore = later(61))
           _ <- env.moves.advance(
             userId = u1,
             moveId = moveIdOf(u1),
@@ -441,7 +499,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           arrived <-
             env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-1", liveAt = later(0), now = later(4), notBefore = later(5))
           found <- env.moves.find(u1)
-          redelivered <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-2", now = later(6))
+          redelivered <- env.moves.redelivered(userId = u1, moveId = moveIdOf(u1), digest = "digest-2", now = later(6), notBefore = later(66))
           afterRedelivery <- env.moves.find(u1)
           again <- env.moves.arrived(userId = u1, moveId = moveIdOf(u1), digest = "digest-3", liveAt = later(7), now = later(7), notBefore = later(7))
         yield assertTrue(
@@ -453,7 +511,12 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           found.flatMap(_.liveAt).contains(later(0)),
           afterRedelivery.flatMap(_.liveAt).contains(later(0)),
           redelivered,
-          afterRedelivery.map(m => (m.phase, m.digest, m.updatedAt)).contains((MovePhase.Arrived, Some("digest-2"), later(6))),
+          afterRedelivery.map(m => (m.phase, m.digest, m.updatedAt, m.notBefore)).contains((
+            MovePhase.Arrived,
+            Some("digest-2"),
+            later(6),
+            later(66),
+          )),
           !again,
         )
       },
@@ -989,10 +1052,10 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- placed(env, u1, kz1)
             _ <- placed(env, u2, kz2)
-            taken <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(1), retryBefore = t0)
+            taken <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = zeroId)
             found <- env.moves.find(u1)
             other <- env.moves.find(u2)
-            nobody <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(2), retryBefore = t0)
+            nobody <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = zeroId)
           yield assertTrue(
             taken.contains(u1),
             found.map(m => (m.fromCell, m.toCell, m.reason, m.phase, m.startedAt, m.notBefore, m.moveId, m.digest)).contains(
@@ -1006,9 +1069,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         test("at most cap moves with the reason drain leave the cell at a time, and a finished one makes room") {
           for
             _ <- ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
-            first <- ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0))
+            first <- ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = zeroId))
             _ <- giveUpStarted(env, first.flatten.head, drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(2))
-            afterOne <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(3), retryBefore = t0)
+            afterOne <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(3), retryBefore = t0, point = zeroId)
           yield assertTrue(first.flatten.size == 2, afterOne.isDefined)
         },
         test("moves of an administrator are not counted against the pacing, nor are moves out of another cell") {
@@ -1016,13 +1079,15 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- ZIO.foreachDiscard(1 to 4)(n => placed(env, user(n), kz1))
             _ <- env.moves.start(move(user(10), from = kz1, reason = MoveReason.Admin))
             _ <- env.moves.start(move(user(11), from = kz2, reason = MoveReason.Drain))
-            started <- ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz3, drainMoveId, cap = 2, now = later(1), retryBefore = t0))
+            started <-
+              ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz3, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = zeroId))
           yield assertTrue(started.flatten.size == 2)
         },
         test("instances that drain together keep to the cap") {
           for
             _ <- ZIO.foreachDiscard(1 to 12)(n => placed(env, user(n), kz1))
-            started <- ZIO.foreachPar(1 to 8)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 3, now = later(1), retryBefore = t0))
+            started <-
+              ZIO.foreachPar(1 to 8)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 3, now = later(1), retryBefore = t0, point = zeroId))
             unfinished <- env.moves.unfinishedFromCounts
           yield assertTrue(started.flatten.size == 3, started.flatten.distinct.size == 3, unfinished == Map(kz1 -> 3L))
         },
@@ -1046,9 +1111,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.moves.start(move(u2))
             _ <- giveUp(env, u2, MovePhase.Leaving, MoveError.ArriveFailed, later(100))
             // u2 failed at 100: not tried before 100 + retry; u1 is done and taken at once
-            early <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(101), retryBefore = later(101 - 600))
-            tooEarly <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(102), retryBefore = later(102 - 600))
-            retryTime <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(701), retryBefore = later(101))
+            early <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(101), retryBefore = later(101 - 600), point = zeroId)
+            tooEarly <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(102), retryBefore = later(102 - 600), point = zeroId)
+            retryTime <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(701), retryBefore = later(101), point = zeroId)
             retried <- env.moves.find(u2)
           yield assertTrue(
             early.contains(u1),
@@ -1057,11 +1122,37 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             retried.map(m => (m.phase, m.reason, m.attempts, m.error, m.toCell)).contains((MovePhase.Leaving, MoveReason.Drain, 0, None, kz3)),
           )
         },
+        test("a drain that is given a point takes the first user from there on, and wraps to the start of the cell's ids when there is none") {
+          for
+            _ <- placed(env, u1, kz1)
+            _ <- placed(env, u2, kz1)
+            _ <- placed(env, u3, kz1)
+            fromSecond <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = u2)
+            fromThird <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = u3)
+            wrapped <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(3), retryBefore = t0, point = u3)
+          yield assertTrue(fromSecond.contains(u2), fromThird.contains(u3), wrapped.contains(u1))
+        },
+        test(
+          "a drain whose point is past a long run of users that cannot be taken yet finds the user after them, which a walk from the start does not",
+        ) {
+          val blocked = env.bounds.batch * env.bounds.rounds + 5
+          // the ids are ordered: the first `blocked` users have a move that failed at the retry time, the last one has none
+          def id(n: Int) = UserId(UUID(0L, n.toLong))
+          for
+            _ <- ZIO.foreachDiscard(1 to blocked)(n =>
+              placed(env, id(n), kz1) *> env.moves.start(move(id(n))) *> giveUp(env, id(n), MovePhase.Leaving, MoveError.ArriveFailed, later(100)),
+            )
+            last = id(blocked + 1)
+            _ <- placed(env, last, kz1)
+            fromStart <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(101), retryBefore = later(101 - 600), point = zeroId)
+            fromLast <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(102), retryBefore = later(102 - 600), point = last)
+          yield assertTrue(fromStart.isEmpty, fromLast.contains(last))
+        },
         test("a user with an unfinished move of an administrator is left to it") {
           for
             _ <- placed(env, u1, kz1)
             _ <- env.moves.start(move(u1, to = kz3))
-            taken <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0)
+            taken <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = zeroId)
             found <- env.moves.find(u1)
           yield assertTrue(taken.isEmpty, found.map(m => (m.toCell, m.reason)).contains((kz3, MoveReason.Admin)))
         },
@@ -1270,6 +1361,44 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             listed <- env.rebalances.list(10)
           yield assertTrue(started.flatten.size == 3, started.flatten.distinct.size == 3, listed.map(_.rebalance.started) == Vector(3))
         },
+        test(
+          "a rebalance that has started fewer than it was asked for ends as done once the cell has nobody left to take and no move is unfinished",
+        ) {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- placed(env, user(1), kz1)
+            _ <- placed(env, user(2), kz1)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(2), retryBefore = t0, point = user(1))
+            // both are taken, and their moves are unfinished
+            whileMoving <- env.rebalances.finishIfExhausted(r.id, later(3), t0)
+            // both fail in this rebalance, which then offers neither again
+            _ <- giveUpStarted(env, user(1), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
+            ended <- env.rebalances.finishIfExhausted(r.id, later(5), later(3))
+            listed <- env.rebalances.list(10)
+          yield assertTrue(!whileMoving, ended, listed.map(_.rebalance.state) == Vector(RebalanceState.Done))
+        },
+        test(
+          "a rebalance is not ended as exhausted while the cell has a user it may take, one that failed in it is not one, and a stopped one stays stopped",
+        ) {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- placed(env, user(1), kz1)
+            _ <- placed(env, user(2), kz1)
+            _ <- env.rebalances.create(r)
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            _ <- giveUpStarted(env, user(1), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(2))
+            // user 2 has no move: there is a candidate
+            withCandidate <- env.rebalances.finishIfExhausted(r.id, later(3), later(2))
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(4), retryBefore = later(2), point = user(1))
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(5))
+            // both failed in this rebalance: it offers neither again
+            ended <- env.rebalances.finishIfExhausted(r.id, later(6), later(5))
+            again <- env.rebalances.finishIfExhausted(r.id, later(7), later(5))
+          yield assertTrue(!withCandidate, ended, !again)
+        },
         test("a rebalance that is stopped, done, or unknown starts nothing") {
           val r = rebalance(1)
           for
@@ -1371,4 +1500,14 @@ object UserMoveRepositorySpec:
     /** Records a retirement of the cell under way, with an heir that is not registered. */
     def retiring(cell: CellId): Task[Unit]
 
-  case class Env(moves: UserMoveRepository, users: UserRepository, rebalances: CellRebalanceRepository, fixtures: Fixtures)
+    /** Records the cell as deleted, with no heir: its id is taken and nothing answers for it (what [[UserMoveRepositorySpec.Fixtures.removeCells]] also takes away). */
+    def deleted(cell: CellId): Task[Unit]
+
+  /** `bounds` are those `moves` was built with: a spec reads them to put more users in the way than one search looks at, and a small pair keeps that cheap. */
+  case class Env(
+      moves: UserMoveRepository,
+      users: UserRepository,
+      rebalances: CellRebalanceRepository,
+      fixtures: Fixtures,
+      bounds: UserMoveRepository.CandidateBounds,
+  )

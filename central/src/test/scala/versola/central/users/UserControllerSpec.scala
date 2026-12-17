@@ -4,7 +4,7 @@ import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.TestClients
 import versola.central.audit.AuditReportService
-import versola.central.audit.{AuditHook, TestAuditHook}
+import versola.central.audit.{AuditHook, RecordedAudit, TestAuditHook}
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeService
@@ -15,6 +15,7 @@ import versola.central.configuration.roles.RoleService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.{CellId, CellRecord, CellRegistry}
 import versola.central.{Caller, CentralConfig, TestAdminAuth, TestCentralConfig}
+import versola.util.audit.AuditEvents
 import versola.util.http.Observability
 import versola.util.{Email, EnvName, JWT, Phone}
 import zio.*
@@ -100,10 +101,14 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       authorization: Task[Header] = ZIO.succeed(TestAdminAuth.basicAuthHeader),
       cells: List[CellRecord] = Nil,
       edgeRegistered: Boolean = false,
+      // the error code the request set, as the audit of an administrator's change records it as the reason of a change that did not happen; only
+      // for a route that is audited
+      expectedReason: Option[String] = None,
   ) =
     test(description) {
       for
         client <- ZIO.service[Client]
+        audit <- RecordedAudit.make
         service = stub[UserService]
         resourceService = stub[ResourceService]
         clients = stub[OAuthClientService]
@@ -119,7 +124,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[RoleService](stub[RoleService]) ++
                 ZEnvironment[EnvName](env) ++
                 ZEnvironment[AuditReportService](stub[AuditReportService]) ++ ZEnvironment[OAuthClientService](clients) ++
-                ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,
+                ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent ++ ZEnvironment[AuditEvents](audit),
             ),
           ),
         )
@@ -135,7 +140,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
             .addHeader(authorizationHeader),
         )
         verifyResult <- verify(response, service)
-      yield assertTrue(response.status == expectedStatus) && verifyResult
+        reasons <- audit.drafts.map(_.map(_.reason))
+      yield assertTrue(response.status == expectedStatus) && verifyResult &&
+        expectedReason.fold(assertTrue(true))(code => assertTrue(reasons == Vector(Some(code))))
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
   /** A route that reaches the user's cell answers `409` with the writes' own text when the service says the user is moving, and
@@ -258,15 +265,21 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
     ),
     test("the cell of a claim: the caller's, with the refusals named by their codes") {
       val registered = Vector(CellId("kz-1"), CellId("kz-2"))
+      val retired = Set(CellId("kz-7"))
       val key = kz1Key.publicKey
       assertTrue(
-        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), None, registered) == Right(Some(CellId("kz-1"))),
-        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), Some(CellId("kz-1")), registered) == Right(Some(CellId("kz-1"))),
-        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), Some(CellId("kz-2")), registered) == Left("cell_mismatch"),
-        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-9")), registered) == Right(Some(CellId("kz-9"))),
-        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-2")), registered) == Left("cell_registered"),
-        UserController.claimCell(Caller.ConfiguredAuth(key), None, registered) == Right(None),
-        UserController.claimCell(Caller.ConfiguredAuth(key), None, Vector.empty) == Right(None),
+        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), None, registered, Set.empty) == Right(Some(CellId("kz-1"))),
+        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), Some(CellId("kz-1")), registered, Set.empty) == Right(Some(CellId("kz-1"))),
+        UserController.claimCell(Caller.Cell(CellId("kz-1"), key), Some(CellId("kz-2")), registered, Set.empty) == Left("cell_mismatch"),
+        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-9")), registered, Set.empty) == Right(Some(CellId("kz-9"))),
+        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-2")), registered, Set.empty) == Left("cell_registered"),
+        UserController.claimCell(Caller.ConfiguredAuth(key), None, registered, Set.empty) == Right(None),
+        UserController.claimCell(Caller.ConfiguredAuth(key), None, Vector.empty, Set.empty) == Right(None),
+        // a deleted cell takes no claim, named by the configured auth (which runs before its cell is registered) or by a cell that still holds a key
+        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-7")), registered, retired) == Left("cell_retired"),
+        UserController.claimCell(Caller.Cell(CellId("kz-7"), key), None, registered, retired) == Left("cell_retired"),
+        UserController.claimCell(Caller.Cell(CellId("kz-7"), key), Some(CellId("kz-7")), registered, retired) == Left("cell_retired"),
+        UserController.claimCell(Caller.ConfiguredAuth(key), Some(CellId("kz-9")), registered, retired) == Right(Some(CellId("kz-9"))),
       )
     },
     // versolauth/versola#1046
@@ -563,6 +576,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       ).addHeader(Header.ContentType(MediaType.application.json)),
       expectedStatus = Status.Conflict,
       setup = service => service.create.failsWith(UserConflict),
+      expectedReason = Some("user_conflict"),
       verify = (response, _) =>
         for body <- response.body.asString
         yield assertTrue(body.isEmpty),
@@ -1027,6 +1041,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       ).addHeader(Header.ContentType(MediaType.application.json)),
       expectedStatus = Status.NotFound,
       setup = service => service.patch.failsWith(UserNotFound),
+      expectedReason = Some("user_not_found"),
       verify = (_, service) =>
         ZIO.succeed(assertTrue(service.patch.calls.nonEmpty)),
     ),
@@ -1039,6 +1054,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       ).addHeader(Header.ContentType(MediaType.application.json)),
       expectedStatus = Status.Conflict,
       setup = service => service.patch.failsWith(UserConflict),
+      expectedReason = Some("user_conflict"),
       verify = (_, service) =>
         ZIO.succeed(assertTrue(service.patch.calls.nonEmpty)),
     ),

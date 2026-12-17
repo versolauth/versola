@@ -278,6 +278,23 @@ object AuthClientSpec extends ZIOSpecDefault:
         exits <- ZIO.foreach(fibers)(_.join)
       yield assertTrue(exits.forall(_ == Exit.fail(AuthClient.CellTimedOut(2.seconds))))
     },
+    test("a call that is not a step of a move is given the time of a call too: a write, a read and the nudge to read the configuration") {
+      for
+        client <- hangingClient
+        calls = List(
+          client.upsertUser(userId, moveId, None, None, None),
+          client.deleteUser(userId),
+          client.getUser(userId).unit,
+          client.setPassword(userId, "password"),
+          client.syncConfiguration(),
+        )
+        fibers <- ZIO.foreach(calls)(_.exit.fork)
+        _ <- TestClock.adjust(1.second)
+        early <- ZIO.foreach(fibers)(_.poll)
+        _ <- TestClock.adjust(1.second)
+        exits <- ZIO.foreach(fibers)(_.join)
+      yield assertTrue(early.forall(_.isEmpty), exits.forall(_ == Exit.fail(AuthClient.CellTimedOut(2.seconds))))
+    },
     test("a call that carries the rows is given the long time: it is still waited for after the time of a call, and times out after its own") {
       for
         client <- hangingClient

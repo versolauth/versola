@@ -128,9 +128,9 @@ object UserServiceSpec extends UnitSpecBase:
         _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
         _ <- env.authClient.getUser.succeedsWith(Some(held(email = Some(email))))
         _ <- env.userRepository.pendingEvents.succeedsWith(Vector.empty)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         before <- env.service.findById(userId)
-        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cellRecord(cell))))
         after <- env.service.findById(userId)
       yield assertTrue(before.exists(_.cell.isEmpty), after.flatMap(_.cell).contains(cell))
     },
@@ -139,7 +139,7 @@ object UserServiceSpec extends UnitSpecBase:
       for
         _ <- env.userRepository.pendingEvents.succeedsWith(Vector.empty)
         _ <- env.authClient.getUser.succeedsWith(Some(held(email = Some(email))))
-        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cellRecord(cell))))
         _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
         unplaced <- env.service.findById(userId)
         _ <- env.userRepository.find.succeedsWith(Some(UserDirectoryRecord(userId, Some(CellId("kz-2")))))
@@ -158,7 +158,7 @@ object UserServiceSpec extends UnitSpecBase:
       val newId = UUID.fromString("00000000-0000-0000-0000-000000000002")
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(newId)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         _ <- env.userRepository.create.succeedsWith(())
         result <- env.service.create(CreateUserRequest(Some(email), None, None))
       yield assertTrue(
@@ -184,14 +184,14 @@ object UserServiceSpec extends UnitSpecBase:
         )
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(newId)
-        _ <- env.topology.getCells.succeedsWith(
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(
           Vector(
             cellOf("kz-1", CellState.Closed, 100),
             cellOf("kz-2", CellState.Open, 100),
             cellOf("kz-3", CellState.Draining, 100),
             cellOf("kz-4", CellState.Open, 0),
           ),
-        )
+        ))
         _ <- env.userRepository.create.succeedsWith(())
         _ <- ZIO.foreachDiscard(1 to 20)(_ => env.service.create(CreateUserRequest(Some(email), None, None)))
       yield assertTrue(env.userRepository.create.calls.map(_._1.cellId).distinct == List(Some(CellId("kz-2"))))
@@ -221,7 +221,7 @@ object UserServiceSpec extends UnitSpecBase:
       val minted = UUID.fromString("00000000-0000-0000-0000-000000000009")
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(minted)
-        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cellRecord(cell))))
         _ <- env.userRepository.claim.returnsZIO((_, candidate) => ZIO.succeed(candidate))
         result <-
           env.service.indexRegistered(RegisteredUserRequest(email = None, phone = Some(Phone("+15551234567")), login = None, cell = Some(cell)))
@@ -239,7 +239,7 @@ object UserServiceSpec extends UnitSpecBase:
       val owner = UserDirectoryRecord(userId, Some(CellId("kz-2")))
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000009"))
-        _ <- env.topology.getCells.succeedsWith(Vector(cellRecord(cell)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cellRecord(cell))))
         _ <- env.userRepository.claim.succeedsWith(owner)
         result <- env.service.indexRegistered(RegisteredUserRequest(email = Some(email), phone = None, login = None, cell = Some(cell)))
       yield assertTrue(result == RegistrationClaimResponse(userId = userId, cell = Some(CellId("kz-2")), created = false))
@@ -257,7 +257,7 @@ object UserServiceSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000009"))
-          _ <- env.topology.getCells.succeedsWith(cells)
+          _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
           _ <- env.userRepository.findByIdentifier.succeedsWith(None)
           result <- env.service.indexRegistered(registration(Some(CellId(caller)))).either
         yield (result, env.userRepository.claim.calls.isEmpty)
@@ -270,7 +270,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("indexRegistered says that no cell takes users when none does, and claims nothing") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 0)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 0))))
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
         result <- env.service.indexRegistered(registration(Some(CellId("kz-1")))).either
       yield assertTrue(result == Left(NoCellTakesUsers), env.userRepository.claim.calls.isEmpty)
@@ -279,7 +279,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000009"))
-        _ <- env.topology.getCells.succeedsWith(Vector(weighted("kz-1", 1), weighted("kz-2", 100, CellState.Closed)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(weighted("kz-1", 1), weighted("kz-2", 100, CellState.Closed))))
         _ <- env.userRepository.claim.returnsZIO((_, candidate) => ZIO.succeed(candidate))
         result <- env.service.indexRegistered(registration(Some(CellId("kz-1"))))
       yield assertTrue(result.cell == Some(CellId("kz-1")), env.userRepository.claim.calls.size == 1)
@@ -289,7 +289,8 @@ object UserServiceSpec extends UnitSpecBase:
       val owner = UserDirectoryRecord(userId, Some(CellId("kz-2")))
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000009"))
-        _ <- env.topology.getCells.succeedsWith(Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 100)))
+        _ <-
+          env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 100))))
         _ <- env.userRepository.findByIdentifier.succeedsWith(Some(owner))
         _ <- env.userRepository.claim.succeedsWith(owner)
         result <- env.service.indexRegistered(registration(Some(CellId("kz-1"))))
@@ -299,7 +300,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000009"))
-        _ <- env.topology.getCells.succeedsWith(Vector(weighted("kz-1", 100, CellState.Closed)))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(weighted("kz-1", 100, CellState.Closed))))
         _ <- env.userRepository.claim.returnsZIO((_, candidate) => ZIO.succeed(candidate))
         named <- env.service.indexRegistered(registration(Some(CellId("kz-9"))))
         none <- env.service.indexRegistered(registration(None))
@@ -624,7 +625,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("revokeRefreshTokens delegates to authClient") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.revokeRefreshTokens.succeedsWith(())
         _ <- env.service.revokeRefreshTokens(userId, ClientId("app"))
       yield assertTrue(env.authClient.revokeRefreshTokens.calls == List((userId, ClientId("app"))))
@@ -634,7 +635,7 @@ object UserServiceSpec extends UnitSpecBase:
       val newId = UUID.fromString("00000000-0000-0000-0000-000000000003")
       for
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(newId)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         _ <- env.userRepository.create.failsWith(UserConflict)
         result <- env.service.create(CreateUserRequest(Some(email), None, None)).either
       yield assertTrue(result == Left(UserConflict))
@@ -669,7 +670,7 @@ object UserServiceSpec extends UnitSpecBase:
       yield assertTrue(
         result == Some(cell),
         env.userRepository.findByIdentifier.calls.map(i => (i.kind, i.mac.toList)) == List((IdentifierKind.Login, key.login(login).mac.toList)),
-        env.topology.getCells.calls.isEmpty,
+        env.topology.getTopology.calls.isEmpty,
       )
     },
     test("homeCell answers nothing for a login held by a user with no cell, and does not pick a decoy") {
@@ -677,7 +678,7 @@ object UserServiceSpec extends UnitSpecBase:
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         result <- env.service.homeCell(HomeCellRequest(login = Some(Login("jdoe")), userId = None, email = None, phone = None))
-      yield assertTrue(result.isEmpty, env.topology.getCells.calls.isEmpty)
+      yield assertTrue(result.isEmpty, env.topology.getTopology.calls.isEmpty)
     },
     test("homeCell answers a registered cell for a login nobody holds, the same one every time, picked by the MAC of the login") {
       val env = Env()
@@ -685,7 +686,7 @@ object UserServiceSpec extends UnitSpecBase:
       val request = HomeCellRequest(login = Some(login), userId = None, email = None, phone = None)
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
-        _ <- env.topology.getCells.succeedsWith(registeredCells.map(cellRecord))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(registeredCells.map(cellRecord)))
         first <- env.service.homeCell(request)
         second <- env.service.homeCell(request)
       yield assertTrue(
@@ -698,7 +699,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         result <- env.service.homeCell(HomeCellRequest(login = Some(Login("nobody")), userId = None, email = None, phone = None))
       yield assertTrue(result.isEmpty)
     },
@@ -707,14 +708,14 @@ object UserServiceSpec extends UnitSpecBase:
       for
         _ <- env.userRepository.find.succeedsWith(Some(UserDirectoryRecord(userId, Some(cell))))
         result <- env.service.homeCell(HomeCellRequest(login = None, userId = Some(userId), email = None, phone = None))
-      yield assertTrue(result == Some(cell), env.userRepository.find.calls == List(userId), env.topology.getCells.calls.isEmpty)
+      yield assertTrue(result == Some(cell), env.userRepository.find.calls == List(userId), env.topology.getTopology.calls.isEmpty)
     },
     test("homeCell answers nothing for an unknown user id, not a decoy") {
       val env = Env()
       for
         _ <- env.userRepository.find.succeedsWith(None)
         result <- env.service.homeCell(HomeCellRequest(login = None, userId = Some(userId), email = None, phone = None))
-      yield assertTrue(result.isEmpty, env.topology.getCells.calls.isEmpty)
+      yield assertTrue(result.isEmpty, env.topology.getTopology.calls.isEmpty)
     },
     test("homeCell answers nothing for a request with both a login and a user id, and for one with neither") {
       val env = Env()
@@ -726,7 +727,7 @@ object UserServiceSpec extends UnitSpecBase:
         neither.isEmpty,
         env.userRepository.findByIdentifier.calls.isEmpty,
         env.userRepository.find.calls.isEmpty,
-        env.topology.getCells.calls.isEmpty,
+        env.topology.getTopology.calls.isEmpty,
       )
     },
     // versolauth/versola#1052
@@ -738,7 +739,7 @@ object UserServiceSpec extends UnitSpecBase:
       yield assertTrue(
         result == Some(cell),
         env.userRepository.findByIdentifier.calls.map(i => (i.kind, i.mac.toList)) == List((IdentifierKind.Email, key.email(email).mac.toList)),
-        env.topology.getCells.calls.isEmpty,
+        env.topology.getTopology.calls.isEmpty,
       )
     },
     test("homeCell for a phone answers the cell of the user that holds it, by its MAC") {
@@ -750,7 +751,7 @@ object UserServiceSpec extends UnitSpecBase:
       yield assertTrue(
         result == Some(cell),
         env.userRepository.findByIdentifier.calls.map(i => (i.kind, i.mac.toList)) == List((IdentifierKind.Phone, key.phone(phone).mac.toList)),
-        env.topology.getCells.calls.isEmpty,
+        env.topology.getTopology.calls.isEmpty,
       )
     },
     test("homeCell for an address held by a user with no cell answers nothing, and does not place it") {
@@ -758,7 +759,7 @@ object UserServiceSpec extends UnitSpecBase:
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(Some(UserDirectoryRecord(userId, None)))
         result <- env.service.homeCell(HomeCellRequest(login = None, userId = None, email = Some(email), phone = None))
-      yield assertTrue(result.isEmpty, env.topology.getCells.calls.isEmpty)
+      yield assertTrue(result.isEmpty, env.topology.getTopology.calls.isEmpty)
     },
     test("homeCell for an address nobody holds answers the cell observableCell picks among every registered cell, the same every time") {
       val env = Env()
@@ -766,7 +767,7 @@ object UserServiceSpec extends UnitSpecBase:
       val cells = Vector(weighted("kz-1", 100), weighted("kz-2", 300), weighted("kz-3", 600), weighted("kz-4", 500, CellState.Closed))
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         byEmail <- env.service.homeCell(HomeCellRequest(login = None, userId = None, email = Some(email), phone = None))
         again <- env.service.homeCell(HomeCellRequest(login = None, userId = None, email = Some(email), phone = None))
         byPhone <- env.service.homeCell(HomeCellRequest(login = None, userId = None, email = None, phone = Some(phone)))
@@ -784,9 +785,9 @@ object UserServiceSpec extends UnitSpecBase:
       val cells = Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 100, CellState.Draining), weighted("kz-3", 0))
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         none <- env.service.homeCell(request)
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         nonTaking <- env.service.homeCell(request)
       yield assertTrue(none.isEmpty, nonTaking == UserService.observableCell(cells, key.email(email).mac), nonTaking.isDefined)
     },
@@ -821,7 +822,7 @@ object UserServiceSpec extends UnitSpecBase:
       val cells = Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 0), weighted("kz-3", 100, CellState.Draining))
       for
         _ <- env.userRepository.findByIdentifier.succeedsWith(None)
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         result <- env.service.homeCell(HomeCellRequest(login = Some(login), userId = None, email = None, phone = None))
       yield assertTrue(result == UserService.decoyCell(cells.map(_.id), key.login(login).mac), result.isDefined)
     },
@@ -841,7 +842,7 @@ object UserServiceSpec extends UnitSpecBase:
         answers.forall(_.isEmpty),
         env.userRepository.findByIdentifier.calls.isEmpty,
         env.userRepository.find.calls.isEmpty,
-        env.topology.getCells.calls.isEmpty,
+        env.topology.getTopology.calls.isEmpty,
       )
     },
     test("placementCell answers nothing for no cell, and never a cell that is closed, draining or weightless") {
@@ -997,7 +998,7 @@ object UserServiceSpec extends UnitSpecBase:
       val version = UUID.fromString("00000000-0000-0000-0000-000000000007")
       val request = PatchUserRequest(userId, Some(Patch.Modified(email)), Some(Patch.Deleted), None)
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(version)
         _ <- env.userRepository.replaceIdentifiers.succeedsWith(())
         _ <- env.service.patch(request)
@@ -1018,7 +1019,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("patch fails with UserConflict when the identifier belongs to another user") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000007"))
         _ <- env.userRepository.replaceIdentifiers.failsWith(UserConflict)
         result <- env.service.patch(PatchUserRequest(userId, Some(Patch.Modified(email)), None, None)).either
@@ -1028,7 +1029,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val patch = Json.Obj("test" -> Json.Bool(true))
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.patchUserClaims.succeedsWith(())
         _ <- env.service.patchClaims(userId, patch)
       yield assertTrue(env.authClient.patchUserClaims.calls == List((userId, patch)))
@@ -1036,7 +1037,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("delete purges the user in auth before removing the index row") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         order <- Ref.make(List.empty[String])
         _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
         _ <- env.authClient.deleteUser.returnsZIO(_ => order.update(_ :+ "auth"))
@@ -1052,7 +1053,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("delete fails with UserNotFound for an id that is not indexed and touches nothing") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.userRepository.find.succeedsWith(None)
         exit <- env.service.delete(userId).exit
       yield assertTrue(
@@ -1065,7 +1066,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val failure = RuntimeException("auth unavailable")
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
         _ <- env.authClient.deleteUser.failsWith(failure)
         exit <- env.service.delete(userId).exit
@@ -1078,7 +1079,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val request = UpdateUserRolesRequest(userId, tenantId, Set(RoleId("admin")), Set(RoleId("viewer")))
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.userRepository.enqueueRoleUpdate.succeedsWith(())
         _ <- env.service.updateRoles(request)
       yield assertTrue(
@@ -1117,7 +1118,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val request = RenamePasskeyRequest(userId, "cred-1", Some("New name"))
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.renamePasskey.succeedsWith(())
         _ <- env.service.renamePasskey(request)
       yield assertTrue(env.authClient.renamePasskey.calls == List((userId, "cred-1", Some("New name"))))
@@ -1125,7 +1126,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("deletePasskey delegates to authClient") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.deletePasskey.succeedsWith(())
         _ <- env.service.deletePasskey(userId, "cred-1")
       yield assertTrue(env.authClient.deletePasskey.calls == List((userId, "cred-1")))
@@ -1134,7 +1135,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val request = ResetPasswordRequest(userId, 43200L, Some(DeliveryChannel.show))
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.resetPassword.succeedsWith(Some("Temp1234!"))
         result <- env.service.resetPassword(request)
       yield assertTrue(
@@ -1146,7 +1147,7 @@ object UserServiceSpec extends UnitSpecBase:
       val env = Env()
       val request = ResetPasswordRequest(userId, 43200L, Some(DeliveryChannel.email))
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.resetPassword.succeedsWith(None)
         result <- env.service.resetPassword(request)
       yield assertTrue(result.isEmpty)
@@ -1154,7 +1155,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("setPassword delegates to authClient") {
       val env = Env()
       for
-        _ <- env.moves.unfinished.succeedsWith(false)
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.setPassword.succeedsWith(())
         _ <- env.service.setPassword(userId, "Secret123!")
       yield assertTrue(env.authClient.setPassword.calls == List((userId, "Secret123!")))
@@ -1163,7 +1164,7 @@ object UserServiceSpec extends UnitSpecBase:
       test("a change the cell refuses because the move began after central looked is UserMoving too, not a failure") {
         val env = Env()
         for
-          _ <- env.moves.unfinished.succeedsWith(false)
+          _ <- env.moves.holdsWrites.succeedsWith(false)
           _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
           _ <- env.authClient.setPassword.failsWith(AuthClient.UserLeavingCell)
           _ <- env.authClient.patchUserClaims.failsWith(AuthClient.UserLeavingCell)
@@ -1181,7 +1182,7 @@ object UserServiceSpec extends UnitSpecBase:
       test("every change of the user is refused with UserMoving and reaches neither auth nor the directory nor the outbox") {
         val env = Env()
         for
-          _ <- env.moves.unfinished.succeedsWith(true)
+          _ <- env.moves.holdsWrites.succeedsWith(true)
           _ <- env.userRepository.find.succeedsWith(Some(indexRecord))
           patch <- env.service.patch(PatchUserRequest(userId, Some(Patch.Modified(email)), None, None)).either
           claims <- env.service.patchClaims(userId, Json.Obj()).either
@@ -1212,7 +1213,7 @@ object UserServiceSpec extends UnitSpecBase:
         for
           _ <- env.userRepository.find.succeedsWith(None)
           result <- env.service.delete(userId).either
-        yield assertTrue(result == Left(UserNotFound), env.moves.unfinished.calls.isEmpty)
+        yield assertTrue(result == Left(UserNotFound), env.moves.holdsWrites.calls.isEmpty)
       },
       suite("a read, or a call to the cell, of a user that is leaving it")(
         test("is UserMoving once the cell has said so twice, with the directory read again in between; every such call") {
@@ -1273,12 +1274,12 @@ object UserServiceSpec extends UnitSpecBase:
       test("reads are not blocked: the user is found and its roles, sessions and passkeys are read") {
         val env = Env()
         for
-          _ <- env.moves.unfinished.succeedsWith(true)
+          _ <- env.moves.holdsWrites.succeedsWith(true)
           _ <- env.authClient.getUserRoles.succeedsWith(List(RoleId("admin")))
           _ <- env.authClient.listPasskeys.succeedsWith(Nil)
           roles <- env.service.getRoles(userId, tenantId)
           passkeys <- env.service.listPasskeys(userId)
-        yield assertTrue(roles == List(RoleId("admin")), passkeys.isEmpty, env.moves.unfinished.calls.isEmpty)
+        yield assertTrue(roles == List(RoleId("admin")), passkeys.isEmpty, env.moves.holdsWrites.calls.isEmpty)
       },
     ),
   )

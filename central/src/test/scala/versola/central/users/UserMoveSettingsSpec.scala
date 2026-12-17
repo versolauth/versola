@@ -33,6 +33,17 @@ object UserMoveSettingsSpec extends ZIOSpecDefault:
       test("a batch smaller than parallel is refused: the instance could never drive the moves a cell is allowed") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(parallel = 12, batchSize = 8)).exists(_.contains("user-moves.batch-size")))
       },
+      test("a lease that is not longer than two transfers and a call is refused, and one that is longer is accepted; the default is") {
+        val settings = UserMoveSettings().copy(callTimeout = Duration.fromSeconds(10), transferTimeout = Duration.fromSeconds(60))
+        val exactly = settings.copy(lease = Duration.fromSeconds(130))
+        val longer = settings.copy(lease = Duration.fromSeconds(131))
+        assertTrue(
+          UserMoveSettings().lease.compareTo(Duration.fromSeconds(130)) > 0,
+          UserMoveSettings.problem(exactly).exists(_.contains("user-moves.lease")),
+          UserMoveSettings.problem(settings.copy(lease = Duration.fromSeconds(60))).exists(_.contains("user-moves.lease")),
+          UserMoveSettings.problem(longer).isEmpty,
+        )
+      },
       test("a poll interval that is not positive is refused") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(pollInterval = Duration.Zero)).exists(_.contains("user-moves.poll-interval")))
       },

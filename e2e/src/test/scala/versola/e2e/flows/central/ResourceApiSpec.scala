@@ -64,6 +64,27 @@ object ResourceApiSpec extends CentralApiSpec:
         assertTrue(!body.has("secret"))
           .label("a resource behind the edge authenticates its callers by token, not by a shared secret")
     },
+    test("a resource whose address or id another resource of the tenant already has is refused with 409, and the first is left as it was") {
+      for
+        central <- api
+        ids <- resourceId
+        (id, uri) = ids
+        otherId <- CentralApi.id("e2e-resource")
+        first <- central.post(path, Fixtures.resource(id, uri))
+        sameAddress <- central.post(path, Fixtures.resource(otherId, uri))
+        sameId <- central.post(path, Fixtures.resource(id, s"https://$otherId.test"))
+        otherCreated <- central.post(path, Fixtures.resource(otherId, s"https://$otherId.test"))
+        moved <- central.put(path, Fixtures.resourceUpdate(otherId, resource = Some(uri)))
+        record <- read(central, id)
+        _ <- cleanup(central, id)
+        _ <- cleanup(central, otherId)
+      yield assertTrue(first.status == Status.Created) &&
+        assertTrue(sameAddress.status == Status.Conflict).label("the same address in the tenant is a conflict, not a 500") &&
+        assertTrue(sameId.status == Status.Conflict).label("the same id is a conflict, not a 500") &&
+        assertTrue(otherCreated.status == Status.Created) &&
+        assertTrue(moved.status == Status.Conflict).label("changing a resource to an address the tenant already uses is a conflict") &&
+        assertTrue(record.flatMap(_.str("resource")).contains(uri))
+    },
     test("an internal resource is created with a secret to authenticate the edge") {
       for
         central <- api

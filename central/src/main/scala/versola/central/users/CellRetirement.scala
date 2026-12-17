@@ -137,8 +137,21 @@ trait CellRetirementRepository:
     * applied: the retirement is not there any more (cancelled) or the walk is not where the caller left it. */
   def advanced(id: UUID, previous: Option[String], cursor: Option[String], copiedMore: Long, now: Instant, notBefore: Instant): Task[Boolean]
 
-  /** A step failed: `attempts` is the new count, `failure` the closed code, `state` the state it is in now. `false` when it is not there any more. */
-  def failed(id: UUID, attempts: Int, failure: String, state: RetirementState, now: Instant, notBefore: Instant): Task[Boolean]
+  /** A step failed: `attempts` is the new count, `failure` the closed code, `state` the state it is in now. Applied only when the walk still stands at
+    * `cursor`, the one the failed pass read: a pass that is not the one working on the retirement any more (another instance has gone on from there)
+    * must not park it. `false` when it is not applied: the retirement is not there any more or the walk is elsewhere. */
+  def failed(
+      id: UUID,
+      attempts: Int,
+      failure: String,
+      state: RetirementState,
+      now: Instant,
+      notBefore: Instant,
+      cursor: Option[String],
+  ): Task[Boolean]
+
+  /** The pass that held the retirement ends and leaves work: it is due at `now`. Applied only when the walk still stands at `cursor`. `false` otherwise. */
+  def release(id: UUID, cursor: Option[String], now: Instant): Task[Boolean]
 
   /** What the cell said of the size of its tombstones, once, so that progress can be shown. */
   def totalKnown(id: UUID, total: Long, now: Instant): Task[Unit]

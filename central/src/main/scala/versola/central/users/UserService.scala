@@ -238,9 +238,9 @@ object UserService:
 
     private def placedOpt(record: Option[UserDirectoryRecord]): Task[Option[UserDirectoryRecord]] = ZIO.foreach(record)(placed)
 
-    /** Fails with [[UserMoving]] when the user has a move that is not finished. */
+    /** Fails with [[UserMoving]] when the user has a move that holds its writes ([[MovePhase.holdsWrites]]). */
     private def idle(id: UserId): IO[UserMoving | Throwable, Unit] =
-      moves.unfinished(id).flatMap(moving => ZIO.fail(UserMoving).when(moving)).unit
+      moves.holdsWrites(id).flatMap(moving => ZIO.fail(UserMoving).when(moving)).unit
 
     /** A change made in the user's cell: refused as [[UserMoving]] also when the move began after [[idle]] looked, which the
       * cell itself says. */

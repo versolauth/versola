@@ -4,10 +4,12 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.PgCodec
 import com.augustnagro.magnum.pg.json.JsonBDbCodec
+import versola.PostgresErrors
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.partners.PartnerId
 import versola.central.configuration.resources.{
   AudienceRateLimit,
+  ResourceConflict,
   ResourceEndpointId,
   ResourceEndpointRecord,
   ResourceId,
@@ -19,7 +21,7 @@ import versola.central.configuration.{PatchAudience, ResourceUri}
 import versola.util.Secret
 import versola.util.postgres.BasicCodecs
 import zio.json.JsonCodec
-import zio.{Task, ZLayer}
+import zio.{IO, Task, ZLayer}
 
 class PostgresResourceRepository(xa: TransactorZIO) extends ResourceRepository, BasicCodecs:
   given DbCodec[ResourceId] = DbCodec.StringCodec.biMap(ResourceId(_), identity[String])
@@ -64,13 +66,19 @@ class PostgresResourceRepository(xa: TransactorZIO) extends ResourceRepository, 
       endpoints: Vector[ResourceEndpointRecord],
       secret: Option[Array[Byte]],
       partnerId: Option[PartnerId],
-  ): Task[Unit] =
-    xa.connectMeasured("create-resource"):
+      audienceRateLimits: List[AudienceRateLimit],
+  ): IO[ResourceConflict | Throwable, Unit] =
+    xa.transactMeasured("create-resource"):
       sql"""
         INSERT INTO resources (resource_id, tenant_id, resource, audience, endpoints, secret, partner_id)
         VALUES ($resourceId, $tenantId, $resource, $audience, $endpoints, ${secret.map(Secret(_))}, $partnerId)
       """.update.run()
+      if audienceRateLimits.nonEmpty then
+        sql"""
+          UPDATE resources SET audience_rate_limits = $audienceRateLimits::jsonb WHERE resource_id = $resourceId
+        """.update.run()
     .unit
+      .mapError(asConflict(resourceId))
 
   override def updateResource(
       resourceId: ResourceId,
@@ -78,7 +86,7 @@ class PostgresResourceRepository(xa: TransactorZIO) extends ResourceRepository, 
       audiencePatch: PatchAudience,
       addEndpoints: Vector[ResourceEndpointRecord],
       deleteEndpoints: Set[ResourceEndpointId],
-  ): Task[Unit] =
+  ): IO[ResourceConflict | Throwable, Unit] =
     xa.transactMeasured("update-resource"):
       // Lock the row (READ_COMMITTED + FOR UPDATE) to prevent lost updates from concurrent writers.
       sql"""
@@ -102,6 +110,11 @@ class PostgresResourceRepository(xa: TransactorZIO) extends ResourceRepository, 
             WHERE resource_id = $resourceId
           """.update.run()
     .unit
+      .mapError(asConflict(resourceId))
+
+  /** The unique indexes of `resources` are the primary key and `(tenant_id, resource)`: a violation of either is a taken name. */
+  private def asConflict(resourceId: ResourceId)(error: Throwable): ResourceConflict | Throwable =
+    if PostgresErrors.isUniqueViolation(error) then ResourceConflict(resourceId) else error
 
   override def updateAudienceRateLimits(resourceId: ResourceId, limits: List[AudienceRateLimit]): Task[Unit] =
     xa.connectMeasured("update-resource-audience-rate-limits"):

@@ -65,7 +65,7 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
     test("the time a call to a cell is given is a key of the moves: short for a call, long for the rows, and both can be set") {
       for
         defaults <- load("")
-        set <- load("""user-moves { call-timeout = "3 seconds", transfer-timeout = "2 minutes" }""")
+        set <- load("""user-moves { call-timeout = "3 seconds", transfer-timeout = "2 minutes", lease = "5 minutes" }""")
       yield assertTrue(
         defaults.userMoves.callTimeout == 10.seconds,
         defaults.userMoves.transferTimeout == 60.seconds,

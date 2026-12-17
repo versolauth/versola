@@ -48,6 +48,7 @@ object HandoffKeyProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       registry = new CellRegistry:
         override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells.map(cell => TestCentralConfig.cellRecord(cell.toString)))
         override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = keys.get.map(_.groupBy(_.cellId))
+        override def topology: UIO[Topology] = ZIO.dieMessage("the topology is not read by the processor")
         override def snapshot: UIO[CellRegistry.Snapshot] =
           if unreadable then ZIO.die(RuntimeException("registry broken")) else super.snapshot
         override def sync(): Task[Unit] = ZIO.unit

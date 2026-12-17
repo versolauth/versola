@@ -308,7 +308,24 @@ object ResourceServiceSpec extends ZIOSpecDefault, ZIOStubs:
           ),
           None,
           None,
+          Nil,
         )),
+      )
+    },
+    test("createResource answers a conflict when the id or the address is taken, and updateResource when the new address is") {
+      val env = new Env
+
+      for
+        _ <- env.repository.createResource.failsWith(ResourceConflict(resourceId))
+        _ <- env.repository.findResource.succeedsWith(None)
+        _ <- env.repository.updateResource.failsWith(ResourceConflict(resourceId))
+        created <- env.service.createResource(createRequest)
+        updated <- env.service.updateResource(updateRequest.copy(resource = Some(originalUri)))
+      yield assertTrue(
+        created == Left(ResourceValidationError.ResourceConflict),
+        updated == Left(ResourceValidationError.ResourceConflict),
+        // a refused update does not go on to write the limits
+        env.repository.updateAudienceRateLimits.calls.isEmpty,
       )
     },
     test("createResource stores the rate limit declared on an endpoint, and one that breaks a policy rule is refused") {
@@ -880,7 +897,6 @@ object ResourceServiceSpec extends ZIOSpecDefault, ZIOStubs:
       def with_(limits: AudienceRateLimit*) = createRequest.copy(audienceRateLimits = limits.toList)
       for
         _ <- env.repository.createResource.succeedsWith(())
-        _ <- env.repository.updateAudienceRateLimits.succeedsWith(())
         stored <- env.service.createResource(with_(AudienceRateLimit(client, limit)))
         outsider <- env.service.createResource(with_(AudienceRateLimit(ClientId("stranger"), limit)))
         twice <- env.service.createResource(with_(AudienceRateLimit(client, limit), AudienceRateLimit(client, limit)))
@@ -888,7 +904,9 @@ object ResourceServiceSpec extends ZIOSpecDefault, ZIOStubs:
         byClient <- env.service.createResource(with_(AudienceRateLimit(client, limit.copy(by = DeclaredRateLimitBy.Client))))
       yield assertTrue(
         stored == Right((resourceId, None)),
-        env.repository.updateAudienceRateLimits.calls == List((resourceId, List(AudienceRateLimit(client, limit)))),
+        // written in the same statement group as the resource, not by a second call
+        env.repository.createResource.calls.map(_._8) == List(List(AudienceRateLimit(client, limit))),
+        env.repository.updateAudienceRateLimits.calls.isEmpty,
         outsider == Left(ResourceValidationError.InvalidAudienceRateLimit(
           ClientId("stranger"),
           "the client is not in the audience of this resource",

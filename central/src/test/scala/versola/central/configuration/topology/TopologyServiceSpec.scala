@@ -67,6 +67,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
     publicKeys = List(key1),
   )
 
+  /** What a cell is created as: closed. It is opened afterwards, once it answers. */
+  private val closedCell = cell.copy(state = CellState.Closed)
+
   private def edge(id: String, kind: EdgeGroupKind, key: Option[Json.Obj] = None) = EdgeRecord(
     id = EdgeId(id),
     publicKey = key,
@@ -211,15 +214,15 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.service.createCell(cell)
-        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell))
+          _ <- env.service.createCell(closedCell)
+        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(closedCell))
       },
       test("creating a cell makes its handoff key: an ES256 pair, a random id, the private half encrypted at rest and written with the cell") {
         val env = new Env
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.service.createCell(cell)
+          _ <- env.service.createCell(closedCell)
           (record, key) = env.repository.createCell.calls.head
           plain <- env.security.decryptAes256(key.privateKey, SecretKeySpec(TestCentralConfig.config.clientSecretsSecret, "AES"))
           pair = KeyFactory.getInstance("EC").generatePrivate(PKCS8EncodedKeySpec(plain))
@@ -234,7 +237,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ = verifier.initVerify(published.toECPublicKey)
           _ = verifier.update("seal".getBytes)
         yield assertTrue(
-          record == cell,
+          record == closedCell,
           key.cellId == cell.id,
           published.getCurve == Curve.P_256,
           published.getKeyID == key.keyId,
@@ -277,7 +280,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.service.createCell(cell)
+          _ <- env.service.createCell(closedCell)
           (_, key) = env.repository.createCell.calls.head
           drafts <- env.audit.drafts
         yield assertTrue(
@@ -297,11 +300,11 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("two cells get different keys, with different ids") {
         val env = new Env
-        val two = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
+        val two = closedCell.copy(id = CellId("kz-2"), publicKeys = List(key2))
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.service.createCell(cell)
+          _ <- env.service.createCell(closedCell)
           _ <- env.service.createCell(two)
           keys = env.repository.createCell.calls.map(_._2)
         yield assertTrue(
@@ -315,23 +318,34 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          refused <- env.service.createCell(cell.copy(weight = -1)).either
+          refused <- env.service.createCell(closedCell.copy(weight = -1)).either
           _ <- env.repository.createCell.succeedsWith(CellCreation.Exists)
-          exists <- env.service.createCell(cell).either
+          exists <- env.service.createCell(closedCell).either
         yield assertTrue(invalid(refused), conflict(exists), env.repository.createCell.calls.size == 1)
+      },
+      test("a key another cell took since the check is refused as invalid, from the transaction's answer, on creation and on update") {
+        val env = new Env
+        for
+          // the cell is stored, so that the update finds it; the creation is decided by what the repository answers
+          _ <- env.stored(cells = Vector(cell))
+          _ <- env.repository.createCell.succeedsWith(CellCreation.KeyClash("a key of publicKeys is registered for cell 'kz-2'"))
+          created <- env.service.createCell(closedCell).either
+          _ <- env.repository.updateCell.succeedsWith(CellUpdate.KeyClash("a kid of publicKeys is used by a key of cell 'kz-2'"))
+          updated <- env.service.updateCell(cell).either
+        yield assertTrue(invalid(created), invalid(updated))
       },
       test("a cell is refused, and nothing is written, for each thing a record may not hold") {
         val env = new Env
         val refused = List(
-          "a negative weight" -> cell.copy(weight = -1),
-          "an address that is not a URL" -> cell.copy(internalUrl = "auth-kz-1"),
-          "an address of another scheme" -> cell.copy(internalUrl = "ftp://auth-kz-1.internal"),
-          "a mutual-TLS address without TLS" -> cell.copy(mtlsUrl = Some("http://auth-kz-1.internal:9008")),
-          "a pin that is not a certificate" -> cell.copy(trustedCertificates = List("not a certificate")),
-          "the same pin twice" -> cell.copy(trustedCertificates = List(pin, pin)),
+          "a negative weight" -> closedCell.copy(weight = -1),
+          "an address that is not a URL" -> closedCell.copy(internalUrl = "auth-kz-1"),
+          "an address of another scheme" -> closedCell.copy(internalUrl = "ftp://auth-kz-1.internal"),
+          "a mutual-TLS address without TLS" -> closedCell.copy(mtlsUrl = Some("http://auth-kz-1.internal:9008")),
+          "a pin that is not a certificate" -> closedCell.copy(trustedCertificates = List("not a certificate")),
+          "the same pin twice" -> closedCell.copy(trustedCertificates = List(pin, pin)),
           "a CA certificate as a pin: host names are not verified, so it would trust anything the CA issued" ->
-            cell.copy(trustedCertificates = List(TestCertificates.generate(subject = "CN=some-ca", ca = true).certificatePem)),
-          "a region that does not exist" -> cell.copy(regionId = RegionId("aktau")),
+            closedCell.copy(trustedCertificates = List(TestCertificates.generate(subject = "CN=some-ca", ca = true).certificatePem)),
+          "a region that does not exist" -> closedCell.copy(regionId = RegionId("aktau")),
         )
         for
           _ <- env.stored()
@@ -342,8 +356,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored()
-          reservedAuth <- env.service.createCell(cell.copy(id = CellId("auth"))).either
-          reservedCentral <- env.service.createCell(cell.copy(id = CellId("central"))).either
+          reservedAuth <- env.service.createCell(closedCell.copy(id = CellId("auth"))).either
+          reservedCentral <- env.service.createCell(closedCell.copy(id = CellId("central"))).either
         yield assertTrue(
           invalid(reservedAuth),
           invalid(reservedCentral),
@@ -353,7 +367,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("a weight of zero, no mutual-TLS listener and no pins are allowed: a cell that takes no new users and is reached in the clear") {
         val env = new Env
-        val plain = cell.copy(mtlsUrl = None, trustedCertificates = Nil, weight = 0)
+        val plain = closedCell.copy(mtlsUrl = None, trustedCertificates = Nil, weight = 0)
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
@@ -365,7 +379,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Exists)
-          result <- env.service.createCell(cell).either
+          result <- env.service.createCell(closedCell).either
         yield assertTrue(conflict(result))
       },
       test("an update changes a cell's addresses, pins, state and weight, and refuses to move it to another region") {
@@ -946,43 +960,46 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           draining <- env.service.updateCell(closed.copy(state = CellState.Draining)).either
         yield assertTrue(stillOpen.isRight, draining.isRight, env.repository.updateCell.calls.size == 2)
       },
-      test("a cell that does not answer, or differs, can be created open: it is registered before its auth is started") {
+      test("a cell is created closed: any other state is refused with one reason, nothing is asked of the cells and nothing is written") {
         val env = new Env
-        val kz2 = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
         for
           _ <- env.stored(cells = Vector(cell))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.fingerprints.set(kz2.id, None)
-          silent <- env.service.createCell(kz2).either
-          _ <- env.fingerprints.set(kz2.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
-          differs <- env.service.createCell(kz2).either
-        yield assertTrue(silent.isRight, differs.isRight, env.repository.createCell.calls.size == 2)
+          open <- env.service.createCell(closedCell.copy(id = CellId("kz-2"), state = CellState.Open, publicKeys = List(key2))).either
+          draining <- env.service.createCell(closedCell.copy(id = CellId("kz-2"), state = CellState.Draining, publicKeys = List(key2))).either
+          closed <- env.service.createCell(closedCell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))).either
+        yield assertTrue(
+          invalid(open),
+          invalid(draining),
+          closed.isRight,
+          env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-2")),
+        )
       },
     ),
     suite("the keys of a cell")(
       test("the keys are stored with the cell, one or two") {
         val env = new Env
-        val two = cell.copy(publicKeys = List(key1, key2))
+        val two = closedCell.copy(publicKeys = List(key1, key2))
         for
           _ <- env.stored()
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          _ <- env.service.createCell(cell)
+          _ <- env.service.createCell(closedCell)
           _ <- env.service.createCell(two)
-        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(cell, two))
+        yield assertTrue(env.repository.createCell.calls.map(_._1) == List(closedCell, two))
       },
       test("a cell is refused, and nothing is written, for each thing its keys may not be") {
         val env = new Env
         val withPrivate = json(RSAKeyGenerator(2048).keyID("with-private").generate())
         val refused = List(
-          "no key" -> cell.copy(publicKeys = Nil),
-          "three keys" -> cell.copy(publicKeys = List(key1, key2, publicRsa("third"))),
-          "an EC key" -> cell.copy(publicKeys = List(json(ECKeyGenerator(Curve.P_256).keyID("ec").generate().toPublicJWK))),
-          "a key with a private member" -> cell.copy(publicKeys = List(withPrivate)),
-          "an RSA key under 2048 bits" -> cell.copy(publicKeys = List(json(RSAKeyGenerator(1024, true).keyID("small").generate().toPublicJWK))),
-          "a key with no kid" -> cell.copy(publicKeys = List(Json.Obj(key1.fields.filterNot(_._1 == "kid")*))),
-          "something that is not a JWK" -> cell.copy(publicKeys = List(Json.Obj("kty" -> Json.Str("nonsense")))),
-          "a kid named twice" -> cell.copy(publicKeys = List(key1, renamed(key2, "kz-1-key-1"))),
-          "a key named twice, under two kids" -> cell.copy(publicKeys = List(key1, renamed(key1, "another-name"))),
+          "no key" -> closedCell.copy(publicKeys = Nil),
+          "three keys" -> closedCell.copy(publicKeys = List(key1, key2, publicRsa("third"))),
+          "an EC key" -> closedCell.copy(publicKeys = List(json(ECKeyGenerator(Curve.P_256).keyID("ec").generate().toPublicJWK))),
+          "a key with a private member" -> closedCell.copy(publicKeys = List(withPrivate)),
+          "an RSA key under 2048 bits" -> closedCell.copy(publicKeys = List(json(RSAKeyGenerator(1024, true).keyID("small").generate().toPublicJWK))),
+          "a key with no kid" -> closedCell.copy(publicKeys = List(Json.Obj(key1.fields.filterNot(_._1 == "kid")*))),
+          "something that is not a JWK" -> closedCell.copy(publicKeys = List(Json.Obj("kty" -> Json.Str("nonsense")))),
+          "a kid named twice" -> closedCell.copy(publicKeys = List(key1, renamed(key2, "kz-1-key-1"))),
+          "a key named twice, under two kids" -> closedCell.copy(publicKeys = List(key1, renamed(key1, "another-name"))),
         )
         for
           _ <- env.stored()
@@ -997,24 +1014,24 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val other = cell.copy(id = CellId("kz-2"), publicKeys = List(otherCellKey))
         for
           _ <- env.stored(cells = Vector(other))
-          sameKey <- env.service.createCell(cell.copy(publicKeys = List(renamed(otherCellKey, "mine")))).either
-          sameKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, "kz-2-key")))).either
+          sameKey <- env.service.createCell(closedCell.copy(publicKeys = List(renamed(otherCellKey, "mine")))).either
+          sameKid <- env.service.createCell(closedCell.copy(publicKeys = List(renamed(key1, "kz-2-key")))).either
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          own <- env.service.createCell(cell).either
-        yield assertTrue(invalid(sameKey), invalid(sameKid), own.isRight, env.repository.createCell.calls.map(_._1) == List(cell))
+          own <- env.service.createCell(closedCell).either
+        yield assertTrue(invalid(sameKey), invalid(sameKid), own.isRight, env.repository.createCell.calls.map(_._1) == List(closedCell))
       },
       test("a key of an edge is refused") {
         val env = new Env
         for
           _ <- env.stored(registeredEdges = Vector(edge("edge-1", EdgeGroupKind.FirstParty, key = Some(edgeKey))))
-          sameKey <- env.service.createCell(cell.copy(publicKeys = List(renamed(edgeKey, "mine")))).either
+          sameKey <- env.service.createCell(closedCell.copy(publicKeys = List(renamed(edgeKey, "mine")))).either
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          own <- env.service.createCell(cell).either
+          own <- env.service.createCell(closedCell).either
         yield assertTrue(invalid(sameKey), own.isRight)
       },
       test("a key of the configured auth is refused for a cell, which is none of its own, and allowed for the cell it is configured as") {
         val configured = TestCentralConfig.authConfig.publicKeys.head
-        val sharing = cell.copy(publicKeys = List(configured))
+        val sharing = closedCell.copy(publicKeys = List(configured))
         val asCell1 = TestCentralConfig.config.copy(auth = TestCentralConfig.authConfig.copy(cellId = Some(cell.id)))
         val asCell2 = TestCentralConfig.config.copy(auth = TestCentralConfig.authConfig.copy(cellId = Some(CellId("kz-2"))))
         val env = new Env
@@ -1027,7 +1044,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- itsCell.repository.createCell.succeedsWith(CellCreation.Created)
           unnamed <- env.service.createCell(sharing).either
           named <- another.service.createCell(sharing).either
-          renamedKid <- env.service.createCell(cell.copy(publicKeys = List(renamed(key1, TestCentralConfig.authKeyPair.keyId)))).either
+          renamedKid <- env.service.createCell(closedCell.copy(publicKeys = List(renamed(key1, TestCentralConfig.authKeyPair.keyId)))).either
           itself <- itsCell.service.createCell(sharing).either
         yield assertTrue(
           invalid(unnamed),
@@ -1350,8 +1367,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          again <- env.service.createCell(cell).either
-          fresh <- env.service.createCell(cell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
+          again <- env.service.createCell(closedCell).either
+          fresh <- env.service.createCell(closedCell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
         yield assertTrue(conflict(again), fresh.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-7")))
       },
       test("the id of a cell that answered for a deleted one is not registered again either, and one deleted with no heir row is") {
@@ -1359,8 +1376,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          heir <- env.service.createCell(cell.copy(id = CellId("kz-3"))).either
-          freed <- env.service.createCell(cell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
+          heir <- env.service.createCell(closedCell.copy(id = CellId("kz-3"))).either
+          freed <- env.service.createCell(closedCell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
         yield assertTrue(conflict(heir), freed.isRight, env.repository.createCell.calls.map(_._1.id) == List(CellId("kz-4")))
       },
       test("the id of a cell that was deleted with no heir is not registered again either: every deleted id is taken") {
@@ -1368,7 +1385,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), None, Instant.EPOCH)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
-          again <- env.service.createCell(cell).either
+          again <- env.service.createCell(closedCell).either
         yield assertTrue(conflict(again), env.repository.createCell.calls.isEmpty)
       },
       test("a retirement is cancelled by its id, and one that is not there is missing") {

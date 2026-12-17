@@ -484,4 +484,121 @@ object UserOutboxProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         logs.count(_.logLevel == zio.LogLevel.Warning) == 1,
       )
     },
+    test("an event to a cell that never answers fails within the call timeout and does not delay an event to another cell") {
+      val callTimeout = Duration.fromSeconds(10)
+      val silentCell = CellId("kz-1")
+      val otherCell = CellId("kz-2")
+      val silentUser = UserId(UUID.fromString("00000000-0000-0000-0000-0000000000a1"))
+      val silentUserLater = UserId(UUID.fromString("00000000-0000-0000-0000-0000000000a2"))
+      val otherUser = UserId(UUID.fromString("00000000-0000-0000-0000-0000000000b1"))
+      val cells = Map(silentUser -> silentCell, silentUserLater -> silentCell, otherUser -> otherCell)
+      def eventOf(id: String, user: UserId) =
+        OutboxRecord(
+          id = UUID.fromString(id),
+          userId = user,
+          event = OutboxEvent.UpsertUser(user, UUID.fromString(id), Some(Email("a@b.c")), None, None),
+          attempts = 0,
+        )
+      val first = eventOf("00000000-0000-0000-0000-0000000000e1", silentUser)
+      val behind = eventOf("00000000-0000-0000-0000-0000000000e2", silentUserLater)
+      val other = eventOf("00000000-0000-0000-0000-0000000000e3", otherUser)
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+
+      for
+        _ <- repo.find.returnsZIO(id => ZIO.succeed(Some(UserDirectoryRecord(id, cells.get(id)))))
+        _ <- repo.claimDueEvents.succeedsWith(Vector(first, other, behind))
+        // the client gives every call the time of a call ([[AuthClient.Timeouts]]): a cell that does not answer fails it with CellTimedOut
+        _ <- client.upsertUser.returnsZIO((id, _, _, _, _) =>
+          if cells(id) == silentCell then ZIO.never.timeoutFail(AuthClient.CellTimedOut(callTimeout))(callTimeout) else ZIO.unit,
+        )
+        _ <- repo.deleteEvent.succeedsWith(())
+        _ <- repo.rescheduleEvent.succeedsWith(())
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        pass <- processor.processOnce.fork
+        // the other cell's event is delivered and removed while the silent cell is still being waited for
+        _ <- (ZIO.yieldNow *> ZIO.succeed(repo.deleteEvent.calls.nonEmpty)).repeatUntil(identity)
+        deliveredEarly = repo.deleteEvent.calls
+        rescheduledEarly = repo.rescheduleEvent.calls
+        _ <- TestClock.adjust(callTimeout)
+        _ <- pass.join
+      yield assertTrue(
+        deliveredEarly == List(other.id),
+        rescheduledEarly.isEmpty,
+        // the silent cell's event failed once the time of a call was over, and counts as a failed attempt
+        repo.rescheduleEvent.calls.map(_._1) == List(first.id),
+        // the event behind it in the same cell was not asked for in this pass: it is left to its lease
+        client.upsertUser.calls.map(_._1).toSet == Set(silentUser, otherUser),
+        repo.deleteEvent.calls == List(other.id),
+      )
+    },
+    test("the events of one cell are delivered one after the other, in the order they were claimed") {
+      val cell = CellId("kz-1")
+      val users = (1 to 3).map(n => UserId(UUID.fromString(f"00000000-0000-0000-0000-0000000001$n%02d"))).toVector
+      val events = users.zipWithIndex.map: (user, n) =>
+        val id = UUID.fromString(f"00000000-0000-0000-0000-0000000002$n%02d")
+        OutboxRecord(id = id, userId = user, event = OutboxEvent.UpsertUser(user, id, Some(Email("a@b.c")), None, None), attempts = 0)
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+      def awaitCalls(count: Int) = (ZIO.yieldNow *> ZIO.succeed(client.upsertUser.calls.size >= count)).repeatUntil(identity)
+
+      for
+        _ <- repo.find.returnsZIO(id => ZIO.succeed(Some(UserDirectoryRecord(id, Some(cell)))))
+        _ <- repo.claimDueEvents.succeedsWith(events)
+        _ <- client.upsertUser.returnsZIO((_, _, _, _, _) => ZIO.sleep(Duration.fromSeconds(1)))
+        _ <- repo.deleteEvent.succeedsWith(())
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        pass <- processor.processOnce.fork
+        _ <- awaitCalls(1)
+        _ <- ZIO.yieldNow.repeatN(10)
+        afterFirst = client.upsertUser.calls.size
+        _ <- TestClock.adjust(Duration.fromSeconds(1))
+        _ <- awaitCalls(2)
+        _ <- ZIO.yieldNow.repeatN(10)
+        afterSecond = client.upsertUser.calls.size
+        _ <- TestClock.adjust(Duration.fromSeconds(1))
+        _ <- awaitCalls(3)
+        _ <- TestClock.adjust(Duration.fromSeconds(1))
+        _ <- pass.join
+      yield assertTrue(
+        // the second is not started before the first is answered
+        afterFirst == 1,
+        afterSecond == 2,
+        client.upsertUser.calls.map(_._1) == users.toList,
+        repo.deleteEvent.calls == events.map(_.id).toList,
+      )
+    },
+    test("events to different cells are delivered at the same time") {
+      val users = List("1" -> CellId("kz-1"), "2" -> CellId("kz-2")).map: (n, cell) =>
+        UserId(UUID.fromString(s"00000000-0000-0000-0000-00000000030$n")) -> cell
+      val cells = users.toMap
+      val events = users.map: (user, _) =>
+        OutboxRecord(
+          id = UUID.randomUUID(),
+          userId = user,
+          event = OutboxEvent.UpsertUser(user, UUID.randomUUID(), Some(Email("a@b.c")), None, None),
+          attempts = 0,
+        )
+      val repo = stub[UserRepository]
+      val client = stub[AuthClient]
+
+      for
+        _ <- repo.find.returnsZIO(id => ZIO.succeed(Some(UserDirectoryRecord(id, cells.get(id)))))
+        _ <- repo.claimDueEvents.succeedsWith(events.toVector)
+        _ <- client.upsertUser.returnsZIO((_, _, _, _, _) => ZIO.sleep(Duration.fromSeconds(5)))
+        _ <- repo.deleteEvent.succeedsWith(())
+        fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+        semaphore <- Semaphore.make(1)
+        processor = UserOutboxProcessor.Live(config, repo, client, fiberRef, semaphore)
+        pass <- processor.processOnce.fork
+        _ <- (ZIO.yieldNow *> ZIO.succeed(client.upsertUser.calls.size == 2)).repeatUntil(identity)
+        // both were started with no time passed: a second cell is not waited behind the first
+        _ <- TestClock.adjust(Duration.fromSeconds(5))
+        _ <- pass.join
+      yield assertTrue(repo.deleteEvent.calls.size == 2)
+    },
   )

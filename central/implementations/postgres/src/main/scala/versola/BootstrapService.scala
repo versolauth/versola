@@ -45,7 +45,7 @@ import versola.central.configuration.jwks.{JwksKeyGeneration, JwksRecord, JwksRe
 import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
 import versola.central.configuration.metadata.ServerMetadataRepository
 import versola.central.configuration.permissions.{Permission, PermissionRepository}
-import versola.central.configuration.resources.{ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
+import versola.central.configuration.resources.{ResourceConflict, ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
 import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.scopes.{Claim, OAuthScopeRepository, ScopeToken}
 import versola.central.configuration.system.{SystemSettingsRecord, SystemSettingsRepository}
@@ -70,7 +70,7 @@ import versola.util.theme.{ThemePresets, ThemeTokens}
 import versola.util.{EnvName, JsonWebKeySet, Patch, Phone, PrivateClientCertificate, RedirectUri, Secret, SecureRandom, SecurityService}
 import zio.json.DecoderOps
 import zio.json.ast.Json
-import zio.{Task, UIO, ZIO, ZLayer}
+import zio.{IO, Task, UIO, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -81,6 +81,12 @@ trait BootstrapService:
   def bootstrap: Task[Unit]
 
 object BootstrapService:
+  /** The platform's own resources are written at start-up; one that a resource of the tenant already holds the address of stops the start. */
+  private[versola] def resourceWritten(effect: IO[ResourceConflict | Throwable, Unit]): Task[Unit] =
+    effect.mapError:
+      case conflict: ResourceConflict =>
+        IllegalStateException(s"resource '${conflict.resourceId}' cannot be written: its id or address is taken by another resource of the tenant")
+      case error: Throwable => error
 
   private val NonProdAdminPhone = Phone("+12025551234")
 
@@ -1907,7 +1913,7 @@ object BootstrapService:
               for
                 resourceSecret <- BootstrapService.resolveResourceSecret(bootstrapConfig.resourceSecret, secureRandom)
                 encryptedSecret <- securityService.encryptAes256(resourceSecret, SecretKeySpec(this.config.clientSecretsSecret, "AES"))
-                _ <- resourceRepo.createResource(
+                _ <- BootstrapService.resourceWritten(resourceRepo.createResource(
                   tenantId,
                   centralResourceId,
                   ResourceUri(url),
@@ -1915,7 +1921,8 @@ object BootstrapService:
                   allEndpoints.toVector,
                   Some(encryptedSecret),
                   None,
-                )
+                  Nil,
+                ))
               yield ()
             case Some(existing) =>
               val existingIds = existing.endpoints.map(_.id).toSet
@@ -1937,7 +1944,9 @@ object BootstrapService:
                 ZIO.logInfo(
                   s"Adding ${missing.size} missing and removing ${stale.size} stale endpoint(s), and updating the inject rules of ${drifted.size} endpoint(s), on central resource '$centralResourceId'",
                 ) *>
-                  resourceRepo.updateResource(centralResourceId, None, audience, missing.toVector ++ drifted, stale)
+                  BootstrapService.resourceWritten(
+                    resourceRepo.updateResource(centralResourceId, None, audience, missing.toVector ++ drifted, stale),
+                  )
         yield ()
 
     /** Seeds the internal resource that proxies Account Settings to auth's additional port.
@@ -1954,7 +1963,7 @@ object BootstrapService:
         resources <- resourceRepo.getAll
         _ <- resources.find(r => r.tenantId == tenantId && r.resourceId == authResourceId) match
           case None =>
-            resourceRepo.createResource(
+            BootstrapService.resourceWritten(resourceRepo.createResource(
               tenantId,
               authResourceId,
               ResourceUri(bootstrapConfig.authAdditionalUrl.encode),
@@ -1962,7 +1971,8 @@ object BootstrapService:
               desiredEndpoints.toVector,
               Some(encryptedSecret),
               None,
-            )
+              Nil,
+            ))
           case Some(existing) =>
             val existingById = existing.endpoints.map(endpoint => endpoint.id -> endpoint).toMap
             val mergedEndpoints = mergeAccountEndpoints(desiredEndpoints, existingById)
@@ -1971,7 +1981,9 @@ object BootstrapService:
             val needsUpdate = existing.resource != desiredUrl || existing.endpoints != mergedEndpoints
             ZIO.when(existing.secret.isEmpty)(resourceRepo.initializeSecret(authResourceId, encryptedSecret).unit) *>
               ZIO.when(needsUpdate)(
-                resourceRepo.updateResource(authResourceId, Some(desiredUrl), PatchAudience.empty, mergedEndpoints.toVector, staleEndpoints),
+                BootstrapService.resourceWritten(
+                  resourceRepo.updateResource(authResourceId, Some(desiredUrl), PatchAudience.empty, mergedEndpoints.toVector, staleEndpoints),
+                ),
               ).unit
       yield ()
 

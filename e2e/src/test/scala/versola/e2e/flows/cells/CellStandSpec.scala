@@ -920,6 +920,72 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           s"a code issued before the move is gone with the user's rows of the cell it left: invalid_grant at the issuer, never a 421 or a cell: ${exchanged._1} ${exchanged._2.take(200)}",
         )
 
+  /** A refresh at the issuer's address with a DPoP proof for `/token`: the status and the body as the client sees them. */
+  private def issuerRefreshDpop(
+      front: CellStand.Cell,
+      client: CellStand.RegisteredClient,
+      refreshToken: String,
+      prover: DpopProver,
+  ): ZIO[E2EConfig & Client, Throwable, (Status, String)] =
+    for
+      config <- ZIO.service[E2EConfig]
+      proof <- prover.proof(Method.POST, s"${config.authUrl}/token")
+      answered <- formPosted(
+        front.url,
+        "/token",
+        List("grant_type" -> "refresh_token", "refresh_token" -> refreshToken),
+        client,
+        List("DPoP" -> proof),
+      )
+    yield answered
+
+  /** A user of `from` holds a DPoP-bound grant and is moved to `to`. The first refresh after the move is the one that carries the token over; the same
+    * refresh token sent again (a client that lost the answer) is answered again, from the token that replaced it, and the family is not revoked. */
+  private def issuerBoundRefreshRepeatedAfterMove(from: CellStand.Cell, to: CellStand.Cell) =
+    for
+      s <- stand
+      central <- ZIO.service[CentralApi]
+      front <- front
+      user <- loginUserOf(s, from)
+      client = s.loginClient
+      prover <- DpopProver.make
+      // The proof names the issuer as the cells know it (see [[issuerBoundToken]]), which `front.auth` would not: it names edge's address.
+      config <- ZIO.service[E2EConfig]
+      (code, verifier) <- issuerCode(front, client, user, "openid offline_access")
+      proof <- prover.proof(Method.POST, s"${config.authUrl}/token")
+      exchanged <- formPosted(
+        front.url,
+        "/token",
+        List("grant_type" -> "authorization_code", "code" -> code, "code_verifier" -> verifier, "redirect_uri" -> client.redirectUri),
+        client,
+        List("DPoP" -> proof),
+      )
+      _ <- ZIO.fail(RuntimeException(s"the bound exchange was refused: ${exchanged._1} ${exchanged._2}")).unless(exchanged._1 == Status.Ok)
+      held <- ZIO.fromOption(exchanged._2.fromJson[Json.Obj].toOption).orElseFail(RuntimeException("no token answer"))
+      rt1 <- ZIO.fromOption(held.str("refresh_token")).orElseFail(RuntimeException("no refresh token"))
+      accessToken <- ZIO.fromOption(held.str("access_token")).orElseFail(RuntimeException("no access token"))
+      heldCnf <- segment(accessToken, 1).map(_.get("cnf").flatMap(_.asObject).flatMap(_.str("jkt")))
+      _ <- moved(central, user.userId.toString, to.id)
+      first <- issuerRefreshDpop(front, client, rt1, prover)
+      second <- issuerRefreshDpop(front, client, rt1, prover)
+      refreshOf = (answer: (Status, String)) => answer._2.fromJson[Json.Obj].toOption.flatMap(_.str("refresh_token"))
+      // The first refresh carries the grant over: the token of the new cell is the one given. The repeat is answered from the tip of the family, which is
+      // renewed in place for a bound token, so the client keeps the token it presented (the one of the cell it left) and is not given another.
+      next <- ZIO.fromOption(refreshOf(first)).orElseFail(RuntimeException(s"no refresh token in the answer: ${first._2.take(200)}"))
+      alive <- front.auth.introspect(next, clientId = Some(client.clientId), clientSecret = Some(client.clientSecret)).success
+      third <- issuerRefreshDpop(front, client, next, prover)
+    yield assertTrue(heldCnf.contains(prover.jkt)).label(s"the grant held before the move is bound to the client's key: $heldCnf") &&
+      assertTrue(first._1 == Status.Ok, second._1 == Status.Ok)
+        .label(
+          s"the refresh token of the cell the user left, sent twice after the move, is answered both times: ${first._1} ${second._1} ${second._2.take(200)}",
+        ) &&
+      assertTrue(next.startsWith(s"v1.${to.id}."))
+        .label(s"the first answer carries a refresh token of ${to.id}: $next") &&
+      assertTrue(refreshOf(second).contains(rt1))
+        .label(s"the repeat is answered with the token the client presented, renewed in place: ${refreshOf(second)}") &&
+      assertTrue(alive.active, third._1 == Status.Ok)
+        .label(s"the family is alive after the repeat: active ${alive.active}, a further refresh ${third._1} ${third._2.take(200)}")
+
   def spec = suite("Two cells")(
     // The body limit is set by a middleware of the auth application (`RequestBodyLimits`), which a unit spec cannot see wired in: a build that drops it
     // would have every route take a body of any size.
@@ -2884,6 +2950,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
       "a user of cell 1 moved to cell 2: tokens issued before the move are refreshed, introspected, asked at userinfo and revoked at the issuer, and the client sees nothing of the move",
     ) {
       stand.flatMap(s => issuerAfterMove(s.first, s.second))
+    },
+    test(
+      "a user of cell 2 moved to cell 1 with a DPoP-bound grant: the refresh token sent twice after the move is answered both times and the family stays alive",
+    ) {
+      stand.flatMap(s => issuerBoundRefreshRepeatedAfterMove(s.second, s.first))
     },
     test("a /token request with two code parameters is refused by the cell, as when sent to the cell, and is not routed by either of the values") {
       val request = List(

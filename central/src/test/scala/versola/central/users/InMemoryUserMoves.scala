@@ -52,7 +52,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   override def find(userId: UserId): Task[Option[UserMove]] = state.get.map(_.moves.get(userId))
 
-  override def unfinished(userId: UserId): Task[Boolean] = state.get.map(_.moves.get(userId).exists(_.phase.unfinished))
+  override def holdsWrites(userId: UserId): Task[Boolean] = state.get.map(_.moves.get(userId).exists(_.phase.holdsWrites))
 
   override def start(move: UserMove): Task[MoveStart] =
     write: s =>
@@ -101,8 +101,8 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
       ),
     )
 
-  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean] =
-    change(userId, moveId, MovePhase.Arrived)(_.copy(digest = Some(digest), updatedAt = now))
+  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant, notBefore: Instant): Task[Boolean] =
+    change(userId, moveId, MovePhase.Arrived)(_.copy(digest = Some(digest), updatedAt = now, notBefore = notBefore))
 
   override def unpark(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     change(userId, moveId, MovePhase.Flipped)(_.copy(updatedAt = now, notBefore = now))
@@ -164,6 +164,9 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
       newest.headOption.map: (_, _, latest) =>
         DepartureWindow(users = newest.map((user, _, _) => user).distinct.size.toLong, firstLeftAt = newest.last._3, lastLeftAt = latest)
 
+  // no cell is retired in this repository: nobody is an orphan
+  override def releaseOrphans(limit: Int): Task[Int] = ZIO.succeed(0)
+
   override def pruneFormerCells(before: Instant, limit: Int): Task[Int] =
     write: s =>
       val doomed = s.former.filter((_, _, at) => at.isBefore(before)).sortBy((_, _, at) => at).take(limit)
@@ -185,7 +188,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
   override def involvesUnfinished(cell: CellId): Task[Boolean] =
     state.get.map(_.moves.values.exists(m => m.phase.unfinished && (m.fromCell == cell || m.toCell == cell)))
 
-  override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
+  override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant, point: UserId): Task[Option[UserId]] =
     // one step of the state, as the database's advisory lock makes it one transaction: the count and the insert cannot be told apart from a single one
     write: s =>
       val active = s.moves.values.count(m => m.fromCell == from && m.reason == MoveReason.Drain && m.phase.unfinished)
@@ -193,7 +196,9 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
         s.moves.get(user).forall(m => m.phase == MovePhase.Done || (m.phase == MovePhase.Failed && !m.updatedAt.isAfter(retryBefore)))
       val candidate =
         if active >= cap then None
-        else s.directory.collect { case (user, Some(cell)) if cell == from && takable(user) => user }.toVector.sortBy(_.toString).headOption
+        else
+          val takers = s.directory.collect { case (user, Some(cell)) if cell == from && takable(user) => user }.toVector.sortBy(_.toString)
+          takers.find(_.toString >= point.toString).orElse(takers.headOption)
       candidate match
         case None => (None, s)
         case Some(user) =>

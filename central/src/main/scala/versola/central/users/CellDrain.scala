@@ -50,7 +50,8 @@ object CellDrain:
             secureRandom <- ZIO.service[SecureRandom]
             signals <- ZIO.service[MoveSignals]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            drain: CellDrain = Live(settings, topology, moves, rebalances, fingerprints, secureRandom, signals, fiberRef)
+            lastStarted <- Ref.make(Map.empty[CellId, UserId])
+            drain: CellDrain = Live(settings, topology, moves, rebalances, fingerprints, secureRandom, signals, fiberRef, lastStarted)
           yield drain,
       )(_.stop()).tap(_.start())
 
@@ -101,7 +102,17 @@ object CellDrain:
       secureRandom: SecureRandom,
       signals: MoveSignals,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
+      lastStarted: Ref[Map[CellId, UserId]],
   ) extends CellDrain:
+
+    /** The user a drain of `cell` started last on this instance: the next start looks from there on, so that users in front of it that cannot be taken yet
+      * (failed, and the retry time not reached) are not read again and again; after a restart the walk begins at the first user. */
+    private def startDrainMove(cell: CellId, target: CellId, moveId: UUID, now: Instant): Task[Option[UserId]] =
+      for
+        point <- lastStarted.get.map(_.getOrElse(cell, UserId(UUID(0L, 0L))))
+        taken <- moves.startDrain(cell, target, moveId, settings.parallel, now, now.minus(settings.retryAfter), point)
+        _ <- ZIO.foreachDiscard(taken)(user => lastStarted.update(_.updated(cell, user)))
+      yield taken
 
     /** A pass, and then a wait that ends at once when the processor ends a move on this instance ([[MoveSignals.slotFreed]]: the slot is filled by the next
       * candidate without waiting for the poll) and otherwise after [[UserMoveSettings.pollInterval]], which finds the slots other instances' processors
@@ -122,7 +133,7 @@ object CellDrain:
           val targets = candidates(cell, cells, regions)
           agreeing(cell, takers(targets)).flatMap: allowed =>
             startUpTo(from = cell, pick = roll => CellPlacement.pick(allowed, roll)): (target, moveId, now) =>
-              moves.startDrain(cell.id, target, moveId, settings.parallel, now, now.minus(settings.retryAfter))
+              startDrainMove(cell.id, target, moveId, now)
         running <- rebalances.running
         rebalanced <- ZIO.foreach(running)(rebalance(_, cells, regions))
         started = drained.sum + rebalanced.sum
@@ -155,12 +166,14 @@ object CellDrain:
                   case None => ZIO.succeed(started)
       next(0)
 
-    /** One running rebalance: a cell that is gone or is being drained ends it (`stopped`: the drain takes everybody); otherwise moves
-      * are started to the cell it names, or to the open cells of the partition by weight, and it is `done` once it has started what it
-      * was asked for and none of its moves is unfinished. */
+    /** One running rebalance: a cell that is gone or is being drained ends it (`stopped`: the drain takes everybody), and so does a cell it was
+      * told to move users to that is not registered or not open any more (it would wait for it for ever, and a rebalance that is running
+      * stops a new one of the cell); otherwise moves are started to the cell it names, or to the open cells of the partition by weight. It is `done` once
+      * it has started what it was asked for, or the cell has no user left that it may take, and none of its moves is unfinished. */
     private def rebalance(rebalance: CellRebalance, cells: Vector[CellRecord], regions: Vector[RegionRecord]): Task[Int] =
+      val targetOpen = rebalance.toCell.forall(to => cells.exists(cell => cell.id == to && cell.state == CellState.Open))
       cells.find(_.id == rebalance.fromCell) match
-        case Some(from) if from.state != CellState.Draining =>
+        case Some(from) if from.state != CellState.Draining && targetOpen =>
           val targets = rebalance.toCell match
             case Some(to) => cells.filter(cell => cell.id == to && cell.state == CellState.Open)
             case None => takers(candidates(from, cells, regions))
@@ -184,5 +197,8 @@ object CellDrain:
                       point = pointBetween(smallest, largest, roll),
                     )
             .flatMap: started =>
-              Clock.instant.flatMap(rebalances.finishIfComplete(rebalance.id, _)).as(started)
+              Clock.instant.flatMap: now =>
+                (rebalances.finishIfComplete(rebalance.id, now) *>
+                  // a pass that started nothing may be one that found nobody left to take
+                  ZIO.when(started == 0)(rebalances.finishIfExhausted(rebalance.id, now, now.minus(settings.retryAfter)))).as(started)
         case _ => Clock.instant.flatMap(rebalances.stop(rebalance.id, _)).as(0)

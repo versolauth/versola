@@ -115,6 +115,7 @@ object CellRebalanceControllerSpec extends ZIOSpecDefault, ZIOStubs:
     refusal("the same cell is 400", RebalanceRefusal.SameCell, Status.BadRequest),
     refusal("a cell of another partition is 400", RebalanceRefusal.OtherPartition, Status.BadRequest),
     refusal("a count below 1 is 400", RebalanceRefusal.InvalidCount, Status.BadRequest),
+    refusal("a count above the users of the cell is 400 invalid_count", RebalanceRefusal.CountAboveUsers(7L), Status.BadRequest),
     refusal("a target that is not open is 409", RebalanceRefusal.TargetNotOpen, Status.Conflict),
     refusal("a rebalance running is 409", RebalanceRefusal.Running, Status.Conflict),
     refusal("a drain running is 409", RebalanceRefusal.Draining, Status.Conflict),

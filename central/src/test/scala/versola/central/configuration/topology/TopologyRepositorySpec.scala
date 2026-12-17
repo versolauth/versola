@@ -59,7 +59,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
     publicKeys = List(jwk("cell-key-1"), jwk("cell-key-2")),
   )
 
-  private def edge(env: TopologyRepositorySpec.Env, id: EdgeId) =
+  protected def edge(env: TopologyRepositorySpec.Env, id: EdgeId) =
     env.edges
       .createEdge(
         id = id,
@@ -121,7 +121,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           stored <- env.repository.getCells
           updated <- env.repository.updateCell(changed)
           afterUpdate <- env.repository.getCells
-          missing <- env.repository.updateCell(changed.copy(id = CellId("topology-spec-none")))
+          missing <- env.repository.updateCell(changed.copy(id = CellId("topology-spec-none"), publicKeys = List(jwk("cell-key-none"))))
         yield assertTrue(
           created == CellCreation.Created,
           again == CellCreation.Exists,
@@ -179,6 +179,40 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           cells <- env.repository.getCells
           keys <- env.repository.getHandoffKeys
         yield assertTrue(refused.isLeft, !cells.exists(_.id == other.id), !keys.exists(_.cellId == other.id), keys.exists(_.cellId == cell.id))
+      },
+      test("a cell whose key is one another cell holds is refused in the transaction, on creation and on update, and nothing is written") {
+        val other = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("cell-key-1")))
+        val fresh = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first"))
+          refused <- env.repository.createCell(other, handoffKey(other.id, "key-of-other"))
+          _ <- env.repository.createCell(fresh, handoffKey(fresh.id, "key-of-third"))
+          takenOver <- env.repository.updateCell(fresh.copy(publicKeys = List(jwk("cell-key-2"))))
+          cells <- env.repository.getCells
+          keys <- env.repository.getHandoffKeys
+        yield assertTrue(
+          refused == CellCreation.KeyClash(s"a key of publicKeys is registered for cell '${cell.id}'"),
+          takenOver == CellUpdate.KeyClash(s"a key of publicKeys is registered for cell '${cell.id}'"),
+          !cells.exists(_.id == other.id),
+          !keys.exists(_.cellId == other.id),
+          cells.find(_.id == fresh.id).map(_.publicKeys).contains(List(jwk("third-cell-key"))),
+        )
+      },
+      test("two cells created at once with one key: one is written and the other refused, whichever the order") {
+        val one = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("contended")))
+        val two = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("contended")))
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          results <- ZIO.foreachPar(List(one, two))(record => env.repository.createCell(record, handoffKey(record.id, s"key-of-${record.id}")))
+          cells <- env.repository.getCells
+        yield assertTrue(
+          results.count(_ == CellCreation.Created) == 1,
+          results.count { case CellCreation.KeyClash(_) => true; case _ => false } == 1,
+          cells.count(_.publicKeys == List(jwk("contended"))) == 1,
+        )
       },
       test("a cell may have several keys: they are read by the instant they sign from, and each cell's own are not mixed with the others'") {
         val other = cell.copy(id = CellId("topology-spec-2"), publicKeys = List(jwk("other-cell-key")))

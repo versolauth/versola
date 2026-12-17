@@ -55,11 +55,13 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- topology.getRegions.succeedsWith(regions)
         _ <- rebalances.running.succeedsWith(running)
         _ <- rebalances.finishIfComplete.succeedsWith(false)
+        _ <- rebalances.finishIfExhausted.succeedsWith(false)
         _ <- rebalances.stop.succeedsWith(true)
         random <- ZIO.service[SecureRandom].provide(SecureRandom.live)
         fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
         signals <- MoveSignals.make
-      yield CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, fiber)
+        last <- Ref.make(Map.empty[CellId, UserId])
+      yield CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, fiber, last)
 
     /** The cell hands out `n` users, one per call, and then has no more. */
     def hasUsers(n: Int) =
@@ -123,6 +125,15 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         f.moves.startDrain.calls.map(_._4).forall(_ == settings.parallel),
       )
     },
+    test("each start looks from the user the drain of the cell started last, and the first one from the start of the ids") {
+      val f = Fixture(Vector(cell("kz-1", almaty, CellState.Draining), cell("kz-2", astana)))
+      for
+        drain <- f.drain
+        _ <- f.hasUsers(2)
+        _ <- drain.processOnce
+        points = f.moves.startDrain.calls.map(_._7)
+      yield assertTrue(points.take(3) == List(UserId(UUID(0L, 0L)), user(1), user(2)))
+    },
     test("with nobody left to take, or the cap already reached, the pass stops") {
       val f = Fixture(Vector(cell("kz-1", almaty, CellState.Draining), cell("kz-2", astana)))
       for
@@ -169,7 +180,7 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- TestClock.setTime(java.time.Instant.parse("2027-03-01T12:00:00Z"))
         _ <- f.hasUsers(1)
         _ <- drain.processOnce
-        (_, _, _, _, now, retryBefore) = f.moves.startDrain.calls.head
+        (_, _, _, _, now, retryBefore, _) = f.moves.startDrain.calls.head
       yield assertTrue(now == java.time.Instant.parse("2027-03-01T12:00:00Z"), retryBefore == now.minusSeconds(600))
     },
     test("every draining cell is emptied, each into the open cells of its own partition") {
@@ -326,6 +337,46 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- f.moves.userIdRange.succeedsWith(None)
           started <- drain.processOnce
         yield assertTrue(started == 0, f.moves.startRebalanceMove.calls.isEmpty)
+      },
+      test(
+        "a rebalance to a cell that is closed, draining or not registered any more is stopped and starts nothing, so that it does not wait for ever",
+      ) {
+        def of(target: Vector[CellRecord]) = Fixture(cell("kz-1", almaty) +: target, Vector(rebalanceOf(Some(CellId("kz-2")))))
+        val closed = of(Vector(cell("kz-2", astana, CellState.Closed)))
+        val draining = of(Vector(cell("kz-2", astana, CellState.Draining)))
+        val unregistered = of(Vector(cell("kz-3", astana)))
+        val open = of(Vector(cell("kz-2", astana)))
+        for
+          drains <- ZIO.foreach(List(closed, draining, unregistered, open))(_.drain)
+          // the draining target is a cell the loop drains in the same pass: it has nobody to start
+          _ <- draining.moves.startDrain.succeedsWith(None)
+          _ <- ZIO.foreachDiscard(List(closed, draining, unregistered, open))(rebalanceUsers(_, 5))
+          _ <- ZIO.foreachDiscard(drains)(_.processOnce)
+        yield assertTrue(
+          List(closed, draining, unregistered).forall(_.rebalances.stop.calls.map(_._1) == List(rebalanceId)),
+          List(closed, draining, unregistered).forall(_.moves.startRebalanceMove.calls.isEmpty),
+          // an open target keeps the rebalance running
+          open.rebalances.stop.calls.isEmpty,
+          open.moves.startRebalanceMove.calls.nonEmpty,
+        )
+      },
+      test(
+        "a pass that started nothing asks whether the cell has nobody left to take, with the time a failed move is retried after; one that started a move does not",
+      ) {
+        val starting = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))
+        val exhausted = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))
+        for
+          startingDrain <- starting.drain
+          exhaustedDrain <- exhausted.drain
+          _ <- rebalanceUsers(starting, 1)
+          // the cell's users are all taken, or failing: the store starts nothing
+          _ <- rebalanceUsers(exhausted, 0)
+          _ <- startingDrain.processOnce
+          _ <- exhaustedDrain.processOnce
+        yield assertTrue(
+          starting.rebalances.finishIfExhausted.calls.isEmpty,
+          exhausted.rebalances.finishIfExhausted.calls == List((rebalanceId, Instant.EPOCH, Instant.EPOCH.minus(settings.retryAfter))),
+        )
       },
       test("a rebalance of a cell that is gone, or is being drained, is stopped and starts nothing: the drain takes everybody") {
         val gone = Fixture(Vector(cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))

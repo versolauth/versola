@@ -14,6 +14,7 @@ import versola.central.users.{
   UserDirectoryRecord,
   UserId,
   UserMove,
+  UserMoveRepository,
   UserOutboxProcessor,
 }
 import versola.util.postgres.PostgresSpec
@@ -79,11 +80,11 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
         _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
-        moves = PostgresUserMoveRepository(xa)
+        moves = PostgresUserMoveRepository(xa, UserMoveRepository.Candidates)
         source = stub[AuthClient]
         target = stub[AuthClient]
         topology = stub[TopologyRepository]
-        _ <- topology.getCells.succeedsWith(Vector(cell(kz1), cell(kz2)))
+        _ <- topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cell(kz1), cell(kz2))))
         _ <- source.upsertUser.succeedsWith(())
         _ <- target.upsertUser.succeedsWith(())
         client = CellAuthClient(
@@ -146,11 +147,11 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
         _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
-        moves = PostgresUserMoveRepository(xa)
+        moves = PostgresUserMoveRepository(xa, UserMoveRepository.Candidates)
         source = stub[AuthClient]
         target = stub[AuthClient]
         topology = stub[TopologyRepository]
-        _ <- topology.getCells.succeedsWith(Vector(cell(kz1), cell(kz2)))
+        _ <- topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector(cell(kz1), cell(kz2))))
         _ <- source.upsertUser.succeedsWith(())
         client = CellAuthClient(
           configured = stub[AuthClient],

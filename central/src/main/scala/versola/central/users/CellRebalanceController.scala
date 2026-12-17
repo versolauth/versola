@@ -62,7 +62,8 @@ object CellRebalanceController extends AuditedController:
   private def refused(refusal: RebalanceRefusal): UIO[Response] =
     val status = refusal match
       case RebalanceRefusal.UnknownCell | RebalanceRefusal.NotRunning => Status.NotFound
-      case RebalanceRefusal.InvalidCount | RebalanceRefusal.SameCell | RebalanceRefusal.OtherPartition => Status.BadRequest
+      case RebalanceRefusal.InvalidCount | _: RebalanceRefusal.CountAboveUsers | RebalanceRefusal.SameCell | RebalanceRefusal.OtherPartition =>
+        Status.BadRequest
       case _: RebalanceRefusal.CellUnavailable => Status.ServiceUnavailable
       case _ => Status.Conflict
     val body = refusal match

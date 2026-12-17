@@ -20,7 +20,10 @@ import java.time.Instant
   *   ran out, a cell or a rebalance that began. A move that starts or ends on the instance is taken up at once, not at the next poll
   * @param batchSize how many moves this instance drives at once, whichever cell they leave: at least `parallel`, and as many as the cells that are emptied
   *   at the same time need together
-  * @param lease how long a move belongs to the instance that took it, before another may
+  * @param lease how long a move belongs to the instance that took it, before another may. It is renewed by every write of progress, and the longest stretch
+  *   between two such writes is a step with two calls that carry rows (the export and the arrival, or a verification and the redelivery that follows), plus
+  *   what the database takes: so it must be longer than `2 x transferTimeout + callTimeout` ([[UserMoveSettings.problem]] refuses a configuration where it is not), or
+  *   a second instance takes a move whose step is still running and repeats it
   * @param maxBackoff the longest wait between two attempts of a step
   * @param parkedFor the wait between two attempts of a step after the flip that the cell refuses for good (the target has no arrival
   *   to keep) once `maxAttempts` of them are spent: long, so that it is not hammered, and not never, so that a repaired cell completes it; also the wait of a retirement of a cell
@@ -42,7 +45,7 @@ case class UserMoveSettings(
     retryAfter: Duration = Duration.fromSeconds(600),
     pollInterval: Duration = Duration.fromSeconds(1),
     batchSize: Int = 64,
-    lease: Duration = Duration.fromSeconds(60),
+    lease: Duration = Duration.fromSeconds(180),
     maxBackoff: Duration = Duration.fromSeconds(300),
     parkedFor: Duration = Duration.fromSeconds(21600),
     tombstoneBatch: Int = 500,
@@ -88,6 +91,10 @@ object UserMoveSettings:
     else if settings.batchSize < settings.parallel then Some("user-moves.batch-size must be at least user-moves.parallel")
     else if settings.pollInterval.compareTo(Duration.Zero) <= 0 then Some("user-moves.poll-interval must be positive")
     else if settings.maxAttempts < 1 then Some("user-moves.max-attempts must be at least 1")
+    else if settings.callTimeout.compareTo(Duration.Zero) <= 0 || settings.transferTimeout.compareTo(Duration.Zero) <= 0 then
+      Some("user-moves.call-timeout and user-moves.transfer-timeout must be positive")
+    else if settings.lease.compareTo(settings.transferTimeout.multipliedBy(2).plus(settings.callTimeout)) <= 0 then
+      Some("user-moves.lease must be longer than twice user-moves.transfer-timeout plus user-moves.call-timeout")
     else None
 
   /** The batches one pruning pass of the records of former cells deletes at most, so that a long backlog is worked off over several passes

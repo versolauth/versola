@@ -34,7 +34,7 @@ import versola.central.configuration.edges.{
 }
 import versola.central.configuration.jwks.JwksService
 import versola.central.configuration.metadata.ServerMetadataService
-import versola.central.configuration.resources.{ResourceId, ResourceRecord, ResourceService}
+import versola.central.configuration.resources.{ResourceId, ResourceRecord, ResourceService, ResourceValidationError}
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.tenants.{TenantId, TenantRecord, TenantRepository}
 import versola.central.configuration.topology.CellRegistry
@@ -821,7 +821,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         ).addHeader(Header.ContentType(MediaType.application.json)),
         principal = Some(staffToken()),
         expectedStatus = Status.Conflict,
-        setup = services => services.resources.updateResource.failsWith(java.sql.SQLException("duplicate key", "23505")),
+        setup = services => services.resources.updateResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
       ),
       testCase(
         description = "an edge whose certificate names only the edge, not its group, is 401",

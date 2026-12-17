@@ -7,6 +7,7 @@ export const MOVE_PHASES: Array<{ id: UserMovePhase; label: string; text: string
   { id: 'exported', label: 'Exported', text: 'The user\'s data is read from the old cell as one sealed envelope.' },
   { id: 'arrived', label: 'Arrived', text: 'The new cell holds the data; the directory still names the old cell.' },
   { id: 'flipped', label: 'Flipped', text: 'The directory names the new cell. The old cell does not serve the user until it completes.' },
+  { id: 'kept', label: 'Kept', text: 'The new cell holds the user and serves them. The old cell still has its copy to drop.' },
   { id: 'done', label: 'Done', text: 'The old cell dropped what it held.' },
   { id: 'abandoning', label: 'Abandoning', text: 'The move is being undone: the new cell forgets the user and the old cell serves them again.' },
   { id: 'failed', label: 'Failed', text: 'Abandoned before the directory was changed: the old cell serves the user again.' },

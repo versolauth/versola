@@ -18,9 +18,9 @@ object CellRegistrySpec extends UnitSpecBase:
       ZIO.scoped:
         for
           _ <- repository.getHandoffKeys.succeedsWith(Vector.empty)
-          _ <- repository.getCells.returnsZIOOnCall:
-            case 1 => ZIO.succeed(Vector(kz1, kz2))
-            case _ => ZIO.succeed(Vector(kz1))
+          _ <- repository.getTopology.returnsZIOOnCall:
+            case 1 => ZIO.succeed(TestCentralConfig.topologyOf(Vector(kz1, kz2)))
+            case _ => ZIO.succeed(TestCentralConfig.topologyOf(Vector(kz1)))
           registry <- CellRegistry.live.build.provideSome[Scope](
             ZLayer.succeed[TopologyRepository](repository),
             ZLayer.succeed(TestCentralConfig.config),
@@ -44,9 +44,9 @@ object CellRegistrySpec extends UnitSpecBase:
       val repository = stub[TopologyRepository]
       ZIO.scoped:
         for
-          _ <- repository.getCells.returnsZIOOnCall:
-            case 1 => ZIO.succeed(Vector(kz1))
-            case _ => ZIO.succeed(Vector(kz1, kz2))
+          _ <- repository.getTopology.returnsZIOOnCall:
+            case 1 => ZIO.succeed(TestCentralConfig.topologyOf(Vector(kz1)))
+            case _ => ZIO.succeed(TestCentralConfig.topologyOf(Vector(kz1, kz2)))
           _ <- repository.getHandoffKeys.returnsZIOOnCall:
             case 1 => ZIO.succeed(Vector(keyOf(kz1)))
             case _ => ZIO.succeed(Vector(keyOf(kz1), keyOf(kz2)))
@@ -57,14 +57,14 @@ object CellRegistrySpec extends UnitSpecBase:
           before <- registry.handoffKeys
           _ <- registry.sync()
           after <- registry.handoffKeys
-          reads = (repository.getCells.calls.size, repository.getHandoffKeys.calls.size)
+          reads = (repository.getTopology.calls.size, repository.getHandoffKeys.calls.size)
           _ <- registry.all *> registry.handoffKeys
         yield assertTrue(
           before.keySet == Set(kz1.id),
           after.keySet == Set(kz1.id, kz2.id),
           after(kz2.id).map(_.keyId) == Vector("key-of-kz-2"),
           // reading the registry does not read the repository again
-          repository.getCells.calls.size == reads._1,
+          repository.getTopology.calls.size == reads._1,
           repository.getHandoffKeys.calls.size == reads._2,
         )
     },

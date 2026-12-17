@@ -26,8 +26,21 @@ trait CellRegistry:
     * instant of the request. The private half is as stored, encrypted at rest; it is decrypted for the one answer that carries it. */
   def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]]
 
+  /** The whole topology as of the last reload: partitions, regions, cells, the region of each edge and the retired cells. What the edges' cells sync is answered
+    * from, so that it reads no database (every notification of a change of any of these reloads it, see `V1050`). */
+  def topology: UIO[Topology]
+
   /** The cells and their keys as one read (what [[all]] and [[handoffKeys]] are two reads of), with the digest the cells sync's version is made from. */
-  def snapshot: UIO[CellRegistry.Snapshot] = all.zipWith(handoffKeys)((cells, keys) => CellRegistry.Snapshot(cells = cells, handoffKeys = keys))
+  def snapshot: UIO[CellRegistry.Snapshot] =
+    all.zipWith(handoffKeys)((cells, keys) =>
+      CellRegistry.Snapshot(
+        topology = Topology(partitions = Vector.empty, regions = Vector.empty, cells = cells, edgeRegions = Map.empty, retired = Vector.empty),
+        handoffKeys = keys,
+      ),
+    )
+
+  /** The ids of the cells that were deleted: an id that is never registered again, and never claimed in. */
+  def retiredIds: UIO[Set[CellId]] = topology.map(_.retired.map(_.cellId).toSet)
 
   /** Reloads the cache from the repository: what a `cell_change` notification asks for. */
   def sync(): Task[Unit]
@@ -44,7 +57,9 @@ object CellRegistry:
       yield Impl(cache, repository)
 
   /** What is replaced as one: the cells and their keys, so that a cell is never seen with the key of another read. */
-  final case class Snapshot(cells: Vector[CellRecord], handoffKeys: Map[CellId, Vector[CellHandoffKey]]):
+  final case class Snapshot(topology: Topology, handoffKeys: Map[CellId, Vector[CellHandoffKey]]):
+    def cells: Vector[CellRecord] = topology.cells
+
     /** A digest of everything a cells sync answer holds of these (the cells, their public keys, the public handoff keys with their ids and
       * `sign_from`), worked out once for the snapshot and not per request. Never the private halves. */
     lazy val digest: String =
@@ -72,17 +87,20 @@ object CellRegistry:
 
   object Snapshot:
     /** The keys are read first: a cell created between the two reads is seen without a key until the notification of its own creation
-      * replaces the snapshot, which is the safe side (it cannot hand over yet), and no key is ever seen without its cell being looked up. */
+      * replaces the snapshot, which is the safe side (it cannot hand over yet), and no key is ever seen without its cell being looked up. The rest is one
+      * read of one snapshot of the database ([[TopologyRepository.getTopology]]). */
     def read(repository: TopologyRepository): Task[Snapshot] =
       for
         keys <- repository.getHandoffKeys
-        cells <- repository.getCells
-      yield Snapshot(cells = cells, handoffKeys = keys.groupBy(_.cellId))
+        topology <- repository.getTopology
+      yield Snapshot(topology = topology, handoffKeys = keys.groupBy(_.cellId))
 
   class Impl(cache: ReloadingCache[Snapshot], repository: TopologyRepository) extends CellRegistry:
     override def all: UIO[Vector[CellRecord]] = cache.get.map(_.cells)
 
     override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = cache.get.map(_.handoffKeys)
+
+    override def topology: UIO[Topology] = cache.get.map(_.topology)
 
     override def snapshot: UIO[Snapshot] = cache.get
 

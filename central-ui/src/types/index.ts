@@ -588,7 +588,7 @@ export interface RetiredCell {
   retiredAt: string;
 }
 
-export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed';
+export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'kept' | 'abandoning' | 'done' | 'failed';
 export type UserMoveReason = 'admin' | 'drain' | 'rebalance';
 export type UserMoveError = 'depart_failed' | 'depart_busy' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
   | 'user_gone' | 'flip_failed' | 'complete_failed' | 'cell_unavailable' | 'source_changed' | 'departure_exists' | 'arrive_rejected' | 'arrive_too_large' | 'export_too_large'

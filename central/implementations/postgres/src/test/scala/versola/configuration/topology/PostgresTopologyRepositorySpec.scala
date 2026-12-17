@@ -2,6 +2,7 @@ package versola.configuration.topology
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.topology.{CellHandoffKey, TopologyRepositorySpec}
 import versola.configuration.edges.PostgresEdgeRepository
 import versola.util.postgres.{NotificationEvent, PostgresNotificationListener, PostgresSpec}
@@ -115,5 +116,29 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           } ==
             List.fill(3)(("cell_change", "")),
         ))
+      } @@ TestAspect.withLiveClock,
+      test(
+        "a change of a partition, a region, a retired cell or the region of an edge is announced as a change of the cells: the cells sync of the edges is answered from what is reloaded",
+      ) {
+        (for
+          xa <- ZIO.service[TransactorZIO]
+          listener <- PostgresNotificationListener.make(List("cell_change")).provideSome[Scope](PostgresSpec.config)
+          events <- Queue.unbounded[NotificationEvent]
+          _ <- listener.notifications.runForeach(events.offer(_).unit).fork
+          _ <- events.take
+          // what an earlier statement announced is not what the next one is credited with
+          announced = (action: Task[Any]) =>
+            ZIO.sleep(300.millis) *> events.takeAll *> action *>
+              events.take.timeoutFail(RuntimeException("no notification"))(5.seconds).map:
+                case NotificationEvent.Received(notification) => (notification.getName, notification.getParameter)
+                case other => (other.toString, "")
+          partition <- announced(env.repository.createPartition(kz))
+          region <- announced(env.repository.createRegion(almaty))
+          site = EdgeId("topology-spec-site")
+          _ <- edge(env, site)
+          regionOfEdge <- announced(env.repository.setEdgeRegion(site, Some(almaty.id)))
+          retired <-
+            announced(xa.connect(sql"INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES ('topology-spec-gone', NULL, now())".update.run()))
+        yield assertTrue(List(partition, region, regionOfEdge, retired) == List.fill(4)(("cell_change", ""))))
       } @@ TestAspect.withLiveClock,
     )

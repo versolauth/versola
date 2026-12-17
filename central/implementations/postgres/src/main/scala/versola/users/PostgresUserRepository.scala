@@ -2,6 +2,7 @@ package versola.users
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.PostgresErrors
 import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellId
@@ -24,7 +25,6 @@ import versola.util.postgres.BasicCodecs
 import zio.json.EncoderOps
 import zio.{Duration, IO, Schedule, Task, ZLayer}
 
-import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
 
@@ -139,7 +139,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
         identifiers.sorted(using DirectoryIdentifier.storageOrder).foreach(insertIdentifierSql(user.id, _))
         enqueueEventSql(user.id, eventId, event)
     .mapError:
-      case e if PostgresUserRepository.isUniqueViolation(e) => UserConflict
+      case e if PostgresErrors.isUniqueViolation(e) => UserConflict
       case e => e
 
   override def claim(identifiers: List[DirectoryIdentifier], candidate: UserDirectoryRecord): IO[UserIndexConflict | Throwable, UserDirectoryRecord] =
@@ -149,7 +149,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
       // of the same identifiers do not wait for each other; a deadlock that happens all the same (a claim and a change of the identifiers of the
       // user that holds them) is the other one's victim, and asked again.
       .retry(Schedule.recurWhile[Throwable](error =>
-        PostgresUserRepository.isUniqueViolation(error) || PostgresUserRepository.isDeadlock(error),
+        PostgresErrors.isUniqueViolation(error) || PostgresErrors.isDeadlock(error),
       ) && Schedule.recurs(3))
       .mapError:
         case PostgresUserRepository.IndexConflict => UserIndexConflict
@@ -157,7 +157,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
 
   /** A transaction chosen as the victim of a deadlock (`40P01`) did nothing and is asked again, a few times. */
   private def retryingDeadlock[A](transaction: Task[A]): Task[A] =
-    transaction.retry(Schedule.recurWhile[Throwable](PostgresUserRepository.isDeadlock) && Schedule.recurs(3))
+    transaction.retry(Schedule.recurWhile[Throwable](PostgresErrors.isDeadlock) && Schedule.recurs(3))
 
   private def attemptClaim(identifiers: List[DirectoryIdentifier], candidate: UserDirectoryRecord): Task[UserDirectoryRecord] =
     xa.transactMeasured("claim-user-identifiers"):
@@ -193,7 +193,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
         enqueueOrdered(id = id, previous = previous, drawn = eventId, event = event)
     .mapError:
       case PostgresUserRepository.NotFound => UserNotFound
-      case e if PostgresUserRepository.isUniqueViolation(e) => UserConflict
+      case e if PostgresErrors.isUniqueViolation(e) => UserConflict
       case e => e
 
   override def delete(id: UserId): Task[Unit] =
@@ -232,8 +232,8 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
     yield ()
 
   /** Atomically claims a batch by pushing `next_attempt_at` forward by `leaseSeconds`.
-    * Processes events in per-user FIFO order. The events of a user with an unfinished move are not claimed: they wait, and are
-    * delivered to the cell the directory names once the move is over (versolauth/versola#1051).
+    * Processes events in per-user FIFO order. The events of a user with an unfinished move that is not yet `kept` are not claimed: they wait, and are
+    * delivered to the cell the directory names once the move is over (or kept: the directory names the target, which holds the arrival for good) (versolauth/versola#1051).
     */
   override def claimDueEvents(limit: Int, lease: Duration): Task[Vector[OutboxRecord]] =
     val leaseSeconds = lease.toSeconds
@@ -251,7 +251,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
               AND NOT EXISTS (
                 SELECT 1 FROM user_moves m
                 WHERE m.user_id = u1.user_id
-                AND m.phase NOT IN ('done', 'failed')
+                AND m.phase NOT IN ('done', 'failed', 'kept')
               )
               ORDER BY id
               LIMIT $limit
@@ -310,18 +310,6 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
 object PostgresUserRepository:
   val live: ZLayer[TransactorZIO & SecureRandom, Nothing, UserRepository] =
     ZLayer.fromFunction(PostgresUserRepository(_, _))
-
-  private val UniqueViolationSqlState = "23505"
-
-  private val DeadlockSqlState = "40P01"
-
-  private def isDeadlock(t: Throwable): Boolean = t match
-    case sql: SQLException => sql.getSQLState == DeadlockSqlState
-    case _ => Option(t.getCause).exists(isDeadlock)
-
-  private def isUniqueViolation(t: Throwable): Boolean = t match
-    case sql: SQLException => sql.getSQLState == UniqueViolationSqlState
-    case _ => Option(t.getCause).exists(isUniqueViolation)
 
   /** Raised inside the patch transaction (rolling it back) when the user row does not exist. */
   private case object NotFound extends RuntimeException("User not found in index")

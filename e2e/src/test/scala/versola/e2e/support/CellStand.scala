@@ -393,8 +393,9 @@ object CellStand:
         _ <- accepted("the stand's partition", partition, Status.Conflict)
         region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(Partition)))
         _ <- accepted("the stand's region", region)
-        one <- central.post("/configuration/cells", first)
+        one <- central.post("/configuration/cells", closed(first))
         _ <- accepted("the first cell", one)
+        _ <- opened(central, first)
         two <- central.post("/configuration/cells", second)
         _ <- accepted("the second cell", two)
         _ <- edge.syncConfiguration
@@ -419,11 +420,22 @@ object CellStand:
       _ <- accepted("the stand's region", region, Status.Conflict)
       one <- central.post(
         "/configuration/cells",
-        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
+        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "closed", weight = 100, publicKey = firstPublicKey),
       )
       _ <- accepted("the first cell", one)
+      _ <- opened(
+        central,
+        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
+      )
       _ <- edge.syncConfiguration
     yield ()
+
+  /** A cell is registered closed and then opened: a cell put into the state that takes users is asked what it is configured with (what central does
+    * for any cell it opens), which it can be asked only once it is registered, so a cell created `open` is refused. Central takes a registered cell
+    * into its memory on a notification, so the opening is tried again for a short while. */
+  private def opened(central: CentralApi, openCell: Json.Obj): Task[Unit] =
+    central.put("/configuration/cells", openCell).flatMap(accepted("opening the first cell", _))
+      .retry(Schedule.spaced(500.millis) && Schedule.recurs(40))
 
   /** Registers the second cell only, for a stand whose first cell is already registered ([[registerFirstCell]]). It stays registered when the scope
     * closes (the process is stopped): the caller, a run on a stand that is thrown away afterwards, owns the registrations. A release that calls central

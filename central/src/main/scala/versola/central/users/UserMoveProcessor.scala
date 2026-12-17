@@ -153,6 +153,9 @@ object UserMoveProcessor:
   private val claimsReleased = Metric.counter("central_user_claims_released_total")
   private val finished = Metric.counter("central_user_moves_finished_total")
 
+  /** Users released from the directory because the cell it placed them in was deleted as lost. */
+  private val orphansReleased = Metric.counter("central_user_orphans_released_total")
+
   /** The source's rows were not what the target was given although the source holds the user's lock: a broken invariant, to be alerted on. */
   private val redelivered = Metric.counter("central_user_move_redelivered_total")
 
@@ -263,6 +266,22 @@ object UserMoveProcessor:
       Clock.instant.flatMap(now => batches(now.minus(AuditSources.Retention), UserMoveSettings.MaxPruneBatches)).catchAllCause: cause =>
         ZIO.logWarningCause("the records of the cells users left could not be pruned", cause)
 
+    /** Releases the users the directory still places in a cell that was deleted as lost ([[UserMoveRepository.releaseOrphans]]): in batches of
+      * [[UserMoveSettings.formerCellsBatch]], at most [[UserMoveSettings.MaxPruneBatches]] of them in a pass, so that a cell of many users is worked off over several
+      * passes and a pass never holds the instance. One line when a pass released any (an event no request owns), and the count of them. A failure is logged and
+      * the next pass tries again. */
+    private[users] def releaseOrphans: UIO[Unit] =
+      def batches(left: Int, released: Int): Task[Int] =
+        if left == 0 then ZIO.succeed(released)
+        else
+          repo.releaseOrphans(settings.formerCellsBatch).flatMap: count =>
+            if count >= settings.formerCellsBatch then batches(left - 1, released + count) else ZIO.succeed(released + count)
+      batches(UserMoveSettings.MaxPruneBatches, 0).flatMap: released =>
+        orphansReleased.incrementBy(released.toLong) *>
+          ZIO.logWarning(s"$released user(s) of a deleted cell were released from the directory").when(released > 0).unit
+      .catchAllCause: cause =>
+        ZIO.logWarningCause("the users of a deleted cell could not be released", cause)
+
     /** `central_user_moves{phase}`: how many moves are at each unfinished phase. A move that stays `flipped` is the alert. */
     private def report: UIO[Unit] =
       repo.countUnfinishedByPhase
@@ -306,12 +325,12 @@ object UserMoveProcessor:
       val run: IO[StepFailed, Option[Instant]] = move.phase match
         case MovePhase.Abandoning => cleaningUp(move).as(None)
         // the instance that gave up could not abandon the move, or died before it did
-        case phase if phase != MovePhase.Flipped && move.attempts >= settings.maxAttempts =>
+        case phase if beforeFlip(phase) && move.attempts >= settings.maxAttempts =>
           abandon(move, move.error.getOrElse(MoveError.DepartFailed)).as(None)
         case MovePhase.Leaving if move.departedAt.isEmpty => departing(move)
         case MovePhase.Leaving | MovePhase.Exported => exportAndArrive(move)
         case MovePhase.Arrived => verifyAndFlip(move)
-        case MovePhase.Flipped => completing(move).as(None)
+        case MovePhase.Flipped | MovePhase.Kept => completing(move).as(None)
         case MovePhase.Done | MovePhase.Failed => ZIO.none
       run.catchAll(failed => failure(failed).as(None))
 
@@ -396,7 +415,10 @@ object UserMoveProcessor:
               _ <- stillAt(Step.Arrive, move, MovePhase.Arrived)
               _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, current.envelope))
               now <- Clock.instant
-              stored <- at(Step.Arrive, move)(repo.redelivered(userId = move.userId, moveId = move.moveId, digest = current.digest, now = now))
+              stored <- at(
+                Step.Arrive,
+                move,
+              )(repo.redelivered(userId = move.userId, moveId = move.moveId, digest = current.digest, now = now, notBefore = leaseFrom(now)))
               // not at `arrived` any more: another instance took the move over, and what it does is not undone from here
               _ <- ZIO.when(stored)(verify(move, Some(current.digest), redeliveries + 1))
             yield ()
@@ -415,17 +437,27 @@ object UserMoveProcessor:
           case FlipResult.NotArrived => ZIO.none
       yield flipped
 
+    /** After the flip: the target is told to keep the arrival, which is recorded (`kept`: from here the target is the user's cell for good, and the user's
+      * writes and events are served by it whatever the source does), and then the source is told to drop its copy (`done`). A source that is down delays only the
+      * last, which is retried with a backoff, and holds nobody. */
     private def completing(move: UserMove): IO[StepFailed, Unit] =
       for
-        _ <- stillAt(Step.Keep, move, MovePhase.Flipped)
-        _ <- at(Step.Keep, move)(unlessGone(client.keepArrival(move.toCell, move.userId, move.moveId)))
+        kept <-
+          if move.phase == MovePhase.Kept then ZIO.succeed(move)
+          else
+            for
+              _ <- stillAt(Step.Keep, move, MovePhase.Flipped)
+              _ <- at(Step.Keep, move)(unlessGone(client.keepArrival(move.toCell, move.userId, move.moveId)))
+              recorded <- advance(Step.Keep, move, MovePhase.Flipped, MovePhase.Kept)
+              _ <- ZIO.fail(StepFailed(Step.Keep, MoveTakenOver, move)).unless(recorded)
+            yield move.copy(phase = MovePhase.Kept, attempts = 0, error = None)
         // an empty digest says nothing was recorded (the row of a move that did not go through `arrived`): the source then reports
         // the rows as changed, which is the safe thing to say of rows nobody compared
-        digest = move.digest.getOrElse("")
+        digest = kept.digest.getOrElse("")
         // a move with no recorded delivery has no instant either, and no digest to compare: any instant says "changed"
-        liveAt <- move.liveAt.fold(Clock.instant)(ZIO.succeed(_))
-        _ <- at(Step.Complete, move)(unlessGone(client.completeDeparture(move.fromCell, move.userId, move.moveId, digest, liveAt)))
-        done <- advance(Step.Complete, move, MovePhase.Flipped, MovePhase.Done)
+        liveAt <- kept.liveAt.fold(Clock.instant)(ZIO.succeed(_))
+        _ <- at(Step.Complete, kept)(unlessGone(client.completeDeparture(kept.fromCell, kept.userId, kept.moveId, digest, liveAt)))
+        done <- advance(Step.Complete, kept, MovePhase.Kept, MovePhase.Done)
         _ <- ZIO.when(done)(finished.tagged(MetricLabel("outcome", "done")).increment)
       yield ()
 

@@ -128,7 +128,9 @@ object CellRetirementProcessor:
         .catchAllCause(cause => ZIO.logWarningCause("cell_retirements gauge could not be read", cause))
 
     /** A retirement this instance claimed, batch after batch until the cell says it is done, a step fails, or [[MaxBatchesPerPass]] batches are
-      * copied (the retirement is due again at once); the deletion follows the last batch. */
+      * copied (the retirement is released, so that it is due again at once); the deletion follows the last batch. The retirement is held for the lease
+      * for as long as the pass goes on (each batch stored makes it due only after [[UserMoveSettings.lease]] more), so that no other instance repeats
+      * the export and the import of the batch under way. */
     private[users] def drive(retirement: CellRetirement): Task[Unit] =
       def next(current: CellRetirement, batches: Int): Task[Unit] =
         if current.cursor.contains(Done) then deleting(current).catchAll(failure)
@@ -137,11 +139,14 @@ object CellRetirementProcessor:
             failed => failure(failed),
             {
               case Some(after) if batches < MaxBatchesPerPass => next(after, batches + 1)
-              case Some(_) => ZIO.unit
+              case Some(after) => release(after)
               case None => deleting(current.copy(cursor = Some(Done))).catchAll(failure)
             },
           )
       counting(retirement) *> next(retirement, 1)
+
+    private def release(retirement: CellRetirement): Task[Unit] =
+      Clock.instant.flatMap(repo.release(retirement.id, retirement.cursor, _)).unit
 
     /** What the cell says it holds, once, so that the console can show progress: best effort, a cell that does not answer leaves the total unknown. */
     private def counting(retirement: CellRetirement): UIO[Unit] =
@@ -174,7 +179,7 @@ object CellRetirementProcessor:
             cursor = Some(exported.next.getOrElse(Done)),
             copiedMore = exported.rows.toLong,
             now = now,
-            notBefore = now,
+            notBefore = now.plus(settings.lease),
           ))
         _ <- ZIO.fail(StepFailed(Step.Export, Gone, retirement)).unless(stored)
         _ <- copied.incrementBy(exported.rows.toLong)
@@ -234,6 +239,8 @@ object CellRetirementProcessor:
             state = if parked then RetirementState.Failed else RetirementState.Running,
             now = now,
             notBefore = now.plus(if parked then settings.parkedFor else backoff(attempts)),
+            // the cursor this pass read: a failure of a pass another instance has gone on from does not park the retirement
+            cursor = retirement.cursor,
           )
         yield ()
 

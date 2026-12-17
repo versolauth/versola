@@ -81,7 +81,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val env = Env()
       for
         _ <- env.held(Some("kz-2"))
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells("http://kz-2.internal:9003").getUserClaims.succeedsWith(Some(Json.Obj()))
         _ <- env.ofCells("http://kz-2.internal:9003").deleteUser.succeedsWith(())
         _ <- env.client.getUserClaims(userId)
@@ -102,7 +102,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a deletion addressed to a registered cell goes to that cell, whatever the directory says of the user") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz2).deleteUser.succeedsWith(())
         // The directory row is gone, as it is when the queued deletion is delivered.
         _ <- env.users.find.succeedsWith(None)
@@ -117,7 +117,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a deletion addressed to the cell the configured auth is, while it is not registered, or to no cell, goes to the configured auth") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.configured.deleteUser.succeedsWith(())
         _ <- env.client.deleteUserOf(Some(CellId("local-1")), userId)
         _ <- env.client.deleteUserOf(None, userId)
@@ -127,7 +127,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a user of no cell, of the unregistered cell the configured auth is, and one the directory does not have go to the configured auth") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.configured.getUserClaims.succeedsWith(None)
         _ <- env.held(None)
         _ <- env.client.getUserClaims(userId)
@@ -141,7 +141,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a user of a cell that is gone is asked of no auth: a read or a change fails, a deletion has nothing to delete") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.held(Some("kz-9"))
         read <- env.client.getUserClaims(userId).either
         change <- env.client.setPassword(userId, "irrelevant").either
@@ -161,7 +161,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val env = Env()
       for
         _ <- env.held(Some("kz-2"))
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz2).supersedeSession.succeedsWith(true)
         ended <- env.client.supersedeSession(userId, "c2lk")
       yield assertTrue(
@@ -174,7 +174,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a superseded session of a user of no cell, or of the unregistered cell the configured auth is, goes to the configured auth") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.configured.supersedeSession.succeedsWith(false)
         _ <- env.held(None)
         first <- env.client.supersedeSession(userId, "c2lk")
@@ -192,7 +192,7 @@ object CellAuthClientSpec extends UnitSpecBase:
         for
           _ <- ZIO.foreachDiscard(env.ofCells.values)(_.syncConfiguration().succeedsWith(()))
           _ <- env.configured.syncConfiguration().succeedsWith(())
-          _ <- env.topology.getCells.succeedsWith(registered)
+          _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(registered))
           _ <- env.client.syncConfiguration()
         yield (env.ofCells.values.map(_.syncConfiguration().calls.size).toList, env.configured.syncConfiguration().calls.size)
       val kz1Only = Vector(cells.head)
@@ -224,7 +224,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val env = Env()
       val settings = SettingsCheck(settings = None, patch = None)
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.configured.checkAntifraudListEntry.succeedsWith(CheckedListEntry("hashed", None))
         _ <- env.configured.checkAntifraudSettings.failsWith(AntifraudListError.Invalid("blockAt is out of range"))
         checked <- env.client.checkAntifraudListEntry(entryCheck)
@@ -240,7 +240,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a preview is asked of every cell and answers the sum of what they matched and saw, with the value of the first") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <-
           env.ofCells(kz1).previewAntifraudListEntry.succeedsWith(CheckedListEntry("hashed", Some(PreviewResponse(matched = Some(3), total = 100))))
         _ <- env.ofCells(kz2).previewAntifraudListEntry.succeedsWith(CheckedListEntry("hashed", Some(PreviewResponse(matched = Some(4), total = 50))))
@@ -254,7 +254,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a preview of a value no cell has a column for is not counted, and one cell that counts it is enough") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).previewAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.1", Some(PreviewResponse(matched = None, total = 100))))
         _ <- env.ofCells(kz2).previewAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.1", Some(PreviewResponse(matched = None, total = 50))))
         uncounted <- env.client.previewAntifraudListEntry(entryCheck)
@@ -263,7 +263,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a preview fails when one cell cannot answer: a sum without it would understate what the entry does") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <-
           env.ofCells(kz1).previewAntifraudListEntry.succeedsWith(CheckedListEntry("hashed", Some(PreviewResponse(matched = Some(3), total = 100))))
         _ <- env.ofCells(kz2).previewAntifraudListEntry.failsWith(new RuntimeException("kz-2 is down"))
@@ -273,7 +273,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a cell's refusal of an entry fails the preview with that refusal") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).previewAntifraudListEntry.failsWith(AntifraudListError.Invalid("not an IP address"))
         _ <- env.ofCells(kz2).previewAntifraudListEntry.failsWith(AntifraudListError.Invalid("not an IP address"))
         failed <- env.client.previewAntifraudListEntry(entryCheck).either
@@ -282,7 +282,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a preview goes to the configured auth when there is no cell") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         _ <- env.configured.previewAntifraudListEntry.succeedsWith(CheckedListEntry("v", Some(PreviewResponse(matched = Some(1), total = 2))))
         previewed <- env.client.previewAntifraudListEntry(entryCheck)
       yield assertTrue(
@@ -297,7 +297,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val early = Instant.parse("2026-11-01T00:00:00Z")
       val late = Instant.parse("2026-11-02T00:00:00Z")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).antifraudListHits.succeedsWith(List(ListHits(id = shared, count = 3, lastAt = late)))
         _ <- env.ofCells(kz2).antifraudListHits.succeedsWith(
           List(ListHits(id = shared, count = 4, lastAt = early), ListHits(id = onlyInKz2, count = 1, lastAt = early)),
@@ -313,7 +313,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val shared = UUID.fromString("00000000-0000-0000-0000-0000000000e1")
       val at = Instant.parse("2026-11-01T00:00:00Z")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).antifraudListHits.succeedsWith(List(ListHits(id = shared, count = 3, lastAt = at)))
         _ <- env.ofCells(kz2).antifraudListHits.failsWith(new RuntimeException("kz-2 is down"))
         hits <- env.client.antifraudListHits(List(shared))
@@ -322,7 +322,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("the reset of the counters goes to every cell and answers the highest generation") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).resetAntifraudCounters.succeedsWith(ResetCountersResponse(5))
         _ <- env.ofCells(kz2).resetAntifraudCounters.succeedsWith(ResetCountersResponse(9))
         answer <- env.client.resetAntifraudCounters(reset)
@@ -335,7 +335,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("the reset fails when one cell cannot be reached: the operator is not told it is done while a cell still counts") {
       val env = Env("kz-1")
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).resetAntifraudCounters.succeedsWith(ResetCountersResponse(5))
         _ <- env.ofCells(kz2).resetAntifraudCounters.failsWith(new RuntimeException("kz-2 is down"))
         failed <- env.client.resetAntifraudCounters(reset).either
@@ -344,7 +344,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("the reset goes to the configured auth when there is no cell") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         _ <- env.configured.resetAntifraudCounters.succeedsWith(ResetCountersResponse(2))
         answer <- env.client.resetAntifraudCounters(reset)
       yield assertTrue(answer == ResetCountersResponse(2), env.configured.resetAntifraudCounters.calls == List(reset))
@@ -352,7 +352,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("the status of the cells lists every registered cell with what its auth says, in the order of the topology") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).antifraudStatus.succeedsWith(statusOf(version = 7))
         _ <- env.ofCells(kz2).antifraudStatus.succeedsWith(statusOf(version = 6))
         listed <- env.client.antifraudStatusOfCells
@@ -367,7 +367,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a cell that does not answer is listed with the reason and no status, and the others are still answered") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).antifraudStatus.succeedsWith(statusOf(version = 7))
         _ <- env.ofCells(kz2).antifraudStatus.failsWith(new RuntimeException("connection refused"))
         listed <- env.client.antifraudStatusOfCells
@@ -381,7 +381,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a cell that refuses the question is listed with the refusal, and a long reason is cut") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).antifraudStatus.failsWith(AntifraudListError.Invalid("not today"))
         _ <- env.ofCells(kz2).antifraudStatus.failsWith(new RuntimeException("x" * 500))
         listed <- env.client.antifraudStatusOfCells
@@ -395,7 +395,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("with no cell registered there is none to list") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(Vector.empty)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
         listed <- env.client.antifraudStatusOfCells
       yield assertTrue(listed == Nil)
     },
@@ -408,9 +408,9 @@ object CellAuthClientSpec extends UnitSpecBase:
       ZIO.scoped:
         for
           _ <- repository.getHandoffKeys.succeedsWith(Vector.empty)
-          _ <- repository.getCells.returnsZIOOnCall:
-            case 1 => ZIO.succeed(cells)
-            case _ => ZIO.succeed(cells :+ cell("kz-3", "http://kz-3.internal:9003"))
+          _ <- repository.getTopology.returnsZIOOnCall:
+            case 1 => ZIO.succeed(TestCentralConfig.topologyOf(cells))
+            case _ => ZIO.succeed(TestCentralConfig.topologyOf(cells :+ cell("kz-3", "http://kz-3.internal:9003")))
           _ <- kz3.depart.succeedsWith(())
           registry <- CellRegistry.live.build.provideSome[Scope](
             ZLayer.succeed[TopologyRepository](repository),
@@ -426,7 +426,7 @@ object CellAuthClientSpec extends UnitSpecBase:
           after.isRight,
           kz3.depart.calls == List((CellId("kz-3"), userId, CellId("kz-1"), moveId)),
           // the two reads are the registry's own (the load and the notification): the calls did not read the cells
-          repository.getCells.calls.size == 2,
+          repository.getTopology.calls.size == 2,
         )
     },
     test("the client of a cell that was deleted, or whose address changed, is dropped when the registry changes, and no other") {
@@ -439,11 +439,11 @@ object CellAuthClientSpec extends UnitSpecBase:
       ZIO.scoped:
         for
           _ <- repository.getHandoffKeys.succeedsWith(Vector.empty)
-          _ <- repository.getCells.returnsZIOOnCall:
-            case 1 => ZIO.succeed(cells)
+          _ <- repository.getTopology.returnsZIOOnCall:
+            case 1 => ZIO.succeed(TestCentralConfig.topologyOf(cells))
             // kz-1 moved to another address, kz-2 is gone
-            case 2 => ZIO.succeed(Vector(cell("kz-1", "http://kz-1.other:9003")))
-            case _ => ZIO.succeed(Vector.empty)
+            case 2 => ZIO.succeed(TestCentralConfig.topologyOf(Vector(cell("kz-1", "http://kz-1.other:9003"))))
+            case _ => ZIO.succeed(TestCentralConfig.topologyOf(Vector.empty))
           registry <- CellRegistry.live.build.provideSome[Scope](
             ZLayer.succeed[TopologyRepository](repository),
             ZLayer.succeed(TestCentralConfig.config),
@@ -506,7 +506,7 @@ object CellAuthClientSpec extends UnitSpecBase:
           seen <- Ref.make(List.empty[(String, String)])
           tokens <- ZIO.service[AuthTokenService].provide(ZLayer.succeed(config) >>> AuthTokenService.live)
           http = ZClient.fromDriver(driver(seen))
-          _ <- topology.getCells.succeedsWith(cells)
+          _ <- topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
           client = CellAuthClient(
             configured = AuthClient.Impl(
               http,
@@ -551,7 +551,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")
       val sealedRows = AuthClient.DepartureExport("e", "d", Instant.EPOCH)
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- ZIO.foreach(env.ofCells.values.toList)(c =>
           c.depart.succeedsWith(()) *> c.arrive.succeedsWith(()) *> c.exportDeparture.succeedsWith(sealedRows) *> c.keepArrival.succeedsWith(()) *>
             c.completeDeparture.succeedsWith(()) *> c.discardArrival.succeedsWith(()),
@@ -583,7 +583,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("the fingerprints of a cell are asked of that cell and no other, and of a cell that is not registered they fail") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells.values.foldLeft(ZIO.unit: UIO[Unit])((done, c) => done *> c.fingerprints.succeedsWith(Map("issuer" -> "aa")))
         answered <- env.client.fingerprints(CellId("kz-2"))
         missing <- env.client.fingerprints(CellId("kz-9")).either
@@ -598,7 +598,7 @@ object CellAuthClientSpec extends UnitSpecBase:
     test("a call of a move to a cell that is not registered fails and does not fall back to the configured auth") {
       val env = Env()
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         departed <- env.client.depart(CellId("kz-9"), userId, CellId("kz-2"), UUID.randomUUID()).either
         summarised <- env.client.departuresSummary(CellId("kz-9")).either
       yield assertTrue(
@@ -613,7 +613,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val query = versola.central.audit.UserAuditEventsQuery(from = None, to = Some(Instant.parse("2026-11-03T08:35:00Z")), cursor = None, limit = 10)
       val page = versola.central.audit.UserAuditEventsResponse(events = Nil, nextCursor = None, retentionFrom = Instant.parse("2026-10-28T00:00:00Z"))
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.ofCells(kz1).getUserAuditEvents.succeedsWith(page)
         _ <- env.ofCells(kz1).getUserAuditSummary.succeedsWith(Json.Obj())
         _ <- env.client.getUserAuditEventsOf(CellId("kz-1"), userId, query)
@@ -631,7 +631,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val env = Env()
       val query = versola.central.audit.UserAuditEventsQuery(from = None, to = None, cursor = None, limit = 10)
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         events <- env.client.getUserAuditEventsOf(CellId("kz-9"), userId, query).either
         summary <- env.client.getUserAuditSummaryOf(CellId("kz-9"), userId, None, None).either
       yield assertTrue(
@@ -645,7 +645,7 @@ object CellAuthClientSpec extends UnitSpecBase:
       val query = versola.central.audit.UserAuditEventsQuery(from = None, to = None, cursor = None, limit = 10)
       val page = versola.central.audit.UserAuditEventsResponse(events = Nil, nextCursor = None, retentionFrom = Instant.parse("2026-10-28T00:00:00Z"))
       for
-        _ <- env.topology.getCells.succeedsWith(cells)
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
         _ <- env.configured.getUserAuditEvents.succeedsWith(page)
         read <- env.client.getUserAuditEventsOf(CellId("local-1"), userId, query)
       yield assertTrue(read == page, env.configured.getUserAuditEvents.calls == List((userId, query)))

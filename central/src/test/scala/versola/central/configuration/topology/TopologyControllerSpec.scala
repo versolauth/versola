@@ -108,7 +108,11 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   /** The `If-None-Match` of a caller that is the cell kz-1 and has the answer to `at`: the epoch, where a test's clock starts, unless a case is about time. */
   private def currentVersionEtag(keys: Map[CellId, Vector[CellHandoffKey]], at: Instant = Instant.EPOCH): String =
-    CellsSyncVersion.etag(CellRegistry.Snapshot(cells = Vector(cell, kz2Cell), handoffKeys = keys).versionFor(Some(cell.id), at))
+    CellsSyncVersion.etag(CellRegistry.Snapshot(
+      topology =
+        Topology(partitions = Vector.empty, regions = Vector.empty, cells = Vector(cell, kz2Cell), edgeRegions = Map.empty, retired = Vector.empty),
+      handoffKeys = keys,
+    ).versionFor(Some(cell.id), at))
 
   private val cell = CellRecord(
     id = CellId("kz-1"),

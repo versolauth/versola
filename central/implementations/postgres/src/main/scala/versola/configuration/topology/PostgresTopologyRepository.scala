@@ -7,6 +7,7 @@ import versola.central.configuration.topology.{
   CellCreation,
   CellHandoffKey,
   CellId,
+  CellKeys,
   CellRecord,
   CellState,
   CellUpdate,
@@ -114,45 +115,66 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
         keyIds.foreach(keyId => sql"DELETE FROM cell_handoff_keys WHERE key_id = $keyId".update.run()),
     ).unit
 
+  /** The other cells' keys, read under the lock that serialises the writes of cells' keys, which this takes: what is read stays true until this commits, as
+    * far as any writer of a cell's keys goes. The clash with them ([[CellKeys.clash]]), if any. */
+  private def keyClash(record: CellRecord)(using DbCon): Option[String] =
+    sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext('cell-keys'))) AS locked".query[Int].run()
+    val others = sql"""
+      SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+      FROM cells WHERE id <> ${record.id} ORDER BY id
+    """.query[CellRecord].run()
+    CellKeys.clash(record, others)
+
   override def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[CellCreation] =
     xa.transactMeasured("create-cell"):
-      val created =
-        sql"""
+      keyClash(record) match
+        case Some(reason) => CellCreation.KeyClash(reason)
+        case None => insertCell(record, handoffKey)
+
+  private def insertCell(record: CellRecord, handoffKey: CellHandoffKey)(using DbCon): CellCreation =
+    val created =
+      sql"""
         INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
         VALUES (${record.id}, ${record.regionId}, ${record.internalUrl}, ${record.mtlsUrl}, ${record.trustedCertificates},
                 ${record.state}, ${record.weight}, ${record.publicKeys})
         ON CONFLICT (id) DO NOTHING
       """.update.run() > 0
-      // Read after the insert, not before: when a retirement of this very id was in flight, the insert waited for its delete of the row and went
-      // on once it committed, and only a read made now (a statement of its own, after that commit) sees the row it wrote to `retired_cells`.
-      // The row inserted above is this transaction's lock of the cell, taken in the order of ids like every other lock of these rows.
-      val retired = sql"SELECT COUNT(*) FROM retired_cells WHERE cell_id = ${record.id} OR heir = ${record.id}".query[Long].run().head > 0
-      if !created then CellCreation.Exists
-      else if retired then
-        // nothing of the cell is kept
-        sql"DELETE FROM cells WHERE id = ${record.id}".update.run()
-        CellCreation.Retired
-      else
-        // The key is written only with the cell it was made for: one that already exists keeps the key it has.
-        insertHandoffKey(handoffKey)
-        CellCreation.Created
+    // Read after the insert, not before: when a retirement of this very id was in flight, the insert waited for its delete of the row and went
+    // on once it committed, and only a read made now (a statement of its own, after that commit) sees the row it wrote to `retired_cells`.
+    // The row inserted above is this transaction's lock of the cell, taken in the order of ids like every other lock of these rows.
+    val retired = sql"SELECT COUNT(*) FROM retired_cells WHERE cell_id = ${record.id} OR heir = ${record.id}".query[Long].run().head > 0
+    if !created then CellCreation.Exists
+    else if retired then
+      // nothing of the cell is kept
+      sql"DELETE FROM cells WHERE id = ${record.id}".update.run()
+      CellCreation.Retired
+    else
+      // The key is written only with the cell it was made for: one that already exists keeps the key it has.
+      insertHandoffKey(handoffKey)
+      CellCreation.Created
 
   override def updateCell(record: CellRecord): Task[CellUpdate] =
     xa.transactMeasured("update-cell"):
-      // the row's lock is the one `retireCell` and the start of a retirement take, so that what they read of the state stays true until they commit
-      if !lockCell(record.id) then CellUpdate.NoSuchCell
-      else if record.state != CellState.Closed &&
-        sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${record.id}".query[Long].run().head > 0
-      then CellUpdate.Retiring
-      else
-        sql"""
-          UPDATE cells
-          SET internal_url = ${record.internalUrl}, mtls_url = ${record.mtlsUrl},
-              trusted_certificates = ${record.trustedCertificates}, state = ${record.state}, weight = ${record.weight},
-              public_keys = ${record.publicKeys}
-          WHERE id = ${record.id}
-        """.update.run()
-        CellUpdate.Updated
+      // the lock of the keys first (see `createCell`), then the row's lock: the one `retireCell` and the start of a retirement take, so that what they read
+      // of the state stays true until they commit
+      keyClash(record) match
+        case Some(reason) => CellUpdate.KeyClash(reason)
+        case None => writeCell(record)
+
+  private def writeCell(record: CellRecord)(using DbCon): CellUpdate =
+    if !lockCell(record.id) then CellUpdate.NoSuchCell
+    else if record.state != CellState.Closed &&
+      sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${record.id}".query[Long].run().head > 0
+    then CellUpdate.Retiring
+    else
+      sql"""
+        UPDATE cells
+        SET internal_url = ${record.internalUrl}, mtls_url = ${record.mtlsUrl},
+            trusted_certificates = ${record.trustedCertificates}, state = ${record.state}, weight = ${record.weight},
+            public_keys = ${record.publicKeys}
+        WHERE id = ${record.id}
+      """.update.run()
+      CellUpdate.Updated
 
   override def getRetiredCells: Task[Vector[RetiredCell]] =
     xa.connectMeasured("get-retired-cells"):

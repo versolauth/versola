@@ -50,15 +50,28 @@ object CellRebalanceServiceSpec extends ZIOSpecDefault, ZIOStubs:
       updatedAt = Instant.EPOCH,
     )
 
-  private class Env(registered: Vector[CellRecord] = cells, rebalancing: Vector[CellRebalance] = Vector.empty):
+  private class Env(
+      registered: Vector[CellRecord] = cells,
+      rebalancing: Vector[CellRebalance] = Vector.empty,
+      held: Long = 100L,
+      configuredCell: Option[CellId] = None,
+  ):
     val rebalances = stub[CellRebalanceRepository]
     val topology = stub[TopologyRepository]
+    val users = stub[UserRepository]
     val random = stub[SecureRandom]
     val fingerprints = Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(FakeCellFingerprints.agreeing).getOrThrow())
-    val service = CellRebalanceService.Impl(rebalances, topology, fingerprints, random)
+    val service = CellRebalanceService.Impl(
+      rebalances = rebalances,
+      topology = topology,
+      users = users,
+      configuredCell = configuredCell,
+      fingerprints = fingerprints,
+      secureRandom = random,
+    )
     val ready: UIO[Unit] =
       topology.getCells.succeedsWith(registered) *> topology.getRegions.succeedsWith(regions) *> rebalances.running.succeedsWith(rebalancing) *>
-        rebalances.create.succeedsWith(true) *> random.nextUUIDv7.succeedsWith(rebalanceId)
+        rebalances.create.succeedsWith(true) *> random.nextUUIDv7.succeedsWith(rebalanceId) *> users.countInCell.succeedsWith(held)
 
   private def start(env: Env, from: String, to: Option[String], count: Int) =
     env.ready *> env.service.start(CellId(from), to.map(CellId(_)), count).either
@@ -104,6 +117,31 @@ object CellRebalanceServiceSpec extends ZIOSpecDefault, ZIOStubs:
         zero == Left(RebalanceRefusal.InvalidCount),
         negative == Left(RebalanceRefusal.InvalidCount),
         env.rebalances.create.calls.isEmpty,
+      )
+    },
+    test("a count above the users the directory places in the cell is refused with invalid_count and says so, and nothing is recorded") {
+      val env = Env(held = 10L)
+      for
+        above <- start(env, "kz-1", Some("kz-2"), 11)
+        all <- start(env, "kz-1", Some("kz-2"), 10)
+      yield assertTrue(
+        above == Left(RebalanceRefusal.CountAboveUsers(10L)),
+        RebalanceRefusal.CountAboveUsers(10L).code == "invalid_count",
+        RebalanceRefusal.CountAboveUsers(10L).message.contains("10 users"),
+        // as many as the cell has is a rebalance of all of it, which is allowed
+        all == Right(rebalanceId),
+        env.rebalances.create.calls.size == 1,
+      )
+    },
+    test("the users the directory has with no cell count when the cell is the one the configured auth is, and not otherwise") {
+      val configured = Env(configuredCell = Some(CellId("kz-1")))
+      val other = Env(configuredCell = Some(CellId("kz-2")))
+      for
+        _ <- start(configured, "kz-1", Some("kz-2"), 3)
+        _ <- start(other, "kz-1", Some("kz-2"), 3)
+      yield assertTrue(
+        configured.users.countInCell.calls == List((CellId("kz-1"), true)),
+        other.users.countInCell.calls == List((CellId("kz-1"), false)),
       )
     },
     test("a cell that is not registered, as the source or as the target, is refused") {

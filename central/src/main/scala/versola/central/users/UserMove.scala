@@ -9,7 +9,8 @@ import java.util.UUID
 
 /** Where a move of a user between cells is (versolauth/versola#1051). A move is `leaving` while the source cell is told and the
   * user's rows are read, `exported` once they are, `arrived` once the target cell holds them, `flipped` once the directory names
-  * the target (from here the move is never rolled back) and `done` once the source cell has dropped them. `abandoning` is a move
+  * the target (from here the move is never rolled back), `kept` once the target has said it keeps the arrival (from here the target is the
+  * user's cell for good and its writes are served again, whatever the source does) and `done` once the source cell has dropped them. `abandoning` is a move
   * given up before the flip whose clean-up (the target forgets the arrival, the source serves the user again) is not finished:
   * entered by one guarded update, so that of two instances one abandons and the other finds it gone; `failed` is the abandoned
   * move once the clean-up is done.
@@ -19,6 +20,7 @@ enum MovePhase(val code: String):
   case Exported extends MovePhase("exported")
   case Arrived extends MovePhase("arrived")
   case Flipped extends MovePhase("flipped")
+  case Kept extends MovePhase("kept")
   case Done extends MovePhase("done")
   case Failed extends MovePhase("failed")
   case Abandoning extends MovePhase("abandoning")
@@ -26,6 +28,10 @@ enum MovePhase(val code: String):
   /** Neither finished nor abandoned for good: the user's writes are refused and the processor has work. `abandoning` counts: the
     * source may still be holding the user back. */
   def unfinished: Boolean = this != Done && this != Failed
+
+  /** The user's writes are refused and the events of its outbox wait: an unfinished move that has not been `kept`. A kept arrival is the target's for good,
+    * and what is left of the move is the source dropping its copy, which a source that is down delays and which changes nothing the user can see. */
+  def holdsWrites: Boolean = unfinished && this != Kept
 
 object MovePhase:
   /** The phases the processor works on, in the order a move goes through them. */

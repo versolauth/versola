@@ -133,7 +133,8 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           for
             _ <- cells(env, 1, 2, 3, 4)
             _ <- env.retirements.create(retirement(1, 1, 2))
-            _ <- env.retirements.failed(idOf(1), attempts = 3, failure = RetirementError.ImportFailed, RetirementState.Running, later(1), later(5))
+            _ <-
+              env.retirements.failed(idOf(1), attempts = 3, failure = RetirementError.ImportFailed, RetirementState.Running, later(1), later(5), None)
             advanced <- env.retirements.advanced(idOf(1), None, Some("t:AQID"), 40L, later(10), later(10))
             _ <- env.retirements.advanced(idOf(1), Some("t:AQID"), Some("s:AQID"), 2L, later(11), later(11))
             gone <- env.retirements.advanced(idOf(9), None, None, 1L, later(10), later(10))
@@ -204,8 +205,8 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           for
             _ <- cells(env, 1, 2, 3, 4)
             _ <- env.retirements.create(retirement(1, 1, 2))
-            failed <- env.retirements.failed(idOf(1), 5, RetirementError.ExportFailed, RetirementState.Failed, later(1), later(21600))
-            gone <- env.retirements.failed(idOf(9), 5, RetirementError.ExportFailed, RetirementState.Failed, later(1), later(21600))
+            failed <- env.retirements.failed(idOf(1), 5, RetirementError.ExportFailed, RetirementState.Failed, later(1), later(21600), None)
+            gone <- env.retirements.failed(idOf(9), 5, RetirementError.ExportFailed, RetirementState.Failed, later(1), later(21600), None)
             stored <- env.retirements.all
           yield assertTrue(
             failed,
@@ -215,6 +216,36 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             stored.head.state == RetirementState.Failed,
             stored.head.notBefore == later(21600),
           )
+        },
+        test(
+          "a failure is recorded only if the walk still stands where the failed pass read it: a duplicate's failure does not park a retirement another instance advances",
+        ) {
+          for
+            _ <- cells(env, 1, 2)
+            _ <- env.retirements.create(retirement(1, 1, 2))
+            _ <- env.retirements.advanced(idOf(1), None, Some("t:AQID"), 5L, later(1), later(61))
+            stale <- env.retirements.failed(idOf(1), 5, RetirementError.ExportFailed, RetirementState.Failed, later(2), later(21600), None)
+            current <- env.retirements.failed(idOf(1), 1, RetirementError.ImportFailed, RetirementState.Running, later(3), later(10), Some("t:AQID"))
+            stored <- env.retirements.all
+          yield assertTrue(
+            !stale,
+            current,
+            stored.head.attempts == 1,
+            stored.head.state == RetirementState.Running,
+            stored.head.notBefore == later(10),
+          )
+        },
+        test("a pass that ends releases the retirement, so that it is due at once, only if the walk still stands where the pass left it") {
+          for
+            _ <- cells(env, 1, 2)
+            _ <- env.retirements.create(retirement(1, 1, 2))
+            _ <- env.retirements.advanced(idOf(1), None, Some("t:AQID"), 5L, later(1), later(61))
+            wrong <- env.retirements.release(idOf(1), None, later(2))
+            held <- env.retirements.all
+            released <- env.retirements.release(idOf(1), Some("t:AQID"), later(3))
+            after <- env.retirements.all
+            gone <- env.retirements.release(idOf(9), None, later(3))
+          yield assertTrue(!wrong, held.head.notBefore == later(61), released, after.head.notBefore == later(3), !gone)
         },
         test("the total is stored once it is known") {
           for

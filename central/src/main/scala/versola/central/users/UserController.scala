@@ -189,7 +189,8 @@ object UserController extends AuditedController:
         _ <- Audit.target(id)
       yield Response.json(CreateUserResponse(id).toJson).status(Status.Created))
         .catchAll:
-          case UserConflict => ZIO.succeed(Response.status(Status.Conflict))
+          case UserConflict =>
+            Observability.setError("user_conflict", Some("the user or one of its identifiers exists")).as(Response.status(Status.Conflict))
           case error: Throwable => ZIO.fail(error)
     }
 
@@ -200,14 +201,19 @@ object UserController extends AuditedController:
         service <- ZIO.service[UserService]
         body <- request.bodyAs[RegisteredUserRequest]
         registered <- ZIO.serviceWithZIO[CellRegistry](_.all).map(_.map(_.id))
+        retired <- ZIO.serviceWithZIO[CellRegistry](_.retiredIds)
         // the cell is the caller's: what the body says of it counts only where it agrees
-        cell <- claimCell(caller, body.cell, registered) match
+        cell <- claimCell(caller, body.cell, registered, retired) match
           case Right(cell) => ZIO.succeed(cell)
           case Left(code) => Observability.setError(code) *> ZIO.fail(Forbidden)
         claim <- service.indexRegistered(body.copy(cell = cell))
       yield Response.json(claim.toJson))
         .catchAll:
-          case UserIndexConflict => ZIO.succeed(Response.status(Status.Conflict))
+          case UserIndexConflict =>
+            Observability.setError(
+              "user_index_conflict",
+              Some("an identifier of the registration is held by another user"),
+            ).as(Response.status(Status.Conflict))
           case CellNotTaking(taking) =>
             Observability.setError("cell_not_taking", Some("the cell does not take users")).as(refusal("cell_not_taking", Some(taking)))
           case NoCellTakesUsers =>
@@ -222,22 +228,36 @@ object UserController extends AuditedController:
   /** The cell a new claim is made in (#1050), from who the caller is and not from what it says. `Cell(id)` is `id`, and a body
     * that names another cell is refused: a cell cannot place a user in another's directory. The configured `auth` is the cell its
     * body names while no registered cell has that id (it runs before its cell is registered), else it would be claiming in a
-    * cell it is not; it names none, none. The refusals are the error codes of the response.
+    * cell it is not; it names none, none. A cell that was deleted never takes a claim again, whoever names it: its id is taken for good, and a claim
+    * in it would be a user of a cell nobody answers for. The refusals are the error codes of the response.
     *
     * @param registered the ids of the registered cells
-    * @return the cell, or why not: `cell_mismatch`, `cell_registered`
+    * @param retired the ids of the cells that were deleted
+    * @return the cell, or why not: `cell_mismatch`, `cell_registered`, `cell_retired`
     */
-  private[users] def claimCell(caller: Caller, named: Option[CellId], registered: Vector[CellId]): Either[String, Option[CellId]] =
+  private[users] def claimCell(
+      caller: Caller,
+      named: Option[CellId],
+      registered: Vector[CellId],
+      retired: Set[CellId],
+  ): Either[String, Option[CellId]] =
     caller match
       case Caller.Cell(id, _) =>
-        if named.forall(_ == id) then Right(Some(id)) else Left(CellMismatch)
+        if !named.forall(_ == id) then Left(CellMismatch)
+        else if retired.contains(id) then Left(CellRetired)
+        else Right(Some(id))
       case Caller.ConfiguredAuth(_) =>
-        if named.exists(registered.contains) then Left(CellRegistered) else Right(named)
+        if named.exists(registered.contains) then Left(CellRegistered)
+        else if named.exists(retired.contains) then Left(CellRetired)
+        else Right(named)
       // an edge is refused before this is asked
       case _: Caller.Edge => Left(CellMismatch)
 
   /** The body names a cell that is not the one the caller's key belongs to. */
   private[users] val CellMismatch = "cell_mismatch"
+
+  /** The caller or the body names a cell that was deleted: its id is never registered again, and no user is claimed in it. */
+  private[users] val CellRetired = "cell_retired"
 
   /** The configured `auth` names a cell that is registered, and registered cells are known by their keys. */
   private[users] val CellRegistered = "cell_registered"
@@ -291,8 +311,9 @@ object UserController extends AuditedController:
       yield Response.status(Status.Accepted))
         .catchAll:
           case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
-          case UserNotFound => ZIO.succeed(Response.status(Status.NotFound))
-          case UserConflict => ZIO.succeed(Response.status(Status.Conflict))
+          case UserNotFound => Observability.setError("user_not_found").as(Response.status(Status.NotFound))
+          case UserConflict =>
+            Observability.setError("user_conflict", Some("an identifier of the change is held by another user")).as(Response.status(Status.Conflict))
           case UserMoving => moving
           case error: Throwable => ZIO.fail(error)
     }
@@ -467,7 +488,7 @@ object UserController extends AuditedController:
           // this guard keeps a tampered console from even reaching auth.
           response <-
             if body.channel.contains(DeliveryChannel.show) && env.isProd then
-              ZIO.succeed(Response.status(Status.NotFound))
+              Observability.setError("password_reveal_disabled").as(Response.status(Status.NotFound))
             else if !TemporaryPasswordTtl.isValid(body.expiresInSeconds) then
               Observability.setError("invalid_expires_in").as(Response.text(TemporaryPasswordTtl.violation).status(Status.BadRequest))
             else

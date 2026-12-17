@@ -48,7 +48,9 @@ trait TopologyRepository:
     * Lock order of every transaction that locks rows of `cells` (this one, [[updateCell]], [[addHandoffKey]], [[replaceHandoffKeys]], [[retireCell]],
     * [[CellRetirementRepository.create]], and the start of a move, which takes the target's row `FOR SHARE`): a transaction locks at most the rows of
     * the cells it names in the order of their ids, ascending, and takes no other lock of these tables before. Nothing waits for a row it already holds,
-    * so there is no cycle. */
+    * so there is no cycle. The two that write the keys of a cell ([[createCell]], [[updateCell]]) first take the advisory lock `cell-keys` of the transaction, one
+    * at a time, and read the other cells' keys under it ([[CellKeys.clash]]): two registrations of one key cannot both pass. Only they take that lock, and none
+    * of the others waits for it while holding a row, so it adds no cycle. */
   def createCell(record: CellRecord, handoffKey: CellHandoffKey): Task[CellCreation]
 
   /** Replaces everything but the id and the region of the cell, in one transaction that holds the lock of the cell's row (the lock [[retireCell]] and the
@@ -100,6 +102,10 @@ enum CellCreation:
   /** The id is one of a cell that was deleted, or of one that answers for a deleted cell: it is not used again. */
   case Retired
 
+  /** A key or a `kid` of the cell is one another cell holds ([[CellKeys.clash]]), decided in the transaction, under the lock that serialises the writes of
+    * the cells' keys: nothing was written. */
+  case KeyClash(reason: String)
+
 /** What [[TopologyRepository.updateCell]] did. */
 enum CellUpdate:
   case Updated
@@ -109,6 +115,10 @@ enum CellUpdate:
 
   /** The cell is being retired and the record gives it a state other than `closed`. Nothing was written. */
   case Retiring
+
+  /** A key or a `kid` of the cell is one another cell holds ([[CellKeys.clash]]), decided in the transaction, under the lock that serialises the writes of
+    * the cells' keys. Nothing was written. */
+  case KeyClash(reason: String)
 
 /** What [[TopologyRepository.retireCell]] did. */
 enum RetireResult:

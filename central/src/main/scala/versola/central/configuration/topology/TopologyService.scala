@@ -239,6 +239,9 @@ object TopologyService:
     * line. */
   val ReservedCellIds: Set[String] = Set("auth", "central")
 
+  /** Why a cell is not created in a state other than `closed`. */
+  val CreatedClosed = "a cell is created closed: it is registered first and put into the open state with PUT /configuration/cells once it answers"
+
   /** What a cell's record has to satisfy whatever is stored already, in the order an operator would fix it. */
   private[topology] def problems(cell: CellRecord): Option[String] =
     List(
@@ -290,14 +293,8 @@ object TopologyService:
       valid.collectFirst { case Left(reason) => reason },
       Option.when(kids.distinct.size != kids.size)("publicKeys names a kid twice"),
       Option.when(prints.distinct.size != prints.size)("publicKeys names a key twice"),
-      others.collectFirst:
-        case other if other.publicKeys.exists(known => prints.contains(EdgeSigningKey.thumbprint(known))) =>
-          s"a key of publicKeys is registered for cell '${other.id}'"
-      ,
-      others.collectFirst:
-        case other if other.publicKeys.exists(known => known.fields.collectFirst { case ("kid", Json.Str(kid)) => kid }.exists(kids.contains)) =>
-          s"a kid of publicKeys is used by a key of cell '${other.id}'"
-      ,
+      // the same rule the repository applies again, under its lock, when it writes the cell
+      CellKeys.clash(cell, others),
       Option.when(prints.exists(configuredPrints.contains))("a key of publicKeys is one of the keys central is configured with for its auth"),
       Option.when(kids.exists(configuredKids.contains))("a kid of publicKeys is the kid of a key central is configured with for its auth"),
       edges.collectFirst:
@@ -384,6 +381,9 @@ object TopologyService:
         _ <- ZIO.fail(TopologyError.Conflict(s"cell id '${record.id}' belongs to a cell that was deleted, or answers for one, and is not used again"))
           .when(retired.exists(row => row.cellId == record.id || row.heir.contains(record.id)))
         _ <- checkKeys(record)
+        // The opening check asks the cell, and a cell that is being created is not registered yet, so no check could pass at creation: a cell is created closed
+        // and put into the open state once it answers (`updateCell`), and any other state is refused here with that reason rather than with a failed check.
+        _ <- ZIO.fail(TopologyError.Invalid(CreatedClosed)).unless(record.state == CellState.Closed)
         now <- Clock.instant
         handoffKey <- CellHandoffKey.generate(
           cell = record.id,
@@ -395,6 +395,8 @@ object TopologyService:
         created <- repository.createCell(record, handoffKey)
         _ <- created match
           case CellCreation.Created => ZIO.unit
+          // decided again inside the transaction, under the lock that serialises the writes of cells' keys: another cell may have been given the key since the check above
+          case CellCreation.KeyClash(reason) => ZIO.fail(TopologyError.Invalid(reason))
           case CellCreation.Exists => ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' already exists"))
           // decided again inside the transaction: a retirement of the id may have committed since the check above
           case CellCreation.Retired =>
@@ -433,27 +435,28 @@ object TopologyService:
           .when(retiring.exists(_.cellId == record.id) && record.state != CellState.Closed)
         // put into the state that takes new users: it has to be configured as the others are
         _ <- ZIO.when(record.state == CellState.Open && current.state != CellState.Open)(
-          checkOpening(record.id, record.regionId, regions, others = Some(cells)),
+          checkOpening(record.id, record.regionId, regions, cells),
         )
         updated <- repository.updateCell(record)
         _ <- updated match
           case CellUpdate.Updated => ZIO.unit
+          // decided again inside the transaction, under the lock that serialises the writes of cells' keys
+          case CellUpdate.KeyClash(reason) => ZIO.fail(TopologyError.Invalid(reason))
           case CellUpdate.NoSuchCell => ZIO.fail(TopologyError.Missing(s"cell '${record.id}' does not exist"))
           // decided again inside the transaction, under the lock of the cell's row: a retirement may have been recorded since the check above
           case CellUpdate.Retiring =>
             ZIO.fail(TopologyError.Conflict(s"cell '${record.id}' is being retired: it stays closed, cancel the retirement first"))
       yield ()
 
-    /** A cell put into the open state by a change of an existing cell (never at creation: a cell is registered before its auth is started, so it cannot answer yet) answers what it is configured with, and agrees with every other cell of its partition that
-      * answers. @param others the registered cells; when none is given they are read. */
+    /** A cell put into the open state answers what it is configured with, and agrees with every other cell of its partition that answers.
+      * @param registered the registered cells */
     private def checkOpening(
         cell: CellId,
         region: RegionId,
         regions: Vector[RegionRecord],
-        others: Option[Vector[CellRecord]],
+        registered: Vector[CellRecord],
     ): IO[Throwable | TopologyError, Unit] =
       for
-        registered <- others.fold(repository.getCells)(ZIO.succeed(_))
         partitionOf = regions.map(known => known.id -> known.partitionId).toMap
         peers = registered.filter(other => other.id != cell && partitionOf.get(other.regionId).exists(partitionOf.get(region).contains))
         _ <- fingerprints.checkOpening(cell, peers.map(_.id)).mapError:

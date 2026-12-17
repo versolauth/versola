@@ -124,7 +124,7 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
         _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
-        moves = PostgresUserMoveRepository(xa)
+        moves = PostgresUserMoveRepository(xa, UserMoveRepository.Candidates)
         client <- cells
         signals <- MoveSignals.make
         _ <- (ZLayer.succeed(UserMoveSettings()) ++ ZLayer.succeed[UserMoveRepository](moves) ++ ZLayer.succeed[AuthClient](client) ++
@@ -177,7 +177,7 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
         _ <- registerCells(xa)
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
         users = PostgresUserRepository(xa, secureRandom)
-        moves = PostgresUserMoveRepository(xa)
+        moves = PostgresUserMoveRepository(xa, UserMoveRepository.Candidates)
         _ <- ZIO.foreachDiscard(1 to 30)(placed(users, _))
         signals <- MoveSignals.make
         other <- MoveSignals.make

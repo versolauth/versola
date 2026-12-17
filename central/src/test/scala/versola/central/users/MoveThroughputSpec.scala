@@ -75,10 +75,11 @@ object MoveThroughputSpec extends ZIOSpecDefault, ZIOStubs:
       signals <- MoveSignals.make
       processorFiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       drainFiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
+      lastStarted <- Ref.make(Map.empty[CellId, UserId])
     yield Instance(
       client = client,
       processor = UserMoveProcessor.Live(settings, moves, client, NoAudit, signals, processorFiber),
-      drain = CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, drainFiber),
+      drain = CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, drainFiber, lastStarted),
       signals = signals,
     )
 

@@ -54,8 +54,50 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
     /** The cell is closed and registered, the heir takes what it is given, and the store accepts what is written. */
     val ready: UIO[Unit] =
       topology.getCells.succeedsWith(Vector(cell(from, CellState.Closed), cell(heir, CellState.Open))) *>
-        repo.advanced.succeedsWith(true) *> repo.failed.succeedsWith(true) *> repo.totalKnown.succeedsWith(()) *>
+        repo.advanced.succeedsWith(true) *> repo.release.succeedsWith(true) *> repo.failed.succeedsWith(true) *> repo.totalKnown.succeedsWith(()) *>
         client.importTombstones.succeedsWith(()) *> topology.retireCell.succeedsWith(RetireResult.Retired)
+
+  /** The retirements of one table, held in memory, as two instances of central share them in the database: what the processor asks of a store, with
+    * the guards of the cursor and the lease the storage promises ([[CellRetirementRepositorySpec]]). */
+  private class InMemoryRetirements(initial: CellRetirement) extends CellRetirementRepository:
+    private val rows = Unsafe.unsafe(Ref.unsafe.make(Option(initial))(using _))
+
+    def current: UIO[Option[CellRetirement]] = rows.get
+
+    private def change(id: UUID)(guard: CellRetirement => Boolean)(update: CellRetirement => CellRetirement): UIO[Boolean] =
+      rows.modify:
+        case Some(row) if row.id == id && guard(row) => (true, Some(update(row)))
+        case other => (false, other)
+
+    override def create(retirement: CellRetirement): Task[RetirementStart] = ZIO.succeed(RetirementStart.Started)
+    override def all: Task[Vector[CellRetirement]] = rows.get.map(_.toVector)
+    override def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[CellRetirement]] =
+      rows.modify:
+        case Some(row) if !row.notBefore.isAfter(now) => (Vector(row), Some(row.copy(notBefore = now.plus(lease))))
+        case other => (Vector.empty, other)
+    override def advanced(
+        id: UUID,
+        previous: Option[String],
+        cursor: Option[String],
+        copiedMore: Long,
+        now: Instant,
+        notBefore: Instant,
+    ): Task[Boolean] =
+      change(id)(_.cursor == previous)(row => row.copy(cursor = cursor, copied = row.copied + copiedMore, notBefore = notBefore))
+    override def failed(
+        id: UUID,
+        attempts: Int,
+        failure: String,
+        state: RetirementState,
+        now: Instant,
+        notBefore: Instant,
+        cursor: Option[String],
+    ): Task[Boolean] =
+      change(id)(_.cursor == cursor)(_.copy(attempts = attempts, failure = Some(failure), state = state, notBefore = notBefore))
+    override def release(id: UUID, cursor: Option[String], now: Instant): Task[Boolean] =
+      change(id)(_.cursor == cursor)(_.copy(notBefore = now))
+    override def totalKnown(id: UUID, total: Long, now: Instant): Task[Unit] = ZIO.unit
+    override def cancel(id: UUID): Task[Option[CellRetirement]] = rows.getAndSet(None)
 
   private def exported(next: Option[String], rows: Int) =
     AuthClient.TombstoneExport(envelope = s"envelope-${next.getOrElse("last")}", next = next, rows = rows)
@@ -107,6 +149,44 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         env.client.exportTombstones.calls.size == 1,
         env.client.importTombstones.calls.size == 1,
         env.topology.retireCell.calls.size == 2,
+      )
+    },
+    test(
+      "while one instance copies batches the retirement is held for its lease: a second instance claims nothing, and takes it when the pass is over",
+    ) {
+      val store = InMemoryRetirements(retirement.copy(total = Some(1L)))
+      val first = Env()
+      val second = Env()
+      def processorOf(env: Env) =
+        Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]]).map(CellRetirementProcessor.Live(settings, store, env.topology, env.client, None, _))
+      for
+        _ <- first.ready
+        _ <- second.ready
+        // every batch takes ten seconds of the cell, and there are three
+        _ <- first.client.exportTombstones.returnsZIOOnCall:
+          case 1 => ZIO.sleep(10.seconds).as(exported(Some("t:AQID"), 3))
+          case 2 => ZIO.sleep(10.seconds).as(exported(Some("s:AQID"), 3))
+          case _ => ZIO.sleep(10.seconds).as(exported(None, 1))
+        _ <- second.client.exportTombstones.succeedsWith(exported(None, 1))
+        one <- processorOf(first)
+        two <- processorOf(second)
+        pass <- one.processOnce.fork
+        _ <- ZIO.yieldNow.repeatN(20)
+        // the first batch is stored with the lease; the second instance polls at the start, in the middle of a batch, and between two batches
+        atStart <- two.processOnce
+        _ <- TestClock.adjust(10.seconds)
+        betweenBatches <- two.processOnce
+        _ <- TestClock.adjust(10.seconds)
+        later <- two.processOnce
+        _ <- TestClock.adjust(10.seconds)
+        _ <- pass.join
+      yield assertTrue(
+        !atStart,
+        !betweenBatches,
+        !later,
+        second.client.exportTombstones.calls.isEmpty,
+        first.client.exportTombstones.calls.size == 3,
+        first.topology.retireCell.calls.size == 1,
       )
     },
     test("the size the cell reports is stored once when the retirement starts, and a cell that does not say leaves it unknown") {

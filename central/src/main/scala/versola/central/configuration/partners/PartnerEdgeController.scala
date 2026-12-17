@@ -25,7 +25,7 @@ import versola.central.configuration.edges.{
 import versola.central.configuration.jwks.JwksService
 import versola.central.configuration.metadata.ServerMetadataService
 import versola.central.configuration.resources.AudienceRateLimit
-import versola.central.configuration.resources.{ResourceController, ResourceId, ResourceRecord, ResourceService}
+import versola.central.configuration.resources.{ResourceController, ResourceId, ResourceRecord, ResourceService, ResourceValidationError}
 import versola.central.configuration.tenants.TenantRepository
 import versola.central.configuration.topology.CellRegistry
 import versola.central.configuration.{
@@ -47,7 +47,6 @@ import zio.json.{EncoderOps, JsonCodec, JsonEncoder}
 import zio.schema.*
 import zio.{IO, Task, UIO, ZIO}
 
-import java.sql.SQLException
 import java.time.Instant
 
 /** The surface a partner's edge reaches (#549, #962 §4), on central's mutual-TLS listener next to `/edge/sync`: what the
@@ -301,13 +300,12 @@ object PartnerEdgeController extends Controller:
             internal = true,
             audienceRateLimits = body.audienceRateLimits,
             partnerId = Some(caller.partner.id),
-          ))).catchSome {
-            case error: SQLException if error.getSQLState == "23505" =>
-              ZIO.fail(PartnerError.Conflict(s"resource '${body.resource}' exists in the tenant"))
-          }
+          )))
           response <- result match
             case Right((resourceId, secret)) =>
               ZIO.succeed(Response.json(CreateResourceResponse(resourceId, secret.map(Base64Url.encode)).toJson).status(Status.Created))
+            case Left(ResourceValidationError.ResourceConflict) =>
+              ZIO.fail(PartnerError.Conflict(s"resource '${body.resource}' exists in the tenant"))
             case Left(error) => ZIO.fail(PartnerError.Invalid(error.toString.take(500)))
         yield response
     }
@@ -325,12 +323,11 @@ object PartnerEdgeController extends Controller:
           )
           _ <- ZIO.foreachDiscard(body.resource)(resourceUriAllowed(caller.partner, _))
           _ <- audienceOwned(caller.partner, body.audience.patch(current.audience))
-          result <- ZIO.serviceWithZIO[ResourceService](_.updateResource(body)).catchSome {
-            // a new `resource` that another resource of the tenant already has
-            case error: SQLException if error.getSQLState == "23505" => ZIO.fail(PartnerError.Conflict("that resource exists in the tenant"))
-          }
+          result <- ZIO.serviceWithZIO[ResourceService](_.updateResource(body))
           response <- result match
             case Right(()) => ZIO.succeed(Response.status(Status.NoContent))
+            // a new `resource` that another resource of the tenant already has
+            case Left(ResourceValidationError.ResourceConflict) => ZIO.fail(PartnerError.Conflict("that resource exists in the tenant"))
             case Left(error) => ZIO.fail(PartnerError.Invalid(error.toString.take(500)))
         yield response
     }

@@ -74,7 +74,7 @@ type CellRebalanceDto = {
   startedAt: string; updatedAt: string;
 };
 type UserMoveDto = {
-  userId: string; moveId?: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
+  userId: string; moveId?: string; from: string; to: string; phase: 'leaving' | 'exported' | 'arrived' | 'flipped' | 'kept' | 'abandoning' | 'done' | 'failed'; reason: 'admin' | 'drain';
   startedAt: string; updatedAt: string; attempts: number; error?: string;
 };
 type SecurityProfileDto = 'standard' | 'fapi2';
@@ -2631,7 +2631,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
     // and no identifiers or claims while the old cell is not answering for the user.
     const userToRecord = (user: UserDto) => {
       const move = state.moves.find(candidate => candidate.userId === user.id) ?? null;
-      const cell = move && (move.phase === 'flipped' || move.phase === 'done') ? move.to : state.userCells[user.id] ?? null;
+      const cell = move && (move.phase === 'flipped' || move.phase === 'kept' || move.phase === 'done') ? move.to : state.userCells[user.id] ?? null;
       const leaving = move !== null && (move.phase === 'leaving' || move.phase === 'exported' || move.phase === 'arrived');
       return {
         id: user.id,

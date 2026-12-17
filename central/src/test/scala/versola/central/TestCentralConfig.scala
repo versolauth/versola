@@ -1,7 +1,7 @@
 package versola.central
 
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord}
-import versola.central.configuration.topology.{CellHandoffKey, CellId, CellRecord, CellRegistry, CellState, RegionId}
+import versola.central.configuration.topology.{CellHandoffKey, CellId, CellRecord, CellRegistry, CellState, RegionId, Topology}
 import versola.util.{Base64Url, JWT, RsaKeyPair, Secret, SecurityService}
 import zio.durationInt
 import zio.http.{Header, URL}
@@ -79,18 +79,25 @@ object TestCentralConfig:
   def registryOf(cells: CellRecord*): CellRegistry = registryWith(cells.toVector, Map.empty)
 
   /** A registry of exactly these cells and the handoff keys of some of them (all the keys of a cell, as the registry holds them). */
+  /** What the repository's topology read answers for these cells: the registry is loaded from it. */
+  def topologyOf(cells: Vector[CellRecord]): Topology =
+    Topology(partitions = Vector.empty, regions = Vector.empty, cells = cells, edgeRegions = Map.empty, retired = Vector.empty)
+
   def registryWith(cells: Vector[CellRecord], keys: Map[CellId, Vector[CellHandoffKey]]): CellRegistry =
     new CellRegistry:
       override def all: UIO[Vector[CellRecord]] = ZIO.succeed(cells)
       override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = ZIO.succeed(keys)
+      override def topology: UIO[Topology] =
+        ZIO.succeed(topologyOf(cells))
       override def sync(): Task[Unit] = ZIO.unit
 
   /** A registry that reads the cells from a stubbed repository at each call, for a test that sets them with `getCells.succeedsWith`: nothing is
     * reached when the test does not ask for the cells (`getCells.calls` stays empty). Its keys are none. */
   def registryReading(repository: versola.central.configuration.topology.TopologyRepository): CellRegistry =
     new CellRegistry:
-      override def all: UIO[Vector[CellRecord]] = repository.getCells.orDie
+      override def all: UIO[Vector[CellRecord]] = repository.getTopology.map(_.cells).orDie
       override def handoffKeys: UIO[Map[CellId, Vector[CellHandoffKey]]] = ZIO.succeed(Map.empty)
+      override def topology: UIO[Topology] = repository.getTopology.orDie
       override def sync(): Task[Unit] = ZIO.unit
 
   /** A handoff key for a cell, as a test that only needs the cell to exist writes one with it: the key id names the cell, which no real one does. */

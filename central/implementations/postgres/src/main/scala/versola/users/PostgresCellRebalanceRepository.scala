@@ -57,6 +57,18 @@ class PostgresCellRebalanceRepository(xa: TransactorZIO) extends CellRebalanceRe
             WHERE id = $id AND state = 'running' AND started >= requested
               AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $id AND phase NOT IN ('done', 'failed'))""".update.run() > 0
 
+  override def finishIfExhausted(id: UUID, now: Instant, retryBefore: Instant): Task[Boolean] =
+    xa.connectMeasured("finish-exhausted-cell-rebalance"):
+      // the candidates are those of `UserMoveRepository.startMove`; a user that fails in this rebalance is not offered to it again
+      sql"""UPDATE cell_rebalances r SET state = 'done', updated_at = $now
+            WHERE r.id = $id AND r.state = 'running'
+              AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $id AND phase NOT IN ('done', 'failed'))
+              AND NOT EXISTS (
+                SELECT 1 FROM user_directory d LEFT JOIN user_moves m ON m.user_id = d.user_id
+                WHERE d.cell_id = r.from_cell
+                  AND (m.user_id IS NULL OR m.phase = 'done'
+                       OR (m.phase = 'failed' AND m.updated_at <= $retryBefore AND m.rebalance_id IS DISTINCT FROM $id)))""".update.run() > 0
+
 object PostgresCellRebalanceRepository:
   val live: ZLayer[TransactorZIO, Nothing, CellRebalanceRepository] =
     ZLayer.fromFunction(PostgresCellRebalanceRepository(_))

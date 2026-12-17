@@ -1,5 +1,6 @@
 package versola.central.users
 
+import versola.central.CentralConfig
 import versola.central.configuration.topology.{CellId, CellRecord, CellState, TopologyRepository}
 import versola.util.SecureRandom
 import zio.{Clock, IO, Task, ZIO, ZLayer}
@@ -13,6 +14,8 @@ enum RebalanceRefusal(val code: String, val message: String):
   case OtherPartition extends RebalanceRefusal("other_partition", "the target cell is in another partition")
   case TargetNotOpen extends RebalanceRefusal("target_not_open", "no open cell takes the users")
   case InvalidCount extends RebalanceRefusal("invalid_count", "count must be at least 1")
+  case CountAboveUsers(users: Long)
+    extends RebalanceRefusal("invalid_count", s"count is more than the $users users the directory places in the cell")
   case Running extends RebalanceRefusal("rebalance_running", "a rebalance of the cell is running")
   case Draining extends RebalanceRefusal("drain_running", "the cell is being drained")
   case NotRunning extends RebalanceRefusal("rebalance_not_running", "there is no such rebalance, or it is not running")
@@ -34,14 +37,34 @@ trait CellRebalanceService:
 
 object CellRebalanceService:
   val live: ZLayer[
-    CellRebalanceRepository & TopologyRepository & CellFingerprints & SecureRandom,
+    CellRebalanceRepository & TopologyRepository & UserRepository & CentralConfig & CellFingerprints & SecureRandom,
     Nothing,
     CellRebalanceService,
-  ] = ZLayer.fromFunction(Impl(_, _, _, _))
+  ] =
+    ZLayer.fromFunction:
+      (
+          rebalances: CellRebalanceRepository,
+          topology: TopologyRepository,
+          users: UserRepository,
+          config: CentralConfig,
+          fingerprints: CellFingerprints,
+          secureRandom: SecureRandom,
+      ) =>
+        Impl(
+          rebalances = rebalances,
+          topology = topology,
+          users = users,
+          configuredCell = config.auth.cellId,
+          fingerprints = fingerprints,
+          secureRandom = secureRandom,
+        )
 
+  /** @param configuredCell the cell id the configured `auth` has: the users the directory has with no cell are its (see [[UserPlacement]]) */
   class Impl(
       rebalances: CellRebalanceRepository,
       topology: TopologyRepository,
+      users: UserRepository,
+      configuredCell: Option[CellId],
       fingerprints: CellFingerprints,
       secureRandom: SecureRandom,
   ) extends CellRebalanceService:
@@ -65,6 +88,9 @@ object CellRebalanceService:
         running <- rebalances.running
         _ <- ZIO.fail(RebalanceRefusal.Running).when(running.exists(_.fromCell == from))
         _ <- agree(source, target.fold(takers)(Vector(_)))
+        // more than the cell has would empty it, and then move out every user who registers later: the rebalance ends when it has started `count`
+        held <- users.countInCell(from, withUnplaced = configuredCell.contains(from))
+        _ <- ZIO.fail(RebalanceRefusal.CountAboveUsers(held)).when(count > held)
         now <- Clock.instant
         id <- secureRandom.nextUUIDv7
         created <- rebalances.create(

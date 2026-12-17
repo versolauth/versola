@@ -2,6 +2,7 @@ package versola.central.users
 
 import versola.central.CentralConfig
 import versola.central.CentralConfig.UserOutboxConfig
+import versola.central.configuration.topology.CellId
 import zio.metrics.Metric
 import zio.{Cause, Clock, Duration, Fiber, Ref, Schedule, Scope, Semaphore, Task, UIO, URIO, ZIO, ZLayer}
 
@@ -34,6 +35,13 @@ object UserOutboxProcessor:
     )
 
   private val AuthStatus = """^Auth call failed: (\d{3})""".r
+
+  /** How many cells a claimed batch is delivered to at a time: a cell that does not answer holds its own events, for as long as a call is given
+    * ([[AuthClient.Timeouts]]), and no more than that many cells wait for each other. */
+  private[users] val CellParallelism = 16
+
+  /** An event with what the directory said of its user when the batch was routed. */
+  private case class Routed(record: OutboxRecord, user: Either[Throwable, Option[UserDirectoryRecord]])
 
   val live: ZLayer[CentralConfig & UserRepository & AuthClient & Scope, Nothing, UserOutboxProcessor] =
     ZLayer:
@@ -109,19 +117,52 @@ object UserOutboxProcessor:
 
     private[users] def processOnce: UIO[Boolean] =
       repo.claimDueEvents(config.batchSize, config.lease)
-        .flatMap(events => ZIO.foreachDiscard(events)(handle(_, dispatch)).as(events.nonEmpty))
+        .flatMap(events => deliver(events, dispatch).as(events.nonEmpty))
         .catchAllCause(c => ZIO.logErrorCause("user_outbox poll failed", c).as(false))
 
     private def processFlushOnce: Task[(Boolean, Vector[java.util.UUID])] =
       repo.claimDueEvents(config.batchSize, config.lease).flatMap: events =>
-        ZIO.foreach(events)(record => handle(record, dispatchWithRetry)).map: results =>
-          (events.nonEmpty, events.zip(results).collect { case (record, false) => record.id })
+        deliver(events, dispatchWithRetry).map: results =>
+          (events.nonEmpty, results.collect { case (record, false) => record.id })
+
+    /** Delivers a claimed batch grouped by the cell it is addressed to: the groups at the same time (at most [[CellParallelism]]), the events of a group one
+      * after the other, in the order they were claimed, so that the order of a cell's events holds. A cell that does not answer holds up its own events only. A
+      * cell that did not answer an event within the time of a call is not asked again in this pass: the rest of its group is left as it was claimed, and is due
+      * again when the lease ends, so that a group of a cell that is down does not outlast the lease and is not claimed by another instance halfway.
+      * A user has one event in a batch (only its first is claimed), so the order inside a group is the order of different users' events. */
+    private def deliver(events: Vector[OutboxRecord], send: Routed => Task[Unit]): Task[Vector[(OutboxRecord, Boolean)]] =
+      ZIO.foreach(events)(route).flatMap: routed =>
+        val groups = routed.groupBy(cellOf).values.toVector
+        ZIO.foreachPar(groups)(deliverGroup(_, send)).withParallelism(CellParallelism).map(_.flatten)
+
+    private def route(record: OutboxRecord): UIO[Routed] =
+      record.event match
+        // addressed by the cell it carries: the user is not in the directory any more
+        case _: OutboxEvent.DeleteUser => ZIO.succeed(Routed(record, Right(None)))
+        case _ => repo.find(record.userId).either.map(Routed(record, _))
+
+    /** The cell an event is delivered to: `None` for the configured `auth` (a user of no cell), and for a user whose lookup failed or that is not there, whose
+      * delivery fails or is dropped without a call. */
+    private def cellOf(routed: Routed): Option[CellId] =
+      routed.record.event match
+        case deletion: OutboxEvent.DeleteUser => deletion.cell
+        case _ => routed.user.toOption.flatten.flatMap(_.cellId)
+
+    private def deliverGroup(group: Vector[Routed], send: Routed => Task[Unit]): Task[Vector[(OutboxRecord, Boolean)]] =
+      Ref.make(false).flatMap: silent =>
+        ZIO.foreach(group): routed =>
+          val attempt = send(routed).tapError:
+            case _: AuthClient.CellTimedOut => silent.set(true)
+            case _ => ZIO.unit
+          silent.get.flatMap:
+            case true => ZIO.succeed((routed.record, false))
+            case false => handle(routed.record, attempt).map((routed.record, _))
 
     private def handle(
         record: OutboxRecord,
-        send: OutboxEvent => Task[Unit],
+        send: Task[Unit],
     ): Task[Boolean] =
-      send(record.event)
+      send
         .foldCauseZIO(
           cause =>
             // The user is being moved to another cell: a wait, not a failure. It does not count as an attempt, so a long move
@@ -153,22 +194,24 @@ object UserOutboxProcessor:
             ),
         )
 
-    private def dispatch(event: OutboxEvent): ZIO[Any, Throwable, Unit] =
-      event match
-        case e: OutboxEvent.UpsertUser => ifUserExists(e.userId)(client.upsertUser(e.userId, e.version, e.email, e.phone, e.login))
-        case e: OutboxEvent.PatchUser => ifUserExists(e.userId)(client.patchUser(e.userId, e.version, e.email, e.phone, e.login))
-        case e: OutboxEvent.UpdateUserRoles => ifUserExists(e.userId)(client.updateUserRoles(e.userId, e.tenantId, e.add, e.remove))
+    private def dispatch(routed: Routed): Task[Unit] =
+      routed.record.event match
+        case e: OutboxEvent.UpsertUser => ifUserExists(routed)(client.upsertUser(e.userId, e.version, e.email, e.phone, e.login))
+        case e: OutboxEvent.PatchUser => ifUserExists(routed)(client.patchUser(e.userId, e.version, e.email, e.phone, e.login))
+        case e: OutboxEvent.UpdateUserRoles => ifUserExists(routed)(client.updateUserRoles(e.userId, e.tenantId, e.add, e.remove))
         case e: OutboxEvent.DeleteUser => client.deleteUserOf(e.cell, e.userId)
 
     /** A change for a user the directory no longer has was queued before the user was deleted. Which `auth` held the user is not
-      * known any more, and sending it to the configured one would create the user there, so it is dropped. */
-    private def ifUserExists(userId: UserId)(deliver: Task[Unit]): Task[Unit] =
-      repo.find(userId).flatMap:
-        case Some(_) => deliver
-        case None => ZIO.logWarning(s"Outbox event for user $userId dropped: the user is no longer in the directory")
+      * known any more, and sending it to the configured one would create the user there, so it is dropped. A lookup that failed
+      * fails the delivery, which is tried again. */
+    private def ifUserExists(routed: Routed)(deliver: Task[Unit]): Task[Unit] =
+      routed.user match
+        case Left(error) => ZIO.fail(error)
+        case Right(Some(_)) => deliver
+        case Right(None) => ZIO.logWarning(s"Outbox event for user ${routed.record.userId} dropped: the user is no longer in the directory")
 
-    private def dispatchWithRetry(event: OutboxEvent): Task[Unit] =
-      dispatch(event).retry(flushRetrySchedule.whileInput((error: Throwable) => error != AuthClient.UserLeavingCell))
+    private def dispatchWithRetry(routed: Routed): Task[Unit] =
+      dispatch(routed).retry(flushRetrySchedule.whileInput((error: Throwable) => error != AuthClient.UserLeavingCell))
 
     private def backoff(attempts: Int): Duration =
       val seconds = math.min(math.pow(2.0, attempts).toLong, config.maxBackoff.toSeconds)

@@ -25,7 +25,7 @@ import java.time.Instant
 import java.util.UUID
 import scala.annotation.tailrec
 
-class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, BasicCodecs:
+class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.CandidateBounds) extends UserMoveRepository, BasicCodecs:
 
   given DbCodec[UserId] = DbCodec.UUIDCodec.biMap(UserId(_), identity[UUID])
   given DbCodec[CellId] = DbCodec.StringCodec.biMap(CellId(_), identity[String])
@@ -51,10 +51,10 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
             FROM user_moves WHERE user_id = $userId""".query[UserMove].run().headOption
 
-  override def unfinished(userId: UserId): Task[Boolean] =
-    xa.connectMeasured("user-move-unfinished"):
+  override def holdsWrites(userId: UserId): Task[Boolean] =
+    xa.connectMeasured("user-move-holds-writes"):
       sql"""SELECT COUNT(*) FROM user_moves
-            WHERE user_id = $userId AND phase NOT IN ('done', 'failed')""".query[Long].run().head > 0
+            WHERE user_id = $userId AND phase NOT IN ('done', 'failed', 'kept')""".query[Long].run().head > 0
 
   /** The row of a new move in place of a finished or abandoned one; nothing when the move of the user is unfinished. */
   private def upsert(move: UserMove)(using DbCon): Boolean =
@@ -125,9 +125,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""UPDATE user_moves SET phase = 'arrived', digest = $digest, live_at = $liveAt, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
             WHERE user_id = $userId AND move_id = $moveId AND phase = 'exported'""".update.run() > 0
 
-  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean] =
+  override def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.connectMeasured("redelivered-user-move"):
-      sql"""UPDATE user_moves SET digest = $digest, updated_at = $now
+      sql"""UPDATE user_moves SET digest = $digest, updated_at = $now, not_before = $notBefore
             WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived'""".update.run() > 0
 
   override def unpark(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
@@ -207,6 +207,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       sql"""DELETE FROM user_former_cells WHERE ctid IN (
               SELECT ctid FROM user_former_cells WHERE left_at < $before ORDER BY left_at LIMIT $limit)""".update.run()
 
+  override def releaseOrphans(limit: Int): Task[Int] =
+    xa.connectMeasured("release-orphaned-users"):
+      // one statement, so that the rows that name the users go together with the directory row; the data-modifying parts run whether or not they are read
+      sql"""WITH doomed AS (
+              SELECT user_id FROM user_directory
+              WHERE cell_id IN (SELECT cell_id FROM retired_cells)
+              LIMIT $limit FOR UPDATE SKIP LOCKED
+            ),
+            gone_identifiers AS (DELETE FROM identifier_directory WHERE user_id IN (SELECT user_id FROM doomed)),
+            gone_events AS (DELETE FROM user_outbox WHERE user_id IN (SELECT user_id FROM doomed)),
+            gone AS (DELETE FROM user_directory WHERE user_id IN (SELECT user_id FROM doomed) RETURNING user_id)
+            SELECT COUNT(*) FROM gone""".query[Long].run().head.toInt
+
   override def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]] =
     xa.connectMeasured("list-user-moves"):
       (cell, phase.map(_.code)) match
@@ -254,9 +267,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                         ORDER BY m.user_id LIMIT $limit""".query[Blocked].run()
       MoveBlockers(users = total, first = first.map(row => MoveBlocker(row.userId, row.error)).toVector)
 
-  override def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]] =
+  override def startDrain(
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: UserId,
+  ): Task[Option[UserId]] =
     xa.transactMeasured("start-drain-move"):
-      startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point = None)
+      startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point)
 
   override def startRebalanceMove(
       rebalanceId: UUID,
@@ -269,7 +290,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       point: UserId,
   ): Task[Option[UserId]] =
     xa.transactMeasured("start-rebalance-move"):
-      startMove(MoveReason.Rebalance, Some(rebalanceId), from, to, moveId, cap, now, retryBefore, Some(point))
+      startMove(MoveReason.Rebalance, Some(rebalanceId), from, to, moveId, cap, now, retryBefore, point)
 
   override def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]] =
     xa.connectMeasured("user-id-range-of-cell"):
@@ -280,7 +301,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   /** The one place a move that is paced by cell is started, for the drain and for a rebalance: one at a time per cell across the
     * instances of central (so that the count below is the count the insert adds to), at most `cap` of this `reason` leaving the cell
-    * unfinished, and the user taken in the order of the id (a drain) or from `point` on, wrapping to the start (a rebalance). */
+    * unfinished, and the user taken in the order of the id from `point` on, wrapping to the start. */
   private def startMove(
       reason: MoveReason,
       rebalance: Option[UUID],
@@ -290,7 +311,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
       cap: Int,
       now: Instant,
       retryBefore: Instant,
-      point: Option[UserId],
+      point: UserId,
   )(using DbTx): Option[UserId] =
     val lockKey = s"drain:$from"
     // a user whose last move failed in this very rebalance is not taken again by it; the nil id is no rebalance's, so a drain skips nobody
@@ -313,7 +334,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           val batch = sql"""WITH nxt AS MATERIALIZED (
                               SELECT user_id FROM user_directory
                               WHERE cell_id = $from AND user_id >= $start AND ($inclusive OR user_id > $start)
-                              ORDER BY user_id LIMIT ${UserMoveRepository.CandidateBatch}
+                              ORDER BY user_id LIMIT ${bounds.batch}
                             )
                             SELECT (SELECT n.user_id FROM nxt n LEFT JOIN user_moves m ON m.user_id = n.user_id
                                     WHERE m.user_id IS NULL OR m.phase = 'done'
@@ -324,19 +345,15 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           batch.found match
             case Some(found) => Some(found)
             // the batch was the end of the cell's ids
-            case None if batch.size < UserMoveRepository.CandidateBatch => None
+            case None if batch.size < bounds.batch => None
             case None =>
               batch.last match
                 case Some(last) => candidate(start = last, inclusive = false, rounds = rounds - 1)
                 case None => None
       val first = UserId(UUID(0L, 0L))
-      val chosen = point match
-        case Some(from) => candidate(
-            start = from,
-            inclusive = true,
-            rounds = UserMoveRepository.CandidateRounds,
-          ).orElse(candidate(start = first, inclusive = true, rounds = UserMoveRepository.CandidateRounds))
-        case None => candidate(start = first, inclusive = true, rounds = UserMoveRepository.CandidateRounds)
+      val chosen =
+        candidate(start = point, inclusive = true, rounds = bounds.rounds)
+          .orElse(candidate(start = first, inclusive = true, rounds = bounds.rounds))
       chosen.flatMap: userId =>
         val move = UserMove(
           userId = userId,
@@ -376,4 +393,4 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
 object PostgresUserMoveRepository:
   val live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
-    ZLayer.fromFunction(PostgresUserMoveRepository(_))
+    ZLayer.fromFunction(PostgresUserMoveRepository(_, UserMoveRepository.Candidates))

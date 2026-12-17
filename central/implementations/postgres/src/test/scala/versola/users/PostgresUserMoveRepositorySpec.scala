@@ -3,7 +3,7 @@ package versola.users
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.central.configuration.topology.CellId
-import versola.central.users.{MovePhase, OutboxEvent, UserDirectoryRecord, UserId, UserMoveRepositorySpec}
+import versola.central.users.{MovePhase, OutboxEvent, UserDirectoryRecord, UserId, UserMoveRepository, UserMoveRepositorySpec}
 import versola.util.SecureRandom
 import versola.util.postgres.PostgresSpec
 import zio.*
@@ -14,13 +14,15 @@ import java.util.UUID
 
 object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec:
 
+  private val bounds = UserMoveRepository.CandidateBounds(batch = 5, rounds = 4)
+
   override lazy val environment =
     ZLayer:
       for
         xa <- ZIO.service[TransactorZIO]
         secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
       yield UserMoveRepositorySpec.Env(
-        moves = PostgresUserMoveRepository(xa),
+        moves = PostgresUserMoveRepository(xa, bounds),
         users = PostgresUserRepository(xa, secureRandom),
         rebalances = PostgresCellRebalanceRepository(xa),
         fixtures = new UserMoveRepositorySpec.Fixtures:
@@ -45,13 +47,21 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
               sql"DELETE FROM cells WHERE region_id = 'move-spec-region'".update.run()
               sql"DELETE FROM regions WHERE id = 'move-spec-region'".update.run()
               sql"DELETE FROM partitions WHERE id = 'move-spec-kz'".update.run()
+              sql"DELETE FROM retired_cells WHERE cell_id = 'move-spec-lost'".update.run()
+            .unit
+
+          override def deleted(cell: CellId): Task[Unit] =
+            xa.connect:
+              sql"INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES (${cell: String}, NULL, now())".update.run()
             .unit
 
           override def retiring(cell: CellId): Task[Unit] =
             xa.connect:
               sql"""INSERT INTO cell_retirements (id, cell_id, heir, state, cursor, copied, total, attempts, failure, not_before, started_at, updated_at)
                     VALUES (gen_random_uuid(), ${cell: String}, 'move-spec-heir', 'running', NULL, 0, NULL, 0, NULL, now(), now(), now())""".update.run()
-            .unit,
+            .unit
+        ,
+        bounds = bounds,
       )
 
   override def beforeEach(env: UserMoveRepositorySpec.Env) =

@@ -6,6 +6,7 @@ import com.augustnagro.magnum.sql
 import versola.central.configuration.topology.RetireResult
 import versola.central.users.CellRetirementRepositorySpec
 import versola.central.users.RetirementStart
+import versola.central.users.UserMoveRepository
 import versola.configuration.topology.PostgresTopologyRepository
 import versola.util.SecureRandom
 import versola.util.postgres.PostgresSpec
@@ -25,7 +26,7 @@ object PostgresCellRetirementRepositorySpec extends PostgresSpec, CellRetirement
         retirements = PostgresCellRetirementRepository(xa),
         topology = PostgresTopologyRepository(xa),
         users = PostgresUserRepository(xa, secureRandom),
-        moves = PostgresUserMoveRepository(xa),
+        moves = PostgresUserMoveRepository(xa, UserMoveRepository.Candidates),
       )
 
   /** The rows the cases write. They are removed before each case and after the last one, which runs here: the specs of other repositories

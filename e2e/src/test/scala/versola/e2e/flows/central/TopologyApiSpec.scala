@@ -44,7 +44,8 @@ object TopologyApiSpec extends CentralApiSpec:
       id: String,
       region: String,
       key: Json.Obj,
-      state: String = "open",
+      // a cell is registered closed, and opened once it answers
+      state: String = "closed",
       weight: Int = 100,
       mtlsUrl: Option[String] = None,
   ): Json.Obj =
@@ -101,7 +102,7 @@ object TopologyApiSpec extends CentralApiSpec:
           deleted <- central.delete("/configuration/cells", "cellId" -> ids.cell, "force" -> "true")
           regionDeleted <- central.delete("/configuration/regions", "regionId" -> ids.region)
           afterDelete <- cells(central)
-        yield assertTrue(listed.exists(c => c.str("id").contains(ids.cell) && c.str("state").contains("open")))
+        yield assertTrue(listed.exists(c => c.str("id").contains(ids.cell) && c.str("state").contains("closed")))
           .label("the cell is listed as it was registered") &&
           assertTrue(again.status == Status.Conflict).label("a second cell of the same id is refused") &&
           assertTrue(
@@ -116,6 +117,19 @@ object TopologyApiSpec extends CentralApiSpec:
           assertTrue(deleted.status == Status.NoContent).label("and deleted once the operator says so with force") &&
           assertTrue(regionDeleted.status == Status.NoContent).label("and then its region") &&
           assertTrue(!afterDelete.exists(_.str("id").contains(ids.cell)))).ensuring(cleanup(central, ids))
+      yield result
+    },
+    test("a cell created in any state but closed is refused with 400, and nothing is registered") {
+      for
+        central <- api
+        ids <- ids
+        result <- (for
+          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
+          _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
+          open <- central.post("/configuration/cells", cell(ids.cell, ids.region, ids.key, state = "open"))
+          listed <- cells(central)
+        yield assertTrue(open.status == Status.BadRequest).label(s"a cell is created closed: ${open.status} ${open.body}") &&
+          assertTrue(!listed.exists(_.str("id").contains(ids.cell)))).ensuring(cleanup(central, ids))
       yield result
     },
     test("a cell is refused in a region that does not exist, with a negative weight, and with a mutual-TLS address without TLS") {

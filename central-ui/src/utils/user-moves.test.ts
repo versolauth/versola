@@ -8,7 +8,7 @@ const move = (phase: UserMove['phase']): UserMove => ({
 
 describe('user moves', () => {
   it('labels every phase, reason and error code the API knows, and falls back to the code for one it does not', () => {
-    expect(MOVE_PHASES.map(phase => phase.id)).toEqual(['leaving', 'exported', 'arrived', 'flipped', 'done', 'abandoning', 'failed']);
+    expect(MOVE_PHASES.map(phase => phase.id)).toEqual(['leaving', 'exported', 'arrived', 'flipped', 'kept', 'done', 'abandoning', 'failed']);
     expect(Object.keys(MOVE_REASONS)).toEqual(['admin', 'drain', 'rebalance']);
     expect(phaseLabel('flipped')).toBe('Flipped');
     expect(reasonLabel('drain')).toBe('Draining the cell');
@@ -28,7 +28,7 @@ describe('user moves', () => {
   });
 
   it('treats a move as unfinished until it is done or failed', () => {
-    expect(['leaving', 'exported', 'arrived', 'flipped', 'abandoning'].map(phase => moveUnfinished(move(phase as UserMove['phase'])))).toEqual([true, true, true, true, true]);
+    expect(['leaving', 'exported', 'arrived', 'flipped', 'kept', 'abandoning'].map(phase => moveUnfinished(move(phase as UserMove['phase'])))).toEqual([true, true, true, true, true, true]);
     expect(moveUnfinished(move('done'))).toBe(false);
     expect(moveUnfinished(move('failed'))).toBe(false);
   });

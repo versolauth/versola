@@ -770,7 +770,7 @@ object AuthClient:
       * `error` code of the body, nothing else of it, and is not logged here (the processor of the move reports it once). A cell that has not
       * answered within `limit` (the whole call: the token, the connection, the body) fails it with [[AuthClient.CellTimedOut]]. */
     private def moveCall[A](request: Request, limit: Duration, missingIsDone: Boolean = false)(success: Response => Task[A]): Task[A] =
-      execute(request): response =>
+      executeUnbounded(request): response =>
         response.status match
           case Status.NotFound if missingIsDone => success(response)
           case status if status.isSuccess => success(response)
@@ -831,6 +831,7 @@ object AuthClient:
         .catchSome { case _: AuthClient.AuditBusy => ZIO.succeed(Left(AuthAuditError.Unavailable("auth answered 503"))) }
         .catchSome:
           case _: IOException => ZIO.succeed(Left(AuthAuditError.Unavailable("auth could not be reached")))
+          case _: AuthClient.CellTimedOut => ZIO.succeed(Left(AuthAuditError.Unavailable("auth did not answer in time")))
         .flatMap(ZIO.fromEither(_))
 
     private def attemptAudit[A: JsonDecoder](request: Request): Task[Either[AuthAuditError, A]] =
@@ -860,7 +861,13 @@ object AuthClient:
       (request.method == Method.GET || request.method == Method.DELETE) &&
         request.url.path.startsWith(usersUrl.path)
 
+    /** Every call that is not a step of a move is given [[Timeouts.call]] as a whole (the token, the connection, its retries, the body), so that a
+      * cell that accepts the connection and does not answer fails the call as [[AuthClient.CellTimedOut]] and does not hold what is waiting for it, the
+      * delivery of the outbox to the other cells among it. The calls of a move are given their own limit by [[moveCall]]. */
     private def execute[A](request: Request)(handle: Response => Task[A]): Task[A] =
+      executeUnbounded(request)(handle).timeoutFail(AuthClient.CellTimedOut(timeouts.call))(timeouts.call)
+
+    private def executeUnbounded[A](request: Request)(handle: Response => Task[A]): Task[A] =
       def attemptWithToken(request: Request)(token: String): Task[A] =
         withConnectionRetry:
           ZIO.scoped:

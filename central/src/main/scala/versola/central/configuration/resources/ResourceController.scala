@@ -48,11 +48,19 @@ object ResourceController extends AuditedController:
       yield Response.json(GetAllResourcesResponse(resources).toJson)
     }
 
-  /** The reason a resource was refused goes to the request log; the answer is `400` with no body. */
+  /** The reason a resource was refused goes to the request log; the answer is `400` with no body, or `409` when its id or address is
+    * taken by another resource.
+    */
   private def refused(result: Either[ResourceValidationError, ?]): UIO[Unit] =
     result match
+      case Left(ResourceValidationError.ResourceConflict) => Observability.setError("resource_conflict")
       case Left(error) => Observability.setError("invalid_resource", Some(error.toString.take(500)))
       case Right(_) => ZIO.unit
+
+  private def refusal(error: ResourceValidationError): Response =
+    error match
+      case ResourceValidationError.ResourceConflict => Response.status(Status.Conflict)
+      case _ => Response.status(Status.BadRequest)
 
   val createResourceRoute =
     (Method.POST / "configuration" / "resources").audited(Audit.change(
@@ -72,7 +80,7 @@ object ResourceController extends AuditedController:
       yield result match
         case Right((resourceId, secret)) =>
           Response.json(CreateResourceResponse(resourceId, secret.map(Base64Url.encode)).toJson).status(Status.Created)
-        case Left(error) => Response.status(Status.BadRequest)
+        case Left(error) => refusal(error)
       ).catchSome(RoleGrantGuard.refused)
     }
 
@@ -89,7 +97,7 @@ object ResourceController extends AuditedController:
           result <- service.updateResource(body).tap(refused)
         yield result match
           case Right(_) => Response.status(Status.NoContent)
-          case Left(error) => Response.status(Status.BadRequest)
+          case Left(error) => refusal(error)
         ).catchSome(RoleGrantGuard.refused)
     }
 

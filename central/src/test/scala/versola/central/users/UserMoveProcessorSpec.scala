@@ -58,8 +58,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       departedAt = None,
       moveId = moveId,
       // a move that is at or past `arrived` has been given the rows, and has their digest
-      digest = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Done)(digest),
-      liveAt = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Done)(liveAt),
+      digest = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Kept || phase == MovePhase.Done)(digest),
+      liveAt = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Kept || phase == MovePhase.Done)(liveAt),
     )
 
   /** The user is in the source cell and a move of it to the target is recorded at `phase`. */
@@ -402,6 +402,50 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory <- f.moves.cellOf(userId)
         yield assertTrue(move.map(_.phase).contains(MovePhase.Done), directory.contains(target))
       },
+      test(
+        "after the flip, a source that is down holds nobody: the move is kept once the target keeps the arrival, and the source is told to drop its copy later",
+      ) {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.completeDeparture.returnsZIOOnCall:
+            case 1 => ZIO.fail(AuthClient.CellRefused(503, None))
+            case _ => ZIO.unit
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.processor.processOnce
+          kept <- f.moves.find(userId)
+          holds <- f.moves.holdsWrites(userId)
+          keptCalls = f.client.keepArrival.calls.size
+          _ <- TestClock.adjust(settings.maxBackoff + settings.lease + 1.second)
+          _ <- f.processor.processOnce
+          done <- f.moves.find(userId)
+          holdsAfter <- f.moves.holdsWrites(userId)
+        yield assertTrue(
+          kept.map(m => (m.phase, m.error, m.attempts)).contains((MovePhase.Kept, Some("complete_failed"), 1)),
+          !holds,
+          keptCalls == 1,
+          done.map(_.phase).contains(MovePhase.Done),
+          !holdsAfter,
+          // the target is asked to keep the arrival once, not again for the retry of the source's completion
+          f.client.keepArrival.calls.size == 1,
+          f.client.completeDeparture.calls.size == 2,
+        )
+      },
+      test("a flipped move whose keep is refused still holds the user's writes") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.keepArrival.failsWith(AuthClient.CellRefused(503, None))
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.processor.processOnce
+          move <- f.moves.find(userId)
+          holds <- f.moves.holdsWrites(userId)
+        yield assertTrue(
+          move.map(m => (m.phase, m.error)).contains((MovePhase.Flipped, Some("keep_failed"))),
+          holds,
+          f.client.completeDeparture.calls.isEmpty,
+        )
+      },
       test("is retried with a backoff, MaxAttempts times, and then abandoned: the arrival is discarded and the departure cancelled") {
         for
           f <- fixture
@@ -521,7 +565,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // not finished, so another move of the user to the same target is refused by the unfinished-move rule
           now <- Clock.instant
           second <- f.moves.start(newMove(MovePhase.Leaving, now).copy(moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a2")))
-          unfinished <- f.moves.unfinished(userId)
+          unfinished <- f.moves.holdsWrites(userId)
           _ <- failedAt(3, f)
           stillStuck <- f.moves.find(userId)
           _ <- f.client.discardArrival.succeedsWith(())
@@ -648,13 +692,13 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- f.processor.processOnce
           move <- f.moves.find(userId)
         yield assertTrue(
-          // far past MaxAttempts, and still flipped
-          stuck.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Flipped, failures, Some("complete_failed"))),
+          // far past MaxAttempts, and still kept: the target holds the arrival for good, and only the source's drop is repeated
+          stuck.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Kept, failures, Some("complete_failed"))),
           directoryWhileStuck.contains(target),
           move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Done, 0, None)),
           f.client.completeDeparture.calls.size == failures + 1,
-          // the target is told to keep the arrival each time the source is asked again: idempotent, and in front of it
-          f.client.keepArrival.calls.size == failures + 1,
+          // the target is told to keep the arrival once: it is recorded, and the source's retries do not repeat it
+          f.client.keepArrival.calls.size == 1,
           f.client.cancelDeparture.calls.isEmpty,
           f.client.discardArrival.calls.isEmpty,
         )
@@ -702,7 +746,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
             // a day short of nothing: passes of the processor for almost the whole parking change nothing
             _ <- ZIO.foreachDiscard(1 to 5)(_ => TestClock.adjust(settings.parkedFor.dividedBy(6)) *> f.processor.processOnce)
             stillParked <- f.moves.find(userId)
-            unfinished <- f.moves.unfinished(userId)
+            unfinished <- f.moves.holdsWrites(userId)
             involves <- f.moves.involvesUnfinished(source)
             moves <- f.moves.countUnfinishedByPhase
             directory <- f.moves.cellOf(userId)
@@ -786,7 +830,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // the clock moved one backoff past each attempt, so the next is due however many there were
           due <- f.processor.processOnce
           move <- f.moves.find(userId)
-        yield assertTrue(due, move.map(_.attempts).contains(21), move.map(_.phase).contains(MovePhase.Flipped))
+        // kept: the target holds the arrival, and only the source's completion is retried
+        yield assertTrue(due, move.map(_.attempts).contains(21), move.map(_.phase).contains(MovePhase.Kept))
       },
     ),
     suite("the rows are asked for again before the flip, and what the source changed is delivered again")(
@@ -1188,9 +1233,10 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           after <- f.moves.find(userId)
         yield assertTrue(
           result.isLeft,
-          // the digest of what the target holds now is stored with a fresh count, so that the processor completes it as any flipped move
+          // the digest of what the target holds now is stored with a fresh count, and the keep was recorded before the completion failed: the processor
+          // completes it as any kept move
           after.map(m => (m.phase, m.digest, m.attempts)).exists((phase, digest, _) =>
-            phase == MovePhase.Flipped && digest.contains(sealedRows.digest),
+            phase == MovePhase.Kept && digest.contains(sealedRows.digest),
           ),
         )
       },

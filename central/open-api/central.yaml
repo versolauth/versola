@@ -50,7 +50,7 @@ info:
       and `aud` `central`, which is what every edge signs.
       `POST /users/registrations` claims the identifiers of a user a cell is registering and answers `{userId, cell, created}`: the user and the cell that holds it, and `created`, `true` when this claim took the identifiers for a new user and `false` when they were held already. A
       cell that takes no users (state other than `open`, or weight `0`) is refused when nobody holds the address: `409` with
-      `{"error":"cell_not_taking","cell":"<the cell that takes it>"}`, or `{"error":"no_cell_takes_users"}` (no `cell`) when no cell does. The
+      `{"error":"cell_not_taking","cell":"<the cell that takes it>"}`, or `{"error":"no_cell_takes_users"}` (no `cell`) when no cell does. A claim that names a cell that was deleted (`DELETE /configuration/cells`; its id is never registered again) is refused with `403` and the error code `cell_retired` in the request log, as one naming another cell than the caller's (`cell_mismatch`) or a registered one the configured `auth` is not (`cell_registered`) is. The
       cell that is refused hands the verified registration to the one named. An address claimed before answers its owner, whichever cell asks, and
       the `auth` central is configured with, which is no registered cell, is never refused. `POST /users/home` answers an address nobody holds with
       a cell chosen among every registered cell whatever its state, so that the answer does not say whether the address is held.
@@ -860,6 +860,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/RoleGrantRefused'
+        '409':
+          description: The id, or the `resource` address within the tenant, is already taken by another resource. There is no body.
     put:
       tags: [Resources]
       summary: Update a resource
@@ -880,6 +882,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/RoleGrantRefused'
+        '409':
+          description: The new `resource` address is already used by another resource of the tenant. There is no body.
     delete:
       tags: [Resources]
       summary: Delete a resource
@@ -1693,7 +1697,7 @@ paths:
       summary: Move a user to another cell
       description: |
         Moves the user from the cell that holds it to `cell`, in the background, and answers at once. The
-        move is driven by central (`phase`: `leaving`, `exported`, `arrived`, `flipped`, `done`, `failed`, and `abandoning` while an abandoned move is cleaned up; follow it with
+        move is driven by central (`phase`: `leaving`, `exported`, `arrived`, `flipped`, `kept`, `done`, `failed`, and `abandoning` while an abandoned move is cleaned up; follow it with
         `GET /users/moves`): the old cell is told the user is leaving and answers temporarily unavailable for them,
         the rows that travel (identifiers, claims, passwords, passkeys, roles, consents, the refresh tokens, browser
         sessions and remembered devices that have not expired, and the user's unexpired revocation records) are read as one sealed envelope that central cannot open and handed to the new cell, which
@@ -3233,8 +3237,9 @@ paths:
       tags: [Topology]
       summary: Register a cell
       description: >-
-        A cell is registered before its auth is started, so creating it is never checked against the other cells' settings,
-        whatever its state. The check applies when an existing cell is put into the state `open` (see `PUT`).
+        A cell is registered `closed`. A cell put into the state `open` is held to what it is configured with and has to agree with the others of its
+        partition (see `PUT`), which can be asked of it only once it is registered, so it is put into `open` afterwards. A creation in any other state
+        is refused with `400` and nothing is stored.
       operationId: createCell
       requestBody:
         required: true
@@ -3252,12 +3257,11 @@ paths:
             certificate or is named twice, a region that does not exist, or `publicKeys` that is empty, has more
             than two keys, holds a key that is not a public RSA JWK of 2048 to 8192 bits with a `kid`, names a
             `kid` or a key twice, or holds a key or a `kid` that is already another cell's, an edge's or the
-            one central is configured with for its auth (compared by RFC 7638 thumbprint). The body says which.
+            one central is configured with for its auth (compared by RFC 7638 thumbprint); or a `state` other than `closed`. The body says which.
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: >-
-            A cell with this id already exists.
+          description: A cell with this id already exists.
     put:
       tags: [Topology]
       summary: Update a cell
@@ -3493,6 +3497,9 @@ paths:
         the next rebalance, or a drain, tries again after `user-moves.retry-after`). A target that differs from `from` in settings (`GET /cell/fingerprints`)
         or does not answer is not used. The users that cannot be moved for a reason that repeating does not change are named in `moveBlockers` of the
         cell in `GET /configuration/topology`.
+
+        The rebalance is `done` once it has started `count` moves and none is unfinished, or once the cell has no user left that it may take and none of its
+        moves is unfinished. It is `stopped` when `to` is no longer an open registered cell, or `from` is registered no more or is being drained.
       operationId: rebalanceCell
       requestBody:
         required: true
@@ -3514,7 +3521,7 @@ paths:
                 required: [id]
         '400':
           description: >-
-            `invalid_count` (`count` below 1), `same_cell` (`to` is `from`), `other_partition`, or a body that is not a cell id and a
+            `invalid_count` (`count` below 1, or above the number of users the directory places in `from`: the message of the log says which), `same_cell` (`to` is `from`), `other_partition`, or a body that is not a cell id and a
             count. The body is `{"error": code}`, except for a malformed body.
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -4598,7 +4605,7 @@ components:
         request log is `user_moving`; try again once the move is `done` or `failed` (`GET /users/moves`). The same answer
         is given to what is read from the user's cell (roles, sessions, devices, refresh tokens, passkeys) and to the calls
         that forget a device, end sessions or reset the limits, while the cell says the user is leaving it. Once the move
-        is `flipped` the directory names the new cell and those are served from it. A read of the user record
+        is `flipped` the directory names the new cell and those are served from it; the user's writes are served again once the move is `kept` (the new cell said it keeps the arrival), also while the old cell, which only has to drop its copy, is down. A read of the user record
         (`GET /users`) is not refused: it is shown with its move.
     RoleGrantRefused:
       description: |
@@ -8747,12 +8754,12 @@ components:
           required: [error]
     UserMovePhase:
       type: string
-      enum: [leaving, exported, arrived, flipped, done, failed, abandoning]
+      enum: [leaving, exported, arrived, flipped, kept, done, failed, abandoning]
       description: >-
         `leaving`: the old cell is told, and the rows are read after a settle time. `exported`: the rows are read.
         `arrived`: the new cell holds them, and the old cell is asked again before the directory is changed. `flipped`: the
         directory names the new cell; from here the move is never rolled back, and one that stays here is the one to alert on
-        (`central_user_moves{phase}`). `done`: the old cell dropped what it held. `abandoning`: given up before the flip, and the
+        (`central_user_moves{phase}`). `kept`: the new cell confirmed it keeps the arrival, which is final: the user's writes and the events waiting for the cell are served by the new cell again, and what is left is the old cell dropping its copy (retried with a backoff while it is down). `done`: the old cell dropped what it held. `abandoning`: given up before the flip, and the
         new cell forgetting the arrival and the old one serving the user again is not finished (retried without limit; it counts
         as unfinished). `failed`: abandoned before the flip, and cleaned up.
     MoveUserRequest:
@@ -8950,8 +8957,8 @@ components:
           type: string
           enum: [running, done, stopped]
           description: >-
-            `done` once it has started `count` moves and none is unfinished; `stopped` by `DELETE /configuration/cells/rebalances`,
-            or because its cell is gone or is being drained.
+            `done` once it has started `count` moves, or the cell has no user left that it may take, and none is unfinished; `stopped` by
+            `DELETE /configuration/cells/rebalances`, or because its cell is gone or is being drained, or the cell it moves to is no longer open.
         startedAt:
           type: string
           format: date-time

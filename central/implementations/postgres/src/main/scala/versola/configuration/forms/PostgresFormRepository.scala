@@ -1,9 +1,8 @@
 package versola.configuration.forms
 
 import com.augustnagro.magnum.*
-import com.augustnagro.magnum.SqlException
 import com.augustnagro.magnum.magzio.TransactorZIO
-import org.postgresql.util.PSQLException
+import versola.PostgresErrors
 import versola.central.configuration.forms.{BackendProperty, FormId, FormRecord, FormRepository}
 import versola.util.postgres.BasicCodecs
 import zio.durationInt
@@ -57,13 +56,7 @@ class PostgresFormRepository(xa: TransactorZIO) extends FormRepository, BasicCod
             )""".update.run()
       ()
     .retry(
-      Schedule.recurWhile[Throwable] {
-        case e: SqlException =>
-          e.getCause match
-            case cause: PSQLException => cause.getSQLState == "23505"
-            case _ => false
-        case _ => false
-      } && Schedule.recurs(10) && Schedule.exponential(10.millis).jittered,
+      Schedule.recurWhile[Throwable](PostgresErrors.isUniqueViolation) && Schedule.recurs(10) && Schedule.exponential(10.millis).jittered,
     )
 
   override def setActiveVersion(id: FormId, version: Int): Task[Unit] =

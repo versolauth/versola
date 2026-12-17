@@ -13,8 +13,9 @@ import java.util.UUID
 trait UserMoveRepository:
   def find(userId: UserId): Task[Option[UserMove]]
 
-  /** Whether the user has a move that is neither `done` nor `failed` (one that is `abandoning` is not over). */
-  def unfinished(userId: UserId): Task[Boolean]
+  /** Whether the user has a move whose phase holds the user's writes ([[MovePhase.holdsWrites]]): one that is neither `done`, `failed` nor `kept` (one that is
+    * `abandoning` is not over). */
+  def holdsWrites(userId: UserId): Task[Boolean]
 
   /** Stores `move`, in place of a finished or abandoned move of the same user. One row per user. In one transaction that first takes the
     * target's row in `cells` `FOR SHARE` (so that a retirement of the target, which locks it `FOR UPDATE`, is either seen here or waits for this
@@ -52,9 +53,9 @@ trait UserMoveRepository:
     * delivered, attempts and error cleared. `false` when the move is not at `Exported` any more. */
   def arrived(userId: UserId, moveId: UUID, digest: String, liveAt: Instant, now: Instant, notBefore: Instant): Task[Boolean]
 
-  /** The rows were delivered to the target again, because the source had changed them: the digest of what the target holds now.
-    * `false` when the move is not at `Arrived` any more. */
-  def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant): Task[Boolean]
+  /** The rows were delivered to the target again, because the source had changed them: the digest of what the target holds now, and the lease renewed to
+    * `notBefore`, so that a verification of several rounds does not outlast it. `false` when the move is not at `Arrived` any more. */
+  def redelivered(userId: UserId, moveId: UUID, digest: String, now: Instant, notBefore: Instant): Task[Boolean]
 
   /** The move at `Flipped` that is parked ([[UserMoveSettings.parked]]) is due now: `notBefore` becomes `now`, the attempts and the error stay as they are, so
     * that a keep the target refuses again parks the move again at once. `false` when the move is not `Flipped` any more, or is not the move `moveId`. */
@@ -101,6 +102,11 @@ trait UserMoveRepository:
   /** Deletes at most `limit` records of departures made before `before`, the oldest first. @return how many were deleted */
   def pruneFormerCells(before: Instant, limit: Int): Task[Int]
 
+  /** Releases at most `limit` users the directory places in a cell that was deleted (a retired cell: its id is never registered again, and nothing can answer for
+    * its users): their directory row, their identifiers, so that the addresses can be registered again, and the events waiting for the cell. Those users are
+    * what a cell deleted as `lost` leaves behind. Safe to call from several instances at once. @return how many were released */
+  def releaseOrphans(limit: Int): Task[Int]
+
   /** The moves, newest first, of `cell` (moves from it and moves to it) and of `phase`, the ones that are not asked for left
     * unfiltered. */
   def list(cell: Option[CellId], phase: Option[MovePhase], limit: Int): Task[Vector[UserMove]]
@@ -116,9 +122,11 @@ trait UserMoveRepository:
 
   /** Starts, if the pacing and the candidates allow, a move named `moveId` with reason `Drain` of one user of `from` to `to`: at most `cap`
     * moves with that reason that leave `from` are unfinished at a time, even when several instances call this. The user is one the
-    * directory places in `from` that has no move, a `done` one, or one that failed at or before `retryBefore`. `None` when no
-    * move was started: `cap` is reached, or there is nobody left to take. */
-  def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant): Task[Option[UserId]]
+    * directory places in `from` that has no move, a `done` one, or one that failed at or before `retryBefore`, the first one in the order of the id
+    * from `point` on, and from the start of the cell's ids when there is none from there on: the caller names the user it started last, so that a walk
+    * bounded by [[UserMoveRepository.CandidateBounds]] batches does not stay among users that cannot be taken (failed ones the retry time has not
+    * reached) in front of those that can. `None` when no move was started: `cap` is reached, or there is nobody left to take. */
+  def startDrain(from: CellId, to: CellId, moveId: UUID, cap: Int, now: Instant, retryBefore: Instant, point: UserId): Task[Option[UserId]]
 
   /** The users the directory places in `cell` whose last move left them in it, failed for a reason that repeating does not change ([[MoveError.blocking]]):
     * how many there are, and the first `limit` of them (by user id) with the code. What a drain or a rebalance of the cell cannot get past. */
@@ -136,7 +144,7 @@ trait UserMoveRepository:
     * The count of the rebalance is raised in the same transaction as the move is recorded. The target is read as for [[start]]: a target that is gone
     * or has a retirement starts nothing.
     *
-    * The candidates are read from `point` on in batches of [[UserMoveRepository.CandidateBatch]] directory rows, at most [[UserMoveRepository.CandidateRounds]]
+    * The candidates are read from `point` on in batches of [[UserMoveRepository.CandidateBounds]] directory rows, at most [[UserMoveRepository.CandidateBounds]]
     * batches in a call, so that the cost of a call does not grow with the history of moves; when a call finds nobody that way it starts nothing, and the
     * next call, with another point, looks elsewhere. */
   def startRebalanceMove(
@@ -191,12 +199,12 @@ case class CellDepartures(users: Long, lastLeftAt: Instant, more: Boolean)
 case class DepartureWindow(users: Long, firstLeftAt: Instant, lastLeftAt: Instant)
 
 object UserMoveRepository:
-  /** The directory rows of a cell a candidate is looked for among at a time. */
-  val CandidateBatch = 200
+  /** How far one call of [[UserMoveRepository.startDrain]] or [[UserMoveRepository.startRebalanceMove]] looks for a user it may take: `batch` directory rows
+    * of the cell at a time, at most `rounds` batches from its point and from the start of the cell's ids each, so that a cell whose users were all moved or
+    * are all in flight costs a bounded read. */
+  case class CandidateBounds(batch: Int, rounds: Int)
 
-  /** The most batches one call of [[UserMoveRepository.startDrain]] or [[UserMoveRepository.startRebalanceMove]] reads, from its point and from the
-    * start of the cell's ids each, so that a cell whose users were all moved or are all in flight costs a bounded read. */
-  val CandidateRounds = 50
+  val Candidates = CandidateBounds(batch = 200, rounds = 50)
 
   /** The most departures of one cell a read looks at: past it the number of users is "at least". */
   val DepartureCap = 10000

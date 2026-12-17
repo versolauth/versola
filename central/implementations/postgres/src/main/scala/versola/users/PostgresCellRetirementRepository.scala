@@ -75,11 +75,23 @@ class PostgresCellRetirementRepository(xa: TransactorZIO) extends CellRetirement
                 not_before = $notBefore, updated_at = $now
             WHERE id = $id AND cursor IS NOT DISTINCT FROM $previous""".update.run() > 0
 
-  override def failed(id: UUID, attempts: Int, failure: String, state: RetirementState, now: Instant, notBefore: Instant): Task[Boolean] =
+  override def failed(
+      id: UUID,
+      attempts: Int,
+      failure: String,
+      state: RetirementState,
+      now: Instant,
+      notBefore: Instant,
+      cursor: Option[String],
+  ): Task[Boolean] =
     xa.connectMeasured("fail-cell-retirement"):
       sql"""UPDATE cell_retirements
             SET attempts = $attempts, failure = $failure, state = $state, not_before = $notBefore, updated_at = $now
-            WHERE id = $id""".update.run() > 0
+            WHERE id = $id AND cursor IS NOT DISTINCT FROM $cursor""".update.run() > 0
+
+  override def release(id: UUID, cursor: Option[String], now: Instant): Task[Boolean] =
+    xa.connectMeasured("release-cell-retirement"):
+      sql"""UPDATE cell_retirements SET not_before = $now WHERE id = $id AND cursor IS NOT DISTINCT FROM $cursor""".update.run() > 0
 
   override def totalKnown(id: UUID, total: Long, now: Instant): Task[Unit] =
     xa.connectMeasured("cell-retirement-total"):

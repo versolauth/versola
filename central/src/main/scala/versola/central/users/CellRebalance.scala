@@ -8,8 +8,9 @@ import zio.schema.*
 import java.time.Instant
 import java.util.UUID
 
-/** Where a rebalance is: `running` while it starts moves, `done` once it has started all it was asked for and none of its moves is
-  * unfinished, `stopped` once an operator stopped it (the moves in flight finish). */
+/** Where a rebalance is: `running` while it starts moves, `done` once it has started all it was asked for, or the cell has no user left that it may
+  * take, and none of its moves is unfinished, `stopped` once an operator stopped it or the cell it moves users to is no longer open (the moves in flight
+  * finish). */
 enum RebalanceState(val code: String):
   case Running extends RebalanceState("running")
   case Done extends RebalanceState("done")
@@ -93,3 +94,8 @@ trait CellRebalanceRepository:
 
   /** `Running` to `Done`, when it has started all it was asked for and none of its moves is unfinished. `false` otherwise. */
   def finishIfComplete(id: UUID, now: Instant): Task[Boolean]
+
+  /** `Running` to `Done`, when the cell has no user the rebalance may still take (every user has an unfinished move, or failed one in this rebalance, or
+    * failed one after `retryBefore`) and none of its moves is unfinished, whatever it has started: it was asked for more users than it could move.
+    * `false` otherwise. */
+  def finishIfExhausted(id: UUID, now: Instant, retryBefore: Instant): Task[Boolean]
