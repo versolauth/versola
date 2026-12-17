@@ -1282,6 +1282,23 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         updateCalls == 0,
       )
     },
+    test("updateClient refuses a patch that moves the method and adds an invalid redirect URI as the method change") {
+      val env = new Env(Vector(cachedClient))
+      val insecure = PatchClientRedirectUris(add = Set(RedirectUri("http://app.example.com/callback")), remove = Set.empty)
+
+      for
+        _ <- env.repository.updateClient.succeedsWith(())
+        result <- env.service.updateClient(
+          updateRequest.copy(authMethod = Some(AuthMethod.private_key_jwt), redirectUris = insecure),
+        ).either
+        updateCalls = env.repository.updateClient.times
+      yield assertTrue(
+        result.left.toOption.exists:
+          case error: InvalidRegistrationConfiguration => error.reason.contains("authMethod is client_secret and cannot be changed")
+          case _ => false,
+        updateCalls == 0,
+      )
+    },
     test("updateClient accepts a patch that restates the method the client registered with") {
       val env = new Env(Vector(cachedClient))
 
