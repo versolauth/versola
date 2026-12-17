@@ -606,31 +606,6 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           config.calibration.map(_.write.p99.toNanos) == Some(49_676_000L),
         )
       },
-      // The block is a hand-made copy of the mock backend's own targets (versolauth/versola#376):
-      // loadgen does not depend on mockapi, so the two are compared through the source.
-      test("its targets are the ones the mock backend's delay sampler is built to") {
-        for
-          source <- SourceTree.read("mockapi/src/main/scala/versola/mockapi/DelaySampler.scala")
-          config <- decodeCalibration(calibration)
-          read = samplerTargets(source, "readTargets")
-          write = samplerTargets(source, "writeTargets")
-          gate = config.calibration.toList
-        yield assertTrue(
-          read == Some((6.298, 47.456)),
-          write == Some((13.504, 49.676)),
-          gate.map(g => (millis(g.read.p50), millis(g.read.p99))) == read.toList,
-          gate.map(g => (millis(g.write.p50), millis(g.write.p99))) == write.toList,
-        )
-      },
-      // No other role runs the gate, so requiring the block would fail a driver's decode before
-      // `role` was ever read -- the same cut `provision` and `seed` are on.
-      test("decodes a config that omits the calibration block") {
-        for config <- TypesafeConfigProvider
-            .fromHoconString(hoconWithoutProvision)
-            .kebabCase
-            .load(loadgenConfigDescriptor)
-        yield assertTrue(config.calibration == None)
-      },
       // `ArrivalProcess.next` requires a positive ceiling and dies on anything else, so without
       // this the run fails some way into its own startup instead of at boot.
       test("rejects a rate that is not a positive finite number") {
@@ -691,7 +666,7 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
     * Loadgen does not depend on mockapi, so these are copies; the calibration suite checks them
     * against the sampler's source.
     */
-  private val calibration: String =
+  val calibration: String =
     """calibration {
       |  rate-per-second = 120.0
       |  seed            = 424242
@@ -724,16 +699,6 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
     val at = hocon.indexOf(anchor)
     hocon.substring(0, at) + block + hocon.substring(at)
 
-  private def millis(duration: Duration): Double = duration.toNanos / 1_000_000.0
-
-  /** `(p50, p99)` in milliseconds of the named `QuantileTargets` in the sampler's source. */
-  private def samplerTargets(source: String, name: String): Option[(Double, Double)] =
-    val pattern = (s"val $name: QuantileTargets = QuantileTargets\\(p50Millis = ([0-9.]+), p95Millis = [0-9.]+, " +
-      "p99Millis = ([0-9.]+)\\)").r.unanchored
-    source match
-      case pattern(p50, p99) => Some((p50.toDouble, p99.toDouble))
-      case _ => None
-
   /** Two SUT databases under the names given, so the rejections above differ from the accepted
     * case in exactly the field each of them is about.
     */
@@ -764,7 +729,7 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
       .kebabCase
       .load(loadgenConfigDescriptor)
 
-  private def decodeCalibration(block: String) =
+  def decodeCalibration(block: String) =
     TypesafeConfigProvider
       .fromHoconString(hocon.replaceFirst("role = driver", "role = calibrate") + block)
       .kebabCase

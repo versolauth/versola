@@ -463,6 +463,9 @@ object FakeCentral:
       ) -> (update ++ Set("permissions", "dpopBoundAccessTokens", "mtlsAuth", "certificateBoundAccessTokens", "jwks")),
     )
 
+  /** What every client update names: the client, and the scope patch with both of its sets. */
+  private val updateClient = Set("clientId", "scope", "scope.add", "scope.remove")
+
   val requiredMembers: Map[(Method, String), Set[String]] = Map(
     (Method.POST, "/configuration/clients/web") -> Set(
       "tenantId",
@@ -512,9 +515,9 @@ object FakeCentral:
       "certificateBoundAccessTokens",
       "estEnrollment",
     ),
-    (Method.PUT, "/configuration/clients/web") -> Set("clientId", "redirectUris", "scope"),
-    (Method.PUT, "/configuration/clients/native") -> Set("clientId", "redirectUris", "scope"),
-    (Method.PUT, "/configuration/clients/service") -> Set("clientId", "scope", "permissions"),
+    (Method.PUT, "/configuration/clients/web") -> (updateClient ++ Set("redirectUris", "redirectUris.add", "redirectUris.remove")),
+    (Method.PUT, "/configuration/clients/native") -> (updateClient ++ Set("redirectUris", "redirectUris.add", "redirectUris.remove")),
+    (Method.PUT, "/configuration/clients/service") -> (updateClient ++ Set("permissions", "permissions.add", "permissions.remove")),
     (Method.POST, "/configuration/resources") -> Set(
       "tenantId",
       "resourceId",
@@ -533,9 +536,24 @@ object FakeCentral:
       "createEndpoints",
     ),
     (Method.POST, "/configuration/permissions") -> Set("tenantId", "permission", "description", "endpointIds"),
-    (Method.PUT, "/configuration/permissions") -> Set("tenantId", "permission", "description"),
+    (Method.PUT, "/configuration/permissions") -> Set(
+      "tenantId",
+      "permission",
+      "description",
+      "description.add",
+      "description.delete",
+    ),
     (Method.POST, "/configuration/roles") -> Set("tenantId", "id", "description", "permissions"),
-    (Method.PUT, "/configuration/roles") -> Set("tenantId", "id", "description", "permissions"),
+    (Method.PUT, "/configuration/roles") -> Set(
+      "tenantId",
+      "id",
+      "description",
+      "description.add",
+      "description.delete",
+      "permissions",
+      "permissions.add",
+      "permissions.remove",
+    ),
     (Method.POST, "/configuration/auth-request-presets") -> Set("clientId", "presets"),
     (Method.PUT, "/configuration/challenges/challenge-settings") -> Set(
       "tenantId",
