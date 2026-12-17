@@ -198,6 +198,7 @@ class PostgresOAuthClientRepository(
           require_signed_request_object = $newRequireSignedRequestObject,
           require_pushed_authorization_requests = $newRequirePushedAuthorizationRequests,
           edge_signing_key = $newEdgeSigningKey,
+          edge_client_certificate = $newEdgeClientCertificate,
           application_type = $newApplicationType,
           theme_overrides = $newThemeOverrides
         WHERE id = $clientId
