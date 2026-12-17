@@ -21,7 +21,6 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
   private val MobileApp = "mobile-app"
   private val Proof = "device-proof"
   private val OversizeBytes = 1024 * 1024 + 1
-  private val NoncePath = "/"
   private val OversizePrefix = "/oversize"
   private val CookiePrefix = "/cookie"
 
@@ -31,7 +30,14 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
   private val serverCertificate = TestCertificates.generate(subject = "CN=localhost", dnsName = Some("localhost"))
 
   /** What the listener saw of one request. */
-  private final case class Seen(path: String, certificate: Option[Certificate], body: String, proof: Option[String])
+  private final case class Seen(
+      method: Method,
+      path: String,
+      certificate: Option[Certificate],
+      contentType: Option[String],
+      body: String,
+      proof: Option[String],
+  )
 
   private final case class Listening(port: Int, seen: Ref[List[Seen]], directory: Path, serverPin: Path)
 
@@ -78,31 +84,37 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       routes = Handler.fromFunctionZIO[Request]: request =>
         request.body.asString.flatMap: body =>
           seen
-            .update(_ :+ Seen(request.path.encode, request.remoteCertificate, body, request.rawHeader("DPoP")))
+            .update(_ :+ Seen(request.method, request.path.encode, request.remoteCertificate, request.rawHeader("Content-Type"), body, request.rawHeader("DPoP")))
             .as(answer(request))
       .toRoutes.handleError(_ => Response.status(Status.InternalServerError))
       port <- Server.install(routes).provideEnvironment(environment)
     yield Listening(port, seen, directory, certificate)
 
-  private def edgeConfig(listening: Listening, pins: Set[String], pathPrefix: String = ""): EdgeConfig =
+  private val rsaKey =
     val generator = KeyPairGenerator.getInstance("RSA")
     generator.initialize(2048)
+    generator.generateKeyPair().getPrivate.nn
+
+  private def url(address: String): URL =
+    URL.decode(address).fold(error => throw IllegalArgumentException(s"bad test url $address", error), identity)
+
+  private def edgeConfig(listening: Listening, pins: Set[String], pathPrefix: String = "", host: String = "localhost"): EdgeConfig =
     val bytes32 = Secret.Bytes32(Array.fill(32)(1.toByte))
     EdgeConfig(
       id = EdgeId("edge-1"),
       keyId = "edge-key",
-      privateKey = generator.generateKeyPair().getPrivate.nn,
+      privateKey = rsaKey,
       security = EdgeConfig.Security(
         tokenEncryption = EdgeConfig.Security.TokenEncryption(bytes32),
         edgeSessions = EdgeConfig.Security.EdgeSessions(bytes32, 1.hour),
       ),
-      central = EdgeConfig.CentralConfig(url = URL.decode("https://central.example").toOption.get),
-      versolaUrl = URL.decode("https://idp.example").toOption.get,
-      edgeUrl = URL.decode("https://edge.example").toOption.get,
+      central = EdgeConfig.CentralConfig(url = url("https://central.example")),
+      versolaUrl = url("https://idp.example"),
+      edgeUrl = url("https://edge.example"),
       configurationCacheRefreshInterval = 5.minutes,
       native = Some(
         EdgeConfig.Native(
-          authMutualTlsUrl = URL.decode(s"https://localhost:${listening.port}$pathPrefix").toOption.get,
+          authMutualTlsUrl = url(s"https://$host:${listening.port}$pathPrefix"),
           authMutualTlsExternalUrl = None,
           trustedCertificates = pins,
           blobKey = bytes32,
@@ -118,11 +130,11 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
   private def form(fields: (String, String)*) = Form(fields.map((name, value) => FormField.simpleField(name, value))*)
 
   /** A client over the listener, built in the caller's scope. */
-  private def authClient(listening: Listening, pins: Set[String], pathPrefix: String = ""): ZIO[Scope, Throwable, NativeAuthClient] =
+  private def authClient(listening: Listening, pins: Set[String], pathPrefix: String = "", host: String = "localhost"): ZIO[Scope, Throwable, NativeAuthClient] =
     for
       files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
       http <- Client.default.build.map(_.get[Client])
-    yield NativeAuthClient.Impl(http, edgeConfig(listening, pins, pathPrefix), files)
+    yield NativeAuthClient.Impl(http, edgeConfig(listening, pins, pathPrefix, host), files)
 
   private def secured[A](use: Listening => ZIO[Scope, Throwable, A]) = ZIO.scoped(listener.flatMap(use))
 
@@ -141,10 +153,11 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           response = relayed.toResponse
         yield assertTrue(
           seen.size == 1,
+          seen.head.method == Method.POST,
           seen.head.path == "/token",
+          seen.head.contentType.contains("application/x-www-form-urlencoded"),
           seen.head.certificate.exists(_.getEncoded.sameElements(clientCertificate.certificate.getEncoded)),
-          seen.head.body.contains("client_id=mobile-app"),
-          seen.head.body.contains("grant_type=refresh_token"),
+          seen.head.body == "grant_type=refresh_token&refresh_token=rt&client_id=mobile-app",
           seen.head.proof.contains(Proof),
           relayed.status == Status.BadRequest,
           relayed.bodyAsString == """{"error":"use_dpop_nonce"}""",
@@ -167,7 +180,7 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           client <- authClient(listening, Set(listening.serverPin.toString))
           _ <- client.par(MobileApp, material(clientCertificate), form("client_id" -> MobileApp, "scope" -> "openid"))
           seen <- listening.seen.get
-        yield assertTrue(seen.head.body.split("client_id=", -1).length == 2)
+        yield assertTrue(seen.head.body == "client_id=mobile-app&scope=openid")
     },
     test("a listener whose certificate is not the pin is not spoken to") {
       secured: listening =>
@@ -187,6 +200,17 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           client <- authClient(listening, Set(other.toString, listening.serverPin.toString))
           relayed <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
         yield assertTrue(relayed.status == Status.BadRequest)
+    },
+    test("a pinned listener whose certificate does not name the host dialled is not spoken to") {
+      secured: listening =>
+        for
+          pins = Set(listening.serverPin.toString)
+          named <- authClient(listening, pins, host = "localhost")
+          unnamed <- authClient(listening, pins, host = "127.0.0.1")
+          reached <- named.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
+          refused <- unnamed.par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          seen <- listening.seen.get
+        yield assertTrue(reached.status == Status.BadRequest, refused.isFailure, seen.size == 1)
     },
     test("a client certificate the listener's CA never issued does not complete a call") {
       secured: listening =>
