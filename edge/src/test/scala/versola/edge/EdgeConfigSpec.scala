@@ -354,11 +354,9 @@ object EdgeConfigSpec extends ZIOSpecDefault:
         yield assertTrue(error.getMessage.contains("first-party, partner"), error.getMessage.contains("'Partner'"))
       },
     ),
-    // The gap #401's own trust-anchor fix could not close by itself: nothing in zio-http's
-    // client verifies the hostname on this connection (see SSOClient's `internalTrust` and
-    // EdgeConfig's own comment), so trusting a CA -- rather than the one leaf certificate the
-    // endpoint actually presents -- would accept any certificate that CA has ever issued, for
-    // any host. `EdgeConfig.validated` is where that is refused instead.
+    // Trusting a CA -- rather than the one leaf certificate the endpoint actually presents --
+    // would accept any certificate that CA has ever issued as that endpoint (see EdgeConfig's own
+    // comment). `EdgeConfig.validated` is where that is refused instead.
     suite("validated")(
       test("refuses a revocation feed whose numbers cannot work, and accepts the defaults") {
         def validate(feed: EdgeConfig.RevocationFeed) =
