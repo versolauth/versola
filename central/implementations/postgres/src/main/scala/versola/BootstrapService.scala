@@ -1202,6 +1202,37 @@ object BootstrapService:
   private[versola] def centralEndpoints(envName: EnvName): List[(String, String)] =
     if envName.isProd then centralEndpointCatalog else centralEndpointCatalog ++ serviceEndpointCatalog
 
+  /** RFC 8705 §6.5: auth receives the certificate in the header a TLS terminator forwards it in, and central refuses an
+    * `mtlsAuth` registration until the tenant names one. Written only where the tenant has none, so an operator's choice
+    * stands; a tenant without a settings row is left for `seedChallengeSettings`. */
+  private[versola] def seedMtlsTermination(
+      challengeSettingsRepo: ChallengeSettingsRepository,
+      tenantId: TenantId,
+      seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
+  ): Task[Unit] =
+    ZIO.foreachDiscard(seed): seed =>
+      val encodingNames = MtlsCertificateEncoding.values.mkString(", ")
+      for
+        _ <- ZIO.when(seed.certificateHeader.isBlank):
+          ZIO.fail(RuntimeException("bootstrap.central-admin-mtls.certificate-header must not be blank"))
+        encoding <- ZIO.fromOption(MtlsCertificateEncoding.values.find(_.toString == seed.certificateEncoding))
+          .orElseFail(RuntimeException(
+            s"bootstrap.central-admin-mtls.certificate-encoding '${seed.certificateEncoding}' is none of $encodingNames",
+          ))
+        stored <- challengeSettingsRepo.findByTenant(tenantId)
+        _ <- stored match
+          case None =>
+            ZIO.logWarning(s"bootstrap.central-admin-mtls: tenant '$tenantId' has no challenge settings, certificate header not seeded")
+          case Some(settings) if settings.mtlsCertificateHeader.isEmpty =>
+            challengeSettingsRepo.upsert(
+              settings.copy(
+                mtlsCertificateHeader = Some(seed.certificateHeader),
+                mtlsCertificateEncoding = Some(encoding),
+              ),
+            )
+          case Some(_) => ZIO.unit
+      yield ()
+
   /** What a campaign's provisioning writes, and only that: its tenant, clients, resources, roles,
     * permissions, presets and challenge settings, plus the syncs. The tenant because a campaign's
     * security profile is fixed when its tenant is created, so `loadgen provision` creates one;
@@ -1335,7 +1366,7 @@ object BootstrapService:
           _ <- seedJwks(config)
           _ <- seedChallengeSettings(tenantId, config.passkey)
           // After the settings row exists, and before the clients: registering central-admin reads the header.
-          _ <- seedMtlsTermination(tenantId, config.centralAdminMtls)
+          _ <- seedMtlsTermination(challengeSettingsRepo, tenantId, config.centralAdminMtls)
           _ <- seedSystemSettings()
           _ <- seedTheme()
           _ <- seedLocales()
@@ -1420,36 +1451,6 @@ object BootstrapService:
               ),
             )
           yield ()
-
-    /** RFC 8705 §6.5: auth receives the certificate in the header a TLS terminator forwards it in, and central refuses an
-      * `mtlsAuth` registration until the tenant names one. Written only where the tenant has none, so an operator's choice
-      * stands; a tenant without a settings row is left for `seedChallengeSettings`. */
-    private def seedMtlsTermination(
-        tenantId: TenantId,
-        seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
-    ): Task[Unit] =
-      ZIO.foreachDiscard(seed): seed =>
-        val encodingNames = MtlsCertificateEncoding.values.mkString(", ")
-        for
-          _ <- ZIO.when(seed.certificateHeader.isBlank):
-            ZIO.fail(RuntimeException("bootstrap.central-admin-mtls.certificate-header must not be blank"))
-          encoding <- ZIO.fromOption(MtlsCertificateEncoding.values.find(_.toString == seed.certificateEncoding))
-            .orElseFail(RuntimeException(
-              s"bootstrap.central-admin-mtls.certificate-encoding '${seed.certificateEncoding}' is none of $encodingNames",
-            ))
-          stored <- challengeSettingsRepo.findByTenant(tenantId)
-          _ <- stored match
-            case None =>
-              ZIO.logWarning(s"bootstrap.central-admin-mtls: tenant '$tenantId' has no challenge settings, certificate header not seeded")
-            case Some(settings) if settings.mtlsCertificateHeader.isEmpty =>
-              challengeSettingsRepo.upsert(
-                settings.copy(
-                  mtlsCertificateHeader = Some(seed.certificateHeader),
-                  mtlsCertificateEncoding = Some(encoding),
-                ),
-              )
-            case Some(_) => ZIO.unit
-        yield ()
 
     private def seedSystemSettings(): Task[Unit] =
       systemSettingsRepo.getAll.unit.catchAll: _ =>
