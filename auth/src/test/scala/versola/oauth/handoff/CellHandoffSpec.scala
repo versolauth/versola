@@ -90,6 +90,7 @@ object CellHandoffSpec extends UnitSpecBase:
       override def ownHandoffKey =
         ZIO.succeed(own.map(pair => CellSyncClient.OwnHandoffKey(keyId = pair.keyId, privateKey = pair.privateKey, notAfter = None)))
       override def all = ZIO.succeed(Nil)
+      override def find(cell: String) = ZIO.none
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
 
@@ -106,6 +107,7 @@ object CellHandoffSpec extends UnitSpecBase:
       override def ownHandoffKey =
         own.get.map(_.map(pair => CellSyncClient.OwnHandoffKey(keyId = pair.keyId, privateKey = pair.privateKey, notAfter = None)))
       override def all = ZIO.succeed(Nil)
+      override def find(cell: String) = ZIO.none
       override def refresh = ZIO.unit
       override def refreshAfterMiss = refreshed.update(_ + 1) *> known.set(listed) *> own.set(lateOwn)
 
@@ -863,6 +865,28 @@ object CellHandoffSpec extends UnitSpecBase:
           another <- first.seal(sealing(CellHandoff.Purpose.Address).copy(cookie = Some("another-conversations-cookie"))).either
         yield assertTrue(made.forall(_.isRight), sixth == Left(CellHandoff.BudgetExhausted), another.isRight)
       },
+      test("a slot is taken by one call to the store per seal, and the sixth seal of a conversation is refused by that call") {
+        for
+          calls <- Ref.make(List.empty[(String, List[String])])
+          inner = InMemoryClientAssertionRepository.make
+          counting = new ClientAssertionRepository:
+            override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) =
+              calls.update(_ :+ (clientId -> List(jti))) *> inner.recordIfAbsent(clientId, jti, expiresAt)
+            override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant) =
+              calls.update(_ :+ (clientId -> jtis)) *> inner.recordFirstAbsent(clientId, jtis, expiresAt)
+            override def isRecorded(clientId: String, jti: String) = inner.isRecorded(clientId, jti)
+          first <- at(Some("kz-1"), records = counting)
+          _ <- ZIO.foreach(1 to CellHandoff.HandoffsPerConversation)(_ => first.seal(sealing(CellHandoff.Purpose.Address)))
+          seen <- calls.get
+          sixth <- first.seal(sealing(CellHandoff.Purpose.Address)).either
+          all <- calls.get
+        yield assertTrue(
+          seen.size == CellHandoff.HandoffsPerConversation,
+          seen.forall((client, jtis) => client == CellHandoff.HandoffSlots && jtis.size == CellHandoff.HandoffsPerConversation),
+          sixth == Left(CellHandoff.BudgetExhausted),
+          all.size == CellHandoff.HandoffsPerConversation + 1,
+        )
+      },
       test("a seal that is not made uses no slot: one over the cap, five times, leaves the budget whole") {
         val large = record.copy(state = Some(State("s" * HandoffForward.MaxSealChars)))
         for
@@ -890,6 +914,7 @@ object CellHandoffSpec extends UnitSpecBase:
       test("a store of records that is down refuses the hand-over: the slots cannot be counted, and nothing is sealed (fail closed)") {
         val down = new ClientAssertionRepository:
           override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
+          override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant) = ZIO.fail(RuntimeException("down"))
           override def isRecorded(clientId: String, jti: String) = ZIO.succeed(false)
         for
           first <- at(Some("kz-1"), records = down)
@@ -990,6 +1015,7 @@ object CellHandoffSpec extends UnitSpecBase:
           override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) =
             // the record of the handed session is what is down; the slots of the conversation are kept elsewhere in the same store and are taken
             if clientId == CellHandoff.HandedSessions then ZIO.fail(RuntimeException("down")) else ZIO.succeed(true)
+          override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant) = ZIO.succeed(true)
           override def isRecorded(clientId: String, jti: String) = ZIO.succeed(false)
         for
           _ <- sessions.findSession.succeedsWith(Some(priorSession))

@@ -88,14 +88,20 @@ object CellHandoffController extends Controller:
       response <- (validated, cookie) match
         case (Some(authorizeRequest), _) =>
           render.renderExpired(
-            authorizeRequest.clientId,
-            authorizeRequest.redirectUri.encode,
-            authorizeRequest.state.map(identity[String]),
-            authorizeRequest.responseMode,
-            UiLocales.resolve(request, hints = authorizeRequest.uiLocales.getOrElse(Nil)),
+            clientId = authorizeRequest.clientId,
+            redirectUri = authorizeRequest.redirectUri.encode,
+            state = authorizeRequest.state.map(identity[String]),
+            responseMode = authorizeRequest.responseMode,
+            uiLocales = UiLocales.resolve(request, hints = authorizeRequest.uiLocales.getOrElse(Nil)),
           )
         case (None, Some(cookie)) =>
-          render.renderExpired(cookie.clientId, cookie.redirectUri, cookie.state, cookie.effectiveResponseMode, UiLocales.resolve(request))
+          render.renderExpired(
+            clientId = cookie.clientId,
+            redirectUri = cookie.redirectUri,
+            state = cookie.state,
+            responseMode = cookie.effectiveResponseMode,
+            uiLocales = UiLocales.resolve(request),
+          )
         case (None, None) => render.renderExpiredUnknown(UiLocales.resolve(request))
     yield response
 
@@ -208,14 +214,30 @@ object CellHandoffController extends Controller:
       // A sign-in from an address that a user of this cell holds: the conversation starts with the address as its login hint, and the browser is sent
       // to it (`303 /challenge`).
       case CellHandoff.Purpose.Address =>
-        authorized(authorizeRequest = authorizeRequest, pushed = payload.pushed, handed = true, superseded = payload.superseded, ip = payload.ip):
-          (_, _, started) =>
-            ZIO.succeed(if payload.inline then ConversationController.inlineAnswer(None, started) else started)
+        authorized(
+          authorizeRequest = authorizeRequest,
+          pushed = payload.pushed,
+          origin = AuthorizeEndpointController.Origin.Handed,
+          superseded = payload.superseded,
+          ip = payload.ip,
+        ): (_, _, started) =>
+          ZIO.succeed(if payload.inline then ConversationController.inlineAnswer(None, started) else started)
       // What a person typed that names a user of this cell: checked in the conversation that starts, so that they are not asked twice.
       case CellHandoff.Purpose.Submission =>
-        authorized(authorizeRequest = authorizeRequest, pushed = payload.pushed, handed = true, superseded = payload.superseded, ip = payload.ip):
-          (authId, clientId, started) =>
-            ConversationController.handed(request, authId, clientId, payload.passkeyRequest, payload.ip).map(withStartedCookie(_, started))
+        authorized(
+          authorizeRequest = authorizeRequest,
+          pushed = payload.pushed,
+          origin = AuthorizeEndpointController.Origin.Handed,
+          superseded = payload.superseded,
+          ip = payload.ip,
+        ): (authId, clientId, started) =>
+          ConversationController.handed(
+            request = request,
+            authId = authId,
+            clientId = clientId,
+            passkeyRequest = payload.passkeyRequest,
+            ip = payload.ip,
+          ).map(withStartedCookie(_, started))
       // What another cell verified, for a registration this cell takes.
       case CellHandoff.Purpose.Registration =>
         payload.registered.flatMap(_.registered) match
@@ -224,7 +246,7 @@ object CellHandoffController extends Controller:
             authorized(
               authorizeRequest = authorizeRequest,
               pushed = payload.pushed,
-              handed = true,
+              origin = AuthorizeEndpointController.Origin.Handed,
               superseded = payload.superseded,
               ip = payload.ip,
             ): (authId, clientId, started) =>
@@ -236,7 +258,9 @@ object CellHandoffController extends Controller:
         authorized(
           authorizeRequest = authorizeRequest,
           pushed = payload.pushed,
-          handed = asAuthorize,
+          origin =
+            if asAuthorize then AuthorizeEndpointController.Origin.Handed
+            else AuthorizeEndpointController.Origin.Browser(followMoved = false, forwarded = false),
           superseded = payload.superseded.filter(_ => asAuthorize),
           ip = payload.ip,
         )((_, _, started) => ZIO.succeed(started))
@@ -244,13 +268,18 @@ object CellHandoffController extends Controller:
   private def authorized(
       authorizeRequest: AuthorizeRequest,
       pushed: Boolean,
-      handed: Boolean,
+      origin: AuthorizeEndpointController.Origin,
       superseded: Option[SupersededSession],
       ip: Option[String],
   )(
       finish: (AuthId, ClientId, Response) => ZIO[Env, Throwable, Response],
   ): ZIO[Env, Throwable | Error, Response] =
-    AuthorizeEndpointController.authorizeAnd(authorizeRequest, par = pushed, handed = handed, ip = ip): (authId, started) =>
+    AuthorizeEndpointController.authorizeAnd(
+      request = authorizeRequest,
+      par = pushed,
+      origin = origin,
+      ip = ip,
+    ): (authId, started) =>
       ZIO.foreachDiscard(superseded)(session => ZIO.serviceWithZIO[ConversationRouter](_.supersedes(authId, session))) *>
         finish(authId, authorizeRequest.clientId, started)
 

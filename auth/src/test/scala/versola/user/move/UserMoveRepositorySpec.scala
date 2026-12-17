@@ -294,7 +294,12 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           document <- readNow(env, UserId(userOne), moveOne)
-        yield assertTrue(document.exists(_.refreshTokens.exists(t => t.rotatedAt.isDefined && t.idempotencyKey.isDefined)))
+        yield assertTrue(
+          document.exists(_.refreshTokens.exists(t => t.rotatedAt.isDefined && t.idempotencyKey.isDefined)),
+          // and the record of how it was retired, which tells a repeat of a bound one from a replay
+          document.exists(_.refreshTokens.filter(_.rotatedAt.isDefined).forall(_.retiredByCarryOver)),
+          document.exists(_.refreshTokens.filter(_.rotatedAt.isEmpty).forall(!_.retiredByCarryOver)),
+        )
       },
       test("nothing of another user is in the document") {
         for
@@ -806,6 +811,44 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           departure.map(_.state).contains(DepartureState.Moved),
           live.contains("kz-2"),
           expired.isEmpty,
+        )
+      },
+      test(
+        "a user with a thousand refresh tokens and as many sessions is moved whole: a tombstone for each, in the one completion, and the digest still matches",
+      ) {
+        val template = liveOne.refreshTokens.find(_.rotatedAt.isEmpty).get
+        val sessionTemplate = liveOne.sessions.head
+        def id(n: Int) = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array())
+        def bigToken(n: Int) =
+          template.copy(
+            id = id(n),
+            familyId = s"family-big-${n / 5}",
+            sessionId = id(n + 1000000),
+            publicSessionId = s"kz-1.session-big-$n",
+            rotatedAt = Option.when(n % 5 != 0)(now.minusSeconds(30)),
+            idempotencyKey = Option.when(n % 5 != 0)(Chunk.fromArray(java.nio.ByteBuffer.allocate(16).putInt(n).array())),
+            expiresAt = tokenExpiry,
+          )
+        def bigSession(n: Int) = sessionTemplate.copy(id = id(n + 2000000), publicId = s"kz-1.big-session-$n")
+        val big = liveOne.copy(refreshTokens = (0 until 1000).toList.map(bigToken), sessions = (0 until 1000).toList.map(bigSession))
+        val roomy = 64 * 1024 * 1024
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(big)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          result <- Clock.instant.flatMap(env.moves.complete(UserId(userOne), moveOne, digestOf(big), _, knowsAll, roomy))
+          one <- env.fixtures.rowsOf(userOne)
+          tombstones <- env.fixtures.tombstones
+          sessionTombstones <- env.fixtures.sessionTombstones
+          found <- env.departures.findToken(versola.util.MAC(id(777).toArray), appClient)
+        yield assertTrue(
+          result == Completed.Moved(toCell = "kz-2", tokens = 1000, sessions = 1000, changed = false, leftOut = Map.empty),
+          one == 0,
+          tombstones.size == 1000,
+          tombstones.map(_._1).toSet == (0 until 1000).map(id).toSet,
+          tombstones.forall(_._2 == "kz-2"),
+          sessionTombstones.size == 1000,
+          found.contains("kz-2"),
         )
       },
       test("what a deletion adds is not done: no revocation is recorded, and the ones the user has stay, so the old cell refuses what it did") {
@@ -1711,6 +1754,8 @@ object UserMoveRepositorySpec:
       familyId = family,
       rotatedAt = Option.when(rotated)(now.minusSeconds(30)),
       idempotencyKey = Option.when(rotated)(bytes(n + 40)),
+      // the rotated one was retired by carry-over: the flag is shown to travel with the row
+      retiredByCarryOver = rotated,
       sessionId = bytes(n + 50, 32),
       publicSessionId = s"kz-1.session-$n",
       clientId = "app",

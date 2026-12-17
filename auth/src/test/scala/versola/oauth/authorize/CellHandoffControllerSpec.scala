@@ -182,7 +182,7 @@ object CellHandoffControllerSpec extends UnitSpecBase:
                 tracing,
             ),
         )
-        _ <- services.registry.all.succeedsWith(Nil)
+        _ <- services.registry.find.succeedsWith(None)
         _ <- open.fold(services.handoff.open.failsWith(_), services.handoff.open.succeedsWith(_))
         // of several copies of one request the store of seals answers true to the first to ask and false to the others, as it does where it is atomic
         _ <-

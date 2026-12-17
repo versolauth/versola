@@ -73,10 +73,10 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           sql"""INSERT INTO user_consents (user_id, client_id, scope, granted_at, expires_at)
                 VALUES ($userId, ${c.clientId}, ${textArray(c.scope)}, ${c.grantedAt}, ${c.expiresAt})""".update.run()
         document.refreshTokens.foreach: t =>
-          sql"""INSERT INTO refresh_tokens (id, family_id, rotated_at, idempotency_key, session_id, public_session_id, user_id, client_id,
+          sql"""INSERT INTO refresh_tokens (id, family_id, rotated_at, idempotency_key, retired_by_carry_over, session_id, public_session_id, user_id, client_id,
                                             audience, scope, issued_at, expires_at, requested_claims, ui_locales, nonce, acr, amr, auth_time,
                                             cnf, authorization_details)
-                VALUES (${t.id}, ${t.familyId}, ${t.rotatedAt}, ${t.idempotencyKey}, ${t.sessionId}, ${t.publicSessionId}, $userId, ${t.clientId},
+                VALUES (${t.id}, ${t.familyId}, ${t.rotatedAt}, ${t.idempotencyKey}, ${t.retiredByCarryOver}, ${t.sessionId}, ${t.publicSessionId}, $userId, ${t.clientId},
                         ${textArray(t.audience)}, ${textArray(t.scope)}, ${t.issuedAt}, ${t.expiresAt}, ${t.requestedClaims.map(_.toJson)}::jsonb,
                         ${textArray(t.uiLocales)}, ${t.nonce}, ${t.acr}, ${t.amr.toJson}::jsonb, ${t.authTime}, ${t.cnf.map(_.toJson)}::jsonb,
                         ${jsonbArray(t.authorizationDetails)})""".update.run()

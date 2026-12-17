@@ -3,6 +3,7 @@ package versola.oauth.handoff
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, JWKSet, RSAKey}
 import versola.util.{CacheSource, CoreConfig, JWT, ReloadingCache}
 import zio.json.EncoderOps
+import zio.json.ast.Json
 import zio.metrics.Metric
 import zio.{Clock, Duration, Ref, Schedule, Scope, Task, UIO, ZIO, ZLayer, durationInt}
 
@@ -42,6 +43,9 @@ trait CellRegistry:
   def encryptionKeyOf(cell: String): UIO[Option[RSAPublicKey]]
 
   def all: UIO[List[CellInfo]]
+
+  /** The one cell of that id as central lists it, none when it lists no such cell. */
+  def find(cell: String): UIO[Option[CellInfo]]
 
   /** Reads the cells from central now, instead of at the next refresh interval (`cells-refresh-interval`). For the non-prod
     * `/service/configuration/sync`, which exists so that a test need not wait one out. */
@@ -87,7 +91,7 @@ object CellRegistry:
     * sync, which would blind this auth to every other cell. A key that is left out is never a key a seal is made for, or
     * accepted from. */
   private def entryOf(info: CellInfo): Entry =
-    def parse(json: zio.json.ast.Json.Obj): Option[RSAKey] =
+    def parse(json: Json.Obj): Option[RSAKey] =
       Try(JWK.parse(json.toJson)).toOption.collect:
         case key: RSAKey if !key.isPrivate && Option(key.getKeyID).exists(_.nonEmpty) => key
     val usable = info.publicKeys.flatMap(parse(_).toList)
@@ -148,6 +152,7 @@ object CellRegistry:
     override def handoffKeysOf(cell: String): UIO[Option[JWT.PublicKeys]] = ZIO.none
     override def ownHandoffKey: UIO[Option[CellSyncClient.OwnHandoffKey]] = ZIO.none
     override def all: UIO[List[CellInfo]] = ZIO.succeed(Nil)
+    override def find(cell: String): UIO[Option[CellInfo]] = ZIO.none
     override def refresh: UIO[Unit] = ZIO.unit
     override def refreshAfterMiss: UIO[Unit] = ZIO.unit
 
@@ -169,3 +174,5 @@ object CellRegistry:
     override def ownHandoffKey: UIO[Option[CellSyncClient.OwnHandoffKey]] = Clock.instant.flatMap(now => cache.get.map(_.signingKey(now)))
 
     override def all: UIO[List[CellInfo]] = cache.get.map(_.entries.values.map(_.info).toList.sortBy(_.id))
+
+    override def find(cell: String): UIO[Option[CellInfo]] = cache.get.map(_.entries.get(cell).map(_.info))

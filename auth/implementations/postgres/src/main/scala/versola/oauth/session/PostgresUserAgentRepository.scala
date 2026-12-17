@@ -6,8 +6,8 @@ import versola.oauth.model.UserAgentData
 import versola.oauth.session.model.{UserAgentDetails, UserAgentId, UserAgentRecord}
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
-import versola.user.move.{DepartureRefusal, Step, UserWriteFence}
-import versola.util.postgres.BasicCodecs
+import versola.user.move.{DepartureRefusal, UserWriteFence}
+import versola.util.postgres.{BasicCodecs, Step}
 import zio.{Clock, Duration, IO, Task, ZIO, ZLayer}
 
 import java.time.Instant

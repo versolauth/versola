@@ -2,8 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.user.move.{Pipeline, Step}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZIO, ZLayer, durationInt}
 
 import java.time.Instant

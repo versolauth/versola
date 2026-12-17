@@ -3,7 +3,7 @@ package versola.user.move
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.AuthMetrics
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Results, Step}
 import zio.{IO, Task, Trace, ZIO}
 
 import java.sql.SQLException

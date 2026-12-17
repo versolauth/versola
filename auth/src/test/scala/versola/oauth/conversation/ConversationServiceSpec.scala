@@ -1130,12 +1130,11 @@ object ConversationServiceSpec extends UnitSpecBase:
 
         for
           _ <- TestClock.setTime(now)
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(userRecord))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, Nil))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, conversationRecord, Login("testuser"), Password("secret"))
+          result <- env.service.checkLoginPassword(authId, conversationRecord, Login("testuser"), Password("secret"), Some(userRecord))
         yield result match
           case ConversationResult.StepPassed(updated) =>
             assertTrue(updated.userId.contains(userId)) &&

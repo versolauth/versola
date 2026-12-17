@@ -3,7 +3,7 @@ package versola.oauth.clientauth
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import org.apache.commons.codec.digest.Blake3
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Fragments}
 import zio.{Clock, Duration, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
@@ -29,6 +29,38 @@ class PostgresClientAssertionRepository(xa: TransactorZIO) extends ClientAsserti
         RETURNING 1
       """.query[Int].run()
         .nonEmpty
+
+  override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
+    // One statement for the whole call: the first candidate not recorded is inserted. Two calls that pick the same candidate at once leave
+    // the second with an insert that did nothing while a candidate was free, which is run again (each such round means another call
+    // took a candidate, so there are as many rounds as candidates at most); a statement that found none free is the answer.
+    val slot = slotOf(expiresAt)
+    lazy val candidates = Fragments.joined(
+      jtis.zipWithIndex.map((jti, position) => sql"(${position + 1}::int, ${digestOf(clientId, jti)}::bytea)"),
+      sql", ",
+    )
+    def attempt(roundsLeft: Int): Task[Boolean] =
+      xa.connectMeasured("record-first-absent-client-assertion"):
+        sql"""
+          WITH candidate(position, digest) AS (VALUES $candidates),
+          free AS (
+            SELECT digest FROM candidate
+            WHERE NOT EXISTS (SELECT 1 FROM client_assertions r WHERE r.slot = $slot AND r.digest = candidate.digest)
+            ORDER BY position LIMIT 1
+          ),
+          inserted AS (
+            INSERT INTO client_assertions (slot, digest)
+            SELECT $slot, digest FROM free
+            ON CONFLICT (slot, digest) DO NOTHING
+            RETURNING 1
+          )
+          SELECT (SELECT count(*) FROM inserted)::int, (SELECT count(*) FROM free)::int
+        """.query[(Int, Int)].run().head
+      .flatMap:
+        case (inserted, _) if inserted > 0 => ZIO.succeed(true)
+        case (_, free) if free > 0 && roundsLeft > 1 => attempt(roundsLeft - 1)
+        case _ => ZIO.succeed(false)
+    if jtis.isEmpty then ZIO.succeed(false) else attempt(jtis.size)
 
   override def isRecorded(clientId: String, jti: String): Task[Boolean] =
     xa.connectMeasured("find-client-assertion"):

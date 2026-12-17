@@ -107,7 +107,10 @@ object OAuthClientSyncClientSpec extends ZIOSpecDefault:
       override def mac(secret: Secret, key: Array[Byte]) = underlying.mac(secret, key)
       override def hashPassword(password: Secret, salt: Salt, pepper: Secret.Bytes16) = underlying.hashPassword(password, salt, pepper)
       override def generateRsaKeyPair = underlying.generateRsaKeyPair
-      override def generateEcKeyPair = underlying.generateEcKeyPair)
+      override def generateEcKeyPair = underlying.generateEcKeyPair
+      // sealing is the central's side of the sync: the real service draws its session key from its SecureRandom
+      override def encryptRsaHybrid(data: Array[Byte], key: PublicKey) = underlying.encryptRsaHybrid(data, key)
+      override def hybridSealer(key: PublicKey) = underlying.hybridSealer(key))
 
   private def encryptedTo(pair: RsaKeyPair, secret: Secret): ZIO[SecurityService, Throwable, String] =
     ZIO.serviceWithZIO[SecurityService](_.encryptRsaHybrid(secret, pair.publicKey)).map(Base64.urlEncode)

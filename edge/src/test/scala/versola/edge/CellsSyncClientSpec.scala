@@ -48,7 +48,8 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
       seen <- Ref.make(Option.empty[Request])
       _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](request => seen.set(Some(request)).as(Response.json(document))).toRoutes)
       client <- ZIO.service[Client]
-      topology <- CellsSyncClient.Impl(client, config, centralSyncTokenService).getAll
+      sync <- CellsSyncClient.make(client, config, centralSyncTokenService)
+      topology <- sync.getAll
       request <- seen.get.someOrFail(RuntimeException("no request captured"))
     yield (topology, request)
 
@@ -159,7 +160,7 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
           ).toRoutes,
         )
         client <- ZIO.service[Client]
-        sync = CellsSyncClient.Impl(client, config, centralSyncTokenService)
+        sync <- CellsSyncClient.make(client, config, centralSyncTokenService)
         first <- sync.getAll
         second <- sync.getAll
         third <- sync.getAll

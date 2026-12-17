@@ -107,7 +107,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         responseService = AuthorizationResponseService.Impl(config, configService, TestEnvConfig.jwksService)
         tracing <- NoopTracing.layer.build
         services = Services(parser, authService, configService, handoff, registry, router, sessions)
-        _ <- registry.all.succeedsWith(Nil)
+        _ <- registry.find.succeedsWith(None)
         _ <- configService.find.succeedsWith(None)
         _ <- TestClient.addRoutes(
           Observability.middleware(Observability.handleErrors(AuthorizeEndpointController.routes))
@@ -482,7 +482,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.MisdirectedRequest,
         setup = services =>
-          services.registry.all.succeedsWith(List(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
+          services.registry.find.succeedsWith(Some(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
             services.authService.authorize.succeedsWith(AuthorizeResponse.SessionElsewhere(otherCell)) *>
             services.handoff.seal.succeedsWith("the.sealed.jws"),
         request_ = baseRequest.copy(prompt = Set(Prompt.consent), maxAge = Some(60L)),
@@ -513,7 +513,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request = Request.get(URL.root / "authorize"),
         expectedStatus = Status.SeeOther,
         setup = services =>
-          services.registry.all.succeedsWith(List(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
+          services.registry.find.succeedsWith(Some(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
             ZIO.succeed(
               services.authService.authorize.returns(call =>
                 ZIO.succeed(if call.sessionId.isDefined then AuthorizeResponse.SessionElsewhere(otherCell) else AuthorizeResponse.Initialize(authId)),
@@ -534,7 +534,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.SeeOther,
         setup = services =>
-          services.registry.all.succeedsWith(List(CellInfo("kz-3", "open", 100, "kz", Nil, Nil))) *>
+          services.registry.find.succeedsWith(None) *>
             ZIO.succeed(
               services.authService.authorize.returns(call =>
                 ZIO.succeed(if call.sessionId.isDefined then AuthorizeResponse.SessionElsewhere(otherCell) else AuthorizeResponse.Initialize(authId)),
@@ -551,7 +551,7 @@ object AuthorizeEndpointControllerSpec extends UnitSpecBase:
         request = forwarded(Request.get(URL.root / "authorize")),
         expectedStatus = Status.SeeOther,
         setup = services =>
-          services.registry.all.succeedsWith(List(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
+          services.registry.find.succeedsWith(Some(CellInfo("kz-2", "open", 100, "kz", Nil, Nil))) *>
             services.handoff.seal.failsWith(CellHandoff.NoKey("kz-1")) *>
             ZIO.succeed(
               services.authService.authorize.returns(call =>

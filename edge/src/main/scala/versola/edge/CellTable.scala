@@ -5,7 +5,7 @@ import zio.http.{Client, ClientSSLConfig, Header, Headers, Request, Status, URL}
 import zio.json.{JsonCodec, JsonDecoder}
 import zio.metrics.{Metric, MetricLabel}
 import zio.schema.codec.JsonCodec.zioJsonBinaryCodec
-import zio.{Clock, Duration, Ref, Scope, Task, UIO, Unsafe, ZIO, ZLayer, durationInt}
+import zio.{Clock, Duration, Ref, Scope, Task, UIO, ULayer, URLayer, ZIO, ZLayer, durationInt}
 
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
@@ -209,21 +209,40 @@ object CellHealth:
 trait CellsSyncClient extends CacheSource[CellTopology]
 
 object CellsSyncClient:
-  val live: zio.URLayer[Client & EdgeConfig & CentralSyncTokenService, CellsSyncClient] =
-    ZLayer.fromFunction(Impl(_, _, _))
+  val live: URLayer[Client & EdgeConfig & CentralSyncTokenService, CellsSyncClient] =
+    ZLayer.fromZIO:
+      for
+        client <- ZIO.service[Client]
+        config <- ZIO.service[EdgeConfig]
+        tokens <- ZIO.service[CentralSyncTokenService]
+        sync <- make(client, config, tokens)
+      yield sync
+
+  /** The memory of one sync client (what it was last answered, which refused cells it has warned of) is made here, with the client, and not
+    * by the client itself. */
+  def make(httpClient: Client, config: EdgeConfig, centralSyncTokenService: CentralSyncTokenService): UIO[CellsSyncClient] =
+    for
+      known <- Ref.make(Option.empty[Known])
+      warned <- Ref.make(Set.empty[String])
+    yield Impl(httpClient, config, centralSyncTokenService, known, warned)
 
   /** For a partner's edge, which central tells no cells: it keeps one address for the issuer. */
-  val none: zio.ULayer[CellsSyncClient] =
+  val none: ULayer[CellsSyncClient] =
     ZLayer.succeed[CellsSyncClient](new CellsSyncClient { override def getAll: Task[CellTopology] = ZIO.succeed(CellTopology.empty) })
 
   /** The last answer central gave with a validator, and the cells made of it: sent back as `If-None-Match`, so that an unchanged table is a
     * `304` with no body, which is answered with these cells. Only a `200` with an `ETag` is kept; anything else asks in full again. */
   private final case class Known(etag: String, topology: CellTopology)
 
-  case class Impl(httpClient: Client, config: EdgeConfig, centralSyncTokenService: CentralSyncTokenService) extends CellsSyncClient:
+  private case class Impl(
+      httpClient: Client,
+      config: EdgeConfig,
+      centralSyncTokenService: CentralSyncTokenService,
+      known: Ref[Option[Known]],
+      warned: Ref[Set[String]],
+  ) extends CellsSyncClient:
     private val CellsURL = config.syncUrl("cells")
     private val pins = Pins()
-    private val known: Ref[Option[Known]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Option.empty[Known])(using u))
 
     override def getAll: Task[CellTopology] =
       for
@@ -255,8 +274,6 @@ object CellsSyncClient:
         _ <- ZIO.attemptBlocking(pins.retire())
       yield CellTopology(cells = cells, region = body.region, retired = body.retired.map(row => row.id -> row.heir).toMap, unusable = refused)
 
-    private val warned: Ref[Set[String]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Set.empty[String])(using u))
-
     /** One warning each time the set of refused cells changes, not at every refresh and never per request. */
     private def warnOnChange(refused: Set[String]): UIO[Unit] =
       warned.getAndSet(refused).flatMap: before =>
@@ -272,7 +289,16 @@ object CellsSyncClient:
         trust <- ZIO.attemptBlocking(pins.pinned(cell.trustedCertificates))
         state <- ZIO.fromOption(CellsSyncClient.states.get(cell.state))
           .orElseFail(RuntimeException(s"central answered cell '${cell.id}' in the unknown state '${cell.state}'"))
-      yield EdgeCell(cell.id, cell.regionId, cell.partitionId, internal, mtls, trust, state, cell.weight)
+      yield EdgeCell(
+        id = cell.id,
+        regionId = cell.regionId,
+        partitionId = cell.partitionId,
+        internalUrl = internal,
+        mtlsUrl = mtls,
+        trust = trust,
+        state = state,
+        weight = cell.weight,
+      )
 
     private def url(cell: String, name: String, value: String): Task[URL] =
       ZIO.fromEither(URL.decode(value)).mapError(error => RuntimeException(s"cell '$cell' has an invalid $name: ${error.getMessage}"))
@@ -359,8 +385,7 @@ object CellsSyncClient:
 
 /** The cells this edge could not reach lately and until when ([[CellHealth]]). Only cells that failed are in it, so it is as small as
   * the set of cells; one instance is the memory of one edge process. */
-final class CellHealthBook:
-  private val asideUntil: Ref[Map[String, Long]] = Unsafe.unsafe(u ?=> Ref.unsafe.make(Map.empty[String, Long])(using u))
+final class CellHealthBook(asideUntil: Ref[Map[String, Long]]):
 
   def aside: UIO[Set[String]] =
     for
@@ -387,6 +412,9 @@ final class CellHealthBook:
     yield ()
 
   def placementMoved(from: String): UIO[Unit] = CellHealth.placementMoved(from)
+
+object CellHealthBook:
+  def make: UIO[CellHealthBook] = Ref.make(Map.empty[String, Long]).map(CellHealthBook(_))
 
 /** The cells as the edge last synced them, and which of them this edge could not reach lately ([[CellHealth]]). */
 trait CellTable:
@@ -419,13 +447,17 @@ object CellTable:
           ReloadingCache.make[CellTopology](config.configurationCacheRefreshInterval, fromSnapshot = true),
         )
       ) ++ ZLayer.service[CellsSyncClient]
-    ) >>> ZLayer.fromFunction(Impl(_, _))
+    ) >>> ZLayer.fromZIO:
+      for
+        cache <- ZIO.service[ReloadingCache[CellTopology]]
+        source <- ZIO.service[CellsSyncClient]
+        health <- CellHealthBook.make
+      yield Impl(cache, source, health)
 
-  class Impl(cache: ReloadingCache[CellTopology], source: CellsSyncClient) extends CellTable:
+  class Impl(cache: ReloadingCache[CellTopology], source: CellsSyncClient, health: CellHealthBook) extends CellTable:
     override def current: UIO[CellTopology] = cache.get
     override def refreshNow: Task[Unit] = source.getAll.flatMap(cache.set)
 
-    private val health = CellHealthBook()
     override def aside: UIO[Set[String]] = health.aside
     override def didNotServe(cell: String): UIO[Unit] = health.didNotServe(cell)
     override def placementMoved(from: String): UIO[Unit] = health.placementMoved(from)

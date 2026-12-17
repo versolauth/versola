@@ -1080,6 +1080,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       val testUserId = UserId(UUID.fromString("f077fb08-9935-4a6d-8643-bf97c073bf12"))
       val unreadable = new ClientAssertionRepository:
         override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant) = ZIO.fail(RuntimeException("no connection"))
+        override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant) = ZIO.fail(RuntimeException("no connection"))
         override def isRecorded(clientId: String, jti: String) = ZIO.fail(RuntimeException("no connection"))
       for
         client <- ZIO.service[Client]

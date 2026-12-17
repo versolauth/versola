@@ -534,19 +534,19 @@ object PostgresOAuthApp extends VersolaApp("auth"):
 
   /** `central.private-key`: read as an edge reads its `private-key`, RSA only, whereas `jwt.private-key` may be EC. */
   given DeriveConfig[RSAPrivateKey] = DeriveConfig[String]
-    .mapOrFail(CoreConfig.CentralSyncConfig.decodePrivateKey(_).left.map(message => zio.Config.Error.InvalidData(message = message)))
+    .mapOrFail(CoreConfig.CentralSyncConfig.decodePrivateKey(_).left.map(message => Config.Error.InvalidData(message = message)))
 
   /** `central.public-key-jwk`: central's public RSA JWK, as the JSON text of the key. */
   given DeriveConfig[JWT.PublicKeys] = DeriveConfig[String]
-    .mapOrFail(CoreConfig.CentralSyncConfig.decodePublicKey(_).left.map(message => zio.Config.Error.InvalidData(message = message)))
+    .mapOrFail(CoreConfig.CentralSyncConfig.decodePublicKey(_).left.map(message => Config.Error.InvalidData(message = message)))
 
   given DeriveConfig[URL] = DeriveConfig[String]
-    .mapOrFail(URL.decode(_).left.map(ex => zio.Config.Error.InvalidData(message = ex.getMessage)))
+    .mapOrFail(URL.decode(_).left.map(ex => Config.Error.InvalidData(message = ex.getMessage)))
 
   given DeriveConfig[Method] = DeriveConfig[String].map(Method.fromString)
 
   given DeriveConfig[Email] = DeriveConfig[String]
-    .mapOrFail(Email.from(_).left.map(message => zio.Config.Error.InvalidData(message = message)))
+    .mapOrFail(Email.from(_).left.map(message => Config.Error.InvalidData(message = message)))
 
   given DeriveConfig[PrivateKey] = DeriveConfig[String]
     .mapOrFail(SecretConfig.signingPrivateKey)

@@ -377,27 +377,63 @@ object UserDeparturesSpec extends UnitSpecBase:
           served <- service.refuse(userId).either
         yield assertTrue(served.isRight, repository.findAway.calls == List(userId))
       },
-      test("a view that would hold more users than the bound is not believed, whether it is loaded or grows") {
+      test("a view that grows past the set bound by announcements becomes a filter that still checks the users it held and the ones announced") {
         val repository = stub[UserDepartureRepository]
         val settings = UserDepartures.Settings(maxUsers = 2)
-        val users = (1 to 3).map(i => UserId(java.util.UUID.fromString(f"00000000-0000-0000-0000-${i}%012d"))).toList
+        def id(i: Int) = UserId(java.util.UUID.fromString(f"0198e5a0-0000-7000-8000-${i}%012d"))
+        val held = List(id(1), id(2))
+        val announced = (3 to 40).map(id).toSet
         for
           feed <- Queue.unbounded[DepartureEvent]
           notifications = new DepartureNotifications:
             override def notifications = ZStream.fromQueue(feed)
-          _ <- repository.snapshot.succeedsWith(DepartureSnapshot(users = users.toSet, tokens = false, sessions = false))
+          _ <- repository.snapshot.succeedsWith(DepartureSnapshot(users = held.toSet, tokens = false, sessions = false))
           _ <- repository.findAway.succeedsWith(None)
-          loadedTooMany <- UserDepartures.make(repository, settings, window).tap(_.reload)
-          _ <- loadedTooMany.refuse(otherUser)
-          readsWhenLoadedTooMany = repository.findAway.calls.size
-          _ <- repository.snapshot.succeedsWith(DepartureSnapshot(users = users.take(2).toSet, tokens = false, sessions = false))
-          grows <- UserDepartures.make(repository, settings, window).tap(_.reload)
-          _ <- grows.consume(notifications).fork
-          _ <- grows.refuse(otherUser)
-          readsWhileSmall = repository.findAway.calls.size - readsWhenLoadedTooMany
-          _ <- feed.offer(DepartureEvent.Added(Set(users(2)), tokens = false, sessions = false))
-          _ <- ZIO.yieldNow.repeatUntilZIO(_ => grows.refuse(otherUser).ignore.as(repository.findAway.calls.size > readsWhenLoadedTooMany))
-        yield assertTrue(readsWhenLoadedTooMany == 1, readsWhileSmall == 0, repository.findAway.calls.size > readsWhenLoadedTooMany)
+          view <- UserDepartures.make(repository, settings, window).tap(_.reload)
+          _ <- view.consume(notifications).fork
+          _ <- feed.offer(DepartureEvent.Added(announced, tokens = false, sessions = false))
+          _ <- ZIO.yieldNow.repeatUntilZIO(_ => view.holds(id(40)))
+          _ <- ZIO.foreachDiscard(held ++ announced)(view.refuse(_))
+        yield assertTrue(repository.findAway.calls.toSet == (held.toSet ++ announced))
+      },
+      test(
+        "a view larger than the set bound answers a user that is not in it without a read, and checks every user that is, whether loaded or announced",
+      ) {
+        val repository = stub[UserDepartureRepository]
+        val settings = UserDepartures.Settings(maxUsers = 2)
+        def id(i: Int) = UserId(java.util.UUID.fromString(f"0198e5a0-0000-7000-8000-${i}%012d"))
+        // far past the bound, so the view is a filter
+        val away = (1 to 5000).map(id).toList
+        val absent = (10001 to 11000).map(id).toList
+        val announced = id(20000)
+        for
+          feed <- Queue.unbounded[DepartureEvent]
+          notifications = new DepartureNotifications:
+            override def notifications = ZStream.fromQueue(feed)
+          _ <- repository.snapshot.succeedsWith(DepartureSnapshot(users = away.toSet, tokens = false, sessions = false))
+          _ <- repository.findAway.succeedsWith(None)
+          view <- UserDepartures.make(repository, settings, window).tap(_.reload)
+          _ <- view.consume(notifications).fork
+          // a user that is not away is served without a read, at any size of the view, but for the few the filter cannot rule out
+          _ <- ZIO.foreachDiscard(absent)(view.refuse(_))
+          readsForAbsent = repository.findAway.calls.size
+          // every user that is away is checked: no one of them is missed
+          _ <- ZIO.foreachDiscard(away)(view.refuse(_))
+          readsForAway = repository.findAway.calls.size - readsForAbsent
+          askedForAway = repository.findAway.calls.takeRight(away.size).toSet
+          // a user added by an announcement is checked at once, with the view still believed
+          before = repository.findAway.calls.size
+          _ <- feed.offer(DepartureEvent.Added(Set(announced), tokens = false, sessions = false))
+          _ <- ZIO.yieldNow.repeatUntilZIO(_ => view.holds(announced))
+          _ <- view.refuse(announced)
+          readForAnnounced = repository.findAway.calls.size - before
+        yield assertTrue(
+          // about one in a hundred, with room for the luck of one run
+          readsForAbsent < absent.size / 20,
+          readsForAway == away.size,
+          askedForAway == away.toSet,
+          readForAnnounced == 1,
+        )
       },
     ),
     test("a read that fails is a failure, not a user who is served") {

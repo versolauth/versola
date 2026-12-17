@@ -162,6 +162,28 @@ trait SessionRepository:
       idempotencyKey: Option[MAC],
   ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit]
 
+  /** [[createRefreshToken]] for a rotation, where `previous` is a token a move of the user brought from another cell: it is retired at its
+    * first use here, and the retired row records that it was retired so (`retired_by_carry_over`), which is what [[findCarriedRetirementTip]]
+    * reads. Nothing else sets it, so the rule it serves cannot be reached for a row an ordinary rotation or a revocation ended. */
+  def createRefreshTokenInPlaceOfCarried(
+      refreshToken: MAC.Of[RefreshToken],
+      previous: MAC.Of[RefreshToken],
+      record: RefreshTokenRecord,
+      idempotencyKey: Option[MAC],
+  ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit]
+
+  /** The live tip of the family of a bound token that carry-over retired ([[createRefreshTokenInPlaceOfCarried]]), with its id: for a client
+    * that presents the carried token again, after a response it never saw or in a race with the request that retired it. A bound token is
+    * never rotated otherwise, so such a repeat is not a leak, and the caller answers it from the tip, after the presenter has proven the
+    * tip's key as for any bound refresh.
+    *
+    * `None` for a token that is not a retired, bound, carried one of `clientId` (unknown, live, retired by an ordinary rotation, retired by a
+    * revocation, a bearer token, another client's), and for a family with no live tip left: each of them is read as before. */
+  def findCarriedRetirementTip(
+      token: MAC.Of[RefreshToken],
+      clientId: ClientId,
+  ): Task[Option[(MAC.Of[RefreshToken], RefreshTokenRecord)]]
+
   /** Resolves a repeat of an exchange that already happened, for a client that never received
     * its response. Returns the family's live tip, with its id, so the caller can continue the
     * chain from there: the original response -- and the token inside it -- is not recoverable,
@@ -202,11 +224,15 @@ trait SessionRepository:
     * this table does not keep -- is what the revocation names: `fam:<family>`, recorded in the
     * same transaction, and the caller's push to the client's back channel.
     *
+    * `owner` is the user of the retired token, as [[findRetiredTokenOwner]] read it: the caller asks it first to refuse a user who is leaving, and
+    * is not read again here. A token of another user finds nothing.
+    *
     * Returns `None` when `token` is not a retired member of a family owned by `clientId`:
     * unknown, still live, or belonging to someone else. Scoping to `clientId` keeps one
     * client from using another's retired token as an oracle to kill a family it does not own.
     */
   def revokeFamily(
+      owner: UserId,
       token: MAC.Of[RefreshToken],
       clientId: ClientId,
       revocation: RevocationTerms,

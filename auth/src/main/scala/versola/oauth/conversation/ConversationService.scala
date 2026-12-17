@@ -100,7 +100,7 @@ trait ConversationService:
   ): Task[ConversationResult]
 
   /** Authenticate a login+password submission from the combined credential form.
-    * Looks up the user by login, verifies the password, and advances the conversation.
+    * Verifies the password of `found`, the user the caller read by `login` (none when there is no such user), and advances the conversation.
     * On failure re-renders the Credential step with `loginFailed = true`.
     */
   def checkLoginPassword(
@@ -108,6 +108,7 @@ trait ConversationService:
       conversation: ConversationRecord,
       login: Login,
       password: Password,
+      found: Option[UserRecord],
   ): Task[ConversationResult]
 
   /** Sets a new permanent password after the user authenticated with a temporary one.
@@ -1030,10 +1031,11 @@ object ConversationService:
         conversation: ConversationRecord,
         login: Login,
         password: Password,
+        found: Option[UserRecord],
     ): Task[ConversationResult] =
       conversation.step match
         case cred: ConversationStep.Credential if !cred.passkeyOnly =>
-          userRepository.findByLogin(login).flatMap:
+          found match
             case None =>
               // The password is hashed all the same: the time of the answer must not say that the login does not exist.
               passwordService.verifyUnknownUser(password) *>

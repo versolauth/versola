@@ -116,6 +116,8 @@ object UserMoveDocument:
       familyId: String,
       rotatedAt: Option[Instant],
       idempotencyKey: Option[Chunk[Byte]],
+      /** `retired_by_carry_over`: the row was retired at its first use in a cell it was carried to, see [[versola.oauth.session.SessionRepository.findCarriedRetirementTip]]. */
+      retiredByCarryOver: Boolean,
       sessionId: Chunk[Byte],
       publicSessionId: String,
       clientId: String,

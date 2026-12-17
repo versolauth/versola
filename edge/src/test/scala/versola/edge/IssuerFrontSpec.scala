@@ -68,7 +68,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
   private def table(value: CellTopology): CellTable = new CellTable:
     override def current = ZIO.succeed(value)
     override def refreshNow = ZIO.unit
-    private val health = CellHealthBook()
+    private val health = TestCellHealth.book()
     override def aside = health.aside
     override def didNotServe(cell: String) = health.didNotServe(cell)
     override def placementMoved(from: String) = health.placementMoved(from)

@@ -7,6 +7,8 @@ import zio.http.*
 import zio.json.*
 import zio.{Chunk, Random, Task, URLayer, ZIO, ZLayer}
 
+import java.nio.charset.StandardCharsets
+
 /** The back channel of the native flow (#420): calls to auth's own mutual-TLS listener
   * (`MPORT`, #417) authenticated as a native client by the certificate central synced to this
   * edge, with no TLS terminator in between.
@@ -55,7 +57,7 @@ object NativeAuthClient:
   /** What auth answered, buffered so it can be relayed after the pooled connection is
     * released. */
   final case class Relayed(status: Status, headers: Headers, body: Chunk[Byte]):
-    def bodyAsString: String = String(body.toArray, java.nio.charset.StandardCharsets.UTF_8)
+    def bodyAsString: String = String(body.toArray, StandardCharsets.UTF_8)
 
     /** The response as the device sees it. Only the headers that carry protocol meaning are
       * copied -- connection-level ones (`Content-Length`, `Connection`, `Transfer-Encoding`)
@@ -89,7 +91,7 @@ object NativeAuthClient:
   private val InvalidGrant: Relayed = Relayed(
     status = Status.BadRequest,
     headers = Headers(Header.ContentType(MediaType.application.json), Header.CacheControl.NoStore),
-    body = Chunk.fromArray("""{"error":"invalid_grant"}""".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+    body = Chunk.fromArray("""{"error":"invalid_grant"}""".getBytes(StandardCharsets.UTF_8)),
   )
 
   /** Raised when the native endpoints are reached on an edge whose configuration carries no

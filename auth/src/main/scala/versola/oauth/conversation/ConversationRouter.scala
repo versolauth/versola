@@ -225,13 +225,17 @@ object ConversationRouter:
             .unit
 
     /** After a sign-in that was handed here has finished: the session the browser had in the first cell is ended there.
-      * Not a reason to fail a sign-in that is done: a session that could not be ended stays until it expires, as it
-      * did before it was handed over, and that is said in the log. */
+      * Not a reason to fail a sign-in that is done, nor to make it wait: the call to central runs in a fiber of its own, so that a central that
+      * answers slowly, or not at all, does not delay the response, and a session that could not be ended stays until it expires, as it did
+      * before it was handed over. Deliberately best effort, so the failure is said in the log, once, and nowhere else. */
     private def endSuperseded(conversation: ConversationRecord)(result: ConversationResult.Render): UIO[Unit] =
       (result, conversation.supersededSession) match
         case (_: ConversationResult.Complete, Some(session)) =>
-          directory.sessionSuperseded(session).catchAllCause: cause =>
-            ZIO.logWarningCause("Could not end the session a handed sign-in replaced; it is left to expire", cause)
+          directory.sessionSuperseded(session)
+            .catchAllCause: cause =>
+              ZIO.logWarningCause("Could not end the session a handed sign-in replaced; it is left to expire", cause)
+            .forkDaemon
+            .unit
         case _ => ZIO.unit
 
     override def end(authId: AuthId, conversation: ConversationRecord): Task[Boolean] =
@@ -399,27 +403,28 @@ object ConversationRouter:
             .as(ConversationResult.BadRequest)
 
         case (submitted: LoginPasswordSubmission, _) =>
-          sentOn(authId, conversation, handed, passkeyRequest = None)(
-            held = userRepository.findByLogin(submitted.login).map(_.isDefined),
-            home = directory.homeOfLogin(submitted.login),
-          ).someOrElseZIO:
-            // The user is resolved and refused BEFORE the credential is looked at: a right and a wrong password answer alike while
-            // the user is leaving, and a password check is not charged to a user who is not served here (versolauth/versola#1051).
-            // (An auth that is no cell moves nobody, so it has no departure to ask about.)
-            val leaving = ZIO.when(config.cellId.isDefined)(userRepository.findByLogin(submitted.login))
-              .flatMap(found => refusedDeparture(found.flatten.map(_.id)))
-            leaving.flatMap:
-              case Some(refused) => ZIO.succeed(refused)
-              case None =>
-                conversationService.checkLoginPassword(authId, conversation, submitted.login, submitted.password)
-                  .tap(observeDecision("credential"))
-                  .flatMap:
-                    case ConversationResult.StepPassed(updated) =>
-                      refusedDeparture(updated.userId).flatMap:
-                        case Some(refused) => ZIO.succeed(refused)
-                        case None => afterFactor(authId, updated, nextFactorIndex = 0)
-                    case other: ConversationResult.Render =>
-                      ZIO.succeed(other)
+          // The user is read once, here: whether this cell holds it, whether it is leaving, and who the password is checked for all come from
+          // this one record.
+          userRepository.findByLogin(submitted.login).flatMap: found =>
+            sentOn(authId, conversation, handed, passkeyRequest = None)(
+              held = ZIO.succeed(found.isDefined),
+              home = directory.homeOfLogin(submitted.login),
+            ).someOrElseZIO:
+              // The user is resolved and refused BEFORE the credential is looked at: a right and a wrong password answer alike while
+              // the user is leaving, and a password check is not charged to a user who is not served here (versolauth/versola#1051).
+              // (An auth that is no cell moves nobody, so it has no departure to ask about.)
+              refusedDeparture(found.filter(_ => config.cellId.isDefined).map(_.id)).flatMap:
+                case Some(refused) => ZIO.succeed(refused)
+                case None =>
+                  conversationService.checkLoginPassword(authId, conversation, submitted.login, submitted.password, found)
+                    .tap(observeDecision("credential"))
+                    .flatMap:
+                      case ConversationResult.StepPassed(updated) =>
+                        refusedDeparture(updated.userId).flatMap:
+                          case Some(refused) => ZIO.succeed(refused)
+                          case None => afterFactor(authId, updated, nextFactorIndex = 0)
+                      case other: ConversationResult.Render =>
+                        ZIO.succeed(other)
 
         // A passkey submitted from the code page satisfies the factor the code was for, and the conversation goes on as it would
         // after the code: a passkey that proves the user is not a reason to skip what comes after.
@@ -724,7 +729,8 @@ object ConversationRouter:
         case Some(own) if !handed =>
           directory.homeOfAddress(credential).foldCauseZIO(
             cause =>
-              ZIO.logWarningCause("Could not ask the directory which cell an address goes to; the step is refused", cause) *>
+              // The cause goes to the request's log line, as [[Observability.handleErrors]] records an unhandled failure: no line of its own.
+              Observability.cause.set(Some(cause)) *>
                 Observability.setError(directoryErrorCode(cause)).as(Left(ConversationResult.ServiceUnavailable)),
             found => ZIO.right(found.filterNot(_ == own)),
           )
@@ -750,7 +756,7 @@ object ConversationRouter:
             case false =>
               home.foldCauseZIO(
                 cause =>
-                  ZIO.logWarningCause("Could not ask central which cell a sign-in belongs to; the step is refused", cause) *>
+                  Observability.cause.set(Some(cause)) *>
                     Observability.setError(directoryErrorCode(cause)).as(Some(ConversationResult.ServiceUnavailable)),
                 {
                   // The conversation is kept by the controller once the seal is made (`keep`).

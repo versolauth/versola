@@ -11,6 +11,7 @@ import zio.{Cause, Chunk, Random, UIO, URLayer, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import scala.util.Try
 
 /** The pages of a sign-in as a browser reaches them once there are several cells (versolauth/versola#547, #1044).
   *
@@ -162,7 +163,7 @@ object IssuerFront extends Controller:
     * Unverified: it only chooses an address, the hint is verified by `auth`. */
   private def sessionOf(idToken: String): Option[String] =
     idToken.split('.').lift(1)
-      .flatMap(segment => scala.util.Try(String(Base64.getUrlDecoder.decode(segment), StandardCharsets.UTF_8)).toOption)
+      .flatMap(segment => Try(String(Base64.getUrlDecoder.decode(segment), StandardCharsets.UTF_8)).toOption)
       .flatMap(_.fromJson[Json.Obj].toOption)
       .flatMap(_.get("sid")).flatMap(_.asString)
 

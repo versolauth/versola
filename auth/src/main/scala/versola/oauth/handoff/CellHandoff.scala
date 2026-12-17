@@ -357,12 +357,14 @@ object CellHandoff:
       * which is what the store is for, so that no table is added and no field of the conversation changes. */
     private def takeSlot(content: String): Task[Unit] =
       val digest = cookieDigest(content)
-      def free(now: Instant)(taken: Boolean, slot: Int): Task[Boolean] =
-        if taken then ZIO.succeed(true)
-        else records.recordIfAbsent(clientId = HandoffSlots, jti = s"$digest:$slot", expiresAt = now.plus(HandedSessionLifetime))
       for
         now <- Clock.instant
-        taken <- ZIO.foldLeft(1 to HandoffsPerConversation)(false)(free(now))
+        // One call for the whole cap, not one per slot: the first slot that is free is taken.
+        taken <- records.recordFirstAbsent(
+          clientId = HandoffSlots,
+          jtis = (1 to HandoffsPerConversation).toList.map(slot => s"$digest:$slot"),
+          expiresAt = now.plus(HandedSessionLifetime),
+        )
         _ <- ZIO.fail(BudgetExhausted).unless(taken)
       yield ()
 

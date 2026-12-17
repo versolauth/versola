@@ -93,6 +93,9 @@ object OAuthTokenService:
       previousToken: MAC.Of[RefreshToken],
       record: RefreshTokenRecord,
       retried: Boolean,
+      /** The presented token is a bound one that carry-over retired, and `previousToken` and `record` are the live tip of its family
+        * (see [[SessionRepository.findCarriedRetirementTip]]): the request is answered by renewing the tip in place. */
+      answeredFromCarriedTip: Boolean,
   )
 
   /** Admin-console client; admin roles are only embedded in tokens issued for it. */
@@ -362,6 +365,7 @@ object OAuthTokenService:
           previousRefreshToken = None,
           idempotencyKey = None,
           boundRenewal = None,
+          retiresCarried = false,
           accessTokenAudience = codeRecord.resources,
           accessTokenAuthorizationDetails = codeRecord.authorizationDetails.getOrElse(Nil),
         ).mapError {
@@ -398,7 +402,7 @@ object OAuthTokenService:
 
         resolved <- sessionRepository.findToken(refreshTokenMac).flatMap:
           case Some(record) if record.clientId == client.id =>
-            refuseDeparture(record.userId).as(Resolved(refreshTokenMac, record, retried = false))
+            refuseDeparture(record.userId).as(Resolved(refreshTokenMac, record, retried = false, answeredFromCarriedTip = false))
           case Some(_) =>
             ZIO.fail(TokenEndpointError.InvalidGrant.RefreshTokenClientMismatch)
           // Not here: the token of a user who moved is told where they went, before it is read as a replay of one rotated away.
@@ -540,7 +544,13 @@ object OAuthTokenService:
           // Except a token that came from another cell: it is consumed as a rotation consumes one, and a token of this cell takes its
           // place in the response, with the same binding in its record (versolauth/versola#1051). The client does not hold this
           // cell's form of it until then, and the cell that issued the old one will answer `moved` for it, not renew it.
-          boundRenewal = Option.when(tokenRecord.cnf.isDefined && !resolved.retried && !carriedFromAnotherCell(refreshToken))(
+          //
+          // And a repeat of such a token, which this cell retired when it was carried (`answeredFromCarriedTip`): the tip is renewed in place
+          // and the client keeps the token it presented. The token this cell issued in its place cannot be given again, and rotating the tip
+          // would retire the one a concurrent presentation just received. The proof of the key was checked above, against the tip's `cnf`.
+          boundRenewal = Option.when(
+            tokenRecord.cnf.isDefined && (resolved.answeredFromCarriedTip || (!resolved.retried && !carriedFromAnotherCell(refreshToken))),
+          )(
             BoundRenewal(
               token = refreshToken,
               mac = resolved.previousToken,
@@ -548,6 +558,7 @@ object OAuthTokenService:
               rebinding = rebinding,
             ),
           ),
+          retiresCarried = !resolved.retried && !resolved.answeredFromCarriedTip && carriedFromAnotherCell(refreshToken),
           accessTokenAudience = audience,
           accessTokenAuthorizationDetails = details,
         ).catchSome:
@@ -565,10 +576,22 @@ object OAuthTokenService:
           // a leak. `recoveryHops` still caps it: past the limit this falls through to
           // `detectReplay` exactly as a genuine replay would.
           case TokenEndpointError.InvalidGrant.RefreshChainAlreadyExchanged =>
+            // A bound token carried from another cell and retired by the request that won is answered from the tip it left, as a repeat of
+            // it is (see [[resolveRetry]]); the key is proven against that tip on the way. Only then the idempotency key is tried.
+            val carriedTip: Task[Option[Resolved]] =
+              if tokenRecord.cnf.isEmpty then ZIO.none
+              else
+                findCarriedTip(client, refreshTokenMac).map(_.map((tip, record) =>
+                  Resolved(tip, record, retried = false, answeredFromCarriedTip = true),
+                ))
+            val idempotentTip: Task[Option[Resolved]] =
+              idempotencyKeyMac
+                .fold(ZIO.none)(sessionRepository.findIdempotentRetry(resolved.previousToken, client.id, _))
+                .map(_.map((tip, record) => Resolved(tip, record, retried = true, answeredFromCarriedTip = false)))
             (if recoveryHops >= MaxIdempotentRecoveryHops then ZIO.none
-             else idempotencyKeyMac.fold(ZIO.none)(sessionRepository.findIdempotentRetry(resolved.previousToken, client.id, _)))
+             else carriedTip.flatMap(found => if found.isDefined then ZIO.succeed(found) else idempotentTip))
               .flatMap:
-                case Some((tip, record)) =>
+                case Some(next) =>
                   continueRefresh(
                     client,
                     refreshToken,
@@ -579,7 +602,7 @@ object OAuthTokenService:
                     authorizationDetails,
                     refreshTokenMac,
                     idempotencyKeyMac,
-                    Resolved(tip, record, retried = true),
+                    next,
                     recoveryHops + 1,
                   )
                 case None =>
@@ -602,16 +625,27 @@ object OAuthTokenService:
         refreshTokenMac: MAC.Of[RefreshToken],
         idempotencyKeyMac: Option[MAC],
     ): IO[Throwable | TokenEndpointError, Resolved] =
-      idempotencyKeyMac
-        .fold(ZIO.none)(sessionRepository.findIdempotentRetry(refreshTokenMac, client.id, _))
-        .flatMap:
-          case Some((tip, record)) =>
-            refuseDeparture(record.userId).as(Resolved(tip, record, retried = true))
-          case None =>
-            detectReplay(client, refreshTokenMac).flatMap: replayed =>
-              ZIO.fail:
-                if replayed then TokenEndpointError.InvalidGrant.RefreshTokenReplayed
-                else TokenEndpointError.InvalidGrant.RefreshTokenNotFound
+      // A bound token that carry-over retired is answered from the tip first, with or without a key: a key would have this retry rotate
+      // the tip, and with it retire the token a concurrent presentation just received.
+      findCarriedTip(client, refreshTokenMac).flatMap:
+        case Some((tip, record)) =>
+          refuseDeparture(record.userId).as(Resolved(tip, record, retried = false, answeredFromCarriedTip = true))
+        case None =>
+          idempotencyKeyMac
+            .fold(ZIO.none)(sessionRepository.findIdempotentRetry(refreshTokenMac, client.id, _))
+            .flatMap:
+              case Some((tip, record)) =>
+                refuseDeparture(record.userId).as(Resolved(tip, record, retried = true, answeredFromCarriedTip = false))
+              case None =>
+                detectReplay(client, refreshTokenMac).flatMap: replayed =>
+                  ZIO.fail:
+                    if replayed then TokenEndpointError.InvalidGrant.RefreshTokenReplayed
+                    else TokenEndpointError.InvalidGrant.RefreshTokenNotFound
+
+    /** The live tip of the family of a bound token that carry-over retired, see [[SessionRepository.findCarriedRetirementTip]]. Only a tip that is
+      * itself bound is taken: it is what the presenter proves the key against, and a bearer tip would answer a token of a bound grant. */
+    private def findCarriedTip(client: OAuthClientRecord, token: MAC.Of[RefreshToken]): Task[Option[(MAC.Of[RefreshToken], RefreshTokenRecord)]] =
+      sessionRepository.findCarriedRetirementTip(token, client.id).map(_.filter((_, record) => record.cnf.isDefined))
 
     /** Labelled so a key can never collide with the MAC of a refresh token under the same
       * secret, which is what the same column is compared against elsewhere. */
@@ -640,33 +674,37 @@ object OAuthTokenService:
     private def detectReplay(client: OAuthClientRecord, replayed: MAC.Of[RefreshToken]): IO[Throwable | TokenEndpointError, Boolean] =
       // A user who is leaving is not touched: expiring the family here, after the rows were exported, would leave the copy the
       // other cell holds live (versolauth/versola#1051). The caller is told to retry, as for any other request about the user.
-      sessionRepository.findRetiredTokenOwner(replayed, client.id).flatMap(ZIO.foreachDiscard(_)(refuseDeparture)) *>
-        sessionRepository.revokeFamily(
-          replayed,
-          client.id,
-          RevocationTerms.forFamily(client, RevocationCause.RefreshReuse),
-        ).mapError(toTokenError).flatMap:
-          case Some(family) =>
-            // The access tokens the chain issued are not in hand, and are not recorded anywhere
-            // either: the revocation, written with the family's expiry above, and the push name the
-            // family they all carry as their `fam` claim, which reaches every generation --
-            // including ones this table no longer holds a row for. The bound is the client's
-            // current accessTokenTtl from now, the only measure left once no token is being named
-            // individually. It is mutable, so a TTL lowered since a token was minted makes the
-            // entry expire before that token does; the alternative, recording every issued token's
-            // expiry against the chain, is what naming the family exists to avoid.
-            zio.Clock.instant
-              .flatMap: revokedAt =>
-                accessTokenRevocationService.announceFamily(
-                  client = client,
-                  family = family.familyId,
-                  subject = family.userId.toString,
-                  expiresAt = revokedAt.plus(client.accessTokenTtl),
-                )
-              .zipRight(auditReuse(client, "refresh_token", family.familyId, family.userId))
-              .as(true)
-          case None =>
-            ZIO.succeed(false)
+      sessionRepository.findRetiredTokenOwner(replayed, client.id).flatMap:
+        case None => ZIO.succeed(false)
+        case Some(owner) =>
+          refuseDeparture(owner) *>
+            sessionRepository.revokeFamily(
+              owner = owner,
+              token = replayed,
+              clientId = client.id,
+              revocation = RevocationTerms.forFamily(client, RevocationCause.RefreshReuse),
+            ).mapError(toTokenError).flatMap:
+              case Some(family) =>
+                // The access tokens the chain issued are not in hand, and are not recorded anywhere
+                // either: the revocation, written with the family's expiry above, and the push name the
+                // family they all carry as their `fam` claim, which reaches every generation --
+                // including ones this table no longer holds a row for. The bound is the client's
+                // current accessTokenTtl from now, the only measure left once no token is being named
+                // individually. It is mutable, so a TTL lowered since a token was minted makes the
+                // entry expire before that token does; the alternative, recording every issued token's
+                // expiry against the chain, is what naming the family exists to avoid.
+                zio.Clock.instant
+                  .flatMap: revokedAt =>
+                    accessTokenRevocationService.announceFamily(
+                      client = client,
+                      family = family.familyId,
+                      subject = family.userId.toString,
+                      expiresAt = revokedAt.plus(client.accessTokenTtl),
+                    )
+                  .zipRight(auditReuse(client, "refresh_token", family.familyId, family.userId))
+                  .as(true)
+              case None =>
+                ZIO.succeed(false)
 
     /** RFC 9396 §6: a token request may ask for the authorization details of the underlying
       * grant or fewer of them, never for more; §6.1 compares the requested objects with the
@@ -798,6 +836,7 @@ object OAuthTokenService:
         previousRefreshToken: Option[MAC.Of[RefreshToken]],
         idempotencyKey: Option[MAC],
         boundRenewal: Option[BoundRenewal],
+        retiresCarried: Boolean,
         accessTokenAudience: List[ResourceUri],
         accessTokenAuthorizationDetails: List[AuthorizationDetail],
     ): IO[Throwable | TokenEndpointError, IssuedTokens] =
@@ -833,7 +872,12 @@ object OAuthTokenService:
               token <- authPropertyGenerator.nextRefreshToken
               _ <- Observability.setRefreshToken(RefreshToken.present(token))
               mac <- securityService.mac(Secret(token), config.security.refreshTokensSecret)
-              _ <- sessionRepository.createRefreshToken(mac, previousRefreshToken, record, idempotencyKey)
+              created = previousRefreshToken match
+                // The row retired is marked as retired by carry-over, which is what lets a repeat of a bound one be answered later.
+                case Some(previous) if retiresCarried =>
+                  sessionRepository.createRefreshTokenInPlaceOfCarried(mac, previous, record, idempotencyKey)
+                case _ => sessionRepository.createRefreshToken(mac, previousRefreshToken, record, idempotencyKey)
+              _ <- created
                 .mapError:
                   case ex: Throwable => ex
                   case refusal: DepartureRefusal => toTokenError(refusal)

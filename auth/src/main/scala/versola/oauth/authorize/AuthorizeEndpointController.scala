@@ -45,10 +45,9 @@ object AuthorizeEndpointController extends Controller:
           // The address the tenant's header names, which a seal carries to the cell that takes the sign-in: the request that cell is posted has edge's own.
           ipHeader <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getIpHeader(parsedRequest.clientId))
           response <- authorizeAnd(
-            parsedRequest,
-            pushed(request),
-            followMoved = follow,
-            forwarded = HandoffDirective.forwarded(request),
+            request = parsedRequest,
+            par = pushed(request),
+            origin = Origin.Browser(followMoved = follow, forwarded = HandoffDirective.forwarded(request)),
             ip = ClientIp.fromRequest(request, ipHeader),
           )((_, started) => ZIO.succeed(started))
           answer <- withHomeCookie(request, response)
@@ -157,9 +156,20 @@ object AuthorizeEndpointController extends Controller:
       ),
     ).unit
 
-  /** @param handed the request was handed here by another cell, which has chosen where the address goes
-    * @param forwarded the request came through an edge that makes the second hop of a handoff ([[HandoffDirective.forwarded]]); only then is the
-    *   answer to a request that belongs to another cell a directive, and not the client's `temporarily_unavailable`
+  /** Where a request to `/authorize` came from. */
+  private[authorize] enum Origin:
+    /** The client's browser, directly or through an edge.
+      *
+      * @param followMoved an edge in front sends the request again to the cell a `421 moved` names ([[MovedReplay]])
+      * @param forwarded the edge makes the second hop of a handoff ([[HandoffDirective.forwarded]]); only then is the answer to a request that
+      *   belongs to another cell a directive, and not the client's `temporarily_unavailable`
+      */
+    case Browser(followMoved: Boolean, forwarded: Boolean)
+
+    /** Handed here by another cell, which has chosen where the address goes. */
+    case Handed
+
+  /** @param origin where the request came from
     * @param ip the address of the client by the tenant's header, which a seal made for this request carries to the cell that takes it
     * @param onStarted what answers a request that started a conversation, given its id and the redirect to its first
     *   step, which carries its cookie
@@ -167,13 +177,15 @@ object AuthorizeEndpointController extends Controller:
   private[authorize] def authorizeAnd[R](
       request: AuthorizeRequest,
       par: Boolean,
-      handed: Boolean = false,
-      followMoved: Boolean = false,
-      forwarded: Boolean = false,
-      ip: Option[String] = None,
+      origin: Origin,
+      ip: Option[String],
   )(
       onStarted: (AuthId, Response) => ZIO[R, Throwable, Response],
   ) =
+    val handed = origin == Origin.Handed
+    val (followMoved, forwarded) = origin match
+      case Origin.Browser(followMoved, forwarded) => (followMoved, forwarded)
+      case Origin.Handed => (false, false)
     for
       authService <- ZIO.service[AuthorizeEndpointService]
       configService <- ZIO.service[OAuthConfigurationService]
@@ -181,7 +193,6 @@ object AuthorizeEndpointController extends Controller:
       config <- ZIO.service[CoreConfig]
       authConversationTtl <- configService.getAuthConversationTtl(request.clientId)
       registry <- ZIO.service[CellRegistry]
-      cells <- registry.all
       started = (current: AuthorizeRequest) =>
         (if handed then authService.authorizeHanded(current) else authService.authorize(current)).tap(AuthMetrics.authorizeOutcome)
       // With no edge in front to send the request again to the cell a moved session went to, the cookie is read as no session at all (below).
@@ -193,18 +204,27 @@ object AuthorizeEndpointController extends Controller:
         // cell. Otherwise it is read as no session, which is what an unknown cookie is, and the sign-in goes on here.
         case AuthorizeResponse.SessionElsewhere(cell) =>
           val signIn = started(request.copy(sessionId = None, sessionCell = None)).map(Right(_))
-          // A session of a cell central does not list is read as no session, as before; it is counted so that an operator can see it happen.
-          if !cells.exists(_.id == cell) then AuthMetrics.handoffCellUnknown(CellHandoff.Purpose.Sso.wire) *> signIn
-          else if !forwarded then AuthMetrics.handoffUnforwarded(CellHandoff.Purpose.Sso.wire) *> signIn
-          else
-            sealFor(purpose = CellHandoff.Purpose.Sso, home = cell, params = request.parameters, pushed = par, conversation = None, ip = ip).flatMap:
-              // A request that goes wrong on the second hop has no page to return to (`prompt=none` in a hidden frame, for one): the client is told, as for any request
-              // that started at `/authorize`.
-              case Some(seal) =>
-                unavailableRedirect(request).map(redirect =>
-                  Left(HandoffDirective.response(cell = cell, seal = seal, replay = false, fallback = Some(redirect.encode))),
-                )
-              case None => signIn
+          // The one cell is asked for, only here: the table of every cell is not made for a request that has no session elsewhere.
+          registry.find(cell).flatMap:
+            // A session of a cell central does not list is read as no session, as before; it is counted so that an operator can see it happen.
+            case None => AuthMetrics.handoffCellUnknown(CellHandoff.Purpose.Sso.wire) *> signIn
+            case Some(_) if !forwarded => AuthMetrics.handoffUnforwarded(CellHandoff.Purpose.Sso.wire) *> signIn
+            case Some(_) =>
+              sealFor(
+                purpose = CellHandoff.Purpose.Sso,
+                home = cell,
+                params = request.parameters,
+                pushed = par,
+                conversation = None,
+                ip = ip,
+              ).flatMap:
+                // A request that goes wrong on the second hop has no page to return to (`prompt=none` in a hidden frame, for one): the client is told, as for any request
+                // that started at `/authorize`.
+                case Some(seal) =>
+                  unavailableRedirect(request).map(redirect =>
+                    Left(HandoffDirective.response(cell = cell, seal = seal, replay = false, fallback = Some(redirect.encode))),
+                  )
+                case None => signIn
         // The address the request named is a user of another cell: the request is sealed for it, and the edge makes the second hop.
         case AuthorizeResponse.HandedOff(home, credential, authId, conversation) =>
           auditSuccess(request, par) *>

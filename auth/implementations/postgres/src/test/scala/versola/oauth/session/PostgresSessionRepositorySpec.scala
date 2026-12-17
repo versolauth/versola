@@ -191,15 +191,15 @@ object PostgresSessionRepositorySpec extends PostgresSpec, SessionRepositorySpec
         yield assertTrue(counted._1 == 2, found.isEmpty)
       },
       test(
-        "a family revoked by a retired token is the read of its user, the fence with the lock and the read of the family, the update with the record, and the end: 4 round trips",
+        "a family revoked by a retired token, for the owner the caller read, is the fence with the lock and the read of the family, the update with the record, and the end: 3 round trips",
       ) {
         for
           now <- Clock.instant
           _ <- repository.createRefreshToken(tokenOne, None, tokenRecord(now), None)
           _ <- repository.createRefreshToken(tokenTwo, Some(tokenOne), tokenRecord(now), None)
-          counted <- RoundTrips.counted(repository.revokeFamily(tokenOne, clientId1, terms))
+          counted <- RoundTrips.counted(repository.revokeFamily(userId1, tokenOne, clientId1, terms))
           found <- repository.findToken(tokenTwo)
-        yield assertTrue(counted._1 == 4, counted._2.isDefined, found.isEmpty)
+        yield assertTrue(counted._1 == 3, counted._2.isDefined, found.isEmpty)
       },
       test("a refused write costs the message and the rollback, in each of these: nothing is left written") {
         for

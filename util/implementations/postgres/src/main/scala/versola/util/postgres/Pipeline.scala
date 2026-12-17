@@ -1,4 +1,4 @@
-package versola.user.move
+package versola.util.postgres
 
 import com.augustnagro.magnum.*
 
@@ -10,21 +10,21 @@ import scala.collection.mutable
   * A `Step[A]` is a description, not a call: nothing is sent until the steps are run together. The type says what the step gives back, and
   * the result of a run is asked for by the step itself, so that a result cannot be taken for another step's.
   */
-sealed abstract class Step[A] private[move] (val frag: Frag):
+sealed abstract class Step[A] private[postgres] (val frag: Frag):
   /** Reads this step's result from the statement positioned on it. */
-  private[move] def read(statement: PreparedStatement, isResultSet: Boolean): A
+  private[postgres] def read(statement: PreparedStatement, isResultSet: Boolean): A
 
 object Step:
   /** A statement that writes: the number of rows it wrote. */
   def update(frag: Frag): Step[Int] =
     new Step[Int](frag):
-      override private[move] def read(statement: PreparedStatement, isResultSet: Boolean): Int =
+      override private[postgres] def read(statement: PreparedStatement, isResultSet: Boolean): Int =
         if isResultSet then throw IllegalStateException("an update step returned rows") else statement.getUpdateCount
 
   /** A statement that reads: its rows. */
   def query[A](frag: Frag)(using codec: DbCodec[A]): Step[Vector[A]] =
     new Step[Vector[A]](frag):
-      override private[move] def read(statement: PreparedStatement, isResultSet: Boolean): Vector[A] =
+      override private[postgres] def read(statement: PreparedStatement, isResultSet: Boolean): Vector[A] =
         if !isResultSet then throw IllegalStateException("a query step returned no rows")
         else
           val rows = statement.getResultSet
@@ -34,11 +34,11 @@ object Step:
   /** A statement that is run for what it does (taking a lock, say), whatever it returns. */
   def run(frag: Frag): Step[Unit] =
     new Step[Unit](frag):
-      override private[move] def read(statement: PreparedStatement, isResultSet: Boolean): Unit =
+      override private[postgres] def read(statement: PreparedStatement, isResultSet: Boolean): Unit =
         if isResultSet then statement.getResultSet.close()
 
 /** What a [[Pipeline.run]] read, by step. */
-final class Results private[move] (values: Map[Step[?], Any]):
+final class Results private[postgres] (values: Map[Step[?], Any]):
   def apply[A](step: Step[A]): A =
     values.getOrElse(step, throw IllegalStateException("the step was not run")).asInstanceOf[A]
 

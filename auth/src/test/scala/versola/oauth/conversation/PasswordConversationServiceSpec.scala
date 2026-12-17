@@ -574,17 +574,16 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("return BadRequest when step is not Credential") {
         val env = Env()
         for
-          result <- env.service.checkLoginPassword(authId, passwordRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, passwordRecord, login, password, None)
         yield assertTrue(result == ConversationResult.BadRequest)
       },
       test("record failure against login and re-render loginFailed when user not found") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(None)
           _ <- env.passwordService.verifyUnknownUser.succeedsWith(())
           _ <- env.submissionLimiter.recordLimit.succeedsWith(LimitStatus.Allowed)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, None)
           recordedSubjects = env.submissionLimiter.recordLimit.calls.map(_._2).toSet
           hashed = env.passwordService.verifyUnknownUser.calls
         yield assertTrue(
@@ -597,23 +596,21 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("do not spend the unknown-login hash on a login that exists: its own check already costs one") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, Nil))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Failure)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
           hashed = env.passwordService.verifyUnknownUser.calls
         yield assertTrue(hashed.isEmpty)
       },
       test("return StepPassed and set user fields when password is correct") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
           overwriteCalls = env.conversationRepository.overwrite.calls
         yield assertTrue(
           result.isInstanceOf[ConversationResult.StepPassed],
@@ -631,12 +628,11 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
           needsPasswordChange = true,
         )
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, leftover, login, password)
+          _ <- env.service.checkLoginPassword(authId, leftover, login, password, Some(loginUser))
           stored = env.conversationRepository.overwrite.calls.head._2
         yield assertTrue(
           stored.amr.keySet == Set(PassedAuthFactor.password),
@@ -653,12 +649,11 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
           registrationStep = Some(1),
         )
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Temporary)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, leftover, login, password)
+          _ <- env.service.checkLoginPassword(authId, leftover, login, password, Some(loginUser))
           stored = env.conversationRepository.overwrite.calls.head._2
         yield assertTrue(stored.amr.keySet == Set(PassedAuthFactor.password), stored.registrationStep.isEmpty, stored.needsPasswordChange)
       },
@@ -666,7 +661,7 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
         val env = Env()
         val card = baseRecord.copy(step = credentialStep.copy(passkey = true, passkeyOnly = true))
         for
-          result <- env.service.checkLoginPassword(authId, card, login, password)
+          result <- env.service.checkLoginPassword(authId, card, login, password, None)
         yield assertTrue(
           result == ConversationResult.BadRequest,
           env.userRepository.findByLogin.calls.isEmpty,
@@ -676,23 +671,21 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("reports a write conflict when accepting a correct password cannot be persisted") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.conversationRepository.overwrite.succeedsWith(false)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(result == ConversationResult.WriteConflict)
       },
       test("return StepPassed with needsPasswordChange when a temporary password is correct") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Temporary)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(
           result match
             case ConversationResult.StepPassed(updated) => updated.needsPasswordChange && updated.userId.contains(userId)
@@ -702,22 +695,20 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("reports a write conflict when accepting a temporary password cannot be persisted") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Temporary)
           _ <- env.conversationRepository.overwrite.succeedsWith(false)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(result == ConversationResult.WriteConflict)
       },
       test("throttle a step-up login under StepUpPasswordSubmit") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, Nil))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Failure)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, stepUp(baseRecord), login, password)
+          _ <- env.service.checkLoginPassword(authId, stepUp(baseRecord), login, password, Some(loginUser))
         yield assertTrue(
           env.submissionLimiter.acquireAll.calls.map(_._3) == List(ChallengeType.StepUpPasswordSubmit),
           env.submissionLimiter.acquireAll.calls.map(_._3) == List(ChallengeType.StepUpPasswordSubmit),
@@ -726,10 +717,9 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("deny access when either subject is banned, checking both subjects in one query") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Denied(LimitStatus.Banned))
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
           checkedSubjects = env.submissionLimiter.acquireAll.calls.map(_._2).flatten.toSet
           checkedTimes = env.submissionLimiter.acquireAll.times
         yield assertTrue(
@@ -741,20 +731,18 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("re-render loginFailed when rate limited") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Denied(LimitStatus.RateLimited(30L)))
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(result == ConversationResult.RenderStep(credentialStep.copy(loginFailed = true)))
       },
       test("record failure for both subjects and re-render loginFailed on wrong password") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, Nil))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Failure)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
           recordedSubjects = env.submissionLimiter.acquireAll.calls.map(_._2).flatten.toSet
           recordedTimes = env.submissionLimiter.acquireAll.times
         yield assertTrue(
@@ -766,41 +754,37 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
       test("deny access when recording the failure applies a ban") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Banned, Nil))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Failure)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          result <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(result == ConversationResult.RenderStep(ConversationStep.AccessDenied))
       },
       test("give the charged attempt back when the login password is correct") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(env.submissionLimiter.refund.calls == List(charges))
       },
       test("keep the charged attempt when the login password is wrong") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Failure)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(env.submissionLimiter.refund.calls.isEmpty)
       },
       test("not look at the password at all when the attempt is refused") {
         val env = Env()
         for
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Denied(LimitStatus.Banned))
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
         yield assertTrue(env.passwordService.verifyPassword.calls.isEmpty, env.submissionLimiter.refund.calls.isEmpty)
       },
     ),
@@ -1019,17 +1003,15 @@ object PasswordConversationServiceSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          _ <- env.userRepository.findByLogin.succeedsWith(None)
           _ <- env.passwordService.verifyUnknownUser.succeedsWith(())
           _ <- env.submissionLimiter.recordLimit.succeedsWith(LimitStatus.Allowed)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, None)
           unknown <- env.audit.recorded
           _ <- env.audit.clear
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(loginUser))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
-          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password)
+          _ <- env.service.checkLoginPassword(authId, baseRecord, login, password, Some(loginUser))
           known <- env.audit.recorded
         yield assertTrue(
           unknown.map(d => (d.outcome, d.reason, d.userId)) == List((AuditOutcome.failure, Some("unknown_login"), None)),

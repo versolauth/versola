@@ -36,9 +36,9 @@ import versola.oauth.session.model.{
 import versola.oauth.userinfo.model.RequestedClaims
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
-import versola.user.move.{DepartureRefusal, Pipeline, Step, UserWriteFence}
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.MAC
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import versola.util.revocation.{Revocation, RevocationKey}
 import zio.json.*
 import zio.{Clock, Duration, IO, Task, ZIO, ZLayer}
@@ -528,6 +528,23 @@ class PostgresSessionRepository(xa: TransactorZIO)
       record: RefreshTokenRecord,
       idempotencyKey: Option[MAC],
   ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit] =
+    writeRefreshToken(refreshToken, previous, record, idempotencyKey, retiredByCarryOver = false)
+
+  override def createRefreshTokenInPlaceOfCarried(
+      refreshToken: MAC.Of[RefreshToken],
+      previous: MAC.Of[RefreshToken],
+      record: RefreshTokenRecord,
+      idempotencyKey: Option[MAC],
+  ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit] =
+    writeRefreshToken(refreshToken, Some(previous), record, idempotencyKey, retiredByCarryOver = true)
+
+  private def writeRefreshToken(
+      refreshToken: MAC.Of[RefreshToken],
+      previous: Option[MAC.Of[RefreshToken]],
+      record: RefreshTokenRecord,
+      idempotencyKey: Option[MAC],
+      retiredByCarryOver: Boolean,
+  ): IO[Throwable | RefreshAlreadyExchanged | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
       // The lock of the family and the write are sent in the round trip of the fence (see [[UserWriteFence.transactWith]]): a rotation is
       // BEGIN + one message + COMMIT. A user who turns out to be leaving has the message rolled back with the transaction.
@@ -585,7 +602,8 @@ class PostgresSessionRepository(xa: TransactorZIO)
               UPDATE refresh_tokens
               SET rotated_at = $now,
                   expires_at = ${now.plus(PostgresSessionRepository.ReplayDetectionWindow)},
-                  idempotency_key = $idempotencyKey
+                  idempotency_key = $idempotencyKey,
+                  retired_by_carry_over = $retiredByCarryOver
               WHERE id = $previousToken AND rotated_at IS NULL AND expires_at > $now
               RETURNING family_id
             ),
@@ -706,6 +724,35 @@ class PostgresSessionRepository(xa: TransactorZIO)
           .run()
           .headOption
 
+  override def findCarriedRetirementTip(
+      token: MAC.Of[RefreshToken],
+      clientId: ClientId,
+  ): Task[Option[(MAC.Of[RefreshToken], RefreshTokenRecord)]] =
+    Clock.instant.flatMap: now =>
+      xa.connectMeasured("find-carried-refresh-token-tip"):
+        // The presented row has to be a bound one (`cnf`) that carry-over retired, and still inside the window a retired row is kept for
+        // (the same gate as `findIdempotentRetry`: this grants the caller the live tip). A row an ordinary rotation or a revocation
+        // ended, and every bearer row, matches nothing here and is a replay as before.
+        sql"""
+          SELECT tip.id, tip.family_id, tip.session_id, tip.public_session_id, tip.user_id,
+                 tip.client_id, tip.audience, tip.authorization_details, tip.scope,
+                 tip.issued_at, tip.expires_at, tip.requested_claims, tip.ui_locales,
+                 tip.nonce, tip.amr, tip.auth_time, tip.acr, tip.cnf
+          FROM refresh_tokens presented
+          JOIN refresh_tokens tip
+            ON tip.family_id = presented.family_id
+           AND tip.rotated_at IS NULL
+           AND tip.expires_at > $now
+          WHERE presented.id = $token AND presented.client_id = $clientId
+            AND presented.rotated_at IS NOT NULL
+            AND presented.retired_by_carry_over IS TRUE
+            AND presented.cnf IS NOT NULL
+            AND presented.expires_at > $now
+        """
+          .query[(MAC.Of[RefreshToken], RefreshTokenRecord)]
+          .run()
+          .headOption
+
   /** `fam:<family>` is written under the same lock and in the same transaction as the expiry, so a
     * family cannot end without the record that its access tokens must stop being accepted too. */
   private def revokeFamilyTokens(family: RefreshTokenFamilyId, userId: UserId, now: Instant, revocation: RevocationTerms)(using
@@ -734,21 +781,9 @@ class PostgresSessionRepository(xa: TransactorZIO)
       issuedBefore = None,
     )
 
+  // `owner` is the user of the retired token, which never changes, as the caller read it: the fence of the user is taken before the family's
+  // lock (see [[UserWriteFence]]), and a token that is not a retired one of that user and client finds nothing to revoke.
   override def revokeFamily(
-      token: MAC.Of[RefreshToken],
-      clientId: ClientId,
-      revocation: RevocationTerms,
-  ): IO[Throwable | DepartureRefusal, Option[RevokedFamily]] =
-    // The user is the one of the retired token, which never changes: read first so that the fence of the user is taken before the family's lock
-    // (see [[UserWriteFence]]), and nothing found is nothing to revoke.
-    xa.connectMeasured("find-retired-refresh-token-owner-for-revoke"):
-      sql"SELECT user_id FROM refresh_tokens WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL"
-        .query[UserId].run().headOption
-    .flatMap:
-      case None => ZIO.none
-      case Some(owner) => revokeFamilyAs(owner, token, clientId, revocation)
-
-  private def revokeFamilyAs(
       owner: UserId,
       token: MAC.Of[RefreshToken],
       clientId: ClientId,
@@ -762,7 +797,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       val family = Step.query[(RefreshTokenFamilyId, UserId)](sql"""
         SELECT family_id, user_id
         FROM refresh_tokens
-        WHERE id = $token AND client_id = $clientId AND rotated_at IS NOT NULL
+        WHERE id = $token AND client_id = $clientId AND user_id = $owner AND rotated_at IS NOT NULL
       """)
       UserWriteFence.transactWith(xa, "revoke-refresh-token-family")(owner)(lock, family): found =>
         found(family).headOption.map: (family, userId) =>

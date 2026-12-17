@@ -20,6 +20,12 @@ trait SecurityService:
   def encryptRsa(data: Array[Byte], key: PublicKey): Task[Array[Byte]]
   def decryptRsa(data: Array[Byte], key: PrivateKey): Task[Array[Byte]]
 
+  /** 32 fresh bytes for the AES-256 key of a hybrid ciphertext, drawn from the [[SecureRandom]] service like every other secret of this one.
+    * The trait cannot reach that service, so an implementer that composes hybrid encryption from the members above says where the bytes
+    * come from; one that does not is refused here, rather than drawing a key from a source nobody accounts for. */
+  protected def newSessionKeyBytes: UIO[Array[Byte]] =
+    ZIO.dieMessage("this SecurityService draws no session key: it has no SecureRandom, so it overrides newSessionKeyBytes or does not seal hybrid")
+
   /** RSA-OAEP-SHA256 caps a single [[encryptRsa]] call at `keySizeBytes - 66` bytes -- 190 for
     * the 2048-bit keys [[generateRsaKeyPair]] issues -- so anything registration lets grow
     * past that (an edge signing key's full JWK document, say) throws
@@ -27,16 +33,12 @@ trait SecurityService:
     *
     * Wraps a fresh AES-256 key with [[encryptRsa]] (32 bytes, always within the limit) and
     * encrypts the actual payload under it with [[encryptAes256]], so the RSA bound never
-    * applies to the caller's data at all. Composed from the four abstract members above, not
-    * a fifth one of its own -- an implementer that already satisfies this trait needs no
-    * change to pick this up.
+    * applies to the caller's data at all. Composed from the abstract members above and
+    * [[newSessionKeyBytes]]; [[SecurityService.Impl]] supplies the latter from its SecureRandom.
     */
   def encryptRsaHybrid(data: Array[Byte], key: PublicKey): Task[Array[Byte]] =
     for
-      sessionKeyBytes <- ZIO.attemptBlocking:
-        val bytes = new Array[Byte](32)
-        new java.security.SecureRandom().nextBytes(bytes)
-        bytes
+      sessionKeyBytes <- newSessionKeyBytes
       wrappedKey <- encryptRsa(sessionKeyBytes, key)
       encryptedPayload <- encryptAes256(data, new SecretKeySpec(sessionKeyBytes, "AES"))
     yield wrappedKey ++ encryptedPayload
@@ -71,10 +73,7 @@ trait SecurityService:
     */
   def hybridSealer(key: PublicKey): Task[Array[Byte] => Task[Array[Byte]]] =
     for
-      sessionKeyBytes <- ZIO.attemptBlocking:
-        val bytes = new Array[Byte](32)
-        new java.security.SecureRandom().nextBytes(bytes)
-        bytes
+      sessionKeyBytes <- newSessionKeyBytes
       wrappedKey <- encryptRsa(sessionKeyBytes, key)
       sessionKey = new SecretKeySpec(sessionKeyBytes, "AES")
     yield (data: Array[Byte]) => encryptAes256(data, sessionKey).map(wrappedKey ++ _)
@@ -152,6 +151,8 @@ object SecurityService:
     s"${KeyIdTimestamp.format(now.atZone(ZoneOffset.UTC))}-${suffix.map(b => f"${b & 0xff}%02x").mkString}"
 
   class Impl(secureRandom: SecureRandom, hashingSemaphore: Semaphore, metrics: AdmissionMetrics = AdmissionMetrics.default) extends SecurityService:
+
+    override protected def newSessionKeyBytes: UIO[Array[Byte]] = secureRandom.nextBytes(32)
 
     private val Algorithm = "AES"
     private val Transformation = "AES/GCM/NoPadding"

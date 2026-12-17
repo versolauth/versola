@@ -10,7 +10,8 @@ import zio.stream.Stream
 import zio.{Clock, Duration, Exit, IO, Queue, Schedule, Scope, Semaphore, UIO, ZIO, ZLayer, durationInt}
 
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicReference
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicLongArray, AtomicReference}
 
 /** The question every request about one user asks before it reads or changes the user's rows: is this user leaving this cell,
   * or gone from it (versolauth/versola#1051)?
@@ -69,10 +70,12 @@ object UserDepartures:
     *                       view as it is, and the feed that is lost says so ([[DepartureEvent.Resubscribed]]) and the one that overflows says so ([[DepartureEvent.Overflowed]]), either of which reads the
     *                       view again at once. So this is the longest a view can be behind the database for a row nobody announced. A view is
     *                       believed for three of these at most, so a reload that keeps failing or hanging sends the requests back to the database.
-    * @param maxUsers       how many users the view holds at most: the memory it takes is this many ids and the set around them (about 80 bytes each
-    *                       with the set, 40 MB for the default). A view that would hold more is not believed (every request about a user is read from
-    *                       the database, as without a view), and says so once per load. The users in it are those that are leaving, those that
-    *                       moved within the window and the tombstones that have not expired, so this is far above a drain of a cell.
+    * @param maxUsers       how many users the view holds exactly: the memory it takes is this many ids and the set around them (about 80 bytes each
+    *                       with the set, 40 MB for the default). A view that would hold more keeps the users in a Bloom filter instead (about 1.2
+    *                       bytes each, a false answer of "maybe away" for about one user in a hundred): a user that is not in it is still served
+    *                       without a read, and one the filter cannot rule out is read from the database exactly as without a view. It says so once
+    *                       per load. The users in it are those that are leaving, those that moved within the window and the tombstones that have not
+    *                       expired, so this is far above a drain of a cell.
     */
   case class Settings(reloadInterval: Duration = 5.minutes, maxUsers: Int = 500_000)
 
@@ -106,7 +109,66 @@ object UserDepartures:
   /** What a view is, when it is believed. */
   private enum View:
     case Unknown
-    case Known(snapshot: DepartureSnapshot, believedUntil: Instant)
+    case Known(users: Members, tokens: Boolean, sessions: Boolean, believedUntil: Instant)
+
+  /** The users of a view: what a request about a user asks, and only whether the user could be away (never an answer that the user is not,
+    * for one who is). */
+  private sealed trait Members:
+    def mightContain(userId: UserId): Boolean
+
+    /** These users added; for a Bloom filter in place, which is why a view is only ever added to between two loads. */
+    def plus(added: Set[UserId], maxUsers: Int): Members
+
+  private object Members:
+    /** The users exactly while they are no more than `maxUsers`, a Bloom filter over them past it. */
+    def of(users: Set[UserId], maxUsers: Int): Members =
+      if users.size > maxUsers then Bloom.over(users) else Exact(users)
+
+  private final case class Exact(users: Set[UserId]) extends Members:
+    override def mightContain(userId: UserId): Boolean = users.contains(userId)
+    override def plus(added: Set[UserId], maxUsers: Int): Members = Members.of(users ++ added, maxUsers)
+
+  /** A Bloom filter over user ids: no user in it is ever missed (no false negatives), and about one in a hundred that is not in it is
+    * reported as maybe in it. Sized from the count of the load it is made for, with a quarter more room for what is announced before the next
+    * load; the positions of an id are derived from its own bits, by double hashing over a mixed form of the two halves of the UUID (user
+    * ids are UUIDs, already uniform in their random bits; the mix makes it so for the time-ordered ones too).
+    *
+    * Written in place and by atomic updates: an id is added by setting its bits, which can only be repeated, so a retried state update does no harm,
+    * and a request that reads while it is added sees the bits that were set or not yet, never a half-set one that excludes a user it was told of. */
+  private final class Bloom(bits: AtomicLongArray, bitCount: Long, hashes: Int) extends Members:
+    private def positions(userId: UserId): Iterator[Long] =
+      val uuid: UUID = userId
+      val first = Bloom.mix(uuid.getLeastSignificantBits ^ Bloom.mix(uuid.getMostSignificantBits))
+      val step = Bloom.mix(first) | 1L
+      Iterator.tabulate(hashes)(i => Math.floorMod(first + i * step, bitCount))
+
+    private def add(userId: UserId): Unit =
+      positions(userId).foreach: position =>
+        bits.accumulateAndGet((position >>> 6).toInt, 1L << (position & 63), (word, mask) => word | mask)
+
+    override def mightContain(userId: UserId): Boolean =
+      positions(userId).forall(position => (bits.get((position >>> 6).toInt) & (1L << (position & 63))) != 0L)
+
+    override def plus(added: Set[UserId], maxUsers: Int): Members =
+      added.foreach(add)
+      this
+
+  private object Bloom:
+    private val Hashes = 7
+    private val BitsPerUser = 10
+
+    def over(users: Set[UserId]): Bloom =
+      val capacity = users.size + users.size / 4 + 1024
+      val bitCount = capacity.toLong * BitsPerUser
+      val filter = Bloom(AtomicLongArray(((bitCount + 63) / 64).toInt), bitCount, Hashes)
+      users.foreach(filter.add)
+      filter
+
+    /** The finalizer of splitmix64: every bit of the input moves every bit of the output. */
+    def mix(value: Long): Long =
+      val first = (value ^ (value >>> 30)) * 0xbf58476d1ce4e5b9L
+      val second = (first ^ (first >>> 27)) * 0x94d049bb133111ebL
+      second ^ (second >>> 31)
 
   /** The view, and what has to be remembered around a load of it.
     *
@@ -146,29 +208,30 @@ object UserDepartures:
     * write of the user's rows (the fence, [[UserWriteFence]]), a repeated completion and an import of tombstones reads it there; a request
     * that asks about such a user by id and is served by the view finds no rows of the user in this cell to read or change.
     *
-    * The memory is bounded by `Settings.maxUsers` ids: the loaded ones, and those added since, between two loads; past it the view is not
-    * believed (see [[Settings]]).
+    * The memory is bounded by `Settings.maxUsers` ids: the loaded ones, and those added since, between two loads; past it the users are kept
+    * in a Bloom filter (see [[Settings]]), which answers "maybe away" for a user who is not at about one time in a hundred, and never "not away"
+    * for one who is.
     */
   private[versola] class Impl(repository: UserDepartureRepository, settings: Settings, window: UIO[Duration], gate: Semaphore) extends UserDepartures:
     private val state = AtomicReference[State](State(view = View.Unknown, generation = 0, loading = false, added = NothingAdded))
 
     /** Whether the view cannot rule out a departure that `needs` says could match. */
-    private def possibly(needs: DepartureSnapshot => Boolean): UIO[Boolean] =
+    private def possibly(needs: View.Known => Boolean): UIO[Boolean] =
       Clock.instant.map: now =>
         state.get.view match
-          case View.Known(snapshot, until) if now.isBefore(until) => needs(snapshot)
+          case known: View.Known if now.isBefore(known.believedUntil) => needs(known)
           case _ => true
 
-    /** Whether the view is believed and has `userId` in it: what a request about the user would be sent to the database for. For the specs, which
-      * await an announcement being applied by it. */
+    /** Whether the view is believed and cannot rule `userId` out: what a request about the user would be sent to the database for. For the specs,
+      * which await an announcement being applied by it. */
     private[versola] def holds(userId: UserId): UIO[Boolean] =
       Clock.instant.map: now =>
         state.get.view match
-          case View.Known(snapshot, until) => now.isBefore(until) && snapshot.users.contains(userId)
+          case View.Known(users, _, _, until) => now.isBefore(until) && users.mightContain(userId)
           case View.Unknown => false
 
     override def refuse(userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
-      possibly(_.users.contains(userId)).flatMap: unsure =>
+      possibly(_.users.mightContain(userId)).flatMap: unsure =>
         if !unsure then ZIO.unit
         else
           repository.findAway(userId).flatMap:
@@ -213,21 +276,22 @@ object UserDepartures:
             case Exit.Success(snapshot) =>
               ZIO.succeed:
                 state.updateAndGet: current =>
-                  val merged = DepartureSnapshot(
-                    users = snapshot.users ++ current.added.users,
-                    tokens = snapshot.tokens || current.added.tokens,
-                    sessions = snapshot.sessions || current.added.sessions,
-                  )
                   val view =
                     // An announcement that could not be applied came meanwhile: this load may not hold what it was about, and the view stays as that
                     // announcement left it, not believed.
                     if current.generation != started then current.view
-                    else if merged.users.size > settings.maxUsers then View.Unknown
-                    else View.Known(merged, now.plus(settings.reloadInterval.multipliedBy(3)))
+                    else
+                      View.Known(
+                        users = Members.of(snapshot.users ++ current.added.users, settings.maxUsers),
+                        tokens = snapshot.tokens || current.added.tokens,
+                        sessions = snapshot.sessions || current.added.sessions,
+                        believedUntil = now.plus(settings.reloadInterval.multipliedBy(3)),
+                      )
                   current.copy(view = view, loading = false, added = NothingAdded)
               .flatMap: installed =>
                 ZIO.logWarning(
-                  s"The departures view would hold more than ${settings.maxUsers} users; requests are answered from the database",
+                  s"The departures view holds more than ${settings.maxUsers} users, so it is kept as a filter: " +
+                    "a user it cannot rule out is read from the database",
                 ).when(snapshot.users.size > settings.maxUsers && installed.generation == started).unit
             case Exit.Failure(cause) =>
               ZIO.succeed(state.updateAndGet(_.copy(view = View.Unknown, loading = false, added = NothingAdded))) *>
@@ -236,14 +300,13 @@ object UserDepartures:
 
     /** Puts what an announcement says was added into the view, which stays as it was (believed, or not): not believed is not made believed by
       * it, only a load does that. While a load is in progress it is also kept for the load, which may have read the table before the write. A
-      * view that would hold more than `maxUsers` is not believed. */
+      * view that grows past `maxUsers` becomes a filter, as one that is loaded so large does. */
     private def applyAdded(users: Set[UserId], tokens: Boolean, sessions: Boolean): UIO[Unit] =
       ZIO.succeed:
         state.updateAndGet: current =>
           val view = current.view match
-            case View.Known(snapshot, until) =>
-              val merged = DepartureSnapshot(snapshot.users ++ users, snapshot.tokens || tokens, snapshot.sessions || sessions)
-              if merged.users.size > settings.maxUsers then View.Unknown else View.Known(merged, until)
+            case View.Known(known, knownTokens, knownSessions, until) =>
+              View.Known(known.plus(users, settings.maxUsers), knownTokens || tokens, knownSessions || sessions, until)
             case View.Unknown => View.Unknown
           val added =
             if current.loading then

@@ -263,6 +263,10 @@ object ConversationRouterSpec extends UnitSpecBase:
   private val passkeyRecord = loginRecord.copy(authFlow = passkeyFlow, step = passkeyCard.copy(passkeyRequest = Some(pendingRequest)))
   private val checked = ConversationResult.RenderStep(loginRecord.step)
 
+  /** The call that ends the superseded session runs in a fiber of its own, after the answer: waits until it has been made. */
+  private def awaitSuperseded(env: Env) =
+    ZIO.yieldNow.repeatUntilZIO(_ => ZIO.succeed(env.directory.sessionSuperseded.calls.nonEmpty))
+
   /** A sign-in that reaches a cell which may not hold its user (versolauth/versola#1048). */
   val handedSubmissionSuite = suite("a submission that names its user")(
     suite("a login and password")(
@@ -277,6 +281,22 @@ object ConversationRouterSpec extends UnitSpecBase:
           result == checked,
           env.directory.homeOfLogin.calls.isEmpty,
           env.otpConversationService.checkLoginPassword.calls.size == 1,
+        )
+      },
+      test(
+        "held by this cell is read by login once: the same record answers where the user is, whether it is leaving, and who the password is checked for",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map.empty, None)
+          env = Env(TestEnvConfig.cellCoreConfig, departures)
+          _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord))
+          _ <- env.userRepository.findByLogin.succeedsWith(Some(heldUser))
+          _ <- env.otpConversationService.checkLoginPassword.succeedsWith(checked)
+          (result, _) <- env.router.submit(authId, loginSubmission, None, None)
+        yield assertTrue(
+          result == checked,
+          env.userRepository.findByLogin.calls == List(login),
+          env.otpConversationService.checkLoginPassword.calls.map(_._5) == List(Some(heldUser)),
         )
       },
       test(
@@ -371,7 +391,8 @@ object ConversationRouterSpec extends UnitSpecBase:
           (result, _) <- env.router.submit(authId, loginSubmission, None, None)
         yield assertTrue(
           result == checked,
-          env.userRepository.findByLogin.calls.isEmpty,
+          // the one read of the user, handed on to the password check: it asks neither central nor the departures
+          env.userRepository.findByLogin.calls == List(login),
           env.directory.homeOfLogin.calls.isEmpty,
         )
       },
@@ -586,6 +607,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
           _ <- env.directory.sessionSuperseded.succeedsWith(())
           (result, _) <- env.router.submit(authId, loginSubmission, None, None)
+          _ <- awaitSuperseded(env)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
       },
       test("does not end it when the step is not complete") {
@@ -620,6 +642,18 @@ object ConversationRouterSpec extends UnitSpecBase:
           (result, _) <- env.router.submit(authId, loginSubmission, None, None)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls.isEmpty)
       },
+      test("does not wait for the directory to end the session: a central that never answers delays nothing") {
+        val env = Env()
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(supersedingRecord))
+          _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
+          _ = env.directory.sessionSuperseded.returnsWith(ZIO.never)
+          (result, _) <- env.router.submit(authId, loginSubmission, None, None)
+          _ <- awaitSuperseded(env)
+          // the answer is back, and the clock may run on without the call ever coming back
+          _ <- TestClock.adjust(1.hour)
+        yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
+      },
       test("leaves the result complete when the directory fails to end the session") {
         val env = Env()
         for
@@ -627,6 +661,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
           _ <- env.directory.sessionSuperseded.failsWith(RuntimeException("central is down"))
           (result, _) <- env.router.submit(authId, loginSubmission, None, None)
+          _ <- awaitSuperseded(env)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
       },
     ),
@@ -638,6 +673,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
           _ <- env.directory.sessionSuperseded.succeedsWith(())
           (result, _) <- env.router.submitHanded(authId, loginSubmission, None, None, None)
+          _ <- awaitSuperseded(env)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
       },
       test("does not end it when the step is not complete") {
@@ -656,6 +692,18 @@ object ConversationRouterSpec extends UnitSpecBase:
           (result, _) <- env.router.submitHanded(authId, loginSubmission, None, None, None)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls.isEmpty)
       },
+      test("does not wait for the directory to end the session: a central that never answers delays nothing") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(supersedingRecord))
+          _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
+          _ = env.directory.sessionSuperseded.returnsWith(ZIO.never)
+          (result, _) <- env.router.submitHanded(authId, loginSubmission, None, None, None)
+          _ <- awaitSuperseded(env)
+          // the answer is back, and the clock may run on without the call ever coming back
+          _ <- TestClock.adjust(1.hour)
+        yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
+      },
       test("leaves the result complete when the directory fails to end the session") {
         val env = Env(TestEnvConfig.cellCoreConfig)
         for
@@ -663,6 +711,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.otpConversationService.checkLoginPassword.succeedsWith(finished)
           _ <- env.directory.sessionSuperseded.failsWith(RuntimeException("central is down"))
           (result, _) <- env.router.submitHanded(authId, loginSubmission, None, None, None)
+          _ <- awaitSuperseded(env)
         yield assertTrue(result == finished, env.directory.sessionSuperseded.calls == List(superseded))
       },
     ),
@@ -1293,6 +1342,32 @@ object ConversationRouterSpec extends UnitSpecBase:
           down == ConversationResult.ServiceUnavailable,
           downCode.contains("directory_unavailable"),
           env.conversationRepository.delete.calls.isEmpty,
+        )
+      },
+      test("a call to the directory that failed is attached to the request as its cause, for an address and for a login, with no line of its own") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val down = RuntimeException("central is down")
+        val submission = EmailSubmission(email, ProofInput.NoScript, "test-csrf")
+        val emailRecord = initialRecord.copy(
+          step = ConversationStep.Credential(List(PrimaryCredential.email), inlinePassword = false, passkey = false),
+          authFlow = otpAuthFlow.copy(primary = otpAuthFlow.primary.copy(credentials = List(PrimaryCredential.email)), otpType = OtpType.email),
+        )
+        for
+          _ <- env.otpConversationService.find.succeedsWith(Some(emailRecord))
+          _ <- env.userRepository.findByCredential.succeedsWith(None)
+          _ <- env.directory.homeOfAddress.failsWith(down)
+          _ <- Observability.cause.set(None)
+          _ <- env.router.submit(authId, submission, None, None)
+          addressCause <- Observability.cause.get
+          _ <- env.otpConversationService.find.succeedsWith(Some(loginRecord))
+          _ <- env.userRepository.findByLogin.succeedsWith(None)
+          _ <- env.directory.homeOfLogin.failsWith(down)
+          _ <- Observability.cause.set(None)
+          _ <- env.router.submit(authId, loginSubmission, None, None)
+          loginCause <- Observability.cause.get
+        yield assertTrue(
+          addressCause.exists(_.failureOption.contains(down)),
+          loginCause.exists(_.failureOption.contains(down)),
         )
       },
       test("an auth that is no cell asks the directory nothing, and neither does a cell that finds the user itself") {

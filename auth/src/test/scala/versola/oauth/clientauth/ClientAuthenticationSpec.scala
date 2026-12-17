@@ -89,6 +89,8 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
       seen.modify(recorded => (!recorded((clientId, jti)), recorded + ((clientId, jti))))
 
+    override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] = ZIO.succeed(false)
+
     override def isRecorded(clientId: String, jti: String): Task[Boolean] = seen.get.map(_.contains((clientId, jti)))
 
   private def authentication(
@@ -126,6 +128,9 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
 
   private object UnreachableRepository extends ClientAssertionRepository:
     override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
+      ZIO.fail(RuntimeException("no connection"))
+
+    override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
       ZIO.fail(RuntimeException("no connection"))
 
     override def isRecorded(clientId: String, jti: String): Task[Boolean] = ZIO.fail(RuntimeException("no connection"))
@@ -323,6 +328,9 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     test("reports an unreachable replay guard as this server's failure, not the client's") {
       val unreachable = new ClientAssertionRepository:
         override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
+          ZIO.fail(RuntimeException("no connection"))
+
+        override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
           ZIO.fail(RuntimeException("no connection"))
 
         override def isRecorded(clientId: String, jti: String): Task[Boolean] = ZIO.fail(RuntimeException("no connection"))

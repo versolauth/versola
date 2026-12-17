@@ -3,7 +3,7 @@ package versola.util
 import zio.ZIO
 import zio.test.*
 
-import java.security.{PrivateKey, PublicKey, Signature}
+import java.security.{PrivateKey, PublicKey, SecureRandom as JSecureRandom, Signature}
 import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.SecretKey
 
@@ -180,6 +180,33 @@ object SecurityServiceSpec extends ZIOSpecDefault:
         encrypted <- service.encryptRsaHybrid(secret, keyPair.publicKey)
         decrypted <- service.decryptRsaHybrid(encrypted, keyPair.privateKey)
       yield assertTrue(decrypted.sameElements(secret))
+    }.provide(SecurityService.live, SecureRandom.live),
+    test("encryptRsaHybrid and hybridSealer take the session key from the SecureRandom service") {
+      val fixed = Array.tabulate[Byte](32)(i => (i + 1).toByte)
+      val drawn = AtomicInteger(0)
+      val nonces = new JSecureRandom()
+      val random = new SecureRandom:
+        def nextBytes(length: Int) = ZIO.succeed:
+          drawn.incrementAndGet()
+          fixed.take(length)
+        def nextHex(length: Int) = ZIO.dieMessage("unused")
+        def nextNumeric(length: Int) = ZIO.dieMessage("unused")
+        def nextAlphanumeric(length: Int) = ZIO.dieMessage("unused")
+        def nextUUIDv7 = ZIO.dieMessage("unused")
+        def setSeed(seed: Long) = ZIO.dieMessage("unused")
+        def execute[A](fn: JSecureRandom => A) = ZIO.succeed(fn(nonces))
+
+      for
+        live <- ZIO.service[SecurityService]
+        keyPair <- live.generateRsaKeyPair
+        permits <- zio.Semaphore.make(1)
+        service = SecurityService.Impl(random, permits)
+        hybrid <- service.encryptRsaHybrid("payload".getBytes("UTF-8"), keyPair.publicKey)
+        afterOne = drawn.get
+        seal <- service.hybridSealer(keyPair.publicKey)
+        boxed <- seal("payload".getBytes("UTF-8"))
+        unwrapped <- ZIO.foreach(List(hybrid, boxed))(bytes => live.decryptRsa(bytes.take(256), keyPair.privateKey))
+      yield assertTrue(afterOne == 1, drawn.get == 2, unwrapped.forall(_.sameElements(fixed)))
     }.provide(SecurityService.live, SecureRandom.live),
     suite("hybridSealer and hybridOpener")(
       test("the values of one sealer share one wrapped key, each with a nonce of its own, and each is read by decryptRsaHybrid") {

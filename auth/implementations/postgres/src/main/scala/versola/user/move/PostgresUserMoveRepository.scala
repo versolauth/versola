@@ -57,7 +57,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
           roles = sql"SELECT tenant_id, role_id FROM user_roles WHERE user_id = $userId ORDER BY tenant_id, role_id".query[Role].run().toList,
           consents = sql"SELECT client_id, to_jsonb(scope), granted_at, expires_at FROM user_consents WHERE user_id = $userId ORDER BY client_id"
             .query[Consent].run().toList,
-          refreshTokens = sql"""SELECT id, family_id, rotated_at, idempotency_key, session_id, public_session_id, client_id,
+          refreshTokens =
+            sql"""SELECT id, family_id, rotated_at, idempotency_key, COALESCE(retired_by_carry_over, FALSE), session_id, public_session_id, client_id,
                                        to_jsonb(audience), to_jsonb(scope), issued_at, expires_at, requested_claims, to_jsonb(ui_locales),
                                        nonce, acr, amr, auth_time, cnf, to_jsonb(authorization_details)
                                 FROM refresh_tokens
@@ -176,11 +177,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     insertAll(document.consents, perStatement = 500)(sql"INSERT INTO user_consents (user_id, client_id, scope, granted_at, expires_at)"): consent =>
       sql"($userId, ${consent.clientId}, ${textArray(consent.scope)}, ${consent.grantedAt}, ${consent.expiresAt})"
     insertAll(document.refreshTokens, perStatement = 300)(
-      sql"""INSERT INTO refresh_tokens (id, family_id, rotated_at, idempotency_key, session_id, public_session_id, user_id, client_id,
+      sql"""INSERT INTO refresh_tokens (id, family_id, rotated_at, idempotency_key, retired_by_carry_over, session_id, public_session_id, user_id, client_id,
                                         audience, scope, issued_at, expires_at, requested_claims, ui_locales, nonce, acr, amr, auth_time,
                                         cnf, authorization_details)""",
     ): token =>
-      sql"""(${token.id}, ${token.familyId}, ${token.rotatedAt}, ${token.idempotencyKey}, ${token.sessionId}, ${token.publicSessionId},
+      sql"""(${token.id}, ${token.familyId}, ${token.rotatedAt}, ${token.idempotencyKey}, ${token.retiredByCarryOver}, ${token.sessionId}, ${token.publicSessionId},
              $userId, ${token.clientId}, ${textArray(token.audience)}, ${textArray(token.scope)}, ${token.issuedAt}, ${token.expiresAt},
              ${token.requestedClaims}, ${textArray(token.uiLocales)}, ${token.nonce}, ${token.acr}, ${token.amr}, ${token.authTime},
              ${token.cnf}, ${jsonbArray(token.authorizationDetails)})"""
@@ -353,17 +354,22 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             // A user who is gone, or rows that are not what was exported, are both "changed": what travelled is not what is here.
             val changed = !exact.map(travelling => UserMoveDocument.digest(travelling.document)).contains(digest)
             // Only a token that travels answers `moved`: to any other the new cell is no better than this one.
-            val tokens = shaped.map(_.document.refreshTokens).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).map: token =>
-              // A row of this cell's own completion is the latest word about the token, whatever an import stored: it replaces it.
-              sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
-                    VALUES (${token.id}, $toCell, ${token.clientId}, ${token.expiresAt}, $now)
-                    ON CONFLICT (id) DO UPDATE
-                    SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at,
-                        moved_at = excluded.moved_at""".update.run()
+            // Written in multi-row statements, a chunk at a time: a user with thousands of refresh tokens is a handful of round trips, not one each.
+            val tokens = shaped.map(_.document.refreshTokens).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).distinctBy(_.id)
+              .grouped(PostgresUserMoveRepository.TombstonesPerStatement).toList.map: group =>
+                // A row of this cell's own completion is the latest word about the token, whatever an import stored: it replaces it.
+                val rows = group.map(token => sql"(${token.id}, $toCell, ${token.clientId}, ${token.expiresAt}, $now)")
+                sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
+                      VALUES ${joined(rows, Comma)}
+                      ON CONFLICT (id) DO UPDATE
+                      SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at,
+                          moved_at = excluded.moved_at""".update.run()
             // The same for a browser session that travels: its cookie is answered `moved`, and the edge sends the request to `toCell`.
-            val sessions = shaped.map(_.document.sessions).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).map: session =>
+            val travellingSessions = shaped.map(_.document.sessions).getOrElse(Nil).filter(_.expiresAt.isAfter(now)).distinctBy(_.id)
+            val sessions = travellingSessions.grouped(PostgresUserMoveRepository.TombstonesPerStatement).toList.map: group =>
+              val rows = group.map(session => sql"(${session.id}, ${session.publicId}, $toCell, ${session.expiresAt}, $now)")
               sql"""INSERT INTO departed_sessions (id, public_id, to_cell, expires_at, moved_at)
-                    VALUES (${session.id}, ${session.publicId}, $toCell, ${session.expiresAt}, $now)
+                    VALUES ${joined(rows, Comma)}
                     ON CONFLICT (id) DO UPDATE
                     SET public_id = excluded.public_id, to_cell = excluded.to_cell, expires_at = excluded.expires_at,
                         moved_at = excluded.moved_at""".update.run()
@@ -380,7 +386,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
             Completed.Moved(
               toCell = toCell,
               tokens = tokens.sum,
-              sessions = sessions.size,
+              sessions = travellingSessions.size,
               changed = changed,
               leftOut = shaped.fold(Map.empty)(_.leftOut),
             )
@@ -388,6 +394,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 object PostgresUserMoveRepository:
   /** The most ids a statement of the arrival names: one parameter each, far under the limit of a statement's parameters. */
   private val IdsPerQuery = 5000
+
+  /** The most tombstones a statement of the completion writes: five parameters each. */
+  private val TombstonesPerStatement = 1000
 
   /** The details of the event a completion owes, as stored in `user_departures.moved_out_audit`. */
   private[move] case class MovedOutAudit(changed: Boolean, leftOut: Map[String, Int]) derives JsonCodec
@@ -405,8 +414,14 @@ object PostgresUserMoveRepository:
     * share a key. The arrival itself holds one lock of this kind and takes no other of the `UserWriteFence` or family namespaces after it
     * (those are two-argument keys, a key space of their own), so it cannot be part of a cycle with this. */
   def lockArrivals(userIds: Seq[UUID])(using DbCon): Unit =
-    val keys = userIds.distinct.map(id => sql"SELECT hashtext(${id.toString})".query[Int].run().head).distinct.sorted
-    keys.foreach(key => sql"SELECT 1 FROM pg_advisory_xact_lock(${key.toLong})".query[Int].run())
+    if userIds.nonEmpty then
+      // One statement for all of them: the keys are made and sorted by the database, and the locks are taken in that order (the sort and the
+      // DISTINCT keep the subquery from being flattened into the call). One parameter, however many users.
+      val ids: String = userIds.map(_.toString).distinct.toList.toJson
+      sql"""SELECT count(pg_advisory_xact_lock(keys.key)) FROM (
+              SELECT DISTINCT hashtext(t.id) AS key FROM jsonb_array_elements_text($ids::jsonb) AS t(id) ORDER BY key
+            ) keys""".query[Long].run()
+      ()
 
   def live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
     ZLayer.fromFunction(PostgresUserMoveRepository(_))

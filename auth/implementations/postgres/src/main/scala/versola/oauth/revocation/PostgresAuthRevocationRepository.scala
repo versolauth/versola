@@ -5,8 +5,8 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.client.model.TenantId
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.Held
-import versola.user.move.{DepartureRefusal, Step, UserWriteFence}
-import versola.util.postgres.{Fragments, TableName}
+import versola.user.move.{DepartureRefusal, UserWriteFence}
+import versola.util.postgres.{Fragments, Step, TableName}
 import versola.util.revocation.{
   PostgresRevocationRepository,
   Revocation,

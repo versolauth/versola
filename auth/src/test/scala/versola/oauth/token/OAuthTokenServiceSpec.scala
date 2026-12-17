@@ -365,8 +365,9 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val clientAuthentication =
       ClientAuthentication.Impl(clientService, stub[ClientAssertionService], TestEnvConfig.coreConfig, ClientAuthFailures.noop)
     val tokenRepo = stub[SessionRepository]
-    // no retired token has an owner unless a case says so
+    // no retired token has an owner, and none was retired by carry-over, unless a case says so
     tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.none)
+    tokenRepo.findCarriedRetirementTip.returnsWith(ZIO.none)
     val accessTokenRevocationService = stub[AccessTokenRevocationService]
     val securityService = stub[SecurityService]
     val propertyGenerator = stub[AuthPropertyGenerator]
@@ -398,6 +399,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val clientAuthentication = ClientAuthentication.Impl(clientService, stub[ClientAssertionService], config, ClientAuthFailures.noop)
     val tokenRepo = stub[SessionRepository]
     tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.none)
+    tokenRepo.findCarriedRetirementTip.returnsWith(ZIO.none)
     val userRepo = stub[UserRepository]
     val accessTokenRevocation = stub[AccessTokenRevocationService]
 
@@ -449,6 +451,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- clientService.verifySecret.succeedsWith(Some(testClient))
         _ <- tokenRepo.findToken.succeedsWith(Some(liveToken(now)))
         _ <- tokenRepo.createRefreshToken.succeedsWith(())
+        _ <- tokenRepo.createRefreshTokenInPlaceOfCarried.succeedsWith(())
         _ <- userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
       yield ()
 
@@ -573,18 +576,19 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           now <- Clock.instant
           _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
           _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
-          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.succeedsWith(())
           _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
           (service, securityService) <- env.build
           result <- env.refreshBound(service, carried, jkt1)
           presentedMac <- securityService.mac(Secret(carried.getBytes(StandardCharsets.UTF_8)), TestEnvConfig.coreConfig.security.refreshTokensSecret)
-          created = env.tokenRepo.createRefreshToken.calls.head
+          created = env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.head
         yield assertTrue(
           result.refreshToken.map(RefreshToken.present).exists(token => token.startsWith(routedPrefix) && token != carried),
-          // nothing is renewed in place: the old record is retired by the rotation, the new one joins its family
+          // nothing is renewed in place: the old record is retired by the rotation (marked as retired by carry-over), the new one joins its family
           env.tokenRepo.renewBoundToken.calls.isEmpty,
-          env.tokenRepo.createRefreshToken.calls.length == 1,
-          created._2.exists(_.sameElements(presentedMac)),
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+          env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.length == 1,
+          created._2.sameElements(presentedMac),
           created._3.cnf.contains(Cnf.dpop(jkt1)),
           result.cnf.flatMap(_.jkt).contains(jkt1),
         )
@@ -596,14 +600,14 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           now <- Clock.instant
           _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
           _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
-          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.succeedsWith(())
           _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
           (service, _) <- env.build
           result <- env.refreshBound(service, bare, jkt1)
         yield assertTrue(
           result.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
           env.tokenRepo.renewBoundToken.calls.isEmpty,
-          env.tokenRepo.createRefreshToken.calls.length == 1,
+          env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.length == 1,
         )
       },
       test("a bound token of this cell is not replaced: it is renewed in place, and the client keeps the string it holds") {
@@ -646,6 +650,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           first <- env.refresh(service, carried)
           // the old record is retired: the second presentation finds none, and reads as a replay of a token rotated away
           _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId = userId1, familyId = familyId1)))
           _ <- env.accessTokenRevocation.announceFamily.succeedsWith(())
           second <- env.refresh(service, carried).either
@@ -653,7 +658,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           first.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
           second == Left(TokenEndpointError.InvalidGrant.RefreshTokenReplayed),
-          env.tokenRepo.revokeFamily.calls.head._1.sameElements(presentedMac),
+          env.tokenRepo.revokeFamily.calls.head._2.sameElements(presentedMac),
         )
       },
       test("a retry of a replacement under its idempotency key continues from the tip, and replaces again") {
@@ -682,6 +687,165 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.tokenRepo.createRefreshToken.calls.head._2.exists(_.sameElements(tip)),
           env.tokenRepo.renewBoundToken.calls.isEmpty,
           env.tokenRepo.revokeFamily.calls.isEmpty,
+        )
+      },
+      // A bound token is never rotated otherwise, so its repeat after a carry-over is no leak: it is answered from the live tip, after the
+      // key is proven against the tip's binding. The client keeps the token it presented (the one the tip replaced it with was never seen).
+      test("a bound token that carry-over retired, presented again without an idempotency key, is answered from the tip and revokes nothing") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.succeedsWith(())
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          first <- env.refreshBound(service, carried, jkt1)
+          // the response was lost: the carried row is retired, and the family's live tip is the token of this cell the first answer carried
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.findCarriedRetirementTip.succeedsWith(Some((tip, boundRecord(now, Some(Cnf.dpop(jkt1))))))
+          _ <- env.tokenRepo.renewBoundToken.succeedsWith(true)
+          second <- env.refreshBound(service, carried, jkt1)
+        yield assertTrue(
+          first.refreshToken.map(RefreshToken.present).exists(_.startsWith(routedPrefix)),
+          second.refreshToken.map(RefreshToken.present).contains(carried),
+          second.cnf.flatMap(_.jkt).contains(jkt1),
+          env.tokenRepo.renewBoundToken.calls.length == 1,
+          env.tokenRepo.renewBoundToken.calls.head._1.sameElements(tip),
+          // nothing is rotated a second time, and the family is neither read as a replay nor revoked
+          env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.length == 1,
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+          env.tokenRepo.findRetiredTokenOwner.calls.isEmpty,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+          env.accessTokenRevocation.announceFamily.calls.isEmpty,
+        )
+      },
+      test("a repeat of such a token that carries an idempotency key is answered from the tip too, and does not rotate it") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.findCarriedRetirementTip.succeedsWith(Some((tip, boundRecord(now, Some(Cnf.dpop(jkt1))))))
+          _ <- env.tokenRepo.renewBoundToken.succeedsWith(true)
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          token <- ZIO.fromEither(RefreshToken.fromPresented(carried)).mapError(RuntimeException(_))
+          result <- service.refreshAccessToken(
+            RefreshTokenRequest(token, None, None, None),
+            ClientIdWithSecret(clientId1, Some(clientSecret1)),
+            Some(jkt1),
+            None,
+            Some("retry-key"),
+          )
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).contains(carried),
+          env.tokenRepo.findIdempotentRetry.calls.isEmpty,
+          env.tokenRepo.createRefreshToken.calls.isEmpty,
+          env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.isEmpty,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+        )
+      },
+      test("two presentations of a bound carried token at once: the loser is answered from the tip the winner left, and the family stays alive") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          // both read the carried row live; the write of this one finds it retired by the other
+          _ <- env.tokenRepo.findToken.succeedsWith(Some(boundRecord(now, Some(Cnf.dpop(jkt1)))))
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.failsWith(RefreshAlreadyExchanged())
+          _ <- env.tokenRepo.findCarriedRetirementTip.succeedsWith(Some((tip, boundRecord(now, Some(Cnf.dpop(jkt1))))))
+          _ <- env.tokenRepo.renewBoundToken.succeedsWith(true)
+          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          (service, _) <- env.build
+          result <- env.refreshBound(service, carried, jkt1)
+        yield assertTrue(
+          result.refreshToken.map(RefreshToken.present).contains(carried),
+          env.tokenRepo.renewBoundToken.calls.head._1.sameElements(tip),
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+          env.tokenRepo.findRetiredTokenOwner.calls.isEmpty,
+        )
+      },
+      test("the repeat is refused, and revokes nothing, when it proves another key than the tip's, or none") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ <- env.tokenRepo.findCarriedRetirementTip.succeedsWith(Some((tip, boundRecord(now, Some(Cnf.dpop(jkt1))))))
+          (service, _) <- env.build
+          otherKey <- env.refreshBound(service, carried, jkt2).either
+          noProof <- env.refresh(service, carried).either
+        yield assertTrue(
+          otherKey == Left(TokenEndpointError.InvalidGrant.RefreshTokenKeyMismatch),
+          noProof == Left(TokenEndpointError.InvalidGrant.RefreshTokenKeyMismatch),
+          // as a wrong proof on a live bound token is refused: a copy of the string must not be a way to sign the user out
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+          env.tokenRepo.revokeFamily.calls.isEmpty,
+          env.tokenRepo.findRetiredTokenOwner.calls.isEmpty,
+        )
+      },
+      test("a bearer token that came from another cell, presented again, still revokes its family, whatever the repository says of a tip") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val carried = RefreshToken.present(RefreshToken.issue(Some(otherCell), Array.fill(32)(9.toByte)))
+        val tip = MAC(Array.fill(32)(21.toByte))
+        for
+          now <- Clock.instant
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          // a tip without a binding is never taken for the tip of a bound grant
+          _ <- env.tokenRepo.findCarriedRetirementTip.succeedsWith(Some((tip, boundRecord(now, None))))
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId = userId1, familyId = familyId1)))
+          _ <- env.accessTokenRevocation.announceFamily.succeedsWith(())
+          (service, _) <- env.build
+          result <- env.refresh(service, carried).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.InvalidGrant.RefreshTokenReplayed),
+          env.tokenRepo.revokeFamily.calls.length == 1,
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+        )
+      },
+      test("a bound token retired otherwise than by carry-over (no tip is found for it), presented again, is a replay and revokes its family") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val own = RefreshToken.present(RefreshToken.issue(Some(TestEnvConfig.cellId), Array.fill(32)(9.toByte)))
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId = userId1, familyId = familyId1)))
+          _ <- env.accessTokenRevocation.announceFamily.succeedsWith(())
+          (service, _) <- env.build
+          result <- env.refreshBound(service, own, jkt1).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.InvalidGrant.RefreshTokenReplayed),
+          env.tokenRepo.revokeFamily.calls.length == 1,
+          env.tokenRepo.renewBoundToken.calls.isEmpty,
+        )
+      },
+      test("a replay reads the owner of the retired token once, and hands it to the revocation") {
+        val env = RoutedEnv(TestEnvConfig.cellCoreConfig)
+        val own = RefreshToken.present(RefreshToken.issue(Some(TestEnvConfig.cellId), Array.fill(32)(9.toByte)))
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
+          _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
+          _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId = userId1, familyId = familyId1)))
+          _ <- env.accessTokenRevocation.announceFamily.succeedsWith(())
+          (service, _) <- env.build
+          _ <- env.refresh(service, own).either
+        yield assertTrue(
+          env.tokenRepo.findRetiredTokenOwner.calls.length == 1,
+          env.tokenRepo.revokeFamily.calls.length == 1,
+          env.tokenRepo.revokeFamily.calls.head._1 == userId1,
         )
       },
     ),
@@ -761,15 +925,15 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.happyRefresh(now)
           (service, _) <- env.build
           presented = Base64.urlEncode(Array.fill(32)(9.toByte))
-          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Leaving)
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.failsWith(DepartureRefusal.Leaving)
           leaving <- env.refresh(service, presented).either
-          _ <- env.tokenRepo.createRefreshToken.failsWith(DepartureRefusal.Moved("kz-2"))
+          _ <- env.tokenRepo.createRefreshTokenInPlaceOfCarried.failsWith(DepartureRefusal.Moved("kz-2"))
           moved <- env.refresh(service, presented).either
         yield assertTrue(
           leaving == Left(TokenEndpointError.Leaving),
           moved == Left(TokenEndpointError.Moved("kz-2")),
           // The rotation is one fenced write: a refusal leaves the presented token unused, so the retry is not read as a reuse, and no family is revoked.
-          env.tokenRepo.createRefreshToken.calls.length == 2,
+          env.tokenRepo.createRefreshTokenInPlaceOfCarried.calls.length == 2,
           env.tokenRepo.revokeFamily.calls.isEmpty,
           env.accessTokenRevocation.announceFamily.calls.isEmpty,
         )
@@ -1578,6 +1742,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
           _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
           _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -1590,6 +1755,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // Recorded in the repository call that expires the family, with the reuse as its cause.
           env.tokenRepo.revokeFamily.calls ==
             List((
+              userId1,
               refreshTokenMac1,
               clientId1,
               RevocationTerms(
@@ -1663,6 +1829,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
           _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
           _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -1686,6 +1853,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.tokenRepo.findToken.succeedsWith(None)
           // The chain moved on under a different key, so this is reuse of a retired token.
           _ <- env.tokenRepo.findIdempotentRetry.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -1732,6 +1900,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken2)
           _ <- env.propertyGenerator.nextRefreshToken.succeedsWith(refreshToken2)
           _ <- env.tokenRepo.createRefreshToken.failsWith(RefreshAlreadyExchanged())
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -1870,6 +2039,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken1)
           _ <- env.propertyGenerator.nextRefreshToken.succeedsWith(newRefreshToken)
           _ <- env.tokenRepo.createRefreshToken.failsWith(RefreshAlreadyExchanged())
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -1884,6 +2054,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // Recorded in the repository call that expires the family, with the reuse as its cause.
           env.tokenRepo.revokeFamily.calls ==
             List((
+              userId1,
               refreshTokenMac1,
               clientId1,
               RevocationTerms(
@@ -2116,6 +2287,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // duplicates would need to keep one request recursing.
           _ <- env.tokenRepo.createRefreshToken.returnsZIOWith(ZIO.fail(RefreshAlreadyExchanged()))
           _ <- env.tokenRepo.findIdempotentRetry.succeedsWith(Some((refreshTokenMac2, tipRecord)))
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
 
@@ -3579,6 +3751,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.clientService.verifySecret.succeedsWith(Some(testClient))
           _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
           _ <- env.tokenRepo.findToken.succeedsWith(None)
+          _ = env.tokenRepo.findRetiredTokenOwner.returnsWith(ZIO.succeed(Some(userId1)))
           _ <- env.tokenRepo.revokeFamily.succeedsWith(Some(RevokedFamily(userId1, familyId1)))
           _ <- env.accessTokenRevocationService.announceFamily.succeedsWith(())
           result <- env.service.refreshAccessToken(

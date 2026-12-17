@@ -3,6 +3,7 @@ package versola.user.move
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.revocation.{PostgresAuthRevocationRepository, RevocationCause}
+import versola.util.postgres.Step
 import versola.util.revocation.{Revocation, RevocationKey}
 import zio.*
 import zio.test.*

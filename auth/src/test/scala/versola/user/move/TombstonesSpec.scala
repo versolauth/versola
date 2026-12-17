@@ -33,6 +33,7 @@ object TombstonesSpec extends UnitSpecBase:
       override def handoffKeysOf(cell: String) = ZIO.none
       override def ownHandoffKey = ZIO.none
       override def all = ZIO.succeed(Nil)
+      override def find(cell: String) = ZIO.none
       override def refresh = ZIO.unit
       override def refreshAfterMiss = ZIO.unit
 
