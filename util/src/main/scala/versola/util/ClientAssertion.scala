@@ -221,16 +221,17 @@ object ClientAssertion:
       claims <- ZIO.attempt(jwt.getJWTClaimsSet).orElseFail(Error.NotJWT)
       iss <- requireClaim(claims.getIssuer, "iss")
       sub <- requireClaim(claims.getSubject, "sub")
-      jti <- requireClaim(claims.getJWTID, "jti")
-      expiresAt <- requireClaim(claims.getExpirationTime, "exp").map(_.toInstant)
-      notBefore <- optionalInstant(claims.getNotBeforeTime, "nbf")
-      issuedAt <- optionalInstant(claims.getIssueTime, "iat")
       aud <- readAudience(jwt)
 
       // RFC 7523 §3: for client authentication both name the client, which is what makes the
       // assertion an authentication of that client rather than a token about it.
       _ <- ZIO.fail(Error.IssuerMismatch).unless(iss == clientId && sub == clientId)
       _ <- ZIO.fail(Error.AudienceMismatch).unless(audience.accepts(aud))
+
+      jti <- requireClaim(claims.getJWTID, "jti")
+      expiresAt <- requireClaim(claims.getExpirationTime, "exp").map(_.toInstant)
+      notBefore <- optionalInstant(claims.getNotBeforeTime, "nbf")
+      issuedAt <- optionalInstant(claims.getIssueTime, "iat")
 
       _ <- ZIO.fail(Error.Expired).unless(expiresAt.isAfter(now))
       _ <- ZIO.fail(Error.LifetimeTooLong).when(expiresAt.isAfter(now.plus(maxLifetime)))
@@ -261,20 +262,24 @@ object ClientAssertion:
     )
 
   /** The `aud` claim with its JSON shape kept: `Left` for a string, `Right` for an array.
-    * Read from the raw payload because Nimbus' claim set turns a string into a one-element
-    * list, and FAPI's issuer-only rule needs to tell the two apart. */
+    * Read from the payload map Nimbus parsed, the same parse every other claim comes from, so a
+    * duplicated key cannot resolve differently here than elsewhere. The claim set is not used
+    * because it turns a string into a one-element list, and FAPI's issuer-only rule needs to
+    * tell the two apart. A JSON null counts as absent. */
   private def readAudience(jwt: SignedJWT): IO[Error, Either[String, Set[String]]] =
-    ZIO.attempt(jwt.getPayload.toString).orElseFail(Error.MalformedClaim("aud"))
-      .flatMap(payload => ZIO.fromEither(payload.fromJson[Json.Obj]).orElseFail(Error.MalformedClaim("aud")))
-      .flatMap(_.get("aud") match
+    ZIO.attempt(Option(jwt.getPayload.toJSONObject)).orElseFail(Error.MalformedClaim("aud"))
+      .someOrFail(Error.MalformedClaim("aud"))
+      .map(payload => Option(payload.get("aud")))
+      .flatMap:
         case None => ZIO.fail(Error.MissingClaim("aud"))
-        case Some(Json.Str(single)) => ZIO.succeed(Left(single))
-        case Some(Json.Arr(elements)) =>
-          val names = elements.collect { case Json.Str(name) => name }
-          if elements.isEmpty then ZIO.fail(Error.MissingClaim("aud"))
-          else if names.size != elements.size then ZIO.fail(Error.MalformedClaim("aud"))
+        case Some(single: String) => ZIO.succeed(Left(single))
+        case Some(elements: java.util.List[?]) =>
+          val items = elements.asScala.toList
+          val names = items.collect { case name: String => name }
+          if items.isEmpty then ZIO.fail(Error.MissingClaim("aud"))
+          else if names.size != items.size then ZIO.fail(Error.MalformedClaim("aud"))
           else ZIO.succeed(Right(names.toSet))
-        case Some(_) => ZIO.fail(Error.MalformedClaim("aud")))
+        case Some(_) => ZIO.fail(Error.MalformedClaim("aud"))
 
   private def requireClaim[A](value: => A, name: String): IO[Error, A] =
     ZIO.attempt(Option(value)).orElseFail(Error.MalformedClaim(name)).someOrFail(Error.MissingClaim(name))

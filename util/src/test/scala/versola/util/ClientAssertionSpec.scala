@@ -3,6 +3,7 @@ package versola.util
 import com.nimbusds.jose.crypto.{ECDSASigner, MACSigner, RSASSASigner}
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, JWKSet, KeyUse, RSAKey}
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, JWSSigner, Payload}
+import com.nimbusds.jwt.SignedJWT
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
@@ -84,6 +85,15 @@ object ClientAssertionSpec extends ZIOSpecDefault:
     kid.foreach(header.keyID)
     val jws = JWSObject(header.build(), Payload(claims.toString))
     jws.sign(signer)
+    jws.serialize()
+
+  /** A payload written by hand so that `aud` appears twice, which a JSON object model cannot express. */
+  private val duplicatedAud =
+    s"""{"iss":"$Client","sub":"$Client","aud":"$Issuer","aud":"$TokenUrl","jti":"jti-1","exp":${now.plusSeconds(60).getEpochSecond}}"""
+
+  private def rawSigned(rawPayload: String): String =
+    val jws = JWSObject(JWSHeader.Builder(JWSAlgorithm.ES256).keyID("ec-1").build(), Payload(rawPayload))
+    jws.sign(ECDSASigner(ecSecret))
     jws.serialize()
 
   private def signed(changes: (String, Option[Json])*): String = sign(payload(changes*))
@@ -210,6 +220,17 @@ object ClientAssertionSpec extends ZIOSpecDefault:
       )
       ZIO.foreach(shapes)(shape => outcome(signed(set("aud", shape)), lenientAudience)).map: results =>
         assertTrue(results == shapes.map(_ => Left(ClientAssertion.Error.NotJWT)))
+    },
+    test("an aud that is JSON null counts as missing") {
+      outcome(signed(set("aud", Json.Null)), lenientAudience)
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("aud"))))
+    },
+    // Nimbus refuses a duplicated key outright, and `aud` is read from that same parse, so the
+    // token can never be judged by one `aud` while another parser would have seen a second.
+    test("a payload with two aud keys is judged by Nimbus' parse, which refuses it") {
+      val token = rawSigned(duplicatedAud)
+      val nimbusRefuses = scala.util.Try(SignedJWT.parse(token).getJWTClaimsSet).isFailure
+      outcome(token, lenientAudience).map(r => assertTrue(nimbusRefuses, r == Left(ClientAssertion.Error.NotJWT)))
     },
     test("an empty array names nobody and counts as missing") {
       outcome(signed(set("aud", Json.Arr())), lenientAudience)
@@ -371,13 +392,27 @@ object ClientAssertionSpec extends ZIOSpecDefault:
       val forged = sign(payload(set("iss", Json.Str("someone-else"))), signer = ECDSASigner(strangerSecret))
       outcome(forged).map(r => assertTrue(r == Left(ClientAssertion.Error.InvalidSignature)))
     },
-    test("a missing claim is reported ahead of a mismatched issuer") {
+    test("an issuer mismatch is reported ahead of a missing jti") {
       outcome(signed(set("iss", Json.Str("someone-else")), drop("jti")))
-        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("jti"))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.IssuerMismatch)))
     },
     test("issuer mismatch is reported ahead of audience mismatch") {
       outcome(signed(set("iss", Json.Str("someone-else")), set("aud", Json.Str("https://x.example"))))
         .map(r => assertTrue(r == Left(ClientAssertion.Error.IssuerMismatch)))
+    },
+    test("a missing audience is reported ahead of a missing jti") {
+      outcome(signed(drop("aud"), drop("jti")))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("aud"))))
+    },
+    test("audience mismatch is reported ahead of a missing jti or exp") {
+      val foreign = set("aud", Json.Str("https://x.example"))
+      for
+        noJti <- outcome(signed(foreign, drop("jti")))
+        noExp <- outcome(signed(foreign, drop("exp")))
+      yield assertTrue(
+        noJti == Left(ClientAssertion.Error.AudienceMismatch),
+        noExp == Left(ClientAssertion.Error.AudienceMismatch),
+      )
     },
     test("audience mismatch is reported ahead of expiry") {
       outcome(signed(set("aud", Json.Str("https://x.example")), set("exp", at(-5))))
