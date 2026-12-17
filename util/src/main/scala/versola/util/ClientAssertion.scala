@@ -5,7 +5,7 @@ import com.nimbusds.jose.crypto.{ECDSAVerifier, RSASSAVerifier}
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, KeyUse, RSAKey}
 import com.nimbusds.jwt.SignedJWT
 import zio.json.ast.Json
-import zio.json.{JsonCodec, JsonDecoder, JsonEncoder}
+import zio.json.{DecoderOps, JsonCodec, JsonDecoder, JsonEncoder}
 import zio.prelude.Equal
 import zio.schema.Schema
 import zio.{Duration, IO, Task, ZIO, durationInt}
@@ -108,9 +108,8 @@ object ClientAssertion:
     * Kept beside [[verify]] so the two cannot drift: every claim required there is set here,
     * and `jti`/`iat`/`exp` come from [[JWT.serialize]], which mints a fresh `jti` per call.
     *
-    * @param audience what the receiving server accepts as `aud`. Sent as a single string, the
-    *   only shape FAPI 2.0 §5.3.2.1-8 accepts; pass the issuer identifier, which is the one
-    *   value every security profile accepts.
+    * @param audience sent as one JSON string, never an array: FAPI 2.0 accepts only the issuer
+    *   identifier as a string (see [[JwtAudience.IssuerOnly]]). Callers pass the issuer.
     */
   def issue(
       clientId: String,
@@ -141,12 +140,11 @@ object ClientAssertion:
     */
   val Ttl: Duration = 1.minute
 
-  /** FAPI 2.0 Security Profile §5.3.2.1-13: `iat`/`nbf` up to 10 seconds in the future must be
-    * accepted, to absorb clock skew, and anything more than 60 seconds ahead refused. This sits
-    * at the permitted maximum, like [[Dpop]]'s `iatLeeway` -- a client whose clock runs a few
-    * seconds fast is an interop failure, not an attack, and a minute of it buys an attacker
-    * nothing `exp` does not already bound. Shared by [[RequestObject]], which the same rule
-    * covers. */
+  /** How far into the future `nbf` and `iat` may sit before the assertion is refused, to
+    * absorb clock skew between client and server. FAPI 2.0 Security Profile §5.3.2.1-13 has
+    * a server accept up to 10 seconds and refuse beyond 60; the larger bound is used, and the
+    * boundary itself is accepted. [[RequestObject]] applies the same tolerance.
+    */
   val FutureLeeway: Duration = 60.seconds
 
   /** The `sub` the assertion names, read without verifying anything.
@@ -195,9 +193,8 @@ object ClientAssertion:
     *   ([[Algorithm.MetadataField]])
     * @param clientId the client being authenticated, which RFC 7523 §3 requires both `iss` and
     *   `sub` to name
-    * @param audience which `aud` values name this server: under FAPI 2.0 (§5.3.2.1-8) the
-    *   issuer identifier alone, as a string; otherwise the issuer or the endpoint URL the
-    *   request reached, which OpenID Connect Core §9 and the OAuth security BCP differ on
+    * @param audience which `aud` values name this server: the issuer alone under a FAPI 2.0
+    *   profile, or the issuer and endpoint URLs otherwise (see [[JwtAudience]])
     * @param now current time
     * @param maxLifetime furthest into the future `exp` may sit. Bounds how long a `jti` has to
     *   be remembered for, so an assertion minted to expire in a year cannot pin a replay
@@ -223,11 +220,11 @@ object ClientAssertion:
       claims <- ZIO.attempt(jwt.getJWTClaimsSet).orElseFail(Error.NotJWT)
       iss <- requireClaim(claims.getIssuer, "iss")
       sub <- requireClaim(claims.getSubject, "sub")
-      aud <- readAudience(jwt)
       jti <- requireClaim(claims.getJWTID, "jti")
       expiresAt <- requireClaim(claims.getExpirationTime, "exp").map(_.toInstant)
       notBefore <- optionalClaim(claims.getNotBeforeTime, "nbf").map(_.map(_.toInstant))
       issuedAt <- optionalClaim(claims.getIssueTime, "iat").map(_.map(_.toInstant))
+      aud <- readAudience(jwt)
 
       // RFC 7523 §3: for client authentication both name the client, which is what makes the
       // assertion an authentication of that client rather than a token about it.
@@ -236,30 +233,13 @@ object ClientAssertion:
 
       _ <- ZIO.fail(Error.Expired).unless(expiresAt.isAfter(now))
       _ <- ZIO.fail(Error.LifetimeTooLong).when(expiresAt.isAfter(now.plus(maxLifetime)))
-      // §5.3.2.1-13: a clock a little ahead of ours is tolerated, one far ahead is not.
-      _ <- ZIO.fail(Error.NotYetValid).when(notBefore.exists(_.isAfter(now.plus(FutureLeeway))))
-      _ <- ZIO.fail(Error.IssuedInFuture).when(issuedAt.exists(_.isAfter(now.plus(FutureLeeway))))
+
+      latestAllowed = now.plus(FutureLeeway)
+      _ <- ZIO.fail(Error.NotYetValid).when(notBefore.exists(_.isAfter(latestAllowed)))
+      _ <- ZIO.fail(Error.IssuedInFuture).when(issuedAt.exists(_.isAfter(latestAllowed)))
     yield Assertion(jti = jti, expiresAt = expiresAt)
 
-  /** `aud` in the shape it was sent: FAPI 2.0 tells a single string apart from an array, so
-    * this reads the raw payload -- Nimbus' parsed claims set normalises a string `aud` into a
-    * one-element list, erasing exactly that difference. An empty array is as absent as a
-    * missing claim. */
-  private def readAudience(jwt: SignedJWT): IO[Error, Either[String, Set[String]]] =
-    ZIO.attempt(Option(jwt.getPayload.toJSONObject).flatMap(json => Option(json.get("aud"))))
-      .orElseFail(Error.MalformedClaim("aud"))
-      .someOrFail(Error.MissingClaim("aud"))
-      .flatMap:
-        case single: String => ZIO.succeed(Left(single))
-        case many: java.util.List[?] if many.asScala.forall(_.isInstanceOf[String]) =>
-          val values: Set[String] = many.asScala.iterator.collect { case value: String => value: String }.toSet
-          if values.isEmpty then ZIO.fail(Error.MissingClaim("aud")) else ZIO.succeed(Right(values))
-        case _ => ZIO.fail(Error.MalformedClaim("aud"))
-
-  /** [[verify]] against a plain set of accepted audiences (string or array), i.e.
-    * [[JwtAudience.AnyOf]]. Kept source-compatible for callers outside auth -- edge's tests
-    * check what edge mints with it; auth itself always passes a [[JwtAudience]] derived from
-    * the tenant's security profile. */
+  /** Source-compatible form for callers that hold a plain set of acceptable audiences. */
   def verify(
       token: String,
       keys: JWT.PublicKeys,
@@ -270,6 +250,22 @@ object ClientAssertion:
       maxLifetime: Duration,
   ): IO[Error, Assertion] =
     verify(token, keys, allowedAlgorithms, clientId, JwtAudience.AnyOf(acceptedAudiences), now, maxLifetime)
+
+  /** The `aud` claim with its JSON shape kept: `Left` for a string, `Right` for an array.
+    * Read from the raw payload because Nimbus' claim set turns a string into a one-element
+    * list, and FAPI's issuer-only rule needs to tell the two apart. */
+  private def readAudience(jwt: SignedJWT): IO[Error, Either[String, Set[String]]] =
+    ZIO.attempt(jwt.getPayload.toString).orElseFail(Error.MalformedClaim("aud"))
+      .flatMap(payload => ZIO.fromEither(payload.fromJson[Json.Obj]).orElseFail(Error.MalformedClaim("aud")))
+      .flatMap(_.get("aud") match
+        case None => ZIO.fail(Error.MissingClaim("aud"))
+        case Some(Json.Str(single)) => ZIO.succeed(Left(single))
+        case Some(Json.Arr(elements)) =>
+          val names = elements.collect { case Json.Str(name) => name }
+          if elements.isEmpty then ZIO.fail(Error.MissingClaim("aud"))
+          else if names.size != elements.size then ZIO.fail(Error.MalformedClaim("aud"))
+          else ZIO.succeed(Right(names.toSet))
+        case Some(_) => ZIO.fail(Error.MalformedClaim("aud")))
 
   private def requireClaim[A](value: => A, name: String): IO[Error, A] =
     ZIO.attempt(Option(value)).orElseFail(Error.MalformedClaim(name)).someOrFail(Error.MissingClaim(name))

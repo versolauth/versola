@@ -1054,6 +1054,30 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         yield assertTrue(first.isRight, replay == Left(Error.InvalidRequestObject("jti replayed")))
           .label("a by-value object has no one-time request_uri, so its jti is what makes it single-use")
       },
+      test("a standard-profile tenant whose issuer ends in a slash still accepts the endpoint audience, without a double slash") {
+        val env = Env()
+        val config = TestEnvConfig.coreConfig
+        val slashed = config.copy(jwt = config.jwt.copy(issuer = config.jwt.issuer.stripSuffix("/") + "/"))
+        val service = RequestObjectService.Impl(
+          config = slashed,
+          configurationService = env.configuration,
+          replayGuard = versola.oauth.clientauth.InMemoryClientAssertionRepository.make,
+        )
+        val base = config.jwt.issuer.stripSuffix("/")
+        def resolve(aud: String) =
+          service.resolve(Map(
+            "client_id" -> Chunk(clientId.toString),
+            "request" -> Chunk(requestObject(requestObjectClaims("aud" -> Json.Str(aud))*)()),
+          )).either
+        for
+          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
+          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
+          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
+          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
+          endpoint <- resolve(base + "/authorize")
+          plainIssuer <- resolve(base)
+        yield assertTrue(endpoint.isRight, plainIssuer.isRight)
+      },
       test("under fapi2, refuses a request object with no jti to guard against replay") {
         val env = Env()
         val request = Request.get(URL.root.addQueryParams(Map(
