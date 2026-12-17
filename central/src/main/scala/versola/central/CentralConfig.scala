@@ -213,13 +213,10 @@ object CentralConfig:
         * API is exactly the failure mode it exists to avoid.
         */
       utilityClient: Option[CentralConfig.BootstrapConfig.UtilityClientSeed] = None,
-      /** #353: how the edge fronting `central-admin` authenticates as it -- RFC 8705 §2.1
-        * `tls_client_auth`, with this certificate, the one credential FAPI 2.0 admits for an
-        * edge-fronted web client. Absent leaves `central-admin` on a `client_secret`, which the
-        * default tenant's FAPI 2.0 profile does not admit: bootstrap then seeds it anyway, with
-        * a warning, since an admin console nobody can sign in to is worse than a
-        * non-conformant one. Only a deployment with something terminating TLS in front of auth
-        * for edge (see develop.md) can configure this. */
+      /** How the edge fronting `central-admin` authenticates as it: RFC 8705 §2.1 `tls_client_auth` (#353). Absent, the client
+        * stays on `client_secret`, which the default tenant's FAPI 2.0 profile does not admit; bootstrap still seeds it, with a
+        * warning, because a locked-out admin console is worse than a non-conformant one. Only a deployment with a TLS
+        * terminator in front of auth for edge can set it. */
       centralAdminMtls: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed] = None,
   )
 
@@ -242,7 +239,6 @@ object CentralConfig:
 
     /** How an edge authenticates as `central-admin`, and where the default tenant's TLS
       * terminator forwards its certificate to auth.
-      *
       * `certificate` is the certificate (with its PKCS#8 private key, one PEM) the edge
       * presents. The client is registered to be recognised by the certificate's own subject DN.
       * It has to be issued by a CA the terminator advertises -- a JDK TLS client offers no
@@ -254,8 +250,10 @@ object CentralConfig:
       * presented to auth's own mutual-TLS listener when nothing terminates TLS in front of it.
       * Boot is refused when no CA is configured to issue from.
       *
-      * `certificateHeader`/`certificateEncoding` are written to the default tenant's challenge
-      * settings only where it names no header yet: an operator's own choice is kept. */
+      * `certificateHeader` names the HTTP header the terminator forwards the certificate in, and
+      * `certificateEncoding` how it is encoded (a `MtlsCertificateEncoding` case name: `urlEncodedPem`
+      * or `base64Der`). Both are written to the default tenant's challenge settings only when that
+      * tenant has no header yet, so an operator's own choice is never overridden. */
     case class CentralAdminMtlsSeed(
         certificate: Option[String] = None,
         certificateHeader: String,

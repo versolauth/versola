@@ -421,7 +421,6 @@ case class OAuthClientResponse(
     template: Option[ClientTemplate],
     /** When the registration was accepted, as an ISO-8601 instant. */
     createdAt: Instant,
-    /** OIDC Registration §2 `application_type`. */
     applicationType: ApplicationType,
     /** What kind of client this is -- the one `/configuration/clients/{web,native,service}` took
       * it at, which an update must be sent to. Fixed for the client's life; read off the template
@@ -536,9 +535,6 @@ case class CreateClientRequest(
       * caller that names none -- a template is what the console picked, not something to
       * infer on its behalf from the settings it sent. */
     template: Option[ClientTemplate],
-    /** OIDC Registration §2 `application_type`; absent registers a `web` client. `native`
-      * with `tls_client_auth` is the app fronted by edge (#421), which registration holds to
-      * the rules in `InvalidRegistrationConfiguration.validateEdgeFrontedNative`. */
     applicationType: Option[ApplicationType],
     /** Issue the certificate the edge fronting this client presents (#440), instead of
       * [[edgeClientCertificate]] supplying one: central generates the key pair, a CA signs the request
@@ -825,9 +821,6 @@ case class SyncOAuthClientRecord(
     /** The PEM certificate and key an edge fronting this client presents, encrypted in transit
       * on the same terms as `edgeSigningKey`. */
     edgeClientCertificate: Option[String],
-    /** OIDC Registration §2 `application_type`. Auth reads it to leave an edge-fronted native
-      * client's tokens unbound from edge's certificate; edge reads it to decide which clients
-      * its native endpoints serve. */
     applicationType: ApplicationType,
     /** #463: present for an edge, and only for a client enrolled to have its edge generate the
       * key. What the certificate the edge asks for must say; the edge builds its request for
