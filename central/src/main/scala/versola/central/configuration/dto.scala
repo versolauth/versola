@@ -421,6 +421,8 @@ case class OAuthClientResponse(
     template: Option[ClientTemplate],
     /** When the registration was accepted, as an ISO-8601 instant. */
     createdAt: Instant,
+    /** What kind of program the client is: `web` (server-side or browser) or `native` (a binary on the user's device),
+      * independent of how it authenticates. */
     applicationType: ApplicationType,
     /** What kind of client this is -- the one `/configuration/clients/{web,native,service}` took
       * it at, which an update must be sent to. Fixed for the client's life; read off the template
@@ -535,6 +537,8 @@ case class CreateClientRequest(
       * caller that names none -- a template is what the console picked, not something to
       * infer on its behalf from the settings it sent. */
     template: Option[ClientTemplate],
+    /** `web` (server-side or browser) or `native` (a binary on the user's device), independent of how the client
+      * authenticates. Absent, it is `web`. */
     applicationType: Option[ApplicationType],
     /** Issue the certificate the edge fronting this client presents (#440), instead of
       * [[edgeClientCertificate]] supplying one: central generates the key pair, a CA signs the request
@@ -612,6 +616,7 @@ case class UpdateClientRequest(
     requirePushedAuthorizationRequests: Option[Boolean],
     edgeSigningKey: Option[Patch[PrivateJsonWebKey]],
     edgeClientCertificate: Option[Patch[PrivateClientCertificate]],
+    /** Absent leaves the type as stored; `web` or `native` replaces it. Unlike `authMethod`, it can be changed after registration. */
     applicationType: Option[ApplicationType],
     /** Replaces the client's theme overrides; an empty value clears them, absent leaves them. */
     themeOverrides: Option[ThemeOverrides],
@@ -821,6 +826,8 @@ case class SyncOAuthClientRecord(
     /** The PEM certificate and key an edge fronting this client presents, encrypted in transit
       * on the same terms as `edgeSigningKey`. */
     edgeClientCertificate: Option[String],
+    /** What kind of program the client is: `web` (server-side or browser) or `native` (a binary on the user's device),
+      * independent of how it authenticates. */
     applicationType: ApplicationType,
     /** #463: present for an edge, and only for a client enrolled to have its edge generate the
       * key. What the certificate the edge asks for must say; the edge builds its request for

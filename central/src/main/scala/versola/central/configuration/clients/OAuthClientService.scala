@@ -515,8 +515,6 @@ object OAuthClientService:
         current <- cache.get.map(_.find(_.id == request.clientId)).flatMap:
           case some @ Some(_) => ZIO.succeed(some)
           case None => clientRepository.find(request.clientId).flatMap(ZIO.foreach(_)(decryptSecrets(_, securityService, clientSecretsKey)))
-        // Only what the patch adds is held to the registration policy: a URI stored before the rule stays removable.
-        _ <- validateRedirectUris(current.map(_.tenantId), request.redirectUris.add)
         // Before anything reads the patch against the stored method, so that an attempt to move
         // it is refused as that, rather than as whichever credential check it would also fail.
         _ <- ZIO.foreachDiscard(current.flatMap: client =>
@@ -539,6 +537,8 @@ object OAuthClientService:
               case Some(Patch.Deleted) => false
               case None => client.consentFlow.isDefined,
           ))(ZIO.fail(_))
+        // Only what the patch adds is held to the registration policy: a URI stored before the rule stays removable.
+        _ <- validateRedirectUris(current.map(_.tenantId), request.redirectUris.add)
         edgeSigningKey <- ZIO.foreach(current)(effectiveEdgeSigningKey(request, _)).map(_.flatten)
         edgeCertificate = current.flatMap(effectiveEdgeClientCertificate(request, _))
         _ <- ZIO.foreachDiscard(current): client =>
