@@ -65,6 +65,7 @@ object UserPurgeSpec:
     "auth_conversations" -> 2L,
     "passkeys" -> 1L,
     "user_passwords" -> 1L,
+    "one_time_links" -> 2L,
     "challenge_throttle" -> 3L,
   )
 
