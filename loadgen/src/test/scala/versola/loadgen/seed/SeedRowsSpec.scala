@@ -77,6 +77,50 @@ object SeedRowsSpec extends ZIOSpecDefault:
         fields(row(Some("thumb-1"))) == SutSchema.refreshTokens.columns.size,
       )
     },
+    test("JSON columns are escaped, so a quote or backslash in a value cannot break the document") {
+      val material = RefreshTokenMaterial(
+        rawToken = Array.fill(32)(6.toByte),
+        tokenMac = Array.fill(32)(7.toByte),
+        sessionMac = Array.fill(32)(8.toByte),
+        familyId = Array.fill(16)(9.toByte),
+        publicSessionId = Array.fill(16)(10.toByte),
+        dpopJkt = Some("a\"b\\c"),
+      )
+      val row = SeedRows.refreshTokens(
+        seeded(1L),
+        material,
+        clientId = "mobile-otp",
+        audience = Nil,
+        scope = Nil,
+        amr = List("x\"y"),
+        now = now,
+        expiresAt = now.plusSeconds(60),
+      )
+      // JSON escapes the quote as \" and the backslash as \\; CSV then doubles every quote.
+      assertTrue(
+        row.contains("\"[\"\"x\\\"\"y\"\"]\""),
+        row.contains("a\\\"\"b\\\\c"),
+      )
+    },
+    test("a phone prefix that could break out of a SQL literal is refused, as is a writer built on one") {
+      val bad = population.copy(phonePrefix = "+49151' OR '1'='1")
+      val validation = PopulationPlan.validate(bad, 8, 1_000L)
+      assertTrue(
+        validation.left.exists(_.contains("+49151' OR '1'='1")),
+        PopulationPlan.validate(population, 8, 1_000L).isRight,
+        scala.util.Try(SutWriter(null, null, "+49151'")).isFailure,
+      )
+    },
+    test("the phone range is bounded by the fixed width, not just the prefix") {
+      val seen = scala.collection.mutable.ListBuffer.empty[String]
+      val sink = new CopySink:
+        def copyIn(statement: String, rows: zio.Chunk[String]): zio.Task[Long] = zio.ZIO.succeed(rows.size.toLong)
+        def execute(statement: String): zio.Task[Unit] = zio.ZIO.succeed(seen += statement).unit
+        def atomically[A](effect: zio.Task[A]): zio.Task[A] = effect
+      SutWriter(sink, sink, "+49151")
+        .deleteRange(sink, SutSchema.SchemaOwner.Auth, 1L, 11L)
+        .map(_ => assertTrue(seen.nonEmpty, seen.forall(_.contains("length(phone) = 14"))))
+    },
     test("every rendered row has exactly as many fields as SutSchema declares columns") {
       val user = seeded(1L)
       val password = HashedPassword(1L, versola.util.Salt(Array.fill(16)(1.toByte)), versola.util.MAC(Array.fill(32)(2.toByte)))

@@ -122,6 +122,17 @@ object HistogramWireSpec extends ZIOSpecDefault:
         .copy(version = HistogramWire.version + 1)
       assertTrue(HistogramWire.decodeReport(report).isLeft)
     },
+    test("mergeReports folds reports into one map, and refuses at the first unreadable one") {
+      val good = HistogramWire.report("c3", "driver-0", Instant.EPOCH, Chunk(driverOne))
+      val other = HistogramWire.report("c3", "driver-1", Instant.EPOCH, Chunk(driverTwo))
+      val stale = good.copy(version = HistogramWire.version + 1)
+      val merged = HistogramWire.mergeReports(List(good, other))
+      val refused = HistogramWire.mergeReports(List(good, stale, other))
+      assertTrue(
+        merged.map(_(proxyStep).getTotalCount) == Right(200L),
+        refused.left.exists(_.contains("unsupported histogram report version")),
+      )
+    },
     test("rejects a payload whose count disagrees with its envelope") {
       val tampered = HistogramWire.encode(driverOne).copy(count = 99L)
       assertTrue(HistogramWire.decode(tampered).isLeft)

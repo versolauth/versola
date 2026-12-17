@@ -148,30 +148,55 @@ object HistogramWire:
     if report.version != version then
       Left(s"unsupported histogram report version ${report.version} (this build reads $version)")
     else
-      report.histograms.foldLeft[Either[String, Chunk[HistogramSample]]](Right(Chunk.empty)):
-        case (Left(error), _) => Left(error)
-        case (Right(accumulated), one) => decode(one).map(accumulated :+ _)
+      traverse(report.histograms)(decode).map(Chunk.fromIterable)
+
+  /** Applies `f` to every item in order and collects the results, stopping at the first `Left`.
+    * Builds the result once, so it is linear where appending to an immutable list per item is
+    * quadratic in the size of a driver's report. */
+  private[loadgen] def traverse[A, B](items: Iterable[A])(f: A => Either[String, B]): Either[String, List[B]] =
+    val results = List.newBuilder[B]
+    val iterator = items.iterator
+    var failure: Option[String] = None
+    while failure.isEmpty && iterator.hasNext do
+      f(iterator.next()) match
+        case Right(value) => results += value
+        case Left(error) => failure = Some(error)
+    failure.toLeft(results.result())
 
   /** Lossless merge across drivers and across snapshot intervals.
     *
     * Every histogram is built with the same bounds and precision, so `add` is plain addition of
     * bucket counts: the merged histogram is bit-for-bit what a single histogram fed the union of
-    * the samples would hold, and its quantiles are the campaign's quantiles. Merging into a fresh
-    * histogram rather than into the first input keeps the inputs usable afterwards -- the
-    * coordinator holds them for the per-driver debugging view.
+    * the samples would hold, and its quantiles are the campaign's quantiles. New ids get a fresh
+    * histogram rather than adopting the first input's, so the samples stay usable afterwards --
+    * the coordinator holds them for the per-driver debugging view.
     *
-    * `into` is the running merge so a caller decoding one snapshot interval's samples at a time
-    * (§12's report spans hours of them) can fold each batch in and let it go, rather than holding
-    * every decoded histogram of the whole campaign live at once just to call this once at the
-    * end -- a decoded `Histogram` is not the few-hundred-byte wire encoding it came from, and a
-    * campaign's worth of them (drivers × measurements × snapshot intervals) is where the memory
-    * actually goes, not the query that reads the intervals back.
+    * Memory: a caller that folds report by report (see [[mergeReports]]) keeps one merged
+    * histogram per measurement plus the one report being decoded, not every driver's every
+    * interval. That bound holds only while the caller drops each report's samples after merging
+    * them in.
+    *
+    * `into` is the running merge of earlier calls and is owned by this function: its histograms
+    * are added to in place and returned in the result, so the caller must not read the old map
+    * once it has passed it on.
     */
-  def merge(samples: Iterable[HistogramSample], into: Map[MeasurementId, Histogram] = Map.empty): Map[MeasurementId, Histogram] =
+  def merge(
+      samples: Iterable[HistogramSample],
+      into: Map[MeasurementId, Histogram] = Map.empty,
+  ): Map[MeasurementId, Histogram] =
     samples.foldLeft(into): (merged, sample) =>
       val target = merged.getOrElse(sample.id, LatencyRecorder.emptyHistogram)
       target.add(sample.histogram)
       merged.updated(sample.id, target)
+
+  /** Decodes and merges the reports one at a time, so only the running merge and one report's
+    * decoded histograms are alive at once rather than every driver's every interval. The first
+    * report that fails to decode ends the merge with its error.
+    */
+  def mergeReports(reports: Iterable[DriverHistogramReport]): Either[String, Map[MeasurementId, Histogram]] =
+    reports.foldLeft[Either[String, Map[MeasurementId, Histogram]]](Right(Map.empty)):
+      case (Left(error), _) => Left(error)
+      case (Right(merged), report) => decodeReport(report).map(merge(_, merged))
 
   def summarise(id: MeasurementId, histogram: Histogram): LatencySummary =
     LatencySummary(
