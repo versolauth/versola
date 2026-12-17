@@ -258,14 +258,18 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
     val upserts = service.upsertSettings.times
     ZIO.succeed(assertTrue(upserts == 0))
 
+  /** The harness answers fapi2 for every tenant; a case that needs another answer says so. */
+  private def stubProfile(service: Stub[ChallengeSettingsService], profile: Option[SecurityProfile]): UIO[Unit] =
+    profile.fold(ZIO.unit)(service.getSecurityProfile.succeedsWith(_))
+
   /** A PUT the controller refuses with `status` and a body containing `fragment`, writing nothing. */
   private def putRefused(
       description: String,
       request: Request,
       status: Status,
-      fragment: String,
+      fragment: Option[String],
       existing: Option[ChallengeSettingsRecord] = None,
-      profile: SecurityProfile = SecurityProfile.fapi2,
+      profile: Option[SecurityProfile] = None,
       roleSetup: Stub[RoleRepository] => UIO[Unit] = _ => ZIO.unit,
       adminHolds: Set[Permission] = held,
   ) =
@@ -274,11 +278,11 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = request,
       expectedStatus = status,
       settingsSetup = service =>
-        service.getSettings.succeedsWith(existing) *> service.getSecurityProfile.succeedsWith(profile) *>
-          service.upsertSettings.succeedsWith(()),
+        service.getSettings.succeedsWith(existing) *> stubProfile(service, profile) *> service.upsertSettings.succeedsWith(()),
       roleSetup = roleSetup,
       adminHolds = adminHolds,
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains(fragment))),
+      verify = (response, _) =>
+        response.body.asString.map(body => assertTrue(fragment.forall(body.contains))),
       settingsVerify = noUpserts,
     )
 
@@ -287,15 +291,14 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description: String,
       request: Request,
       existing: Option[ChallengeSettingsRecord] = None,
-      profile: SecurityProfile = SecurityProfile.fapi2,
+      profile: Option[SecurityProfile] = None,
   )(check: List[ChallengeSettingsRecord] => TestResult) =
     controllerTestCase(
       description = description,
       request = request,
       expectedStatus = Status.NoContent,
       settingsSetup = service =>
-        service.getSettings.succeedsWith(existing) *> service.getSecurityProfile.succeedsWith(profile) *>
-          service.upsertSettings.succeedsWith(()),
+        service.getSettings.succeedsWith(existing) *> stubProfile(service, profile) *> service.upsertSettings.succeedsWith(()),
       settingsVerify = (_, service) => ZIO.succeed(check(service.upsertSettings.calls)),
     )
 
@@ -418,7 +421,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       "PUT challenge-settings refuses a phone region whose regex does not compile",
       upsertWithProfile(None, List(PhoneRegion("KZ", "+7", 10, "[7", true))),
       Status.BadRequest,
-      "phoneRegions regex of KZ",
+      Some("phoneRegions regex of KZ"),
     ),
     putAccepted(
       "PUT challenge-settings stores a logo pair as sent",
@@ -437,13 +440,13 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       "PUT challenge-settings refuses a logo sent without its pair",
       upsertWithProfile(None, logoLight = Some(Patch.Modified("https://cdn.example/light.svg"))),
       Status.BadRequest,
-      "set or cleared together",
+      Some("set or cleared together"),
     ),
     putRefused(
       "PUT challenge-settings refuses clearing one logo of a stored pair",
       upsertWithProfile(None, logoLight = Some(Patch.Deleted)),
       Status.BadRequest,
-      "set or cleared together",
+      Some("set or cleared together"),
       existing = Some(settings(logoLight = Some(storedLogoLight), logoDark = Some(storedLogoDark))),
     ),
     putAccepted(
@@ -466,7 +469,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         logoDark = Some(Patch.Modified("https://cdn.example/dark.svg")),
       ),
       Status.BadRequest,
-      "absolute HTTP(S) URLs",
+      Some("absolute HTTP(S) URLs"),
     ),
     putAccepted(
       "PUT challenge-settings stores the audit switches it names",
@@ -498,19 +501,19 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       "PUT challenge-settings refuses an email domain that is not a domain",
       upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.allowlist, List("not a domain"), false)),
       Status.BadRequest,
-      "emailRegistration domain 'not a domain'",
+      Some("emailRegistration domain 'not a domain'"),
     ),
     putRefused(
       "PUT challenge-settings refuses an empty set of default roles",
       upsertWithProfile(None, defaultRoles = Set.empty),
       Status.BadRequest,
-      "",
+      None,
     ),
     putRefused(
       "PUT challenge-settings tells a caller that may escalate that the default role is missing from the tenant",
       upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false)),
       Status.BadRequest,
-      "does not exist in tenant",
+      Some("does not exist in tenant"),
       roleSetup = roles => roles.findRole.succeedsWith(None),
       adminHolds = held + RoleGrantGuard.EscalatePermission,
     ),
@@ -522,7 +525,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false),
       ),
       Status.Forbidden,
-      "role 'ghost' is not defined",
+      Some("role 'ghost' is not defined"),
       roleSetup = roles => roles.findRole.succeedsWith(None),
     ),
     controllerTestCase(
@@ -539,43 +542,50 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       "PUT challenge-settings refuses to move a fapi2 tenant to standard",
       upsertWithProfile(Some(SecurityProfile.standard)),
       Status.BadRequest,
-      "cannot be changed after the tenant is created",
+      Some("cannot be changed after the tenant is created"),
       existing = Some(settings(securityProfile = SecurityProfile.fapi2)),
     ),
     putRefused(
       "PUT challenge-settings refuses to move a standard tenant to fapi2",
       upsertWithProfile(Some(SecurityProfile.fapi2)),
       Status.BadRequest,
-      "cannot be changed after the tenant is created",
+      Some("cannot be changed after the tenant is created"),
       existing = Some(settings(securityProfile = SecurityProfile.standard)),
-      profile = SecurityProfile.standard,
+      profile = Some(SecurityProfile.standard),
     ),
     // The settings GET returns carry the profile, so a client that sends them back unchanged is accepted.
     putAccepted(
       "PUT challenge-settings accepts the profile the tenant already has",
       upsertWithProfile(Some(SecurityProfile.standard)),
       existing = Some(settings(securityProfile = SecurityProfile.standard)),
-      profile = SecurityProfile.standard,
+      profile = Some(SecurityProfile.standard),
     )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.standard))),
     putAccepted(
       "PUT challenge-settings writes the repository's profile, not the cached row's, when the request names none",
       upsertWithProfile(None),
       existing = Some(settings(securityProfile = SecurityProfile.standard)),
-      profile = SecurityProfile.fapi2,
+      profile = Some(SecurityProfile.fapi2),
     )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.fapi2))),
     putAccepted(
       "PUT challenge-settings creating a tenant's settings with the default profile named records it",
       upsertWithProfile(Some(SecurityProfile.fapi2)),
     )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.fapi2))),
+    // The spec leaves the initial profile choice open: this pins today's behaviour, where the repository's default (fapi2) wins.
     putRefused(
-      "PUT challenge-settings creating a tenant's settings refuses a profile other than the default one",
+      "PUT challenge-settings for a tenant without settings refuses a profile other than the one the repository answers",
       upsertWithProfile(Some(SecurityProfile.standard)),
       Status.BadRequest,
-      "cannot be changed after the tenant is created",
+      Some("cannot be changed after the tenant is created"),
     ),
     controllerTestCase(
       description = "PUT challenge-settings reads its body as JSON whatever content type it declares",
-      request = upsertWithProfile(None).addHeader(Header.ContentType(MediaType.text.plain)),
+      request = upsertWithProfile(None).updateHeaders(_.removeHeader(Header.ContentType)).addHeader(Header.ContentType(MediaType.text.plain)),
+      expectedStatus = Status.NoContent,
+      settingsSetup = service => service.getSettings.succeedsWith(None) *> service.upsertSettings.succeedsWith(()),
+    ),
+    controllerTestCase(
+      description = "PUT challenge-settings reads its body as JSON when it declares no content type at all",
+      request = upsertWithProfile(None).updateHeaders(_.removeHeader(Header.ContentType)),
       expectedStatus = Status.NoContent,
       settingsSetup = service => service.getSettings.succeedsWith(None) *> service.upsertSettings.succeedsWith(()),
     ),

@@ -4,14 +4,9 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.{Curve, ECKey}
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.challenges.{
-  AuditSettings,
   ChallengeSettingsRecord,
   ChallengeSettingsService,
-  EmailRegistration,
-  MtlsCertificateEncoding,
-  PasskeySettings,
   SecurityProfile,
-  SubmissionLimits,
 }
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.edges.{EdgeCertificate, EdgeGroupId}
@@ -65,11 +60,13 @@ import zio.json.ast.Json
 import zio.prelude.EqualOps
 import zio.test.*
 
+import java.nio.charset.StandardCharsets
 import java.security.KeyPairGenerator
 import java.security.interfaces.{ECPrivateKey, ECPublicKey}
 import java.security.spec.ECGenParameterSpec
 import java.time.Instant
 import javax.crypto.spec.SecretKeySpec
+import scala.util.Try
 
 object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private val tenantId = TenantId("tenant-a")
@@ -127,14 +124,14 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     .build()
 
   private val storedEdgeSigningKey =
-    Secret(edgeKey.toJSONString.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    Secret(edgeKey.toJSONString.getBytes(StandardCharsets.UTF_8))
 
   /** The certificate an edge is provisioned with for a client recognised by RFC 8705 §2.2,
     * and the client as it is stored: the registered PEM, encrypted at rest. */
   private val edgeCertificate = TestCertificates.generate()
 
   private val storedEdgeClientCertificate =
-    Secret(edgeCertificate.bundle.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    Secret(edgeCertificate.bundle.getBytes(StandardCharsets.UTF_8))
 
   private val edgeKeySet = JsonWebKeySet(
     Json.Obj("keys" -> Json.Arr(edgeKey.toPublicJWK.toJSONString.fromJson[Json.Obj].toOption.get)),
@@ -385,8 +382,6 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     themeOverrides = None,
   )
 
-  /** A tenant whose reverse proxy terminates mTLS and forwards the certificate, which RFC
-    * 8705 §6.5 makes a precondition of registering `mtlsAuth` at all. */
   /** A conforming registration of a client of `acme`. */
   private val partnerRequest = createRequest.copy(
     id = ClientId("acme-shop"),
@@ -435,32 +430,9 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       approval = approval,
     )
 
-  private val mtlsTerminatingSettings = ChallengeSettingsRecord(
-    tenantId = tenantId,
-    phoneRegions = List.empty,
-    emailRegistration = EmailRegistration.Closed,
-    defaultRoles = Set(ChallengeSettingsRecord.DefaultRoleId),
-    submissionLimits = SubmissionLimits.empty,
-    otpLength = 6,
-    otpResendAfter = 60,
-    passkeySettings = PasskeySettings("localhost", "Test", List("http://localhost"), "preferred"),
-    authConversationTtlSeconds = 900,
-    sessionTtlSeconds = 86400,
-    sessionIdleTtlSeconds = None,
-    userAgentTtlSeconds = 15552000,
-    ipHeader = "X-Real-IP",
-    acrVocabulary = None,
-    postLogoutRedirectUris = List.empty,
-    requireDpopNonce = false,
-    mtlsCertificateHeader = Some("ssl-client-cert"),
-    mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
-    signingKeyId = None,
-    clientAssertionMaxLifetimeSeconds = 300,
-    securityProfile = SecurityProfile.standard,
-    logoLight = None,
-    logoDark = None,
-    auditSettings = AuditSettings.default,
-  )
+  /** The header a tenant whose reverse proxy terminates mTLS forwards the certificate in, which RFC 8705 §6.5 makes a
+    * precondition of registering `mtlsAuth` at all. */
+  private val mtlsHeader = "ssl-client-cert"
 
   /** An edge-fronted native client: public to the user, authenticated by the certificate its edge holds, DPoP-bound, its
     * requests pushed, redirecting through an https App Link. Recognised by the certificate's own subject. */
@@ -495,16 +467,16 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     val partners = stub[PartnerRegistry]
     val config = TestCentralConfig.config
     val service = OAuthClientService.Impl(
-      cache,
-      repository,
-      tenantRepository,
-      challengeSettingsService,
-      secureRandom,
-      securityService,
-      certificateAuthority,
-      partners,
-      config,
-      envName,
+      cache = cache,
+      clientRepository = repository,
+      tenantRepository = tenantRepository,
+      challengeSettingsService = challengeSettingsService,
+      secureRandom = secureRandom,
+      securityService = securityService,
+      certificateAuthority = certificateAuthority,
+      partners = partners,
+      config = config,
+      envName = envName,
     )
     // No partners unless a test registers one: a first-party client never reads the registry, and the sync to auth reads it
     // for the suspended ones.
@@ -515,7 +487,7 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     /** The tenant terminates mTLS, so an `mtlsAuth` registration is not refused for the lack
       * of somewhere for a certificate to arrive from. */
     def terminatesMtls: UIO[Unit] =
-      challengeSettingsService.getMtlsCertificateHeader.succeedsWith(mtlsTerminatingSettings.mtlsCertificateHeader)
+      challengeSettingsService.getMtlsCertificateHeader.succeedsWith(Some(mtlsHeader))
 
     /** The tenant's proxy does not forward a certificate -- the case §6.5 registration has to
       * refuse. */
@@ -564,7 +536,7 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     test("refreshNow replaces the cache with the repository's clients, secrets decrypted") {
       val edgeId = EdgeId("edge-1")
       val seeded = cachedClient.copy(id = ClientId("central-admin"), secret = Some(Secret.fromString("encrypted")))
-      val plaintext = "plaintext".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      val plaintext = "plaintext".getBytes(StandardCharsets.UTF_8)
       val env = new Env(Vector.empty) // loaded before the seed
 
       for
@@ -1404,20 +1376,22 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     // The profile source is the stored one: a tenant created a moment ago is held to the profile it was created with.
-    test("registerClient asks for the tenant's stored profile, once, only when a URI fails the strict rule") {
-      val env = new Env()
+    test("registerClient reads the profile for the redirect rule only when a URI fails the strict rule") {
+      val strict = new Env()
+      val lenient = new Env()
       val privateUse = createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback")))
 
       for
-        _ <- acceptingCreate(env)
-        _ <- env.service.registerClient(createRequest)
-        askedForStrictUri = env.challengeSettingsService.getSecurityProfile.calls
-        _ <- env.service.registerClient(privateUse)
-        askedAfterwards = env.challengeSettingsService.getSecurityProfile.calls
+        _ <- acceptingCreate(strict)
+        _ <- acceptingCreate(lenient)
+        _ <- strict.service.registerClient(createRequest)
+        _ <- lenient.service.registerClient(privateUse)
+        readsWithoutStrictFailure = strict.challengeSettingsService.getSecurityProfile.calls
+        readsWithStrictFailure = lenient.challengeSettingsService.getSecurityProfile.calls
       yield assertTrue(
-        // the profile check of the registration itself reads it once each time; the redirect rule adds a read only for the second
-        askedForStrictUri == List(tenantId),
-        askedAfterwards == List(tenantId, tenantId, tenantId),
+        // the two requests differ only in the URI: what the second one adds is the redirect rule's own read, for this tenant
+        readsWithStrictFailure.size == readsWithoutStrictFailure.size + 1,
+        readsWithStrictFailure.forall(_ == tenantId),
       )
     },
     test("registerClient on a standard tenant stores a reverse-domain private-use scheme as written") {
@@ -1483,16 +1457,21 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         updateCalls == 0,
       )
     },
-    test("updateClient lets a fapi2 tenant remove a private-use redirect stored before the rule") {
+    test("updateClient lets a fapi2 tenant remove a private-use redirect stored before the rule, with the profile enforced") {
       val legacy = RedirectUri("com.example.app://callback")
-      val env = new Env(Vector(cachedClient.copy(redirectUris = Set(redirectUri1, legacy))))
+      val env = new Env(Vector(cachedClient.copy(
+        authMethod = AuthMethod.tls_client_auth,
+        secret = None,
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web-app.example.com")),
+        requirePushedAuthorizationRequests = true,
+        redirectUris = Set(redirectUri1, legacy),
+      )))
 
       for
-        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        _ <- env.onFapi2
         _ <- env.repository.updateClient.succeedsWith(())
         _ <- env.service.updateClient(
           noopUpdate.copy(redirectUris = PatchClientRedirectUris(add = Set.empty, remove = Set(legacy))),
-          enforceSecurityProfile = false,
         )
         patch = env.repository.updateClient.calls.head._2
       yield assertTrue(patch.redirectUris == PatchClientRedirectUris(add = Set.empty, remove = Set(legacy)))
@@ -1873,6 +1852,36 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         !created.bindsAccessTokens,
       )
     },
+    test("registerClient accepts an edge-fronted native client under a fapi2 tenant, without the tenant forwarding certificates") {
+      val env = new Env()
+
+      for
+        // not `onFapi2`: no header is stubbed, so a lookup would fail the registration
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
+        _ <- env.repository.createClient.succeedsWith(())
+        result <- env.service.registerClient(edgeFrontedNativeRequest(edgeCertificate)).either
+        createCalls = env.repository.createClient.times
+        lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
+      yield assertTrue(result.isRight, createCalls == 1, lookups == 0)
+        .label("its tokens are sender-constrained by DPoP, not by the certificate edge shares")
+    },
+    test("registerClient refuses an edge-fronted native client without DPoP, under any profile, naming the field") {
+      val env = new Env()
+
+      for
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        result <- env.service.registerClient(
+          edgeFrontedNativeRequest(edgeCertificate).copy(dpopBoundAccessTokens = false),
+        ).either
+        createCalls = env.repository.createClient.times
+      yield assertTrue(
+        result.left.toOption.exists:
+          case error: InvalidRegistrationConfiguration => error.reason.contains("dpopBoundAccessTokens")
+          case _ => false,
+        createCalls == 0,
+      )
+    },
     test("registerClient reads the same request without an applicationType as a web client, whose tokens are bound") {
       val env = new Env()
       val request = edgeFrontedNativeRequest(edgeCertificate).copy(applicationType = None)
@@ -1915,8 +1924,9 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.repository.createClient.succeedsWith(())
         result <- env.service.registerClient(request)
         created = env.repository.createClient.calls.head
-        encrypted = env.securityService.encryptAes256.calls.map((plain, _) => String(plain, java.nio.charset.StandardCharsets.UTF_8))
-        material = encrypted.flatMap(PrivateClientCertificate(_).material.toOption).headOption
+        encrypted = env.securityService.encryptAes256.calls.map((plain, _) => String(plain, StandardCharsets.UTF_8))
+        // the encrypted values are the certificate bundle and nothing else here, but pick it by shape rather than by position
+        material = encrypted.find(_.contains("BEGIN CERTIFICATE")).flatMap(PrivateClientCertificate(_).material.toOption)
       yield assertTrue(
         created.mtlsAuth == Some(MutualTlsAuth.TlsClientAuth(
           MutualTlsSubjectType.subject_dn,
@@ -1927,9 +1937,10 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         result.secret.isEmpty,
         result.privateKey.isEmpty,
       ) && assertTrue(
+        material.isDefined,
         material.exists(_.subjectDn == s"CN=$clientId,OU=$tenantId,O=Versola"),
         material.exists(_.leaf.getIssuerX500Principal == clientCa.certificate.getSubjectX500Principal),
-        material.exists(m => scala.util.Try(m.leaf.verify(clientCa.certificate.getPublicKey)).isSuccess),
+        material.exists(m => Try(m.leaf.verify(clientCa.certificate.getPublicKey)).isSuccess),
       ).label("the certificate stored for edge is the one issued, signed by the CA")
     },
     test("registerClient issues the certificate of an edge-fronted web client too") {
@@ -1991,16 +2002,14 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     },
     test("registerClient refuses to issue a certificate beside a supplied one, before issuing") {
       val certificate = TestCertificates.generate(subject = "CN=supplied")
-      var issued = 0
-      val counting = new ClientCertificateAuthority:
-        override def issue(tenantId: TenantId, clientId: ClientId) =
-          ZIO.succeed { issued += 1 } *> testCertificateAuthority.issue(tenantId, clientId)
-      val env = new Env(certificateAuthority = counting)
+      val authority = stub[ClientCertificateAuthority]
+      val env = new Env(certificateAuthority = authority)
 
       for
         result <- env.service.registerClient(
           edgeFrontedNativeRequest(certificate).copy(mtlsAuth = None, issueEdgeClientCertificate = true),
         ).either
+        issued = authority.issue.times
         createCalls = env.repository.createClient.times
       yield assertTrue(
         result.left.toOption.exists:
@@ -2035,6 +2044,49 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
           case error: InvalidRegistrationConfiguration => error.reason.contains("edgeClientCertificate")
           case _ => false,
         enrolled.isRight,
+      )
+    },
+    test("updateClient of an edge-fronted native client that changes its mtlsAuth does not consult the tenant's mTLS header") {
+      val env = new Env(Vector(cachedClient.copy(
+        applicationType = ApplicationType.native,
+        authMethod = AuthMethod.tls_client_auth,
+        secret = None,
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, edgeCertificate.subjectDn)),
+        edgeClientCertificate = Some(storedEdgeClientCertificate),
+        accessTokenTtl = 3600.seconds,
+        dpopBoundAccessTokens = true,
+        requirePushedAuthorizationRequests = true,
+        redirectUris = Set(redirectUri1),
+      )))
+
+      for
+        _ <- env.repository.updateClient.succeedsWith(())
+        result <- env.service.updateClient(
+          noopUpdate.copy(mtlsAuth = Some(Patch.Modified(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, edgeCertificate.subjectDn)))),
+        ).either
+        lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
+      yield assertTrue(result.isRight, lookups == 0)
+    },
+    test("checkRegistration of an edge-fronted native client, with no partner, answers and writes nothing") {
+      val env = new Env()
+
+      for
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
+        fine <- env.service.checkRegistration(edgeFrontedNativeRequest(edgeCertificate), None).either
+        refused <- env.service.checkRegistration(
+          edgeFrontedNativeRequest(edgeCertificate).copy(requirePushedAuthorizationRequests = false),
+          None,
+        ).either
+        createCalls = env.repository.createClient.times
+        lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
+      yield assertTrue(
+        fine.isRight,
+        refused.left.toOption.exists:
+          case error: InvalidRegistrationConfiguration => error.reason.contains("requirePushedAuthorizationRequests")
+          case _ => false,
+        createCalls == 0,
+        lookups == 0,
       )
     },
     test("updateClient refuses to turn DPoP off on an edge-fronted native client, naming the field") {
@@ -2545,7 +2597,9 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.repository.createClient.succeedsWith(())
           _ <- env.service.registerClient(partnerRequest)
           created = env.repository.createClient.calls.head
+          lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
         yield assertTrue(
+          lookups == 0,
           created.mtlsAuth == Some(groupAuth),
           // no flag of its own: authenticating with a certificate binds the tokens, as for a first-party client, and a refresh through
           // another edge of the group re-binds them (auth, `authenticatesByEdgeGroup`)
@@ -2584,6 +2638,16 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
             case _ => false,
           env.repository.updateClient.calls.isEmpty,
         )
+      },
+      test("updateClient of a partner's client that restates its mtlsAuth does not consult the tenant's mTLS header") {
+        val stored = partnerClient("acme-one", ClientApproval.Approved)
+        val env = new Env(Vector(stored))
+        for
+          _ <- env.partners.findFresh.succeedsWith(Some(acme))
+          _ <- env.repository.updateClient.succeedsWith(())
+          result <- env.service.updateClient(noopUpdate.copy(clientId = stored.id, mtlsAuth = Some(Patch.Modified(groupAuth)))).either
+          lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
+        yield assertTrue(result.isRight, lookups == 0)
       },
       test("the partner's console is not held to its limits when the operator changes it, nor counted among its clients") {
         val console = partnerClient("acme-console", ClientApproval.Approved).copy(consentFlow = None)

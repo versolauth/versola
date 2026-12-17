@@ -138,6 +138,29 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
         yield assertTrue(result.isEmpty)
       },
     ),
+    suite("a failing repository")(
+      test("fails getSettings on a cache miss") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.failsWith(RuntimeException("db down"))
+          result <- env.service.getSettings(tenantId).exit
+        yield assertTrue(result.isFailure)
+      },
+      test("fails getSecurityProfile rather than answering the default") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.failsWith(RuntimeException("db down"))
+          result <- env.service.getSecurityProfile(tenantId).exit
+        yield assertTrue(result.isFailure)
+      },
+      test("fails getMtlsCertificateHeader rather than answering no header") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.failsWith(RuntimeException("db down"))
+          result <- env.service.getMtlsCertificateHeader(tenantId).exit
+        yield assertTrue(result.isFailure)
+      },
+    ),
     suite("getSecurityProfile")(
       test("reads the repository, not the cache") {
         val env = Env(Vector(settings))
