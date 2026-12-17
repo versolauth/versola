@@ -1,10 +1,12 @@
 package versola.loadgen.config
 
+import versola.loadgen.provision.CampaignBlueprint
 import versola.util.{Dpop, SecretConfigChecks}
 import zio.config.magnolia.deriveConfig
+import zio.Config
+import zio.Duration
 import zio.config.typesafe.TypesafeConfigProvider
 import zio.test.*
-import zio.{Config, Duration}
 
 /** Pure config-parsing test for [[LoadgenConfig]], mirroring EdgeConfigSpec's pattern: a
   * kebab-case [[zio.ConfigProvider]] over a raw HOCON string, loaded via
@@ -19,18 +21,15 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
 
   private val loadgenConfigDescriptor = deriveConfig[LoadgenConfig]
 
-  /** Not private: [[versola.loadgen.provision.ProvisionerSpec]] loads role dispatch's input from
-    * the same tree, and a second copy of it would drift the moment a field is added.
+  /** The repository's only complete worked env.conf. It carries `env`, which `VersolaApp` reads
+    * before anything else and which no descriptor checks, so an example without it would parse
+    * here and fail at boot.
     *
-    * It is also the repo's one worked example of a complete env.conf -- loadgen has no
-    * scripts/gen-env.scala the way auth, central and edge do -- so it carries the whole tree a
-    * pod reads, not only the part [[LoadgenConfig]] decodes. `env` below is what that costs: it
-    * belongs to `VersolaApp`, every role aborts without it, and no descriptor in this file would
-    * ever have noticed it missing.
+    * Not private: [[versola.loadgen.provision.ProvisionerSpec]] loads role dispatch's input from
+    * the same tree, and a second copy of it would drift the moment a field is added.
     */
   val hocon: String =
     """env = "loadgen-test"
-      |
       |role = driver
       |shard { index = 0, count = 8 }
       |
@@ -129,8 +128,8 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
       |provision {
       |  tenant-id = loadgen-standard
       |  provisioner-client-id = utils
-      |  provisioner-secret = "cHJvdmlzaW9uZXItc2VjcmV0"
       |  mobile-redirect-uri = "https://app.versola.test/callback"
+      |  provisioner-secret = "cHJvdmlzaW9uZXItc2VjcmV0"
       |  tenant-admin-user-id = "018f0f2a-1c7b-7000-8000-0000000000a1"
       |  resources {
       |    core-uri   = "http://mockapi-core:8100"
@@ -181,25 +180,14 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
 
   def spec = suite("LoadgenConfig")(
     suite("parsing")(
-      // Not a LoadgenConfig field, and deliberately asserted before any of the
-      // decodes below: `env` is read straight off the same ConfigProvider by
-      // VersolaApp.envName and jsonLoggerLayer, before a single role-specific
-      // field is looked at. deriveConfig[LoadgenConfig] neither requires it nor
-      // rejects it, so `hocon` above -- the one worked example of a full file
-      // this repo has -- was for a while a config that parsed cleanly here and
-      // died in a pod with `Missing data at env`. This test is what keeps the
-      // example bootable; it fails the build rather than a deployment.
-      test("carries the top-level `env` key every VersolaApp role requires") {
+      // Parsed here so that an example lacking it fails in CI rather than in a pod with "Missing
+      // data at env".
+      test("carries the top-level env key, with and without the provision block") {
+        def env(source: String) = TypesafeConfigProvider.fromHoconString(source).kebabCase.load(Config.string("env"))
         for
-          driverEnv <- TypesafeConfigProvider
-            .fromHoconString(hocon)
-            .kebabCase
-            .load(Config.string("env"))
-          coordinatorEnv <- TypesafeConfigProvider
-            .fromHoconString(hoconWithoutProvision)
-            .kebabCase
-            .load(Config.string("env"))
-        yield assertTrue(driverEnv.nonEmpty, coordinatorEnv == driverEnv)
+          full <- env(hocon)
+          trimmed <- env(hoconWithoutProvision)
+        yield assertTrue(full.nonEmpty, full == trimmed)
       },
       test("decodes a full campaign config") {
         for config <- TypesafeConfigProvider
@@ -266,6 +254,28 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           config.sutStats.map(_.databases.map(_.name)) == Some(List("auth", "central")),
           config.sutStats.map(_.databases.head.database.url) == Some("jdbc:postgresql://auth-db:5432/auth"),
           config.sutStats.map(_.databases.head.database.user) == Some("stats"),
+        )
+      },
+      // The mobile clients authorize with the redirect URI the provisioner registers them with;
+      // two spellings of it in one file are a campaign whose every login is refused.
+      test("the example's clients block and provision block name the same mobile redirect URI") {
+        for config <- loadConfig(hocon)
+        yield assertTrue(
+          config.clients.map(_.mobileRedirectUri) == Some("https://app.versola.test/callback"),
+          config.clients.map(_.mobileRedirectUri) == config.provision.map(_.mobileRedirectUri),
+        )
+      },
+      // The ids a driver logs in with are the ids provisioning registers.
+      test("every client the example names is one the campaign blueprint provisions") {
+        for config <- loadConfig(hocon)
+        yield assertTrue(
+          config.clients.toList.flatMap(c => List(c.mobileOtp, c.mobileOtpPassword, c.mobilePasskey)).toSet ==
+            Set(
+              CampaignBlueprint.mobileOtpClientId,
+              CampaignBlueprint.mobileOtpPasswordClientId,
+              CampaignBlueprint.mobilePasskeyClientId,
+            ),
+          config.clients.map(_.webPreset) == Some(CampaignBlueprint.webOtpClientId),
         )
       },
       // A driver holds no admin credentials, so requiring the block here would fail its decode
@@ -456,41 +466,24 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           val leaked = (texts(tooLong) ++ texts(illegal)).exists(text => forbidden.exists(text.contains))
           assertTrue(tooLong.isLeft, illegal.isLeft, fromPepper, !leaked)
       },
-      // Absent by default (`hocon` above has no such block, and "decodes a full campaign
-      // config" already proves that decodes clean), so this is the positive path: present, it
-      // decodes to the block warm-session seeding actually needs, and a malformed secret in it
-      // fails exactly the way `passwords-secret` does -- one rule, two secrets, not two rules.
-      test("decodes seed.warm-sessions when present, and rejects a malformed secret in it") {
-        val warmSessionsBlock =
-          """|  warm-sessions {
-             |    refresh-tokens-secret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-             |    sessions-secret       = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
-             |    audience = [
-             |      "http://mockapi-core:8100",
-             |      "http://mockapi-pay:8100",
-             |      "http://mockapi-notify:8100",
-             |    ]
-             |  }
-             |""".stripMargin
-        val withWarmSessions = hocon.replaceFirst(
-          "(?m)^\\}\\n\\nsut-stats \\{",
-          warmSessionsBlock + "}\n\nsut-stats {",
-        )
+      test("reads seed.warm-sessions when it is there, and refuses a secret of the wrong length in it") {
         for
-          decoded <- TypesafeConfigProvider
-            .fromHoconString(withWarmSessions)
-            .kebabCase
-            .load(loadgenConfigDescriptor)
-          malformed <- TypesafeConfigProvider
-            .fromHoconString(withWarmSessions.replaceFirst("refresh-tokens-secret = \"[^\"]+\"", "refresh-tokens-secret = \"AAECAw\""))
-            .kebabCase
-            .load(loadgenConfigDescriptor)
-            .exit
+          warm <- loadConfig(withWarmSessions(warmSessionsBlock()))
+          shortSecret <- loadConfig(withWarmSessions(warmSessionsBlock(refreshSecret = "AAECAw"))).exit
+          shortSessions <- loadConfig(withWarmSessions(warmSessionsBlock(sessionsSecret = "AAECAw"))).exit
+          absent <- loadConfig(hocon)
         yield assertTrue(
-          decoded.seed.flatMap(_.warmSessions).map(_.audience) ==
-            Some(List("http://mockapi-core:8100", "http://mockapi-pay:8100", "http://mockapi-notify:8100")),
-          malformed.isFailure,
+          warm.seed.flatMap(_.warmSessions).map(_.audience) == Some(mockUris),
+          shortSecret.isFailure,
+          shortSessions.isFailure,
+          absent.seed.flatMap(_.warmSessions).isEmpty,
         )
+      },
+      // A warm session whose token is audience-listed on nothing cannot refresh against anything,
+      // and the campaign would only find out at its first refresh.
+      test("refuses warm sessions that name no audience") {
+        for empty <- loadConfig(withWarmSessions(warmSessionsBlock(audience = Nil))).exit
+        yield assertTrue(empty.isFailure)
       },
       // Both hang rather than fail when they reach the seeder: hash-parallelism = 0 builds a
       // zero-permit semaphore in SecurityService and every Argon2 hash waits on it forever,
@@ -601,13 +594,32 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           config.role == LoadgenRole.Calibrate,
           config.calibration.map(_.ratePerSecond) == Some(120.0),
           config.calibration.map(_.seed) == Some(424242L),
-          config.calibration.map(_.read.p50) == Some(Duration.fromNanos(6_298_000L)),
-          config.calibration.map(_.read.p99) == Some(Duration.fromNanos(47_456_000L)),
-          // None of the four land on a whole millisecond (`DelaySampler.readTargets`/
-          // `.writeTargets`, versolauth/versola#376), so the block has to be able to state values
-          // it does not round -- hence microseconds throughout, not just for write's p50.
-          config.calibration.map(_.write.p50) == Some(Duration.fromNanos(13_504_000L)),
-          config.calibration.map(_.write.p99) == Some(Duration.fromNanos(49_676_000L)),
+        )
+      },
+      // Sub-millisecond targets are written in microseconds, and must not lose their digits.
+      test("reads the quantile targets to the microsecond") {
+        for config <- decodeCalibration(calibration)
+        yield assertTrue(
+          config.calibration.map(_.read.p50.toNanos) == Some(6_298_000L),
+          config.calibration.map(_.read.p99.toNanos) == Some(47_456_000L),
+          config.calibration.map(_.write.p50.toNanos) == Some(13_504_000L),
+          config.calibration.map(_.write.p99.toNanos) == Some(49_676_000L),
+        )
+      },
+      // The block is a hand-made copy of the mock backend's own targets (versolauth/versola#376):
+      // loadgen does not depend on mockapi, so the two are compared through the source.
+      test("its targets are the ones the mock backend's delay sampler is built to") {
+        for
+          source <- SourceTree.read("mockapi/src/main/scala/versola/mockapi/DelaySampler.scala")
+          config <- decodeCalibration(calibration)
+          read = samplerTargets(source, "readTargets")
+          write = samplerTargets(source, "writeTargets")
+          gate = config.calibration.toList
+        yield assertTrue(
+          read == Some((6.298, 47.456)),
+          write == Some((13.504, 49.676)),
+          gate.map(g => (millis(g.read.p50), millis(g.read.p99))) == read.toList,
+          gate.map(g => (millis(g.write.p50), millis(g.write.p99))) == write.toList,
         )
       },
       // No other role runs the gate, so requiring the block would fail a driver's decode before
@@ -628,9 +640,6 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           nonFinite <- decodeCalibration(calibration.replaceFirst("120.0", "NaN")).exit
         yield assertTrue(zero.isFailure, negative.isFailure, nonFinite.isFailure)
       },
-      // A target of zero makes the reported delta the measurement itself, which reads as a driver
-      // fault rather than as the config error it is. A p99 below its own p50 is not a
-      // distribution any sampler can have produced.
       test("a phase is measured unless it says otherwise") {
         for
           explicit <- decodePhase("{ name = warmup, duration = 15m, scale = 0.1, measured = false }")
@@ -640,10 +649,13 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           absent.campaign.phases.head.measured,
         )
       },
+      // A target of zero makes the reported delta the measurement itself, which reads as a driver
+      // fault rather than as the config error it is. A p99 below its own p50 is not a
+      // distribution any sampler can have produced.
       test("rejects a non-positive target and a p99 below its own p50") {
         for
           zero <- decodeCalibration(calibration.replaceFirst("p-50 = 6298micros", "p-50 = 0micros")).exit
-          negative <- decodeCalibration(calibration.replaceFirst("p-99 = 47456micros", "p-99 = -47456micros")).exit
+          negative <- decodeCalibration(calibration.replaceFirst("p-99 = 47456micros", "p-99 = -1ms")).exit
           inverted <- decodeCalibration(calibration.replaceFirst("p-99 = 47456micros", "p-99 = 5000micros")).exit
         yield assertTrue(zero.isFailure, negative.isFailure, inverted.isFailure)
       },
@@ -675,22 +687,52 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
     ),
   )
 
-  /** The gate's own block (versolauth/versola#281), stated with `mockapi`'s configured quantiles
-    * -- the figures a real calibration run compares itself against. `DelaySampler.readTargets` /
-    * `.writeTargets` are the source these mirror; they do not derive from that type (`loadgen`
-    * does not depend on the `mockapi` module), so a future change there has to be re-copied here
-    * by hand -- see versolauth/versola#376, which is the change that produced these particular
-    * values (microseconds, to match `DelaySampler`'s own rounding exactly and avoid a second
-    * fractional-millisecond rounding discussion in this config).
+  /** The gate's own block (versolauth/versola#281), stated with `mockapi`'s configured quantiles.
+    * Loadgen does not depend on mockapi, so these are copies; the calibration suite checks them
+    * against the sampler's source.
     */
   private val calibration: String =
     """calibration {
       |  rate-per-second = 120.0
       |  seed            = 424242
-      |  read  { p-50 = 6298micros,  p-99 = 47456micros }
+      |  read  { p-50 = 6298micros, p-99 = 47456micros }
       |  write { p-50 = 13504micros, p-99 = 49676micros }
       |}
       |""".stripMargin
+
+  private val mockUris = List("http://mockapi-core:8100", "http://mockapi-pay:8100", "http://mockapi-notify:8100")
+
+  /** Two distinct 32-byte secrets, base64url, as auth reads them. */
+  private val refreshSecret = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+  private val sessionsSecret = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+
+  private def warmSessionsBlock(
+      refreshSecret: String = refreshSecret,
+      sessionsSecret: String = sessionsSecret,
+      audience: List[String] = mockUris,
+  ): String =
+    s"""  warm-sessions {
+       |    refresh-tokens-secret = "$refreshSecret"
+       |    sessions-secret = "$sessionsSecret"
+       |    audience = [${audience.map(uri => s""""$uri"""").mkString(", ")}]
+       |  }
+       |""".stripMargin
+
+  /** `hocon` with the block spliced in as the last member of `seed`, before `sut-stats`. */
+  private def withWarmSessions(block: String): String =
+    val anchor = "}\n\nsut-stats {"
+    val at = hocon.indexOf(anchor)
+    hocon.substring(0, at) + block + hocon.substring(at)
+
+  private def millis(duration: Duration): Double = duration.toNanos / 1_000_000.0
+
+  /** `(p50, p99)` in milliseconds of the named `QuantileTargets` in the sampler's source. */
+  private def samplerTargets(source: String, name: String): Option[(Double, Double)] =
+    val pattern = (s"val $name: QuantileTargets = QuantileTargets\\(p50Millis = ([0-9.]+), p95Millis = [0-9.]+, " +
+      "p99Millis = ([0-9.]+)\\)").r.unanchored
+    source match
+      case pattern(p50, p99) => Some((p50.toDouble, p99.toDouble))
+      case _ => None
 
   /** Two SUT databases under the names given, so the rejections above differ from the accepted
     * case in exactly the field each of them is about.

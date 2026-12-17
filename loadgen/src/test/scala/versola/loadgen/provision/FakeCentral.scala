@@ -212,11 +212,8 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
         state.modify: s =>
           if s.resources.contains(resourceId) then (uniqueViolation, s)
           else
-            val stored = StoredResource(
-              spec,
-              objects(spec, "endpoints").map(endpointIdOf).toSet,
-              audience = strings(spec, "audience").toSet,
-            )
+            val endpointIds = objects(spec, "endpoints").map(endpointIdOf).toSet
+            val stored = StoredResource(spec, endpointIds, strings(spec, "audience").toSet)
             (Response.status(Status.Created), s.copy(resources = s.resources.updated(resourceId, stored)))
 
       case (Method.PUT, "/configuration/resources") =>
@@ -229,7 +226,7 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
               val deleted = strings(spec, "deleteEndpoints").map(UUID.fromString).toSet
               val created = objects(spec, "createEndpoints").map(endpointIdOf).toSet
               val endpoints = (stored.endpointIds -- deleted -- created) ++ created
-              val updated = StoredResource(spec, endpoints, audience = stored.patchedAudience(spec))
+              val updated = stored.copy(endpointIds = endpoints, audience = stored.patchedAudience(spec))
               (Response.status(Status.NoContent), s.copy(resources = s.resources.updated(resourceId, updated)))
 
       case (Method.GET, "/configuration/permissions") =>
@@ -400,6 +397,7 @@ object FakeCentral:
     "policyUri",
     "tosUri",
     "consentFlow",
+    "themeOverrides",
   )
 
   /** Every member the per-kind client requests declare, mandatory or not -- mirrors
@@ -594,12 +592,11 @@ object FakeCentral:
   case class StoredTenant(description: String, edgeId: Option[String], profile: String)
 
   case class StoredResource(spec: Json.Obj, endpointIds: Set[UUID], audience: Set[String]):
-    /** Applies the audience patch the way central's `PatchAudience.patch` does: remove before
-      * add, so a client moved from one resource's audience to another in the same run is not
-      * dropped by whichever write central happens to apply first.
-      */
-    def patchedAudience(spec: Json.Obj): Set[String] =
-      audience -- strings(obj(spec, "audience"), "remove") ++ strings(obj(spec, "audience"), "add")
+    /** The audience after an update's `audience` patch: removals first, then additions, which is
+      * the order central's `PatchAudience.patch` applies them in. */
+    def patchedAudience(update: Json.Obj): Set[String] =
+      val patch = obj(update, "audience")
+      (audience -- strings(patch, "remove")) ++ strings(patch, "add")
 
   /** The listings [[FakeCentral.staleListings]] serves cold. Clients are not among them: their
     * listing has its own flag, because the provisioner's 409 fallback needs it stale throughout.

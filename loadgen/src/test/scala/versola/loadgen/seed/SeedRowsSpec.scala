@@ -32,6 +32,35 @@ object SeedRowsSpec extends ZIOSpecDefault:
   private def seeded(id: Long): SeededUser =
     SeededUser(PopulationPlan.userOf(population, 8, id), None, None, None)
 
+  /** Every field of every array filled with a distinct constant, so two fields transposed in a
+    * row would still change what it renders.
+    */
+  private def filled(value: Int, size: Int): Array[Byte] = Array.fill(size)(value.toByte)
+
+  private def material(jkt: Option[String]) = RefreshTokenMaterial(
+    rawToken = filled(1, 32),
+    tokenMac = filled(2, 32),
+    sessionMac = filled(3, 32),
+    familyId = filled(4, 16),
+    publicSessionId = filled(5, 16),
+    dpopJkt = jkt,
+  )
+
+  private val hashed = HashedPassword(1L, versola.util.Salt(filled(6, 16)), versola.util.MAC(filled(7, 32)))
+  private val enrolled = PasskeyMaterial(filled(8, 32), versola.util.Secret(filled(9, 64)), filled(10, 77))
+
+  private def warmRow(jkt: Option[String]): String =
+    SeedRows.refreshTokens(
+      seeded(1L),
+      material(jkt),
+      clientId = "mobile-otp",
+      audience = List("http://mockapi-core:8100"),
+      scope = List("openid", "offline_access"),
+      amr = List("otp"),
+      now = now,
+      expiresAt = now.plusSeconds(60),
+    )
+
   /** Counts CSV fields the way Postgres' reader does: commas outside quotes. */
   private def fields(row: String): Int =
     var count = 1
@@ -45,50 +74,20 @@ object SeedRowsSpec extends ZIOSpecDefault:
     count
 
   def spec = suite("SeedRows")(
-    // Field count against declared column count, per table. A row one field short is a `COPY`
-    // that fails loudly; a row with two same-typed fields transposed is a `COPY` that succeeds
-    // and an unusable population, and the count is the cheap half of guarding against it. The
-    // expensive half is SeederSmokeSpec reading the values back.
     // A warm session seeded under DPoP has to look like one `/token` issued to the user's key: the
     // first refresh is checked against `cnf.jkt`, so a NULL there is a session that cannot resume.
     test("a warm refresh token carries the user's DPoP thumbprint as cnf, and none on a bearer campaign") {
-      def material(jkt: Option[String]) = RefreshTokenMaterial(
-        rawToken = Array.fill(32)(6.toByte),
-        tokenMac = Array.fill(32)(7.toByte),
-        sessionMac = Array.fill(32)(8.toByte),
-        familyId = Array.fill(16)(9.toByte),
-        publicSessionId = Array.fill(16)(10.toByte),
-        dpopJkt = jkt,
-      )
-      def row(jkt: Option[String]) =
-        SeedRows.refreshTokens(
-          seeded(1L),
-          material(jkt),
-          clientId = "mobile-otp",
-          audience = List("https://core.example"),
-          scope = List("openid"),
-          amr = List("otp"),
-          now = now,
-          expiresAt = now.plusSeconds(60),
-        )
       assertTrue(
-        row(Some("thumb-1")).contains("{\"\"jkt\"\":\"\"thumb-1\"\"}"),
-        !row(None).contains("jkt"),
-        fields(row(Some("thumb-1"))) == SutSchema.refreshTokens.columns.size,
+        warmRow(Some("thumb-1")).contains("{\"\"jkt\"\":\"\"thumb-1\"\"}"),
+        !warmRow(None).contains("jkt"),
+        fields(warmRow(Some("thumb-1"))) == SutSchema.refreshTokens.columns.size,
+        fields(warmRow(None)) == SutSchema.refreshTokens.columns.size,
       )
     },
     test("JSON columns are escaped, so a quote or backslash in a value cannot break the document") {
-      val material = RefreshTokenMaterial(
-        rawToken = Array.fill(32)(6.toByte),
-        tokenMac = Array.fill(32)(7.toByte),
-        sessionMac = Array.fill(32)(8.toByte),
-        familyId = Array.fill(16)(9.toByte),
-        publicSessionId = Array.fill(16)(10.toByte),
-        dpopJkt = Some("a\"b\\c"),
-      )
       val row = SeedRows.refreshTokens(
         seeded(1L),
-        material,
+        material(Some("a\"b\\c")),
         clientId = "mobile-otp",
         audience = Nil,
         scope = Nil,
@@ -121,40 +120,58 @@ object SeedRowsSpec extends ZIOSpecDefault:
         .deleteRange(sink, SutSchema.SchemaOwner.Auth, 1L, 11L)
         .map(_ => assertTrue(seen.nonEmpty, seen.forall(_.contains("length(phone) = 14"))))
     },
+    // Field count against declared column count, per table. A row one field short is a `COPY`
+    // that fails loudly; a row with two same-typed fields transposed is a `COPY` that succeeds
+    // and an unusable population, and the count is the cheap half of guarding against it. The
+    // expensive half is SeederSmokeSpec reading the values back.
     test("every rendered row has exactly as many fields as SutSchema declares columns") {
       val user = seeded(1L)
-      val password = HashedPassword(1L, versola.util.Salt(Array.fill(16)(1.toByte)), versola.util.MAC(Array.fill(32)(2.toByte)))
-      val passkey = PasskeyMaterial(Array.fill(32)(3.toByte), versola.util.Secret(Array.fill(64)(4.toByte)), Array.fill(77)(5.toByte))
-      val refreshToken = RefreshTokenMaterial(
-        rawToken = Array.fill(32)(6.toByte),
-        tokenMac = Array.fill(32)(7.toByte),
-        sessionMac = Array.fill(32)(8.toByte),
-        familyId = Array.fill(16)(9.toByte),
-        publicSessionId = Array.fill(16)(10.toByte),
-        dpopJkt = None,
-      )
+      val expiry = now.plusSeconds(30L * 24 * 3600)
       assertTrue(
         fields(SeedRows.users(user)) == SutSchema.users.columns.size,
-        fields(SeedRows.userPasswords(user, password, now)) == SutSchema.userPasswords.columns.size,
+        fields(SeedRows.userPasswords(user, hashed, now)) == SutSchema.userPasswords.columns.size,
         fields(SeedRows.userRoles(user, "default")) == SutSchema.userRoles.columns.size,
-        fields(SeedRows.passkeys(user, passkey, now)) == SutSchema.passkeys.columns.size,
+        fields(SeedRows.passkeys(user, enrolled, now)) == SutSchema.passkeys.columns.size,
         fields(
-          SeedRows.refreshTokens(
-            user,
-            refreshToken,
-            clientId = "mobile-passkey",
-            audience = List("https://core.example"),
-            scope = List("openid"),
-            amr = List("swk", "user"),
-            now = now,
-            expiresAt = now.plusSeconds(2592000),
-          ),
+          SeedRows.refreshTokens(user, material(None), "mobile-passkey", Nil, Nil, List("swk", "user"), now, expiry),
         ) == SutSchema.refreshTokens.columns.size,
         fields(SeedRows.userIndex(user)) == SutSchema.userIndex.columns.size,
         fields(SeedRows.vuUsers(user)) == 13,
-        fields(
-          SeedRows.vuSessions(user, refreshToken, clientId = "mobile-passkey", now = now, refreshExpiresAt = now.plusSeconds(2592000)),
-        ) == 14,
+        fields(SeedRows.vuSessions(user, material(None), "mobile-passkey", now, expiry)) == 14,
+      )
+    },
+    test("a phone prefix with a non-ASCII digit is refused, though Char.isDigit would accept it") {
+      val arabicIndic = population.copy(phonePrefix = "+49\u0661\u0665")
+      assertTrue(
+        PopulationPlan.validate(arabicIndic, 8, 1_000L).isLeft,
+        !PopulationPlan.isSafePhonePrefix("+49\u0661\u0665"),
+      )
+    },
+    test("a warm-session backfill deletes only the tokens of the users it is given, inside the phone range") {
+      val statements = scala.collection.mutable.ListBuffer.empty[String]
+      val sink = new CopySink:
+        def copyIn(statement: String, rows: zio.Chunk[String]): zio.Task[Long] = zio.ZIO.succeed(rows.size.toLong)
+        def execute(statement: String): zio.Task[Unit] = zio.ZIO.succeed(statements += statement).unit
+        def atomically[A](effect: zio.Task[A]): zio.Task[A] = effect
+      val warm = WarmSessionConfig(
+        List("http://mockapi-core:8100"),
+        List("openid"),
+        zio.Duration.fromSeconds(60),
+        versola.loadgen.provision.CampaignBlueprint.Names(None),
+      )
+      val writer = SutWriter(sink, sink, "+49151")
+      val user = seeded(5L).copy(refreshToken = Some(material(None)))
+      for
+        _ <- writer.writeWarmSessionsOnly(zio.Chunk(user), now, 1L, 11L, warm)
+        deletes = statements.toList
+        _ <- writer.writeWarmSessionsOnly(zio.Chunk.empty, now, 1L, 11L, warm)
+      yield assertTrue(
+        deletes.size == 1,
+        deletes.head.startsWith("DELETE FROM refresh_tokens"),
+        deletes.head.contains(user.sutUserId.toString),
+        deletes.head.contains("length(phone) = 14"),
+        // an empty chunk is a no-op, so nothing was issued after the first call
+        statements.size == 1,
       )
     },
     test("the COPY statement names the declared columns, in the declared order") {
@@ -216,7 +233,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
         credential = CredentialKind.Passkey,
         role = UserRole.RetailBasic,
       )
-      val rendered = SeedRows.vuUsers(SeededUser(user, None, None, None)).split(',').toList
+      val rendered = SeedRows.vuUsers(SeededUser(user, None, None, None)).split(",", -1)
       assertTrue(
         rendered(4) == s""""${StoreCodes.activityClass.encode(ActivityClass.Dormant)}"""",
         rendered(5) == s""""${StoreCodes.platform.encode(Platform.Web)}"""",
@@ -229,8 +246,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
     // `AuthenticatorTransport.valueOf`, so they are the Scala case names, not WebAuthn's
     // `single-device`/`internal`. Getting it wrong throws on the read, long after the write.
     test("passkey enum columns are spelled the way auth's valueOf reads them") {
-      val passkey = PasskeyMaterial(Array.fill(32)(3.toByte), versola.util.Secret(Array.fill(64)(4.toByte)), Array.fill(77)(5.toByte))
-      val rendered = SeedRows.passkeys(seeded(1L), passkey, now)
+      val rendered = SeedRows.passkeys(seeded(1L), enrolled, now)
       assertTrue(
         rendered.contains("\"SingleDevice\""),
         rendered.contains("\"{\"\"Internal\"\"}\""),
@@ -251,30 +267,20 @@ object SeedRowsSpec extends ZIOSpecDefault:
           CampaignBlueprint.retailBasicRoleId,
       )
     },
-    // A warm session's client id is the provisioner's too, and the credential it warms with
-    // decides both which client and which `amr` -- getting either wrong presents a resumed
-    // session to a client it never logged into, or claims an assurance level the user's actual
-    // credential cannot back up.
-    test("a warm session's client id and amr match the credential it was minted for") {
+    test("a warm session is issued to the client its cohort logs in as, with the factor that cohort used") {
       import versola.loadgen.provision.CampaignBlueprint
       assertTrue(
         SeedRows.mobileClientId(CredentialKind.Otp) == CampaignBlueprint.mobileOtpClientId,
+        SeedRows.mobileClientId(CredentialKind.OtpPassword) == CampaignBlueprint.mobileOtpPasswordClientId,
+        SeedRows.mobileClientId(CredentialKind.Passkey) == CampaignBlueprint.mobilePasskeyClientId,
         // A warm token is bound to the client it was issued to, so under a namespace it has to be
         // issued to the namespaced one the driver will refresh as.
         SeedRows.mobileClientId(CampaignBlueprint.Names(Some("fapi")), CredentialKind.Passkey) == "fapi-mobile-passkey",
-        SeedRows.mobileClientId(CredentialKind.OtpPassword) == CampaignBlueprint.mobileOtpPasswordClientId,
-        SeedRows.mobileClientId(CredentialKind.Passkey) == CampaignBlueprint.mobilePasskeyClientId,
         SeedRows.amrFor(CredentialKind.Otp) == List("otp", "sms"),
         SeedRows.amrFor(CredentialKind.OtpPassword) == List("pwd"),
         SeedRows.amrFor(CredentialKind.Passkey) == List("swk", "user"),
-      )
-    },
-    // §10 step 6 warms the mobile cohort only -- web's `full-login-probability` already favours
-    // a fresh login (§2.3), so a web user here would be a warm session nothing ever resumes.
-    test("only the mobile cohort needs a warm session") {
-      assertTrue(
-        SeedRows.needsWarmSession(PopulationPlan.userOf(population, 8, 1L).copy(platform = Platform.Mobile)),
-        !SeedRows.needsWarmSession(PopulationPlan.userOf(population, 8, 1L).copy(platform = Platform.Web)),
+        SeedRows.needsWarmSession(seeded(1L).user.copy(platform = Platform.Mobile)),
+        !SeedRows.needsWarmSession(seeded(1L).user.copy(platform = Platform.Web)),
       )
     },
     // Defence in depth against a `COPY` that reports fewer rows than it was given. Postgres
