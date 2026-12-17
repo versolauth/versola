@@ -2,7 +2,7 @@ package versola.edge.nativeapp
 
 import versola.edge.model.EdgeId
 import versola.edge.{ClientCertificateFiles, EdgeConfig}
-import versola.util.{PrivateClientCertificate, Secret, TestCertificates}
+import versola.util.{PrivateClientCertificate, PrivateKeyUtil, Secret, TestCertificates}
 import zio.*
 import zio.http.*
 import zio.http.netty.NettyConfig
@@ -10,168 +10,221 @@ import zio.test.*
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path}
-import java.security.cert.X509Certificate
+import java.security.KeyPairGenerator
+import java.security.cert.Certificate
 
-/** The native back channel over a real handshake against a listener shaped like auth's own
-  * (#417): `ClientAuth.Required` against a CA, the client certificate issued by that CA, the
-  * listener's own certificate pinned on edge's side. What [[NativeServiceSpec]] stubs away.
-  */
+/** [[NativeAuthClient.Impl]] against a real TLS listener shaped like auth's mutual-TLS one: it
+  * demands a client certificate, trusts the CA that issued the client's, and notes what each
+  * request showed it. The listener's own certificate is pinned, not its CA. */
 object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
 
-  private val ca = TestCertificates.generate(subject = "CN=test-internal-ca", ca = true)
-  private val server = TestCertificates.generate(subject = "CN=localhost", dnsName = Some("localhost"), issuer = Some(ca))
-  private val client = TestCertificates.generate(subject = "CN=mobile-app", issuer = Some(ca))
+  private val MobileApp = "mobile-app"
+  private val Proof = "device-proof"
+  private val OversizeBytes = 1024 * 1024 + 1
+  private val NoncePath = "/"
+  private val OversizePrefix = "/oversize"
+  private val CookiePrefix = "/cookie"
 
-  private def material(generated: TestCertificates.Generated): PrivateClientCertificate.Material =
-    PrivateClientCertificate(generated.bundle).material.toOption.get
+  private val clientCa = TestCertificates.generate(subject = "CN=device-ca", ca = true)
+  private val clientCertificate = TestCertificates.generate(subject = "CN=mobile-app", issuer = Some(clientCa))
+  private val strangerCertificate = TestCertificates.generate(subject = "CN=stranger")
+  private val serverCertificate = TestCertificates.generate(subject = "CN=localhost", dnsName = Some("localhost"))
 
-  private final case class Seen(certificate: Option[X509Certificate], form: Form, dpop: Option[String], path: String)
-  private final case class Listener(port: Int, seen: Ref[Option[Seen]], serverPin: Path)
+  /** What the listener saw of one request. */
+  private final case class Seen(path: String, certificate: Option[Certificate], body: String, proof: Option[String])
+
+  private final case class Listening(port: Int, seen: Ref[List[Seen]], directory: Path, serverPin: Path)
 
   private def write(directory: Path, name: String, content: String): Task[Path] =
     ZIO.attemptBlocking(Files.write(directory.resolve(name), content.getBytes(StandardCharsets.UTF_8)).nn)
 
-  private val files: ZLayer[Scope, Throwable, (Path, Path, Path, Path)] =
-    ZLayer.fromZIO(
-      for
-        directory <- ZIO.acquireRelease(ZIO.attemptBlocking(Files.createTempDirectory("versola-native-mtls").nn))(dir =>
-          ZIO.attemptBlocking {
-            import scala.jdk.CollectionConverters.*
-            Files.walk(dir).nn.iterator.nn.asScala.toList.reverse.foreach(Files.deleteIfExists)
-          }.ignoreLogged,
-        )
-        cert <- write(directory, "server.crt", server.certificatePem)
-        key <- write(directory, "server.key", server.privateKeyPem)
-        anchors <- write(directory, "ca.crt", ca.certificatePem)
-        pin <- write(directory, "pin.crt", server.certificatePem)
-      yield (cert, key, anchors, pin),
+  private val tempDirectory: ZIO[Scope, Throwable, Path] =
+    ZIO.acquireRelease(ZIO.attemptBlocking(Files.createTempDirectory("native-handshake").nn))(directory =>
+      ZIO.attemptBlocking:
+        Files.list(directory).nn.forEach(Files.deleteIfExists(_))
+        Files.deleteIfExists(directory)
+      .ignoreLogged,
     )
 
-  private val serverLayer: ZLayer[(Path, Path, Path, Path), Throwable, Server] =
-    ZLayer.fromFunction((paths: (Path, Path, Path, Path)) =>
-      Server.Config.default.onAnyOpenPort.ssl(
+  private def answer(request: Request): Response =
+    val path = request.path.encode
+    if path.startsWith(OversizePrefix) then Response.text("x" * OversizeBytes)
+    else if path.startsWith(CookiePrefix) then
+      Response.ok.addHeader(Header.Custom("Set-Cookie", "session=1")).addHeader(Header.Custom("Location", "https://elsewhere.example/"))
+    else
+      Response.json("""{"error":"use_dpop_nonce"}""")
+        .status(Status.BadRequest)
+        .addHeader(Header.Custom("DPoP-Nonce", "nonce-1"))
+        .addHeader(Header.CacheControl.NoStore)
+
+  private val listener: ZIO[Scope, Throwable, Listening] =
+    for
+      directory <- tempDirectory
+      certificate <- write(directory, "server.crt", serverCertificate.certificatePem)
+      key <- write(directory, "server.key", serverCertificate.privateKeyPem)
+      anchors <- write(directory, "client-ca.pem", clientCa.certificatePem)
+      seen <- Ref.make(List.empty[Seen])
+      config = Server.Config.default.onAnyOpenPort.ssl(
         SSLConfig.fromFile(
           behaviour = SSLConfig.HttpBehaviour.Fail,
-          certPath = paths._1.toString,
-          keyPath = paths._2.toString,
+          certPath = certificate.toString,
+          keyPath = key.toString,
           clientAuth = Some(ClientAuth.Required),
-          trustCertCollectionPath = Some(paths._3.toString),
+          trustCertCollectionPath = Some(anchors.toString),
           includeClientCert = true,
         ),
-      ),
-    ) ++ ZLayer.succeed(NettyConfig.default) >>> Server.customized
+      )
+      environment <- (ZLayer.succeed(config) ++ ZLayer.succeed(NettyConfig.default) >>> Server.customized).build
+      routes = Handler.fromFunctionZIO[Request]: request =>
+        request.body.asString.flatMap: body =>
+          seen
+            .update(_ :+ Seen(request.path.encode, request.remoteCertificate, body, request.rawHeader("DPoP")))
+            .as(answer(request))
+      .toRoutes.handleError(_ => Response.status(Status.InternalServerError))
+      port <- Server.install(routes).provideEnvironment(environment)
+    yield Listening(port, seen, directory, certificate)
 
-  private val listener: ZLayer[Server & (Path, Path, Path, Path), Throwable, Listener] =
-    ZLayer.fromZIO(
-      for
-        paths <- ZIO.service[(Path, Path, Path, Path)]
-        seen <- Ref.make(Option.empty[Seen])
-        port <- Server.install(
-          Handler.fromFunctionZIO[Request] { request =>
-            request.body.asURLEncodedForm.orDie.flatMap: form =>
-              seen.set(Some(Seen(
-                request.remoteCertificate.collect { case x509: X509Certificate => x509 },
-                form,
-                request.rawHeader("DPoP"),
-                request.path.encode,
-              ))).as(
-                Response.json("""{"error":"use_dpop_nonce"}""")
-                  .status(Status.BadRequest)
-                  .addHeader(Header.Custom("DPoP-Nonce", "nonce-1"))
-                  .addHeader(Header.CacheControl.NoStore),
-              )
-          }.toRoutes,
-        )
-      yield Listener(port, seen, paths._4),
+  private def edgeConfig(listening: Listening, pins: Set[String], pathPrefix: String = ""): EdgeConfig =
+    val generator = KeyPairGenerator.getInstance("RSA")
+    generator.initialize(2048)
+    val bytes32 = Secret.Bytes32(Array.fill(32)(1.toByte))
+    EdgeConfig(
+      id = EdgeId("edge-1"),
+      keyId = "edge-key",
+      privateKey = generator.generateKeyPair().getPrivate.nn,
+      security = EdgeConfig.Security(
+        tokenEncryption = EdgeConfig.Security.TokenEncryption(bytes32),
+        edgeSessions = EdgeConfig.Security.EdgeSessions(bytes32, 1.hour),
+      ),
+      central = EdgeConfig.CentralConfig(url = URL.decode("https://central.example").toOption.get),
+      versolaUrl = URL.decode("https://idp.example").toOption.get,
+      edgeUrl = URL.decode("https://edge.example").toOption.get,
+      configurationCacheRefreshInterval = 5.minutes,
+      native = Some(
+        EdgeConfig.Native(
+          authMutualTlsUrl = URL.decode(s"https://localhost:${listening.port}$pathPrefix").toOption.get,
+          authMutualTlsExternalUrl = None,
+          trustedCertificates = pins,
+          blobKey = bytes32,
+          blobTtl = 10.minutes,
+          authIssuer = None,
+        ),
+      ),
     )
 
-  private val rsa =
-    val generator = java.security.KeyPairGenerator.getInstance("RSA").nn
-    generator.initialize(2048)
-    generator.generateKeyPair().nn
+  private def material(generated: TestCertificates.Generated): PrivateClientCertificate.Material =
+    PrivateClientCertificate(generated.bundle).material.fold(reason => throw IllegalStateException(reason), identity)
 
-  private def edgeConfig(listening: Listener) = EdgeConfig(
-    id = EdgeId("edge-1"),
-    keyId = "kid-1",
-    privateKey = rsa.getPrivate.nn,
-    security = EdgeConfig.Security(
-      tokenEncryption = EdgeConfig.Security.TokenEncryption(Secret.Bytes32(Array.fill(32)(3.toByte))),
-      edgeSessions = EdgeConfig.Security.EdgeSessions(Secret.Bytes32(Array.fill(32)(5.toByte)), 1.hour),
-    ),
-    central = EdgeConfig.CentralConfig(url = URL.decode("https://central.example").toOption.get),
-    versolaUrl = URL.decode("https://idp.example").toOption.get,
-    edgeUrl = URL.decode("https://edge.example").toOption.get,
-    configurationCacheRefreshInterval = 5.minutes,
-    native = Some(EdgeConfig.Native(
-      authMutualTlsUrl = URL.decode(s"https://localhost:${listening.port}").toOption.get,
-      trustedCertificates = Set(listening.serverPin.toString),
-      blobKey = Secret.Bytes32(Array.fill(32)(7.toByte)),
-    )),
-  )
+  private def form(fields: (String, String)*) = Form(fields.map((name, value) => FormField.simpleField(name, value))*)
 
-  def spec = suite("NativeAuthClient over auth's mutual-TLS listener")(
-    test("presents the synced certificate, names the client and forwards the device proof as sent") {
-      for
-        listening <- ZIO.service[Listener]
-        httpClient <- ZIO.service[Client]
-        certificateFiles <- ZIO.service[ClientCertificateFiles]
-        authClient = NativeAuthClient.Impl(httpClient, edgeConfig(listening), certificateFiles)
-        relayed <- authClient.token(
-          "mobile-app",
-          material(client),
-          Form(FormField.simpleField("grant_type", "refresh_token"), FormField.simpleField("refresh_token", "rt")),
-          Headers(Header.Custom("DPoP", "proof.jwt.value")),
+  /** A client over the listener, built in the caller's scope. */
+  private def authClient(listening: Listening, pins: Set[String], pathPrefix: String = ""): ZIO[Scope, Throwable, NativeAuthClient] =
+    for
+      files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
+      http <- Client.default.build.map(_.get[Client])
+    yield NativeAuthClient.Impl(http, edgeConfig(listening, pins, pathPrefix), files)
+
+  private def secured[A](use: Listening => ZIO[Scope, Throwable, A]) = ZIO.scoped(listener.flatMap(use))
+
+  def spec = suite("NativeAuthClient over mutual TLS")(
+    test("a token call presents the synced certificate, names the client and relays what auth answered without its framing") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString))
+          relayed <- client.token(
+            MobileApp,
+            material(clientCertificate),
+            form("grant_type" -> "refresh_token", "refresh_token" -> "rt"),
+            Headers(Header.Custom("DPoP", Proof)),
+          )
+          seen <- listening.seen.get
+          response = relayed.toResponse
+        yield assertTrue(
+          seen.size == 1,
+          seen.head.path == "/token",
+          seen.head.certificate.exists(_.getEncoded.sameElements(clientCertificate.certificate.getEncoded)),
+          seen.head.body.contains("client_id=mobile-app"),
+          seen.head.body.contains("grant_type=refresh_token"),
+          seen.head.proof.contains(Proof),
+          relayed.status == Status.BadRequest,
+          relayed.bodyAsString == """{"error":"use_dpop_nonce"}""",
+          response.rawHeader("DPoP-Nonce").contains("nonce-1"),
+          response.rawHeader("Content-Length").isEmpty,
         )
-        seen <- listening.seen.get
-        response = relayed.toResponse
-        body <- response.body.asString
-      yield assertTrue(
-        seen.flatMap(_.certificate).contains(client.certificate),
-        seen.exists(_.path == "/token"),
-        seen.flatMap(_.form.get("client_id").flatMap(_.stringValue)).contains("mobile-app"),
-        seen.flatMap(_.dpop).contains("proof.jwt.value"),
-        response.status == Status.BadRequest,
-        response.rawHeader("DPoP-Nonce").contains("nonce-1"),
-        body.contains("use_dpop_nonce"),
-        // Hop-by-hop framing belongs to the connection it came on.
-        response.rawHeader("Content-Length").isEmpty,
-      )
     },
-    test("refuses to talk to a listener whose certificate is not the pinned one") {
-      for
-        listening <- ZIO.service[Listener]
-        paths <- ZIO.service[(Path, Path, Path, Path)]
-        httpClient <- ZIO.service[Client]
-        certificateFiles <- ZIO.service[ClientCertificateFiles]
-        _ <- listening.seen.set(None)
-        otherPin <- write(paths._4.getParent, "other.crt", TestCertificates.generate(subject = "CN=someone-else").certificatePem)
-        authClient = NativeAuthClient.Impl(httpClient, edgeConfig(listening.copy(serverPin = otherPin)), certificateFiles)
-        result <- authClient.par("mobile-app", material(client), Form(FormField.simpleField("scope", "openid"))).either
-        seen <- listening.seen.get
-      yield assertTrue(result.isLeft, seen.isEmpty)
+    test("a pushed request sends no device header, and a revocation goes to /revoke") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString))
+          _ <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
+          _ <- client.revoke(MobileApp, material(clientCertificate), form("token" -> "rt"), Headers(Header.Custom("DPoP", Proof)))
+          seen <- listening.seen.get
+        yield assertTrue(seen.map(_.path) == List("/par", "/revoke"), seen.head.proof.isEmpty, seen(1).proof.contains(Proof))
     },
-    // The rotation window: the outgoing pin and the incoming one are both published, and auth
-    // may be presenting either. A peer matching any entry is accepted.
+    test("a client_id the form already carries is not added a second time") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString))
+          _ <- client.par(MobileApp, material(clientCertificate), form("client_id" -> MobileApp, "scope" -> "openid"))
+          seen <- listening.seen.get
+        yield assertTrue(seen.head.body.split("client_id=", -1).length == 2)
+    },
+    test("a listener whose certificate is not the pin is not spoken to") {
+      secured: listening =>
+        for
+          other <- write(listening.directory, "other.crt", TestCertificates.generate(subject = "CN=impostor").certificatePem)
+          client <- authClient(listening, Set(other.toString))
+          outcome <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          seen <- listening.seen.get
+        yield assertTrue(outcome.isFailure, seen.isEmpty)
+    },
+    // The rotation window: the outgoing pin and the incoming one are both published, and a peer
+    // matching any entry is accepted.
     test("accepts the listener when its certificate is any one of several pins") {
-      for
-        listening <- ZIO.service[Listener]
-        paths <- ZIO.service[(Path, Path, Path, Path)]
-        httpClient <- ZIO.service[Client]
-        certificateFiles <- ZIO.service[ClientCertificateFiles]
-        otherPin <- write(paths._4.getParent, "other-rotated.crt", TestCertificates.generate(subject = "CN=outgoing").certificatePem)
-        config = edgeConfig(listening).copy(native =
-          edgeConfig(listening).native.map(native =>
-            native.copy(trustedCertificates = Set(otherPin.toString, listening.serverPin.toString)),
-          ),
-        )
-        authClient = NativeAuthClient.Impl(httpClient, config, certificateFiles)
-        relayed <- authClient.par("mobile-app", material(client), Form(FormField.simpleField("scope", "openid")))
-      yield assertTrue(relayed.status == Status.BadRequest)
+      secured: listening =>
+        for
+          other <- write(listening.directory, "outgoing.crt", TestCertificates.generate(subject = "CN=outgoing").certificatePem)
+          client <- authClient(listening, Set(other.toString, listening.serverPin.toString))
+          relayed <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
+        yield assertTrue(relayed.status == Status.BadRequest)
     },
-  ).provideSome[Scope](
-    files,
-    serverLayer,
-    listener,
-    ClientCertificateFiles.live,
-    Client.default,
+    test("a client certificate the listener's CA never issued does not complete a call") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString))
+          outcome <- client.par(MobileApp, material(strangerCertificate), form("scope" -> "openid")).exit
+          seen <- listening.seen.get
+        yield assertTrue(outcome.isFailure, seen.isEmpty)
+    },
+    test("a cookie or redirect auth sends never reaches the device") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString), CookiePrefix)
+          relayed <- client.revoke(MobileApp, material(clientCertificate), form("token" -> "rt"), Headers.empty)
+          response = relayed.toResponse
+        yield assertTrue(
+          relayed.headers.get("Set-Cookie").isDefined,
+          response.rawHeader("Set-Cookie").isEmpty,
+          response.rawHeader("Location").isEmpty,
+        )
+    },
+    test("an answer over one mebibyte fails the call and is never handed over as content") {
+      secured: listening =>
+        for
+          client <- authClient(listening, Set(listening.serverPin.toString), OversizePrefix)
+          outcome <- client.token(MobileApp, material(clientCertificate), form("grant_type" -> "refresh_token"), Headers.empty).exit
+        yield assertTrue(
+          outcome.isFailure,
+          outcome.causeOption.flatMap(_.failureOption).exists(_.getMessage.contains("more than")),
+        )
+    },
+    test("without a native block there is nothing to call") {
+      secured: listening =>
+        for
+          http <- Client.default.build.map(_.get[Client])
+          files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
+          bare = edgeConfig(listening, Set.empty).copy(native = None)
+          outcome <- NativeAuthClient.Impl(http, bare, files).par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+        yield assertTrue(outcome.causeOption.flatMap(_.failureOption).contains(NativeAuthClient.NotConfigured))
+    },
   ) @@ TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.silentLogging
