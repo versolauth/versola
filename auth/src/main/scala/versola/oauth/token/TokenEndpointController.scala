@@ -149,12 +149,11 @@ object TokenEndpointController extends Controller:
           )
         yield ()
 
-  /** RFC 9449 §5: DPoP is opt-in per request here -- parsing a request with no proof yields
-    * `None` rather than a failure. Whether a given client is *required* to use DPoP
-    * (`dpopBoundAccessTokens`) is enforced downstream instead, in
-    * `OAuthTokenService.requireDpop`: this method only has the claimed, not yet authenticated,
-    * `clientId` from the request's credentials, whereas that check needs the client's actual
-    * record, which is only fetched once `OAuthTokenService` authenticates it per grant type.
+  /** Reads the DPoP proof header, if there is one, and verifies it.
+    *
+    * RFC 9449 §5: a proof is optional at this point -- a request without one yields `None`.
+    * Whether the client is required to use DPoP (`dpopBoundAccessTokens`) is enforced later, in
+    * `OAuthTokenService.requireDpop`, because only the claimed client id is known here.
     *
     * Whether a proof must also carry a server nonce (§8) is the requesting client's tenant
     * setting. It is read from the client named in the request's credentials rather than from
