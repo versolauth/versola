@@ -1,284 +1,418 @@
 package versola.util
 
 import com.nimbusds.jose.crypto.{ECDSASigner, MACSigner, RSASSASigner}
-import com.nimbusds.jose.jwk.{Curve, ECKey, JWKSet, KeyUse, RSAKey}
-import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSSigner}
-import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
+import com.nimbusds.jose.jwk.{Curve, ECKey, JWK, JWKSet, KeyUse, RSAKey}
+import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, JWSSigner, Payload}
 import zio.*
+import zio.json.*
+import zio.json.ast.Json
 import zio.test.*
 
 import java.security.KeyPairGenerator
 import java.security.interfaces.{ECPrivateKey, ECPublicKey, RSAPrivateKey, RSAPublicKey}
 import java.time.Instant
-import java.util.Date
 import scala.jdk.CollectionConverters.*
 
 object ClientAssertionSpec extends ZIOSpecDefault:
 
-  private val ecKeyPairGenerator = KeyPairGenerator.getInstance("EC")
-  ecKeyPairGenerator.initialize(Curve.P_256.toECParameterSpec)
-  private val ecKeyPair = ecKeyPairGenerator.generateKeyPair()
-  private val ecPrivateKey = ecKeyPair.getPrivate.asInstanceOf[ECPrivateKey]
-  private val ecPublicKey = ecKeyPair.getPublic.asInstanceOf[ECPublicKey]
-  private val ecJwk = ECKey.Builder(Curve.P_256, ecPublicKey).keyID("ec-1").build()
+  private type Err = ClientAssertion.Error
 
-  private val otherEcKeyPair = ecKeyPairGenerator.generateKeyPair()
-  private val otherEcPrivateKey = otherEcKeyPair.getPrivate.asInstanceOf[ECPrivateKey]
-  private val otherEcJwk =
-    ECKey.Builder(Curve.P_256, otherEcKeyPair.getPublic.asInstanceOf[ECPublicKey]).keyID("ec-2").build()
+  // Key material -----------------------------------------------------------------------------
 
-  private val rsaKeyPairGenerator = KeyPairGenerator.getInstance("RSA")
-  rsaKeyPairGenerator.initialize(2048)
-  private val rsaKeyPair = rsaKeyPairGenerator.generateKeyPair()
-  private val rsaPrivateKey = rsaKeyPair.getPrivate.asInstanceOf[RSAPrivateKey]
-  private val rsaJwk =
-    RSAKey.Builder(rsaKeyPair.getPublic.asInstanceOf[RSAPublicKey]).keyID("rsa-1").build()
+  private val ecGenerator = KeyPairGenerator.getInstance("EC")
+  ecGenerator.initialize(Curve.P_256.toECParameterSpec)
+  private val ecPair = ecGenerator.generateKeyPair()
+  private val ecSecret = ecPair.getPrivate.asInstanceOf[ECPrivateKey]
+  private val ecPublic = ecPair.getPublic.asInstanceOf[ECPublicKey]
+  private val ecJwk = ECKey.Builder(Curve.P_256, ecPublic).keyID("ec-1").build()
 
-  private val ClientId = "client-1"
+  private val strangerPair = ecGenerator.generateKeyPair()
+  private val strangerSecret = strangerPair.getPrivate.asInstanceOf[ECPrivateKey]
+  private val strangerJwk =
+    ECKey.Builder(Curve.P_256, strangerPair.getPublic.asInstanceOf[ECPublicKey]).keyID("ec-2").build()
+
+  private val rsaGenerator = KeyPairGenerator.getInstance("RSA")
+  rsaGenerator.initialize(2048)
+  private val rsaPair = rsaGenerator.generateKeyPair()
+  private val rsaSecret = rsaPair.getPrivate.asInstanceOf[RSAPrivateKey]
+  private val rsaJwk = RSAKey.Builder(rsaPair.getPublic.asInstanceOf[RSAPublicKey]).keyID("rsa-1").build()
+
+  private def registered(jwks: JWK*): JWT.PublicKeys = JWT.PublicKeys(JWKSet(jwks.toList.asJava))
+
+  // Fixtures ----------------------------------------------------------------------------------
+
+  private val Client = "client-1"
   private val Issuer = "https://auth.example.com"
-  private val TokenEndpoint = "https://auth.example.com/token"
-  private val Fapi2 = JwtAudience.IssuerOnly(Issuer)
-  private val Standard = JwtAudience.AnyOf(Set(Issuer, TokenEndpoint))
+  private val TokenUrl = s"$Issuer/token"
+
+  private val fapiAudience = JwtAudience.IssuerOnly(Issuer)
+  private val lenientAudience = JwtAudience.AnyOf(Set(Issuer, TokenUrl))
 
   private val now = Instant.parse("2024-01-01T00:00:00Z")
-  private val maxLifetime = 5.minutes
+  private val lifetimeCap = 5.minutes
+  private val AnyAlgorithm = ClientAssertion.Algorithm.values.toSet
 
-  private def keys(jwks: com.nimbusds.jose.jwk.JWK*): JWT.PublicKeys =
-    JWT.PublicKeys(JWKSet(jwks.toList.asJava))
+  private def at(offsetSeconds: Long): Json.Num = Json.Num(now.plusSeconds(offsetSeconds).getEpochSecond)
 
-  private def assertion(
+  /** A complete, valid claim set. `Some` replaces a claim, `None` removes it. */
+  private def payload(changes: (String, Option[Json])*): Json.Obj =
+    val base = Map[String, Json](
+      "iss" -> Json.Str(Client),
+      "sub" -> Json.Str(Client),
+      "aud" -> Json.Str(Issuer),
+      "jti" -> Json.Str("jti-1"),
+      "exp" -> at(60),
+    )
+    val merged = changes.foldLeft(base):
+      case (acc, (name, Some(value))) => acc.updated(name, value)
+      case (acc, (name, None)) => acc - name
+    Json.Obj(Chunk.fromIterable(merged))
+
+  private def set(name: String, value: Json): (String, Option[Json]) = name -> Some(value)
+  private def drop(name: String): (String, Option[Json]) = name -> None
+
+  /** Signs the claims exactly as written. Going through a JWS object instead of `JWTClaimsSet`
+    * is what lets a test send `aud` as a one-element array, which Nimbus would otherwise fold
+    * into a string. */
+  private def sign(
+      claims: Json.Obj,
       alg: JWSAlgorithm = JWSAlgorithm.ES256,
-      signer: JWSSigner = ECDSASigner(ecPrivateKey),
+      signer: JWSSigner = ECDSASigner(ecSecret),
       kid: Option[String] = Some("ec-1"),
-      iss: Option[String] = Some(ClientId),
-      sub: Option[String] = Some(ClientId),
-      aud: List[String] = List(Issuer),
-      audArray: Boolean = false,
-      jti: Option[String] = Some("jti-1"),
-      exp: Option[Instant] = Some(now.plusSeconds(60)),
-      nbf: Option[Instant] = None,
-      iat: Option[Instant] = None,
   ): String =
-    val headerBuilder = JWSHeader.Builder(alg)
-    kid.foreach(headerBuilder.keyID)
-    val claimsBuilder = JWTClaimsSet.Builder()
-    iss.foreach(claimsBuilder.issuer)
-    sub.foreach(claimsBuilder.subject)
-    if aud.nonEmpty && !audArray then claimsBuilder.audience(aud.asJava)
-    jti.foreach(claimsBuilder.jwtID)
-    exp.foreach(instant => claimsBuilder.expirationTime(Date.from(instant)))
-    nbf.foreach(instant => claimsBuilder.notBeforeTime(Date.from(instant)))
-    iat.foreach(instant => claimsBuilder.issueTime(Date.from(instant)))
-    if audArray then
-      // Nimbus collapses a one-element `aud` list into a string when it serializes a claims
-      // set, so an array is written into the raw payload instead.
-      val payload = claimsBuilder.build().toJSONObject
-      payload.put("aud", java.util.ArrayList(aud.asJava))
-      val jws = com.nimbusds.jose.JWSObject(headerBuilder.build(), com.nimbusds.jose.Payload(payload))
-      jws.sign(signer)
-      jws.serialize()
-    else
-      val jwt = SignedJWT(headerBuilder.build(), claimsBuilder.build())
-      jwt.sign(signer)
-      jwt.serialize()
+    val header = JWSHeader.Builder(alg)
+    kid.foreach(header.keyID)
+    val jws = JWSObject(header.build(), Payload(claims.toString))
+    jws.sign(signer)
+    jws.serialize()
 
-  private val AllAlgorithms = ClientAssertion.Algorithm.values.toSet
+  private def signed(changes: (String, Option[Json])*): String = sign(payload(changes*))
 
-  private def verify(
+  private def check(
       token: String,
-      publicKeys: JWT.PublicKeys = keys(ecJwk),
-      clientId: String = ClientId,
-      allowedAlgorithms: Set[ClientAssertion.Algorithm] = AllAlgorithms,
-      audience: JwtAudience = Fapi2,
-  ) =
-    ClientAssertion.verify(token, publicKeys, allowedAlgorithms, clientId, audience, now, maxLifetime)
+      keys: JWT.PublicKeys = registered(ecJwk),
+      audience: JwtAudience = fapiAudience,
+      algorithms: Set[ClientAssertion.Algorithm] = AnyAlgorithm,
+  ): IO[Err, ClientAssertion.Assertion] =
+    ClientAssertion.verify(
+      token = token,
+      keys = keys,
+      allowedAlgorithms = algorithms,
+      clientId = Client,
+      audience = audience,
+      now = now,
+      maxLifetime = lifetimeCap,
+    )
 
-  def spec = suite("ClientAssertion")(
-    suite("verify")(
-      test("accepts a well-formed ES256 assertion and returns the claims replay needs") {
-        for result <- verify(assertion()).either
-        yield assertTrue(
+  private def outcome(token: String, audience: JwtAudience = fapiAudience): UIO[Either[Err, ClientAssertion.Assertion]] =
+    check(token, audience = audience).either
+
+  private def metadata(json: String): Json.Obj =
+    json.fromJson[Json.Obj].fold(msg => sys.error(s"fixture is not a JSON object: $msg"), identity)
+
+  // Suites ------------------------------------------------------------------------------------
+
+  private val acceptedSuite = suite("what is accepted")(
+    test("an ES256 assertion yields the jti and the signed expiry for replay bookkeeping") {
+      outcome(signed()).map: result =>
+        assertTrue(
           result.map(_.jti) == Right("jti-1"),
           result.map(_.expiresAt) == Right(now.plusSeconds(60)),
         )
-      },
-      test("accepts PS256 and RS256 assertions signed with a registered RSA key") {
-        for
-          ps256 <- verify(
-            assertion(alg = JWSAlgorithm.PS256, signer = RSASSASigner(rsaPrivateKey), kid = Some("rsa-1")),
-            keys(rsaJwk),
-          ).either
-          rs256 <- verify(
-            assertion(alg = JWSAlgorithm.RS256, signer = RSASSASigner(rsaPrivateKey), kid = Some("rsa-1")),
-            keys(rsaJwk),
-          ).either
-        yield assertTrue(ps256.isRight, rs256.isRight)
-      },
-      test("FAPI 2.0 §5.3.2.1-8: accepts the issuer identifier as a string") {
-        for result <- verify(assertion(aud = List(Issuer))).either
-        yield assertTrue(result.isRight)
-      },
-      test("FAPI 2.0 §5.3.2.1-8: rejects an endpoint URL as the audience") {
-        for result <- verify(assertion(aud = List(TokenEndpoint))).either
-        yield assertTrue(result == Left(ClientAssertion.Error.AudienceMismatch))
-      },
-      test("FAPI 2.0 §5.3.2.1-8: rejects an array, even one naming only the issuer") {
-        for
-          alone <- verify(assertion(aud = List(Issuer), audArray = true)).either
-          withOthers <- verify(assertion(aud = List(Issuer, "https://elsewhere.example"), audArray = true)).either
-        yield assertTrue(
-          alone == Left(ClientAssertion.Error.AudienceMismatch),
-          withOthers == Left(ClientAssertion.Error.AudienceMismatch),
+    },
+    test("PS256 and RS256 signatures from a registered RSA key") {
+      def rsa(alg: JWSAlgorithm) =
+        check(
+          sign(payload(), alg, RSASSASigner(rsaSecret), Some("rsa-1")),
+          keys = registered(rsaJwk),
+        ).either
+      for
+        ps <- rsa(JWSAlgorithm.PS256)
+        rs <- rsa(JWSAlgorithm.RS256)
+      yield assertTrue(ps.isRight, rs.isRight)
+    },
+    test("an iat in the recent past") {
+      outcome(signed(set("iat", at(-30)))).map(r => assertTrue(r.isRight))
+    },
+    test("an assertion minted by issue() under the issuer-only rule") {
+      for
+        token <- ClientAssertion.issue(
+          clientId = Client,
+          audience = Issuer,
+          algorithm = ClientAssertion.Algorithm.ES256,
+          keyId = "ec-1",
+          privateKey = ecSecret,
         )
-      },
-      test("a standard-profile tenant still accepts the endpoint URL, or an array naming an accepted value") {
-        for
-          endpoint <- verify(assertion(aud = List(TokenEndpoint)), audience = Standard).either
-          array <- verify(
-            assertion(aud = List("https://elsewhere.example", TokenEndpoint), audArray = true),
-            audience = Standard,
-          ).either
-        yield assertTrue(endpoint.isRight, array.isRight)
-      },
-      test("rejects an audience naming neither the issuer nor an endpoint") {
-        for
-          fapi2 <- verify(assertion(aud = List("https://elsewhere.example"))).either
-          standard <- verify(assertion(aud = List("https://elsewhere.example")), audience = Standard).either
-        yield assertTrue(
-          fapi2 == Left(ClientAssertion.Error.AudienceMismatch),
-          standard == Left(ClientAssertion.Error.AudienceMismatch),
-        )
-      },
-      test("an assertion minted by issue() passes the FAPI 2.0 audience rule") {
-        for
-          token <- ClientAssertion.issue(ClientId, Issuer, ClientAssertion.Algorithm.ES256, "ec-1", ecPrivateKey)
-          issuedAt <- Clock.instant
-          result <- ClientAssertion.verify(token, keys(ecJwk), AllAlgorithms, ClientId, Fapi2, issuedAt, maxLifetime).either
-        yield assertTrue(result.isRight)
-      },
-      test("rejects an assertion whose iss or sub is not the client being authenticated") {
-        for
-          wrongIss <- verify(assertion(iss = Some("other-client"))).either
-          wrongSub <- verify(assertion(sub = Some("other-client"))).either
-        yield assertTrue(
-          wrongIss == Left(ClientAssertion.Error.IssuerMismatch),
-          wrongSub == Left(ClientAssertion.Error.IssuerMismatch),
-        )
-      },
-      test("rejects an assertion signed by a key the client did not register") {
-        for result <- verify(assertion(kid = None, signer = ECDSASigner(otherEcPrivateKey))).either
-        yield assertTrue(result == Left(ClientAssertion.Error.InvalidSignature))
-      },
-      test("rejects a kid naming no registered key rather than trying the others") {
-        val token = assertion(kid = Some("unknown"))
-        for result <- verify(token, keys(ecJwk, otherEcJwk)).either
-        yield assertTrue(result == Left(ClientAssertion.Error.UnknownKey))
-      },
-      test("finds the right key by kid when several are registered") {
-        for result <- verify(assertion(kid = Some("ec-1")), keys(otherEcJwk, ecJwk)).either
-        yield assertTrue(result.isRight)
-      },
-      test("tries every usable key when the assertion carries no kid") {
-        for result <- verify(assertion(kid = None), keys(otherEcJwk, ecJwk)).either
-        yield assertTrue(result.isRight)
-      },
-      test("rejects an algorithm the deployment does not advertise") {
-        for result <- verify(assertion(), allowedAlgorithms = Set(ClientAssertion.Algorithm.PS256)).either
-        yield assertTrue(result == Left(ClientAssertion.Error.UnsupportedAlgorithm))
-      },
-      test("rejects an HMAC-signed assertion, which is client_secret_jwt and not this method") {
-        val secret = Array.fill[Byte](32)(7)
-        val token = assertion(alg = JWSAlgorithm.HS256, signer = MACSigner(secret), kid = None)
-        for result <- verify(token).either
-        yield assertTrue(result == Left(ClientAssertion.Error.UnsupportedAlgorithm))
-      },
-      test("rejects a key pinned by `alg` to a different algorithm") {
-        val pinned = ECKey.Builder(Curve.P_256, ecPublicKey).keyID("ec-1").algorithm(JWSAlgorithm.ES384).build()
-        for result <- verify(assertion(), keys(pinned)).either
-        yield assertTrue(result == Left(ClientAssertion.Error.UnknownKey))
-      },
-      test("rejects a key registered for encryption") {
-        val encryptionKey =
-          ECKey.Builder(Curve.P_256, ecPublicKey).keyID("ec-1").keyUse(KeyUse.ENCRYPTION).build()
-        for result <- verify(assertion(), keys(encryptionKey)).either
-        yield assertTrue(result == Left(ClientAssertion.Error.UnknownKey))
-      },
-      test("rejects an expired assertion") {
-        for result <- verify(assertion(exp = Some(now.minusSeconds(1)))).either
-        yield assertTrue(result == Left(ClientAssertion.Error.Expired))
-      },
-      test("rejects an exp further out than the lifetime cap, which bounds replay storage") {
-        for result <- verify(assertion(exp = Some(now.plusSeconds(600)))).either
-        yield assertTrue(result == Left(ClientAssertion.Error.LifetimeTooLong))
-      },
-      test("FAPI 2.0 §5.3.2.1-13: accepts nbf/iat up to 60s in the future, refuses them beyond") {
-        def at(seconds: Long) = Some(now.plusSeconds(seconds))
-        for
-          nbf9 <- verify(assertion(nbf = at(9))).either
-          nbf10 <- verify(assertion(nbf = at(10))).either
-          nbf11 <- verify(assertion(nbf = at(11))).either
-          nbf60 <- verify(assertion(nbf = at(60), exp = at(120))).either
-          nbf61 <- verify(assertion(nbf = at(61), exp = at(120))).either
-          iat10 <- verify(assertion(iat = at(10))).either
-          iat60 <- verify(assertion(iat = at(60), exp = at(120))).either
-          iat61 <- verify(assertion(iat = at(61), exp = at(120))).either
-        yield assertTrue(
-          nbf9.isRight,
-          nbf10.isRight,
-          nbf11.isRight,
-          nbf60.isRight,
-          nbf61 == Left(ClientAssertion.Error.NotYetValid),
-          iat10.isRight,
-          iat60.isRight,
-          iat61 == Left(ClientAssertion.Error.IssuedInFuture),
-        )
-      },
-      test("accepts an iat in the past") {
-        for result <- verify(assertion(iat = Some(now.minusSeconds(30)))).either
-        yield assertTrue(result.isRight)
-      },
-      test("requires the claims replay protection and expiry depend on") {
-        for
-          noJti <- verify(assertion(jti = None)).either
-          noExp <- verify(assertion(exp = None)).either
-          noIss <- verify(assertion(iss = None)).either
-          noSub <- verify(assertion(sub = None)).either
-          noAud <- verify(assertion(aud = Nil)).either
-        yield assertTrue(
-          noJti == Left(ClientAssertion.Error.MissingClaim("jti")),
-          noExp == Left(ClientAssertion.Error.MissingClaim("exp")),
-          noIss == Left(ClientAssertion.Error.MissingClaim("iss")),
-          noSub == Left(ClientAssertion.Error.MissingClaim("sub")),
-          noAud == Left(ClientAssertion.Error.MissingClaim("aud")),
-        )
-      },
-      test("rejects something that is not a JWS at all") {
-        for result <- verify("not-a-jwt").either
-        yield assertTrue(result == Left(ClientAssertion.Error.NotJWT))
-      },
-    ),
-    suite("Algorithm.fromMetadata")(
-      test("reads the advertised set off the metadata document") {
-        val document = """{"token_endpoint_auth_signing_alg_values_supported":["RS256"]}"""
-        for parsed <- ZIO.fromEither(zio.json.ast.Json.decoder.decodeJson(document))
-        yield assertTrue(
-          ClientAssertion.Algorithm.fromMetadata(parsed.asInstanceOf[zio.json.ast.Json.Obj]) ==
-            Set(ClientAssertion.Algorithm.RS256),
-        )
-      },
-      test("falls back only where the document does not name the field") {
-        for
-          empty <- ZIO.fromEither(zio.json.ast.Json.decoder.decodeJson("{}"))
-          unknown <- ZIO.fromEither(
-            zio.json.ast.Json.decoder.decodeJson(
-              """{"token_endpoint_auth_signing_alg_values_supported":["EdDSA"]}""",
-            ),
-          )
-        yield assertTrue(
-          ClientAssertion.Algorithm.fromMetadata(empty.asInstanceOf[zio.json.ast.Json.Obj]) ==
-            ClientAssertion.Algorithm.Default,
-          ClientAssertion.Algorithm.fromMetadata(unknown.asInstanceOf[zio.json.ast.Json.Obj]).isEmpty,
-        )
-      },
-    ),
+        stamp <- Clock.instant
+        result <- ClientAssertion.verify(
+          token = token,
+          keys = registered(ecJwk),
+          allowedAlgorithms = AnyAlgorithm,
+          clientId = Client,
+          audience = fapiAudience,
+          now = stamp,
+          maxLifetime = lifetimeCap,
+        ).either
+      yield assertTrue(result.isRight)
+    },
+  )
+
+  private val audienceSuite = suite("audience")(
+    test("fapi: the issuer as a string is the only accepted form") {
+      outcome(signed(set("aud", Json.Str(Issuer)))).map(r => assertTrue(r.isRight))
+    },
+    test("fapi: an endpoint URL is refused") {
+      outcome(signed(set("aud", Json.Str(TokenUrl)))).map(r => assertTrue(r == Left(ClientAssertion.Error.AudienceMismatch)))
+    },
+    test("fapi: an array is refused even when it names only the issuer") {
+      for
+        single <- outcome(signed(set("aud", Json.Arr(Json.Str(Issuer)))))
+        pair <- outcome(signed(set("aud", Json.Arr(Json.Str(Issuer), Json.Str("https://other.example")))))
+      yield assertTrue(
+        single == Left(ClientAssertion.Error.AudienceMismatch),
+        pair == Left(ClientAssertion.Error.AudienceMismatch),
+      )
+    },
+    test("standard: the endpoint URL as a string is accepted") {
+      outcome(signed(set("aud", Json.Str(TokenUrl))), lenientAudience).map(r => assertTrue(r.isRight))
+    },
+    test("standard: an array passes on one accepted member, foreign siblings notwithstanding") {
+      val mixed = Json.Arr(Json.Str("https://foreign.example"), Json.Str(TokenUrl))
+      outcome(signed(set("aud", mixed)), lenientAudience).map(r => assertTrue(r.isRight))
+    },
+    test("a foreign audience string is refused under both policies") {
+      val foreign = signed(set("aud", Json.Str("https://foreign.example")))
+      for
+        strict <- outcome(foreign, fapiAudience)
+        lenient <- outcome(foreign, lenientAudience)
+      yield assertTrue(
+        strict == Left(ClientAssertion.Error.AudienceMismatch),
+        lenient == Left(ClientAssertion.Error.AudienceMismatch),
+      )
+    },
+    test("an array of only foreign names is refused under the lenient policy") {
+      val foreign = Json.Arr(Json.Str("https://a.example"), Json.Str("https://b.example"))
+      outcome(signed(set("aud", foreign)), lenientAudience)
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.AudienceMismatch)))
+    },
+    test("repeated array members collapse and still count as the one name they are") {
+      val repeated = Json.Arr(Json.Str(TokenUrl), Json.Str(TokenUrl))
+      outcome(signed(set("aud", repeated)), lenientAudience).map(r => assertTrue(r.isRight))
+    },
+    // Nimbus decodes the whole claim set before the raw `aud` reader runs, so a wrongly typed aud
+    // never reaches it: the token is rejected as not a JWT.
+    test("a number, an object, or an array holding a non-string cannot be decoded at all") {
+      val shapes = List(
+        Json.Num(7),
+        Json.Obj("x" -> Json.Str(Issuer)),
+        Json.Arr(Json.Str(Issuer), Json.Num(1)),
+        Json.Bool(true),
+      )
+      ZIO.foreach(shapes)(shape => outcome(signed(set("aud", shape)), lenientAudience)).map: results =>
+        assertTrue(results == shapes.map(_ => Left(ClientAssertion.Error.NotJWT)))
+    },
+    test("an empty array names nobody and counts as missing") {
+      outcome(signed(set("aud", Json.Arr())), lenientAudience)
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("aud"))))
+    },
+    test("the Set[String] overload behaves as an any-of policy") {
+      val viaSet = ClientAssertion.verify(
+        token = signed(set("aud", Json.Str(TokenUrl))),
+        keys = registered(ecJwk),
+        allowedAlgorithms = AnyAlgorithm,
+        clientId = Client,
+        acceptedAudiences = Set(Issuer, TokenUrl),
+        now = now,
+        maxLifetime = lifetimeCap,
+      ).either
+      val refused = ClientAssertion.verify(
+        token = signed(set("aud", Json.Str("https://foreign.example"))),
+        keys = registered(ecJwk),
+        allowedAlgorithms = AnyAlgorithm,
+        clientId = Client,
+        acceptedAudiences = Set(Issuer, TokenUrl),
+        now = now,
+        maxLifetime = lifetimeCap,
+      ).either
+      for
+        ok <- viaSet
+        no <- refused
+      yield assertTrue(ok.isRight, no == Left(ClientAssertion.Error.AudienceMismatch))
+    },
+  )
+
+  private val timingSuite = suite("timing claims")(
+    test("exp in the past is expired, and exp equal to now already is") {
+      for
+        past <- outcome(signed(set("exp", at(-1))))
+        exactlyNow <- outcome(signed(set("exp", at(0))))
+      yield assertTrue(
+        past == Left(ClientAssertion.Error.Expired),
+        exactlyNow == Left(ClientAssertion.Error.Expired),
+      )
+    },
+    test("the lifetime cap is inclusive: now + cap passes, one second more does not") {
+      val cap = lifetimeCap.toSeconds
+      for
+        edge <- outcome(signed(set("exp", at(cap))))
+        beyond <- outcome(signed(set("exp", at(cap + 1))))
+      yield assertTrue(
+        edge.isRight,
+        beyond == Left(ClientAssertion.Error.LifetimeTooLong),
+      )
+    },
+    test("FutureLeeway is sixty seconds") {
+      assertTrue(ClientAssertion.FutureLeeway == 60.seconds)
+    },
+    test("nbf may lead by up to the leeway and no further (FAPI 2.0 5.3.2.1-13)") {
+      def run(lead: Long) = outcome(signed(set("exp", at(120)), set("nbf", at(lead))))
+      for
+        within <- ZIO.foreach(List(9L, 10L, 11L, 60L))(run)
+        beyond <- run(61)
+      yield assertTrue(
+        within.forall(_.isRight),
+        beyond == Left(ClientAssertion.Error.NotYetValid),
+      )
+    },
+    test("iat may lead by up to the leeway and no further") {
+      def run(lead: Long) = outcome(signed(set("exp", at(120)), set("iat", at(lead))))
+      for
+        within <- ZIO.foreach(List(10L, 60L))(run)
+        beyond <- run(61)
+      yield assertTrue(
+        within.forall(_.isRight),
+        beyond == Left(ClientAssertion.Error.IssuedInFuture),
+      )
+    },
+  )
+
+  private val claimSuite = suite("claims")(
+    test("each of jti, exp, iss, sub and aud is required, and the error names it") {
+      ZIO.foreach(List("jti", "exp", "iss", "sub", "aud")): name =>
+        outcome(signed(drop(name))).map(name -> _)
+      .map: results =>
+        assertTrue(results.forall((name, result) => result == Left(ClientAssertion.Error.MissingClaim(name))))
+    },
+    // Same reason as for aud: the claim set fails to decode before any single claim is read.
+    test("a claim of the wrong type makes the token undecodable rather than missing a claim") {
+      for
+        iss <- outcome(signed(set("iss", Json.Num(5))))
+        jti <- outcome(signed(set("jti", Json.Arr())))
+        exp <- outcome(signed(set("exp", Json.Str("soon"))))
+      yield assertTrue(
+        iss == Left(ClientAssertion.Error.NotJWT),
+        jti == Left(ClientAssertion.Error.NotJWT),
+        exp == Left(ClientAssertion.Error.NotJWT),
+      )
+    },
+    test("iss and sub must both be the client being authenticated") {
+      for
+        iss <- outcome(signed(set("iss", Json.Str("someone-else"))))
+        sub <- outcome(signed(set("sub", Json.Str("someone-else"))))
+      yield assertTrue(
+        iss == Left(ClientAssertion.Error.IssuerMismatch),
+        sub == Left(ClientAssertion.Error.IssuerMismatch),
+      )
+    },
+  )
+
+  private val keySuite = suite("keys and algorithms")(
+    test("a signature by a key the client never registered") {
+      outcome(sign(payload(), signer = ECDSASigner(strangerSecret), kid = None))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.InvalidSignature)))
+    },
+    test("a kid that names no registered key is not retried against the others") {
+      check(sign(payload(), kid = Some("missing")), keys = registered(ecJwk, strangerJwk)).either
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.UnknownKey)))
+    },
+    test("the kid selects among several registered keys") {
+      check(signed(), keys = registered(strangerJwk, ecJwk)).either.map(r => assertTrue(r.isRight))
+    },
+    test("without a kid every usable key is tried") {
+      check(sign(payload(), kid = None), keys = registered(strangerJwk, ecJwk)).either
+        .map(r => assertTrue(r.isRight))
+    },
+    test("an algorithm outside the advertised set") {
+      check(signed(), algorithms = Set(ClientAssertion.Algorithm.PS256)).either
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.UnsupportedAlgorithm)))
+    },
+    test("HMAC is client_secret_jwt and is not recognised here") {
+      val token = sign(payload(), JWSAlgorithm.HS256, MACSigner(Array.fill[Byte](32)(7)), kid = None)
+      outcome(token).map(r => assertTrue(r == Left(ClientAssertion.Error.UnsupportedAlgorithm)))
+    },
+    test("a key pinned to another alg is unusable") {
+      val pinned = ECKey.Builder(Curve.P_256, ecPublic).keyID("ec-1").algorithm(JWSAlgorithm.ES384).build()
+      check(signed(), keys = registered(pinned)).either
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.UnknownKey)))
+    },
+    test("a key registered for encryption is unusable") {
+      val encryption = ECKey.Builder(Curve.P_256, ecPublic).keyID("ec-1").keyUse(KeyUse.ENCRYPTION).build()
+      check(signed(), keys = registered(encryption)).either
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.UnknownKey)))
+    },
+    test("text that is not a JWS") {
+      outcome("not-a-jwt").map(r => assertTrue(r == Left(ClientAssertion.Error.NotJWT)))
+    },
+    test("a JWS whose payload is not a JSON object") {
+      val jws = JWSObject(JWSHeader.Builder(JWSAlgorithm.ES256).keyID("ec-1").build(), Payload("[1,2]"))
+      jws.sign(ECDSASigner(ecSecret))
+      outcome(jws.serialize()).map(r => assertTrue(r == Left(ClientAssertion.Error.NotJWT)))
+    },
+  )
+
+  /** The order in which independent defects are reported is observable, and callers audit it. */
+  private val orderSuite = suite("order of checks")(
+    test("algorithm is judged before the signature") {
+      val forged = sign(payload(), signer = ECDSASigner(strangerSecret))
+      check(forged, algorithms = Set(ClientAssertion.Algorithm.RS256)).either
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.UnsupportedAlgorithm)))
+    },
+    test("signature is judged before any claim") {
+      val forged = sign(payload(set("iss", Json.Str("someone-else"))), signer = ECDSASigner(strangerSecret))
+      outcome(forged).map(r => assertTrue(r == Left(ClientAssertion.Error.InvalidSignature)))
+    },
+    test("a missing claim is reported ahead of a mismatched issuer") {
+      outcome(signed(set("iss", Json.Str("someone-else")), drop("jti")))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("jti"))))
+    },
+    test("issuer mismatch is reported ahead of audience mismatch") {
+      outcome(signed(set("iss", Json.Str("someone-else")), set("aud", Json.Str("https://x.example"))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.IssuerMismatch)))
+    },
+    test("audience mismatch is reported ahead of expiry") {
+      outcome(signed(set("aud", Json.Str("https://x.example")), set("exp", at(-5))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.AudienceMismatch)))
+    },
+    test("expiry is reported ahead of a premature nbf") {
+      outcome(signed(set("exp", at(-5)), set("nbf", at(500))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.Expired)))
+    },
+    test("an excessive lifetime is reported ahead of a premature nbf") {
+      outcome(signed(set("exp", at(3600)), set("nbf", at(500))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.LifetimeTooLong)))
+    },
+    test("a premature nbf is reported ahead of a premature iat") {
+      outcome(signed(set("nbf", at(500)), set("iat", at(500))))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.NotYetValid)))
+    },
+  )
+
+  private val algorithmMetadataSuite = suite("Algorithm.fromMetadata")(
+    test("reads the advertised names") {
+      val document = metadata("""{"token_endpoint_auth_signing_alg_values_supported":["RS256"]}""")
+      assertTrue(ClientAssertion.Algorithm.fromMetadata(document) == Set(ClientAssertion.Algorithm.RS256))
+    },
+    test("only an absent field means the default; a field of unknown names means nothing is allowed") {
+      val absent = metadata("{}")
+      val unknown = metadata("""{"token_endpoint_auth_signing_alg_values_supported":["EdDSA"]}""")
+      assertTrue(
+        ClientAssertion.Algorithm.fromMetadata(absent) == ClientAssertion.Algorithm.Default,
+        ClientAssertion.Algorithm.fromMetadata(unknown).isEmpty,
+      )
+    },
+  )
+
+  def spec = suite("ClientAssertion")(
+    suite("verify")(acceptedSuite, audienceSuite, timingSuite, claimSuite, keySuite, orderSuite),
+    algorithmMetadataSuite,
   )

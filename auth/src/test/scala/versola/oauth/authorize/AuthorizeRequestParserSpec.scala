@@ -4,7 +4,7 @@ import versola.auth.TestEnvConfig
 import versola.oauth.authorize.model.*
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.*
-import versola.oauth.client.model.SecurityProfile
+import versola.oauth.clientauth.InMemoryClientAssertionRepository
 import versola.oauth.model.{
   CodeChallenge,
   CodeChallengeMethod,
@@ -28,6 +28,9 @@ import zio.json.ast.Json
 import zio.prelude.{NonEmptyList, NonEmptySet}
 import zio.test.*
 
+import com.nimbusds.jose.jwk.Curve
+import java.security.KeyPairGenerator
+import java.security.interfaces.ECPrivateKey
 import java.util.UUID
 
 object AuthorizeRequestParserSpec extends UnitSpecBase:
@@ -115,10 +118,10 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
     val defaults = Seq(
       "iss" -> Json.Str(clientId),
       "aud" -> Json.Str(TestEnvConfig.coreConfig.jwt.issuer),
-      // A minute ahead of the test clock, which starts at the epoch.
-      "exp" -> Json.Num(60),
+      // The test clock starts at the epoch: valid from it, for a minute.
       "nbf" -> Json.Num(0),
-      "jti" -> Json.Str(java.util.UUID.randomUUID().toString),
+      "exp" -> Json.Num(60),
+      "jti" -> Json.Str(UUID.randomUUID().toString),
       "client_id" -> Json.Str(clientId),
       "redirect_uri" -> Json.Str(redirectUri.encode),
       "response_type" -> Json.Str("code"),
@@ -129,6 +132,29 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
     )
     val overridden = overrides.map(_._1).toSet
     defaults.filterNot((name, _) => overridden.contains(name)) ++ overrides
+
+  private def signedObject(overrides: (String, Json)*): String = requestObject(requestObjectClaims(overrides*)*)()
+
+  /** An object with some default claims left out, for the cases about a claim being absent. */
+  private def signedObjectWithout(omitting: Set[String]): String =
+    requestObject(requestObjectClaims().filterNot((name, _) => omitting.contains(name))*)()
+
+  /** A GET /authorize carrying only the request object and the client_id, plus any extras. */
+  private def jarRequest(token: String, extra: (String, String)*): Request =
+    Request.get(URL.root.addQueryParams(Map("client_id" -> clientId.toString, "request" -> token) ++ extra))
+
+  /** What the configuration must answer for a request object to be resolved for `client`. */
+  private def jarSetup(
+      env: Env,
+      client: OAuthClientRecord = clientWithJwks,
+      profile: SecurityProfile = SecurityProfile.standard,
+  ): UIO[Unit] =
+    for
+      _ <- env.configuration.find.succeedsWith(Some(client))
+      _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
+      _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
+      _ <- env.configuration.getSecurityProfile.succeedsWith(profile)
+    yield ()
 
   private val paymentType = AuthorizationDetailTypeRecord(
     tenantId = tenantId,
@@ -165,7 +191,7 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
     val requestObjectService = RequestObjectService.Impl(
       TestEnvConfig.coreConfig,
       configuration,
-      versola.oauth.clientauth.InMemoryClientAssertionRepository.make,
+      InMemoryClientAssertionRepository.make,
     )
     val parser = AuthorizeRequestParser.Impl(
       TestEnvConfig.coreConfig,
@@ -775,8 +801,8 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         val env = Env()
         val request = Request.get(URL.root.addQueryParams(validParams ++ Map("response_type" -> "code id_token")))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           result <- env.parser.parse(request).either
         yield assertTrue(result == Left(Error.UnsupportedResponseType(
           clientId,
@@ -790,8 +816,8 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         val env = Env()
         val request = Request.get(URL.root.addQueryParams(validParams))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           result <- env.parser.parse(request).either
         yield assertTrue(result.exists(_.responseType == NonEmptySet(ResponseTypeEntry.Code)))
       },
@@ -999,18 +1025,11 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
       },
     ),
     suite("request object (JAR)")(
-      test("takes the request from a signed request object") {
+      test("a fapi2 client's signed object supplies the client, redirect, scope and state") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims()*)(),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-          result <- env.parser.parse(request)
+          _ <- jarSetup(env, profile = SecurityProfile.fapi2)
+          result <- env.parser.parse(jarRequest(signedObject()))
         yield assertTrue(
           result.clientId == clientId,
           result.redirectUri == redirectUri,
@@ -1018,156 +1037,166 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
           result.state.contains(State("from-the-object")),
         )
       },
-      test("uses only what the object carries, never a query parameter repeating or adding to it") {
+      test("only the object counts: a query parameter that contradicts or adds to it is ignored") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims()*)(),
-          // Both a contradiction of a signed parameter and an addition the object never made.
-          "scope" -> "openid email",
-          "nonce" -> "injected-nonce",
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+          _ <- jarSetup(env)
+          request = jarRequest(signedObject(), "scope" -> "openid email", "nonce" -> "injected-nonce")
           result <- env.parser.parse(request)
         yield assertTrue(
           result.scope == Set(ScopeToken("openid"), ScopeToken("profile")),
           result.nonce.isEmpty,
         )
       },
-      test("refuses the same request object presented a second time (#358)") {
+      test("the same object presented twice is refused the second time (standard tenant)") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims()*)(),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
+          _ <- jarSetup(env)
+          request = jarRequest(signedObject("jti" -> Json.Str("single-use")))
           first <- env.parser.parse(request).either
           replay <- env.parser.parse(request).either
         yield assertTrue(first.isRight, replay == Left(Error.InvalidRequestObject("jti replayed")))
-          .label("a by-value object has no one-time request_uri, so its jti is what makes it single-use")
       },
-      test("a standard-profile tenant whose issuer ends in a slash still accepts the endpoint audience, without a double slash") {
+      // The cases below flip the profile on one environment. The replay guard is shared, which is
+      // safe only because the fapi2 refusal happens before the jti is recorded.
+      test("an object with no jti is refused under fapi2 and admitted under standard") {
+        val anonymous = signedObjectWithout(Set("jti"))
         val env = Env()
-        val config = TestEnvConfig.coreConfig
-        val slashed = config.copy(jwt = config.jwt.copy(issuer = config.jwt.issuer.stripSuffix("/") + "/"))
-        val service = RequestObjectService.Impl(
-          config = slashed,
-          configurationService = env.configuration,
-          replayGuard = versola.oauth.clientauth.InMemoryClientAssertionRepository.make,
+        for
+          _ <- jarSetup(env, profile = SecurityProfile.fapi2)
+          strict <- env.parser.parse(jarRequest(anonymous)).either
+          _ <- jarSetup(env, profile = SecurityProfile.standard)
+          lenient <- env.parser.parse(jarRequest(anonymous)).either
+        yield assertTrue(strict == Left(Error.InvalidRequestObject("no jti")), lenient.isRight)
+      },
+      test("an object with no nbf is refused under fapi2 and admitted under standard") {
+        val undated = signedObjectWithout(Set("nbf"))
+        val env = Env()
+        for
+          _ <- jarSetup(env, profile = SecurityProfile.fapi2)
+          strict <- env.parser.parse(jarRequest(undated)).either
+          _ <- jarSetup(env, profile = SecurityProfile.standard)
+          lenient <- env.parser.parse(jarRequest(undated)).either
+        yield assertTrue(
+          strict == Left(Error.InvalidRequestObject(RequestObject.Error.MissingClaim("nbf").toString)),
+          lenient.isRight,
         )
+      },
+      test("the audience rule follows the tenant's profile: the endpoint URL passes under standard only") {
+        val issuer = TestEnvConfig.coreConfig.jwt.issuer
+        val addressedToEndpoint = signedObject("aud" -> Json.Str(issuer + "/authorize"), "jti" -> Json.Str("aud-1"))
+        val env = Env()
+        for
+          _ <- jarSetup(env, profile = SecurityProfile.fapi2)
+          strict <- env.parser.parse(jarRequest(addressedToEndpoint)).either
+          _ <- jarSetup(env, profile = SecurityProfile.standard)
+          lenient <- env.parser.parse(jarRequest(addressedToEndpoint)).either
+        yield assertTrue(
+          strict == Left(Error.InvalidRequestObject(RequestObject.Error.AudienceMismatch.toString)),
+          lenient.isRight,
+        )
+      },
+      test("a standard-profile issuer ending in a slash is matched with and without it, and the endpoint is not doubled") {
+        val config = TestEnvConfig.coreConfig
         val base = config.jwt.issuer.stripSuffix("/")
+        val env = Env()
+        val service = RequestObjectService.Impl(
+          config = config.copy(jwt = config.jwt.copy(issuer = base + "/")),
+          configurationService = env.configuration,
+          replayGuard = InMemoryClientAssertionRepository.make,
+        )
         def resolve(aud: String) =
           service.resolve(Map(
             "client_id" -> Chunk(clientId.toString),
-            "request" -> Chunk(requestObject(requestObjectClaims("aud" -> Json.Str(aud))*)()),
+            "request" -> Chunk(signedObject("aud" -> Json.Str(aud))),
           )).either
+        val mismatch = Left(Error.InvalidRequestObject(RequestObject.Error.AudienceMismatch.toString))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
-          endpoint <- resolve(base + "/authorize")
-          plainIssuer <- resolve(base)
-        yield assertTrue(endpoint.isRight, plainIssuer.isRight)
+          _ <- jarSetup(env)
+          endpoint <- resolve(s"$base/authorize")
+          bareIssuer <- resolve(base)
+          issuerAsConfigured <- resolve(s"$base/")
+          doubledSlash <- resolve(s"$base//authorize")
+          trailingSlash <- resolve(s"$base/authorize/")
+        yield assertTrue(
+          endpoint.isRight,
+          bareIssuer.isRight,
+          issuerAsConfigured.isRight,
+          doubledSlash == mismatch,
+          trailingSlash == mismatch,
+        )
       },
-      test("under fapi2, refuses a request object with no jti to guard against replay") {
+      test("a numeric claim arrives as the parameter it stands for") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims().filterNot(_._1 == "jti")*)(),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-          result <- env.parser.parse(request).either
-        yield assertTrue(result == Left(Error.InvalidRequestObject("no jti")))
-      },
-      test("a standard-profile tenant still admits a request object with no jti") {
-        val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims().filterNot(_._1 == "jti")*)(),
-        )))
-        for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
-          result <- env.parser.parse(request).either
-        yield assertTrue(result.isRight)
-      },
-      test("carries a numeric claim through as the parameter it stands for") {
-        val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims("max_age" -> Json.Num(300))*)(),
-        )))
-        for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-          result <- env.parser.parse(request)
+          _ <- jarSetup(env)
+          result <- env.parser.parse(jarRequest(signedObject("max_age" -> Json.Num(300))))
         yield assertTrue(result.maxAge.contains(300L))
       },
-      test("rejects an object naming a different client than the request around it") {
+      test("an object naming another client than the request around it is refused") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims("client_id" -> Json.Str("other-client"))*)(),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-          result <- env.parser.parse(request).either
+          _ <- jarSetup(env)
+          result <- env.parser.parse(jarRequest(signedObject("client_id" -> Json.Str("other-client")))).either
         yield assertTrue(result == Left(Error.InvalidRequestObject(RequestObject.Error.ClientIdMismatch.toString)))
       },
-      test("rejects an object signed by a key the client never registered") {
+      test("an object signed with a key the client never registered is refused") {
+        val generator = KeyPairGenerator.getInstance("EC")
+        generator.initialize(Curve.P_256.toECParameterSpec)
+        val foreignKey = generator.generateKeyPair().getPrivate.asInstanceOf[ECPrivateKey]
         val env = Env()
-        val generator = java.security.KeyPairGenerator.getInstance("EC")
-        generator.initialize(com.nimbusds.jose.jwk.Curve.P_256.toECParameterSpec)
-        val foreignKey = generator.generateKeyPair().getPrivate.asInstanceOf[java.security.interfaces.ECPrivateKey]
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims()*)(foreignKey),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientWithJwks))
-          _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
-          _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-          result <- env.parser.parse(request).either
+          _ <- jarSetup(env)
+          result <- env.parser.parse(jarRequest(requestObject(requestObjectClaims()*)(foreignKey))).either
         yield assertTrue(result == Left(Error.InvalidRequestObject(RequestObject.Error.InvalidSignature.toString)))
       },
-      test("rejects a request object from a client that registered no key to sign one with") {
+      test("an object from a client that registered no key is refused") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(Map(
-          "client_id" -> clientId.toString,
-          "request" -> requestObject(requestObjectClaims()*)(),
-        )))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
-          result <- env.parser.parse(request).either
+          _ <- jarSetup(env, client = clientRecord)
+          result <- env.parser.parse(jarRequest(signedObject())).either
         yield assertTrue(result == Left(Error.InvalidRequestObject("the client has no usable registered JWK Set")))
+      },
+      test("a request parameter sent twice is refused") {
+        val env = Env()
+        for
+          _ <- jarSetup(env)
+          result <- env.requestObjectService.resolve(Map(
+            "client_id" -> Chunk(clientId.toString),
+            "request" -> Chunk(signedObject(), signedObject()),
+          )).either
+        yield assertTrue(result == Left(Error.InvalidRequestObject("the request parameter was sent more than once")))
+      },
+      test("an object without exactly one client_id beside it is refused before any lookup") {
+        val env = Env()
+        for
+          _ <- jarSetup(env)
+          missing <- env.requestObjectService.resolve(Map("request" -> Chunk(signedObject()))).either
+          doubled <- env.requestObjectService.resolve(Map(
+            "client_id" -> Chunk(clientId.toString, clientId.toString),
+            "request" -> Chunk(signedObject()),
+          )).either
+        yield assertTrue(
+          missing == Left(Error.InvalidRequestObject("no single client_id accompanies the request object")),
+          doubled == Left(Error.InvalidRequestObject("no single client_id accompanies the request object")),
+          env.configuration.find.calls.isEmpty,
+        )
+      },
+      test("a client the configuration does not know is refused") {
+        val env = Env()
+        for
+          _ <- env.configuration.find.succeedsWith(None)
+          result <- env.requestObjectService.resolve(Map(
+            "client_id" -> Chunk(clientId.toString),
+            "request" -> Chunk(signedObject()),
+          )).either
+        yield assertTrue(result == Left(Error.InvalidRequestObject("no such client")))
       },
       test("a plain request is left alone by the request object step") {
         val env = Env()
-        val request = Request.get(URL.root.addQueryParams(validParams))
         for
           _ <- env.configuration.find.succeedsWith(Some(clientRecord))
-          result <- env.parser.parse(request)
+          result <- env.parser.parse(Request.get(URL.root.addQueryParams(validParams)))
         yield assertTrue(
           result.clientId == clientId,
           env.configuration.getRequestObjectSigningAlgorithms.calls.isEmpty,
@@ -1198,7 +1227,6 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
           _ <- env.configuration.find.succeedsWith(Some(clientWithJwks.copy(requireSignedRequestObject = true)))
           _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
           _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
           result <- env.parser.parse(request)
         yield assertTrue(result.clientId == clientId)
       },
@@ -1238,7 +1266,6 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
           _ <- env.configuration.find.succeedsWith(Some(clientWithJwks.copy(requirePushedAuthorizationRequests = true)))
           _ <- env.configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
           _ <- env.configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
           result <- env.parser.parse(request).either
         yield assertTrue(result.left.map(_.getClass) == Left(classOf[Error.PushedAuthorizationRequired]))
       },
@@ -1360,12 +1387,12 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
       },
     ),
     suite("code_challenge")(
-      test("rejects a missing code_challenge") {
+      test("a fapi2 client that omits code_challenge is refused") {
         val env = Env()
         val request = Request.get(URL.root.addQueryParams(validParams - "code_challenge"))
         for
-          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
           result <- env.parser.parse(request).either
         yield assertTrue(result == Left(Error.CodeChallengeMissing(
           clientId,
@@ -1379,7 +1406,6 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         val request = Request.get(URL.root.addQueryParams(validParams - "code_challenge" - "code_challenge_method"))
         for
           _ <- env.configuration.find.succeedsWith(Some(clientRecord))
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
           result <- env.parser.parse(request)
         yield assertTrue(result.codeChallenge.isEmpty, result.codeChallengeMethod.isEmpty)
       },
@@ -1416,7 +1442,6 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         val request = Request.get(URL.root.addQueryParams(validParams - "code_challenge" - "code_challenge_method"))
         for
           _ <- env.configuration.find.succeedsWith(Some(clientRecord.copy(authMethod = AuthMethod.none)))
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
           result <- env.parser.parse(request).either
         yield assertTrue(result == Left(Error.CodeChallengeMissing(
           clientId,
@@ -1434,7 +1459,6 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         )
         for
           _ <- env.configuration.find.succeedsWith(Some(native))
-          _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
           result <- env.parser.parse(request).either
         yield assertTrue(result == Left(Error.CodeChallengeMissing(
           clientId,
