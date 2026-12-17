@@ -115,17 +115,12 @@ object SutSchema:
     ),
   )
 
-  /** A warm mobile session's server-side half (§10 step 6): `refresh_tokens.id` is what
-    * `OAuthTokenService.refreshAccessToken` looks the presented token up by, and every other
-    * column here is exactly what a real `authorization_code` exchange writes into the row --
-    * see [[SeedRows.refreshTokens]] for where each value comes from.
+  /** A warm session's refresh token (dev spec §10 step 6), in auth's database.
     *
-    * `rotated_at`, `idempotency_key`, `requested_claims`, `ui_locales`, `nonce`, `acr`, `cnf` and
-    * `authorization_details` are all nullable and left NULL: they are either rotation/replay
-    * bookkeeping a fresh chain has none of yet, or RFC 9396/9449 features this campaign's clients
-    * never request (§B: Bearer tokens only, no DPoP, no `authorization_details` parameter).
-    * `amr`/`auth_time` are `NOT NULL` and always written, matching what auth itself would have
-    * recorded for the credential the user actually logged in with.
+    * Every column is written, nullable ones as explicit NULLs, so that the guard sees the whole
+    * table and a column auth adds later shows up as a finding rather than as a row that quietly
+    * lacks it. There is deliberately no foreign key from this table to `users`, which is why
+    * [[SutWriter]] deletes it explicitly and before `users`.
     */
   val refreshTokens: SeededTable = SeededTable(
     owner = SchemaOwner.Auth,
@@ -168,22 +163,18 @@ object SutSchema:
   )
 
   /** Write order, and therefore also the reverse of the delete order. `users` first because
-    * `user_roles.user_id` references it; `refreshTokens` last of auth's tables for the same
-    * reason -- it references `users.id` too, just without a declared foreign key (see
-    * `refresh_tokens`'s migration).
+    * every other auth table refers to it by `user_id`; `user_index` is in the other database and
+    * so independent of the rest.
     */
-  val all: List[SeededTable] = List(users, userPasswords, userRoles, passkeys, refreshTokens, userIndex)
+  val all: List[SeededTable] =
+    List(users, userPasswords, userRoles, passkeys, refreshTokens, userIndex)
 
   def tablesOwnedBy(owner: SchemaOwner): List[SeededTable] = all.filter(_.owner == owner)
 
   /** Derived from [[all]] rather than listed, so a seeded table in a service this object does not
     * yet name cannot be added without its migrations directory joining the fingerprint. That is
-    * the reason `edge/implementations/postgres/migrations` is absent today despite dev spec §3.4
-    * naming it: §10 step 6's warm-start sessions are implemented for the mobile/auth half only
-    * (`refreshTokens` above) -- the web half, an edge-side `EDGE_SESSION`, is not, so fingerprinting
-    * edge's directory would fail the guard on every unrelated edge migration. A guard that cries
-    * wolf gets its expectation file regenerated without being read, which costs more than it buys.
-    * Implementing the web half adds an `Edge` owner here and the directory follows.
+    * the reason `edge/implementations/postgres/migrations` is absent today despite dev spec §3.4:
+    * no edge table is seeded, so an edge migration cannot invalidate anything written here.
     */
   val fingerprintedMigrationDirectories: List[String] =
     all.map(_.owner).distinct.sortBy(_.service).map(_.migrationsDirectory)

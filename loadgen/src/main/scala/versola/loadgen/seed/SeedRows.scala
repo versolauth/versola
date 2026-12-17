@@ -1,7 +1,10 @@
 package versola.loadgen.seed
 
 import versola.loadgen.model.{CredentialKind, Platform, SessionKind, VirtualUser}
+import versola.loadgen.provision.CampaignBlueprint
 import versola.loadgen.store.StoreCodes
+import zio.json.*
+import zio.json.ast.Json
 
 import java.time.Instant
 import java.util.UUID
@@ -104,19 +107,12 @@ object SeedRows:
 
   /** `refresh_tokens (id, family_id, rotated_at, idempotency_key, session_id, public_session_id,
     * user_id, client_id, audience, scope, issued_at, expires_at, requested_claims, ui_locales,
-    * nonce, acr, amr, auth_time, cnf, authorization_details)` -- a warm mobile session's
-    * server-side half (§10 step 6).
+    * nonce, acr, amr, auth_time, cnf, authorization_details)`
     *
-    * `rotated_at`/`idempotency_key` NULL: a chain that has never rotated has no predecessor and
-    * no in-flight retry to recover onto. `requested_claims`/`ui_locales`/`nonce`/`acr`/`cnf`/
-    * `authorization_details` NULL: features a real login of these clients never exercises (no
-    * `acr_values` on a first login, no DPoP/mTLS binding, no RFC 9396 request) -- see
-    * [[RefreshTokenMaterial]].
-    *
-    * `audience` and `scope` are handed in rather than derived here, because both are the
-    * *campaign's* values (every client audience-listed on every resource, `offline_access`
-    * always requested), and this module has no business re-deriving what
-    * [[versola.loadgen.provision.CampaignBlueprint]] already computed once.
+    * A row shaped like the one `/token` writes for a fresh login: nothing rotated, no nonce or
+    * claims request, `auth_time` the moment of issue. `cnf` is the sender-constraint auth
+    * checks on the first refresh, so it carries the user's DPoP thumbprint or stays NULL on a
+    * bearer campaign.
     */
   def refreshTokens(
       seeded: SeededUser,
@@ -128,44 +124,35 @@ object SeedRows:
       now: Instant,
       expiresAt: Instant,
   ): String =
-    val row = CopyRow.empty
+    val cnf = material.dpopJkt.map(jkt => Json.Obj("jkt" -> Json.Str(jkt)).toJson)
+    val identity = CopyRow.empty
       .bytes(material.tokenMac)
       .text(base64Url(material.familyId))
-      .nullValue()
-      .nullValue()
+      .nullValue() // rotated_at
+      .nullValue() // idempotency_key
       .bytes(material.sessionMac)
       .text(base64Url(material.publicSessionId))
       .uuid(seeded.sutUserId)
       .text(clientId)
+    val grant = identity
       .textArray(audience)
       .textArray(scope)
       .instant(now)
       .instant(expiresAt)
-      .nullValue()
-      .nullValue()
-      .nullValue()
-      .nullValue()
-      .text(amr.map(value => "\"" + value + "\"").mkString("[", ",", "]"))
+    // requested_claims, ui_locales, nonce, acr: none of them applies to a seeded login.
+    val authentication = nulls(grant, 4)
+      .text(amr.toJson)
       .instant(now)
-    val withCnf = material.dpopJkt.fold(row.nullValue())(jkt => row.text("{\"jkt\":\"" + jkt + "\"}"))
-    withCnf.nullValue().render
+      .optionalText(cnf)
+    nulls(authentication, 1).render // authorization_details
 
   /** `vu_sessions (id, user_id, kind, client_id, refresh_token, edge_cookie, sso_session,
     * access_expires_at, refresh_expires_at, acr, auth_time, generation, refresh_generation,
-    * shard)` -- the emulator's own half of the same warm session, matching
-    * `SessionRunner.mobileRow`'s shape for a freshly logged-in one field for field, except:
+    * shard)`
     *
-    *   - `accessExpiresAt = now`, not `now.plus(accessTokenTtl)`: a session seeded before the
-    *     campaign starts must present as already due for a refresh the first time a driver
-    *     touches it, not as one that can still coast on its access token. That is the entire
-    *     point of warming it (see [[Seeder]]'s doc on §10 step 6).
-    *   - `edgeCookie`/`ssoSession` are both NULL: this session never ran a conversation, so it
-    *     has neither, matching [[refreshTokens]]'s equally-NULL `acr`/`cnf` -- a resumed session
-    *     without an `ssoSession` cannot silently reauthorize or step up and falls back to a
-    *     fresh login the first time one of those is needed, same as a real session whose SSO
-    *     cookie expired first.
-    *   - `generation = refreshGeneration = 0`: a chain that has never rotated, exactly as
-    *     `mobileRow` starts one.
+    * The shape `SessionRunner` writes after a fresh mobile login, except that the access token
+    * is already expired: a seeded session is due for a refresh the first time a driver touches
+    * it, which is the point of warming it.
     */
   def vuSessions(
       seeded: SeededUser,
@@ -175,68 +162,54 @@ object SeedRows:
       refreshExpiresAt: Instant,
   ): String =
     val user = seeded.user
-    CopyRow.empty
+    val session = CopyRow.empty
       .long(user.id)
       .long(user.id)
       .short(StoreCodes.sessionKind.encode(SessionKind.MobileToken))
       .text(clientId)
       .text(base64Url(material.rawToken))
-      .nullValue()
-      .nullValue()
+    // edge_cookie and sso_session: a mobile session has neither.
+    nulls(session, 2)
       .instant(now)
       .instant(refreshExpiresAt)
-      .nullValue()
+      .nullValue() // acr
       .instant(now)
+      // Nothing has rotated, so both generations start at zero.
       .long(0L)
       .long(0L)
       .short(user.shard.toShort)
       .render
 
-  /** `vu_sessions_columns` the row above fills, mirroring [[vuUsersCopyStatement]]'s reasoning:
-    * the emulator's own schema, shared ownership with the store, not part of the §3.4 coupling.
+  /** `vu_sessions` as the `COPY` statement names its columns; like [[vuUsersCopyStatement]], the
+    * emulator's own table and so not part of [[SutSchema]].
     */
   val vuSessionsCopyStatement: String =
     "COPY vu_sessions (id, user_id, kind, client_id, refresh_token, edge_cookie, sso_session, " +
       "access_expires_at, refresh_expires_at, acr, auth_time, generation, refresh_generation, shard) " +
       "FROM STDIN WITH (FORMAT csv, NULL '')"
 
-  /** Only the mobile cohort: web's `full-login-probability` of 0.85 deliberately favours a fresh
-    * login over a resumed cookie session (§2.3), so warming a web session would be warming
-    * traffic the design already sends through the front door. Mobile's 0.033 is the inverse bet
-    * -- almost every arrival should find a session -- and a freshly-seeded population that has
-    * never arrived once has nothing to resume, which is the ratio problem §10 step 6 exists to
-    * fix (see [[Seeder]]).
-    */
-  def needsWarmSession(user: VirtualUser): Boolean = user.platform == Platform.Mobile
-
-  /** The mobile client id a warm session's credential kind logs in with, matching
-    * `SessionRunner.mobileLogin`'s own dispatch (`clients.mobileClientFor`) so a resumed session
-    * presents to the same client its first login would have.
-    */
+  /** The client a mobile user logs in as, outside any namespace. */
   def mobileClientId(credential: CredentialKind): String =
-    mobileClientId(versola.loadgen.provision.CampaignBlueprint.Names(None), credential)
+    mobileClientId(CampaignBlueprint.Names(None), credential)
 
   /** [[mobileClientId]] under the campaign's namespace (`seed.namespace`, which has to be the
     * `provision.namespace` the clients were registered with). */
-  def mobileClientId(names: versola.loadgen.provision.CampaignBlueprint.Names, credential: CredentialKind): String =
-    import names.*
+  def mobileClientId(names: CampaignBlueprint.Names, credential: CredentialKind): String =
     credential match
-      case CredentialKind.Otp => mobileOtpClientId
-      case CredentialKind.OtpPassword => mobileOtpPasswordClientId
-      case CredentialKind.Passkey => mobilePasskeyClientId
+      case CredentialKind.Otp => names.mobileOtpClientId
+      case CredentialKind.OtpPassword => names.mobileOtpPasswordClientId
+      case CredentialKind.Passkey => names.mobilePasskeyClientId
 
-  /** RFC 8176 `amr` for the credential kind a warm session's login would have produced --
-    * [[versola.oauth.client.model.AuthMethodRef]]'s own doc: "OTP → `{otp, sms}`, passkey →
-    * `{swk, user}`". `pwd` alone for the password cohort: `mobile-otp-password`'s primary step is
-    * the password, not the OTP that gates enrolling it (§B).
-    */
+  /** RFC 8176 `amr` values for the factor the credential stands for. */
   def amrFor(credential: CredentialKind): List[String] = credential match
     case CredentialKind.Otp => List("otp", "sms")
     case CredentialKind.OtpPassword => List("pwd")
     case CredentialKind.Passkey => List("swk", "user")
 
-  private def base64Url(bytes: Array[Byte]): String =
-    java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
+  /** Only the mobile cohort is warmed: web's full-login probability already favours a fresh
+    * login, so a warm web session would be one nothing ever resumes.
+    */
+  def needsWarmSession(user: VirtualUser): Boolean = user.platform == Platform.Mobile
 
   /** `user_index (id, phone)` */
   def userIndex(seeded: SeededUser): String =
@@ -289,3 +262,9 @@ object SeedRows:
   def needsPassword(user: VirtualUser): Boolean = user.credential == CredentialKind.OtpPassword
 
   def needsPasskey(user: VirtualUser): Boolean = user.credential == CredentialKind.Passkey
+
+  private def base64Url(bytes: Array[Byte]): String =
+    java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
+
+  private def nulls(row: CopyRow, count: Int): CopyRow =
+    (0 until count).foldLeft(row)((current, _) => current.nullValue())

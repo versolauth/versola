@@ -174,9 +174,9 @@ case class CoordinatorClientConfig(url: String, pollInterval: Duration)
   * dispatch asserts it is present for `driver`.
   *
   * @param mobileRedirectUri
-  *   the redirect the three mobile clients' authorization codes come back on -- a claimed
-  *   `https` URI (App Links / Universal Links), since central refuses private-use schemes at
-  *   registration. One value for all three because `provision` registers one.
+  *   the redirect URI the mobile clients authorize with. A claimed `https` URI (App Links /
+  *   Universal Links): central rejects private-use schemes and non-loopback HTTP at
+  *   registration, so a value like `versola://callback` fails `provision` with a 400.
   * @param scope
   *   requested on every authorization. `offline_access` in particular is what makes §2.3's 96.7%
   *   refresh path exist at all -- a scope string without it produces a campaign of full logins
@@ -551,10 +551,10 @@ case class ProvisionConfig(
       * [[provisionerSecret]] when both are set; one of the two is required.
       */
     provisionerPrivateKey: Option[Config.Secret] = None,
-    /** Where the three mobile clients' authorization codes are redirected -- a claimed `https`
-      * URI, as a real native app would register (App Links / Universal Links). Central refuses a
-      * private-use scheme (`versola://...`) and plain HTTP to a non-loopback host at registration
-      * (FAPI 2.0 §5.3.2.2), so a config still naming one fails `provision` with a 400.
+    /** The redirect URI registered on the mobile clients. It has to be a claimed `https` URI (an
+      * Android App Link or iOS Universal Link): central refuses a private-use scheme such as
+      * `versola://` and plain HTTP to a non-loopback host at registration (FAPI 2.0 §5.3.2.2),
+      * and `provision` then fails with a 400.
       */
     mobileRedirectUri: String,
     resources: ProvisionResourcesConfig,
@@ -657,34 +657,20 @@ case class SeedConfig(
     /** `provision.namespace` of the same campaign: the warm sessions are issued to the namespaced
       * clients, and a token seeded for another client id is refused at the first refresh. */
     namespace: Option[String] = None,
-    /** `seed.warm-sessions` (§10 step 6), absent by default: an existing `seed` config with no
-      * such block seeds exactly as it always has, mobile users included, no `refresh_tokens` row
-      * and no `vu_sessions` row for any of them. Present, it turns on [[BulkTokenMinter]] for the
-      * mobile cohort -- see [[Seeder]]'s doc for why mobile only and [[WarmSessionSeedConfig]]
-      * for what it needs.
-      */
-    warmSessions: Option[WarmSessionSeedConfig],
+    /** Absent: the population is seeded without `refresh_tokens` and `vu_sessions` rows. Present:
+      * the mobile cohort starts with a warm session each (dev spec §10 step 6). */
+    warmSessions: Option[WarmSessionSeedConfig] = None,
 )
 
-/** @param refreshTokensSecret
-  *   auth's `REFRESH_TOKENS_SECRET`. MACs the same way `OAuthTokenService.refreshAccessToken`
-  *   does (`SecurityService.mac`, BLAKE3), so a raw token the seeder mints and one auth issued
-  *   through a real exchange verify identically -- see [[BulkTokenMinter]]. Wrong, and a warm
-  *   session's `refresh_tokens.id` does not match what auth recomputes on the user's first
-  *   resume, and the very login the seeding was meant to skip happens anyway, just one
-  *   `invalid_grant` later.
+/** What the seeder needs to write a refresh token auth will accept (`seed.warm-sessions`).
+  *
+  * @param refreshTokensSecret
+  *   auth's `REFRESH_TOKENS_SECRET`, the same base64url string and the same 32 bytes: the token
+  *   MAC stored as `refresh_tokens.id` is only found again if it is keyed identically
   * @param sessionsSecret
-  *   auth's `SESSIONS_SECRET`. MACs `refresh_tokens.session_id` (`SessionService.macOf`) -- not
-  *   read back on a refresh exchange (`OAuthTokenService.refreshAccessToken` never queries
-  *   `sso_sessions`), so a warm session's value never has to resolve to a real one, but it must
-  *   still be *shaped* like a genuine MAC for the same reason [[SeedConfig.passwordsSecret]]
-  *   must: a wrong secret here is invisible until someone reads `refresh_tokens` expecting
-  *   auth's own MAC.
+  *   auth's `SESSIONS_SECRET`, likewise, for `refresh_tokens.session_id`
   * @param audience
-  *   the resolved resource URIs (`core`/`pay`/`notify`) every client is audience-listed on, in
-  *   [[versola.loadgen.provision.CampaignBlueprint]]'s own order -- not re-read from
-  *   `provision`, which is `Option` and need not be part of a resumed seed run's config, so this
-  *   duplicates the three URIs the same way `tenantId` already duplicates `provision`'s.
+  *   the resource URIs the campaign's clients are audience-listed on, as central resolves them
   */
 case class WarmSessionSeedConfig(
     refreshTokensSecret: Secret.Bytes32,
@@ -714,6 +700,11 @@ object SeedConfig:
     for
       _ <- positive("hash-parallelism", config.hashParallelism)
       _ <- positive("batch-size", config.batchSize)
+      _ <- Either.cond(
+        config.warmSessions.forall(_.audience.nonEmpty),
+        (),
+        "seed.warm-sessions.audience must name at least one resource URI",
+      )
     yield config
 
   /** Anchored in the companion for the same reason [[StoreConfig]]'s is: deriving this needs a
@@ -729,10 +720,8 @@ object SeedConfig:
   given DeriveConfig[Secret.Bytes16] = DeriveConfig[String]
     .mapOrFail(SecretConfig.fixedLength(Secret.Bytes16))
 
-  /** Same idiom as [[Secret.Bytes16]]'s, at auth's other secret length: `REFRESH_TOKENS_SECRET`
-    * and `SESSIONS_SECRET` are both 32 bytes (`CoreConfig.security`), base64url like every other
-    * secret auth reads.
-    */
+  /** The 32-byte secrets of `seed.warm-sessions`, decoded and checked like the pepper above, and
+    * for the same reason: they have to be the very bytes auth reads from its environment. */
   given DeriveConfig[Secret.Bytes32] = DeriveConfig[String]
     .mapOrFail(SecretConfig.fixedLength(Secret.Bytes32))
 
