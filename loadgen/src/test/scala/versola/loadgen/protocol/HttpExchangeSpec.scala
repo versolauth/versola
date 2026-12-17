@@ -5,34 +5,54 @@ import zio.http.*
 import zio.stream.ZStream
 import zio.test.*
 
-/** `HttpExchange.send` is the one call site every protocol client goes through (its own doc
-  * comment), so a gap in its timeout would be a gap for all of them at once. `requestTimeout`
-  * wraps `client.batched.request(...)` and not the `response.body.asString` that follows it,
-  * which would leave the body read unbounded if `batched` streamed lazily -- it does not (it
-  * reads the whole response, body included, before resolving), so the timeout already covers
-  * both today. This guards that property explicitly, rather than leaving it an unstated fact
-  * about a dependency `HttpExchange` does not otherwise assert.
+/** The single HTTP call site: its timeout has to bound the whole exchange, and its retry has to
+  * stay inside the narrow case where repeating a request cannot do anything twice.
   */
 object HttpExchangeSpec extends ZIOSpecDefault:
 
-  override def aspects: Chunk[TestAspectAtLeastR[TestEnvironment]] = Chunk(TestAspect.withLiveClock)
+  private val requestTimeout: Duration = 500.millis
 
-  private val requestTimeout = 500.millis
-
-  /** Answers with a `200` immediately, then drips its body slowly enough to outlast
-    * `requestTimeout` well before it finishes -- the shape of a SUT that answered promptly but
-    * stalled serving the page, not one that never answered at all.
+  /** One byte every two seconds after an immediate 200: the headers arrive at once, so only a
+    * timeout that also covers reading the body notices that the response never finishes.
     */
-  private val slowBodyRoute: Routes[Any, Nothing] =
-    Routes(
-      Method.GET / "slow" -> handler:
-        Response(body = Body.fromStreamChunked(ZStream.fromIterable("partial".getBytes.toIndexedSeq).schedule(Schedule.spaced(2.seconds)))),
-    )
+  private val stalledBody: Body =
+    Body.fromStreamChunked(ZStream.repeatZIO(ZIO.sleep(2.seconds).as(1.toByte)))
 
-  private val fastRoute: Routes[Any, Nothing] =
-    Routes(Method.GET / "fast" -> handler(Response.text("ok")))
+  private val routes: Routes[Any, Nothing] = Routes(
+    Method.GET / "slow" -> handler(Response(Status.Ok, Headers.empty, stalledBody)),
+    Method.GET / "fast" -> handler(Response.text("ok")),
+  )
+
+  private def exchange: ZIO[TestClient & Client, Nothing, HttpExchange] =
+    for
+      _ <- TestClient.addRoutes(routes)
+      client <- ZIO.service[Client]
+    yield HttpExchange(client, requestTimeout)
 
   def spec = suite("HttpExchange")(
+    test("gives up on a response whose body stalls, within the timeout") {
+      for
+        http <- exchange
+        started <- Clock.nanoTime
+        outcome <- http.send(Request.get(URL.decode("http://sut.test/slow").toOption.get)).either
+        elapsed <- Clock.nanoTime.map(end => Duration.fromNanos(end - started))
+      yield assertTrue(
+        outcome.left.exists(_.isInstanceOf[ProtocolError.Transport]),
+        elapsed < 1500.millis,
+      )
+    },
+    test("hands back a response whose body arrives promptly") {
+      for
+        http <- exchange
+        received <- http.send(Request.get(URL.decode("http://sut.test/fast").toOption.get))
+      yield assertTrue(received.status == Status.Ok, received.body == "ok")
+    },
+    test("an unrouted path comes back as a 404 response, not as a transport failure") {
+      for
+        http <- exchange
+        outcome <- http.send(Request.get(URL.decode("http://sut.test/absent").toOption.get)).either
+      yield assertTrue(outcome.map(_.status) == Right(Status.NotFound))
+    },
     // The unanswered request on a connection the far side retired is repeated for a safe method
     // and never for a POST, whose form may not be replayable (a code, a refresh token).
     test("repeats a GET or HEAD whose connection was closed under it, and nothing else") {
@@ -72,29 +92,4 @@ object HttpExchangeSpec extends ZIOSpecDefault:
         refusedAttempts == 1,
       )
     },
-    test("times out a request whose body stalls, not just one whose headers never arrive") {
-      for
-        _ <- TestClient.addRoutes(slowBodyRoute)
-        client <- ZIO.service[Client]
-        exchange = HttpExchange(client, requestTimeout)
-        start <- Clock.instant
-        result <- exchange.send(Request.get(URL.decode("http://sut.test/slow").toOption.get)).either
-        elapsed <- Clock.instant.map(java.time.Duration.between(start, _))
-      yield assertTrue(
-        result.isLeft,
-        result.left.exists(_.isInstanceOf[ProtocolError.Transport]),
-        // Generous relative to requestTimeout so this isn't flaky on a loaded CI box, but far
-        // short of the slow route's own 2s-per-byte schedule -- the failure this proves is
-        // "bounded by requestTimeout", not merely "eventually fails".
-        elapsed.toMillis < 1500,
-      )
-    },
-    test("a response whose body arrives promptly still succeeds") {
-      for
-        _ <- TestClient.addRoutes(fastRoute)
-        client <- ZIO.service[Client]
-        exchange = HttpExchange(client, requestTimeout)
-        result <- exchange.send(Request.get(URL.decode("http://sut.test/fast").toOption.get))
-      yield assertTrue(result.status == Status.Ok, result.body == "ok")
-    },
-  ).provide(TestClient.layer)
+  ).provide(TestClient.layer) @@ TestAspect.withLiveClock

@@ -72,7 +72,6 @@ object SeederSmokeSpec extends ZIOSpecDefault:
     // Four batches over 1,000 users, so the batch loop, the per-batch transaction and the
     // resume boundary are all exercised rather than degenerating into one pass.
     batchSize = 250,
-    warmSessions = None,
   )
 
   private case class Harness(
@@ -81,7 +80,6 @@ object SeederSmokeSpec extends ZIOSpecDefault:
       auth: Connection,
       central: Connection,
       security: SecurityService,
-      random: SecureRandom,
   )
 
   private val harness: ZIO[Scope, Throwable, Harness] =
@@ -98,15 +96,14 @@ object SeederSmokeSpec extends ZIOSpecDefault:
         minter = None,
         storeQueries = StoreQueries(store),
       )
-    yield Harness(services, store, sut.auth, sut.central, security, random)
+    yield Harness(services, store, sut.auth, sut.central, security)
 
   private def truncate(harness: Harness): Task[Unit] =
     for
-      _ <- harness.store.connect(sql"TRUNCATE TABLE vu_users".update.run()).unit
-      _ <- harness.store.connect(sql"TRUNCATE TABLE vu_sessions".update.run()).unit
-      _ <- ZIO.foreachDiscard(List("user_passwords", "passkeys", "user_roles", "refresh_tokens", "users"))(table =>
-        SutDatabases.statement(harness.auth, s"TRUNCATE TABLE $table CASCADE"),
-      )
+      _ <- harness.store.connect:
+        sql"TRUNCATE TABLE vu_users, vu_sessions".update.run()
+      _ <- ZIO.foreachDiscard(List("user_passwords", "passkeys", "user_roles", "refresh_tokens", "users")): table =>
+        SutDatabases.statement(harness.auth, s"TRUNCATE TABLE $table CASCADE")
       _ <- SutDatabases.statement(harness.central, "TRUNCATE TABLE user_index")
     yield ()
 
@@ -165,8 +162,64 @@ object SeederSmokeSpec extends ZIOSpecDefault:
 
     override def atomically[A](effect: Task[A]): Task[A] = delegate.atomically(effect)
 
-  private def seedOnce(harness: Harness) =
-    truncate(harness) *> Seeder.run(harness.services, population, seedConfig, None)
+  /** A normal run over whatever the store and the SUT already hold: no warm sessions. */
+  private def rerun(harness: Harness): Task[Unit] =
+    Seeder.run(harness.services, population, seedConfig, None)
+
+  /** The same run from empty tables, which is what a test that is not about resuming starts from:
+    * the scratch databases outlive a spec, and the store's one in particular is not recreated.
+    */
+  private def seedOnce(harness: Harness): Task[Unit] =
+    truncate(harness) *> rerun(harness)
+
+  private val mockUris = List("http://mockapi-core:8100", "http://mockapi-pay:8100")
+
+  private val warmConfig = WarmSessionConfig(
+    audience = mockUris,
+    scope = List("openid", "profile", "phone", "offline_access"),
+    refreshTokenTtl = 30.days,
+    names = versola.loadgen.provision.CampaignBlueprint.Names(None),
+  )
+
+  /** `harness` with a token minter on two distinct 32-byte secrets. */
+  private def withMinter(harness: Harness): ZIO[Scope, Throwable, SeedServices] =
+    SecureRandom.live.build.map(_.get[SecureRandom]).map: random =>
+      val secret = (offset: Int) => Secret.Bytes32(Array.tabulate(32)(index => (index + offset).toByte))
+      harness.services.copy(
+        minter = Some(BulkTokenMinter(harness.security, random, secret(1), secret(101), 4, None)),
+      )
+
+  private val mobileUsers: Vector[VirtualUser] =
+    (1L to population.target).toVector
+      .map(PopulationPlan.userOf(population, shardCount, _))
+      .filter(_.platform == Platform.Mobile)
+
+  /** One line per row of a query, whatever its columns, so a before/after comparison is `==`. */
+  private def lines(connection: Connection, query: String): Task[List[String]] =
+    ZIO.attemptBlocking:
+      val statement = connection.prepareStatement(query)
+      try
+        val rows = statement.executeQuery()
+        try
+          val width = rows.getMetaData.getColumnCount
+          Iterator
+            .continually(rows.next())
+            .takeWhile(identity)
+            .map(_ => (1 to width).map(column => String.valueOf(rows.getString(column))).mkString("|"))
+            .toList
+        finally rows.close()
+      finally statement.close()
+
+  private def authSessionRows(harness: Harness): Task[List[String]] =
+    lines(harness.auth, "SELECT encode(id, 'hex'), user_id, client_id, issued_at FROM refresh_tokens ORDER BY user_id")
+
+  private def storeSessionRows(harness: Harness): Task[List[String]] =
+    harness.store.connect:
+      sql"""SELECT user_id::text || '|' || refresh_token || '|' || generation::text || '|' || refresh_generation::text
+              FROM vu_sessions ORDER BY user_id""".query[String].run().toList
+
+  private def storeSessionCount(harness: Harness): Task[Long] =
+    harness.store.connect(sql"SELECT count(*) FROM vu_sessions".query[Long].run().head)
 
   def spec = suite("SeederSmokeSpec")(
     test("seeds 1,000 users into every table the campaign's login flows read") {
@@ -317,16 +370,19 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             _ <- harness.store.connect(
               sql"SELECT pg_stat_reset_single_table_counters('vu_users'::regclass::oid)".query[Option[String]].run(),
             )
-            _ <- Seeder.run(harness.services, population, seedConfig, None)
+            _ <- rerun(harness)
             counts <- ZIO.foreach(authTables)(analyzed(harness.auth, _))
             index <- analyzed(harness.central, "user_index")
             // The emulator's own table too: the coordinator's population counts are a
             // `GROUP BY state` over it on a 60 s timer, which is a sequential scan of 10M rows
             // if the planner thinks the table is empty.
-            vuUsers <- harness.store.connect:
-              sql"""SELECT count(*) FROM pg_stat_user_tables WHERE relname = 'vu_users'
-                      AND last_analyze IS NOT NULL""".query[Long].run().head
-            .repeatUntil(_ == 1L).timeout(20.seconds).map(_.getOrElse(0L))
+            vuUsers <- harness.store
+              .connect:
+                sql"""SELECT count(*) FROM pg_stat_user_tables WHERE relname = 'vu_users'
+                        AND last_analyze IS NOT NULL""".query[Long].run().head
+              .repeatUntil(_ == 1L)
+              .timeout(20.seconds)
+              .map(_.getOrElse(0L))
           yield assertTrue(counts == List(1L, 1L, 1L, 1L), index == 1L, vuUsers == 1L)
     },
     // Resume, which is what makes a run that dies at user 640,000 affordable. Deleting the last
@@ -338,7 +394,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
           for
             _ <- seedOnce(harness)
             _ <- harness.store.connect(sql"DELETE FROM vu_users WHERE id > 750".update.run()).unit
-            resumed <- Seeder.run(harness.services, population, seedConfig, None).exit
+            resumed <- rerun(harness).exit
             users <- count(harness.auth, "SELECT count(*) FROM users")
             index <- count(harness.central, "SELECT count(*) FROM user_index")
             passwords <- count(harness.auth, "SELECT count(*) FROM user_passwords")
@@ -363,7 +419,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             _ <- seedOnce(harness)
             // Only the emulator's table, exactly as crash recovery would leave it.
             _ <- harness.store.connect(sql"TRUNCATE TABLE vu_users".update.run()).unit
-            again <- Seeder.run(harness.services, population, seedConfig, None).exit
+            again <- rerun(harness).exit
             users <- count(harness.auth, "SELECT count(*) FROM users")
             roles <- count(harness.auth, "SELECT count(*) FROM user_roles")
             passwords <- count(harness.auth, "SELECT count(*) FROM user_passwords")
@@ -390,9 +446,6 @@ object SeederSmokeSpec extends ZIOSpecDefault:
           for
             _ <- truncate(harness)
             calls <- Ref.make(0)
-            // The second COPY of the second batch: `users` of batch one is call 1, and each batch
-            // issues five against auth (users, user_passwords, user_roles, passkeys,
-            // refresh_tokens), so this lands inside batch two with batch one committed.
             crashing = harness.services.copy(
               sut = SutWriter(
                 Flaky(CopySink.OfConnection(harness.auth), 7, calls),
@@ -401,7 +454,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
               ),
             )
             crashed <- Seeder.run(crashing, population, seedConfig, None).exit
-            resumed <- Seeder.run(harness.services, population, seedConfig, None).exit
+            resumed <- rerun(harness).exit
             users <- count(harness.auth, "SELECT count(*) FROM users")
             roles <- count(harness.auth, "SELECT count(*) FROM user_roles")
             index <- count(harness.central, "SELECT count(*) FROM user_index")
@@ -415,51 +468,90 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             states == Map(VirtualUserState.Registered -> population.target),
           )
     },
-    // §10 step 6's retrofit path: `seed.warm-sessions` turned on *after* a population already
-    // exists must still reach it, since `run`'s own batch loop only ever covers ids the store
-    // does not have yet. The one thing this has to prove that the schema guard and the live
-    // `/token` exchange do not: that reaching an already-seeded id does not regenerate its
-    // passkey (PopulationPlan's doc: the one seeded value that is *not* a pure function of the
-    // id) or its password hash, both of which a second `write` would otherwise silently rotate.
-    test("backfills warm sessions onto an existing population without touching its passwords or passkeys") {
+    // Retrofitting warm sessions onto a population seeded without them (dev spec §10 step 6): what
+    // is already there is not touched, and each mobile user ends up with one token and one session.
+    test("a backfill warms the mobile cohort and leaves every credential as it was") {
       ZIO.scoped:
         harness.flatMap: harness =>
-          val warmConfig = WarmSessionConfig(
-            audience = List("http://mockapi-core.test:8110", "http://mockapi-pay.test:8120"),
-            scope = List("openid", "profile", "phone", "offline_access"),
-            refreshTokenTtl = 30.days,
-            names = versola.loadgen.provision.CampaignBlueprint.Names(None),
-          )
-          val minter = BulkTokenMinter(
-            harness.security,
-            harness.random,
-            Secret.Bytes32(Array.tabulate(32)(index => (index * 11 + 5).toByte)),
-            Secret.Bytes32(Array.tabulate(32)(index => (index * 13 + 7).toByte)),
-            4,
-            None,
-          )
           val passwordUser = cohort(CredentialKind.OtpPassword).head
-          val passwordUserId = PopulationPlan.sutUserIdOf(passwordUser.id)
           val passkeyUser = cohort(CredentialKind.Passkey).head
-          val mobileCount = (1L to population.target).count(id => PopulationPlan.userOf(population, shardCount, id).platform == Platform.Mobile)
+          def credentials =
+            for
+              stored <- storedPassword(harness.auth, PopulationPlan.sutUserIdOf(passwordUser.id))
+              passkeys <- count(
+                harness.auth,
+                s"SELECT count(*) FROM passkeys WHERE user_id = '${PopulationPlan.sutUserIdOf(passkeyUser.id)}'",
+              )
+            yield (stored.hash.toList, stored.salt.toList, passkeys)
           for
             _ <- seedOnce(harness)
-            beforePassword <- storedPassword(harness.auth, passwordUserId)
-            beforePasskey <- count(harness.auth, s"SELECT count(*) FROM passkeys WHERE user_id = '${PopulationPlan.sutUserIdOf(passkeyUser.id)}'")
-            withMinter = harness.services.copy(minter = Some(minter))
-            // No new ids: population.target is unchanged, so run's own batch loop seeds nothing
-            // and only the backfill below has anything to do.
-            _ <- Seeder.run(withMinter, population, seedConfig, Some(warmConfig))
-            afterPassword <- storedPassword(harness.auth, passwordUserId)
-            afterPasskey <- count(harness.auth, s"SELECT count(*) FROM passkeys WHERE user_id = '${PopulationPlan.sutUserIdOf(passkeyUser.id)}'")
-            refreshTokens <- count(harness.auth, "SELECT count(*) FROM refresh_tokens")
-            vuSessions <- harness.store.connect(sql"SELECT count(*) FROM vu_sessions".query[Long].run().head)
+            before <- credentials
+            services <- withMinter(harness)
+            backfilled <- Seeder.run(services, population, seedConfig, Some(warmConfig)).exit
+            after <- credentials
+            tokens <- count(harness.auth, "SELECT count(*) FROM refresh_tokens")
+            sessions <- storeSessionCount(harness)
           yield assertTrue(
-            afterPassword.hash.sameElements(beforePassword.hash),
-            afterPassword.salt == beforePassword.salt,
-            afterPasskey == beforePasskey,
-            refreshTokens == mobileCount,
-            vuSessions == mobileCount,
+            backfilled.isSuccess,
+            before == after,
+            tokens == mobileUsers.size.toLong,
+            sessions == mobileUsers.size.toLong,
+          )
+    },
+    // A campaign rotates refresh tokens, so a session that is already there may no longer be the
+    // one the seeder wrote; a second backfill that replaced it would strand a live session.
+    test("a second backfill leaves a hand-rotated warm user's rows as they are, and the counts at the mobile cohort") {
+      ZIO.scoped:
+        harness.flatMap: harness =>
+          val rotated = mobileUsers.head
+          val rotatedSutId = PopulationPlan.sutUserIdOf(rotated.id)
+          for
+            _ <- seedOnce(harness)
+            services <- withMinter(harness)
+            _ <- Seeder.run(services, population, seedConfig, Some(warmConfig))
+            _ <- SutDatabases.statement(
+              harness.auth,
+              s"UPDATE refresh_tokens SET id = decode(repeat('ab', 32), 'hex') WHERE user_id = '$rotatedSutId'",
+            )
+            _ <- harness.store.connect:
+              sql"""UPDATE vu_sessions SET refresh_token = 'rotated-by-hand', generation = 7, refresh_generation = 3
+                      WHERE user_id = ${rotated.id}""".update.run()
+            authBefore <- authSessionRows(harness)
+            storeBefore <- storeSessionRows(harness)
+            second <- Seeder.run(services, population, seedConfig, Some(warmConfig)).exit
+            authAfter <- authSessionRows(harness)
+            storeAfter <- storeSessionRows(harness)
+          yield assertTrue(
+            second.isSuccess,
+            authBefore.exists(_.startsWith("abababab")),
+            storeBefore.exists(_.contains("rotated-by-hand")),
+            authAfter == authBefore,
+            storeAfter == storeBefore,
+            authAfter.size == mobileUsers.size,
+            storeAfter.size == mobileUsers.size,
+          )
+    },
+    // Without a minter there is nothing to draw new tokens with, so the backfill has no business
+    // removing the ones that exist.
+    test("a backfill with no token minter deletes nothing") {
+      ZIO.scoped:
+        harness.flatMap: harness =>
+          for
+            _ <- seedOnce(harness)
+            services <- withMinter(harness)
+            _ <- Seeder.run(services, population, seedConfig, Some(warmConfig))
+            authBefore <- authSessionRows(harness)
+            storeBefore <- storeSessionRows(harness)
+            skipped <- Seeder.run(services.copy(minter = None), population, seedConfig, Some(warmConfig)).exit
+            authAfter <- authSessionRows(harness)
+            storeAfter <- storeSessionRows(harness)
+            users <- count(harness.auth, "SELECT count(*) FROM users")
+          yield assertTrue(
+            skipped.isSuccess,
+            authBefore.size == mobileUsers.size,
+            authAfter == authBefore,
+            storeAfter == storeBefore,
+            users == population.target,
           )
     },
   ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)

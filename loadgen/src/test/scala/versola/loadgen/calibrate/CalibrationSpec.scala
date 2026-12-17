@@ -173,7 +173,7 @@ object CalibrationSpec extends ZIOSpecDefault:
     * the scope it built the layer in as soon as that effect returns, so a client acquired inside
     * `stubServer` would already have been shut down by the time the first arrival used it.
     */
-  private val tracingLayer: ULayer[Tracing] =
+  private val noopTracing: ULayer[Tracing] =
     ZLayer.make[Tracing](
       Tracing.live(logAnnotated = false),
       OpenTelemetry.contextZIO,
@@ -181,9 +181,8 @@ object CalibrationSpec extends ZIOSpecDefault:
     )
 
   private val sut: ZLayer[Any, Throwable, Server & Client] =
-    (tracingLayer >>> LoadgenHttpClient.live) ++
-      ((ZLayer.succeed(Server.Config.default.onAnyOpenPort) ++
-        ZLayer.succeed(NettyConfig.default)) >>> Server.customized)
+    val server = ZLayer.succeed(Server.Config.default.onAnyOpenPort) ++ ZLayer.succeed(NettyConfig.default)
+    (noopTracing >>> LoadgenHttpClient.live) ++ (server >>> Server.customized)
 
   private val bearer: EdgeCredential = EdgeCredential.Bearer(AccessToken("calibration"))
 
