@@ -4,7 +4,7 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
-import versola.central.CentralConfig
+import versola.central.{CentralConfig, TestClients}
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.challenges.{
   ChallengeSettingsRecord,
@@ -12,7 +12,6 @@ import versola.central.configuration.challenges.{
   ChallengeSettingsService,
   MtlsCertificateEncoding,
 }
-import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
   AuthFactor,
@@ -55,45 +54,9 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
   /** The stored `central-admin` a previous boot left behind, varying only the one column
     * [[BootstrapService.authMethodMismatch]] reads. */
   private def centralAdminRecord(authMethod: AuthMethod): OAuthClientRecord =
-    OAuthClientRecord(
-      id = ClientId(CentralConfig.centralClientId),
-      tenantId = CentralConfig.defaultTenantId,
-      clientName = Map("en" -> "Central Admin"),
-      redirectUris = Set.empty,
-      scope = Set.empty,
-      secret = None,
-      previousSecret = None,
-      accessTokenTtl = Duration.fromSeconds(3600),
-      refreshTokenTtl = Duration.fromSeconds(3600),
-      permissions = Set.empty,
-      theme = "default",
-      authFlow = None,
-      otpTemplateId = "default",
-      frontChannelLogoutUri = None,
-      frontChannelLogoutSessionRequired = false,
-      backChannelLogoutUri = None,
-      logoUri = None,
-      policyUri = None,
-      tosUri = None,
-      consentFlow = None,
-      dpopBoundAccessTokens = false,
-      dpopSigningAlgs = Set.empty,
-      dpopMinRsaKeySize = None,
-      authMethod = authMethod,
-      mtlsAuth = None,
-      certificateBoundAccessTokens = false,
-      jwks = None,
-      requireSignedRequestObject = false,
-      requirePushedAuthorizationRequests = false,
-      edgeSigningKey = None,
-      edgeClientCertificate = None,
-      template = None,
-      createdAt = Instant.EPOCH,
-      themeOverrides = None,
-      applicationType = ApplicationType.web,
-      partnerId = None,
-      approval = ClientApproval.Approved,
-    )
+    TestClients
+      .holding(CentralConfig.centralClientId, CentralConfig.defaultTenantId, Set.empty)
+      .copy(authMethod = authMethod)
 
   private val utilityKey = ECKeyGenerator(Curve.P_256).keyID("utils-1").algorithm(JWSAlgorithm.ES256).generate()
 
@@ -102,46 +65,34 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private def utilitySeed(secret: Option[Secret] = None, publicKeyJwk: Option[Json.Obj] = None) =
     CentralConfig.BootstrapConfig.UtilityClientSeed(ClientId("utils"), secret, publicKeyJwk)
 
-  /** `seedMtlsTermination` is a private step of the private `Impl`, reachable only through a whole
-    * boot, which would need every repository bootstrap touches. It reads and writes nothing but
-    * the challenge-settings repository, so the step is run on an `Impl` built with that one
-    * collaborator and nothing else.
-    */
-  private def seedMtlsTermination(
+  private def seedMtls(
       repository: ChallengeSettingsRepository,
       seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
   ): Task[Unit] =
-    ZIO.attempt:
-      val implementation = Class.forName("versola.BootstrapService$Impl")
-      val constructor = implementation.getDeclaredConstructors.head
-      constructor.setAccessible(true)
-      val arguments = constructor.getParameterTypes.map: parameter =>
-        if parameter.isAssignableFrom(repository.getClass) then repository else null
-      val instance = constructor.newInstance(arguments*)
-      val step = implementation.getDeclaredMethods.find(_.getName.endsWith("seedMtlsTermination")).get
-      step.setAccessible(true)
-      step.invoke(instance, TenantId("default"), seed).asInstanceOf[Task[Unit]]
-    .flatten
-    .catchAll:
-      case failure: java.lang.reflect.InvocationTargetException => ZIO.fail(failure.getCause)
-      case other => ZIO.fail(other)
+    BootstrapService.seedMtlsTermination(repository, CentralConfig.defaultTenantId, seed)
 
   private def seedMtlsRecord(header: Option[String], encoding: Option[MtlsCertificateEncoding]): ChallengeSettingsRecord =
     BootstrapService
-      .defaultChallengeSettings(TenantId("default"), CentralConfig.PasskeyConfig("localhost", List("http://localhost")))
+      .defaultChallengeSettings(CentralConfig.defaultTenantId, CentralConfig.PasskeyConfig("localhost", List("http://localhost")))
       .copy(mtlsCertificateHeader = header, mtlsCertificateEncoding = encoding)
 
   private def mtlsSuite = suite("seedMtlsTermination")(
     test("writes the seeded header and encoding where the tenant has none") {
       val repository = stub[ChallengeSettingsRepository]
+      // non-default values elsewhere in the row prove the write keeps what is stored
+      val stored = seedMtlsRecord(None, None).copy(otpLength = 7, sessionTtlSeconds = 1234)
       for
-        _ <- repository.findByTenant.succeedsWith(Some(seedMtlsRecord(None, None)))
+        _ <- repository.findByTenant.succeedsWith(Some(stored))
         _ <- repository.upsert.succeedsWith(true)
-        _ <- seedMtlsTermination(repository, Some(mtlsSeed(None)))
+        _ <- seedMtls(repository, Some(mtlsSeed(None)))
         written = repository.upsert.calls
       yield assertTrue(
-        written.map(_.mtlsCertificateHeader) == List(Some("ssl-client-cert")),
-        written.map(_.mtlsCertificateEncoding) == List(Some(MtlsCertificateEncoding.urlEncodedPem)),
+        written == List(
+          stored.copy(
+            mtlsCertificateHeader = Some("ssl-client-cert"),
+            mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
+          ),
+        ),
       )
     },
     test("keeps the header an operator already chose") {
@@ -150,7 +101,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- repository.findByTenant.succeedsWith(
           Some(seedMtlsRecord(Some("x-forwarded-client-cert"), Some(MtlsCertificateEncoding.base64Der))),
         )
-        _ <- seedMtlsTermination(repository, Some(mtlsSeed(None)))
+        _ <- seedMtls(repository, Some(mtlsSeed(None)))
         writes = repository.upsert.times
       yield assertTrue(writes == 0)
     },
@@ -158,7 +109,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val repository = stub[ChallengeSettingsRepository]
       for
         _ <- repository.findByTenant.succeedsWith(None)
-        outcome <- seedMtlsTermination(repository, Some(mtlsSeed(None))).either
+        outcome <- seedMtls(repository, Some(mtlsSeed(None))).either
         writes = repository.upsert.times
       yield assertTrue(outcome.isRight, writes == 0)
     },
@@ -166,7 +117,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val repository = stub[ChallengeSettingsRepository]
       val blank = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "  ", "urlEncodedPem")
       for
-        outcome <- seedMtlsTermination(repository, Some(blank)).either
+        outcome <- seedMtls(repository, Some(blank)).either
         reads = repository.findByTenant.times
         writes = repository.upsert.times
       yield assertTrue(
@@ -179,20 +130,22 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val repository = stub[ChallengeSettingsRepository]
       val unknown = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "ssl-client-cert", "rot13")
       for
-        outcome <- seedMtlsTermination(repository, Some(unknown)).either
+        outcome <- seedMtls(repository, Some(unknown)).either
+        reads = repository.findByTenant.times
         writes = repository.upsert.times
         message = outcome.left.toOption.map(_.getMessage).getOrElse("")
       yield assertTrue(
         outcome.isLeft,
         message.contains("certificate-encoding 'rot13'"),
         message.contains("urlEncodedPem") && message.contains("base64Der"),
+        reads == 0,
         writes == 0,
       )
     },
     test("does nothing without a seed") {
       val repository = stub[ChallengeSettingsRepository]
       for
-        _ <- seedMtlsTermination(repository, None)
+        _ <- seedMtls(repository, None)
         reads = repository.findByTenant.times
       yield assertTrue(reads == 0)
     },
@@ -983,7 +936,10 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     test("refuses to boot with neither a public key nor a secret for utils") {
-      assertTrue(BootstrapService.utilityClientCredential(utilitySeed()).isLeft)
+      assertTrue(
+        BootstrapService.utilityClientCredential(utilitySeed()) ==
+          Left("bootstrap.utility-client needs a public-key-jwk or a secret"),
+      )
     },
     test("refuses to boot on a utils key that carries its private half") {
       assertTrue(

@@ -4,6 +4,8 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.RSAKey
 import versola.central.configuration.ConsentFlowDto
 import versola.central.configuration.challenges.SecurityProfile
+import versola.central.TestClients
+import versola.central.configuration.tenants.TenantId
 import versola.util.{JsonWebKeySet, Patch, PrivateClientCertificate, PrivateJsonWebKey, RedirectUri, TestCertificates, UnitSpecBase}
 import zio.json.*
 import zio.json.ast.Json
@@ -328,6 +330,12 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
   )
 
   private val validateSecurityProfileSuite = suite("validateSecurityProfile")(
+    test("is absent under the standard profile, whatever the client is") {
+      val defective = conformant.copy(authMethod = AuthMethod.none, senderConstrained = false, redirectUris = redirects("http://x.example"))
+      assertTrue(
+        InvalidRegistrationConfiguration.validateSecurityProfile(clientId, SecurityProfile.standard, defective, false).isEmpty,
+      )
+    },
     test("is absent for a client the profile admits") {
       assertTrue(
         InvalidRegistrationConfiguration.validateSecurityProfile(clientId, SecurityProfile.fapi2, conformant, false).isEmpty,
@@ -416,6 +424,75 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
     },
   )
 
+  private val edgeFrontedNativeOrderSuite = suite("validateEdgeFrontedNative: which defect is named first")(
+    test("every reason is prefixed as a native client's") {
+      assertTrue(
+        native(hasEdgeClientCertificate = false).exists(_.startsWith("native client ")),
+        native(authMethod = AuthMethod.client_secret).exists(_.startsWith("native client cannot authenticate with client_secret")),
+        native(redirectUris = Set.empty).exists(_.startsWith("native client ")),
+      )
+    },
+    test("a client with every defect is told about the certificate first") {
+      val everything = native(
+        hasEdgeClientCertificate = false,
+        requirePushedAuthorizationRequests = false,
+        dpopBoundAccessTokens = false,
+        certificateBoundAccessTokens = true,
+        redirectUris = Set.empty,
+      )
+      assertTrue(everything.exists(_.contains("edgeClientCertificate")))
+    },
+    test("then pushed requests, then DPoP, then certificate binding, then the redirect URIs") {
+      assertTrue(
+        native(requirePushedAuthorizationRequests = false, dpopBoundAccessTokens = false)
+          .exists(_.contains("requirePushedAuthorizationRequests")),
+        native(dpopBoundAccessTokens = false, certificateBoundAccessTokens = true).exists(_.contains("dpopBoundAccessTokens")),
+        native(certificateBoundAccessTokens = true, redirectUris = Set.empty).exists(_.contains("certificateBoundAccessTokens")),
+        native(redirectUris = Set("http://a.example/cb")).exists(_.contains("http://a.example/cb")),
+      )
+    },
+  )
+
+  private val profileSubjectSuite = suite("ProfileSubject.of")(
+    test("a DPoP-bound client is sender-constrained, and so is one whose tokens are bound by its certificate") {
+      val client = TestClients.holding("subject", TenantId("tenant-a"), Set.empty)
+      assertTrue(
+        InvalidRegistrationConfiguration.ProfileSubject.of(
+          client.copy(dpopBoundAccessTokens = true, mtlsAuth = None, certificateBoundAccessTokens = false),
+        ).senderConstrained,
+        InvalidRegistrationConfiguration.ProfileSubject.of(
+          client.copy(
+            dpopBoundAccessTokens = false,
+            authMethod = AuthMethod.tls_client_auth,
+            mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "a.example")),
+          ),
+        ).senderConstrained,
+        !InvalidRegistrationConfiguration.ProfileSubject.of(
+          client.copy(dpopBoundAccessTokens = false, mtlsAuth = None, certificateBoundAccessTokens = false),
+        ).senderConstrained,
+      )
+    },
+    test("an edge-fronted native client is sender-constrained by DPoP alone: its certificate is shared, so binds nothing") {
+      val client = TestClients.holding("subject", TenantId("tenant-a"), Set.empty).copy(
+        applicationType = ApplicationType.native,
+        authMethod = AuthMethod.tls_client_auth,
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, "CN=app")),
+      )
+      assertTrue(
+        InvalidRegistrationConfiguration.ProfileSubject.of(client.copy(dpopBoundAccessTokens = true)).senderConstrained,
+        !InvalidRegistrationConfiguration.ProfileSubject.of(client.copy(dpopBoundAccessTokens = false)).senderConstrained,
+      )
+    },
+    test("native is read off the application type, and off the device template for a client registered before it existed") {
+      val client = TestClients.holding("subject", TenantId("tenant-a"), Set.empty).copy(applicationType = ApplicationType.web, template = None)
+      assertTrue(
+        InvalidRegistrationConfiguration.ProfileSubject.of(client.copy(applicationType = ApplicationType.native)).native,
+        InvalidRegistrationConfiguration.ProfileSubject.of(client.copy(template = Some(ClientTemplate(ClientKind.device)))).native,
+        !InvalidRegistrationConfiguration.ProfileSubject.of(client).native,
+      )
+    },
+  )
+
   private def issued(
       authMethod: AuthMethod = AuthMethod.tls_client_auth,
       mtlsAuth: Option[MutualTlsAuth] = None,
@@ -461,4 +538,6 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
     profileViolationsSuite,
     validateSecurityProfileSuite,
     edgeFrontedNativeSuite,
+    edgeFrontedNativeOrderSuite,
+    profileSubjectSuite,
   )
