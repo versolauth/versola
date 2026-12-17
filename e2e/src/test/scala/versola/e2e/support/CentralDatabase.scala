@@ -3,7 +3,7 @@ package versola.e2e.support
 import zio.*
 
 import java.lang.System as JavaSystem
-import java.sql.DriverManager
+import java.sql.{Connection, DriverManager, PreparedStatement}
 
 /** Central's own Postgres, for the one kind of state its API refuses to produce.
   *
@@ -12,55 +12,41 @@ import java.sql.DriverManager
   * refusal exists for -- cannot be built through the API. A spec that needs it registers the
   * client under `standard` and writes the profile here, past central's check.
   *
-  * Defaults match the `local` target of `scripts/gen-env.scala`, which is also what the CI e2e
-  * job stages. The write fires the `challenge_settings` notification trigger, so central's
-  * cache follows it the same way it follows an API write.
+  * The server is named by `E2E_CENTRAL_DB_URL` and has no default: a default of
+  * `localhost:5432` would, on a developer machine, aim these writes at the developer's own
+  * database instead of the one the staged services use. `E2E_CENTRAL_DB_USER` and
+  * `E2E_CENTRAL_DB_PASSWORD` default to what the `local` target of `scripts/gen-env.scala`
+  * writes. A write fires the table's notification trigger, so central's cache follows it the
+  * same way it follows an API write.
   */
 object CentralDatabase:
 
-  /** Sets the stored profile of the tenant's challenge settings, bypassing central's check that
-    * every client of the tenant conforms to it. Fails if the tenant has no settings row. */
-  def setSecurityProfile(tenantId: String, profile: String): Task[Unit] =
-    for
-      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
-      user <- env("E2E_CENTRAL_DB_USER", "dev")
-      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
-      updated <- ZIO.attemptBlocking:
-        val connection = DriverManager.getConnection(url, user, password).nn
-        try
-          val statement = connection
-            .prepareStatement("UPDATE challenge_settings SET security_profile = ? WHERE tenant_id = ?").nn
-          try
-            statement.setString(1, profile)
-            statement.setString(2, tenantId)
-            statement.executeUpdate()
-          finally statement.close()
-        finally connection.close()
-      _ <- ZIO.fail(RuntimeException(s"Expected to update the settings of tenant '$tenantId', updated $updated rows"))
-        .unless(updated == 1)
-    yield ()
+  val UrlVariable = "E2E_CENTRAL_DB_URL"
+  private val UserVariable = "E2E_CENTRAL_DB_USER"
+  private val PasswordVariable = "E2E_CENTRAL_DB_PASSWORD"
 
-  /** Registers the public key of an edge that was created without one, as an enrolment does (`POST /edge/enroll`, which the staged stack
-    * cannot serve: it has no enrollment listener and no CA that signs edge certificates). Fails when the edge already has a key. */
+  /** Sets the stored profile of the tenant's challenge settings, bypassing central's check that
+    * every client of the tenant conforms to it. Fails unless exactly one settings row was updated. */
+  def setSecurityProfile(tenantId: String, profile: String): Task[Unit] =
+    update(
+      "UPDATE challenge_settings SET security_profile = ? WHERE tenant_id = ?",
+      s"the settings of tenant '$tenantId'",
+    )(statement =>
+      statement.setString(1, profile)
+      statement.setString(2, tenantId),
+    )
+
+  /** Registers the public key of an edge that was created without one, as an enrolment does
+    * (`POST /edge/enroll`, which the staged stack cannot serve: it has no enrollment listener and
+    * no CA that signs edge certificates). Fails when the edge already has a key. */
   def registerEdgeKey(edgeId: String, publicJwk: String): Task[Unit] =
-    for
-      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
-      user <- env("E2E_CENTRAL_DB_USER", "dev")
-      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
-      updated <- ZIO.attemptBlocking:
-        val connection = DriverManager.getConnection(url, user, password).nn
-        try
-          val statement = connection
-            .prepareStatement("UPDATE edges SET public_key_jwk = ?::jsonb WHERE id = ? AND public_key_jwk IS NULL").nn
-          try
-            statement.setString(1, publicJwk)
-            statement.setString(2, edgeId)
-            statement.executeUpdate()
-          finally statement.close()
-        finally connection.close()
-      _ <- ZIO.fail(RuntimeException(s"Expected to register the key of edge '$edgeId', updated $updated rows"))
-        .unless(updated == 1)
-    yield ()
+    update(
+      "UPDATE edges SET public_key_jwk = ?::jsonb WHERE id = ? AND public_key_jwk IS NULL",
+      s"the key of edge '$edgeId'",
+    )(statement =>
+      statement.setString(1, publicJwk)
+      statement.setString(2, edgeId),
+    )
 
   /** A row of central's audit log (`central_audit_event`), as stored. */
   case class AuditRow(
@@ -78,47 +64,69 @@ object CentralDatabase:
       ip: Option[String],
   )
 
-  /** The rows of the audit log that are about `targetId`, oldest first. The log has no read API for what administrators did to
-    * an object that is not a user (the per-user report is the only one), and that what edge told central about the caller
-    * reached the table is what a spec of the audit hook has to see, so this reads the table. Read only. */
+  /** The rows of the audit log that are about `targetId`, oldest first. The log has no read API for
+    * what administrators did to an object that is not a user (the per-user report is the only one),
+    * and a spec of the audit hook has to see that what edge told central about the caller reached
+    * the table, so this reads the table. Read only. */
   def auditEvents(targetId: String): Task[List[AuditRow]] =
-    for
-      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
-      user <- env("E2E_CENTRAL_DB_USER", "dev")
-      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
-      rows <- ZIO.attemptBlocking:
-        val connection = DriverManager.getConnection(url, user, password).nn
-        try
-          val statement = connection
-            .prepareStatement(
-              "SELECT kind, outcome, reason, severity, actor_type, actor_id, tenant_id, user_id::text, target_type, target_id, details::text, host(ip) " +
-                "FROM central_audit_event WHERE target_id = ? ORDER BY at, id",
-            ).nn
-          try
-            statement.setString(1, targetId)
-            val result = statement.executeQuery().nn
-            val rows = List.newBuilder[AuditRow]
-            while result.next() do
-              rows += AuditRow(
-                kind = result.getString(1).nn,
-                outcome = result.getString(2).nn,
-                reason = Option(result.getString(3)),
-                severity = result.getString(4).nn,
-                actorType = result.getString(5).nn,
-                actorId = Option(result.getString(6)),
-                tenantId = Option(result.getString(7)),
-                userId = Option(result.getString(8)),
-                targetType = Option(result.getString(9)),
-                targetId = Option(result.getString(10)),
-                details = result.getString(11).nn,
-                ip = Option(result.getString(12)),
-              )
-            rows.result()
-          finally statement.close()
-        finally connection.close()
-    yield rows
+    withConnection: connection =>
+      val statement = connection.prepareStatement(
+        "SELECT kind, outcome, reason, severity, actor_type, actor_id, tenant_id, user_id::text, target_type, target_id, " +
+          "details::text, host(ip) FROM central_audit_event WHERE target_id = ? ORDER BY at, id",
+      ).nn
+      try
+        statement.setString(1, targetId)
+        val result = statement.executeQuery().nn
+        val rows = List.newBuilder[AuditRow]
+        while result.next() do
+          rows += AuditRow(
+            kind = result.getString(1).nn,
+            outcome = result.getString(2).nn,
+            reason = Option(result.getString(3)),
+            severity = result.getString(4).nn,
+            actorType = result.getString(5).nn,
+            actorId = Option(result.getString(6)),
+            tenantId = Option(result.getString(7)),
+            userId = Option(result.getString(8)),
+            targetType = Option(result.getString(9)),
+            targetId = Option(result.getString(10)),
+            details = result.getString(11).nn,
+            ip = Option(result.getString(12)),
+          )
+        rows.result()
+      finally statement.close()
 
-  /** The real environment: inside a test, ZIO's `System` is the test one, which is empty, and the variable an operator set to point
-    * this at a Postgres of their own (the CI default is the one the services use) would be ignored. */
-  private def env(name: String, default: String): Task[String] =
-    ZIO.attempt(Option(JavaSystem.getenv(name)).getOrElse(default))
+  /** The value of an environment variable a spec cannot do without, failing with a message that names it.
+    * For the specs that reach a database of the staged stack directly, whose address no default may guess. */
+  def requiredEnv(name: String): Task[String] =
+    optionalEnv(name).someOrFail(
+      RuntimeException(s"$name is not set: export it as the JDBC URL of the Postgres the staged services use (never a default)"),
+    )
+
+  /** Runs one single-row-expected write and fails unless it changed exactly one row. */
+  private def update(sql: String, what: String)(bind: PreparedStatement => Unit): Task[Unit] =
+    withConnection: connection =>
+      val statement = connection.prepareStatement(sql).nn
+      try
+        bind(statement)
+        statement.executeUpdate()
+      finally statement.close()
+    .flatMap(updated =>
+      ZIO.fail(RuntimeException(s"Expected to update $what, updated $updated rows")).unless(updated == 1).unit,
+    )
+
+  private def withConnection[A](use: Connection => A): Task[A] =
+    for
+      url <- requiredEnv(UrlVariable)
+      user <- optionalEnv(UserVariable).map(_.getOrElse("dev"))
+      password <- optionalEnv(PasswordVariable).map(_.getOrElse("1234"))
+      result <- ZIO.attemptBlocking:
+        val connection = DriverManager.getConnection(url, user, password).nn
+        try use(connection)
+        finally connection.close()
+    yield result
+
+  /** The real environment: inside a test, ZIO's `System` is the test one, which is empty, and a variable an
+    * operator set to point this at a Postgres of their own would be ignored. */
+  private def optionalEnv(name: String): Task[Option[String]] =
+    ZIO.attempt(Option(JavaSystem.getenv(name)))

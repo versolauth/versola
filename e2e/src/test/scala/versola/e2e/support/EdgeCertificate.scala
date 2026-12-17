@@ -7,9 +7,12 @@ import zio.json.*
 import zio.json.ast.Json
 
 import java.nio.file.{Files, Path}
-import java.security.interfaces.{RSAPrivateKey, RSAPublicKey}
+import java.security.KeyPairGenerator
+import java.security.interfaces.RSAPublicKey
 import java.util.{Base64, UUID}
+import scala.jdk.CollectionConverters.*
 import scala.sys.process.Process
+import scala.util.chaining.*
 
 /** The client half of RFC 8705 §2.2 self-signed mutual TLS: one key pair, the `jwks` a client
   * registers its public half as, and the certificate -- private key included -- central hands
@@ -68,6 +71,13 @@ final class EdgeCertificate private (
 
 object EdgeCertificate:
 
+  /** The CA of the nginx terminator in front of auth, which signs what a web client's edge presents there. */
+  private val TerminatorCaDirectory = "edge/dev/internal-tls"
+  private val AuthListenerCaDirectory = "auth/dev/mtls"
+  private val CentralListenerCaDirectory = "central/dev/mtls"
+  private val RsaKeyBits = 2048
+  private val ValidityDays = "2"
+
   extension (certificate: EdgeCertificate)
     /** What a connection presents this certificate with, to a server pinned by `serverCertificate`
       * (a leaf, as edge pins it). zio-http reads a client certificate from paths only, so the
@@ -84,120 +94,71 @@ object EdgeCertificate:
           ClientSSLCertConfig.FromClientCertFile(write(".crt", certificate.certificatePem), write(".key", certificate.privateKeyPemValue)),
         )
 
-  /** @param caDirectory where the issuing CA's `ca.crt`/`ca.key` live, relative to the repo
-    *   root. The default is nginx's CA (the header path); `auth/dev/mtls` is the CA auth's own
-    *   mutual-TLS listener trusts, which a certificate presented straight to that listener has
-    *   to chain to -- see [[forAuthListener]]. */
+  /** A fresh RSA key and a certificate for it signed by the CA in `caDirectory` (relative to the repository root),
+    * valid for two days, with `uris` as URI subject alternative names.
+    *
+    * Signed by a CA, not self-signed, though RFC 8705 §2.2 has no use for one: a JDK TLS client offers a
+    * certificate only if its issuer is one the server advertised in its `CertificateRequest`. */
   def make(
       commonName: String = s"e2e-edge-mtls-${UUID.randomUUID().toString.take(8)}",
-      caDirectory: String = "edge/dev/internal-tls",
+      caDirectory: String = TerminatorCaDirectory,
       uris: List[String] = Nil,
   ): Task[EdgeCertificate] =
-    ZIO.attempt:
-      val generator = java.security.KeyPairGenerator.getInstance("RSA").nn
-      generator.initialize(2048)
-      val pair = generator.generateKeyPair().nn
-      val privateKey = pair.getPrivate.asInstanceOf[RSAPrivateKey]
-      val publicKey = pair.getPublic.asInstanceOf[RSAPublicKey]
-      val privateKeyPem = pem("PRIVATE KEY", privateKey.getEncoded.nn)
-
-      // Not relative to this process's own working directory: `Test / fork` in build.sbt
-      // gives the e2e module's forked JVM a cwd of `e2e/` itself, not the repo root every
-      // other relative path here (and gen-env.scala's own output) assumes. Found by walking
-      // up from wherever that happens to be to the one directory that has `build.sbt`.
-      val internalTls = repoRoot.resolve(caDirectory).nn
-      val caCert = internalTls.resolve("ca.crt").nn
-      val caKey = internalTls.resolve("ca.key").nn
-      if !Files.exists(caCert) || !Files.exists(caKey) then
+    ZIO.attemptBlocking:
+      val authority = resolveCaDirectory(caDirectory)
+      val caCertificate = authority.resolve("ca.crt").nn
+      val caKey = authority.resolve("ca.key").nn
+      if !Files.exists(caCertificate) || !Files.exists(caKey) then
         throw RuntimeException(
-          s"No CA at $internalTls -- run `echo local | scala-cli run scripts/gen-env.scala` first " +
-            "(it generates the nginx TLS terminator's certificate and the CA that signs it).",
+          s"No CA at $authority -- run `echo local | scala-cli run scripts/gen-env.scala` first " +
+            "(it generates the certificate authorities the staged stack trusts).",
         )
-
-      val directory = Files.createTempDirectory("e2e-edge-mtls-cert").nn
-      try
+      val pair = KeyPairGenerator.getInstance("RSA").nn.tap(_.initialize(RsaKeyBits)).generateKeyPair().nn
+      val privateKeyPem = pem("PRIVATE KEY", pair.getPrivate.getEncoded.nn)
+      withTemporaryDirectory("e2e-edge-mtls-cert"): directory =>
         val keyFile = directory.resolve("key.pem").nn
-        val csrFile = directory.resolve("csr.pem").nn
-        val certFile = directory.resolve("cert.pem").nn
+        val requestFile = directory.resolve("csr.pem").nn
+        val certificateFile = directory.resolve("cert.pem").nn
         Files.writeString(keyFile, privateKeyPem)
-        def run(args: String*): Unit =
-          val exit = Process(Seq("openssl") ++ args).!
-          if exit != 0 then
-            throw RuntimeException(s"openssl failed (exit $exit): ${args.mkString(" ")}")
-        run("req", "-new", "-key", keyFile.toString, "-out", csrFile.toString, "-subj", s"/CN=$commonName")
-        // Signed by the same CA nginx's own certificate is (see the class doc): its issuer is
-        // what a JDK-provider TLS client is offered against the handshake's advertised list.
-        // A URI name rides in an extension file: `x509 -req` copies none from the request.
+        openssl("req", "-new", "-key", keyFile.toString, "-out", requestFile.toString, "-subj", s"/CN=$commonName")
+        // `x509 -req` copies no extension from the request, so a URI name rides in a file of its own.
         val extensions = Option.when(uris.nonEmpty):
           val file = directory.resolve("extensions.cnf").nn
           Files.writeString(file, s"subjectAltName=${uris.map(name => s"URI:$name").mkString(",")}\n")
           Seq("-extfile", file.toString)
-        run(
+        openssl(
           Seq(
-            "x509",
-            "-req",
-            "-in",
-            csrFile.toString,
-            "-CA",
-            caCert.toString,
-            "-CAkey",
-            caKey.toString,
-            "-CAcreateserial",
-            "-out",
-            certFile.toString,
-            "-days",
-            "2",
+            "x509", "-req", "-in", requestFile.toString, "-CA", caCertificate.toString, "-CAkey", caKey.toString,
+            "-CAcreateserial", "-out", certificateFile.toString, "-days", ValidityDays,
           ) ++ extensions.getOrElse(Nil)*,
         )
-        val certificatePem = Files.readString(certFile).nn
-
         EdgeCertificate(
           privateKeyPem,
-          certificatePem,
-          RSAKey.Builder(publicKey).keyID(UUID.randomUUID().toString).build(),
+          Files.readString(certificateFile).nn,
+          RSAKey.Builder(pair.getPublic.asInstanceOf[RSAPublicKey]).keyID(UUID.randomUUID().toString).build(),
         )
-      finally
-        deleteRecursively(directory)
 
-  /** A certificate authority nothing in the stack trusts, as the directory [[make]] signs from (`caDirectory`): for the
+  /** A certificate authority nothing in the stack trusts, as a directory [[make]] can sign from (`caDirectory`): for the
     * cases that show a certificate is refused for its issuer, whatever names it carries. */
   def strangerAuthority: Task[String] =
-    ZIO.attempt:
+    ZIO.attemptBlocking:
       val directory = Files.createTempDirectory("e2e-stranger-ca").nn
       directory.toFile.nn.deleteOnExit()
       val key = directory.resolve("ca.key").nn
       val certificate = directory.resolve("ca.crt").nn
-      val command = Seq(
-        "openssl",
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-nodes",
-        "-days",
-        "2",
-        "-keyout",
-        key.toString,
-        "-out",
-        certificate.toString,
-        "-subj",
-        "/CN=e2e-stranger-ca",
+      openssl(
+        "req", "-x509", "-newkey", s"rsa:$RsaKeyBits", "-nodes", "-days", ValidityDays,
+        "-keyout", key.toString, "-out", certificate.toString, "-subj", "/CN=e2e-stranger-ca",
         // A certificate authority, as the trusted ones are: what makes it a stranger is that nothing lists it.
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
+        "-addext", "basicConstraints=critical,CA:TRUE",
       )
-      val exit = Process(command).!
-      if exit != 0 then throw RuntimeException(s"openssl failed (exit $exit): ${command.mkString(" ")}")
       key.toFile.nn.deleteOnExit()
       certificate.toFile.nn.deleteOnExit()
       directory.toString
 
-  /** A `tls_client_auth` certificate for auth's own mutual-TLS listener (#417/#420): issued by
-    * the CA in auth's `mutual-tls.trusted-certificates`, since the listener validates the chain
-    * in the handshake and zio-http hands auth the leaf only. Its subject DN is
-    * `CN=<commonName>`, which is what a `subject_dn` registration names. */
+  /** The certificate an edge or a native app's edge presents on auth's own mutual-TLS listener, issued by the CA that listener trusts. */
   def forAuthListener(commonName: String): Task[EdgeCertificate] =
-    make(commonName, caDirectory = "auth/dev/mtls")
+    make(commonName = commonName, caDirectory = AuthListenerCaDirectory)
 
   /** The certificate an edge presents on central's mutual-TLS listener (#554), issued by the CA that
     * listener trusts. `edgeId` is the edge it names (`urn:versola:edge:<id>`); `None` is one the
@@ -205,45 +166,45 @@ object EdgeCertificate:
   def forCentralListener(edgeId: Option[String], groupId: Option[String] = None): Task[EdgeCertificate] =
     make(
       commonName = edgeId.getOrElse(s"e2e-unnamed-${UUID.randomUUID().toString.take(8)}"),
-      caDirectory = "central/dev/mtls",
+      caDirectory = CentralListenerCaDirectory,
       uris = edgeId.map(id => s"urn:versola:edge:$id").toList ++ groupId.map(id => s"urn:versola:edge-group:$id"),
     )
 
   /** What an edge sends to renew its certificate (`POST /edge/certificate/renew`): a PKCS#10 request with a key of its own,
     * naming exactly the edge and its group. */
   def renewalRequest(edgeId: String, groupId: String): Task[String] =
-    ZIO.attempt:
-      val directory = Files.createTempDirectory("e2e-edge-csr").nn
-      try
+    ZIO.attemptBlocking:
+      withTemporaryDirectory("e2e-edge-csr"): directory =>
         val keyFile = directory.resolve("key.pem").nn
-        val csrFile = directory.resolve("csr.pem").nn
-        def run(args: String*): Unit =
-          val exit = Process(Seq("openssl") ++ args).!
-          if exit != 0 then throw RuntimeException(s"openssl failed (exit $exit): ${args.mkString(" ")}")
-        run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", keyFile.toString)
-        run(
-          "req",
-          "-new",
-          "-key",
-          keyFile.toString,
-          "-out",
-          csrFile.toString,
-          "-subj",
-          s"/CN=$edgeId",
-          "-addext",
-          s"subjectAltName=URI:urn:versola:edge:$edgeId,URI:urn:versola:edge-group:$groupId",
+        val requestFile = directory.resolve("csr.pem").nn
+        openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", s"rsa_keygen_bits:$RsaKeyBits", "-out", keyFile.toString)
+        openssl(
+          "req", "-new", "-key", keyFile.toString, "-out", requestFile.toString, "-subj", s"/CN=$edgeId",
+          "-addext", s"subjectAltName=URI:urn:versola:edge:$edgeId,URI:urn:versola:edge-group:$groupId",
         )
-        Files.readString(csrFile).nn
-      finally
-        deleteRecursively(directory)
+        Files.readString(requestFile).nn
+
+  private def openssl(args: String*): Unit =
+    val exit = Process(Seq("openssl") ++ args).!
+    if exit != 0 then throw RuntimeException(s"openssl failed (exit $exit): ${args.mkString(" ")}")
+
+  private def withTemporaryDirectory[A](prefix: String)(use: Path => A): A =
+    val directory = Files.createTempDirectory(prefix).nn
+    try use(directory)
+    finally deleteRecursively(directory)
 
   private def pem(label: String, der: Array[Byte]): String =
     val body = Base64.getMimeEncoder(64, "\n".getBytes).encodeToString(der)
     s"-----BEGIN $label-----\n$body\n-----END $label-----\n"
 
   private def deleteRecursively(directory: Path): Unit =
-    import scala.jdk.CollectionConverters.*
     Files.walk(directory).nn.iterator.nn.asScala.toList.reverse.foreach(Files.deleteIfExists)
+
+  /** A directory given absolute (the stranger's, which lives in a temporary directory) stays as it is; a relative
+    * one is the repository's. The forked e2e JVM runs in `e2e/`, so the root is found by walking up to `build.sbt`. */
+  private def resolveCaDirectory(directory: String): Path =
+    val path = Path.of(directory).nn
+    if path.isAbsolute then path else repoRoot.resolve(path).nn
 
   private def repoRoot: Path =
     Iterator.iterate(Path.of("").nn.toAbsolutePath.nn)(_.getParent.nn)

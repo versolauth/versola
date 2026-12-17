@@ -46,7 +46,8 @@ object ClientEndpoints:
     val kept = Json.Obj(body.fields.filter((member, _) => allowed.contains(member)))
     if method != Method.PUT then kept
     else
-      val stated = FakeCentral.requiredMembers((method, s"$Path/$kind")) - "clientId"
+      // A dotted entry names a member of a patch (`scope.add`), which the patch itself carries; only top-level ones are added here.
+      val stated = FakeCentral.requiredMembers((method, s"$Path/$kind")).filterNot(member => member == "clientId" || member.contains('.'))
       Json.Obj(kept.fields ++ stated.filterNot(member => kept.get(member).isDefined).map(member => member -> noChange))
 
   /** The endpoint and body that register `body`. */

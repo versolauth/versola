@@ -7,472 +7,361 @@ import zio.json.*
 import zio.json.ast.Json
 import zio.test.*
 
-import java.util.UUID
+import java.nio.charset.StandardCharsets
+import java.util.{Base64, UUID}
 
-/** RFC 9101 (JWT Secured Authorization Request, "JAR") end to end: a `request` object signed
-  * with the client's registered key, submitted to `GET /authorize` and to `POST /par`.
+/** Request Objects (RFC 9101, JAR): an authorization request carried in a JWT the client signed with a key it
+  * registered, by value (`request`) or pushed (`request_uri` from `/par`).
   *
-  * The unit suites already prove the verification rules (signature, `iss`/`aud`/`exp`,
-  * `client_id` agreement, precedence over query parameters) against a stubbed configuration
-  * service. What only this level can show is that a JWK Set survives the trip through
-  * Central's registration API and auth's configuration cache, and that a real login flow
-  * completes off the parameters a request object -- not the query string -- carried.
+  * The audience of an object is the issuer identifier; FAPI 2.0 (§5.3.2.1) pins that and also requires `nbf` and `jti`,
+  * with at most a minute of leeway for the clock. Tests that assert what only FAPI 2.0 refuses register their client in a
+  * tenant of their own on that profile; the rest use the suite's tenant, which is `standard`.
   */
 object JarFlowSpec extends E2ESpec:
 
-  private val redirectUri = "http://localhost:3000"
+  private val Fapi2RedirectUri = "https://app.example.test/callback"
+  private val ObjectLifetime = 60
+  /** `FutureLeeway` of the verifier: how far ahead of the server's clock `nbf` and `iat` may be. */
+  private val FutureLeeway = 60
 
-  private def decodeJwtPayload(jwt: String): String =
-    String(
-      java.util.Base64.getUrlDecoder.decode(jwt.split('.')(1)),
-      java.nio.charset.StandardCharsets.UTF_8,
-    )
+  /** A client that registered `signer`'s key, and a user who can sign in to it. */
+  private case class JarClient(setup: Flows.Setup, signer: AssertionSigner):
+    def clientId: String = setup.clientId
+    def redirectUri: String = setup.redirectUri
 
-  /** Only what this suite asserts on: a `nonce` the client never signed must not be there. */
-  private case class IdTokenClaims(sub: String, nonce: Option[String]) derives JsonDecoder
-
-  private def uid: UIO[String] =
-    ZIO.succeed(UUID.randomUUID().toString.replace("-", "").take(8))
-
-  /** A client that registered a key set, plus a user able to complete the login-password
-    * flow -- everything a JAR test needs beyond the object itself.
-    */
-  private def jarClient(auth: OAuthClient, signer: AssertionSigner): Task[Flows.Setup] =
+  private def jarClient(auth: OAuthClient, requireSignedRequestObject: Boolean = false): Task[JarClient] =
     for
-      suffix <- uid
-      clientId = s"jar-client-$suffix"
-      login = s"jar-user-$suffix"
-      password = s"Pass-$suffix-1!"
-      clientResult <- auth.registerClient(
+      signer <- AssertionSigner.make
+      clientId <- CentralApi.id("e2e-jar")
+      login <- CentralApi.login("jar-user")
+      password = s"Jar-${login.takeRight(8)}-1!"
+      redirectUri = "http://localhost:3000"
+      _ <- auth.registerClient(
         clientId,
-        "JAR Test Client",
+        "JAR client",
         Set(redirectUri),
         authFlow = Some(Flows.loginPasswordAuthFlow),
         authMethod = "private_key_jwt",
         jwks = Some(signer.jwks),
+        requireSignedRequestObject = requireSignedRequestObject,
       ).success
       userId <- auth.registerUser(login = Some(login))
       _ <- auth.flushUserOutbox()
       _ <- auth.setUserPassword(userId, password)
       _ <- auth.syncConfiguration()
-    yield Flows.Setup(clientId, clientResult.secret, redirectUri, userId, Some(login), None, None, password)
+    yield JarClient(Flows.Setup(clientId, "", redirectUri, userId, Some(login), None, None, password), signer)
 
-  /** The same client, registered in a FAPI 2.0 tenant -- see [[SecurityProfiles.withFapi2Tenant]]
-    * for why `default` cannot be that tenant. It is made to the profile (DPoP-bound tokens,
-    * PAR, an `https` redirect URI) rather than to what a login flow needs, since a test that
-    * only has its request object refused never gets as far as one: `/authorize` verifies the
-    * object before it asks whether the client had to push it. The user is `base`'s, not
-    * registered in this tenant, and need not be.
-    */
-  private def fapi2JarClient(
-      auth: OAuthClient,
-      signer: AssertionSigner,
-      tenantId: String,
-      base: Flows.Setup,
-  ): Task[Flows.Setup] =
+  /** A client of a FAPI 2.0 tenant. It needs no login flow: the tests only need an object refused, and `/authorize`
+    * verifies the object before it asks whether PAR was required. */
+  private def fapi2JarClient(auth: OAuthClient, tenantId: String): Task[JarClient] =
     for
-      suffix <- uid
-      clientId = s"jar-fapi-client-$suffix"
-      fapiRedirectUri = "https://app.example.test/callback"
-      clientResult <- auth.registerClient(
+      signer <- AssertionSigner.make
+      clientId <- CentralApi.id("e2e-jar-fapi")
+      _ <- auth.registerClient(
         clientId,
-        "JAR FAPI 2.0 Client",
-        Set(fapiRedirectUri),
+        "JAR client of a FAPI 2.0 tenant",
+        Set(Fapi2RedirectUri),
         tenantId = tenantId,
         authMethod = "private_key_jwt",
         jwks = Some(signer.jwks),
         dpopBoundAccessTokens = true,
         requirePushedAuthorizationRequests = true,
       ).success
-      _ <- auth.syncConfiguration()
-    yield base.copy(clientId = clientId, clientSecret = clientResult.secret, redirectUri = fapiRedirectUri)
+    yield JarClient(Flows.Setup(clientId, "", Fapi2RedirectUri, UUID(0L, 0L), None, None, None, ""), signer)
 
-  /** The same client, registered as one that may only state its request in a signed object
-    * (RFC 9101 §10.5).
-    */
-  private def signingOnlyClient(auth: OAuthClient, signer: AssertionSigner): Task[Flows.Setup] =
-    for
-      suffix <- uid
-      clientId = s"jar-required-$suffix"
-      login = s"jar-required-user-$suffix"
-      password = s"Pass-$suffix-1!"
-      clientResult <- auth.registerClient(
-        clientId,
-        "JAR Required Client",
-        Set(redirectUri),
-        authFlow = Some(Flows.loginPasswordAuthFlow),
-        authMethod = "private_key_jwt",
-        jwks = Some(signer.jwks),
-        requireSignedRequestObject = true,
-      ).success
-      userId <- auth.registerUser(login = Some(login))
-      _ <- auth.flushUserOutbox()
-      _ <- auth.setUserPassword(userId, password)
-      _ <- auth.syncConfiguration()
-    yield Flows.Setup(clientId, clientResult.secret, redirectUri, userId, Some(login), None, None, password)
+  private val authClient: URIO[Flows.Setups, OAuthClient] = ZIO.serviceWith[Flows.Setups](_.client)
 
-  /** The claims of a request object carrying a whole authorization request, addressed at
-    * `client`. The object -- not the query string -- is what auth checks PKCE against, so
-    * the `code_challenge` here must be the one whose verifier the caller later redeems with.
-    */
+  private def withFapi2Client[A](auth: OAuthClient)(use: JarClient => Task[A]): Task[A] =
+    SecurityProfiles.withFapi2Tenant(auth.central)(tenantId => fapi2JarClient(auth, tenantId).flatMap(use))
+
+  private def now: UIO[Long] = Clock.ClockLive.instant.map(_.getEpochSecond)
+
+  private def number(value: Long): Json = Json.Num(value)
+
+  /** The claims of a request object a conforming client sends; `overrides` replace claims of the same name. */
   private def requestClaims(
-      client: Flows.Setup,
+      client: JarClient,
       auth: OAuthClient,
       codeChallenge: String,
       overrides: (String, Json)*,
-  ): Seq[(String, Json)] =
-    val defaults = Seq(
-      "iss" -> Json.Str(client.clientId),
-      "aud" -> Json.Str(auth.issuer),
-      "exp" -> Json.Num(java.time.Instant.now.plusSeconds(60).getEpochSecond),
-      "nbf" -> Json.Num(java.time.Instant.now.getEpochSecond),
-      "jti" -> Json.Str(UUID.randomUUID().toString),
-      "client_id" -> Json.Str(client.clientId),
-      "redirect_uri" -> Json.Str(client.redirectUri),
-      "response_type" -> Json.Str("code"),
-      "scope" -> Json.Str("openid"),
-      "state" -> Json.Str(s"from-the-object-${UUID.randomUUID()}"),
-      "code_challenge" -> Json.Str(codeChallenge),
-      "code_challenge_method" -> Json.Str("S256"),
-    )
-    val overridden = overrides.map(_._1).toSet
-    defaults.filterNot((name, _) => overridden.contains(name)) ++ overrides
+  ): UIO[List[(String, Json)]] =
+    now.map: issuedAt =>
+      val defaults = List[(String, Json)](
+        "iss" -> Json.Str(client.clientId),
+        "aud" -> Json.Str(auth.issuer),
+        "exp" -> number(issuedAt + ObjectLifetime),
+        "nbf" -> number(issuedAt),
+        "jti" -> Json.Str(UUID.randomUUID().toString),
+        "client_id" -> Json.Str(client.clientId),
+        "redirect_uri" -> Json.Str(client.redirectUri),
+        "response_type" -> Json.Str("code"),
+        "scope" -> Json.Str("openid"),
+        "state" -> Json.Str(UUID.randomUUID().toString),
+        "code_challenge" -> Json.Str(codeChallenge),
+        "code_challenge_method" -> Json.Str("S256"),
+      )
+      val replaced = overrides.map(_._1).toSet
+      defaults.filterNot((name, _) => replaced.contains(name)) ++ overrides
+
+  /** A signed request object, and the PKCE verifier its challenge belongs to. */
+  private def signedObject(
+      client: JarClient,
+      auth: OAuthClient,
+      claims: List[(String, Json)] => List[(String, Json)] = identity,
+      overrides: List[(String, Json)] = Nil,
+  ): Task[(String, String)] =
+    val (verifier, challenge) = PkceHelper.generate()
+    requestClaims(client, auth, challenge, overrides*).flatMap(all => client.signer.requestObject(claims(all)*)()).map(_ -> verifier)
+
+  private def sendObject(client: JarClient, auth: OAuthClient, jwt: String, nonce: Option[String] = None): Task[AuthorizeResult] =
+    auth.authorizeRaw(client.clientId, client.redirectUri, request = Some(jwt), nonce = nonce)
+
+  private def without(name: String): List[(String, Json)] => List[(String, Json)] = _.filterNot(_._1 == name)
+
+  /** Signs the user in at the conversation `authorize` started; answers where the OP redirects to. */
+  private def logIn(client: JarClient, auth: OAuthClient, authorize: AuthorizeResult): Task[SubmitResult] =
+    for
+      cookie <- ZIO.fromOption(authorize.conversationCookie).orElseFail(RuntimeException("The OP started no conversation"))
+      challenge <- auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
+      submitted <- auth.submitLoginPassword(cookie, client.setup.login.getOrElse(""), client.setup.password, challenge.csrf)
+    yield submitted
+
+  /** A code is redeemed with an assertion: a client holding a key set can no longer use its secret. */
+  private def redeem(client: JarClient, auth: OAuthClient, code: String, verifier: String): Task[TokenResult.Success] =
+    for
+      assertion <- client.signer.assertion(client.clientId, auth.issuer)
+      issued <- auth.token(
+        code,
+        verifier,
+        clientId = Some(client.clientId),
+        clientSecret = Some(""),
+        redirectUri = Some(client.redirectUri),
+        assertion = Some(assertion),
+      ).success
+    yield issued
+
+  private def queryOf(location: String, name: String): Task[Option[String]] =
+    ZIO.fromEither(URL.decode(location)).mapError(RuntimeException(_)).map(_.queryParams.getAll(name).headOption)
+
+  private def payloadOf(jwt: String): Task[Json.Obj] =
+    ZIO.attempt(String(Base64.getUrlDecoder.decode(jwt.split('.')(1)), StandardCharsets.UTF_8))
+      .flatMap(json => ZIO.fromEither(json.fromJson[Json.Obj]).mapError(RuntimeException(_)))
+
+  private def isChallengeRedirect(result: AuthorizeResult): Boolean =
+    result.response.status == Status.SeeOther && result.location.contains("/challenge")
 
   def spec = suite("Request Objects (RFC 9101, JAR)")(
-    test("GET /authorize accepts a signed request object and completes the login flow") {
-      val (verifier, codeChallenge) = PkceHelper.generate()
+    // Protects: a JWK Set survives central registration and auth's cache, and a flow completes from parameters carried by the object.
+    test("a signed request object starts a login that ends in a code, redeemed with an assertion") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(requestClaims(client, auth, codeChallenge)*)()
-        authorize <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        ).assertChallengeRedirect
-        cookie = authorize.conversationCookie.get
-        challenge <- auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
-        code <- auth.submitLoginPassword(cookie, client.login.get, client.password, challenge.csrf)
-          .assertRedirect(auth, cookie)
-        // Registering a key set is what lets this client sign a request object, and it is also
-        // what stops it authenticating by secret -- so the code is redeemed with an assertion.
-        tokenAssertion <- signer.assertion(client.clientId, auth.issuer)
-        token <- auth.token(
-          code,
-          verifier,
-          clientId = Some(client.clientId),
-          redirectUri = Some(client.redirectUri),
-          assertion = Some(tokenAssertion),
-        ).success
-        userinfo <- auth.userinfo(token.accessToken).success
-      yield assertTrue(userinfo.sub == client.userId)
-        .label("the code redeemed off the request object must resolve to the same user")
+        auth <- authClient
+        client <- jarClient(auth)
+        (jwt, verifier) <- signedObject(client, auth)
+        authorize <- sendObject(client, auth, jwt).assertChallengeRedirect
+        code <- logIn(client, auth, authorize).flatMap(_.assertRedirect)
+        issued <- redeem(client, auth, code, verifier)
+        userinfo <- auth.userinfo(issued.accessToken).success
+      yield assertTrue(userinfo.sub == client.setup.userId)
     },
-
-    // Reaching /challenge proves nothing here -- a server that merged the query parameters
-    // would redirect just the same. The two unsigned parameters are therefore ones whose
-    // effect is visible in what comes back: `state` is echoed in the final redirect, and a
-    // `nonce` that reached the request would appear as a claim of the id_token.
-    test("a query parameter cannot repeat or add to what the object carried") {
-      val (verifier, codeChallenge) = PkceHelper.generate()
-      val signedState = s"from-the-object-${UUID.randomUUID()}"
-      val injectedNonce = s"injected-nonce-${UUID.randomUUID()}"
+    // RFC 9101 §6.3: what the object states wins, and nothing is merged in from outside it.
+    test("parameters outside the object are ignored: its state is the one returned and an injected nonce never reaches the id_token") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(
-          requestClaims(client, auth, codeChallenge, "state" -> Json.Str(signedState))*,
-        )()
-        authorize <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-          // An addition the object never made. `authorizeRaw` also sends its own random
-          // `state`, which is the contradiction of a signed parameter.
-          nonce = Some(injectedNonce),
-        ).assertChallengeRedirect
-        cookie = authorize.conversationCookie.get
-        challenge <- auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
-        submitted <- auth.submitLoginPassword(cookie, client.login.get, client.password, challenge.csrf)
+        auth <- authClient
+        client <- jarClient(auth)
+        objectState = s"object-state-${UUID.randomUUID()}"
+        (jwt, verifier) <- signedObject(client, auth, overrides = List("state" -> Json.Str(objectState)))
+        authorize <- sendObject(client, auth, jwt, nonce = Some("nonce-the-object-never-carried")).assertChallengeRedirect
+        submitted <- logIn(client, auth, authorize)
         code <- submitted.assertRedirect
-        returnedState <- ZIO.fromEither(URL.decode(submitted.location))
-          .map(_.queryParam("state"))
-        tokenAssertion <- signer.assertion(client.clientId, auth.issuer)
-        token <- auth.token(
-          code,
-          verifier,
-          clientId = Some(client.clientId),
-          redirectUri = Some(client.redirectUri),
-          assertion = Some(tokenAssertion),
-        ).success
-        idToken <- ZIO.fromOption(token.idToken)
-          .orElseFail(RuntimeException("expected an id_token for the openid scope the object signed"))
-        claims <- ZIO.fromEither(decodeJwtPayload(idToken).fromJson[IdTokenClaims])
-          .mapError(RuntimeException(_))
-      yield assertTrue(returnedState.contains(signedState))
-        .label(s"the signed state must be what comes back, got $returnedState instead of $signedState") &&
-        assertTrue(returnedState != Some(authorize.state))
-          .label("the query string's own state must not have reached the request") &&
-        assertTrue(claims.nonce.isEmpty)
-          .label(s"an unsigned nonce must not reach the request, yet the id_token carries ${claims.nonce}")
+        returnedState <- queryOf(submitted.location, "state")
+        issued <- redeem(client, auth, code, verifier)
+        idToken <- ZIO.fromOption(issued.idToken).orElseFail(RuntimeException("An openid request returned no id_token"))
+        claims <- payloadOf(idToken)
+      yield assertTrue(
+        returnedState.contains(objectState),
+        !returnedState.contains(authorize.state),
+        claims.get("nonce").isEmpty,
+      )
     },
-    test("an object naming a different client than the request around it is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    test("an object that names another client than the request it arrives in is refused") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(
-          requestClaims(client, auth, codeChallenge, "client_id" -> Json.Str("other-client"))*,
-        )()
-        result <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
+        auth <- authClient
+        client <- jarClient(auth)
+        (jwt, _) <- signedObject(client, auth, overrides = List("client_id" -> Json.Str("some-other-client")))
+        refused <- sendObject(client, auth, jwt)
+      yield assertTrue(refused.response.status.isClientError)
+    },
+    test("an object whose iss is not its client_id is refused") {
+      for
+        auth <- authClient
+        client <- jarClient(auth)
+        (jwt, _) <- signedObject(client, auth, overrides = List("iss" -> Json.Str("some-other-client")))
+        refused <- sendObject(client, auth, jwt)
+      yield assertTrue(refused.response.status.isClientError)
+    },
+    test("an object that expired long ago is refused") {
+      for
+        auth <- authClient
+        client <- jarClient(auth)
+        issuedAt <- now
+        (jwt, _) <- signedObject(
+          client,
+          auth,
+          overrides = List("exp" -> number(issuedAt - 3600), "nbf" -> number(issuedAt - 7200)),
         )
-      yield assertTrue(result.response.status.isClientError)
-        .label(s"expected a 4xx for a client_id mismatch, got ${result.response.status}")
+        refused <- sendObject(client, auth, jwt)
+      yield assertTrue(refused.response.status.isClientError)
     },
-    test("FAPI 2.0 §5.3.2.1-8: an object addressed to the authorization endpoint URL is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    // FAPI 2.0 §5.3.2.1-8: the audience is the issuer identifier alone, as a string.
+    test("in a FAPI 2.0 tenant an object whose aud is the authorization endpoint URL is refused") {
       for
-        (base, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        result <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
-          for
-            client <- fapi2JarClient(auth, signer, tenantId, base)
-            requestObject <- signer.requestObject(
-              requestClaims(client, auth, codeChallenge, "aud" -> Json.Str(s"${auth.issuer}/authorize"))*,
-            )()
-            result <- auth.authorizeRaw(
-              clientId = client.clientId,
-              redirectUri = client.redirectUri,
-              request = Some(requestObject),
-            )
-          yield result
-      yield assertTrue(result.response.status == Status.BadRequest)
-        .label(s"under the fapi2 profile only the issuer names this server, got ${result.response.status}")
+        auth <- authClient
+        refused <- withFapi2Client(auth): client =>
+          signedObject(client, auth, overrides = List("aud" -> Json.Str(s"${auth.issuer}/authorize")))
+            .flatMap((jwt, _) => sendObject(client, auth, jwt))
+      yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("FAPI 2.0 §5.3.2.1-13: an object from a clock a few seconds fast is accepted") {
-      val (_, codeChallenge) = PkceHelper.generate()
-      val ahead = java.time.Instant.now.plusSeconds(10).getEpochSecond
+    test("in a FAPI 2.0 tenant an object whose aud is an array is refused") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(
-          requestClaims(client, auth, codeChallenge, "nbf" -> Json.Num(ahead), "iat" -> Json.Num(ahead))*,
-        )()
-        _ <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        ).assertChallengeRedirect
-      yield assertCompletes
+        auth <- authClient
+        refused <- withFapi2Client(auth): client =>
+          signedObject(client, auth, overrides = List("aud" -> Json.Arr(Json.Str(auth.issuer))))
+            .flatMap((jwt, _) => sendObject(client, auth, jwt))
+      yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("FAPI 2.0 §5.3.2.1-13: an object not valid for more than another minute is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
-      val now = java.time.Instant.now
+    // FAPI 2.0 §5.3.2.1-13 together with the 60 s `FutureLeeway`: nbf and iat may run ahead of the server's clock by that much.
+    test("an object dated ten seconds ahead is accepted") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(
-          requestClaims(
-            client,
-            auth,
-            codeChallenge,
-            "nbf" -> Json.Num(now.plusSeconds(120).getEpochSecond),
-            "exp" -> Json.Num(now.plusSeconds(180).getEpochSecond),
-          )*,
-        )()
-        result <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        )
-      yield assertTrue(result.response.status == Status.BadRequest)
+        auth <- authClient
+        client <- jarClient(auth)
+        issuedAt <- now
+        (jwt, _) <- signedObject(client, auth, overrides = List("nbf" -> number(issuedAt + 10), "iat" -> number(issuedAt + 10)))
+        accepted <- sendObject(client, auth, jwt)
+      yield assertTrue(isChallengeRedirect(accepted))
     },
-    test("FAPI 2.0 Message Signing: an object without nbf is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    test("an object dated two minutes ahead is refused, even with an exp that outlives the leeway") {
       for
-        (base, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        result <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
-          for
-            client <- fapi2JarClient(auth, signer, tenantId, base)
-            requestObject <- signer.requestObject(
-              requestClaims(client, auth, codeChallenge).filterNot(_._1 == "nbf")*,
-            )()
-            result <- auth.authorizeRaw(
-              clientId = client.clientId,
-              redirectUri = client.redirectUri,
-              request = Some(requestObject),
-            )
-          yield result
-      yield assertTrue(result.response.status == Status.BadRequest)
-        .label("the fapi2 profile requires nbf on a request object")
+        auth <- authClient
+        client <- jarClient(auth)
+        issuedAt <- now
+        (jwt, _) <- signedObject(client, auth, overrides = List("nbf" -> number(issuedAt + 120), "exp" -> number(issuedAt + 180)))
+        refused <- sendObject(client, auth, jwt)
+      yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("the same request object sent straight to /authorize twice is refused the second time (#358)") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    test("the leeway ends between sixty and sixty-one seconds ahead") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(requestClaims(client, auth, codeChallenge)*)()
-        _ <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        ).assertChallengeRedirect
-        replay <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        )
-      yield assertTrue(replay.response.status == Status.BadRequest)
-        .label("a by-value object has no one-time request_uri, so its jti is what makes it single-use")
+        auth <- authClient
+        client <- jarClient(auth)
+        issuedAt <- now
+        ahead = (seconds: Long) => List("nbf" -> number(issuedAt + seconds), "exp" -> number(issuedAt + seconds + ObjectLifetime))
+        (atLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway))
+        (pastLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway + 1))
+        accepted <- sendObject(client, auth, atLimit)
+        refused <- sendObject(client, auth, pastLimit)
+      yield assertTrue(isChallengeRedirect(accepted), refused.response.status == Status.BadRequest)
     },
-    test("FAPI 2.0: an object without a jti is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    // FAPI 2.0 Message Signing: the object states when it starts to be valid, and says which one it is.
+    test("in a FAPI 2.0 tenant an object without nbf is refused") {
       for
-        (base, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        result <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
-          for
-            client <- fapi2JarClient(auth, signer, tenantId, base)
-            requestObject <- signer.requestObject(
-              requestClaims(client, auth, codeChallenge).filterNot(_._1 == "jti")*,
-            )()
-            result <- auth.authorizeRaw(
-              clientId = client.clientId,
-              redirectUri = client.redirectUri,
-              request = Some(requestObject),
-            )
-          yield result
-      yield assertTrue(result.response.status == Status.BadRequest)
+        auth <- authClient
+        refused <- withFapi2Client(auth): client =>
+          signedObject(client, auth, claims = without("nbf")).flatMap((jwt, _) => sendObject(client, auth, jwt))
+      yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("an object signed by a key the client never registered is refused") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    test("in a FAPI 2.0 tenant an object without jti is refused") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        foreign <- signer.foreignKey
-        requestObject <- signer.requestObject(requestClaims(client, auth, codeChallenge)*)(signWith = Some(foreign))
-        result <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        )
-      yield assertTrue(result.response.status.isClientError)
-        .label(s"expected a 4xx for an unregistered signing key, got ${result.response.status}")
+        auth <- authClient
+        refused <- withFapi2Client(auth): client =>
+          signedObject(client, auth, claims = without("jti")).flatMap((jwt, _) => sendObject(client, auth, jwt))
+      yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("a client that registered no key cannot push a request object") {
-      val (_, codeChallenge) = PkceHelper.generate()
+    // #358: the jti is what makes an object single-use.
+    test("an object is accepted once and refused when sent again") {
+      for
+        auth <- authClient
+        client <- jarClient(auth)
+        (jwt, _) <- signedObject(client, auth)
+        first <- sendObject(client, auth, jwt)
+        second <- sendObject(client, auth, jwt)
+      yield assertTrue(isChallengeRedirect(first), second.response.status == Status.BadRequest)
+    },
+    test("an object signed with a key the client never registered is refused") {
+      for
+        auth <- authClient
+        client <- jarClient(auth)
+        foreign <- client.signer.foreignKey
+        (_, challenge) = PkceHelper.generate()
+        claims <- requestClaims(client, auth, challenge)
+        jwt <- client.signer.requestObject(claims*)(Some(foreign))
+        refused <- sendObject(client, auth, jwt)
+      yield assertTrue(refused.response.status.isClientError)
+    },
+    test("a client that registered no key cannot send a signed object") {
       for
         (s, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        requestObject <- signer.requestObject(
-          "iss" -> Json.Str(s.clientId),
-          "aud" -> Json.Str(auth.issuer),
-          "exp" -> Json.Num(java.time.Instant.now.plusSeconds(60).getEpochSecond),
-          "client_id" -> Json.Str(s.clientId),
-          "redirect_uri" -> Json.Str(s.redirectUri),
-          "response_type" -> Json.Str("code"),
-          "scope" -> Json.Str("openid"),
-          "code_challenge" -> Json.Str(codeChallenge),
-          "code_challenge_method" -> Json.Str("S256"),
-        )()
-        result <- auth.authorizeRaw(
-          clientId = s.clientId,
-          redirectUri = s.redirectUri,
-          request = Some(requestObject),
-        )
-      yield assertTrue(result.response.status.isClientError)
-        .label(s"expected a 4xx for a client with no registered key, got ${result.response.status}")
+        stranger <- AssertionSigner.make
+        issuedAt <- now
+        refused <- stranger
+          .requestObject(
+            "iss" -> Json.Str(s.clientId),
+            "aud" -> Json.Str(auth.issuer),
+            "exp" -> number(issuedAt + ObjectLifetime),
+            "client_id" -> Json.Str(s.clientId),
+            "redirect_uri" -> Json.Str(s.redirectUri),
+            "response_type" -> Json.Str("code"),
+            "scope" -> Json.Str("openid"),
+          )()
+          .flatMap(jwt => auth.authorizeRaw(s.clientId, s.redirectUri, request = Some(jwt)))
+      yield assertTrue(refused.response.status.isClientError)
     },
-    test("/par authenticates the pusher by assertion and stores what the pushed object stated") {
-      val (verifier, codeChallenge) = PkceHelper.generate()
+    // Protects: redeeming a request_uri does not verify the object's own exp again.
+    test("an object pushed to /par is redeemed through its request_uri and the login ends in a token") {
       for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- jarClient(auth, signer)
-        requestObject <- signer.requestObject(requestClaims(client, auth, codeChallenge)*)()
-        assertion <- signer.assertion(client.clientId, auth.issuer)
+        auth <- authClient
+        client <- jarClient(auth)
+        (jwt, verifier) <- signedObject(client, auth)
+        pushAssertion <- client.signer.assertion(client.clientId, auth.issuer)
         pushed <- auth.pushAuthorization(
           client.clientId,
           "",
           client.redirectUri,
-          assertion = Some(assertion),
-          extraParams = Map("request" -> requestObject),
-        ).success
-        authorize <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          requestUri = Some(pushed.requestUri),
-        ).assertChallengeRedirect
-        cookie = authorize.conversationCookie.get
-        challenge <- auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
-        code <- auth.submitLoginPassword(cookie, client.login.get, client.password, challenge.csrf)
-          .assertRedirect(auth, cookie)
-        tokenAssertion <- signer.assertion(client.clientId, auth.issuer)
-        token <- auth.token(
-          code,
-          verifier,
-          clientId = Some(client.clientId),
-          redirectUri = Some(client.redirectUri),
-          assertion = Some(tokenAssertion),
-        ).success
-      yield assertTrue(token.accessToken.nonEmpty)
-        .label("redeeming the request_uri must not need to re-verify the object's own exp")
+          assertion = Some(pushAssertion),
+          extraParams = Map("request" -> jwt),
+        ).flatMap(_.success)
+        authorize <- auth.authorizeRaw(client.clientId, client.redirectUri, requestUri = Some(pushed.requestUri)).assertChallengeRedirect
+        code <- logIn(client, auth, authorize).flatMap(_.assertRedirect)
+        issued <- redeem(client, auth, code, verifier)
+      yield assertTrue(issued.accessToken.nonEmpty)
     },
-    test("a client registered as require_signed_request_object is refused a plain request") {
-      for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- signingOnlyClient(auth, signer)
-        _ <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-        ).assertErrorRedirect("invalid_request")
-      yield assertCompletes
-    },
-    test("a client registered as require_signed_request_object still completes with an object") {
-      val (_, codeChallenge) = PkceHelper.generate()
-      for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- signingOnlyClient(auth, signer)
-        requestObject <- signer.requestObject(requestClaims(client, auth, codeChallenge)*)()
-        authorize <- auth.authorizeRaw(
-          clientId = client.clientId,
-          redirectUri = client.redirectUri,
-          request = Some(requestObject),
-        ).assertChallengeRedirect
-      yield assertTrue(authorize.conversationCookie.isDefined)
-        .label("the requirement must not stand in the way of a request that meets it")
-    },
-    test("a client registered as require_signed_request_object cannot push a plain parameter set") {
-      for
-        (_, auth) <- setup(Flows.Id.LoginPassword)
-        signer <- AssertionSigner.make
-        client <- signingOnlyClient(auth, signer)
-        assertion <- signer.assertion(client.clientId, auth.issuer)
-        pushed <- auth.pushAuthorization(
-          client.clientId,
-          "",
-          client.redirectUri,
-          assertion = Some(assertion),
+    suite("a client that requires a signed request object")(
+      test("is redirected back with invalid_request when it sends plain parameters to /authorize") {
+        for
+          auth <- authClient
+          client <- jarClient(auth, requireSignedRequestObject = true)
+          _ <- auth.authorizeRaw(client.clientId, client.redirectUri).assertErrorRedirect("invalid_request")
+        yield assertCompletes
+      },
+      test("is refused with invalid_request when it pushes plain parameters to /par") {
+        for
+          auth <- authClient
+          client <- jarClient(auth, requireSignedRequestObject = true)
+          assertion <- client.signer.assertion(client.clientId, auth.issuer)
+          pushed <- auth.pushAuthorization(client.clientId, "", client.redirectUri, assertion = Some(assertion))
+        yield assertTrue(
+          pushed.response.status == Status.BadRequest,
+          pushed.isInstanceOf[PushedAuthorizationResult.Failure],
+          pushed match
+            case PushedAuthorizationResult.Failure(_, _, error) => error.contains("invalid_request")
+            case _ => false,
         )
-        error = pushed match
-          case PushedAuthorizationResult.Failure(_, _, code) => code
-          case _ => None
-      yield assertTrue(
-        pushed.response.status == zio.http.Status.BadRequest,
-        error.contains("invalid_request"),
-      ).label(s"expected /par to refuse an unsigned push, got ${pushed.response.status}")
-    },
+      },
+      test("is accepted when it sends a signed object") {
+        for
+          auth <- authClient
+          client <- jarClient(auth, requireSignedRequestObject = true)
+          (jwt, _) <- signedObject(client, auth)
+          accepted <- sendObject(client, auth, jwt)
+        yield assertTrue(isChallengeRedirect(accepted))
+      },
+    ),
   ) @@ TestAspect.sequential @@ TestAspect.timeout(60.seconds)
