@@ -401,17 +401,10 @@ def genCentralMutualTlsCertificate(dir: File, edgeId: String): Unit =
   leaf("server", "/CN=localhost", "DNS:localhost")
   leaf("edge-client", s"/CN=$edgeId/OU=edge/O=Versola", s"URI:urn:versola:edge:$edgeId")
 
-/** The certificate edge presents as `central-admin` (#353): RFC 8705 §2.1 `tls_client_auth`,
-  * which is what the default tenant's FAPI 2.0 profile admits for an edge-fronted web client.
-  * Written to `dir/central-admin.{crt,key}` and returned as the one PEM (certificate, then its
-  * PKCS#8 key) `bootstrap.central-admin-mtls.certificate` takes.
-  *
-  * Signed by [[genInternalTlsCertificate]]'s CA, so `dir` must already hold it: that CA is the
-  * one issuer nginx advertises, and a JDK TLS client (edge) offers no certificate whose issuer
-  * is not on that list. `genpkey` rather than `req -newkey`, since it writes PKCS#8 under both
-  * OpenSSL and LibreSSL, and PKCS#8 is the only key form `PrivateClientCertificate` accepts.
-  * Central registers the client by this certificate's own subject DN, so nothing else needs to
-  * agree with the subject chosen here.
+/** The certificate `central-admin` presents to auth through the nginx terminator (#353): a leaf signed by the terminator's CA, which
+  * [[genInternalTlsCertificate]] has already written to `dir`. Returns it as central's `bootstrap.central-admin-mtls.certificate`
+  * wants it: the certificate followed by its unencrypted PKCS#8 private key in one PEM text. The files stay in `dir` as
+  * `central-admin.{crt,key}`.
   */
 def genCentralAdminCertificate(dir: File): String =
   def run(args: String*): Unit =
@@ -419,11 +412,17 @@ def genCentralAdminCertificate(dir: File): String =
     if exit != 0 then
       throw RuntimeException(s"openssl failed (exit $exit): ${args.mkString(" ")}")
 
+  val rawKey = File(dir, "central-admin.raw.key").getPath
   val key = File(dir, "central-admin.key").getPath
   val csr = File(dir, "central-admin.csr").getPath
   val cert = File(dir, "central-admin.crt").getPath
-  run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key)
-  run("req", "-new", "-key", key, "-out", csr, "-subj", "/O=Versola/CN=central-admin")
+  try
+    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", rawKey, "-out", csr, "-subj", "/O=Versola/CN=central-admin")
+    // The key has to be PKCS#8 (`BEGIN PRIVATE KEY`): zio-http's Netty reads no other form, and nginx and
+    // central's own validation reject the rest. OpenSSL 3 and macOS's LibreSSL already write PKCS#8 from `req`, but
+    // OpenSSL 1.x writes a PKCS#1 `RSA PRIVATE KEY`, so convert unconditionally: for a PKCS#8 input it only rewrites the same key.
+    run("pkcs8", "-topk8", "-nocrypt", "-in", rawKey, "-out", key)
+  finally File(rawKey).delete()
   run(
     "x509",
     "-req",
@@ -439,10 +438,9 @@ def genCentralAdminCertificate(dir: File): String =
     "-days",
     "3650",
   )
-  def read(path: String) = scala.io.Source.fromFile(path).mkString.trim
-  s"${read(cert)}\n${read(key)}\n"
+  String(java.nio.file.Files.readAllBytes(File(cert).toPath)) + String(java.nio.file.Files.readAllBytes(File(key).toPath))
 
-/** `dir` and its certificate must already exist (see [[genInternalTlsCertificate]]) -- this
+/** Renders the nginx.conf of the terminator: `dir` and its certificate must already exist (see [[genInternalTlsCertificate]]) -- this
   * only renders the conf that points at them. Absolute paths throughout: nginx resolves a
   * relative one against its own prefix, not this process's working directory, which would
   * silently pick a different directory than the one just written to.
@@ -494,67 +492,31 @@ def internalTlsNginxConf(dir: File, port: Int, upstream: String): String =
      |}
      |""".stripMargin
 
-// ── Secret placeholders (docker-local, vps and k8s) ──────────────────────
-// In docker-local, vps and k8s modes, every secret field this script
-// generates becomes a `${VAR}` HOCON substitution placeholder instead of a
-// literal value -- see `useOpenBao` below, named for the mechanism the
-// first two of these resolve it through. Three different things then
-// supply the real value, one per mode:
-//   - docker-local / vps: versola-cli resolves it against OpenBao --
-//     reading a previous `configure` run's value back, or storing this
-//     run's freshly generated one if there isn't one yet -- and supplies
-//     it as a real environment variable when it starts each container
-//     (see writeGeneratedSecrets below, and versola-cli's openbao
-//     package).
-//   - k8s: nothing in this repository resolves it. The operator builds a
-//     Kubernetes Secret from this run's own `*.generated-secrets.env`
-//     file (see k8s/README.md §4) and points `secrets.existingSecret` at
-//     it; the chart injects each key the same way regardless of where it
-//     came from.
-// isLocal, and any other target this script doesn't specifically know
-// about, keep writing the value directly: a person running this
-// interactively can just type the real value in, and there's no Secret or
-// OpenBao pipeline on the other end to resolve a placeholder against.
+// A secret is written into a config as a `${VAR}` placeholder, never as the optional `${?VAR}`. The
+// optional form drops the key from the resolved config when the variable is missing, so a broken secret
+// pipeline (OpenBao, External Secrets, Vault, a k8s Secret that lacks a key) would surface only when
+// some code path first reads that key, possibly long after boot and with a message that does not name
+// the gap. With `${VAR}` the config fails to load and names the unresolved substitution. In docker-local
+// and vps versola-cli resolves the placeholders; in k8s they resolve from the environment of the pod,
+// which the chart fills from the Secret the operator built out of the generated files.
 //
-// Deliberately `${VAR}`, not `${?VAR}`: the optional form silently drops
-// the key from the resolved config if the env var is missing, so a broken
-// secret pipeline (OpenBao/ESO/Vault misconfigured, a k8s Secret missing a
-// key, ...) doesn't fail until whatever code path first reads that
-// specific key -- possibly well after boot, with a message that doesn't
-// name the actual gap. Every placeholder this script writes is one the
-// same run's own writeGeneratedSecrets call (docker-local, vps, k8s) or
-// the OpenBao resolution flow (docker-local, vps) unconditionally
-// populates before the container ever starts, so requiring it costs
-// nothing in the working case and turns the broken case into an
-// immediate, named ConfigException.UnresolvedSubstitution at config load
-// instead.
-//
-// usePlaceholder is a parameter, not a closed-over var like `interactive`
-// below: it's decided from local vals inside genEnv() (isDockerLocal,
-// isVps), not top-level mutable state, so there's nothing for a top-level
-// def to close over.
+// `usePlaceholder` is a parameter rather than a mutable value closed over from the top level like
+// `interactive`: it is decided from local vals inside genEnv (isDockerLocal, isVps, isKubernetes), so
+// there is no top-level state for a top-level def to read.
 def secretField(usePlaceholder: Boolean, value: String, envVar: String): String =
   if usePlaceholder then s"$${$envVar}" else "\"" + value + "\""
 
-// Same idea as secretField, but for values the interactive branches wrap
-// in HOCON triple-quotes (the RSA private keys) rather than a plain quoted
-// string -- preserves that exactly on every path this doesn't change.
+// The same as secretField, for values that the non-placeholder paths wrap in HOCON triple quotes (the
+// RSA private keys and JWK sets) instead of a plain quoted string; those paths stay exactly as they were.
 def secretKeyField(usePlaceholder: Boolean, value: String, envVar: String): String =
   if usePlaceholder then s"$${$envVar}" else "\"\"\"" + value + "\"\"\""
 
-// Writes the values secretField/secretKeyField placeholdered out, as
-// plain KEY=value lines -- not JSON: this script has no JSON dependency,
-// and a dotenv shape serves every consumer this has today without change --
-// versola-cli loads it straight into Compose's `env_file:` for docker-local
-// and vps (after resolving each value against OpenBao), and it's also
-// exactly the shape `kubectl create secret generic --from-env-file=...`
-// wants for k8s (see k8s/README.md §4). Only called when useOpenBao is
-// true; every other env has nothing to write here since it never
-// placeholdered anything out in the first place.
+// Writes the values that secretField / secretKeyField turned into placeholders as plain `KEY=value`
+// lines (dotenv shape, not JSON: this script has no JSON dependency). That is what both consumers read:
+// docker compose's env files and `kubectl create secret --from-env-file`.
 //
-// Before writing, the key set is checked against SecretSchema (below): a key
-// written here that the schema doesn't list, or a schema key that isn't
-// written, stops the run -- naming the keys, never their values.
+// Before writing, the key set is checked against SecretSchema (below): a key written here that the schema
+// does not list, or a schema key that is not written, stops the run and names the keys, never their values.
 def writeGeneratedSecrets(dir: File, target: SecretTarget, service: String, secrets: Seq[(String, String)]): Unit =
   SecretSchema.verifyKeys(target, service, secrets.map((k, _) => k))
   val content = secrets.map((k, v) => s"$k=$v").mkString("\n") + "\n"
@@ -1115,6 +1077,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // Edge's own nonce space, kept apart from auth's: RFC 9449 §9 has the resource server
   // issue nonces under its own key, so a nonce minted by auth is not valid at edge.
   val edgeDpopNonceSalt = rand(rng, 32)
+  // edge only: seals the state of a native app's login that is in flight between /native/start and /native/complete
   val edgeNativeBlobKey = rand(rng, 32)
   val accountResourceSecretGenerated = rand(rng, 32) // central: seeds the "auth" resource record; auth fetches it decrypted via registry sync
   val centralResourceSecretGenerated =
@@ -1152,17 +1115,12 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // role already exists outside this script's control -- see the comment
   // on pgPassDefault below.
   val isVps = target == "vps"
-  // k8s is for the k8s/versola and k8s/loadgen Helm charts (see k8s/README.md).
-  // Unlike docker-local/vps it stays interactive: a k8s deployment is a manual,
-  // occasional bootstrap (no versola-cli target drives it, unlike vps), and the campaign topology genuinely needs a human's
-  // input at several prompts a shared default can't safely guess -- three
-  // independent Postgres instances (one per service, not one host split by
-  // ?currentSchema=) and auth's internal address, which under an Ingress is
-  // never the same as its public one. The plain interactive branch below
-  // already asks for all of these one at a time; the one thing "k8s" changes
-  // is `useOpenBao`, so every secret becomes a `${VAR}` placeholder instead of
-  // a literal value -- which is what the chart's Secret-based wiring requires
-  // (see versola.secretEnv in k8s/versola/templates/_helpers.tpl).
+  // k8s is for installing the charts under k8s/ into a cluster the operator brings. Unlike vps, no
+  // versola-cli target drives it: it is an occasional bootstrap run by a person, and it stays
+  // interactive because the topology it serves needs a human's answers -- up to three independent
+  // Postgres instances, and an auth address inside the cluster that differs from the public one
+  // behind an Ingress. Every secret is placeholdered out, and the operator builds the Secrets the
+  // chart consumes from the generated files (see versola.secretEnv in k8s/versola/templates/_helpers.tpl).
   val isKubernetes = target == "k8s"
   // The literal string written into the generated config's own `env`
   // field below -- deliberately a different variable from `target` above,
@@ -1204,15 +1162,16 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
         flag = "env",
       )
     else target
-  // Every secret field this script generates becomes a `${VAR}` HOCON
-  // placeholder (resolved via OpenBao by versola-cli) in both
-  // non-interactive Docker envs, not just docker-local -- see
-  // secretField's own comment.
+  // Every secret field this script generates becomes a `${VAR}` HOCON placeholder (never the optional
+  // `${?VAR}` form, so a missing value fails fast at config load, naming the substitution) in
+  // docker-local, vps and k8s -- see secretField's own comment. The name is historical: for the two
+  // Docker targets versola-cli resolves the placeholders against OpenBao, and for k8s nothing in this
+  // repository does: the operator builds a Secret from the generated .env files and points the
+  // chart's `secrets.existingSecret` at it.
   val useOpenBao = isDockerLocal || isVps || isKubernetes
   val configurationCacheRefreshInterval = if isLocal || isDockerLocal then "1 minute" else "5 minutes"
-  // Postgres user/password are the same across all three services either
-  // way; computed once here so the Auth/Central/Edge sections below don't
-  // each repeat the useOpenBao check above, rather than the specific targets composing it.
+  // Defaults for the Postgres user and password prompts, computed once so the Auth, Central and Edge
+  // sections below do not each repeat the target switch.
   //
   // vps's password looks random-per-run below (rand(rng, 24) does run
   // every time), but what actually reaches the config is whatever
@@ -1272,31 +1231,21 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       // the public half is central's to hold: nothing of this run's central configuration uses it
       RsaKey(padded, "", keyId)
 
-  // central refuses to seed itself an admin API nobody can call: both blocks below are
-  // always emitted (bootstrap.resource-secret and bootstrap.utility-client), never left
-  // empty, regardless of target -- BootstrapService fills the resource secret in ONCE, the
-  // first time the resource doesn't exist yet, so a value that isn't here at first boot has
-  // no later config-only recovery (versolauth/versola#380). The utility client's public key
-  // is different: seedUtilityClient re-applies it on EVERY boot, so a pair that changes
-  // between runs replaces the key central trusts. Pinned in local dev so
-  // e2e tests can rely on a stable value they can hardcode against; every other target
-  // gets this run's own freshly generated one, placeholdered out exactly like every other
-  // secret when useOpenBao is set (see secretField's own comment for what resolves it on
-  // each target).
-  //
-  // The resource-secret line MUST end with "\n": centralConf below interpolates this value
-  // into "|${bootstrapResourceSecretLine}|}" — the `}` on that source line is its own
-  // stripMargin-delimited line only because this value supplies the newline that precedes
-  // it. Without the newline, stripMargin leaves a literal "|}" in the generated HOCON,
-  // which fails to parse.
+  // central's own resource secret (`bootstrap.resource-secret`): the Basic credential edge sends when it
+  // proxies admin calls to central, and what `loadgen provision` ends up using through edge. Emitted for
+  // every target, so that no deployment leaves it to be generated inside central: BootstrapService fills
+  // the secret in ONCE, the first time the `central` resource does not exist, which makes a value
+  // missing at first boot unrecoverable by configuration alone (versolauth/versola#380). Pinned in local
+  // dev so that e2e can hardcode it; everywhere else a placeholder. The line ends with a newline on
+  // purpose: the template appends the closing brace right after it, and the newline is what leaves
+  // that brace on a line of its own.
+  val centralResourceSecret =
+    if isLocal then "ZGV2LWNlbnRyYWwtYWRtaW4tc2VjcmV0LTMyYnl0ZXM" else centralResourceSecretGenerated
   val bootstrapResourceSecretLine =
-    if isLocal then "  resource-secret = \"ZGV2LWNlbnRyYWwtYWRtaW4tc2VjcmV0LTMyYnl0ZXM\"\n"
-    else s"  resource-secret = ${secretField(useOpenBao, centralResourceSecretGenerated, "CENTRAL_RESOURCE_SECRET")}\n"
+    s"  resource-secret = ${secretField(useOpenBao, centralResourceSecret, "CENTRAL_RESOURCE_SECRET")}\n"
 
-  // The utility client `loadgen provision` authenticates as, so that it reaches central's
-  // admin API through edge's proxy instead of holding an internal secret. Client id stays
-  // a literal on every target -- it isn't secret, and central only needs loadgen's own
-  // config (provision.provisioner-client-id) to name the same string.
+  // The client `loadgen provision` authenticates as to central's admin API: its id is fixed to `utils`, and
+  // loadgen's own config (provision.provisioner-client-id) has to name the same string.
   //
   // It authenticates with RFC 7523 `private_key_jwt` and DPoP-bound tokens, which is what the
   // default tenant's FAPI 2.0 profile admits (versolauth/versola#424, #445). Central gets the
@@ -1341,7 +1290,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       """{"kty":"EC","crv":"P-256","x":"Rst-brXjn7AQChQkaCwR6Vf5-nlVw4SDw-swh8g3GdU","y":"gD6MZlaRGOf1MColB6GhG5N3TdvJGsiF1J7_jYNAgfo","d":"jWGh5lV46NJ3RwT8kJ5lfBeBTGBtXnM5V3gwgAEYpXM","use":"sig","kid":"utils-local","alg":"ES256"}"""
     else reusedUtilityKey.fold(utilityKey.privateJwk)(_._2)
   // Several lines rather than one, so unlike the resource-secret line above it supplies its
-  // own newlines and nothing follows it on a line.
   val bootstrapUtilityClientLines =
     "  utility-client {\n" +
       "    client-id = \"utils\"\n" +
@@ -1418,9 +1366,8 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
     if isLocal then
       genInternalTlsCertificate(edgeInternalTlsDir)
       val pem = genCentralAdminCertificate(edgeInternalTlsDir)
-      val tripleQuote = "\"" * 3
       "  central-admin-mtls {\n" +
-        s"    certificate = $tripleQuote$pem$tripleQuote\n" +
+        "    certificate = \"\"\"" + pem + "\"\"\"\n" +
         "    certificate-header = \"ssl-client-cert\"\n" +
         "    certificate-encoding = \"urlEncodedPem\"\n" +
         "  }\n"
@@ -1584,12 +1531,15 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
          |}
          |""".stripMargin
 
-  // #420: edge's native-app back channel, straight to the listener above -- no terminator in
-  // between. `trusted-certificates` pins the listener's own server certificate (a leaf, which
-  // EdgeConfig.validated insists on). Local-only, like the listener itself.
+  // Edge's back channel for native apps (#420): the `native` block turns on `/native/{start,complete,token,revoke}/{clientId}`, and
+  // without it every one of them answers 404. Edge authenticates to auth there as an edge-fronted native client (`applicationType = native`,
+  // `tls_client_auth`), directly on auth's mutual-TLS listener, and pins that listener's certificate -- not the terminator's, which is
+  // only for the header-forwarding path. The certificate edge presents is the `edgeClientCertificate` central syncs. `local` pins
+  // the one generated under `auth/dev/mtls`; every other target pins what its operator or chart provides (`mtlsAuthPins`).
   val edgeNativeBlock =
     if isLocal then
       s"""
+         |# #420: edge's native-app back channel, straight to auth's mutual-TLS listener, which it pins.
          |native {
          |  auth-mutual-tls-url   = "$authMutualTlsUrl"
          |  trusted-certificates  = ["${File(authMutualTlsDir, "server.crt").getAbsolutePath}"]
@@ -1770,6 +1720,10 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   def pgUrl(host: String, schema: Option[String]): String =
     val query = (schema.map("currentSchema=" + _).toList ++ Option.when(pgTlsParam.nonEmpty)(pgTlsParam).toList).mkString("&")
     s"jdbc:postgresql://$host/$pgDatabase" + (if query.isEmpty then "" else "?" + query)
+  // vps and k8s keep these two passwords out of the config file: it carries a `${VAR}` placeholder, and the value
+  // travels in the service's generated-secrets file. The other targets write the literal, a throwaway development
+  // value. The Postgres *user* is a literal everywhere: it is not a secret.
+  def passwordField(value: String, envVar: String): String = secretField(isVps || isKubernetes, value, envVar)
   val authPgUrlDefault = if isDockerLocal then pgUrl("postgres:5432", Some("auth"))
   else if isVps then pgUrl(pgHostDefault, Some("auth")) else pgUrl("localhost:5432", None)
   val authPgUrl = prompt(s"  Postgres URL [$authPgUrlDefault]: ", authPgUrlDefault, flag = "auth-postgres-url")
@@ -1975,7 +1929,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |
        |bootstrap {
        |  login = "$bootstrapLogin"
-       |  password = ${secretField((isVps || isKubernetes), bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
+       |  password = ${passwordField(bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
        |  admin-user-id = "$adminUserId"
        |}
        |
@@ -2080,7 +2034,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |postgres {
        |  url = "$authPgUrl"
        |  user = "$authPgUser"${pgSslRootCertLine}
-       |  password = ${secretField((isVps || isKubernetes), authPgPass, "POSTGRES_PASSWORD")}
+       |  password = ${passwordField(authPgPass, "POSTGRES_PASSWORD")}
        |  maximum-pool-size = 10
        |  minimum-idle = 10
        |  connection-timeout = "30 seconds"
@@ -2285,7 +2239,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |  }
        |  auth-additional-url = "$authAdditionalUrl"
        |  auth-resource-secret = ${secretField(useOpenBao, accountResourceSecret, "ACCOUNT_RESOURCE_SECRET")}
-       |${centralAdminMtlsLines}${bootstrapUtilityClientLines}${bootstrapResourceSecretLine}|}
+       |$centralAdminMtlsLines$bootstrapUtilityClientLines$bootstrapResourceSecretLine}
        |
        |secret-key = ${secretField(useOpenBao, centralSecretKey, "CENTRAL_SECRET_KEY")}
        |client-secrets-secret = ${secretField(useOpenBao, clientSecretsSecret, "CLIENT_SECRETS_SECRET")}
@@ -2305,7 +2259,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |postgres {
        |  url = "$centralPgUrl"
        |  user = "$centralPgUser"${pgSslRootCertLine}
-       |  password = ${secretField((isVps || isKubernetes), centralPgPass, "POSTGRES_PASSWORD")}
+       |  password = ${passwordField(centralPgPass, "POSTGRES_PASSWORD")}
        |  maximum-pool-size = 15
        |  minimum-idle = 15
        |  connection-timeout = "30 seconds"
@@ -2371,7 +2325,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |postgres {
        |  url = "$edgePgUrl"
        |  user = "$edgePgUser"${pgSslRootCertLine}
-       |  password = ${secretField((isVps || isKubernetes), edgePgPass, "POSTGRES_PASSWORD")}
+       |  password = ${passwordField(edgePgPass, "POSTGRES_PASSWORD")}
        |  maximum-pool-size = 10
        |  minimum-idle = 10
        |  connection-timeout = "30 seconds"
@@ -2452,7 +2406,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
     writeFile(File("auth/dev"), "env.conf", authConf)
     writeFile(File("central/dev"), "env.conf", centralConf)
     writeFile(File("edge/dev"), "env.conf", edgeConf)
-    // The CA and server certificate were generated with central-admin's certificate, above.
     writeFile(edgeInternalTlsDir, "nginx.conf", internalTlsNginxConf(edgeInternalTlsDir, edgeInternalTlsPort, authInternalUrl))
     genAuthMutualTlsCertificate(authMutualTlsDir)
     genCentralMutualTlsCertificate(centralMutualTlsDir, edgeId)
@@ -2482,7 +2435,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
          |  - auth/dev/env.conf
          |  - central/dev/env.conf
          |  - edge/dev/env.conf
-         |  - edge/dev/internal-tls/{ca.*,server.*,central-admin.*,nginx.conf} (the TLS terminator
          |    edge's RFC 8705 mutual-TLS calls go through -- start with
          |    `nginx -c $$(pwd)/edge/dev/internal-tls/nginx.conf` before edge)
          |  - auth/dev/mtls/{ca.*,server.*,client.*,trusted-clients.crt} (auth's own RFC 8705 §5 listener --
@@ -2522,19 +2474,15 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
     // so both files carry them; versola-cli only needs to resolve each
     // shared value once; writing it into both is harmless.
     if useOpenBao then
-      // vps and k8s additionally placeholder out Postgres's password and
-      // the admin bootstrap password -- see pgPassDefault and
-      // bootstrapPasswordDefault above for why those two, specifically,
-      // aren't part of the docker-local set. Postgres's *user* isn't
-      // here: "versola_app" (or whatever a k8s deployment typed at its own
-      // prompt) isn't secret, so it stays a literal value in the .conf
-      // files instead (see pgUserDefault).
-      val authExtras = if isVps || isKubernetes then
-        Seq(
-          "POSTGRES_PASSWORD" -> authPgPass,
-          "ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword,
-        )
-      else Seq.empty
+      // Only vps and k8s put the Postgres password and the admin bootstrap password behind a placeholder
+      // (see pgPassDefault / bootstrapPasswordDefault above for why docker-local keeps them as literals).
+      // Postgres's *user* is a literal in every target: it is not a secret.
+      val vpsOrK8s = isVps || isKubernetes
+      val authExtras =
+        if vpsOrK8s then Seq("POSTGRES_PASSWORD" -> authPgPass, "ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword)
+        else Seq.empty
+      val centralExtras = if vpsOrK8s then Seq("POSTGRES_PASSWORD" -> centralPgPass) else Seq.empty
+      val edgeExtras = if vpsOrK8s then Seq("POSTGRES_PASSWORD" -> edgePgPass) else Seq.empty
       val secretTarget = SecretSchema.parseTarget(target).getOrElse(
         throw RuntimeException(s"no secret schema for target '$target' (placeholders are only written for docker-local, vps and k8s)"),
       )
@@ -2565,7 +2513,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
           ) ++ authExtras,
         )
 
-      val centralExtras = if isVps || isKubernetes then Seq("POSTGRES_PASSWORD" -> centralPgPass) else Seq.empty
       if !remoteEdge then
         writeGeneratedSecrets(
           dir,
@@ -2575,11 +2522,10 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
             "CENTRAL_SECRET_KEY" -> centralSecretKey,
             "CLIENT_SECRETS_SECRET" -> clientSecretsSecret,
             "ACCOUNT_RESOURCE_SECRET" -> accountResourceSecret,
-            // Reached only when useOpenBao is true (isLocal, the only other target that ever
-            // sets these, has its own pinned literals and never runs this far -- see
-            // bootstrapResourceSecretLine/bootstrapUtilityClientLines above), so the placeholders
-            // these var names back always resolve to exactly the generated value here.
-            "CENTRAL_RESOURCE_SECRET" -> centralResourceSecretGenerated,
+            // `local` pins both of the next two as literals and never reaches this branch (see
+            // bootstrapResourceSecretLine / bootstrapUtilityClientLines above), so each placeholder
+            // resolves to exactly the value generated in this run.
+            "CENTRAL_RESOURCE_SECRET" -> centralResourceSecret,
             // The public half only -- see bootstrapUtilityClientLines for where the private
             // half goes instead.
             "UTILITY_CLIENT_PUBLIC_JWK" -> utilityPublicJwk,
@@ -2593,7 +2539,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
           ) ++ centralExtras,
         )
 
-      val edgeExtras = if isVps || isKubernetes then Seq("POSTGRES_PASSWORD" -> edgePgPass) else Seq.empty
       writeGeneratedSecrets(
         dir,
         secretTarget,

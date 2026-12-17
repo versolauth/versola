@@ -24,8 +24,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Placement: mockapi's own value if set, otherwise global's -- a
-      # replacement, not a merge. See values.yaml's `global.nodeSelector`.
+      {{- /* Placement: the component's own value if set, otherwise global's. A replacement, not a merge. */}}
       {{- with ($mockapi.nodeSelector | default $.Values.global.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

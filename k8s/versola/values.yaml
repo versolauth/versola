@@ -53,21 +53,20 @@ global:
     capabilities:
       drop: [ALL]
 
-  # Pod placement, applied to every pod this chart renders. A component's own
-  # `nodeSelector` / `tolerations` / `affinity`, when non-empty, REPLACES the
-  # value here -- it is not merged with it, key by key or entry by entry. An
-  # empty one inherits this. The one consequence worth knowing: a component
-  # cannot opt out of a global value by setting its own to empty; give it a
+
+  # Where the pods run. Meant for sharing one cluster between this system and its load emulator
+  # (k8s/loadgen) on separate node groups: a pod that ignores its placement still schedules, on
+  # the wrong node, and nothing reports it. These apply to every pod this chart renders, the
+  # migration Job included.
+  #
+  # A component's own non-empty value (`services.<name>.*`, `console.*`, `migrations.*`) REPLACES
+  # the one here as a whole -- no key-by-key or entry-by-entry merge -- and an empty one inherits
+  # it. So a component cannot opt out of a global value by setting its own empty; give it a
   # different value instead.
   #
-  # What this is for: sharing a cluster with other workloads on separate node
-  # groups -- above all, keeping the load emulator (k8s/loadgen) and the
-  # system under test off each other's nodes. A pod that ignores its placement
-  # still schedules, just somewhere else, and nothing reports it.
-  #
-  # These three keys are read here and on a component, nowhere else. Setting
-  # one at the TOP level of values instead fails the template, rather than
-  # installing a release that reports success and places nothing.
+  # These three keys are read under `global` and under a component, nowhere else. Setting one at
+  # the TOP level of values fails the render: Helm itself accepts a values path that no template
+  # reads, and the release would install and place nothing.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -217,7 +216,8 @@ migrations:
     limits:
       memory: 256Mi
   extraEnv: []
-  # Replace `global.*` when non-empty, like the services' own.
+  # Placement of the Job's pod. Each replaces the matching `global.*` value when non-empty,
+  # like the services' own.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -268,6 +268,11 @@ services:
     # priorityClassName: empty means none, or the class this chart creates for it when
     # `priorityClasses.create` is on (see `priorityClasses` below).
     priorityClassName: ""
+    # Placement of this service's pods: replaces the matching `global.*` value when non-empty,
+    # inherits it when empty (see `global`).
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
     # Replaces `global.topologySpreadConstraints` when non-empty; a constraint with no labelSelector
     # gets this service's own.
     topologySpreadConstraints: []
@@ -313,10 +318,6 @@ services:
     #     - secretRef:
     #         name: auth-secrets
     extraEnvFrom: []
-    # Placement for auth alone; overrides, never merges with, `global`'s.
-    nodeSelector: {}
-    tolerations: []
-    affinity: {}
   central:
     enabled: true
     image:
@@ -353,6 +354,11 @@ services:
     # priorityClassName: empty means none, or the class this chart creates for it when
     # `priorityClasses.create` is on (see `priorityClasses` below).
     priorityClassName: ""
+    # Placement of this service's pods: replaces the matching `global.*` value when non-empty,
+    # inherits it when empty (see `global`).
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
     # Replaces `global.topologySpreadConstraints` when non-empty; a constraint with no labelSelector
     # gets this service's own.
     topologySpreadConstraints: []
@@ -383,10 +389,6 @@ services:
       secretKey: env.conf
     extraEnv: []
     extraEnvFrom: []
-    # Placement for central alone; overrides, never merges with, `global`'s.
-    nodeSelector: {}
-    tolerations: []
-    affinity: {}
   edge:
     enabled: true
     image:
@@ -417,6 +419,11 @@ services:
     # priorityClassName: empty means none, or the class this chart creates for it when
     # `priorityClasses.create` is on (see `priorityClasses` below).
     priorityClassName: ""
+    # Placement of this service's pods: replaces the matching `global.*` value when non-empty,
+    # inherits it when empty (see `global`).
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
     # Replaces `global.topologySpreadConstraints` when non-empty; a constraint with no labelSelector
     # gets this service's own.
     topologySpreadConstraints: []
@@ -447,10 +454,6 @@ services:
       secretKey: env.conf
     extraEnv: []
     extraEnvFrom: []
-    # Placement for edge alone; overrides, never merges with, `global`'s.
-    nodeSelector: {}
-    tolerations: []
-    affinity: {}
 
 # Certificates for mutual TLS (#440), issued by cert-manager (https://cert-manager.io). On by
 # default, so cert-manager and trust-manager must be installed (their CRDs) before this chart; set `pki.enabled: false`
@@ -610,35 +613,6 @@ pki:
       limits:
         memory: 128Mi
 
-# Pod annotations for annotation-based Prometheus/VictoriaMetrics discovery,
-# pointing scrapes at each pod's diagnostics port directly.
-#
-# Why this chart carries this at all, unlike its ClusterIP-only Service
-# (templates/service.yaml): a scrape target set to
-# <fullname>-<component>.<namespace>.svc.cluster.local resolves to that
-# Service's single, stable ClusterIP -- DNS is not where the randomness
-# happens. It happens one layer down: kube-proxy's iptables/IPVS rules DNAT
-# each new connection to that ClusterIP to one of the Service's backing
-# pods, chosen essentially at random, per connection. So with
-# replicaCount > 1 the instance label a scrape produces (the ClusterIP:port
-# itself) stays fixed while the pod actually answering it varies randomly
-# underneath, and rate()/increase() over the resulting counters
-# (http_server_requests_total, auth_authorize_total, ...) undercounts and
-# jitters, because the samples under that one instance label are drawn from
-# different replicas' independent counters rather than accumulated from
-# one -- see the 1M-run loadgen campaign that first surfaced this.
-#
-# prometheus.io/scrape+port+path (the same annotations k8s/loadgen's
-# `metrics.prometheusAnnotations` sets) let a kubernetes_sd_configs-based
-# scraper (vmagent, Prometheus) discover pods individually via the pod/
-# Endpoints role instead of a static or Service-DNS target, so each replica
-# gets its own stable target and instance label. Set to false only if your
-# scrape config already selects these pods some other way (an explicit
-# PodMonitor/VMPodScrape, for instance) and the annotations would just be
-# redundant.
-metrics:
-  prometheusAnnotations: true
-
 # console: a stock nginx serving central-ui's static build -- not a VersolaApp
 # service, so it has no PORT/DPORT and no /liveness or /readiness to probe (see
 # templates/console-deployment.yaml for how it's probed instead).
@@ -667,11 +641,11 @@ console:
   server:
     image: nginx:1.31-alpine
   replicaCount: 1
-  # Placement for the console alone; overrides, never merges with, `global`'s.
+  port: 2821
+  # Placement of the console pod, with the same replace-not-merge rule as the services'.
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  port: 2821
   # nginx's own unprivileged user (uid/gid 101 in the official images), not the services' 10001: the
   # image's files are owned by it. Replaces `global.podSecurityContext` for this pod. The listener is above
   # 1024, so no capability is needed to bind it.
@@ -751,13 +725,10 @@ console:
 # preset still has to name the same hostname.
 ingress:
   enabled: false
-  # Required when `enabled` is true and `gatewayAPI` isn't: the template fails
-  # rather than fall back to the cluster's default IngressClass. A cluster
-  # whose only controller is a stock ingress-nginx install has no default --
-  # that chart doesn't mark its own class as default -- so an empty value
-  # would render an Ingress that looks correct and is adopted by nobody,
-  # answering every request with a bare 404 that reads as a routing bug
-  # rather than an unclaimed resource. Name the actual class, e.g. "nginx".
+  # Required for the plain Ingress: an empty value would fall back to the cluster's default
+  # IngressClass, and a stock ingress-nginx install has none -- the Ingress would be adopted by no
+  # controller, keep an empty ADDRESS and answer 404 to everything. The render fails instead; name
+  # the class, e.g. "nginx". The Gateway API path below needs no class.
   className: ""
   # Free-form passthrough, e.g. cert-manager.io/cluster-issuer. The chart
   # itself needs no annotations -- everything above is core-spec, so it
@@ -900,6 +871,23 @@ exposure:
       connectionsPerIP: 0
       requestsPerSecondPerIP: 0
       enforcedBy: ""
+
+# Scraping. Observability is external to this chart: nothing here installs Prometheus or Grafana
+# and no ServiceMonitor/PodMonitor is created.
+metrics:
+  # Adds prometheus.io/scrape, prometheus.io/port and prometheus.io/path (/metrics) annotations to
+  # every pod, pointing at the component's diagnostics port.
+  #
+  # Why annotate pods when the Services are ClusterIP-only? A scrape target written as the Service
+  # DNS name resolves to one stable ClusterIP, and kube-proxy sends each new connection to a
+  # randomly chosen backing pod. The `instance` label stays fixed while the pod that answers
+  # changes, so rate() and increase() over per-process counters (http_server_requests_total,
+  # auth_authorize_total) under-count and jitter whenever replicaCount is above 1 -- first seen as
+  # a several-fold distortion in a 1M-run load campaign -- and the series carry no `pod` label.
+  # Annotation-based pod discovery yields one target and one label set per replica.
+  #
+  # Set false only if the cluster selects the pods another way (PodMonitor, VMPodScrape).
+  prometheusAnnotations: true
 
 # NetworkPolicies for auth and central (design-edge-network.md, H8): they accept traffic from this
 # release's own pods, from the ingress controller where a route leads to them, and nowhere else.
