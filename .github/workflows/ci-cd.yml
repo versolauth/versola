@@ -188,11 +188,11 @@ jobs:
       # staged auth/central services the e2e step below spins up. Skipped on release for the
       # same reason e2e's staging is: a release only builds and publishes images from a commit
       # that already passed this on its push-to-main run.
-      - name: Run loadgen and mockapi tests
+      - name: Run loadgen, mockapi and loadgen contract tests
         if: github.event_name != 'release'
         env:
           POSTGRES_HOST: localhost:5432
-        run: sbt "loadgen/test" "mockapi/test"
+        run: sbt "loadgen/test" "mockapi/test" "loadgenContract/test"
 
       # tools (gen-env.scala) isn't in root's aggregate either, so `sbt test` below never runs its
       # specs: SecretSchemaSpec is the secret schema versola-cli reads. Needs no database.
