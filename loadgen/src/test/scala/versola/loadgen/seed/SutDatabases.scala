@@ -54,10 +54,19 @@ object SutDatabases:
 
   private def plaintext(secret: Config.Secret): String = String(secret.value.toArray)
 
+  /** These specs DROP and TRUNCATE, and `PostgresSpec.config` falls back to localhost:5432 -- a developer's own
+    * server -- when the variable is unset, so the run has to name its server.
+    */
+  def requirePostgresHost: Task[Unit] =
+    ZIO
+      .succeed(Option(java.lang.System.getenv("POSTGRES_HOST")).filter(_.nonEmpty))
+      .someOrFail(IllegalStateException("POSTGRES_HOST must be set: this spec drops and truncates scratch databases"))
+      .unit
+
   private def template: ZIO[Scope, Throwable, PostgresConfig] =
     // The test environment's System is empty, so read POSTGRES_HOST from the real one: without it this always
     // went to localhost:5432 whatever the run was told.
-    live(PostgresSpec.config.build).map(_.get[PostgresConfig])
+    requirePostgresHost *> live(PostgresSpec.config.build).map(_.get[PostgresConfig])
 
   /** Creates the database (fresh on its first use in this run) and applies the given migrations directory to it.
     * Idempotent within a run -- Flyway skips what it has already applied -- so several specs can share one prepared

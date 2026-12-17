@@ -350,7 +350,8 @@ object HttpAdminClientSpec extends ZIOSpecDefault:
         yield assertTrue(
           strings(patch, "remove") == List("stale-client"),
           strings(patch, "add").toSet == coreResource.audience.toSet - CampaignBlueprint.mobileOtpClientId,
-          state.resources(coreResource.resourceId).audience == coreResource.audience.toSet,
+          // A list, so a client stored twice would fail this where a set would hide it.
+          state.resources(coreResource.resourceId).audience.sorted == coreResource.audience.sorted,
         )
       },
       test("sends an empty audience patch when the stored audience already matches") {
@@ -365,7 +366,7 @@ object HttpAdminClientSpec extends ZIOSpecDefault:
           strings(patch, "remove").isEmpty,
           field(patch, "add").isDefined,
           field(patch, "remove").isDefined,
-          state.resources(coreResource.resourceId).audience == coreResource.audience.toSet,
+          state.resources(coreResource.resourceId).audience.sorted == coreResource.audience.sorted,
         )
       },
       test("an update names every member central's decoder requires") {
@@ -375,12 +376,9 @@ object HttpAdminClientSpec extends ZIOSpecDefault:
           _ <- admin.registerResource(coreResource)
           state <- fake.snapshot
           update = parse(state.callsTo(Method.PUT, "/configuration/resources").head.body)
-        yield assertTrue(
-          str(update, "resourceId") == coreResource.resourceId,
-          field(update, "audience").isDefined,
-          field(update, "deleteEndpoints").isDefined,
-          field(update, "createEndpoints").isDefined,
-        )
+          missing = FakeCentral.requiredMembers((Method.PUT, "/configuration/resources")).filterNot: member =>
+            member.split('.').foldLeft[Option[Json]](Some(update))((found, name) => found.collect { case o: Json.Obj => o }.flatMap(field(_, name))).isDefined
+        yield assertTrue(str(update, "resourceId") == coreResource.resourceId, missing.isEmpty)
       },
       // The listing the create-or-update choice is made on is cached, so a retry after a partial
       // run can be told the resource is absent and have the create rejected as a duplicate.

@@ -356,11 +356,18 @@ object SeederSmokeSpec extends ZIOSpecDefault:
               s"SELECT pg_stat_reset_single_table_counters('$table'::regclass::oid)",
             )
 
+          // Polled at a spacing: a statistics row appears a moment after ANALYZE, and a missing
+          // ANALYZE still ends as 0 after the deadline, which fails the assertion.
+          def eventuallyOne(read: Task[Long]) =
+            (ZIO.sleep(100.millis) *> read).repeatUntil(_ == 1L).timeout(20.seconds).map(_.getOrElse(0L))
+
           def analyzed(connection: Connection, table: String) =
-            count(
-              connection,
-              s"SELECT count(*) FROM pg_stat_user_tables WHERE relname = '$table' AND last_analyze IS NOT NULL",
-            ).repeatUntil(_ == 1L).timeout(20.seconds).map(_.getOrElse(0L))
+            eventuallyOne(
+              count(
+                connection,
+                s"SELECT count(*) FROM pg_stat_user_tables WHERE relname = '$table' AND last_analyze IS NOT NULL",
+              ),
+            )
 
           val authTables = List("users", "user_passwords", "user_roles", "passkeys")
           for
@@ -376,13 +383,10 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             // The emulator's own table too: the coordinator's population counts are a
             // `GROUP BY state` over it on a 60 s timer, which is a sequential scan of 10M rows
             // if the planner thinks the table is empty.
-            vuUsers <- harness.store
-              .connect:
+            vuUsers <- eventuallyOne:
+              harness.store.connect:
                 sql"""SELECT count(*) FROM pg_stat_user_tables WHERE relname = 'vu_users'
                         AND last_analyze IS NOT NULL""".query[Long].run().head
-              .repeatUntil(_ == 1L)
-              .timeout(20.seconds)
-              .map(_.getOrElse(0L))
           yield assertTrue(counts == List(1L, 1L, 1L, 1L), index == 1L, vuUsers == 1L)
     },
     // Resume, which is what makes a run that dies at user 640,000 affordable. Deleting the last
@@ -454,6 +458,9 @@ object SeederSmokeSpec extends ZIOSpecDefault:
               ),
             )
             crashed <- Seeder.run(crashing, population, seedConfig, None).exit
+            // The failure point is part of the protocol: the first batch is whole in the store and
+            // nothing of the second is, wherever the SUT's own copies happen to have stopped.
+            storedAtCrash <- harness.store.connect(sql"SELECT count(*) FROM vu_users".query[Long].run().head)
             resumed <- rerun(harness).exit
             users <- count(harness.auth, "SELECT count(*) FROM users")
             roles <- count(harness.auth, "SELECT count(*) FROM user_roles")
@@ -461,6 +468,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             states <- PostgresVirtualUserRepository(harness.store).countByState
           yield assertTrue(
             crashed.isFailure,
+            storedAtCrash == seedConfig.batchSize.toLong,
             resumed.isSuccess,
             users == population.target,
             roles == population.target,
@@ -554,4 +562,4 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             users == population.target,
           )
     },
-  ) @@ TestAspect.withLiveClock @@ TestAspect.timeout(10.minutes)
+  ) @@ TestAspect.timeout(10.minutes)
