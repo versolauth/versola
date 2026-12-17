@@ -4,6 +4,7 @@ import { getRegistrationResponse, isPasskeyCancellation, passkeysSupported } fro
 import { PageBrand } from '../shared/brand';
 import { LocaleSelector, createTranslations } from '../shared/locale';
 import { ActionMenu } from '../shared/menu';
+import { scrollBehavior } from '../shared/motion';
 import { PasswordInput } from '../shared/password-input';
 import { UserBadge, type BadgeUser } from '../shared/user-badge';
 import type { BaseFormConfig } from '../shared/config';
@@ -119,11 +120,19 @@ function takeReturnError(): string | null {
 // An action that asks for a stronger or fresher sign-in than the session has is answered with 401 and
 // the edge login URL that asks for exactly that (RFC 9470); the page goes there, asking to be sent back
 // to this very address, and keeps `action` to carry out when it is back: the user already confirmed it.
-// Only a path on this origin is followed, so a response can never send the browser elsewhere.
+// Only a path on this origin is followed: the address is resolved the way the browser would resolve it and refused
+// unless it stays here, so a response cannot send the browser elsewhere.
 function followStepUp(res: Response, action: PendingAction | null, resumed: boolean, giveUp: () => void): boolean {
   if (res.status !== 401) return false;
   const location = res.headers.get('Location');
-  if (!location || !location.startsWith('/') || location.startsWith('//')) return false;
+  if (!location || !location.startsWith('/')) return false;
+  let login: URL;
+  try {
+    login = new URL(location, window.location.origin);
+  } catch (_) {
+    return false;
+  }
+  if (login.origin !== window.location.origin) return false;
   // The sign-in has just ended and the very same call is still refused: going round again would never end.
   if (resumed) {
     clearPending();
@@ -132,7 +141,7 @@ function followStepUp(res: Response, action: PendingAction | null, resumed: bool
   }
   if (action) savePending(action);
   const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-  window.location.assign(`${location}${location.includes('?') ? '&' : '?'}return_to=${returnTo}`);
+  window.location.assign(`${login.pathname}${login.search}${login.search ? '&' : '?'}return_to=${returnTo}`);
   return true;
 }
 
@@ -218,9 +227,31 @@ function AccountSettingsForm(props: { config: FormConfig }) {
     }
   };
 
+  // The confirmation is a modal dialog: the focus goes into it, stays in it, and returns to what opened it.
+  let dialogOpener: HTMLElement | null = null;
+  const openDialog = (request: DeletionRequest) => {
+    dialogOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDeletionRequest(request);
+  };
+  const closeDialog = () => {
+    setDeletionRequest(null);
+    const opener = dialogOpener;
+    dialogOpener = null;
+    queueMicrotask(() => (opener?.isConnected ? opener : document.getElementById('account-title'))?.focus());
+  };
+  const keepFocusInDialog = (event: KeyboardEvent) => {
+    if (event.key !== 'Tab') return;
+    const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('button:not(:disabled)'));
+    if (buttons.length === 0) return;
+    const [first, last] = [buttons[0], buttons[buttons.length - 1]];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    else if (!buttons.includes(document.activeElement as HTMLElement)) { event.preventDefault(); first.focus(); }
+  };
+
   const requestSessionDeletion = (session: AccountSession) => {
     if (busySessionId() || session.current) return;
-    setDeletionRequest({ kind: 'session', session });
+    openDialog({ kind: 'session', session });
   };
 
   const startRename = (passkey: AccountPasskey) => {
@@ -270,15 +301,18 @@ function AccountSettingsForm(props: { config: FormConfig }) {
 
   const requestPasskeyDeletion = (id: string) => {
     if (busyPasskeyId()) return;
-    setDeletionRequest({ kind: 'passkey', id });
+    openDialog({ kind: 'passkey', id });
   };
 
   const confirmDeletion = async () => {
     const request = deletionRequest();
     if (!request) return;
-    setDeletionRequest(null);
+    const opener = dialogOpener;
+    closeDialog();
     if (request.kind === 'session') await revokeSession(request.session);
     else await deletePasskey(request.id);
+    // The row that opened the dialog is gone with what it listed: the heading is the place that always exists.
+    if (!opener?.isConnected) document.getElementById('account-title')?.focus();
   };
 
   // A new passkey is named after the device it is made on ("iPhone", "Windows"), numbered when the user has one
@@ -410,7 +444,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
 
   // The confirmation is a dialog: Escape leaves it, like its Cancel button.
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key === 'Escape' && deletionRequest()) setDeletionRequest(null);
+    if (event.key === 'Escape' && deletionRequest()) closeDialog();
   };
   onMount(() => document.addEventListener('keydown', onKeyDown));
   onCleanup(() => document.removeEventListener('keydown', onKeyDown));
@@ -428,14 +462,17 @@ function AccountSettingsForm(props: { config: FormConfig }) {
     setMoreBelow(scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4);
     setMoreAbove(scroller.scrollTop > 4);
   };
-  const showMore = () => scroller?.scrollBy({ top: Math.max(scroller.clientHeight - 48, 48), behavior: 'smooth' });
+  const showMore = () => scroller?.scrollBy({ top: Math.max(scroller.clientHeight - 48, 48), behavior: scrollBehavior() });
   // A row that opens under the lower edge of the scroll box would open out of sight: bring it up above the faded
   // edge, as far as its top allows.
   const revealOpened = (event: Event) => {
     const fold = event.currentTarget as HTMLDetailsElement;
     if (!fold.open || !scroller) return;
     const [row, box] = [fold.getBoundingClientRect(), scroller.getBoundingClientRect()];
-    if (row.bottom > box.bottom) scroller.scrollTop += Math.min(row.bottom - box.bottom + 60, row.top - box.top - 8);
+    // The heading pinned to the top of the box covers that much of it: the row stops under the heading, not behind it.
+    const head = scroller.querySelector('.account-head');
+    const pinned = head && getComputedStyle(head).position === 'sticky' ? head.getBoundingClientRect().height : 0;
+    if (row.bottom > box.bottom) scroller.scrollTop += Math.max(0, Math.min(row.bottom - box.bottom + 60, row.top - box.top - pinned - 8));
   };
   onMount(() => {
     measure();
@@ -448,6 +485,12 @@ function AccountSettingsForm(props: { config: FormConfig }) {
   });
 
   const passkeyName = (passkey: AccountPasskey) => passkey.name || t().unnamed_passkey;
+  const sessionName = (session: AccountSession) => [session.browser, session.os].filter(Boolean).join(' · ') || t().unknown_device;
+  const deletionSubject = (request: DeletionRequest) => {
+    if (request.kind === 'session') return sessionName(request.session);
+    const passkey = passkeys().find((candidate) => candidate.id === request.id);
+    return passkey ? passkeyName(passkey) : '';
+  };
   const sessionCount = () => plural(t(), 'sessions_count', sessions().length, currentLocale());
 
   return (
@@ -468,7 +511,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
         <div class="account-scroll-content" ref={content}>
         {/* Inside what scrolls, and pinned to its top edge while the card is tall enough to spare the room (auth-settings.css). */}
         <div class="account-head">
-          <h1 id="account-title">{t().page_title}</h1>
+          <h1 id="account-title" tabindex="-1">{t().page_title}</h1>
           <UserBadge user={step.user} />
         </div>
 
@@ -589,8 +632,8 @@ function AccountSettingsForm(props: { config: FormConfig }) {
                     {(session) => (
                       <li class="account-session">
                         <div class="account-row-info">
-                          <span class="account-row-title">
-                            {[session.browser, session.os].filter(Boolean).join(' · ') || t().unknown_device}
+                          <span class="account-row-title" id={`account-session-${session.id}`}>
+                            {sessionName(session)}
                             <Show when={session.current}>
                               <span class="account-badge">{t().current_session_badge}</span>
                             </Show>
@@ -606,6 +649,8 @@ function AccountSettingsForm(props: { config: FormConfig }) {
                           <button
                             type="button"
                             class="btn btn-secondary account-row-action"
+                            // Every row's button reads "Sign out": the row's title says of which session.
+                            aria-describedby={`account-session-${session.id}`}
                             disabled={busySessionId() === session.id}
                             onClick={() => requestSessionDeletion(session)}
                           >
@@ -696,13 +741,29 @@ function AccountSettingsForm(props: { config: FormConfig }) {
             <div
               class="confirmation-backdrop"
               role="presentation"
-              onClick={(event) => { if (event.target === event.currentTarget) setDeletionRequest(null); }}
+              onClick={(event) => { if (event.target === event.currentTarget) closeDialog(); }}
             >
-              <div class="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmation-title">
-                <h2 id="confirmation-title">{t().confirm_button}</h2>
-                <p>{request().kind === 'session' ? t().delete_session_confirm : t().delete_passkey_confirm}</p>
+              <div
+                class="confirmation-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="confirmation-title"
+                aria-describedby="confirmation-text"
+                onKeyDown={keepFocusInDialog}
+              >
+                {/* The heading asks the question and the line under it says about which row: the dialog covers the list,
+                    and "Confirm" over a button "Confirm" told a screen reader nothing. */}
+                <h2 id="confirmation-title">
+                  {request().kind === 'session' ? t().delete_session_confirm : t().delete_passkey_confirm}
+                </h2>
+                <p id="confirmation-text" class="confirmation-subject">{deletionSubject(request())}</p>
                 <div class="confirmation-actions">
-                  <button type="button" class="btn btn-secondary" onClick={() => setDeletionRequest(null)}>
+                  <button
+                    type="button"
+                    class="btn btn-secondary"
+                    ref={(button) => queueMicrotask(() => button.focus())}
+                    onClick={closeDialog}
+                  >
                     {t().cancel_button}
                   </button>
                   <button
@@ -713,7 +774,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
                       : busyPasskeyId() === request().id}
                     onClick={confirmDeletion}
                   >
-                    {t().confirm_button}
+                    {request().kind === 'session' ? t().revoke_button : t().delete_button}
                   </button>
                 </div>
               </div>

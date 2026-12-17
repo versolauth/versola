@@ -963,9 +963,40 @@ test.describe('consent, with the seeded scope catalog', () => {
       await renderForm(page, 'consent', { step });
       const before = await hiddenBelow(page);
 
-      await page.locator('.consent-more').click();
+      // Less motion was asked for: the list is there at once, not after a glide.
+      expect(await page.evaluate(() => {
+        (document.querySelector('.consent-more') as HTMLElement).click();
+        return document.querySelector('.consent-scopes-container')!.scrollTop;
+      })).toBeGreaterThan(0);
       await expect.poll(() => hiddenBelow(page)).toBeLessThan(before);
-      expect(await box(page).evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    });
+
+    test('pressing the counter glides when motion is not reduced', async ({ page }) => {
+      await page.setViewportSize(phone);
+      await renderForm(page, 'consent', { step });
+      const before = await hiddenBelow(page);
+
+      expect(await page.evaluate(() => {
+        (document.querySelector('.consent-more') as HTMLElement).click();
+        return document.querySelector('.consent-scopes-container')!.scrollTop;
+      })).toBe(0);
+      await expect.poll(() => hiddenBelow(page)).toBeLessThan(before);
+    });
+
+    test('the sentence that names the app is hidden only under a badge that names it: a logo alone leaves it shown', async ({ page }) => {
+      await page.setViewportSize(phone);
+      const { t } = await renderForm(page, 'consent', { step: { ...step, logoUri: logo } });
+      await expect(page.locator('.client-badge-name')).toHaveText('Acme');
+      expect((await page.locator('.consent-description').boundingBox())!.width).toBeLessThanOrEqual(1);
+
+      const nameless = await page.context().newPage();
+      await nameless.setViewportSize(phone);
+      await renderForm(nameless, 'consent', { step: { ...step, clientName: undefined, logoUri: logo } });
+      await expect(nameless.locator('.client-badge-icon img')).toBeVisible();
+      await expect(nameless.locator('.client-badge-name')).toHaveCount(0);
+      await expect(nameless.locator('.consent-description')).toHaveText(t.description.replace('{client}', t.unknown_client));
+      await expect(nameless.locator('.consent-description')).toBeInViewport({ ratio: 1 });
+      expect((await nameless.locator('.consent-description').boundingBox())!.width).toBeGreaterThan(100);
     });
 
     test('the list is reachable from the keyboard even when no scope can be unticked', async ({ page }) => {

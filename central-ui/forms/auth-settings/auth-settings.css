@@ -319,6 +319,9 @@
   color: var(--text-muted);
   line-height: 1.5;
 }
+.confirmation-dialog .confirmation-subject {
+  overflow-wrap: anywhere;
+}
 .confirmation-actions {
   display: flex;
   justify-content: flex-end;
@@ -427,6 +430,14 @@
     margin: 0 -8px;
     padding: 0 8px;
     background: var(--sheet);
+  }
+  /* The pinned heading must not grow over the sections with a very long name: two lines of each, the rest is cut. */
+  .account-head .user-badge-name,
+  .account-head .user-badge-identifier {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
   }
   /* What has scrolled under the pinned heading fades into it instead of being cut by its edge. */
   .account-scroll-above .account-head::after {

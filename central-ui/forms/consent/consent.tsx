@@ -3,6 +3,7 @@ import { createSignal, onCleanup, onMount, Show } from 'solid-js';
 import { ClientBadge, PageBrand } from '../shared/brand';
 import { pickClientName } from '../shared/client-name';
 import { LocaleSelector, createTranslations } from '../shared/locale';
+import { scrollBehavior } from '../shared/motion';
 import type { BaseFormConfig } from '../shared/config';
 
 type ConsentScope = {
@@ -101,7 +102,7 @@ function ConsentForm(props: { config: FormConfig }) {
     setScrolls(list.scrollHeight - list.clientHeight > 1);
     setBelow(Array.from(list.querySelectorAll('.consent-scope')).filter(item => item.getBoundingClientRect().bottom > edge + 4).length);
   };
-  const showMore = () => list?.scrollBy({ top: Math.max(list.clientHeight - 48, 48), behavior: 'smooth' });
+  const showMore = () => list?.scrollBy({ top: Math.max(list.clientHeight - 48, 48), behavior: scrollBehavior() });
   onMount(() => {
     measure();
     if (!list || typeof ResizeObserver === 'undefined') return;

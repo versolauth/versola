@@ -12,9 +12,9 @@ export function UserBadge(props: { user?: BadgeUser }) {
       <div class="user-badge">
         <span class="user-badge-avatar" aria-hidden="true">{initial()}</span>
         <span class="user-badge-text">
-          <span class="user-badge-name">{title()}</span>
+          <span class="user-badge-name" title={title()}>{title()}</span>
           <Show when={props.user?.name && props.user?.identifier}>
-            <span class="user-badge-identifier">{props.user!.identifier}</span>
+            <span class="user-badge-identifier" title={props.user!.identifier}>{props.user!.identifier}</span>
           </Show>
         </span>
       </div>

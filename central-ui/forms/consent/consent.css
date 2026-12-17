@@ -70,9 +70,10 @@
   .client-badge { margin: 0 0 16px; }
   h1 { font-size: 1.45rem; margin: 0 0 18px; }
   .consent-description { margin: -8px 0 16px; font-size: 0.95rem; line-height: 1.4; }
-  /* The badge above the heading already names the app, so the sentence that names it again gives its lines to the
-   * list. It is hidden from the eye only: a screen reader still reads it, in its place. */
-  .client-badge ~ .consent-description { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  /* A badge that names the app above the heading makes the sentence that names it again give its lines to the list.
+   * It is hidden from the eye only: a screen reader still reads it, in its place. A badge that is a logo alone names
+   * nothing, so under it the sentence stays. */
+  .client-badge:has(.client-badge-name) ~ .consent-description { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .consent-user { margin: 0 0 20px; }
   .consent-grant { flex: 1 0 auto; gap: 12px; margin: 0; }
   .consent-scopes-frame { flex: 1 1 0; min-height: 9rem; display: flex; flex-direction: column; margin: 0; }

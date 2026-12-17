@@ -22,7 +22,6 @@ const formConfig = {
     current_session_badge: 'This device', expires_label: 'Expires {date}', revoke_button: 'Sign out', delete_session_confirm: 'Sign out this session?',
     passkeys_title: 'Passkeys', no_passkeys: 'No passkeys yet', unnamed_passkey: 'Passkey', rename_button: 'Rename',
     delete_button: 'Delete', delete_passkey_confirm: 'Remove this passkey?', save_button: 'Save', cancel_button: 'Cancel',
-    confirm_button: 'Confirm',
     add_passkey_button: 'Add a passkey', enroll_failed: 'Could not add the passkey',
     passkey_promo_title: 'Sign in without a code', passkey_promo_text: 'Use your face, fingerprint or screen lock',
     add_another_passkey_button: 'Add another passkey', passkey_added: 'Added {date}', passkey_added_note: 'Passkey added',
@@ -108,7 +107,7 @@ test('uses styled deletion confirmation and submits account actions', async ({ p
 
   await passkeyAction(page, 'Work laptop', 'Delete');
   await expect(page.getByRole('dialog')).toBeVisible();
-  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
   await expect(page.getByText('Work laptop', { exact: true })).toHaveCount(0);
 
   await openFold(page, 'Sessions');
@@ -116,7 +115,7 @@ test('uses styled deletion confirmation and submits account actions', async ({ p
   await expect(page.getByText(`Expires ${longDate('2026-02-01T00:00:00Z')}`)).toBeVisible();
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
-  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByText('Firefox · Linux', { exact: true })).toHaveCount(0);
 
   expect(browserDialogCount).toBe(0);
@@ -153,7 +152,7 @@ test('goes to the login an action was answered with when it needs a stronger sig
   await loadAccountForm(page);
 
   await passkeyAction(page, 'Old name', 'Delete');
-  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
 
   // The login is asked to send the browser back to this very page, and the action is kept for it.
   await page.waitForURL('**/login/console?acr_values=sensitive&max_age=300&return_to=%2Fresources%2Fauth%2Fsettings');
@@ -262,11 +261,115 @@ test('does not follow a login URL that leaves this origin', async ({ page }) => 
   await loadAccountForm(page);
 
   await passkeyAction(page, 'Old name', 'Delete');
-  await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
 
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByText('Old name', { exact: true })).toBeVisible();
   expect(new URL(page.url()).hostname).not.toBe('evil.example');
+});
+
+test('does not follow a login address the browser would read as another host', async ({ page }) => {
+  for (const location of ['/\\evil.example/login', '/\t/evil.example/login']) {
+    await page.route('**/resources/auth/settings/**', async route => {
+      await route.fulfill({ status: 401, headers: { Location: location }, body: '' });
+    });
+    await loadAccountForm(page);
+
+    await passkeyAction(page, 'Old name', 'Delete');
+    await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
+
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(page.getByText('Old name', { exact: true })).toBeVisible();
+    expect(new URL(page.url()).hostname, location).not.toBe('evil.example');
+    expect(new URL(page.url()).pathname, location).toBe(accountUrl);
+    await page.unrouteAll();
+  }
+});
+
+test.describe('the confirmation dialog', () => {
+  const dialog = (page: Page) => page.getByRole('dialog');
+  const button = (page: Page, name: string) => dialog(page).getByRole('button', { name, exact: true });
+
+  test('asks about the row it was opened from, by name', async ({ page }) => {
+    await loadAccountForm(page);
+    await passkeyAction(page, 'Old name', 'Delete');
+    await expect(dialog(page)).toHaveAccessibleName('Remove this passkey?');
+    await expect(dialog(page)).toHaveAccessibleDescription('Old name');
+    await expect(button(page, 'Delete')).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    await openFold(page, 'Sessions');
+    await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+    await expect(dialog(page)).toHaveAccessibleName('Sign out this session?');
+    await expect(dialog(page)).toHaveAccessibleDescription('Firefox · Linux');
+    await expect(button(page, 'Sign out')).toBeVisible();
+  });
+
+  test('takes the focus, keeps it between its two buttons, and gives it back to what opened it', async ({ page }) => {
+    await loadAccountForm(page);
+    await openFold(page, 'Sessions');
+    const opener = page.getByRole('button', { name: 'Sign out', exact: true });
+    await opener.focus();
+    await page.keyboard.press('Enter');
+
+    // The harmless button first: Enter pressed twice by mistake does not sign anything out.
+    await expect(button(page, 'Cancel')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(button(page, 'Sign out')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(button(page, 'Cancel')).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(button(page, 'Sign out')).toBeFocused();
+
+    await page.keyboard.press('Escape');
+    await expect(dialog(page)).toHaveCount(0);
+    await expect(opener).toBeFocused();
+
+    await opener.click();
+    await button(page, 'Cancel').click();
+    await expect(opener).toBeFocused();
+
+    // A passkey's dialog is opened from its menu, which is gone by then: the focus returns to the menu's button.
+    await passkeyAction(page, 'Old name', 'Delete');
+    await expect(button(page, 'Cancel')).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(passkeyMenu(page, 'Old name')).toBeFocused();
+  });
+
+  test('after a deletion the focus is on the heading, not lost with the deleted row', async ({ page }) => {
+    await page.route('**/resources/auth/settings/**', route => route.fulfill({ status: 204, body: '' }));
+    await loadAccountForm(page);
+    await passkeyAction(page, 'Old name', 'Delete');
+    await button(page, 'Delete').click();
+    await expect(page.getByText('Old name', { exact: true })).toHaveCount(0);
+    await expect(page.getByRole('heading', { level: 1 })).toBeFocused();
+  });
+
+  for (const scheme of ['light', 'dark'] as const) {
+    test(`has no axe violations when open (${scheme})`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: scheme });
+      await loadAccountForm(page);
+      await passkeyAction(page, 'Old name', 'Delete');
+      await expect(button(page, 'Cancel')).toBeFocused();
+      const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+      expect(results.violations.map(v => `${v.id}: ${v.nodes.map(node => `${node.target} ${node.failureSummary}`).join(' | ')}`)).toEqual([]);
+    });
+  }
+});
+
+test('each session\'s "Sign out" says which session it is', async ({ page }) => {
+  const sessions = [
+    ...formConfig.step.sessions,
+    { id: 'third-session', browser: 'Safari', os: 'iOS', createdAt: '2026-01-03T00:00:00Z', expiresAt: '2026-02-03T00:00:00Z', current: false },
+    { id: 'nameless-session', createdAt: '2026-01-04T00:00:00Z', expiresAt: '2026-02-04T00:00:00Z', current: false },
+  ];
+  await loadAccountForm(page, withStep({ sessions }));
+  await openFold(page, 'Sessions');
+  const buttons = page.getByRole('button', { name: 'Sign out', exact: true });
+  await expect(buttons).toHaveCount(3);
+  expect(await Promise.all((await buttons.all()).map(button => button.getAttribute('aria-describedby').then(id => page.locator(`[id="${id}"]`).innerText()))))
+    .toEqual(expect.arrayContaining(['Firefox · Linux', 'Safari · iOS', 'Unknown device']));
+  await expect(page.getByRole('button', { name: 'Sign out', exact: true, description: 'Safari · iOS' })).toHaveCount(1);
 });
 
 // The card used to scroll inside itself; it now grows with its content and the page scrolls, like the consent card.
@@ -931,6 +1034,60 @@ test.describe('on a phone', () => {
       await expect(goBack(page)).toBeInViewport();
     });
   }
+
+  test('a row opened at the lower edge keeps its title under the pinned heading, not behind it', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await loadAccountForm(page, withStep({ passkeys: keys(5), user: { name: 'Anna Petrova', identifier: 'a•••a@example.com' } }));
+    for (const title of ['Sessions', 'Password']) {
+      const summary = fold(page, title).locator('summary');
+      await summary.evaluate(el => el.scrollIntoView({ block: 'end' }));
+      await summary.click();
+      await expect.poll(() => scroller(page).evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+      const [head, row] = [(await page.locator('.account-head').boundingBox())!, (await summary.boundingBox())!];
+      expect(row.y, title).toBeGreaterThanOrEqual(head.y + head.height);
+      await expect(summary).toBeInViewport({ ratio: 1 });
+      await summary.click();
+    }
+  });
+
+  test('a very long name does not grow the pinned heading over the sections, and can still be read in full', async ({ page }) => {
+    const name = 'Maximiliana '.repeat(100).trim();
+    const identifier = `${'a'.repeat(400)}@example.com`;
+    for (const [width, height] of [[390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await loadAccountForm(page, withStep({ passkeys: keys(5), user: { name, identifier } }));
+      const [head, box] = [(await page.locator('.account-head').boundingBox())!, (await scroller(page).boundingBox())!];
+      expect(head.height, `${width}x${height}`).toBeLessThan(box.height / 2);
+      await expect(page.locator('.user-badge-name')).toHaveAttribute('title', name);
+      await expect(page.locator('.user-badge-identifier')).toHaveAttribute('title', identifier);
+      await scroller(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect(goBack(page)).toBeInViewport({ ratio: 1 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
+      // Tabbing lands every control below the heading, where it can be seen (SC 2.4.11).
+      await scroller(page).evaluate(el => { el.scrollTop = 0; });
+      await passkeyMenu(page, 'Passkey 5').focus();
+      const focused = (await passkeyMenu(page, 'Passkey 5').boundingBox())!;
+      const pinned = await page.locator('.account-head').evaluate(el => (getComputedStyle(el).position === 'sticky' ? el.getBoundingClientRect().bottom : 0));
+      expect(focused.y, `${width}x${height}`).toBeGreaterThanOrEqual(pinned);
+    }
+  });
+
+  test('"More below" jumps instead of gliding for a visitor who asked for less motion', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const jumped = () => page.evaluate(() => {
+      (document.querySelector('.account-more') as HTMLElement).click();
+      return document.querySelector('.account-scroll')!.scrollTop;
+    });
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    await expect(more(page)).toBeVisible();
+    expect(await jumped()).toBe(0);
+    await expect.poll(() => scroller(page).evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await loadAccountForm(page, withStep({ passkeys: keys(5) }));
+    await expect(more(page)).toBeVisible();
+    expect(await jumped()).toBeGreaterThan(0);
+  });
 
   test('says "Еще ниже" in Russian', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
