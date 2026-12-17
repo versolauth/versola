@@ -192,6 +192,10 @@ jobs:
         if: github.event_name != 'release'
         env:
           POSTGRES_HOST: localhost:5432
+          # The pgbouncer service above; PoolerStatsReaderSpec fails without them rather than guessing a host.
+          PGBOUNCER_HOST: localhost:6432
+          PGBOUNCER_USER: dev
+          PGBOUNCER_PASSWORD: "1234"
         run: sbt "loadgen/test" "mockapi/test" "loadgenContract/test"
 
       # tools (gen-env.scala) isn't in root's aggregate either, so `sbt test` below never runs its

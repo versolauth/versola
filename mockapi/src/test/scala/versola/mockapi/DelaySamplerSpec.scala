@@ -49,7 +49,11 @@ object DelaySamplerSpec extends ZIOSpecDefault:
     ),
     suite("table")(
       test("has the 65,536 entries the dev spec requires") {
-        assertTrue(read.size == DelaySampler.TableSize, write.size == DelaySampler.TableSize)
+        assertTrue(
+          DelaySampler.TableSize == 65536,
+          read.size == DelaySampler.TableSize,
+          write.size == DelaySampler.TableSize,
+        )
       },
       test("respects the 1 ms floor and the 50 ms clamp") {
         val readEntries = (0 until read.size).map(read.microsAt)
@@ -76,7 +80,7 @@ object DelaySamplerSpec extends ZIOSpecDefault:
           withinPercent(millisAt(read, 0.99), targets.p99Millis, RelativeTolerance),
         )
       },
-      test("p50 and p99 are inside the calibration gate's absolute tolerance") {
+      test("p50, p95 and p99 are inside the calibration gate's absolute tolerance") {
         val targets = DelaySampler.readTargets
         assertTrue(
           withinMillis(millisAt(read, 0.50), targets.p50Millis),

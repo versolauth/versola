@@ -201,7 +201,7 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
           json(Json.Obj("resources" -> array(visible.map { (resourceId, stored) =>
             Json.Obj(
               "resourceId" -> Json.Str(resourceId),
-              "audience" -> array(stored.audience.toList.sorted.map(Json.Str(_))),
+              "audience" -> array(stored.audience.sorted.map(Json.Str(_))),
               "endpoints" -> array(stored.endpointIds.toList.sortBy(_.toString).map(idObject)),
             )
           })))
@@ -213,7 +213,7 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
           if s.resources.contains(resourceId) then (uniqueViolation, s)
           else
             val endpointIds = objects(spec, "endpoints").map(endpointIdOf).toSet
-            val stored = StoredResource(spec, endpointIds, strings(spec, "audience").toSet)
+            val stored = StoredResource(spec, endpointIds, strings(spec, "audience"))
             (Response.status(Status.Created), s.copy(resources = s.resources.updated(resourceId, stored)))
 
       case (Method.PUT, "/configuration/resources") =>
@@ -609,12 +609,12 @@ object FakeCentral:
 
   case class StoredTenant(description: String, edgeId: Option[String], profile: String)
 
-  case class StoredResource(spec: Json.Obj, endpointIds: Set[UUID], audience: Set[String]):
-    /** The audience after an update's `audience` patch: removals first, then additions, which is
-      * the order central's `PatchAudience.patch` applies them in. */
-    def patchedAudience(update: Json.Obj): Set[String] =
+  case class StoredResource(spec: Json.Obj, endpointIds: Set[UUID], audience: List[String]):
+    /** The audience after an update's `audience` patch, as central's `PatchAudience.patch` computes
+      * it on the stored list: order kept, removals first, an addition not already stored appended. */
+    def patchedAudience(update: Json.Obj): List[String] =
       val patch = obj(update, "audience")
-      (audience -- strings(patch, "remove")) ++ strings(patch, "add")
+      audience.filterNot(strings(patch, "remove").contains) ++ strings(patch, "add").filterNot(audience.contains)
 
   /** The listings [[FakeCentral.staleListings]] serves cold. Clients are not among them: their
     * listing has its own flag, because the provisioner's 409 fallback needs it stale throughout.

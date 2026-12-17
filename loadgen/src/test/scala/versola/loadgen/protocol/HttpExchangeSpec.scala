@@ -38,6 +38,8 @@ object HttpExchangeSpec extends ZIOSpecDefault:
         elapsed <- Clock.nanoTime.map(end => Duration.fromNanos(end - started))
       yield assertTrue(
         outcome.left.exists(_.isInstanceOf[ProtocolError.Transport]),
+        // Cut by the timeout, not by an earlier failure.
+        elapsed >= requestTimeout,
         elapsed < 1500.millis,
       )
     },
