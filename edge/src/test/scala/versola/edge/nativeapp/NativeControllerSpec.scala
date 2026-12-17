@@ -42,6 +42,8 @@ object NativeControllerSpec extends ZIOSpecDefault:
 
   private def call(failure: NativeError | Throwable, endpoint: String): UIO[Response] = run(failingWith(failure), endpoint)
 
+  private def isJson(response: Response) = response.header(Header.ContentType).exists(_.mediaType == MediaType.application.json)
+
   private def noStore(response: Response) = response.header(Header.CacheControl).contains(Header.CacheControl.NoStore)
 
   def spec = suite("NativeController")(
@@ -62,6 +64,7 @@ object NativeControllerSpec extends ZIOSpecDefault:
       yield assertTrue(
         response.status == Status.BadRequest,
         body == """{"error":"invalid_grant","error_description":"blob has expired"}""",
+        isJson(response),
         noStore(response),
       )
     },
@@ -69,7 +72,12 @@ object NativeControllerSpec extends ZIOSpecDefault:
       for
         response <- call(NativeError.InvalidDpopProof("missing"), "start")
         body <- response.body.asString
-      yield assertTrue(response.status == Status.BadRequest, body.contains(""""error":"invalid_dpop_proof""""), noStore(response))
+      yield assertTrue(
+        response.status == Status.BadRequest,
+        body == """{"error":"invalid_dpop_proof","error_description":"missing"}""",
+        isJson(response),
+        noStore(response),
+      )
     },
     test("an invalid request is a 400 invalid_request carrying its description") {
       for
@@ -78,6 +86,7 @@ object NativeControllerSpec extends ZIOSpecDefault:
       yield assertTrue(
         response.status == Status.BadRequest,
         body == """{"error":"invalid_request","error_description":"scope must not be repeated"}""",
+        isJson(response),
         noStore(response),
       )
     },
@@ -88,6 +97,7 @@ object NativeControllerSpec extends ZIOSpecDefault:
       yield assertTrue(
         response.status == Status.BadRequest,
         body == """{"error":"unsupported_grant_type","error_description":"only refresh_token is served here"}""",
+        isJson(response),
         noStore(response),
       )
     },
@@ -107,6 +117,16 @@ object NativeControllerSpec extends ZIOSpecDefault:
         response.rawHeader("RateLimit-Policy").contains("\"native-start\";q=60;w=60"),
         response.rawHeader("RateLimit").contains("\"native-start\";r=0;t=7"),
         body.isEmpty,
+        noStore(response),
+      )
+    },
+    test("a refusal with no RateLimit fields is a 429 with the wait alone") {
+      for response <- call(NativeError.RateLimited(retryAfterSeconds = 3, headers = Nil), "start")
+      yield assertTrue(
+        response.status == Status.TooManyRequests,
+        response.rawHeader("Retry-After").contains("3"),
+        response.rawHeader("RateLimit").isEmpty,
+        response.rawHeader("RateLimit-Policy").isEmpty,
         noStore(response),
       )
     },

@@ -7,7 +7,7 @@ import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import versola.edge.dpop.{DpopPolicyService, DpopReplayGuard}
 import versola.edge.model.{ApplicationType, ClientCredential, ClientId, EdgeId, OAuthClient, PermissionId}
-import versola.edge.{EdgeConfig, OAuthClientService}
+import versola.edge.{EdgeConfig, EdgeMode, OAuthClientService}
 import versola.util.http.{ClientIpSource, GuardMode, NativeStartRateLimit}
 import versola.util.{Base64, Dpop, DpopNonce, PrivateClientCertificate, Secret, SecureRandom, SecurityService, TestCertificates}
 import zio.*
@@ -38,8 +38,19 @@ object NativeServiceSpec extends ZIOSpecDefault:
   private val nonceSalt = Secret.Bytes32(Array.fill(32)(9.toByte))
   private val blobKey = Secret.Bytes32(Array.fill(32)(5.toByte))
 
-  // A limit that refuses, as an operator would set it: the default of an operator's edge only counts.
-  private val StartLimit = NativeStartRateLimit.default(GuardMode.Enforce)
+  // A limit that refuses and whose bucket takes a day to give back one start, so the outcome of a test never depends on how long
+  // the test took. The edge's own default (60 a minute, burst 20) is read through `NativeStartLimit.effective`, which has no clock.
+  private val SlowLimit = NativeStartRateLimit(limit = 3, windowSeconds = 86400, burst = 3, mode = GuardMode.Enforce)
+
+  private val FormContentType = "application/x-www-form-urlencoded"
+
+  private val rsaKey =
+    val generator = KeyPairGenerator.getInstance("RSA")
+    generator.initialize(2048)
+    generator.generateKeyPair().getPrivate.nn
+
+  private def url(address: String): URL =
+    URL.decode(address).fold(error => throw IllegalArgumentException(s"bad test url $address", error), identity)
 
   private val clientCertificate =
     PrivateClientCertificate(TestCertificates.generate(subject = "CN=mobile-app,O=Versola,C=KZ").bundle).material
@@ -83,12 +94,20 @@ object NativeServiceSpec extends ZIOSpecDefault:
   private def encoded(fields: Map[String, String]): String =
     fields.map((name, value) => s"${URLEncoder.encode(name, StandardCharsets.UTF_8)}=${URLEncoder.encode(value, StandardCharsets.UTF_8)}").mkString("&")
 
+  /** A post to `path` on this edge carrying `body` exactly as given, with the proof when one is given. */
+  private def rawRequest(path: String, body: String, contentType: String = FormContentType, proof: Option[String] = None): Request =
+    val base = Request
+      .post(url(s"$EdgeUrl$path"), Body.fromString(body))
+      .addHeader(Header.Custom("Content-Type", contentType))
+    proof.fold(base)(value => base.addHeader(Header.Custom("DPoP", value)))
+
   /** A form post to `path` on this edge, with the proof when one is given. */
   private def request(path: String, fields: Map[String, String], proof: Option[String]): Request =
-    val base = Request
-      .post(URL.decode(s"$EdgeUrl$path").toOption.get, Body.fromString(encoded(fields)))
-      .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-    proof.fold(base)(value => base.addHeader(Header.Custom("DPoP", value)))
+    rawRequest(path, encoded(fields), proof = proof)
+
+  /** A refresh carrying `body` exactly as given, with a valid proof. */
+  private def rawRefresh(body: String, contentType: String = FormContentType): Request =
+    rawRequest(s"/native/token/$NativeClientId", body, contentType, Some(DeviceKey().proof(TokenHtu)))
 
   private def startPath(clientId: String = NativeClientId) = s"/native/start/$clientId"
 
@@ -143,27 +162,25 @@ object NativeServiceSpec extends ZIOSpecDefault:
   // ---- the service under test -------------------------------------------------------------
 
   private def edgeConfig(native: Boolean, withDpopBlock: Boolean, clientIp: ClientIpSource, authIssuer: Option[URL]): EdgeConfig =
-    val generator = KeyPairGenerator.getInstance("RSA")
-    generator.initialize(2048)
     val secret = Secret.Bytes32(Array.fill(32)(1.toByte))
     EdgeConfig(
       id = EdgeId("edge-1"),
       keyId = "edge-key",
-      privateKey = generator.generateKeyPair().getPrivate.nn,
+      privateKey = rsaKey,
       security = EdgeConfig.Security(
         tokenEncryption = EdgeConfig.Security.TokenEncryption(secret),
         edgeSessions = EdgeConfig.Security.EdgeSessions(secret, 1.hour),
       ),
-      central = EdgeConfig.CentralConfig(url = URL.decode("https://central.example").toOption.get),
-      versolaUrl = URL.decode(IssuerUrl).toOption.get,
-      edgeUrl = URL.decode(EdgeUrl).toOption.get,
+      central = EdgeConfig.CentralConfig(url = url("https://central.example")),
+      versolaUrl = url(IssuerUrl),
+      edgeUrl = url(EdgeUrl),
       configurationCacheRefreshInterval = 5.minutes,
       dpop = Option.when(withDpopBlock)(EdgeConfig.Dpop.default(nonceSalt)),
       clientIp = clientIp,
       native = Option.when(native)(
         EdgeConfig.Native(
-          authMutualTlsUrl = URL.decode("https://auth.internal:8083").toOption.get,
-          authMutualTlsExternalUrl = Some(URL.decode(MtlsExternal).toOption.get),
+          authMutualTlsUrl = url("https://auth.internal:8083"),
+          authMutualTlsExternalUrl = Some(url(MtlsExternal)),
           trustedCertificates = Set("/unused/in/this/spec.pem"),
           blobKey = blobKey,
           blobTtl = 10.minutes,
@@ -200,7 +217,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
       native: Boolean = true,
       requireNonce: Boolean = false,
       clientIp: ClientIpSource = ClientIpSource.Socket,
-      limit: NativeStartRateLimit = StartLimit,
+      limit: NativeStartRateLimit = SlowLimit,
       algorithms: Set[Dpop.Algorithm] = Dpop.Algorithm.Default,
       authIssuer: Option[URL] = None,
   ): ZIO[SecureRandom & SecurityService & Scope, Nothing, Harness] =
@@ -249,10 +266,10 @@ object NativeServiceSpec extends ZIOSpecDefault:
   // ---- start ---------------------------------------------------------------------------------
 
   private val startSuite = suite("start")(
-    test("over the limit for its address, a start is refused before the proof is read or auth is called") {
+    test("an address over its limit is refused with the wait, and another address still starts") {
       for
         h <- harness(clientIp = ClientIpSource.Forwarded)
-        within <- ZIO.foreach(1 to StartLimit.burst): _ =>
+        within <- ZIO.foreach(1 to SlowLimit.burst): _ =>
           h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")).either
         refused <- failure(h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")))
         otherAddress <- h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.9")).either
@@ -261,13 +278,48 @@ object NativeServiceSpec extends ZIOSpecDefault:
         within.forall(_.isRight),
         refused.exists(_.isInstanceOf[NativeError.RateLimited]),
         otherAddress.isRight,
-        calls.size == StartLimit.burst + 1,
+        calls.size == SlowLimit.burst + 1,
+      )
+    },
+    test("an exhausted address is refused before the proof is read") {
+      for
+        h <- harness(clientIp = ClientIpSource.Forwarded)
+        _ <- ZIO.foreachDiscard(1 to SlowLimit.burst)(_ =>
+          h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")),
+        )
+        noProof <- failure(
+          h.service.start(NativeClientId, request(startPath(), Map.empty, None).addHeader("X-Real-IP", "203.0.113.7")),
+        )
+        calls <- h.calls.get
+      yield assertTrue(noProof.exists(_.isInstanceOf[NativeError.RateLimited]), calls.size == SlowLimit.burst)
+    },
+    test("an exhausted address is refused before the client is looked up") {
+      for
+        h <- harness(clientIp = ClientIpSource.Forwarded)
+        _ <- ZIO.foreachDiscard(1 to SlowLimit.burst)(_ =>
+          h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")),
+        )
+        unknown <- failure(
+          h.service.start("nobody", startRequest(DeviceKey(), clientId = "nobody").addHeader("X-Real-IP", "203.0.113.7")),
+        )
+        calls <- h.calls.get
+      yield assertTrue(unknown.exists(_.isInstanceOf[NativeError.RateLimited]), calls.size == SlowLimit.burst)
+    },
+    test("the limit an edge applies without being told one is 60 a minute with a burst of 20: counting on an operator's edge, refusing on a partner's") {
+      val operators = NativeStartLimit.effective(None, EdgeMode.FirstParty, ClientIpSource.Forwarded)
+      val partners = NativeStartLimit.effective(None, EdgeMode.Partner, ClientIpSource.Forwarded)
+      assertTrue(
+        operators.map(_.limits.head.limit) == Some(60),
+        operators.map(_.limits.head.windowSeconds) == Some(60),
+        operators.map(_.burst) == Some(20),
+        operators.map(_.mode) == Some(GuardMode.Shadow),
+        partners.map(_.mode) == Some(GuardMode.Enforce),
       )
     },
     test("a limit that only counts lets every start through") {
       for
         h <- harness(clientIp = ClientIpSource.Forwarded, limit = NativeStartRateLimit.default(GuardMode.Shadow))
-        results <- ZIO.foreach(1 to StartLimit.burst + 5): _ =>
+        results <- ZIO.foreach(1 to SlowLimit.burst + 5): _ =>
           h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")).either
       yield assertTrue(results.forall(_.isRight))
     },
@@ -275,7 +327,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
       val device = DeviceKey()
       for
         h <- harness(clientIp = ClientIpSource.Forwarded)
-        _ <- ZIO.foreachDiscard(1 to StartLimit.burst)(_ =>
+        _ <- ZIO.foreachDiscard(1 to SlowLimit.burst)(_ =>
           h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader("X-Real-IP", "203.0.113.7")),
         )
         request = startRequest(device)
@@ -326,7 +378,10 @@ object NativeServiceSpec extends ZIOSpecDefault:
         h <- harness()
         refused <- failure(h.service.start(NativeClientId, request(startPath(), Map.empty, None)))
         calls <- h.calls.get
-      yield assertTrue(refused.exists(_.isInstanceOf[NativeError.InvalidDpopProof]), calls.isEmpty)
+      yield assertTrue(
+        refused == Some(NativeError.InvalidDpopProof("request must carry a DPoP proof from the device key")),
+        calls.isEmpty,
+      )
     },
     // RFC 9449 §4.3 step 12 / §11.1: the start proof never reaches auth, so edge is the one that
     // remembers it. Without that an observed proof mints a pushed request for the whole `iat` window.
@@ -338,7 +393,24 @@ object NativeServiceSpec extends ZIOSpecDefault:
         first <- h.service.start(NativeClientId, request(startPath(), Map.empty, Some(proof)))
         second <- failure(h.service.start(NativeClientId, request(startPath(), Map.empty, Some(proof))))
         calls <- h.calls.get
-      yield assertTrue(first.status == Status.Ok, second.exists(_.isInstanceOf[NativeError.InvalidDpopProof]), calls.size == 1)
+      yield assertTrue(
+        first.status == Status.Ok,
+        second == Some(NativeError.InvalidDpopProof("proof has already been used")),
+        calls.size == 1,
+      )
+    },
+    test("a start refused for its form has still spent its proof") {
+      val device = DeviceKey()
+      val proof = device.proof(s"$EdgeUrl${startPath()}")
+      val unregistered = request(startPath(), Map("redirect_uri" -> "https://evil.example/cb"), Some(proof))
+      for
+        h <- harness()
+        form <- failure(h.service.start(NativeClientId, unregistered))
+        again <- failure(h.service.start(NativeClientId, unregistered))
+      yield assertTrue(
+        form == invalid("redirect_uri is not registered for this client"),
+        again == Some(NativeError.InvalidDpopProof("proof has already been used")),
+      )
     },
     test("a proof signed for another address, another method or another time is refused") {
       val device = DeviceKey()
@@ -363,7 +435,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
         h <- harness()
         refused <- failure(h.service.start(NativeClientId, twice))
         calls <- h.calls.get
-      yield assertTrue(refused.exists(_.isInstanceOf[NativeError.InvalidDpopProof]), calls.isEmpty)
+      yield assertTrue(refused == Some(NativeError.InvalidDpopProof("request must contain exactly one DPoP header")), calls.isEmpty)
     },
     test("a proof signed with an algorithm the policy does not allow is refused") {
       for
@@ -400,7 +472,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
         h <- harness()
         refused <- failure(h.service.start(NativeClientId, startRequest(DeviceKey(), Map("redirect_uri" -> "https://evil.example/cb"))))
         calls <- h.calls.get
-      yield assertTrue(refused.exists(_.isInstanceOf[NativeError.InvalidRequest]), calls.isEmpty)
+      yield assertTrue(refused == invalid("redirect_uri is not registered for this client"), calls.isEmpty)
     },
     test("a redirect_uri left out is the registered one when there is exactly one, and an error otherwise") {
       val two = nativeClient.copy(redirectUris = Set(Callback, "https://app.example/other"))
@@ -417,7 +489,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
       yield assertTrue(
         used.status == Status.Ok,
         usedCall == List(Callback),
-        ambiguous.exists(_.isInstanceOf[NativeError.InvalidRequest]),
+        ambiguous == invalid("redirect_uri is required - the client registered several"),
         named.status == Status.Ok,
         unregistered == invalid("client has no registered redirect_uri"),
       )
@@ -437,12 +509,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("only the listed parameters are passed on, in the listed order, whatever order the app sent them") {
-      val device = DeviceKey()
       val body = "authorization_details=%5B%5D&nonce=n&scope=openid&client_id=other&client_assertion=x&request=jwt&junk=1"
-      val start = Request
-        .post(URL.decode(s"$EdgeUrl${startPath()}").toOption.get, Body.fromString(body))
-        .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-        .addHeader(Header.Custom("DPoP", device.proof(s"$EdgeUrl${startPath()}")))
+      val start = rawRequest(startPath(), body, proof = Some(DeviceKey().proof(s"$EdgeUrl${startPath()}")))
       for
         h <- harness()
         _ <- h.service.start(NativeClientId, start)
@@ -452,12 +520,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a repeated resource is passed on value by value, and a repeated scope is refused") {
-      val device = DeviceKey()
-      def post(body: String) =
-        Request
-          .post(URL.decode(s"$EdgeUrl${startPath()}").toOption.get, Body.fromString(body))
-          .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-          .addHeader(Header.Custom("DPoP", DeviceKey().proof(s"$EdgeUrl${startPath()}")))
+      def post(body: String) = rawRequest(startPath(), body, proof = Some(DeviceKey().proof(s"$EdgeUrl${startPath()}")))
       for
         h <- harness()
         _ <- h.service.start(NativeClientId, post("resource=https%3A%2F%2Fa.example&resource=https%3A%2F%2Fb.example"))
@@ -466,11 +529,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
       yield assertTrue(resources == List("https://a.example", "https://b.example"), scope == invalid("scope must not be repeated"))
     },
     test("a body that is not a form is refused before anything is pushed") {
-      val device = DeviceKey()
-      val json = Request
-        .post(URL.decode(s"$EdgeUrl${startPath()}").toOption.get, Body.fromString("""{"scope":"openid"}"""))
-        .addHeader(Header.ContentType(MediaType.application.json))
-        .addHeader(Header.Custom("DPoP", device.proof(s"$EdgeUrl${startPath()}")))
+      val json = rawRequest(startPath(), """{"scope":"openid"}""", "application/json", Some(DeviceKey().proof(s"$EdgeUrl${startPath()}")))
       for
         h <- harness()
         refused <- failure(h.service.start(NativeClientId, json))
@@ -491,19 +550,15 @@ object NativeServiceSpec extends ZIOSpecDefault:
         for
           h <- harness()
           _ <- h.answer.set(_ => json(Status.Created, s"""{"request_uri":"urn:x","expires_in":$seconds}"""))
+          before <- Clock.instant
           start <- started(h, DeviceKey())
+          after <- Clock.instant
           blob <- h.blobOf(start.blob)
-          now <- Clock.instant
-        yield (start.expiresIn, blob.expiresAt - now.getEpochSecond)
+        yield (start.expiresIn, blob.expiresAt >= before.getEpochSecond + start.expiresIn && blob.expiresAt <= after.getEpochSecond + start.expiresIn)
       for
         long <- withLifetime(3600)
         short <- withLifetime(30)
-      yield assertTrue(
-        long._1 == 600L,
-        long._2 >= 598L && long._2 <= 600L,
-        short._1 == 30L,
-        short._2 >= 28L && short._2 <= 30L,
-      )
+      yield assertTrue(long._1 == 600L, long._2, short._1 == 30L, short._2)
     },
     test("an answer auth gave that cannot be read as a pushed request fails the call, without handing anything on") {
       for
@@ -531,17 +586,22 @@ object NativeServiceSpec extends ZIOSpecDefault:
     },
     // §9 / §4.3 step 10: where this edge's policy requires a nonce, a start proof carrying none is
     // refused with a fresh one, the same as the proxied path.
-    test("where a nonce is required a start proof without one is refused with a fresh one, and one over an edge nonce is accepted") {
+    test("where a nonce is required a start proof without one is refused with a fresh nonce, and a proof over that nonce is accepted") {
       val device = DeviceKey()
+      val ttl = EdgeConfig.Dpop.default(nonceSalt).nonceTtl
       for
         h <- harness(requireNonce = true)
         missing <- failure(h.service.start(NativeClientId, startRequest(device)))
-        nonce <- Clock.instant.map(DpopNonce.issue(nonceSalt, _))
+        now <- Clock.instant
+        issued = missing.collect { case NativeError.NonceRequired(nonce) => nonce }
         stale <- failure(h.service.start(NativeClientId, request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = Some("forged"))))))
-        accepted <- h.service.start(NativeClientId, request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = Some(nonce)))))
+        accepted <- h.service.start(
+          NativeClientId,
+          request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = issued))),
+        )
         calls <- h.calls.get
       yield assertTrue(
-        missing.exists(_.isInstanceOf[NativeError.NonceRequired]),
+        issued.exists(nonce => DpopNonce.verify(nonceSalt, nonce, now, ttl).isRight),
         stale.exists(_.isInstanceOf[NativeError.NonceRequired]),
         accepted.status == Status.Ok,
         calls.size == 1,
@@ -556,7 +616,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
           NativeClientId,
           request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = Some(nonce)))),
         )
-        parsed <- bodyOf(start).map(_.fromJson[NativeService.StartResponse].toOption.get)
+        parsed <- bodyOf(start).flatMap(text => ZIO.fromEither(text.fromJson[NativeService.StartResponse]).orDieWith(RuntimeException(_)))
         redeemed <- h.service.complete(NativeClientId, completeRequest(device, completeFields(parsed)))
         calls <- h.calls.get
       yield assertTrue(redeemed.status == Status.Ok, calls.map(_.endpoint) == List("par", "token"))
@@ -566,14 +626,18 @@ object NativeServiceSpec extends ZIOSpecDefault:
   // ---- complete ------------------------------------------------------------------------------
 
   private val completeSuite = suite("complete")(
-    test("redeems the code with the sealed verifier and the registered redirect, forwarding the proof as sent") {
+    test("redeems the code with the sealed verifier and the registered redirect, forwarding the proof and idempotency key as sent") {
       val device = DeviceKey()
       val proof = device.proof(TokenHtu)
       for
         h <- harness()
         start <- started(h, device)
         blob <- h.blobOf(start.blob)
-        response <- h.service.complete(NativeClientId, request(s"/native/complete/$NativeClientId", completeFields(start), Some(proof)))
+        appSays = completeFields(start) ++ Map("redirect_uri" -> "https://evil.example/cb", "code_verifier" -> "chosen", "client_id" -> "other")
+        response <- h.service.complete(
+          NativeClientId,
+          request(s"/native/complete/$NativeClientId", appSays, Some(proof)).addHeader(Header.Custom("Idempotency-Key", "k-9")),
+        )
         body <- bodyOf(response)
         token <- h.calls.get.map(_.last)
       yield assertTrue(
@@ -581,11 +645,13 @@ object NativeServiceSpec extends ZIOSpecDefault:
         body.contains("access_token"),
         token.endpoint == "token",
         token.clientId == NativeClientId,
+        token.names == List("grant_type", "code", "redirect_uri", "code_verifier"),
         token.form("grant_type") == List("authorization_code"),
         token.form("code") == List("auth-code"),
         token.form("code_verifier") == List(blob.codeVerifier),
         token.form("redirect_uri") == List(Callback),
         token.headers.get("DPoP").contains(proof),
+        token.headers.get("Idempotency-Key").contains("k-9"),
       )
     },
     test("a proof from another key is refused, and the code is not spent") {
@@ -595,7 +661,10 @@ object NativeServiceSpec extends ZIOSpecDefault:
         start <- started(h, device)
         refused <- failure(h.service.complete(NativeClientId, completeRequest(DeviceKey(), completeFields(start))))
         calls <- h.calls.get
-      yield assertTrue(refused.exists(_.isInstanceOf[NativeError.InvalidGrant]), calls.map(_.endpoint) == List("par"))
+      yield assertTrue(
+        refused == Some(NativeError.InvalidGrant("DPoP proof is signed by a different key than the one the flow started with")),
+        calls.map(_.endpoint) == List("par"),
+      )
     },
     test("a missing blob is an invalid request, a tampered one is an invalid grant, and neither reaches auth") {
       val device = DeviceKey()
@@ -608,30 +677,50 @@ object NativeServiceSpec extends ZIOSpecDefault:
         calls <- h.calls.get
       yield assertTrue(
         missing == invalid("blob is required"),
-        altered.exists(_.isInstanceOf[NativeError.InvalidGrant]),
-        garbage.exists(_.isInstanceOf[NativeError.InvalidGrant]),
+        altered == Some(NativeError.InvalidGrant("blob is not one this edge issued")),
+        garbage == Some(NativeError.InvalidGrant("blob is not one this edge issued")),
         calls.map(_.endpoint) == List("par"),
       )
     },
-    test("a missing code is an invalid request") {
+    test("what is missing is named in the order code, state, iss, blob") {
       val device = DeviceKey()
+      def complete(h: Harness, fields: Map[String, String]) = failure(h.service.complete(NativeClientId, completeRequest(device, fields)))
       for
         h <- harness()
         start <- started(h, device)
-        missing <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) - "code")))
-      yield assertTrue(missing == invalid("code is required"))
+        full = completeFields(start)
+        noCode <- complete(h, full - "code")
+        noState <- complete(h, Map("code" -> "c"))
+        noIss <- complete(h, Map("code" -> "c", "state" -> start.state))
+        noBlob <- complete(h, Map("code" -> "c", "state" -> start.state, "iss" -> IssuerUrl))
+      yield assertTrue(
+        noCode == invalid("code is required"),
+        noState == invalid("state is required"),
+        noIss == invalid("iss is required"),
+        noBlob == invalid("blob is required"),
+      )
     },
-    test("a state that is not the one issued, and an iss that is not the authorization server, are invalid grants") {
+    test("a state that is not the one issued is an invalid grant") {
       val device = DeviceKey()
       for
         h <- harness()
         start <- started(h, device)
         state <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("state" -> "other"))))
+        calls <- h.calls.get
+      yield assertTrue(
+        state == Some(NativeError.InvalidGrant("state does not match the authorization request")),
+        calls.map(_.endpoint) == List("par"),
+      )
+    },
+    test("an iss that is not the authorization server the request was pushed to is an invalid grant") {
+      val device = DeviceKey()
+      for
+        h <- harness()
+        start <- started(h, device)
         iss <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("iss" -> "https://other.example"))))
         calls <- h.calls.get
       yield assertTrue(
-        state.exists(_.isInstanceOf[NativeError.InvalidGrant]),
-        iss.exists(_.isInstanceOf[NativeError.InvalidGrant]),
+        iss == Some(NativeError.InvalidGrant("iss is not the authorization server the request was pushed to")),
         calls.map(_.endpoint) == List("par"),
       )
     },
@@ -647,28 +736,45 @@ object NativeServiceSpec extends ZIOSpecDefault:
       val device = DeviceKey()
       val issuer = "https://issuer.example"
       for
-        h <- harness(authIssuer = Some(URL.decode(issuer).toOption.get))
+        h <- harness(authIssuer = Some(url(issuer)))
         start <- started(h, device)
         publicUrl <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start))))
         named <- h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("iss" -> issuer)))
-      yield assertTrue(publicUrl.exists(_.isInstanceOf[NativeError.InvalidGrant]), named.status == Status.Ok)
+      yield assertTrue(
+        publicUrl == Some(NativeError.InvalidGrant("iss is not the authorization server the request was pushed to")),
+        named.status == Status.Ok,
+      )
     },
-    test("a blob sealed for another client, and one whose time has passed, are invalid grants") {
+    test("a blob sealed for another client is an invalid grant") {
+      val device = DeviceKey()
+      for
+        h <- harness()
+        start <- started(h, device)
+        blob <- h.blobOf(start.blob)
+        foreign <- h.seal(blob.copy(clientId = "another-app"))
+        otherClient <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> foreign))))
+        calls <- h.calls.get
+      yield assertTrue(
+        otherClient == Some(NativeError.InvalidGrant("blob was issued for another client")),
+        calls.map(_.endpoint) == List("par"),
+      )
+    },
+    test("a blob is good until the second it names and not in it") {
       val device = DeviceKey()
       for
         h <- harness()
         start <- started(h, device)
         blob <- h.blobOf(start.blob)
         now <- Clock.instant
-        foreign <- h.seal(blob.copy(clientId = "another-app"))
-        expired <- h.seal(blob.copy(expiresAt = now.getEpochSecond - 1))
-        otherClient <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> foreign))))
-        late <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> expired))))
+        atExpiry <- h.seal(blob.copy(expiresAt = now.getEpochSecond))
+        lastSecond <- h.seal(blob.copy(expiresAt = now.getEpochSecond + 30))
+        late <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> atExpiry))))
+        valid <- h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> lastSecond)))
         calls <- h.calls.get
       yield assertTrue(
-        otherClient.exists(_.isInstanceOf[NativeError.InvalidGrant]),
         late == Some(NativeError.InvalidGrant("blob has expired")),
-        calls.map(_.endpoint) == List("par"),
+        valid.status == Status.Ok,
+        calls.map(_.endpoint) == List("par", "token"),
       )
     },
     test("a proof addressed to the main listener rather than the mutual-TLS alias is refused") {
@@ -738,17 +844,17 @@ object NativeServiceSpec extends ZIOSpecDefault:
         sent.headers.get("Idempotency-Key").contains("k-1"),
       )
     },
-    test("a refresh passes on scope and resource but never a client id or assertion the device adds") {
-      val device = DeviceKey()
-      val call = refreshRequest(
-        device,
-        Map("refresh_token" -> "rt-1", "scope" -> "openid", "client_id" -> "other", "client_assertion" -> "x", "client_secret" -> "s"),
-      )
+    test("a refresh passes on scope and every resource in that order, but never a client id, assertion or secret the device adds") {
+      val body = "client_id=other&resource=https%3A%2F%2Fa.example&refresh_token=rt-1&client_assertion=x&scope=openid&resource=https%3A%2F%2Fb.example&client_secret=s"
       for
         h <- harness()
-        _ <- h.service.refresh(NativeClientId, call)
+        _ <- h.service.refresh(NativeClientId, rawRefresh(body))
         sent <- h.calls.get.map(_.head)
-      yield assertTrue(sent.names == List("grant_type", "refresh_token", "scope"), sent.clientId == NativeClientId)
+      yield assertTrue(
+        sent.names == List("grant_type", "refresh_token", "scope", "resource", "resource"),
+        sent.form("resource") == List("https://a.example", "https://b.example"),
+        sent.clientId == NativeClientId,
+      )
     },
     test("a refresh without a proof is refused, and so is one for another grant, before auth is asked") {
       val device = DeviceKey()
@@ -765,15 +871,19 @@ object NativeServiceSpec extends ZIOSpecDefault:
         calls.size == 1,
       )
     },
-    test("a refresh proof addressed to the revocation alias, or from the start's address, is refused") {
+    test("a refresh proof addressed to the revocation alias, or to this edge's own address, is refused") {
       val device = DeviceKey()
+      def refreshWith(proof: String) = request(s"/native/token/$NativeClientId", Map("refresh_token" -> "rt"), Some(proof))
       for
         h <- harness()
-        revokeAlias <- failure(
-          h.service.refresh(NativeClientId, request(s"/native/token/$NativeClientId", Map("refresh_token" -> "rt"), Some(device.proof(RevokeHtu)))),
-        )
+        revokeAlias <- failure(h.service.refresh(NativeClientId, refreshWith(device.proof(RevokeHtu))))
+        edgeAddress <- failure(h.service.refresh(NativeClientId, refreshWith(device.proof(s"$EdgeUrl/native/token/$NativeClientId"))))
         calls <- h.calls.get
-      yield assertTrue(revokeAlias.exists(_.isInstanceOf[NativeError.InvalidDpopProof]), calls.isEmpty)
+      yield assertTrue(
+        revokeAlias.exists(_.isInstanceOf[NativeError.InvalidDpopProof]),
+        edgeAddress.exists(_.isInstanceOf[NativeError.InvalidDpopProof]),
+        calls.isEmpty,
+      )
     },
     test("a refresh for an unknown client is an unknown client") {
       for
@@ -820,13 +930,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
         refused <- failure(
           h.service.revoke(
             NativeClientId,
-            Request
-              .post(
-                URL.decode(s"$EdgeUrl/native/revoke/$NativeClientId").toOption.get,
-                Body.fromString("token=t&token_type_hint=a&token_type_hint=b"),
-              )
-              .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-              .addHeader(Header.Custom("DPoP", DeviceKey().proof(RevokeHtu))),
+            rawRequest(s"/native/revoke/$NativeClientId", "token=t&token_type_hint=a&token_type_hint=b", proof = Some(DeviceKey().proof(RevokeHtu))),
           ),
         )
       yield assertTrue(refused == invalid("token_type_hint must not be repeated"))
@@ -854,12 +958,6 @@ object NativeServiceSpec extends ZIOSpecDefault:
     },
   )
 
-  /** A refresh request carrying `body` exactly as given, with a valid proof. */
-  private def rawRefresh(body: String, contentType: String = "application/x-www-form-urlencoded"): Request =
-    Request.post(URL.decode(s"$EdgeUrl/native/token/$NativeClientId").toOption.get, Body.fromString(body))
-      .addHeader(Header.Custom("Content-Type", contentType))
-      .addHeader(Header.Custom("DPoP", DeviceKey().proof(TokenHtu)))
-
   private val formSuite = suite("form parsing")(
     test("a parameter that may not repeat is refused when repeated") {
       for
@@ -868,8 +966,7 @@ object NativeServiceSpec extends ZIOSpecDefault:
         token <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=a&refresh_token=b")))
         state <- failure(h.service.complete(
           NativeClientId,
-          Request.post(URL.decode(s"$EdgeUrl/native/complete/$NativeClientId").toOption.get, Body.fromString("code=c&state=a&state=b&iss=i&blob=b"))
-            .addHeader(Header.Custom("Content-Type", "application/x-www-form-urlencoded")),
+          rawRequest(s"/native/complete/$NativeClientId", "code=c&state=a&state=b&iss=i&blob=b"),
         ))
         calls <- h.calls.get
       yield assertTrue(
