@@ -1,43 +1,33 @@
 #!/usr/bin/env bash
 #
-# Asserts how both charts render pod placement: nodeSelector, tolerations and
-# affinity (versolauth/versola#381).
+# Checks the pod placement contract of k8s/versola and k8s/loadgen (and the remote edge chart's own
+# spelling of it) by rendering the charts and comparing pod specs with literal, hand-written
+# expectations. The expectations are never produced by a second render.
 #
-# Why this exists: placement is the one thing that lets the load emulator and
-# the system under test share a cluster on separate node groups. Getting it
-# wrong fails silently in the worst way -- a pod that ignores its placement
-# still schedules, just on the wrong node, and every latency it measures or
-# serves is then contaminated by whatever else runs there. Nothing errors.
+# The contract:
+#   - `nodeSelector`, `tolerations` and `affinity` are read under `global` (every pod) and under a
+#     component (that component's pods);
+#   - a non-empty component value REPLACES the global one, it is never merged into it;
+#   - an empty component value inherits the global one;
+#   - the same fields at the TOP level of values are read by nobody, so the chart refuses to
+#     render instead of installing a release that places nothing (versolauth/versola#404);
+#   - the loadgen coordinator adds a preferred standby spread when it runs more than one replica.
+# k8s/versola-edge is one workload with no `global` block and takes its placement at the top level,
+# the one chart where that spelling is right.
 #
-# The contract, per workload, in both charts:
-#   - `global.<field>` applies to every pod;
-#   - a non-empty `<component>.<field>` REPLACES the global value -- it is not
-#     merged with it, key by key or entry by entry;
-#   - an empty `<component>.<field>` inherits the global one;
-#   - the same field at the TOP level of values is read by nobody, so the
-#     chart refuses to render rather than deploy without the placement the
-#     operator asked for (versolauth/versola#404).
-#
-# One workload has placement of its own. The loadgen coordinator spreads its
-# standby off the active replica's node with a PREFERRED podAntiAffinity when
-# replicaCount > 1. That default is merged with the user's affinity per
-# top-level key (nodeAffinity / podAffinity / podAntiAffinity), user's key
-# winning -- so pinning the chart to a node group with nodeAffinity does not
-# quietly drop the standby spread, and an explicit podAntiAffinity still
-# replaces it.
-#
-# Expected values below are literals, written by hand -- none is computed by
-# rendering the chart a second way.
+# Needs: helm, python3 with PyYAML. Exits 2 (not 0) when PyYAML is missing, so a runner without it
+# cannot pass this check by skipping it.
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if ! python3 -c 'import yaml' 2>/dev/null; then
-  echo "check-chart-placement: needs python3 with PyYAML (import yaml failed)" >&2
+  echo "check-chart-placement.sh: python3 with PyYAML is required (pip install pyyaml)" >&2
   exit 2
 fi
 
-python3 - <<'PY'
+exec python3 - <<'PYTHON'
+import copy
 import json
 import os
 import shutil
@@ -47,57 +37,17 @@ import tempfile
 
 import yaml
 
-POD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job"}
+WORKLOAD_KINDS = ("Deployment", "StatefulSet", "DaemonSet", "Job")
+FIELDS = ("nodeSelector", "tolerations", "affinity")
 
 VERSOLA_BASE = {
-    "services": {
-        "auth": {"config": {"existingSecret": "auth-config"}},
-        "central": {"config": {"existingSecret": "central-config"}},
-        "edge": {"config": {"existingSecret": "edge-config"}},
-    },
     "secrets": {"existingSecret": "versola-secrets"},
+    "services": {name: {"config": {"existingSecret": f"{name}-config"}} for name in ("auth", "central", "edge")},
 }
 LOADGEN_BASE = {
     "driver": {"config": {"existingSecret": "driver-config"}},
     "coordinator": {"config": {"existingSecret": "coordinator-config"}},
 }
-
-# Workloads each chart is known to render. A subset check, not equality: a new
-# workload must still receive placement (every test iterates over ALL rendered
-# pods), but its mere arrival should not fail this script.
-VERSOLA_KNOWN = {"versola-auth", "versola-central", "versola-edge", "versola-console"}
-LOADGEN_KNOWN = {"loadgen-coordinator", "loadgen-driver", "loadgen-mockapi"}
-
-COORDINATOR_SELECTOR = {
-    "app.kubernetes.io/name": "loadgen",
-    "app.kubernetes.io/instance": "loadgen",
-    "app.kubernetes.io/component": "coordinator",
-}
-COORDINATOR_BUILTIN_ANTI_AFFINITY = {
-    "preferredDuringSchedulingIgnoredDuringExecution": [
-        {
-            "weight": 100,
-            "podAffinityTerm": {
-                "topologyKey": "kubernetes.io/hostname",
-                "labelSelector": {"matchLabels": COORDINATOR_SELECTOR},
-            },
-        }
-    ]
-}
-
-SHARED_TOLERATION = {"key": "dedicated", "operator": "Equal", "value": "shared", "effect": "NoSchedule"}
-MOCKAPI_TOLERATION = {"key": "dedicated", "operator": "Equal", "value": "mockapi", "effect": "NoSchedule"}
-SHARED_NODE_AFFINITY = {
-    "requiredDuringSchedulingIgnoredDuringExecution": {
-        "nodeSelectorTerms": [
-            {"matchExpressions": [{"key": "pool", "operator": "In", "values": ["shared"]}]}
-        ]
-    }
-}
-
-
-# k8s/versola-edge is one workload with no `global` block, so its placement is read at the top level
-# of its values; the other two charts refuse that spelling, this one is where it belongs.
 EDGE_BASE = {
     "central": {
         "mtlsUrl": "https://central-mtls.example.com",
@@ -108,256 +58,259 @@ EDGE_BASE = {
     "secrets": {"existingSecret": "edge-secrets"},
 }
 
+VERSOLA_PODS = {"versola-auth", "versola-central", "versola-edge", "versola-console"}
+LOADGEN_PODS = {"loadgen-coordinator", "loadgen-driver", "loadgen-mockapi"}
+
+SHARED_SELECTOR = {"pool": "shared"}
+SHARED_TOLERATION = {"key": "dedicated", "operator": "Equal", "value": "shared", "effect": "NoSchedule"}
+SHARED_NODE_AFFINITY = {
+    "requiredDuringSchedulingIgnoredDuringExecution": {
+        "nodeSelectorTerms": [{"matchExpressions": [{"key": "pool", "operator": "In", "values": ["shared"]}]}]
+    }
+}
+COORDINATOR_SELECTOR_LABELS = {
+    "app.kubernetes.io/name": "loadgen",
+    "app.kubernetes.io/instance": "loadgen",
+    "app.kubernetes.io/component": "coordinator",
+}
+STANDBY_SPREAD = {
+    "preferredDuringSchedulingIgnoredDuringExecution": [
+        {
+            "weight": 100,
+            "podAffinityTerm": {
+                "topologyKey": "kubernetes.io/hostname",
+                "labelSelector": {"matchLabels": COORDINATOR_SELECTOR_LABELS},
+            },
+        }
+    ]
+}
+
 
 def deep_merge(base, extra):
-    out = dict(base)
-    for k, v in extra.items():
-        out[k] = deep_merge(out[k], v) if isinstance(out.get(k), dict) and isinstance(v, dict) else v
+    out = copy.deepcopy(base)
+    for key, value in extra.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
     return out
 
 
-def helm(chart, release, base, values, check=True):
-    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
-        yaml.safe_dump(deep_merge(base, values), f)
-        path = f.name
+def helm(chart_dir, release, base, values):
+    """Runs `helm template` and returns the CompletedProcess; the caller decides what a failure means."""
+    with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
+        json.dump(deep_merge(base, values), handle)
+        path = handle.name
     try:
         return subprocess.run(
-            ["helm", "template", release, f"k8s/{chart}", "--namespace", release, "-f", path],
-            check=check, capture_output=True, text=True,
+            ["helm", "template", release, chart_dir, "--namespace", release, "-f", path],
+            capture_output=True, text=True, check=False,
         )
     finally:
         os.unlink(path)
 
 
-def render(chart, release, base, values):
-    out = helm(chart, release, base, values).stdout
+def render(chart, release, base, values=None):
+    """Pod specs of every workload the chart renders, keyed by workload name."""
+    proc = helm(f"k8s/{chart}", release, base, values or {})
+    assert proc.returncode == 0, f"{chart}: helm template failed:\n{proc.stderr}"
     pods = {}
-    for doc in yaml.safe_load_all(out):
-        if doc and doc.get("kind") in POD_KINDS:
+    for doc in yaml.safe_load_all(proc.stdout):
+        if doc and doc.get("kind") in WORKLOAD_KINDS:
             pods[doc["metadata"]["name"]] = doc["spec"]["template"]["spec"]
     return pods
 
 
 def versola(values=None):
-    pods = render("versola", "versola", VERSOLA_BASE, values or {})
-    missing = VERSOLA_KNOWN - pods.keys()
-    assert not missing, f"versola rendered without {sorted(missing)}"
+    pods = render("versola", "versola", VERSOLA_BASE, values)
+    missing = VERSOLA_PODS - set(pods)
+    assert not missing, f"versola did not render {sorted(missing)}; got {sorted(pods)}"
     return pods
 
 
 def loadgen(values=None):
-    pods = render("loadgen", "loadgen", LOADGEN_BASE, values or {})
-    missing = LOADGEN_KNOWN - pods.keys()
-    assert not missing, f"loadgen rendered without {sorted(missing)}"
+    pods = render("loadgen", "loadgen", LOADGEN_BASE, values)
+    missing = LOADGEN_PODS - set(pods)
+    assert not missing, f"loadgen did not render {sorted(missing)}; got {sorted(pods)}"
     return pods
 
 
 def remote_edge(values=None):
-    pods = render("versola-edge", "edge", EDGE_BASE, values or {})
+    pods = render("versola-edge", "edge", EDGE_BASE, values)
     assert set(pods) == {"edge-versola-edge"}, f"versola-edge rendered {sorted(pods)}"
     return pods["edge-versola-edge"]
 
 
-def render_error(chart, base, values):
-    proc = helm(chart, chart, base, values, check=False)
-    assert proc.returncode != 0, f"{chart}: rendered with top-level {sorted(values)} instead of failing"
-    return proc.stderr
+def expect(pod, field, got, want):
+    assert got == want, f"{pod}: {field} is {got!r}, expected {want!r}"
 
+
+def expect_placement(pod_name, pod, selector=None, tolerations=None, affinity=None):
+    expect(pod_name, "nodeSelector", pod.get("nodeSelector"), selector)
+    expect(pod_name, "tolerations", pod.get("tolerations"), tolerations)
+    expect(pod_name, "affinity", pod.get("affinity"), affinity)
+
+
+GLOBAL_SHARED = {
+    "global": {
+        "nodeSelector": SHARED_SELECTOR,
+        "tolerations": [SHARED_TOLERATION],
+        "affinity": {"nodeAffinity": SHARED_NODE_AFFINITY},
+    }
+}
 
 failures = []
-checks = 0
 
 
 def check(name, fn):
-    global checks
-    checks += 1
     try:
         fn()
-        print(f"PASS  {name}")
-    except AssertionError as e:
-        print(f"FAIL  {name}\n      {e}")
+    except AssertionError as exc:
         failures.append(name)
+        print(f"FAIL  {name}")
+        for line in str(exc).splitlines():
+            print(f"      {line}")
+    else:
+        print(f"PASS  {name}")
 
 
-def eq(pod, field, got, want):
-    assert got == want, f"{pod}: {field} = {got!r}, want {want!r}"
-
-
-# Break caught: a chart that takes placement only from `global` but accepts it
-# at the top level without a word -- `--set nodeSelector.workload=loadgen`
-# installs, reports success and places nothing, because Helm does not reject a
-# values path no template reads. The pods land wherever the scheduler puts
-# them, which is the failure every other check here exists to prevent.
-#
-# The message is asserted on, not just the exit status: the whole point is to
-# name the path that IS read, so the fix is the next thing the operator types.
+# Break caught: a chart that takes placement only from `global` but accepts it at the top level in
+# silence. `--set nodeSelector.workload=loadgen` would install, report success and place nothing.
+# The message is asserted on as well as the exit status: it has to name the path that IS read.
 def top_level_placement_is_rejected():
-    misplaced = {
-        "nodeSelector": {"pool": "shared"},
-        "tolerations": [SHARED_TOLERATION],
-        "affinity": {"nodeAffinity": SHARED_NODE_AFFINITY},
-    }
+    misplaced = {"nodeSelector": {"workload": "x"}, "tolerations": [SHARED_TOLERATION], "affinity": {"nodeAffinity": SHARED_NODE_AFFINITY}}
     for chart, base in (("versola", VERSOLA_BASE), ("loadgen", LOADGEN_BASE)):
         for field, value in misplaced.items():
-            err = render_error(chart, base, {field: value})
+            proc = helm(f"k8s/{chart}", chart, base, {field: value})
+            assert proc.returncode != 0, f"{chart}: rendered with top-level {field} instead of failing"
             for want in (f"top-level `{field}`", f"global.{field}"):
-                assert want in err, f"{chart}: top-level {field} failed without naming {want}:\n{err}"
+                assert want in proc.stderr, f"{chart}: top-level {field} failed without naming {want}:\n{proc.stderr}"
 
 
-# Break caught: a template that never renders one of the three fields, or a
-# workload added without them -- the pod still schedules, on the wrong node.
-# `affinity` is compared whole, not just its nodeAffinity key, so that no
-# extra key can ride along into a pod unnoticed.
-def global_reaches_every_pod():
-    placement = {
-        "nodeSelector": {"pool": "shared"},
-        "tolerations": [SHARED_TOLERATION],
-        "affinity": {"nodeAffinity": SHARED_NODE_AFFINITY},
-    }
-    for pods in (versola({"global": placement}),
-                 loadgen({"global": placement, "coordinator": {"replicaCount": 2}})):
-        for name, spec in pods.items():
-            eq(name, "nodeSelector", spec.get("nodeSelector"), {"pool": "shared"})
-            eq(name, "tolerations", spec.get("tolerations"), [SHARED_TOLERATION])
-            want = {"nodeAffinity": SHARED_NODE_AFFINITY}
-            if name == "loadgen-coordinator":
-                want = {**want, "podAntiAffinity": COORDINATOR_BUILTIN_ANTI_AFFINITY}
-            eq(name, "affinity", spec.get("affinity"), want)
+# Break caught: a pod template that forgets to read the global placement, so one workload of the
+# chart lands on the wrong node group.
+def global_placement_reaches_every_pod():
+    for name, pod in versola(GLOBAL_SHARED).items():
+        expect_placement(name, pod, SHARED_SELECTOR, [SHARED_TOLERATION], {"nodeAffinity": SHARED_NODE_AFFINITY})
+    pods = loadgen(deep_merge(GLOBAL_SHARED, {"coordinator": {"replicaCount": 2}}))
+    for name, pod in pods.items():
+        if name == "loadgen-coordinator":
+            expect_placement(name, pod, SHARED_SELECTOR, [SHARED_TOLERATION],
+                             {"nodeAffinity": SHARED_NODE_AFFINITY, "podAntiAffinity": STANDBY_SPREAD})
+        else:
+            expect_placement(name, pod, SHARED_SELECTOR, [SHARED_TOLERATION], {"nodeAffinity": SHARED_NODE_AFFINITY})
 
 
-# Break caught: merging a component's value into the global one (the driver
-# would inherit `zone: a` and schedule nowhere its own selector names), or an
-# override that is read for some components and ignored for others.
-def component_replaces_global():
-    shared = {"pool": "shared", "zone": "a"}
-    v = versola({
-        "global": {"nodeSelector": shared},
+# Break caught: a merge of component and global values instead of a replacement.
+def component_value_replaces_global():
+    pods = versola({
+        "global": {"nodeSelector": {"pool": "shared", "zone": "a"}},
         "services": {"edge": {"nodeSelector": {"pool": "edge"}}},
         "console": {"nodeSelector": {"pool": "console"}},
     })
-    eq("versola-edge", "nodeSelector", v["versola-edge"].get("nodeSelector"), {"pool": "edge"})
-    eq("versola-console", "nodeSelector", v["versola-console"].get("nodeSelector"), {"pool": "console"})
+    expect("versola-edge", "nodeSelector", pods["versola-edge"].get("nodeSelector"), {"pool": "edge"})
+    expect("versola-console", "nodeSelector", pods["versola-console"].get("nodeSelector"), {"pool": "console"})
     for name in ("versola-auth", "versola-central"):
-        eq(name, "nodeSelector", v[name].get("nodeSelector"), shared)
+        expect(name, "nodeSelector", pods[name].get("nodeSelector"), {"pool": "shared", "zone": "a"})
 
-    lg = loadgen({
-        "global": {"nodeSelector": shared, "tolerations": [SHARED_TOLERATION]},
+    pods = loadgen({
+        "global": {"nodeSelector": {"pool": "shared", "zone": "a"}, "tolerations": [SHARED_TOLERATION]},
         "driver": {"nodeSelector": {"pool": "drivers"}},
-        "mockapi": {"tolerations": [MOCKAPI_TOLERATION]},
+        "mockapi": {"tolerations": [{"key": "dedicated", "operator": "Equal", "value": "mockapi", "effect": "NoSchedule"}]},
     })
-    eq("loadgen-driver", "nodeSelector", lg["loadgen-driver"].get("nodeSelector"), {"pool": "drivers"})
-    eq("loadgen-driver", "tolerations", lg["loadgen-driver"].get("tolerations"), [SHARED_TOLERATION])
-    eq("loadgen-mockapi", "tolerations", lg["loadgen-mockapi"].get("tolerations"), [MOCKAPI_TOLERATION])
-    eq("loadgen-mockapi", "nodeSelector", lg["loadgen-mockapi"].get("nodeSelector"), shared)
-    eq("loadgen-coordinator", "nodeSelector", lg["loadgen-coordinator"].get("nodeSelector"), shared)
+    driver, mockapi, coordinator = pods["loadgen-driver"], pods["loadgen-mockapi"], pods["loadgen-coordinator"]
+    expect("loadgen-driver", "nodeSelector", driver.get("nodeSelector"), {"pool": "drivers"})
+    expect("loadgen-driver", "tolerations", driver.get("tolerations"), [SHARED_TOLERATION])
+    expect("loadgen-mockapi", "nodeSelector", mockapi.get("nodeSelector"), {"pool": "shared", "zone": "a"})
+    expect("loadgen-mockapi", "tolerations", mockapi.get("tolerations"),
+           [{"key": "dedicated", "operator": "Equal", "value": "mockapi", "effect": "NoSchedule"}])
+    expect("loadgen-coordinator", "nodeSelector", coordinator.get("nodeSelector"), {"pool": "shared", "zone": "a"})
 
 
-# Break caught: a default that is not actually empty, or a refactor that drops
-# the coordinator's built-in standby spread (or applies it to one replica).
-def defaults_add_nothing_but_the_coordinator_spread():
-    for pods in (versola(), loadgen({"coordinator": {"replicaCount": 2}})):
-        for name, spec in pods.items():
-            eq(name, "nodeSelector", spec.get("nodeSelector"), None)
-            eq(name, "tolerations", spec.get("tolerations"), None)
-            want = {"podAntiAffinity": COORDINATOR_BUILTIN_ANTI_AFFINITY} if name == "loadgen-coordinator" else None
-            eq(name, "affinity", spec.get("affinity"), want)
-    single = loadgen({"coordinator": {"replicaCount": 1}})
-    eq("loadgen-coordinator", "affinity (1 replica)", single["loadgen-coordinator"].get("affinity"), None)
+# Break caught: a default that quietly adds placement. The coordinator's standby spread is the only
+# placement the charts may produce unasked.
+def defaults_add_nothing_but_the_standby_spread():
+    for name, pod in versola().items():
+        expect_placement(name, pod)
+    for name, pod in loadgen({"coordinator": {"replicaCount": 2}}).items():
+        if name == "loadgen-coordinator":
+            expect_placement(name, pod, affinity={"podAntiAffinity": STANDBY_SPREAD})
+        else:
+            expect_placement(name, pod)
+    expect_placement("loadgen-coordinator (1 replica)", loadgen({"coordinator": {"replicaCount": 1}})["loadgen-coordinator"])
 
 
-# Break caught: the user's affinity replacing the coordinator's wholesale --
-# pinning the chart to a node group would quietly put the standby on the
-# active replica's node, and the failover it exists for would take both down.
-def coordinator_keeps_spread_under_user_node_affinity():
-    for values, where in (
-        ({"global": {"affinity": {"nodeAffinity": SHARED_NODE_AFFINITY}}}, "global"),
-        ({"coordinator": {"affinity": {"nodeAffinity": SHARED_NODE_AFFINITY}}}, "coordinator"),
-    ):
-        values = deep_merge(values, {"coordinator": {"replicaCount": 2}})
-        got = loadgen(values)["loadgen-coordinator"].get("affinity")
-        eq(f"loadgen-coordinator ({where} nodeAffinity)", "affinity", got,
-           {"nodeAffinity": SHARED_NODE_AFFINITY, "podAntiAffinity": COORDINATOR_BUILTIN_ANTI_AFFINITY})
-    single = loadgen({"global": {"affinity": {"nodeAffinity": SHARED_NODE_AFFINITY}},
-                      "coordinator": {"replicaCount": 1}})
-    eq("loadgen-coordinator (1 replica)", "affinity", single["loadgen-coordinator"].get("affinity"),
-       {"nodeAffinity": SHARED_NODE_AFFINITY})
+# Break caught: user affinity that swallows the standby spread, or a spread dropped on one replica
+# count only.
+def coordinator_keeps_spread_beside_node_affinity():
+    node = {"nodeAffinity": SHARED_NODE_AFFINITY}
+    both = {"nodeAffinity": SHARED_NODE_AFFINITY, "podAntiAffinity": STANDBY_SPREAD}
+    for where, values in (("global.affinity", {"global": {"affinity": node}}), ("coordinator.affinity", {"coordinator": {"affinity": node}})):
+        got = loadgen(deep_merge(values, {"coordinator": {"replicaCount": 2}}))["loadgen-coordinator"]
+        expect(f"loadgen-coordinator ({where}, 2 replicas)", "affinity", got.get("affinity"), both)
+    got = loadgen({"global": {"affinity": node}, "coordinator": {"replicaCount": 1}})["loadgen-coordinator"]
+    expect("loadgen-coordinator (global.affinity, 1 replica)", "affinity", got.get("affinity"), node)
 
 
-# Break caught: forcing or deep-merging the built-in spread over an explicit
-# choice -- the user's required rule would gain a preferred term they did not
-# ask for.
-def explicit_anti_affinity_replaces_builtin():
-    mine = {
+# Break caught: a merge of the user's anti-affinity with the built-in one.
+def explicit_anti_affinity_replaces_the_builtin():
+    own = {
         "requiredDuringSchedulingIgnoredDuringExecution": [
-            {"topologyKey": "topology.kubernetes.io/zone",
-             "labelSelector": {"matchLabels": COORDINATOR_SELECTOR}}
+            {"topologyKey": "topology.kubernetes.io/zone", "labelSelector": {"matchLabels": COORDINATOR_SELECTOR_LABELS}}
         ]
     }
-    got = loadgen({"coordinator": {"replicaCount": 2, "affinity": {"podAntiAffinity": mine}}})
-    eq("loadgen-coordinator", "affinity", got["loadgen-coordinator"].get("affinity"), {"podAntiAffinity": mine})
+    got = loadgen({"coordinator": {"replicaCount": 2, "affinity": {"podAntiAffinity": own}}})["loadgen-coordinator"]
+    expect("loadgen-coordinator", "affinity", got.get("affinity"), {"podAntiAffinity": own})
 
 
-# Break caught: merging the standby spread into the affinity dict it was
-# GIVEN rather than into a copy. `set` mutates, so global.affinity itself would
-# gain a podAntiAffinity carrying the coordinator's labels, and every template
-# Helm evaluates after coordinator-deployment.yaml would render it.
-#
-# No real workload can show this today, which is exactly why it needs its own
-# check: Helm evaluates same-directory templates in reverse alphabetical order,
-# so mockapi-deployment and driver-statefulset read global.affinity BEFORE the
-# coordinator runs. The first pod template whose name sorts before
-# "coordinator-deployment" would get the leak. So this renders a copy of the
-# chart with a probe template that sorts first -- and is therefore evaluated
-# last -- and reads global.affinity back out.
-def coordinator_does_not_mutate_global_affinity():
-    with tempfile.TemporaryDirectory() as tmp:
-        chart = os.path.join(tmp, "loadgen")
+# Break caught: the coordinator template adding its spread to `global.affinity` in place. Helm
+# evaluates a chart's templates in reverse alphabetical order, so a probe whose file name sorts
+# first is evaluated last and sees whatever the coordinator template left behind.
+def rendering_the_coordinator_leaves_global_affinity_alone():
+    scratch = tempfile.mkdtemp(prefix="placement-probe-")
+    try:
+        chart = os.path.join(scratch, "loadgen")
         shutil.copytree("k8s/loadgen", chart)
-        with open(os.path.join(chart, "templates", "a-probe.yaml"), "w") as f:
-            f.write("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: probe\n"
-                    "data:\n  affinity: {{ .Values.global.affinity | toJson | quote }}\n")
-        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as vf:
-            yaml.safe_dump(deep_merge(LOADGEN_BASE, {
-                "global": {"affinity": {"nodeAffinity": SHARED_NODE_AFFINITY}},
-                "coordinator": {"replicaCount": 2},
-            }), vf)
-        try:
-            out = subprocess.run(["helm", "template", "loadgen", chart, "-f", vf.name],
-                                 check=True, capture_output=True, text=True).stdout
-        finally:
-            os.unlink(vf.name)
-    probe = next(d for d in yaml.safe_load_all(out)
-                 if d and d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "probe")
-    eq("global.affinity", "after rendering the coordinator", json.loads(probe["data"]["affinity"]),
-       {"nodeAffinity": SHARED_NODE_AFFINITY})
+        with open(os.path.join(chart, "templates", "0-probe.yaml"), "w") as handle:
+            handle.write(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: placement-probe\n"
+                "data:\n  affinity: {{ .Values.global.affinity | toJson | quote }}\n"
+            )
+        node = {"nodeAffinity": SHARED_NODE_AFFINITY}
+        proc = helm(chart, "loadgen", LOADGEN_BASE, {"global": {"affinity": node}, "coordinator": {"replicaCount": 2}})
+        assert proc.returncode == 0, proc.stderr
+        probe = next(d for d in yaml.safe_load_all(proc.stdout) if d and d["metadata"]["name"] == "placement-probe")
+        seen = json.loads(probe["data"]["affinity"])
+        expect("placement-probe", "global.affinity after the coordinator rendered", seen, node)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
-# Break caught: a placement value the remote edge's template never reads -- `--set nodeSelector...`
-# installs and places nothing, which for a remote edge means the wrong site.
+# Break caught: a placement value the remote edge's template never reads, which for a remote edge
+# means the wrong site.
 def remote_edge_reads_its_placement():
-    eq("edge-versola-edge", "nodeSelector (default)", remote_edge().get("nodeSelector"), None)
-    placement = {
+    expect("edge-versola-edge", "nodeSelector (default)", remote_edge().get("nodeSelector"), None)
+    got = remote_edge({
         "nodeSelector": {"pool": "edge-site"},
         "tolerations": [SHARED_TOLERATION],
         "affinity": {"nodeAffinity": SHARED_NODE_AFFINITY},
-    }
-    got = remote_edge(placement)
-    eq("edge-versola-edge", "nodeSelector", got.get("nodeSelector"), {"pool": "edge-site"})
-    eq("edge-versola-edge", "tolerations", got.get("tolerations"), [SHARED_TOLERATION])
-    eq("edge-versola-edge", "affinity", got.get("affinity"), {"nodeAffinity": SHARED_NODE_AFFINITY})
+    })
+    expect("edge-versola-edge", "nodeSelector", got.get("nodeSelector"), {"pool": "edge-site"})
+    expect("edge-versola-edge", "tolerations", got.get("tolerations"), [SHARED_TOLERATION])
+    expect("edge-versola-edge", "affinity", got.get("affinity"), {"nodeAffinity": SHARED_NODE_AFFINITY})
 
 
 check("a top-level placement field fails the render in both charts", top_level_placement_is_rejected)
-check("global placement reaches every pod in both charts", global_reaches_every_pod)
-check("a component's value replaces the global one, never merges", component_replaces_global)
-check("defaults add no placement beyond the coordinator's standby spread", defaults_add_nothing_but_the_coordinator_spread)
-check("coordinator keeps its standby spread when the user adds nodeAffinity", coordinator_keeps_spread_under_user_node_affinity)
-check("an explicit podAntiAffinity replaces the coordinator's built-in one", explicit_anti_affinity_replaces_builtin)
-check("rendering the coordinator leaves global.affinity untouched", coordinator_does_not_mutate_global_affinity)
+check("global placement reaches every pod in both charts", global_placement_reaches_every_pod)
+check("a component's value replaces the global one, never merges", component_value_replaces_global)
+check("defaults add no placement beyond the coordinator's standby spread", defaults_add_nothing_but_the_standby_spread)
+check("coordinator keeps its standby spread when the user adds nodeAffinity", coordinator_keeps_spread_beside_node_affinity)
+check("an explicit podAntiAffinity replaces the coordinator's built-in one", explicit_anti_affinity_replaces_the_builtin)
+check("rendering the coordinator leaves global.affinity untouched", rendering_the_coordinator_leaves_global_affinity_alone)
 check("the remote edge chart reads its placement from its own values", remote_edge_reads_its_placement)
 
 if failures:
-    print(f"\n{len(failures)} of {checks} placement checks failed")
+    print(f"\n{len(failures)} of 8 placement checks failed")
     sys.exit(1)
-print(f"\nall {checks} placement checks passed")
-PY
+print("\nall 8 placement checks passed")
+PYTHON

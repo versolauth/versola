@@ -172,10 +172,11 @@ lazy val migrateTool = project
 
 lazy val e2e = project
   .in(file("e2e"))
-  // `test->test`: reuses loadgen's own flow-JSON classpath resources and provisioning
-  // fixtures (`FlowResources`, `CampaignBlueprint`) rather than a second copy of them here --
-  // the whole point of `LoadgenProvisionSpec` is that loadgen's real admin client and central's
-  // real decoder agree, which a reimplementation on either side could not prove.
+  // `test->test` is the point: it lends e2e loadgen's own test classpath, so the flow-JSON
+  // resources and provisioning fixtures (`FlowResources`, `CampaignBlueprint`) are shared rather
+  // than copied. `LoadgenProvisionSpec` exists to show that loadgen's real admin client and
+  // central's real decoder agree; a second copy of the fixtures on either side would let the two
+  // drift apart and the spec still pass, which defeats it.
   .dependsOn(loadgen % "test->test;compile->compile")
   .settings(
     name := "e2e",

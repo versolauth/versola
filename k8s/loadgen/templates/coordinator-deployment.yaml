@@ -4,7 +4,7 @@
 {{- fail "coordinator.config.existingSecret is required when coordinator.enabled is true -- see values.yaml's `coordinator.config` block and driver-statefulset.yaml's identical guard" }}
 {{- end }}
 {{- if not $.Values.envName }}
-{{- fail "envName must not be empty -- see values.yaml's `envName` and driver-statefulset.yaml's identical guard" }}
+{{- fail "envName is required -- it becomes ENV_NAME, which the env.conf reads as `env = ${ENV_NAME}`; see values.yaml's `envName` and driver-statefulset.yaml's identical guard" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -36,8 +36,13 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Placement: the coordinator's own value if set, otherwise global's -- a
-      # replacement, not a merge. See values.yaml's `global.nodeSelector`.
+      {{- /*
+        Placement: the component's own value if set, otherwise global's. A replacement, not a merge.
+        Affinity is built from a DEEP COPY: adding the standby spread to the map in place would
+        write into `global.affinity` itself and leak into every template Helm renders after this one.
+        A user-supplied podAntiAffinity replaces the built-in one outright; other affinity kinds
+        (nodeAffinity, ...) are kept next to it.
+      */}}
       {{- with ($coordinator.nodeSelector | default $.Values.global.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -46,24 +51,13 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # affinity is the one field with a default of its own, the standby
-      # spread: merged with the affinity given per top-level key, the given
-      # key winning. So nodeAffinity keeps the spread; podAntiAffinity replaces it.
-      {{- /*
-      deepCopy because `set` mutates: without it the spread would be written
-      into global.affinity itself, and every template Helm evaluates after this
-      one would render it with the coordinator's labels. Latent today only
-      because Helm evaluates same-directory templates in reverse alphabetical
-      order, so mockapi and driver read global.affinity first --
-      .github/scripts/check-chart-placement.sh probes for it directly.
-      */}}
-      {{- $affinity := deepCopy ($coordinator.affinity | default $.Values.global.affinity | default (dict)) }}
+      {{- $affinity := deepCopy ($coordinator.affinity | default $.Values.global.affinity | default dict) }}
       {{- if and (gt (int $coordinator.replicaCount) 1) (not (hasKey $affinity "podAntiAffinity")) }}
       {{- $_ := set $affinity "podAntiAffinity" (include "loadgen.coordinatorStandbySpread" $ | fromYaml) }}
       {{- end }}
-      {{- with $affinity }}
+      {{- if $affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $affinity | nindent 8 }}
       {{- end }}
       # See values.yaml's top-level comment on preStopSleepSeconds /
       # terminationGracePeriodSeconds.
@@ -98,10 +92,8 @@ spec:
               value: "0.0.0.0"
             - name: CONFIG_PATH
               value: /app/config/env.conf
-            # See the driver StatefulSet's comment on ENV_NAME. The
-            # coordinator needs it for the same reason and by the same route:
-            # `env` is VersolaApp's, not LoadgenConfig's, so the role that owns
-            # no `shard` block still owns this one.
+            # `env` is read from the mounted env.conf before anything role-specific; the
+            # file takes the value from here through `env = ${ENV_NAME}`. See values.yaml's `envName`.
             - name: ENV_NAME
               value: {{ $.Values.envName | quote }}
             {{- with $coordinator.extraEnv }}

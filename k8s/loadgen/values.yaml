@@ -22,6 +22,11 @@
 # secrets at all. A map keyed by name would have to carry every field for
 # every entry and guard most of them.
 
+# Trusting the SUT's certificate: when the SUT's TLS certificate comes from a private CA, the JVM in
+# the driver has to be told. Mount a truststore through `driver.extraVolumes` / `extraVolumeMounts`
+# and point JAVA_TOOL_OPTIONS at it through `driver.extraEnv`
+# (`-Djavax.net.ssl.trustStore=...`); the coordinator takes the same three keys.
+
 # Two campaigns against one SUT: a `fapi2` one and a `standard` one.
 #
 # A tenant's FAPI profile is fixed when the tenant is created, and the `default`
@@ -82,7 +87,7 @@ fullnameOverride: ""
 
 global:
   # Images are pulled as <imageRegistry>/<imageRepository>/<repository>:<tag>,
-  # e.g. ghcr.io/versolauth/versola-loadgen:0.4.0. `loadgen` and `mockapi`
+  # e.g. ghcr.io/versolauth/versola-loadgen:<tag>. `loadgen` and `mockapi`
   # are two images from two sbt modules (docker/Dockerfile.loadgen,
   # docker/Dockerfile.mockapi); the coordinator and the drivers are one
   # image, one binary, differing only in `role` (dev spec §5).
@@ -118,27 +123,25 @@ global:
     capabilities:
       drop: [ALL]
 
-  # Pod placement, applied to every pod this chart renders. A component's own
-  # `nodeSelector` / `tolerations` / `affinity`, when non-empty, REPLACES the
-  # value here -- it is not merged with it, key by key or entry by entry. An
-  # empty one inherits this. The one consequence worth knowing: a component
-  # cannot opt out of a global value by setting its own to empty; give it a
-  # different value instead.
+
+  # Where the pods run. Meant for sharing one cluster between the load emulator and the system it
+  # measures on separate node groups: a driver scheduled next to auth contaminates the latencies it
+  # reports, and a pod that ignores its placement still schedules, on the wrong node, with nothing
+  # to say so. These apply to every pod this chart renders.
   #
-  # What this is for: sharing a cluster with other workloads on separate node
-  # groups -- above all, keeping the load emulator (k8s/loadgen) and the
-  # system under test off each other's nodes. A pod that ignores its placement
-  # still schedules, just somewhere else, and nothing reports it.
+  # A component's own non-empty value (`driver.*`, `coordinator.*`, `mockapi.*`) REPLACES the one
+  # here as a whole -- no key-by-key or entry-by-entry merge -- and an empty one inherits it. So a
+  # component cannot opt out of a global value by setting its own empty; give it a different one.
   #
-  # The coordinator is the one exception to "replaces": its affinity has a
-  # default of its own, the standby spread (see `coordinator.replicaCount`),
-  # merged with whatever affinity applies per top-level key, that key winning.
-  # So `nodeAffinity` here pins the coordinator AND keeps the spread; an
-  # explicit `podAntiAffinity` replaces the spread.
+  # These three keys are read under `global` and under a component, nowhere else. Setting one at
+  # the TOP level of values fails the render: Helm accepts a values path that no template reads,
+  # and the release would install and place nothing.
   #
-  # These three keys are read here and on a component, nowhere else. Setting
-  # one at the TOP level of values instead fails the template, rather than
-  # installing a release that reports success and places nothing.
+  # Coordinator exception: when `coordinator.replicaCount` is above 1 and the effective affinity
+  # (the coordinator's own, else this one) has no `podAntiAffinity`, the chart adds a PREFERRED
+  # anti-affinity on kubernetes.io/hostname so the standby lands on another node. Preferred rather
+  # than required, so a single-node cluster does not leave the standby Pending. Your own
+  # `podAntiAffinity` replaces it entirely; `nodeAffinity` and the rest are kept beside it.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -178,47 +181,14 @@ terminationGracePeriodSeconds: 30
 secrets:
   existingSecret: ""
 
-# The top-level `env` key, injected as ENV_NAME on the two `loadgen` roles.
+# The deployment name the campaign's env.conf reports. Injected as ENV_NAME into the driver and the
+# coordinator (not mockapi), and the chart fails when it is empty.
 #
-# Every VersolaApp service reads this before anything role-specific:
-# VersolaApp.envName is `Config.string("env")` ("prod" -> EnvName.Prod, any
-# other value -> EnvName.Test(value)), and jsonLoggerLayer loads it a second
-# time for the `env` label it stamps on every log line. A file that sets it
-# neither way fails both, and the pod dies on
-#
-#   zio.Config$Error$MissingData: (Missing data at env: Expected env to be set)
-#
-# before a single line of loadgen's own code runs -- coordinator and drivers
-# alike, since both inherit VersolaApp.
-#
-# It is a *config* key and not an environment variable. VersolaApp builds its
-# ConfigProvider from the mounted HOCON alone -- ConfigProvider.fromTypesafeConfigZIO
-# over the `include required(file(...))` that the entrypoint's -Denv.path names
-# -- so the process environment reaches it only through a `${VAR}` substitution
-# written inside env.conf, the same and only route SHARD_INDEX and SHARD_COUNT
-# take. Setting a bare `ENV`/`ENV_NAME` var without the matching line in the
-# file changes nothing.
-#
-# So this is a substitution source, not an override: write
-#
-#   env = ${ENV_NAME}
-#
-# in env.conf to let the release name the environment, and the same Secret
-# serves a dry run and a campaign. A file that writes the name literally is
-# equally valid and ignores this knob entirely.
-#
-# Not injected into mockapi, which is not a VersolaApp and reads no config file
-# at all (see the `mockapi` block below).
-#
-# The templates fail on an empty value here, which is as far as render-time
-# enforcement reaches: env.conf itself arrives as a Secret this chart never
-# reads (see `secrets` above), so unlike `driver.config.existingSecret` there is
-# nothing for a template guard to look at. The requirement is stated in both
-# `config` blocks below and in NOTES.txt, and the worked example every campaign
-# starts from -- `val hocon` in
-# loadgen/src/test/scala/versola/loadgen/config/LoadgenConfigSpec.scala, which
-# is the nearest thing loadgen has to gen-env.scala's output -- now carries it
-# under a test that fails if it stops.
+# `env` is a config key that VersolaApp reads from the mounted HOCON before anything role-specific,
+# and the process environment reaches it only through `env = ${ENV_NAME}` inside the file. A file
+# without a top-level `env` ends in `Missing data at env` and CrashLoopBackOff on both roles. The
+# chart never reads the Secret, so it cannot check this; and a file that writes a literal name
+# simply ignores this value.
 envName: loadgen
 
 # The driver fleet (dev spec §7). A StatefulSet, and not a Deployment,
@@ -244,10 +214,6 @@ driver:
   # Design doc §6.5 sizes the fleet at ~30% CPU per driver precisely so the
   # client's own queueing stays out of the latencies it reports.
   replicaCount: 8
-  # Placement for the driver fleet alone; overrides, never merges with, `global`'s.
-  nodeSelector: {}
-  tolerations: []
-  affinity: {}
   port: 8080 # PORT -- VersolaApp's application port
   diagnosticsPort: 8081 # DPORT -- /metrics, /liveness, /readiness
   # How SHARD_INDEX is derived. Only one mechanism, `podIndexLabel`: the
@@ -262,6 +228,11 @@ driver:
   # docker/Dockerfile.loadgen's ENTRYPOINT in another shell, and a chart that
   # rewrites the image's entrypoint silently stops tracking changes to it.
   shardIndexFrom: podIndexLabel
+  # Placement of the driver pods: replaces the matching `global.*` value when non-empty, inherits it
+  # when empty (see `global`).
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
   # The one component in this chart with a CPU *limit* and not just a request,
   # unlike k8s/versola's services. `loadgen_driver_cpu_ratio` is
   # ProcessCpu's Δcpu-time / (Δwall × availableProcessors), and
@@ -282,17 +253,10 @@ driver:
   config:
     # REQUIRED (when driver.enabled is true): name of a Secret that already
     # contains an env.conf key (HOCON, dev spec §5), mounted at CONFIG_PATH.
-    # Must set `env` (required of every role by VersolaApp itself, long before
-    # LoadgenConfig is decoded -- see `envName` above), `role = driver`, a
-    # `shard` block reading the injected ordinal, and a `clients` block naming
-    # the clients `loadgen provision` registered (a driver holds no provision
-    # block, so it cannot derive them):
-    #   env = ${ENV_NAME}
     #   role = driver
     #   shard { index = ${SHARD_INDEX}, count = ${SHARD_COUNT} }
     #   clients {
     #     mobile-otp = mobile-otp, mobile-otp-password = mobile-otp-password
-    #     mobile-passkey = mobile-passkey, mobile-redirect-uri = "https://app.versola.test/callback"
     #     web-preset = web-otp, scope = "openid profile phone offline_access"
     #     otp-length = 6
     #   }
@@ -330,7 +294,8 @@ coordinator:
   # and no election to configure, and a driver that polls the other replica
   # mid-failover gets the same answer.
   replicaCount: 2
-  # Placement for the coordinator alone; overrides, never merges with, `global`'s.
+  # Placement of the coordinator pods, same rule as the driver's. See `global.affinity` for the
+  # standby spread the chart adds on top.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -347,12 +312,9 @@ coordinator:
     limits:
       memory: 1Gi
   config:
-    # REQUIRED (when coordinator.enabled is true), same enforcement as
-    # `driver.config.existingSecret` above. As `driver.config` above -- `env`
-    # included, since VersolaApp demands it of every role and a coordinator is
-    # no exception -- but the file must set `role = coordinator` and omit the
-    # `shard` block (LoadgenConfig.shard is an Option precisely so a
-    # coordinator's config decodes without one).
+    # REQUIRED (when coordinator.enabled is true), same enforcement as `driver.config`: the template
+    # fails rather than render pods that crash-loop without a config. A Secret with an env.conf key
+    # that sets `role = coordinator` and has no `shard` block -- the coordinator is not a shard.
     existingSecret: ""
     secretKey: env.conf
   # Extra volumes and mounts, for what the config refers to by path: the CA of the Postgres behind
@@ -381,7 +343,7 @@ mockapi:
   # latency number in the campaign is measured against, so it is scaled to
   # have headroom rather than to be efficient.
   replicaCount: 3
-  # Placement for mockapi alone; overrides, never merges with, `global`'s.
+  # Placement of the mockapi pods, same rule as the driver's.
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -440,20 +402,19 @@ mockapi:
 # Where the system's dashboard (dashboards/grafana/) gets its data from, and
 # how the pods are found.
 metrics:
-  # prometheus.io/scrape + /port + /path pod annotations on every component.
+  # prometheus.io/scrape, /port and /path (/metrics) annotations on every pod, pointing at the
+  # component's diagnostics port. k8s/versola carries the same flag under the same name.
   #
-  # A deviation from k8s/versola, which creates no scrape configuration at
-  # all and leaves discovery entirely to the cluster. Here the dashboards are
-  # part of the same deliverable as the workloads (#280's D8 and D9), and a
-  # board over metrics nothing is scraping is the failure mode this chart
-  # exists to avoid. Annotation-based discovery rather than a
-  # ServiceMonitor/PodMonitor because those need prometheus-operator CRDs
-  # installed, which this chart cannot assume any more than it can assume an
-  # IngressClass.
+  # Why annotate pods when the Services are ClusterIP-only? A scrape target written as a Service DNS
+  # name resolves to one stable ClusterIP, and kube-proxy sends each new connection to a randomly
+  # chosen backing pod. The `instance` label stays fixed while the answering pod varies, so rate()
+  # and increase() over per-process counters under-count and jitter once there is more than one
+  # replica, and the series have no `pod` label. Annotation-based pod discovery yields one target
+  # and one label set per replica. A ServiceMonitor/PodMonitor would need operator CRDs this chart
+  # cannot assume.
   #
-  # The dashboards select on `job`, `namespace` and `pod`, all three of them
-  # scrape-time labels rather than anything the application emits -- see each
-  # board's own description panel.
+  # The dashboards select on `namespace` and `app_kubernetes_io_component`, pod labels that
+  # pod-level discovery copies onto each series. Set false only if something else selects the pods.
   prometheusAnnotations: true
   # One series family the pods do NOT publish by default, and cannot be made
   # to from here: the HikariCP pool readings of the database rows of dashboards/grafana/versola.json
