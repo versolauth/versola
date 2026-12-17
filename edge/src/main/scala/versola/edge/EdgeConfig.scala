@@ -51,10 +51,11 @@ case class EdgeConfig(
     // default available is not a stricter one -- zio-http's ClientSSLConfig.Default is
     // Netty's InsecureTrustManagerFactory, which authenticates no server at
     // all. An internal endpoint rarely carries a publicly-trusted certificate,
-    // so this names the one it presents -- a pin, not a CA: zio-http's client
-    // performs no hostname verification (see SSOClient's own comment on
-    // `internalTrust`), so a CA anchor would trust any certificate it has ever
-    // issued, for any host, to stand in for this one. `EdgeConfig.validated`
+    // so this names the one it presents -- a pin, not a CA. The connection is
+    // authenticated by the pin and, on top of it, by the host name of the URL dialled, which
+    // Netty's client checks against the names in the certificate (it does so by default from
+    // Netty 4.2): the pinned leaf must name that host. A CA anchor would instead trust any
+    // certificate it has ever issued to stand in for this one. `EdgeConfig.validated`
     // refuses to start with anything this file's `BasicConstraints` mark as a
     // CA, so the file is a leaf certificate or nothing runs.
     //
@@ -338,9 +339,9 @@ object EdgeConfig:
         if certificate.asInstanceOf[X509Certificate].getBasicConstraints != -1 then
           throw IllegalArgumentException(
             s"$name ($path) is a certificate authority, not a leaf. " +
-              "zio-http's client performs no hostname verification on this connection, so trusting a " +
-              "CA would accept any certificate it has issued -- for any host -- as this internal " +
-              "endpoint. Point this at the specific certificate the endpoint presents instead.",
+              "trusting a CA would accept any certificate it has issued as this internal " +
+              "endpoint, wherever the pin is used. Point this at the specific certificate the " +
+              "endpoint presents instead, a leaf that names the host edge dials.",
           )
     }
 
@@ -500,8 +501,9 @@ object EdgeConfig:
     *   its token and revocation proofs for, so it may differ from the address edge connects to.
     *   Absent: the same as [[authMutualTlsUrl]].
     * @param trustedCertificates PEM paths of the leaf certificate(s) the listener may present: pins, not
-    *   CAs, for the reasons given on `versolaInternalTrustedCertificates` (zio-http's client does
-    *   not verify host names). Several only to overlap a rotation.
+    *   CAs, for the reasons given on `versolaInternalTrustedCertificates`. The leaf must also name
+    *   the host of [[authMutualTlsUrl]] (a DNS name or IP in its subject alternative names): the
+    *   client verifies the host it dials as well as the pin. Several only to overlap a rotation.
     * @param blobKey AES-256-GCM key that seals the blob carried from `/native/start` to
     *   `/native/complete`. A key of its own, never shared with token encryption.
     * @param blobTtl the longest a blob can be redeemed after the start that sealed it.

@@ -658,7 +658,8 @@ cluster, partner edges' clients and external mutual-TLS clients need public name
 A **web** client that authenticates with a certificate (`tls_client_auth`, what a FAPI 2.0 tenant admits) needs
 the same listener, and edge uses it by itself: with `versola-internal-url` plaintext (the chart's `http://versola-auth:8080`)
 and the `native { }` block present, edge sends that client's `/par`, `/token` and the `/userinfo` of its
-certificate-bound tokens to `native.auth-mutual-tls-url`, pinned to `native.trusted-certificates`. Every other call
+certificate-bound tokens to `native.auth-mutual-tls-url`, pinned to `native.trusted-certificates` (the pinned leaf must also name
+the host of that URL: edge verifies the host it dials as well as the pin). Every other call
 (a secret or key client, a key-bound token's `/userinfo`) stays on `versola-internal-url`. With a TLS terminator in front of
 auth instead (`versola-internal-url` is `https`), nothing moves. With neither, the login is refused with
 `CredentialNeedsTls` (versolauth/versola#551).
