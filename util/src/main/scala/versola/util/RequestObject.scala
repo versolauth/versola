@@ -99,7 +99,7 @@ object RequestObject:
     * for longer than this -- `nbf` no further back than this from now, and `exp` no further
     * ahead than this from `nbf`.
     */
-  val MaxValidityWindow: Duration = 60.minutes
+  val MaxValidityWindow: Duration = 1.hour
 
   /** What the server remembers of a verified object so a second presentation can be refused:
     * its `jti`, and how long that record has to live (the signed `exp`, past which the object
@@ -140,12 +140,13 @@ object RequestObject:
           .`type`(JOSEObjectType(Type))
           .build()
 
+        val signedAt = Date.from(now)
         val builder = JWTClaimsSet.Builder()
           .issuer(clientId)
           .audience(audience)
           .jwtID(UUID.randomUUID().toString)
-          .issueTime(Date.from(now))
-          .notBeforeTime(Date.from(now))
+          .issueTime(signedAt)
+          .notBeforeTime(signedAt)
           .expirationTime(Date.from(now.plusSeconds(ttl.toSeconds)))
 
         parameters.iterator
@@ -248,13 +249,13 @@ object RequestObject:
       maxLifetime: Duration,
   ): IO[Error, Json.Obj] =
     verify(
-      token,
-      keys,
-      allowedAlgorithms,
-      clientId,
-      JwtAudience.AnyOf(acceptedAudiences),
-      now,
-      maxLifetime,
+      token = token,
+      keys = keys,
+      allowedAlgorithms = allowedAlgorithms,
+      clientId = clientId,
+      audience = JwtAudience.AnyOf(acceptedAudiences),
+      now = now,
+      maxLifetime = maxLifetime,
       requireNotBefore = false,
     )
 
