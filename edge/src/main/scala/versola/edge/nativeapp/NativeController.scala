@@ -1,64 +1,62 @@
 package versola.edge.nativeapp
 
 import versola.util.http.Controller
-import zio.*
+import zio.{IO, ZIO}
 import zio.http.*
-import zio.json.{EncoderOps, JsonEncoder, jsonField}
+import zio.json.*
 
-/** `POST /native/{start,complete,token,revoke}/{clientId}` (#420). One set per client, the way
-  * `/login/{presetId}` is one per preset: the app never chooses its client by any other means.
-  */
+/** The four native routes, all `POST`. Each hands the request to [[NativeService]]; a
+  * [[NativeError]] becomes the response it stands for, and anything else fails the handler and is
+  * left to the application's generic error handling. */
 object NativeController extends Controller:
   type Env = NativeService
 
-  /** RFC 6749 §5.2 error object, the shape auth's own refusals are relayed in. */
-  private case class ErrorBody(
-      error: String,
-      @jsonField("error_description") errorDescription: Option[String],
-  ) derives JsonEncoder
+  override val routes: Routes[Env, Throwable] =
+    def post(segment: String)(call: (NativeService, String, Request) => IO[NativeError | Throwable, Response]) =
+      Method.POST / "native" / segment / string("clientId") ->
+        handler((clientId: String, request: Request) => serve(call(_, clientId, request)))
 
-  def routes: Routes[Env, Throwable] = Routes(
-    endpoint("start")(_.start),
-    endpoint("complete")(_.complete),
-    endpoint("token")(_.refresh),
-    endpoint("revoke")(_.revoke),
-  )
+    Routes(
+      post("start")(_.start(_, _)),
+      post("complete")(_.complete(_, _)),
+      post("token")(_.refresh(_, _)),
+      post("revoke")(_.revoke(_, _)),
+    )
 
-  private def endpoint(name: String)(
-      call: NativeService => (String, Request) => IO[NativeError | Throwable, Response],
-  ): Route[Env, Throwable] =
-    Method.POST / "native" / name / string("clientId") -> handler { (clientId: String, request: Request) =>
-      ZIO.serviceWithZIO[NativeService](service => call(service)(clientId, request))
-        .catchAll {
-          case error: NativeError => ZIO.succeed(render(error))
-          case error: Throwable => ZIO.fail(error)
-        }
-    }
+  /** A [[NativeError]] becomes its response; any other failure is left to the generic handler. */
+  private def serve(call: NativeService => IO[NativeError | Throwable, Response]): ZIO[NativeService, Throwable, Response] =
+    ZIO.serviceWithZIO[NativeService](call).catchAll:
+      case refusal: NativeError => ZIO.succeed(render(refusal))
+      case failure: Throwable => ZIO.fail(failure)
 
+  /** Every refusal is `no-store`: none of them is an answer an intermediary should keep. */
   def render(error: NativeError): Response =
-    def oauth(code: String, description: Option[String]) =
-      Response.json(ErrorBody(code, description).toJson)
-        .status(Status.BadRequest)
-        .addHeader(Header.CacheControl.NoStore)
-    error match
-      // Cached like every other answer here: a 404 names which client ids this edge fronts,
-      // and an intermediary holding one would go on answering it after the client is created.
-      case NativeError.UnknownClient => Response.notFound.addHeader(Header.CacheControl.NoStore)
-      case NativeError.InvalidRequest(description) => oauth("invalid_request", Some(description))
+    val rendered = error match
+      // Never cached: a 404 here says which client ids this edge fronts, and a copy kept by an
+      // intermediary would go on denying a client after it is created.
+      case NativeError.UnknownClient => Response.notFound
+      case NativeError.InvalidRequest(description) => oauthError("invalid_request", description)
       case NativeError.UnsupportedGrantType =>
-        oauth("unsupported_grant_type", Some("only refresh_token is served here"))
-      case NativeError.InvalidDpopProof(description) => oauth("invalid_dpop_proof", Some(description))
-      case NativeError.InvalidGrant(description) => oauth("invalid_grant", Some(description))
-      // §9: the same challenge shape as the proxy's Outcome.UseDpopNonce -- a bare 401 here
-      // (EdgeController's own comment on that case applies unchanged).
-      // No body and the same fields as the other refusals of the rate limiter (`AddressLimit`): what a caller can act on is in them
-      case NativeError.RateLimited(retryAfterSeconds, headers) =>
-        Response.status(Status.TooManyRequests)
-          .addHeader(Header.Custom("Retry-After", retryAfterSeconds.toString))
-          .addHeaders(Headers(headers.map((name, value) => Header.Custom(name, value))))
-          .addHeader(Header.CacheControl.NoStore)
+        oauthError("unsupported_grant_type", "only refresh_token is served here")
+      case NativeError.InvalidDpopProof(description) => oauthError("invalid_dpop_proof", description)
+      case NativeError.InvalidGrant(description) => oauthError("invalid_grant", description)
+      // RFC 9449 §9: the same challenge as the proxied path's use_dpop_nonce, a bare 401.
       case NativeError.NonceRequired(nonce) =>
         Response.status(Status.Unauthorized)
           .addHeader(Header.Custom("WWW-Authenticate", """DPoP error="use_dpop_nonce""""))
           .addHeader(Header.Custom("DPoP-Nonce", nonce))
-          .addHeader(Header.CacheControl.NoStore)
+      // No body, and the same fields as the other refusals of the rate limiter (`AddressLimit`):
+      // what a caller can act on is in the headers.
+      case NativeError.RateLimited(retryAfterSeconds, headers) =>
+        Response.status(Status.TooManyRequests)
+          .addHeader(Header.Custom("Retry-After", retryAfterSeconds.toString))
+          .addHeaders(Headers(headers.map((name, value) => Header.Custom(name, value))))
+    rendered.addHeader(Header.CacheControl.NoStore)
+
+  /** RFC 6749 §5.2 error object. */
+  private final case class OAuthError(error: String, @jsonField("error_description") errorDescription: Option[String])
+
+  private given JsonEncoder[OAuthError] = DeriveJsonEncoder.gen[OAuthError]
+
+  private def oauthError(error: String, description: String): Response =
+    Response.json(OAuthError(error, Some(description)).toJson).status(Status.BadRequest)

@@ -347,6 +347,19 @@ object NativeServiceSpec extends ZIOSpecDefault:
         par <- h.calls.get.map(_.head)
       yield assertTrue(par.form("dpop_jkt") == List(device.jkt), par.form("state") != List("mine"), par.form("code_challenge") != List("x"))
     },
+    test("refuses a start whose pushed request auth gave no usable lifetime") {
+      val device = DeviceKey()
+      for
+        h <- harness()
+        _ <- h.answer.set(_ => json(Status.Created, """{"request_uri":"urn:ietf:params:oauth:request_uri:abc","expires_in":0}"""))
+        exit <- h.service.start(NativeClientId, startRequest(device)).exit
+      yield assertTrue(
+        exit.causeOption.flatMap(_.failureOption).exists {
+          case error: RuntimeException => error.getMessage == "auth's /par answered an unusable expires_in"
+          case _ => false
+        },
+      )
+    },
     test("relays auth's refusal of the pushed request as auth stated it") {
       val device = DeviceKey()
       for
@@ -544,6 +557,28 @@ object NativeServiceSpec extends ZIOSpecDefault:
         calls.isEmpty,
       )
     },
+    test("refuses a repeated Idempotency-Key, and more resource values than it forwards") {
+      val device = DeviceKey()
+      val path = s"/native/token/$NativeClientId"
+      val twice = request(path, Map("refresh_token" -> "rt"), Some(device.proof(TokenHtu)))
+        .addHeader(Header.Custom("Idempotency-Key", "k-1"))
+        .addHeader(Header.Custom("Idempotency-Key", "k-2"))
+      val manyResources = Request.post(
+        URL.decode(s"$EdgeUrl$path").toOption.get,
+        Body.fromString("refresh_token=rt" + (1 to 17).map(n => s"&resource=https%3A%2F%2Fapi.example%2F$n").mkString),
+      ).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
+        .addHeader(Header.Custom("DPoP", device.proof(TokenHtu)))
+      for
+        h <- harness()
+        repeatedKey <- h.service.refresh(NativeClientId, twice).either
+        tooMany <- h.service.refresh(NativeClientId, manyResources).either
+        calls <- h.calls.get
+      yield assertTrue(
+        repeatedKey.swap.toOption.exists(_.toString.contains("Idempotency")),
+        tooMany.swap.toOption.exists(_.toString.contains("resource")),
+        calls.isEmpty,
+      )
+    },
     test("forwards a revocation with the device proof addressed to the revocation alias") {
       val device = DeviceKey()
       val proof = device.proof(RevokeHtu)
@@ -560,5 +595,93 @@ object NativeServiceSpec extends ZIOSpecDefault:
     },
   )
 
-  def spec = suite("NativeService")(startSuite, completeSuite, refreshSuite)
+  /** A refresh request carrying `body` exactly as given, with a valid proof. */
+  private def rawRefresh(body: String, contentType: String = "application/x-www-form-urlencoded"): Request =
+    Request.post(URL.decode(s"$EdgeUrl/native/token/$NativeClientId").toOption.get, Body.fromString(body))
+      .addHeader(Header.Custom("Content-Type", contentType))
+      .addHeader(Header.Custom("DPoP", DeviceKey().proof(TokenHtu)))
+
+  private def invalid(message: String) = Some(NativeError.InvalidRequest(message))
+
+  private val formSuite = suite("form parsing")(
+    test("a parameter that may not repeat is refused when repeated") {
+      for
+        h <- harness()
+        scope <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&scope=a&scope=b")))
+        token <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=a&refresh_token=b")))
+        state <- failure(h.service.complete(
+          NativeClientId,
+          Request.post(URL.decode(s"$EdgeUrl/native/complete/$NativeClientId").toOption.get, Body.fromString("code=c&state=a&state=b&iss=i&blob=b"))
+            .addHeader(Header.Custom("Content-Type", "application/x-www-form-urlencoded")),
+        ))
+        calls <- h.calls.get
+      yield assertTrue(
+        scope == invalid("scope must not be repeated"),
+        token == invalid("refresh_token must not be repeated"),
+        state == invalid("state must not be repeated"),
+        calls.isEmpty,
+      )
+    },
+    test("sixteen resources are forwarded in order as separate fields, seventeen are refused") {
+      def body(count: Int) =
+        "refresh_token=rt" + (1 to count).map(n => s"&resource=https%3A%2F%2Fapi.example%2F$n").mkString
+      for
+        h <- harness()
+        sixteen <- h.service.refresh(NativeClientId, rawRefresh(body(16)))
+        forwarded <- h.calls.get.map(_.last.form("resource"))
+        seventeen <- failure(h.service.refresh(NativeClientId, rawRefresh(body(17))))
+        calls <- h.calls.get
+      yield assertTrue(
+        sixteen.status == Status.Ok,
+        forwarded == (1 to 16).map(n => s"https://api.example/$n").toList,
+        seventeen.exists(_.isInstanceOf[NativeError.InvalidRequest]),
+        calls.size == 1,
+      )
+    },
+    test("an empty resource is refused, and so is a name-only `=resource`") {
+      for
+        h <- harness()
+        empty <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&resource=")))
+        keyOnly <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&=resource")))
+      yield assertTrue(empty == invalid("resource must not be empty"), keyOnly == invalid("resource must not be empty"))
+    },
+    test("`+` is a space, and an invalid percent escape stays as written") {
+      for
+        h <- harness()
+        _ <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&scope=openid+offline_access%21"))
+        plus <- h.calls.get.map(_.last.form("scope"))
+        _ <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&scope=100%zz"))
+        literal <- h.calls.get.map(_.last.form("scope"))
+      yield assertTrue(plus == List("openid offline_access!"), literal == List("100%zz"))
+    },
+    test("an empty body, empty pairs and a name without `=` are read, not rejected") {
+      for
+        h <- harness()
+        empty <- failure(h.service.refresh(NativeClientId, rawRefresh("")))
+        pairs <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&a=&&b"))
+        bare <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt&flag"))
+      yield assertTrue(empty == invalid("refresh_token is required"), pairs.status == Status.Ok, bare.status == Status.Ok)
+    },
+    test("the content type must be a form, whatever its case and parameters") {
+      for
+        h <- harness()
+        charset <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt", "application/x-www-form-urlencoded; charset=UTF-8"))
+        upper <- h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt", "APPLICATION/X-WWW-FORM-URLENCODED"))
+        json <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=rt", "application/json")))
+      yield assertTrue(
+        charset.status == Status.Ok,
+        upper.status == Status.Ok,
+        json == invalid("body must be application/x-www-form-urlencoded"),
+      )
+    },
+    test("a body above 16 KiB is refused") {
+      for
+        h <- harness()
+        large <- failure(h.service.refresh(NativeClientId, rawRefresh("refresh_token=" + "a" * (20 * 1024))))
+        calls <- h.calls.get
+      yield assertTrue(large.exists(_.isInstanceOf[NativeError.InvalidRequest]), calls.isEmpty)
+    },
+  )
+
+  def spec = suite("NativeService")(startSuite, completeSuite, refreshSuite, formSuite)
     .provideShared(SecureRandom.live >+> SecurityService.live) @@ TestAspect.withLiveClock
