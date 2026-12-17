@@ -85,58 +85,76 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
     val service = ChallengeSettingsService.Impl(cache, repository, jwksRepository, roleRepository)
 
   def spec = suite("ChallengeSettingsService")(
-    test("getSettings returns None when cache is empty and the repository has no row either") {
-      val env = Env()
-      for
-        _ <- env.repository.findByTenant.succeedsWith(None)
-        result <- env.service.getSettings(tenantId)
-      yield assertTrue(result.isEmpty)
-    },
-    test("getSettings returns matching settings for tenant straight from the cache, without consulting the repository") {
-      val env = Env(Vector(settings))
-      for
-        result <- env.service.getSettings(tenantId)
-        lookups = env.repository.findByTenant.times
-      yield assertTrue(result.contains(settings), lookups == 0)
-    },
-    test("getSettings returns None for an unknown tenant the repository holds no row for either") {
-      val env = Env(Vector(settings))
-      for
-        _ <- env.repository.findByTenant.succeedsWith(None)
-        result <- env.service.getSettings(otherTenantId)
-      yield assertTrue(result.isEmpty)
-    },
-    // A tenant the cache missed -- seeded after the cache's last load, or simply not yet
-    // picked up by its next one -- must not read as having no settings at all: bootstrap
-    // seeds the default tenant's settings and registers a client against them moments later,
-    // in the same process, well inside the cache's multi-minute refresh interval in a real
-    // deployment.
-    test("getSettings falls through to the repository on a cache miss") {
-      val env = Env() // cache empty -- as it is before its first scheduled refresh
-      for
-        _ <- env.repository.findByTenant.succeedsWith(Some(settings))
-        result <- env.service.getSettings(tenantId)
-        calls = env.repository.findByTenant.calls
-      yield assertTrue(result.contains(settings), calls == List(tenantId))
-    },
-    // #421/#428: bootstrap sets the tenant's mtlsCertificateHeader (through the repository)
-    // and registers central-admin against it (through OAuthClientService, which reads this
-    // method) in the same process, with no cache refresh in between. A read off the cache --
-    // like getSettings above -- would still see no header and refuse that registration.
+    suite("getSettings")(
+      test("answers nothing when neither the cache nor the repository has the tenant") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.succeedsWith(None)
+          result <- env.service.getSettings(tenantId)
+        yield assertTrue(result.isEmpty)
+      },
+      test("answers from the cache without asking the repository") {
+        val env = Env(Vector(settings))
+        for
+          result <- env.service.getSettings(tenantId)
+          lookups = env.repository.findByTenant.times
+        yield assertTrue(result == Some(settings), lookups == 0)
+      },
+      test("a tenant absent from a filled cache and from the repository stays absent") {
+        val env = Env(Vector(settings))
+        for
+          _ <- env.repository.findByTenant.succeedsWith(None)
+          result <- env.service.getSettings(otherTenantId)
+        yield assertTrue(result.isEmpty)
+      },
+      test("falls through to the repository on a cache miss, asking it once for that tenant") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.succeedsWith(Some(settings))
+          result <- env.service.getSettings(tenantId)
+        yield assertTrue(result == Some(settings), env.repository.findByTenant.calls == List(tenantId))
+      },
+    ),
     suite("getMtlsCertificateHeader")(
-      test("reads through the repository, not the stale cache") {
-        val env = Env(Vector(settings)) // cache seeded with no header at all
+      test("reads the repository, not the cache") {
+        val env = Env(Vector(settings))
         for
           _ <- env.repository.findByTenant.succeedsWith(Some(settings.copy(mtlsCertificateHeader = Some("ssl-client-cert"))))
           result <- env.service.getMtlsCertificateHeader(tenantId)
-        yield assertTrue(result.contains("ssl-client-cert"))
+        yield assertTrue(result == Some("ssl-client-cert"))
       },
-      test("is None for a tenant the repository has no row for") {
+      test("is absent for a tenant without settings") {
         val env = Env()
         for
           _ <- env.repository.findByTenant.succeedsWith(None)
           result <- env.service.getMtlsCertificateHeader(tenantId)
         yield assertTrue(result.isEmpty)
+      },
+      test("is absent for a tenant whose settings name no header") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.succeedsWith(Some(settings))
+          result <- env.service.getMtlsCertificateHeader(tenantId)
+        yield assertTrue(result.isEmpty)
+      },
+    ),
+    suite("getSecurityProfile")(
+      test("reads the repository, not the cache") {
+        val env = Env(Vector(settings))
+        for
+          _ <- env.repository.findByTenant.succeedsWith(Some(settings.copy(securityProfile = SecurityProfile.standard)))
+          result <- env.service.getSecurityProfile(tenantId)
+        yield assertTrue(result == SecurityProfile.standard)
+      },
+      test("is the default profile for a tenant without settings") {
+        val env = Env()
+        for
+          _ <- env.repository.findByTenant.succeedsWith(None)
+          result <- env.service.getSecurityProfile(tenantId)
+        yield assertTrue(
+          result == ChallengeSettingsRecord.DefaultSecurityProfile,
+          result == SecurityProfile.fapi2,
+        )
       },
     ),
     test("upsertSettings delegates to repository") {

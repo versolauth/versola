@@ -125,7 +125,6 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         clientsStub = stub[OAuthClientService]
         usersStub = stub[UserService]
         _ = roleRepository.findRole.returnsWith(ZIO.succeed(Some(userRole)))
-        _ = challengeSettingsService.getSecurityProfile.returnsWith(ZIO.succeed(SecurityProfile.fapi2))
         tracing <- tracingLayer.build
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
@@ -140,6 +139,7 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           ),
         )
         _ <- resourceService.verifySecret.succeedsWith(true)
+        _ <- challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         _ <- setup(service)
         _ <- settingsSetup(challengeSettingsService)
         _ <- roleSetup(roleRepository)
@@ -250,6 +250,54 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           ).flatten,
         )
       }
+
+  private val storedLogoLight = "https://cdn.example/light.svg"
+  private val storedLogoDark = "https://cdn.example/dark.svg"
+
+  private val noUpserts: (Response, Stub[ChallengeSettingsService]) => Task[TestResult] = (_, service) =>
+    val upserts = service.upsertSettings.times
+    ZIO.succeed(assertTrue(upserts == 0))
+
+  /** A PUT the controller refuses with `status` and a body containing `fragment`, writing nothing. */
+  private def putRefused(
+      description: String,
+      request: Request,
+      status: Status,
+      fragment: String,
+      existing: Option[ChallengeSettingsRecord] = None,
+      profile: SecurityProfile = SecurityProfile.fapi2,
+      roleSetup: Stub[RoleRepository] => UIO[Unit] = _ => ZIO.unit,
+      adminHolds: Set[Permission] = held,
+  ) =
+    controllerTestCase(
+      description = description,
+      request = request,
+      expectedStatus = status,
+      settingsSetup = service =>
+        service.getSettings.succeedsWith(existing) *> service.getSecurityProfile.succeedsWith(profile) *>
+          service.upsertSettings.succeedsWith(()),
+      roleSetup = roleSetup,
+      adminHolds = adminHolds,
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains(fragment))),
+      settingsVerify = noUpserts,
+    )
+
+  /** A PUT answered 204, with `check` run on the records it handed to the service. */
+  private def putAccepted(
+      description: String,
+      request: Request,
+      existing: Option[ChallengeSettingsRecord] = None,
+      profile: SecurityProfile = SecurityProfile.fapi2,
+  )(check: List[ChallengeSettingsRecord] => TestResult) =
+    controllerTestCase(
+      description = description,
+      request = request,
+      expectedStatus = Status.NoContent,
+      settingsSetup = service =>
+        service.getSettings.succeedsWith(existing) *> service.getSecurityProfile.succeedsWith(profile) *>
+          service.upsertSettings.succeedsWith(()),
+      settingsVerify = (_, service) => ZIO.succeed(check(service.upsertSettings.calls)),
+    )
 
   def spec = suite("OtpChallengeController")(
     controllerTestCase(
@@ -366,295 +414,216 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         val calls = service.patchSettings.times
         ZIO.succeed(assertTrue(calls == 1)),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses a phone region whose regex does not compile",
-      request = upsertWithProfile(None, List(PhoneRegion("KZ", "+7", 10, "[7", true))),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("phoneRegions regex of KZ"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
+    putRefused(
+      "PUT challenge-settings refuses a phone region whose regex does not compile",
+      upsertWithProfile(None, List(PhoneRegion("KZ", "+7", 10, "[7", true))),
+      Status.BadRequest,
+      "phoneRegions regex of KZ",
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings stores a logo pair",
-      request = upsertWithProfile(
+    putAccepted(
+      "PUT challenge-settings stores a logo pair as sent",
+      upsertWithProfile(
         None,
         logoLight = Some(Patch.Modified("https://cdn.example/light.svg")),
         logoDark = Some(Patch.Modified("https://cdn.example/dark.png")),
       ),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(
-          service.upsertSettings.calls.map(r => (r.logoLight, r.logoDark)) ==
-            List((Some("https://cdn.example/light.svg"), Some("https://cdn.example/dark.png"))),
-        )),
+    )(written =>
+      assertTrue(
+        written.map(r => (r.logoLight, r.logoDark)) ==
+          List((Some("https://cdn.example/light.svg"), Some("https://cdn.example/dark.png"))),
+      ),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings stores the audit switches it names",
-      request = upsertWithProfile(None, auditSettings = Some(AuditSettings(log = false, tokenRefresh = true))),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings())) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.auditSettings) == List(AuditSettings(log = false, tokenRefresh = true)))),
+    putRefused(
+      "PUT challenge-settings refuses a logo sent without its pair",
+      upsertWithProfile(None, logoLight = Some(Patch.Modified("https://cdn.example/light.svg"))),
+      Status.BadRequest,
+      "set or cleared together",
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings that leaves the audit switches out keeps the stored ones",
-      request = upsertWithProfile(None),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(auditSettings = AuditSettings(log = false, tokenRefresh = true)))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.auditSettings) == List(AuditSettings(log = false, tokenRefresh = true)))),
+    putRefused(
+      "PUT challenge-settings refuses clearing one logo of a stored pair",
+      upsertWithProfile(None, logoLight = Some(Patch.Deleted)),
+      Status.BadRequest,
+      "set or cleared together",
+      existing = Some(settings(logoLight = Some(storedLogoLight), logoDark = Some(storedLogoDark))),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings for a tenant with no settings starts the audit log on, without the refreshes",
-      request = upsertWithProfile(None),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.auditSettings) == List(AuditSettings.default))),
+    putAccepted(
+      "PUT challenge-settings clears a stored logo pair when both are cleared",
+      upsertWithProfile(None, logoLight = Some(Patch.Deleted), logoDark = Some(Patch.Deleted)),
+      existing = Some(settings(logoLight = Some(storedLogoLight), logoDark = Some(storedLogoDark))),
+    )(written => assertTrue(written.map(r => (r.logoLight, r.logoDark)) == List((None, None)))),
+    putAccepted(
+      "PUT challenge-settings keeps a stored logo pair the request does not mention",
+      upsertWithProfile(None),
+      existing = Some(settings(logoLight = Some(storedLogoLight), logoDark = Some(storedLogoDark))),
+    )(written =>
+      assertTrue(written.map(r => (r.logoLight, r.logoDark)) == List((Some(storedLogoLight), Some(storedLogoDark)))),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses a single logo file",
-      request = upsertWithProfile(None, logoLight = Some(Patch.Modified("https://cdn.example/light.svg"))),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("set or cleared together"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses to clear one file of a stored pair",
-      request = upsertWithProfile(None, logoLight = Some(Patch.Deleted)),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(
-          logoLight = Some("https://cdn.example/light.svg"),
-          logoDark = Some("https://cdn.example/dark.svg"),
-        ))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings clears both files of a stored pair, and keeps them when omitted",
-      request = upsertWithProfile(None, logoLight = Some(Patch.Deleted), logoDark = Some(Patch.Deleted)),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(
-          logoLight = Some("https://cdn.example/light.svg"),
-          logoDark = Some("https://cdn.example/dark.svg"),
-        ))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(r => (r.logoLight, r.logoDark)) == List((None, None)))),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings keeps a stored logo pair when the request omits it",
-      request = upsertWithProfile(None),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(
-          logoLight = Some("https://cdn.example/light.svg"),
-          logoDark = Some("https://cdn.example/dark.svg"),
-        ))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(
-          service.upsertSettings.calls.map(r => (r.logoLight, r.logoDark)) ==
-            List((Some("https://cdn.example/light.svg"), Some("https://cdn.example/dark.svg"))),
-        )),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses a logo that is not an absolute HTTP(S) URL",
-      request = upsertWithProfile(
+    putRefused(
+      "PUT challenge-settings refuses a logo that is not an absolute HTTP(S) URL",
+      upsertWithProfile(
         None,
         logoLight = Some(Patch.Modified("javascript:alert(1)")),
         logoDark = Some(Patch.Modified("https://cdn.example/dark.svg")),
       ),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("absolute HTTP(S) URLs"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
+      Status.BadRequest,
+      "absolute HTTP(S) URLs",
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings accepts regions that share a dial code",
-      request = upsertWithProfile(None, List(PhoneRegion("KZ", "+7", 10, "7\\d{9}", true), PhoneRegion("RU", "+7", 10, "9\\d{9}", true))),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify =
-        (_, service) => ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.phoneRegions.map(_.region)) == List(List("KZ", "RU")))),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings stores email domains lower-cased and in punycode",
-      request = upsertWithProfile(
+    putAccepted(
+      "PUT challenge-settings stores the audit switches it names",
+      upsertWithProfile(None, auditSettings = Some(AuditSettings(log = false, tokenRefresh = true))),
+    )(written => assertTrue(written.map(_.auditSettings) == List(AuditSettings(log = false, tokenRefresh = true)))),
+    putAccepted(
+      "PUT challenge-settings keeps the stored audit switches when it names none",
+      upsertWithProfile(None),
+      existing = Some(settings(auditSettings = AuditSettings(log = false, tokenRefresh = true))),
+    )(written => assertTrue(written.map(_.auditSettings) == List(AuditSettings(log = false, tokenRefresh = true)))),
+    putAccepted(
+      "PUT challenge-settings gives a tenant without settings the default audit switches",
+      upsertWithProfile(None),
+    )(written => assertTrue(written.map(_.auditSettings) == List(AuditSettings.default))),
+    putAccepted(
+      "PUT challenge-settings accepts two regions that share a dial code",
+      upsertWithProfile(None, List(PhoneRegion("KZ", "+7", 10, "7\\d{9}", true), PhoneRegion("RU", "+7", 10, "9\\d{9}", true))),
+    )(written => assertTrue(written.map(_.phoneRegions.map(_.region)) == List(List("KZ", "RU")))),
+    putAccepted(
+      "PUT challenge-settings normalises email domains: trimmed, lower-cased, punycoded",
+      upsertWithProfile(
         None,
         emailRegistration = EmailRegistration(EmailRegistrationMode.allowlist, List(" Example.COM ", "*.Пример.рф"), false),
       ),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(
-          service.upsertSettings.calls.map(_.emailRegistration.domains) == List(List("example.com", "*.xn--e1afmkfd.xn--p1ai")),
-        )),
+    )(written =>
+      assertTrue(written.map(_.emailRegistration.domains) == List(List("example.com", "*.xn--e1afmkfd.xn--p1ai"))),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses an email domain that is not a domain",
-      request = upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.allowlist, List("not a domain"), false)),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("emailRegistration domain 'not a domain'"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
+    putRefused(
+      "PUT challenge-settings refuses an email domain that is not a domain",
+      upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.allowlist, List("not a domain"), false)),
+      Status.BadRequest,
+      "emailRegistration domain 'not a domain'",
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses empty default roles",
-      request = upsertWithProfile(None, defaultRoles = Set.empty),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
+    putRefused(
+      "PUT challenge-settings refuses an empty set of default roles",
+      upsertWithProfile(None, defaultRoles = Set.empty),
+      Status.BadRequest,
+      "",
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings answers a default role the tenant does not have with 400 for a caller that may escalate, while a credential can register",
-      request = upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false)),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
+    putRefused(
+      "PUT challenge-settings tells a caller that may escalate that the default role is missing from the tenant",
+      upsertWithProfile(None, emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false)),
+      Status.BadRequest,
+      "does not exist in tenant",
       roleSetup = roles => roles.findRole.succeedsWith(None),
       adminHolds = held + RoleGrantGuard.EscalatePermission,
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("does not exist in tenant"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
     ),
-    controllerTestCase(
-      description = "PUT challenge-settings does not give a default role nobody has defined to a caller that may not escalate",
-      request = upsertWithProfile(
+    putRefused(
+      "PUT challenge-settings refuses a caller that cannot escalate a default role nobody defined",
+      upsertWithProfile(
         None,
         defaultRoles = Set(ChallengeSettingsRecord.DefaultRoleId, RoleId("ghost")),
         emailRegistration = EmailRegistration(EmailRegistrationMode.open, Nil, false),
       ),
-      expectedStatus = Status.Forbidden,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
+      Status.Forbidden,
+      "role 'ghost' is not defined",
       roleSetup = roles => roles.findRole.succeedsWith(None),
-      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("role 'ghost' is not defined"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
     ),
     controllerTestCase(
-      description = "PUT challenge-settings does not look the default roles up while nobody can register",
+      description = "PUT challenge-settings looks no default role up while nobody can register",
       request = upsertWithProfile(None, regions = Nil),
       expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
+      settingsSetup = service => service.getSettings.succeedsWith(None) *> service.upsertSettings.succeedsWith(()),
       roleVerify = roles =>
         val lookups = roles.findRole.times
         assertTrue(lookups == 0),
     ),
-    // A tenant's profile is fixed when the tenant is created.
+    // A tenant's profile is fixed when the tenant is created: its clients were each admitted under it.
+    putRefused(
+      "PUT challenge-settings refuses to move a fapi2 tenant to standard",
+      upsertWithProfile(Some(SecurityProfile.standard)),
+      Status.BadRequest,
+      "cannot be changed after the tenant is created",
+      existing = Some(settings(securityProfile = SecurityProfile.fapi2)),
+    ),
+    putRefused(
+      "PUT challenge-settings refuses to move a standard tenant to fapi2",
+      upsertWithProfile(Some(SecurityProfile.fapi2)),
+      Status.BadRequest,
+      "cannot be changed after the tenant is created",
+      existing = Some(settings(securityProfile = SecurityProfile.standard)),
+      profile = SecurityProfile.standard,
+    ),
+    // The settings GET returns carry the profile, so a client that sends them back unchanged is accepted.
+    putAccepted(
+      "PUT challenge-settings accepts the profile the tenant already has",
+      upsertWithProfile(Some(SecurityProfile.standard)),
+      existing = Some(settings(securityProfile = SecurityProfile.standard)),
+      profile = SecurityProfile.standard,
+    )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.standard))),
+    putAccepted(
+      "PUT challenge-settings writes the repository's profile, not the cached row's, when the request names none",
+      upsertWithProfile(None),
+      existing = Some(settings(securityProfile = SecurityProfile.standard)),
+      profile = SecurityProfile.fapi2,
+    )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.fapi2))),
+    putAccepted(
+      "PUT challenge-settings creating a tenant's settings with the default profile named records it",
+      upsertWithProfile(Some(SecurityProfile.fapi2)),
+    )(written => assertTrue(written.map(_.securityProfile) == List(SecurityProfile.fapi2))),
+    putRefused(
+      "PUT challenge-settings creating a tenant's settings refuses a profile other than the default one",
+      upsertWithProfile(Some(SecurityProfile.standard)),
+      Status.BadRequest,
+      "cannot be changed after the tenant is created",
+    ),
     controllerTestCase(
-      description = "PUT challenge-settings refuses a switch from fapi2 to standard",
-      request = upsertWithProfile(Some(SecurityProfile.standard)),
+      description = "PUT challenge-settings reads its body as JSON whatever content type it declares",
+      request = upsertWithProfile(None).addHeader(Header.ContentType(MediaType.text.plain)),
+      expectedStatus = Status.NoContent,
+      settingsSetup = service => service.getSettings.succeedsWith(None) *> service.upsertSettings.succeedsWith(()),
+    ),
+    controllerTestCase(
+      description = "PUT challenge-settings answers 400 to a body that is not JSON",
+      request = Request(
+        method = Method.PUT,
+        url = URL.empty / "configuration" / "challenges" / "challenge-settings",
+        body = Body.fromString("tenantId=tenant-a"),
+      ).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`)),
       expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(securityProfile = SecurityProfile.fapi2))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
+      settingsSetup = service => service.upsertSettings.succeedsWith(()),
+      settingsVerify = noUpserts,
+    ),
+    controllerTestCase(
+      description = "PATCH challenge-settings hands a named security profile to the service, which decides",
+      request = patchRequest("""{"tenantId":"tenant-a","securityProfile":"standard"}"""),
+      expectedStatus = Status.NoContent,
+      settingsSetup = _.patchSettings.succeedsWith(()),
+      settingsVerify = (_, service) =>
+        ZIO.succeed(assertTrue(service.patchSettings.calls.map(_.securityProfile) == List(Some(Patch.Modified(SecurityProfile.standard))))),
+    ),
+    controllerTestCase(
+      description = "PATCH challenge-settings answers 400 with the reason when the service refuses a profile change",
+      request = patchRequest("""{"tenantId":"tenant-a","securityProfile":"standard"}"""),
+      expectedStatus = Status.BadRequest,
+      settingsSetup = _.patchSettings.failsWith(
+        ChallengeSettingsService.ValidationError.SecurityProfileFixed(tenantId.toString),
+      ),
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body.contains("cannot be changed after the tenant is created"))),
+    ),
+    controllerTestCase(
+      description = "PATCH challenge-settings answers 400 for a securityProfile that is none of the known ones",
+      request = patchRequest("""{"tenantId":"tenant-a","securityProfile":"fapi3"}"""),
+      expectedStatus = Status.BadRequest,
+      settingsSetup = _.patchSettings.succeedsWith(()),
+      settingsVerify = (_, service) => ZIO.succeed(assertTrue(service.patchSettings.calls.isEmpty)),
+    ),
+    controllerTestCase(
+      description = "GET challenge-settings carries the tenant's security profile",
+      request = Request.get(
+        (URL.empty / "configuration" / "challenges" / "challenge-settings")
+          .addQueryParam("tenantId", tenantId.toString),
+      ),
+      expectedStatus = Status.Ok,
+      settingsSetup = service => service.getSettings.succeedsWith(Some(settings(securityProfile = SecurityProfile.standard))),
       verify = (response, _) =>
-        response.body.asString.map(body => assertTrue(body.contains("cannot be changed after the tenant is created"))),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
-    ),
-    controllerTestCase(
-      description = "PUT challenge-settings refuses a switch from standard to fapi2",
-      request = upsertWithProfile(Some(SecurityProfile.fapi2)),
-      expectedStatus = Status.BadRequest,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(securityProfile = SecurityProfile.standard))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.standard) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        val upserts = service.upsertSettings.times
-        ZIO.succeed(assertTrue(upserts == 0)),
-    ),
-    // The settings read back from GET carry the profile, so a client that sends them back
-    // unchanged has to be accepted.
-    controllerTestCase(
-      description = "PUT challenge-settings accepts the profile the tenant already has",
-      request = upsertWithProfile(Some(SecurityProfile.standard)),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(securityProfile = SecurityProfile.standard))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.standard) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.standard))),
-    ),
-    // The profile written is the one in the repository, not the one in the cache `existing` came
-    // from, which can lag a tenant created a moment ago.
-    controllerTestCase(
-      description = "PUT challenge-settings omitting securityProfile keeps the tenant's actual profile, not the cached one",
-      request = upsertWithProfile(None),
-      expectedStatus = Status.NoContent,
-      settingsSetup = service =>
-        service.getSettings.succeedsWith(Some(settings(securityProfile = SecurityProfile.standard))) *>
-          service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *>
-          service.upsertSettings.succeedsWith(()),
-      settingsVerify = (_, service) =>
-        ZIO.succeed(assertTrue(service.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.fapi2))),
+        response.body.asString.map(body => assertTrue(body.contains("\"securityProfile\":\"standard\""))),
     ),
     controllerTestCase(
       description = "GET otp-templates returns tenant templates",
