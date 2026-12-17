@@ -59,6 +59,18 @@ object ConsentFlowSpec extends E2ESpec:
       result <- auth.submitLoginPassword(cookie, s.login.get, s.password, credential.csrf)
     yield result.sessionCookie.getOrElse(throw RuntimeException("Expected login to establish an SSO session"))
 
+  // The one `overflow-y: auto` of the page is a declaration of `.consent-scopes-container` inside the phone layout's
+  // media query: the nearest `@media` before it is that query, and between the two exactly its own two braces are open.
+  private def scrollsOnlyOnAPhone(html: String): Boolean =
+    val phoneLayout = "@media (max-width: 520px)"
+    val declaration = html.indexOf("overflow-y: auto")
+    val query = html.lastIndexOf("@media", declaration)
+    declaration >= 0 && query >= 0 && html.startsWith(phoneLayout, query) && {
+      val between = html.substring(query, declaration)
+      val rule = between.substring(between.lastIndexOf('}') + 1)
+      between.count(_ == '{') - between.count(_ == '}') == 2 && rule.contains(".consent-scopes-container")
+    }
+
   def spec = suite("Consent Flow")(
     test("a first authorization stops on consent and completes once granted") {
       for
@@ -88,10 +100,15 @@ object ConsentFlowSpec extends E2ESpec:
         assertTrue(consent.html.contains("consent-scopes-container"))
           .label("the requested scopes must be rendered in their own region") &&
         // A box that scrolls inside the card hides the scopes below its edge on screens whose scrollbars are
-        // invisible, and a consent screen must show everything it asks for: the card grows with the list and
-        // the page scrolls instead.
-        assertTrue(!consent.html.contains("overflow-y: auto"))
-          .label("the scopes region must not hide some scopes behind a scroll box")
+        // invisible. Only the phone layout has one (the card keeps the height of the other forms' cards there),
+        // and it never hides silently: the list fades at its edge and a button counts the scopes still below.
+        // Everywhere else the card grows with the list and the page scrolls.
+        assertTrue(consent.html.split("overflow-y: auto", -1).length - 1 == 1)
+          .label("only the phone layout's scope list may scroll inside the card") &&
+        assertTrue(scrollsOnlyOnAPhone(consent.html))
+          .label("the scope list may scroll only inside the phone layout's media query, not at every width") &&
+        assertTrue(consent.html.contains("consent-scopes-more") && consent.html.contains("more_below"))
+          .label("a scope list that scrolls must say that, and how many, scopes are below its edge")
     },
     test("the consent screen shows all client scopes when scope is omitted") {
       for

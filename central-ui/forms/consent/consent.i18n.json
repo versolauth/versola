@@ -16,6 +16,7 @@
     "invalid_consent": "That selection is not allowed. Please review the permissions and try again.",
     "service_unavailable": "Service temporarily unavailable. Please try again later",
     "required": "Required",
+    "more_below": "{count} more below",
     "signed_in_as": "Signed in as"
   },
   "ru": {
@@ -23,18 +24,19 @@
     "scheme_label": "Цветовая схема",
     "scheme_auto": "Авто",
     "scheme_light": "Светлая",
-    "scheme_dark": "Тёмная",
+    "scheme_dark": "Темная",
     "title": "Разрешить доступ",
-    "description": "Приложение {client} запрашивает доступ к вашей учётной записи.",
+    "description": "Приложение {client} запрашивает доступ к вашей учетной записи.",
     "unknown_client": "Приложение",
     "scopes_label": "Запрашиваемые разрешения",
     "allow_button": "Разрешить",
     "deny_button": "Отклонить",
     "policy_link": "Политика конфиденциальности",
     "tos_link": "Условия использования",
-    "invalid_consent": "Такой выбор недопустим. Проверьте разрешения и попробуйте ещё раз.",
+    "invalid_consent": "Такой выбор недопустим. Проверьте разрешения и попробуйте еще раз.",
     "service_unavailable": "Сервис временно недоступен. Попробуйте позже",
     "required": "Обязательно",
+    "more_below": "Еще {count} ниже",
     "signed_in_as": "Вы вошли как"
   }
 }

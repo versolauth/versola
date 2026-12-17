@@ -1,9 +1,14 @@
 import { render } from 'solid-js/web';
-import { createMemo, createSignal, For, onMount, Show } from 'solid-js';
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
 import { getRegistrationResponse, isPasskeyCancellation, passkeysSupported } from '../passkey/webauthn';
+import { PageBrand } from '../shared/brand';
 import { LocaleSelector, createTranslations } from '../shared/locale';
+import { ActionMenu } from '../shared/menu';
+import { scrollBehavior } from '../shared/motion';
 import { PasswordInput } from '../shared/password-input';
+import { UserBadge, type BadgeUser } from '../shared/user-badge';
 import type { BaseFormConfig } from '../shared/config';
+import { deviceName, formatDay, plural, uniqueName } from './account-format';
 
 type AccountSession = {
   id: string;
@@ -30,8 +35,12 @@ type DeletionRequest =
 
 type AccountSettingsStep = {
   type: 'auth-settings';
+  /** Whose account this is, when the server can name them: their name and their masked email or phone. */
+  user?: BadgeUser;
   sessions: AccountSession[];
   passkeys: AccountPasskey[];
+  /** Whether the tenant has passkey settings, so one can be added. A server that predates the field sends none: taken as yes, as before. */
+  passkeysEnabled?: boolean;
   hasPassword: boolean;
   passwordRegex: string;
 };
@@ -111,11 +120,19 @@ function takeReturnError(): string | null {
 // An action that asks for a stronger or fresher sign-in than the session has is answered with 401 and
 // the edge login URL that asks for exactly that (RFC 9470); the page goes there, asking to be sent back
 // to this very address, and keeps `action` to carry out when it is back: the user already confirmed it.
-// Only a path on this origin is followed, so a response can never send the browser elsewhere.
+// Only a path on this origin is followed: the address is resolved the way the browser would resolve it and refused
+// unless it stays here, so a response cannot send the browser elsewhere.
 function followStepUp(res: Response, action: PendingAction | null, resumed: boolean, giveUp: () => void): boolean {
   if (res.status !== 401) return false;
   const location = res.headers.get('Location');
-  if (!location || !location.startsWith('/') || location.startsWith('//')) return false;
+  if (!location || !location.startsWith('/')) return false;
+  let login: URL;
+  try {
+    login = new URL(location, window.location.origin);
+  } catch (_) {
+    return false;
+  }
+  if (login.origin !== window.location.origin) return false;
   // The sign-in has just ended and the very same call is still refused: going round again would never end.
   if (resumed) {
     clearPending();
@@ -124,16 +141,8 @@ function followStepUp(res: Response, action: PendingAction | null, resumed: bool
   }
   if (action) savePending(action);
   const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-  window.location.assign(`${location}${location.includes('?') ? '&' : '?'}return_to=${returnTo}`);
+  window.location.assign(`${login.pathname}${login.search}${login.search ? '&' : '?'}return_to=${returnTo}`);
   return true;
-}
-
-function formatDate(value: string, locale: string): string {
-  try {
-    return new Date(value).toLocaleString(locale);
-  } catch (_) {
-    return value;
-  }
 }
 
 // The API refuses a password change with `{ error: <code>, retryAfterSeconds? }`; the page owns the wording,
@@ -150,8 +159,24 @@ async function readRefusal(res: Response): Promise<Partial<PasswordRefusal>> {
   }
 }
 
+const Icon = (props: { class: string; stroke?: number; children: any }) => (
+  <svg class={props.class} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width={props.stroke ?? 2} stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    {props.children}
+  </svg>
+);
+const TickIcon = () => <Icon class="account-icon-glyph" stroke={2.6}><path d="M5 12.5l4.5 4.5L19 7.5" /></Icon>;
+const ChevronIcon = () => <Icon class="account-chevron"><path d="M9 5l7 7-7 7" /></Icon>;
+const DotsIcon = () => (
+  <svg class="account-dots" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <circle cx="5" cy="12" r="1.9" /><circle cx="12" cy="12" r="1.9" /><circle cx="19" cy="12" r="1.9" />
+  </svg>
+);
+
 function AccountSettingsForm(props: { config: FormConfig }) {
-  const { t, locale: currentLocale, changeLocale } = createTranslations(props.config);
+  const { t: localized, locale: currentLocale, changeLocale } = createTranslations(props.config);
+  // A language an operator added before this version has none of its new strings; the page reads them in
+  // English then, where a missing one would otherwise be a blank label or a failed render.
+  const t = () => ({ ...(props.config.allT?.en ?? {}), ...localized() });
   const step = props.config.step;
   const base = apiBase();
 
@@ -160,14 +185,15 @@ function AccountSettingsForm(props: { config: FormConfig }) {
   // first, regardless of the order the backend returns sessions in.
   const sortedSessions = createMemo(() => [...sessions()].sort((a, b) => Number(b.current) - Number(a.current)));
   const [passkeys, setPasskeys] = createSignal(step.passkeys ?? []);
+  const passkeysEnabled = step.passkeysEnabled !== false;
   const [busySessionId, setBusySessionId] = createSignal<string | null>(null);
   const [busyPasskeyId, setBusyPasskeyId] = createSignal<string | null>(null);
   const [renamingId, setRenamingId] = createSignal<string | null>(null);
   const [renameValue, setRenameValue] = createSignal('');
-  const [enrollName, setEnrollName] = createSignal('');
   const [enrolling, setEnrolling] = createSignal(false);
-  const [enrollNameError, setEnrollNameError] = createSignal(false);
   const [enrollError, setEnrollError] = createSignal(false);
+  // The passkey added on this visit: the page says what it is for, once, under the list.
+  const [addedPasskeyId, setAddedPasskeyId] = createSignal<string | null>(null);
   const [changingPassword, setChangingPassword] = createSignal(false);
   const [passwordErrors, setPasswordErrors] = createSignal<PasswordFieldErrors>({});
   const [passwordChanged, setPasswordChanged] = createSignal(false);
@@ -201,9 +227,31 @@ function AccountSettingsForm(props: { config: FormConfig }) {
     }
   };
 
+  // The confirmation is a modal dialog: the focus goes into it, stays in it, and returns to what opened it.
+  let dialogOpener: HTMLElement | null = null;
+  const openDialog = (request: DeletionRequest) => {
+    dialogOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDeletionRequest(request);
+  };
+  const closeDialog = () => {
+    setDeletionRequest(null);
+    const opener = dialogOpener;
+    dialogOpener = null;
+    queueMicrotask(() => (opener?.isConnected ? opener : document.getElementById('account-title'))?.focus());
+  };
+  const keepFocusInDialog = (event: KeyboardEvent) => {
+    if (event.key !== 'Tab') return;
+    const buttons = Array.from((event.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('button:not(:disabled)'));
+    if (buttons.length === 0) return;
+    const [first, last] = [buttons[0], buttons[buttons.length - 1]];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    else if (!buttons.includes(document.activeElement as HTMLElement)) { event.preventDefault(); first.focus(); }
+  };
+
   const requestSessionDeletion = (session: AccountSession) => {
     if (busySessionId() || session.current) return;
-    setDeletionRequest({ kind: 'session', session });
+    openDialog({ kind: 'session', session });
   };
 
   const startRename = (passkey: AccountPasskey) => {
@@ -242,7 +290,10 @@ function AccountSettingsForm(props: { config: FormConfig }) {
         body: JSON.stringify({ credentialId: id }),
       });
       if (stepUp(res, { kind: 'passkey', id })) return;
-      if (res.ok) setPasskeys(passkeys().filter((p) => p.id !== id));
+      if (res.ok) {
+        setPasskeys(passkeys().filter((p) => p.id !== id));
+        if (addedPasskeyId() === id) setAddedPasskeyId(null);
+      }
     } finally {
       setBusyPasskeyId(null);
     }
@@ -250,27 +301,32 @@ function AccountSettingsForm(props: { config: FormConfig }) {
 
   const requestPasskeyDeletion = (id: string) => {
     if (busyPasskeyId()) return;
-    setDeletionRequest({ kind: 'passkey', id });
+    openDialog({ kind: 'passkey', id });
   };
 
   const confirmDeletion = async () => {
     const request = deletionRequest();
     if (!request) return;
-    setDeletionRequest(null);
+    const opener = dialogOpener;
+    closeDialog();
     if (request.kind === 'session') await revokeSession(request.session);
     else await deletePasskey(request.id);
+    // The row that opened the dialog is gone with what it listed: the heading is the place that always exists.
+    if (!opener?.isConnected) document.getElementById('account-title')?.focus();
   };
 
-  const enroll = async () => {
+  // A new passkey is named after the device it is made on ("iPhone", "Windows"), numbered when the user has one
+  // called that already; the menu on its row renames it. Asking for a name first put a text field between the user
+  // and the one button of this section, for a list that mostly holds a single key.
+  const defaultPasskeyName = () =>
+    uniqueName(deviceName(navigator.userAgent, navigator.maxTouchPoints) ?? t().unnamed_passkey ?? 'Passkey', passkeys().map((p) => p.name));
+
+  const enroll = async (givenName?: string) => {
     if (enrolling()) return;
-    const trimmed = enrollName().trim();
-    if (!trimmed) {
-      setEnrollNameError(true);
-      return;
-    }
+    const name = givenName ?? defaultPasskeyName();
     setEnrolling(true);
-    setEnrollNameError(false);
     setEnrollError(false);
+    setAddedPasskeyId(null);
     try {
       // The body is empty, but it must be JSON: edge merges the caller context into it.
       const startRes = await fetch(`${base}passkeys/register/start`, {
@@ -278,20 +334,20 @@ function AccountSettingsForm(props: { config: FormConfig }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
       });
-      if (stepUp(startRes, { kind: 'enroll', name: trimmed })) return;
+      if (stepUp(startRes, { kind: 'enroll', name })) return;
       if (!startRes.ok) throw new Error('start failed');
       const { publicKeyOptions, ticket } = await startRes.json();
       const response = JSON.parse(await getRegistrationResponse(publicKeyOptions));
       const finishRes = await fetch(`${base}passkeys/register/finish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ticket, response, name: trimmed }),
+        body: JSON.stringify({ ticket, response, name }),
       });
-      if (stepUp(finishRes, { kind: 'enroll', name: trimmed })) return;
+      if (stepUp(finishRes, { kind: 'enroll', name })) return;
       if (!finishRes.ok) throw new Error('finish failed');
       const passkey = (await finishRes.json()) as AccountPasskey;
       setPasskeys([...passkeys(), passkey]);
-      setEnrollName('');
+      setAddedPasskeyId(passkey.id);
     } catch (error) {
       if (!isPasskeyCancellation(error)) setEnrollError(true);
     } finally {
@@ -300,8 +356,8 @@ function AccountSettingsForm(props: { config: FormConfig }) {
   };
 
   // The action was confirmed before the sign-in, so it is carried out, not asked about again. Adding a
-  // passkey asks the browser for one, which some refuse without a click of its own: the name stays in the
-  // field and the button is the one the user already knows.
+  // passkey asks the browser for one, which some refuse without a click of its own: that refusal reads as
+  // the user cancelling, and the button they already pressed is still there, with the same name to give.
   const resume = async (action: PendingAction) => {
     resumedNow = true;
     try {
@@ -311,8 +367,7 @@ function AccountSettingsForm(props: { config: FormConfig }) {
       } else if (action.kind === 'passkey') {
         await deletePasskey(action.id);
       } else {
-        setEnrollName(action.name);
-        await enroll();
+        await enroll(action.name);
       }
     } finally {
       resumedNow = false;
@@ -387,229 +442,347 @@ function AccountSettingsForm(props: { config: FormConfig }) {
     }
   };
 
+  // The confirmation is a dialog: Escape leaves it, like its Cancel button.
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === 'Escape' && deletionRequest()) closeDialog();
+  };
+  onMount(() => document.addEventListener('keydown', onKeyDown));
+  onCleanup(() => document.removeEventListener('keydown', onKeyDown));
+
+  // On a phone the card is as tall as every other form's card and what is under the heading scrolls inside it
+  // (auth-settings.css). While something is still below the lower edge the list fades there and a button scrolls to it.
+  let scroller: HTMLDivElement | undefined;
+  let content: HTMLDivElement | undefined;
+  const [scrolls, setScrolls] = createSignal(false);
+  const [moreBelow, setMoreBelow] = createSignal(false);
+  const [moreAbove, setMoreAbove] = createSignal(false);
+  const measure = () => {
+    if (!scroller) return;
+    setScrolls(scroller.scrollHeight > scroller.clientHeight + 4);
+    setMoreBelow(scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 4);
+    setMoreAbove(scroller.scrollTop > 4);
+  };
+  const showMore = () => scroller?.scrollBy({ top: Math.max(scroller.clientHeight - 48, 48), behavior: scrollBehavior() });
+  // A row that opens under the lower edge of the scroll box would open out of sight: bring it up above the faded
+  // edge, as far as its top allows.
+  const revealOpened = (event: Event) => {
+    const fold = event.currentTarget as HTMLDetailsElement;
+    if (!fold.open || !scroller) return;
+    const [row, box] = [fold.getBoundingClientRect(), scroller.getBoundingClientRect()];
+    // The heading pinned to the top of the box covers that much of it: the row stops under the heading, not behind it.
+    const head = scroller.querySelector('.account-head');
+    const pinned = head && getComputedStyle(head).position === 'sticky' ? head.getBoundingClientRect().height : 0;
+    if (row.bottom > box.bottom) scroller.scrollTop += Math.max(0, Math.min(row.bottom - box.bottom + 60, row.top - box.top - pinned - 8));
+  };
+  onMount(() => {
+    measure();
+    if (!scroller || !content || typeof ResizeObserver === 'undefined') return;
+    // The box changes with the window, its content with every row that opens and every passkey added or removed.
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    observer.observe(content);
+    onCleanup(() => observer.disconnect());
+  });
+
+  const passkeyName = (passkey: AccountPasskey) => passkey.name || t().unnamed_passkey;
+  const sessionName = (session: AccountSession) => [session.browser, session.os].filter(Boolean).join(' · ') || t().unknown_device;
+  const deletionSubject = (request: DeletionRequest) => {
+    if (request.kind === 'session') return sessionName(request.session);
+    const passkey = passkeys().find((candidate) => candidate.id === request.id);
+    return passkey ? passkeyName(passkey) : '';
+  };
+  const sessionCount = () => plural(t(), 'sessions_count', sessions().length, currentLocale());
+
   return (
-    <div class="container account-container">
-      <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
-      <h1>{t().page_title}</h1>
+    <>
+      <PageBrand logo={props.config.logo} />
+      <div class="container account-container">
+        <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
+        <div class="account-frame">
+        <div
+          class="account-scroll"
+          classList={{ 'account-scroll-more': moreBelow(), 'account-scroll-above': moreAbove() }}
+          ref={scroller}
+          onScroll={measure}
+          tabindex={scrolls() ? 0 : undefined}
+          role={scrolls() ? 'group' : undefined}
+          aria-labelledby={scrolls() ? 'account-title' : undefined}
+        >
+        <div class="account-scroll-content" ref={content}>
+        {/* Inside what scrolls, and pinned to its top edge while the card is tall enough to spare the room (auth-settings.css). */}
+        <div class="account-head">
+          <h1 id="account-title" tabindex="-1">{t().page_title}</h1>
+          <UserBadge user={step.user} />
+        </div>
 
-      <Show when={stepUpError()}>
-        {(error) => (
-          <div class="error-text account-notice" role="alert">
-            {error() === 'unmet_authentication_requirements' ? t().step_up_unavailable : t().step_up_failed}
-          </div>
-        )}
-      </Show>
-
-      <section class="account-section">
-        <h2>{t().sessions_title}</h2>
-        <Show when={sessions().length === 0}>
-          <p class="account-empty">{t().no_sessions}</p>
+        <Show when={stepUpError()}>
+          {(error) => (
+            <div class="error-text account-notice" role="alert">
+              {error() === 'unmet_authentication_requirements' ? t().step_up_unavailable : t().step_up_failed}
+            </div>
+          )}
         </Show>
-        <ul class="account-list">
-          <For each={sortedSessions()}>
-            {(session) => (
-              <li class="account-row">
-                <div class="account-row-info">
-                  <span class="account-row-title">
-                    {[session.browser, session.os].filter(Boolean).join(' · ') || t().unknown_device}
-                    <Show when={session.current}>
-                      <span class="account-badge">{t().current_session_badge}</span>
+
+        {/* A tenant without passkey settings cannot add one, so the page does not offer it; passkeys made earlier stay listed. */}
+        <Show when={passkeysEnabled || passkeys().length > 0}>
+        <section class="account-section" aria-labelledby="account-passkeys-title">
+          <h2 class="account-label" id="account-passkeys-title">{t().passkeys_title}</h2>
+          <Show when={passkeys().length === 0 && passkeysSupported()}>
+            <div class="account-promo">
+              <span class="account-icon" aria-hidden="true"><span class="passkey-icon" /></span>
+              <p class="account-promo-title">{t().passkey_promo_title}</p>
+              <p class="account-promo-text">{t().passkey_promo_text}</p>
+              <button type="button" class="btn btn-primary" disabled={enrolling()} onClick={() => enroll()}>
+                {t().add_passkey_button}
+              </button>
+            </div>
+          </Show>
+          <Show when={passkeys().length === 0 && !passkeysSupported()}>
+            <p class="account-empty">{t().no_passkeys}</p>
+          </Show>
+          <Show when={passkeys().length > 0}>
+            <ul class="account-list">
+              <For each={passkeys()}>
+                {(passkey) => (
+                  <li class="account-row">
+                    <Show
+                      when={renamingId() === passkey.id}
+                      fallback={
+                        <>
+                          <span class="account-icon account-icon-on" aria-hidden="true"><TickIcon /></span>
+                          <div class="account-row-info">
+                            <span class="account-row-title">{passkeyName(passkey)}</span>
+                            <span class="account-row-subtitle">
+                              {t().passkey_added.replace('{date}', formatDay(passkey.createdAt, currentLocale()))}
+                            </span>
+                          </div>
+                          <ActionMenu
+                            triggerClass="account-menu-trigger"
+                            label={t().passkey_actions.replace('{name}', passkeyName(passkey))}
+                            items={[
+                              { label: t().rename_button, onSelect: () => startRename(passkey) },
+                              { label: t().delete_button, onSelect: () => requestPasskeyDeletion(passkey.id), disabled: busyPasskeyId() === passkey.id },
+                            ]}
+                          >
+                            <DotsIcon />
+                          </ActionMenu>
+                        </>
+                      }
+                    >
+                      <form class="account-rename" onSubmit={(event) => { event.preventDefault(); void submitRename(passkey.id); }}>
+                        <input
+                          class="input-field"
+                          type="text"
+                          aria-label={t().rename_label}
+                          value={renameValue()}
+                          onInput={(e) => setRenameValue(e.currentTarget.value)}
+                          onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setRenamingId(null); } }}
+                          autocomplete="off"
+                          ref={(input) => queueMicrotask(() => { input.focus(); input.select(); })}
+                        />
+                        <div class="account-rename-actions">
+                          <button type="submit" class="btn btn-primary" disabled={busyPasskeyId() === passkey.id}>
+                            {t().save_button}
+                          </button>
+                          <button type="button" class="btn btn-secondary" onClick={() => setRenamingId(null)}>
+                            {t().cancel_button}
+                          </button>
+                        </div>
+                      </form>
                     </Show>
-                  </span>
-                  <span class="account-row-subtitle">
-                    {formatDate(session.createdAt, currentLocale())}
-                    {' ('}
-                    {(t().expires_label ?? 'Expires {date}').replace('{date}', formatDate(session.expiresAt, currentLocale()))}
-                    {')'}
-                  </span>
+                  </li>
+                )}
+              </For>
+            </ul>
+            <Show when={addedPasskeyId()}>
+              <p class="account-note" role="status">{t().passkey_added_note}</p>
+            </Show>
+            <Show when={passkeysEnabled}>
+              <Show
+                when={passkeysSupported()}
+                fallback={<p class="account-note">{t().passkeys_unsupported}</p>}
+              >
+                <button type="button" class="btn btn-secondary" disabled={enrolling()} onClick={() => enroll()}>
+                  {t().add_another_passkey_button}
+                </button>
+              </Show>
+            </Show>
+          </Show>
+          <Show when={enrollError()}>
+            <div class="error-text account-enroll-error" role="alert">{t().enroll_failed}</div>
+          </Show>
+        </section>
+        </Show>
+
+        <section class="account-section" aria-labelledby="account-other-title">
+          <h2 class="account-label" id="account-other-title">{t().other_title}</h2>
+          <div class="account-group">
+            <details class="account-fold" onToggle={revealOpened}>
+              <summary>
+                <span class="account-fold-title">{t().sessions_title}</span>
+                <span class="account-fold-value">{sessions().length === 0 ? t().no_sessions : sessionCount()}</span>
+                <ChevronIcon />
+              </summary>
+              <div class="account-fold-body">
+                <Show when={sessions().length === 0}>
+                  <p class="account-empty">{t().no_sessions}</p>
+                </Show>
+                <ul class="account-sessions">
+                  <For each={sortedSessions()}>
+                    {(session) => (
+                      <li class="account-session">
+                        <div class="account-row-info">
+                          <span class="account-row-title" id={`account-session-${session.id}`}>
+                            {sessionName(session)}
+                            <Show when={session.current}>
+                              <span class="account-badge">{t().current_session_badge}</span>
+                            </Show>
+                          </span>
+                          <span class="account-row-subtitle">
+                            {t().session_signed_in.replace('{date}', formatDay(session.createdAt, currentLocale(), true))}
+                          </span>
+                          <span class="account-row-subtitle">
+                            {t().expires_label.replace('{date}', formatDay(session.expiresAt, currentLocale()))}
+                          </span>
+                        </div>
+                        <Show when={!session.current}>
+                          <button
+                            type="button"
+                            class="btn btn-secondary account-row-action"
+                            // Every row's button reads "Sign out": the row's title says of which session.
+                            aria-describedby={`account-session-${session.id}`}
+                            disabled={busySessionId() === session.id}
+                            onClick={() => requestSessionDeletion(session)}
+                          >
+                            {t().revoke_button}
+                          </button>
+                        </Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            </details>
+
+            <Show when={step.hasPassword}>
+              <details class="account-fold" onToggle={revealOpened}>
+                <summary>
+                  <span class="account-fold-title">{t().password_title}</span>
+                  <span class="account-fold-value">{t().password_row_action}</span>
+                  <ChevronIcon />
+                </summary>
+                <div class="account-fold-body">
+                  <form class="account-password-form" onSubmit={submitPasswordChange}>
+                    <PasswordInput
+                      id="currentPassword"
+                      name="currentPassword"
+                      label={t().current_password_label}
+                      autocomplete="current-password"
+                      error={refusalText(passwordErrors().current)}
+                      showLabel={t().show_password}
+                      hideLabel={t().hide_password}
+                      onInput={() => setPasswordErrors({ ...passwordErrors(), current: undefined })}
+                    />
+                    <PasswordInput
+                      id="newPassword"
+                      name="newPassword"
+                      label={t().new_password_label}
+                      autocomplete="new-password"
+                      error={refusalText(passwordErrors().next)}
+                      showLabel={t().show_password}
+                      hideLabel={t().hide_password}
+                      onInput={() => setPasswordErrors({ ...passwordErrors(), next: undefined })}
+                    />
+                    <PasswordInput
+                      id="confirm"
+                      name="confirm"
+                      label={t().confirm_password_label}
+                      autocomplete="new-password"
+                      error={refusalText(passwordErrors().confirm)}
+                      showLabel={t().show_password}
+                      hideLabel={t().hide_password}
+                      onInput={() => setPasswordErrors({ ...passwordErrors(), confirm: undefined })}
+                    />
+                    <label class="account-checkbox">
+                      <input type="checkbox" id="revokeOtherSessions" name="revokeOtherSessions" />
+                      <span>{t().sign_out_other_sessions}</span>
+                    </label>
+                    <Show when={passwordErrors().general}>
+                      <div class="error-text error-text-block" role="alert">{refusalText(passwordErrors().general)}</div>
+                    </Show>
+                    <Show when={passwordChanged()}>
+                      <div class="account-password-done" role="status">{t().password_changed}</div>
+                    </Show>
+                    <button type="submit" class="btn btn-primary" disabled={changingPassword()}>
+                      {t().change_password_button}
+                    </button>
+                  </form>
                 </div>
-                <Show when={!session.current}>
+              </details>
+            </Show>
+          </div>
+        </section>
+
+        <button type="button" class="btn btn-secondary account-go-back" onClick={() => history.back()}>
+          {t().go_back_button}
+        </button>
+        </div>
+        </div>
+        <Show when={moreBelow()}>
+          <button type="button" class="account-more" onClick={showMore}>
+            {t().more_below}
+            <Icon class="account-more-arrow" stroke={2.4}><path d="M6 9l6 6 6-6" /></Icon>
+          </button>
+        </Show>
+        </div>
+
+        <Show when={deletionRequest()}>
+          {(request) => (
+            <div
+              class="confirmation-backdrop"
+              role="presentation"
+              onClick={(event) => { if (event.target === event.currentTarget) closeDialog(); }}
+            >
+              <div
+                class="confirmation-dialog"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="confirmation-title"
+                aria-describedby="confirmation-text"
+                onKeyDown={keepFocusInDialog}
+              >
+                {/* The heading asks the question and the line under it says about which row: the dialog covers the list,
+                    and "Confirm" over a button "Confirm" told a screen reader nothing. */}
+                <h2 id="confirmation-title">
+                  {request().kind === 'session' ? t().delete_session_confirm : t().delete_passkey_confirm}
+                </h2>
+                <p id="confirmation-text" class="confirmation-subject">{deletionSubject(request())}</p>
+                <div class="confirmation-actions">
                   <button
                     type="button"
-                    class="btn btn-secondary account-row-action"
-                    disabled={busySessionId() === session.id}
-                    onClick={() => requestSessionDeletion(session)}
+                    class="btn btn-secondary"
+                    ref={(button) => queueMicrotask(() => button.focus())}
+                    onClick={closeDialog}
                   >
-                    {t().revoke_button}
+                    {t().cancel_button}
                   </button>
-                </Show>
-              </li>
-            )}
-          </For>
-        </ul>
-      </section>
-
-      <section class="account-section">
-        <h2>{t().passkeys_title}</h2>
-        <Show when={passkeys().length === 0}>
-          <p class="account-empty">{t().no_passkeys}</p>
-        </Show>
-        <ul class="account-list">
-          <For each={passkeys()}>
-            {(passkey) => (
-              <li class="account-row">
-                <Show
-                  when={renamingId() === passkey.id}
-                  fallback={
-                    <>
-                      <div class="account-row-info">
-                        <span class="account-row-title">{passkey.name || t().unnamed_passkey}</span>
-                        <span class="account-row-subtitle">{formatDate(passkey.createdAt, currentLocale())}</span>
-                      </div>
-                      <div class="account-row-actions">
-                        <button type="button" class="btn btn-secondary account-row-action" onClick={() => startRename(passkey)}>
-                          {t().rename_button}
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-secondary account-row-action"
-                          disabled={busyPasskeyId() === passkey.id}
-                          onClick={() => requestPasskeyDeletion(passkey.id)}
-                        >
-                          {t().delete_button}
-                        </button>
-                      </div>
-                    </>
-                  }
-                >
-                  <div class="account-row-info account-rename">
-                    <input
-                      class="input-field"
-                      type="text"
-                      value={renameValue()}
-                      onInput={(e) => setRenameValue(e.currentTarget.value)}
-                      autofocus
-                    />
-                  </div>
-                  <div class="account-row-actions">
-                    <button
-                      type="button"
-                      class="btn btn-primary account-row-action"
-                      disabled={busyPasskeyId() === passkey.id}
-                      onClick={() => submitRename(passkey.id)}
-                    >
-                      {t().save_button}
-                    </button>
-                    <button type="button" class="btn btn-secondary account-row-action" onClick={() => setRenamingId(null)}>
-                      {t().cancel_button}
-                    </button>
-                  </div>
-                </Show>
-              </li>
-            )}
-          </For>
-        </ul>
-
-        <Show when={passkeysSupported()}>
-          <div class="account-enroll">
-            <input
-              class={`input-field${enrollNameError() ? ' input-error' : ''}`}
-              type="text"
-              placeholder={t().name_placeholder}
-              value={enrollName()}
-              onInput={(e) => { setEnrollName(e.currentTarget.value); setEnrollNameError(false); }}
-              disabled={enrolling()}
-              autocomplete="off"
-              required
-            />
-            <Show when={enrollNameError()}>
-              <div class="error-text account-enroll-error">{t().name_required}</div>
-            </Show>
-            <Show when={enrollError()}>
-              <div class="error-text account-enroll-error">{t().enroll_failed}</div>
-            </Show>
-            <button type="button" class="btn btn-primary" disabled={enrolling()} onClick={enroll}>
-              {t().add_passkey_button}
-            </button>
-          </div>
-        </Show>
-      </section>
-
-      <Show when={step.hasPassword}>
-        <section class="account-section">
-          <h2>{t().password_title}</h2>
-          <form class="account-password-form" onSubmit={submitPasswordChange}>
-            <PasswordInput
-              id="currentPassword"
-              name="currentPassword"
-              label={t().current_password_label}
-              autocomplete="current-password"
-              error={refusalText(passwordErrors().current)}
-              showLabel={t().show_password}
-              hideLabel={t().hide_password}
-              onInput={() => setPasswordErrors({ ...passwordErrors(), current: undefined })}
-            />
-            <PasswordInput
-              id="newPassword"
-              name="newPassword"
-              label={t().new_password_label}
-              autocomplete="new-password"
-              error={refusalText(passwordErrors().next)}
-              showLabel={t().show_password}
-              hideLabel={t().hide_password}
-              onInput={() => setPasswordErrors({ ...passwordErrors(), next: undefined })}
-            />
-            <PasswordInput
-              id="confirm"
-              name="confirm"
-              label={t().confirm_password_label}
-              autocomplete="new-password"
-              error={refusalText(passwordErrors().confirm)}
-              showLabel={t().show_password}
-              hideLabel={t().hide_password}
-              onInput={() => setPasswordErrors({ ...passwordErrors(), confirm: undefined })}
-            />
-            <label class="account-checkbox">
-              <input type="checkbox" id="revokeOtherSessions" name="revokeOtherSessions" />
-              <span>{t().sign_out_other_sessions}</span>
-            </label>
-            <Show when={passwordErrors().general}>
-              <div class="error-text error-text-block" role="alert">{refusalText(passwordErrors().general)}</div>
-            </Show>
-            <Show when={passwordChanged()}>
-              <div class="account-password-done" role="status">{t().password_changed}</div>
-            </Show>
-            <button type="submit" class="btn btn-primary" disabled={changingPassword()}>
-              {t().change_password_button}
-            </button>
-          </form>
-        </section>
-      </Show>
-
-      <button type="button" class="btn btn-secondary account-go-back" onClick={() => history.back()}>
-        {t().go_back_button}
-      </button>
-
-      <Show when={deletionRequest()}>
-        {(request) => (
-          <div
-            class="confirmation-backdrop"
-            role="presentation"
-            onClick={(event) => { if (event.target === event.currentTarget) setDeletionRequest(null); }}
-          >
-            <div class="confirmation-dialog" role="dialog" aria-modal="true" aria-labelledby="confirmation-title">
-              <h2 id="confirmation-title">{t().confirm_button}</h2>
-              <p>{request().kind === 'session' ? t().delete_session_confirm : t().delete_passkey_confirm}</p>
-              <div class="confirmation-actions">
-                <button type="button" class="btn btn-secondary" onClick={() => setDeletionRequest(null)}>
-                  {t().cancel_button}
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  disabled={request().kind === 'session'
-                    ? busySessionId() === request().session.id
-                    : busyPasskeyId() === request().id}
-                  onClick={confirmDeletion}
-                >
-                  {t().confirm_button}
-                </button>
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={request().kind === 'session'
+                      ? busySessionId() === request().session.id
+                      : busyPasskeyId() === request().id}
+                    onClick={confirmDeletion}
+                  >
+                    {request().kind === 'session' ? t().revoke_button : t().delete_button}
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-        )}
-      </Show>
-    </div>
+          )}
+        </Show>
+      </div>
+    </>
   );
 }
 

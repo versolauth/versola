@@ -1,52 +1,103 @@
-/* The base .container is sized for a single login card; the account page lists an
- * unbounded number of sessions and passkeys, so it needs to be wider and left-aligned
- * instead of centered. */
+/* The account page is a card like the sign-in forms, but its content has no fixed height: a list of passkeys,
+ * sections that open. On a wide window the card grows with it and the page scrolls, so nothing is inside a second
+ * scroll box. A phone is the exception (the block at the end of this file): the card keeps the height of every other
+ * form's card, so the tenant's logo has the same place above it, and what is under the heading scrolls inside. */
 .account-container {
-  width: min(560px, calc(100vw - 40px));
-  max-height: min(720px, calc(100dvh - 40px));
-  text-align: left;
-  overflow-y: auto;
-  /* The card is a centred column; content taller than the card would overflow its top as well, where
-   * nothing can scroll to it, and the heading would be lost. Centre only while it fits. */
   justify-content: flex-start;
-  justify-content: safe center;
 }
 .account-container h1 {
-  text-align: center;
+  margin-bottom: 20px;
 }
-.account-section + .account-section {
-  margin-top: 32px;
+.account-section {
+  margin: 0 0 24px;
 }
-.account-section h2 {
-  font-size: 1rem;
-  font-weight: 600;
-  margin: 0 0 12px;
-  color: var(--ink);
+/* A section's name: a small label over its card, not a heading that competes with the page title. */
+.account-label {
+  margin: 0 0 10px;
+  font-size: 0.78rem;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
 }
 .account-empty {
   color: var(--text-muted);
   font-size: 0.9rem;
   margin: 0 0 12px;
 }
+.account-note {
+  margin: 12px 4px 16px;
+  font-size: 0.92rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* The round mark of a passkey: tinted with the fingerprint while there is none, filled with a tick once there is. */
+.account-icon {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--focus) 16%, transparent);
+  color: var(--focus);
+}
+.account-icon .passkey-icon {
+  width: 26px;
+  height: 26px;
+}
+.account-icon-on {
+  width: 40px;
+  height: 40px;
+  background: var(--focus);
+  color: var(--on-focus);
+}
+.account-icon-glyph {
+  width: 20px;
+  height: 20px;
+}
+
+/* No passkey yet: what it is for and the one button that adds it. */
+.account-promo {
+  padding: 20px;
+  background: var(--field);
+  border-radius: calc(var(--rf) + 6px);
+}
+.account-promo-title {
+  margin: 14px 0 0;
+  font-size: 1.2rem;
+  font-weight: var(--heading-weight);
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--ink);
+}
+.account-promo-text {
+  margin: 6px 0 18px;
+  font-size: 0.95rem;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
 .account-list {
   list-style: none;
-  margin: 0 0 16px;
+  margin: 0 0 12px;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .account-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 14px;
+  gap: 14px;
+  padding: 14px 10px 14px 16px;
   background: var(--field);
-  border: 1px solid var(--line);
-  border-radius: var(--rf);
+  border-radius: calc(var(--rf) + 6px);
 }
 .account-row-info {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -55,29 +106,69 @@
 .account-row-title {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 0.92rem;
-  font-weight: 500;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-weight: 700;
   color: var(--ink);
+  overflow-wrap: anywhere;
 }
 .account-row-subtitle {
-  font-size: 0.8rem;
+  font-size: 0.86rem;
   color: var(--text-muted);
 }
 .account-badge {
   font-size: 0.72rem;
-  font-weight: 600;
-  color: var(--focus);
-  background: color-mix(in oklab, var(--brand) 10%, transparent);
+  font-weight: 650;
+  /* The brand's hue, pulled toward the text colour: small text on a tint needs more contrast than --focus alone gives. */
+  color: color-mix(in oklab, var(--focus) 60%, var(--ink));
+  background: color-mix(in oklab, var(--focus) 14%, transparent);
   border-radius: 999px;
-  padding: 2px 8px;
+  padding: 3px 9px;
+  white-space: nowrap;
 }
-.account-row-actions {
+/* The actions of a row behind one button: two labelled buttons beside a name and a date do not fit a phone
+ * in every language. */
+.account-menu-trigger {
   display: flex;
-  gap: 8px;
-  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+.account-menu-trigger:hover,
+.account-menu-trigger[aria-expanded='true'] {
+  color: var(--ink);
+  background: var(--field-hover);
+}
+.account-menu-trigger:focus-visible,
+.account-fold > summary:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 3px;
+}
+.account-dots {
+  width: 20px;
+  height: 20px;
+}
+.account-row .locale-options {
+  min-width: 10rem;
+}
+.account-row .locale-option {
+  padding: 12px 16px;
+  font-size: 0.95rem;
+}
+.account-row .locale-option[aria-disabled='true'] {
+  color: var(--text-muted);
+  cursor: default;
 }
 .account-row-action {
+  flex: none;
   width: auto;
   height: 40px;
   padding: 0 14px;
@@ -85,51 +176,118 @@
   /* A button is one line: when the row is short the details beside it give way (they may wrap), not the label. */
   white-space: nowrap;
 }
+/* Renaming takes the whole row: the field, then its two buttons side by side under it. */
 .account-rename {
   flex: 1;
+  gap: 10px;
+  margin: 0;
+  padding-right: 6px;
+  min-width: 0;
 }
 .account-rename .input-field {
-  padding: 8px 12px;
-  font-size: 0.9rem;
+  background: var(--sheet);
 }
-.account-enroll {
+.account-rename-actions {
   display: flex;
-  flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 .account-enroll-error {
-  font-size: 0.85rem;
+  margin-top: 10px;
+}
+
+/* Sessions and password: one card of rows, each opening in place. */
+.account-group {
+  background: var(--field);
+  border-radius: calc(var(--rf) + 6px);
+}
+.account-fold + .account-fold {
+  border-top: 1px solid var(--line);
+}
+.account-fold > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 56px;
+  padding: 10px 16px 10px 18px;
+  border-radius: calc(var(--rf) + 6px);
+  list-style: none;
+  cursor: pointer;
+}
+.account-fold > summary::-webkit-details-marker {
+  display: none;
+}
+.account-fold-title {
+  flex: 1;
+  font-weight: 600;
+  color: var(--ink);
+}
+.account-fold-value {
+  font-size: 0.95rem;
+  color: var(--text-muted);
+  text-align: right;
+}
+.account-chevron {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--text-muted);
+  transition: transform 0.15s;
+}
+.account-fold[open] > summary .account-chevron {
+  transform: rotate(90deg);
+}
+.account-fold-body {
+  padding: 4px 18px 18px;
+}
+.account-sessions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.account-session {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+}
+.account-session + .account-session {
+  border-top: 1px solid var(--line);
+}
+.account-session:last-child {
+  padding-bottom: 0;
+}
+.account-session .account-row-title {
+  font-weight: 600;
 }
 .account-password-form {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
+  gap: 14px;
+  margin: 0;
 }
-.account-password-form .btn {
-  align-self: flex-start;
-  width: auto;
-  margin-top: 8px;
+.account-password-form .input-field {
+  background: var(--sheet);
 }
 .account-checkbox {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 8px 0 0;
   padding: 4px 0;
   font-size: 0.9rem;
   cursor: pointer;
 }
 .account-checkbox input {
   flex: none;
-  accent-color: var(--brand);
+  accent-color: var(--focus);
 }
 .account-password-done {
-  margin: 8px 0 0;
-  font-size: 0.85rem;
+  font-size: 0.9rem;
   color: var(--text-muted);
 }
 .account-go-back {
-  margin-top: 28px;
+  margin-top: 4px;
+}
+.account-notice {
+  margin-bottom: 16px;
 }
 
 .confirmation-backdrop {
@@ -161,6 +319,9 @@
   color: var(--text-muted);
   line-height: 1.5;
 }
+.confirmation-dialog .confirmation-subject {
+  overflow-wrap: anywhere;
+}
 .confirmation-actions {
   display: flex;
   justify-content: flex-end;
@@ -171,6 +332,168 @@
   padding: 10px 16px;
   font-size: 0.9rem;
 }
-.account-notice {
-  margin-bottom: 16px;
+/* What scrolls inside the card on a phone, and the button that says there is more below. On a wide window these
+ * wrappers make no box: the sections are laid out by the card itself, as they were before the wrappers. */
+.account-frame,
+.account-scroll,
+.account-scroll-content,
+.account-head {
+  display: contents;
+}
+.account-scroll:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+  border-radius: var(--rf);
+}
+.account-more {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  transform: translateX(-50%);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--invert);
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 6px 16px -6px rgba(0, 0, 0, 0.5);
+}
+.account-more:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.account-more-arrow {
+  width: 14px;
+  height: 14px;
+}
+/* Phones: the card is as tall as the other forms' cards (common.css gives it that min-height) and the tenant's logo
+ * keeps its place above it. Everything under the language button scrolls inside the card, down to its lower edge.
+ * While the card is tall enough the heading and the user stay pinned at the top and the sections move under them; on
+ * a short card (a small phone, large text) they would leave no room for the first section's button, so there they
+ * scroll away with the rest. The scroll box never gets less than 14rem: where the window leaves less, the card grows
+ * by the difference and the page scrolls to it. A scroll box hides rows where scrollbars are invisible, so the hidden
+ * part is said twice: the box fades at the edge that hides something and a button scrolls on. Both go away at the end. */
+@media (max-width: 520px) {
+  .account-container {
+    padding-bottom: 0;
+  }
+  /* A size container, so the rules below can ask how tall the room for the sections is, in the text's own units. */
+  .account-frame {
+    position: relative;
+    flex: 1 1 0;
+    min-height: 14rem;
+    display: flex;
+    flex-direction: column;
+    container-type: size;
+  }
+  .account-scroll-content {
+    display: flex;
+    flex-direction: column;
+  }
+  /* Wider than the card's column by the room a focus ring needs: a scroll box clips what is drawn outside it. */
+  .account-scroll {
+    --fade-above: 0px;
+    --fade-below: 0px;
+    display: block;
+    flex: 1 1 0;
+    min-height: 0;
+    margin: 0 -8px;
+    padding: 0 8px 24px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+    /* What the keyboard brings into view stops under the pinned heading, not behind it. */
+    scroll-padding-top: 8rem;
+    -webkit-mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
+    mask-image: linear-gradient(transparent, #000 var(--fade-above), #000 calc(100% - var(--fade-below)), transparent);
+  }
+  .account-scroll::-webkit-scrollbar {
+    display: none;
+  }
+  .account-scroll-more {
+    --fade-below: 56px;
+  }
+  .account-head {
+    display: flow-root;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 0 -8px;
+    padding: 0 8px;
+    background: var(--sheet);
+  }
+  /* The pinned heading must not grow over the sections with a very long name: two lines of each, the rest is cut. */
+  .account-head .user-badge-name,
+  .account-head .user-badge-identifier {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+  }
+  /* What has scrolled under the pinned heading fades into it instead of being cut by its edge. */
+  .account-scroll-above .account-head::after {
+    content: '';
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    height: 16px;
+    background: linear-gradient(var(--sheet), transparent);
+    pointer-events: none;
+  }
+  /* 27rem: the heading and the user (about 7.5rem) and under them the tallest first section, the card that offers a
+   * passkey with its button (about 19.5rem at 320 px). */
+  @container (max-height: 27rem) {
+    .account-head {
+      position: static;
+    }
+    .account-scroll {
+      scroll-padding-top: 0;
+    }
+    .account-scroll-above {
+      --fade-above: 20px;
+    }
+    .account-scroll-above .account-head::after {
+      content: none;
+    }
+    /* The first screen of a short card has to hold the button that adds a passkey: the card that offers it gives up
+     * its picture, which says nothing the heading does not, and some of its padding. */
+    .account-head h1 {
+      margin-bottom: 12px;
+    }
+    .account-promo {
+      padding: 16px;
+    }
+    .account-promo .account-icon {
+      display: none;
+    }
+    .account-promo-title {
+      margin-top: 0;
+    }
+    .account-promo-text {
+      margin-bottom: 14px;
+    }
+  }
+  /* A menu brought into view stops above the faded edge and its button, not under them. */
+  .account-scroll .locale-options {
+    scroll-margin-bottom: 60px;
+  }
+  .account-scroll .account-section:last-of-type {
+    margin-bottom: 20px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .account-chevron,
+  .account-menu-trigger {
+    transition: none;
+  }
 }
