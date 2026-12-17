@@ -47,4 +47,30 @@ object FailureLogSpec extends ZIOSpecDefault:
         afterRollover.exists(_.contains("suppressed")) && afterRollover.exists(_.contains("count=3")),
       )
     },
+    test("a burst followed by silence reports the suppressed count when the interval ends") {
+      for
+        log <- FailureLog.scoped(limitPerInterval = 2, interval = 10.seconds)
+        _ <- ZIO.yieldNow
+        _ <- ZIO.foreachDiscard(1 to 5)(_ => log.record(flow, step, failed, malformed))
+        duringInterval <- warnings
+        _ <- TestClock.adjust(11.seconds)
+        afterInterval <- warnings
+      yield assertTrue(
+        !duringInterval.exists(_.contains("suppressed")),
+        afterInterval.count(_.contains("suppressed")) == 1 && afterInterval.exists(_.contains("count=3")),
+      )
+    },
+    test("shutdown reports what the open interval suppressed, once") {
+      for
+        scope <- Scope.make
+        log <- scope.extend[Any](FailureLog.scoped(limitPerInterval = 2, interval = 10.seconds))
+        _ <- ZIO.foreachDiscard(1 to 5)(_ => log.record(flow, step, failed, malformed))
+        beforeClose <- warnings
+        _ <- scope.close(Exit.unit)
+        afterClose <- warnings
+      yield assertTrue(
+        !beforeClose.exists(_.contains("suppressed")),
+        afterClose.count(_.contains("suppressed")) == 1 && afterClose.exists(_.contains("count=3")),
+      )
+    },
   )

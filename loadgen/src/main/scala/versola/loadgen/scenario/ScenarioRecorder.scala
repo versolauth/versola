@@ -173,5 +173,5 @@ object ScenarioRecorder:
       arrival <- FiberRef.make(Option.empty[ArrivalContext])
       taxonomy <- Ref.make(ErrorTaxonomy.empty)
       abort <- Ref.make(Option.empty[CampaignAbort])
-      failureLog <- FailureLog.make()
+      failureLog <- FailureLog.scoped()
     yield ScenarioRecorder(arrival, latencies, buffer, taxonomy, abort, sampleRate, failureLog)
