@@ -324,7 +324,7 @@ object AntifraudFixture:
 
   private def database[A](use: Connection => A): Task[A] =
     for
-      url <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_URL"))).map(_.getOrElse("jdbc:postgresql://localhost:5432/auth"))
+      url <- CentralDatabase.requiredEnv("E2E_DB_URL")
       user <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_USER"))).map(_.getOrElse("dev"))
       password <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_PASSWORD"))).map(_.getOrElse("1234"))
       result <- ZIO.attemptBlocking:
@@ -407,7 +407,7 @@ object AntifraudFixture:
   /** How many steps of the limit on codes asked for `credential` have been taken, as the throttle table has them. */
   def otpRequestSteps(credential: String): Task[Int] =
     for
-      url <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_URL"))).map(_.getOrElse("jdbc:postgresql://localhost:5432/auth"))
+      url <- CentralDatabase.requiredEnv("E2E_DB_URL")
       user <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_USER"))).map(_.getOrElse("dev"))
       password <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_PASSWORD"))).map(_.getOrElse("1234"))
       steps <- ZIO.attemptBlocking:
@@ -473,7 +473,7 @@ object AntifraudFixture:
 
   def seed(entries: List[ListEntry]): Task[Unit] =
     for
-      url <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_URL"))).map(_.getOrElse("jdbc:postgresql://localhost:5432/auth"))
+      url <- CentralDatabase.requiredEnv("E2E_DB_URL")
       user <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_USER"))).map(_.getOrElse("dev"))
       password <- ZIO.attempt(Option(JavaSystem.getenv("E2E_DB_PASSWORD"))).map(_.getOrElse("1234"))
       now <- Clock.instant

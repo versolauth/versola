@@ -6,172 +6,171 @@ import zio.http.Status
 import zio.json.ast.Json
 import zio.test.*
 
-/** #353: the FAPI 2.0 tenant profile as central's admin API enforces it -- the default for a new
-  * tenant, the registrations and patches it refuses, and a profile that is fixed once the tenant
-  * is created.
+/** Tenant security profile (#353) as central's API enforces it: what a tenant is created on, the registrations and
+  * patches a FAPI 2.0 tenant refuses, and a profile that is fixed once the tenant exists.
   *
-  * Each test creates its own tenant, so none depends on the suite's own (`standard`, see
-  * [[SecurityProfiles]]); one created without naming a profile is on FAPI 2.0.
+  * Each test creates a tenant of its own, so none depends on the suite's own (`standard`, see [[SecurityProfiles]]);
+  * one created without naming a profile is on FAPI 2.0. A tenant is deleted whatever the test did.
   */
 object SecurityProfileApiSpec extends CentralApiSpec:
 
   private val clients = "/configuration/clients"
   private val tenants = "/configuration/tenants"
+  private val challengeSettings = "/configuration/challenges/challenge-settings"
+  private val HttpsRedirect = "https://app.example.test/callback"
+  private val PrivateUseRedirect = "com.example.app://callback"
+  /** The access token lifetime floor of FAPI 2.0, and a longer one the profile also admits. */
+  private val ConformantAccessTokenTtl = 3600
+  private val LongerAccessTokenTtl = 7200
 
+  /** The profile central reports for the tenant, once its settings are readable. */
   private def profileOf(central: CentralApi, tenantId: String): Task[Option[String]] =
-    eventually(
-      central.get("/configuration/challenges/challenge-settings", "tenantId" -> tenantId)
-        .flatMap(_.obj)
-        .map(_.obj("settings").flatMap(_.str("securityProfile"))),
-    )(_.isDefined)
+    eventually(SecurityProfiles.profileOf(central, tenantId))(_.isDefined)
 
-  /** Sets the tenant's mTLS termination without touching anything else it stores --
-    * `withTenant` already waited for the settings row to exist, so a single read is enough. */
-  private def setMtlsHeader(central: CentralApi, tenantId: String, header: String, encoding: String): Task[Unit] =
+  /** Runs `use` against a tenant created without naming a profile (so FAPI 2.0), once its settings are readable. */
+  private def withNewTenant[A](central: CentralApi)(use: String => Task[A]): Task[A] =
     for
-      current <- central.get("/configuration/challenges/challenge-settings", "tenantId" -> tenantId).flatMap(_.obj)
-      settings <- ZIO.fromOption(current.obj("settings"))
-        .orElseFail(RuntimeException(s"Tenant '$tenantId' has no challenge settings: $current"))
-      fields = settings.fields.filterNot(f => f._1 == "mtlsCertificateHeader" || f._1 == "mtlsCertificateEncoding")
-      result <- central.put(
-        "/configuration/challenges/challenge-settings",
-        Json.Obj(fields :+ ("mtlsCertificateHeader" -> Json.Str(header)) :+ ("mtlsCertificateEncoding" -> Json.Str(encoding))),
-      )
-      _ <- ZIO.fail(RuntimeException(s"Could not set mtlsCertificateHeader for '$tenantId': ${result.status} ${result.body}"))
-        .unless(result.status == Status.NoContent)
-    yield ()
-
-  private def withTenant[A](test: (CentralApi, String) => Task[A]): RIO[CentralApi, A] =
-    for
-      central <- api
       tenantId <- CentralApi.id("e2e-fapi")
-      _ <- central.post(tenants, Fixtures.tenant(tenantId))
+      created <- central.post(tenants, Fixtures.tenant(tenantId))
+      _ <- ZIO.fail(RuntimeException(s"Could not create tenant '$tenantId': ${created.status} ${created.body}"))
+        .unless(created.status.isSuccess)
       _ <- profileOf(central, tenantId)
-      result <- test(central, tenantId).ensuring(central.delete(tenants, "tenantId" -> tenantId).ignore)
+      result <- use(tenantId).ensuring(central.delete(tenants, "tenantId" -> tenantId).ignore)
     yield result
 
-  /** What FAPI 2.0 admits for a client an edge does not front: `private_key_jwt`, DPoP-bound
-    * tokens (whose TTL floor is an hour), PAR, https redirects. */
-  private def conformantClient(id: String, tenantId: String, signer: AssertionSigner): Json.Obj =
+  /** Registers `client`, hands the answer to `use`, and deletes the client again whether or not it was created. */
+  private def registering[A](central: CentralApi, client: Json.Obj)(use: ApiResult => Task[A]): Task[A] =
+    for
+      id <- ZIO.fromOption(client.str("id")).orElseFail(RuntimeException("The client fixture has no id"))
+      result <- central.post(clients, client).flatMap(use).ensuring(central.delete(clients, "clientId" -> id).ignore)
+    yield result
+
+  /** Points the tenant at the header its proxy forwards a client certificate in, changing nothing else of its settings. */
+  private def setMtlsHeader(central: CentralApi, tenantId: String): Task[Unit] =
+    for
+      current <- central.get(challengeSettings, "tenantId" -> tenantId).flatMap(_.obj)
+      settings <- ZIO.fromOption(current.obj("settings")).orElseFail(RuntimeException(s"No settings: $current"))
+      replaced = Set("mtlsCertificateHeader", "mtlsCertificateEncoding")
+      written <- central.put(
+        challengeSettings,
+        Json.Obj(
+          settings.fields.filterNot((name, _) => replaced.contains(name)) :+
+            ("mtlsCertificateHeader" -> Json.Str(OAuthClient.mtlsCertificateHeader)) :+
+            ("mtlsCertificateEncoding" -> Json.Str("urlEncodedPem")),
+        ),
+      )
+      _ <- ZIO.fail(RuntimeException(s"Could not set the certificate header: ${written.status} ${written.body}"))
+        .unless(written.status == Status.NoContent)
+    yield ()
+
+  /** What FAPI 2.0 admits: a key, DPoP-bound tokens of at least the profile's lifetime, PAR, an `https` redirect. */
+  private def conformantClient(id: String, tenantId: String, signer: AssertionSigner, redirectUri: String = HttpsRedirect): Json.Obj =
     Fixtures.client(
-      id,
+      id = id,
       tenantId = tenantId,
-      redirectUris = Set("https://app.example.test/callback"),
+      redirectUris = Set(redirectUri),
+      accessTokenTtl = ConformantAccessTokenTtl,
       authMethod = "private_key_jwt",
       jwks = Some(signer.jwks),
       dpopBoundAccessTokens = true,
-      accessTokenTtl = 3600,
       requirePushedAuthorizationRequests = true,
     )
 
   def spec = suite("Tenant security profile")(
-    test("a new tenant starts on FAPI 2.0") {
-      withTenant: (central, tenantId) =>
-        profileOf(central, tenantId).map(profile => assertTrue(profile.contains("fapi2")))
+    test("a new tenant is on FAPI 2.0") {
+      for
+        central <- api
+        profile <- withNewTenant(central)(profileOf(central, _))
+      yield assertTrue(profile.contains("fapi2"))
     },
-    test("a FAPI 2.0 tenant refuses a client_secret client with a bearer token and no PAR, naming each") {
-      withTenant: (central, tenantId) =>
-        for
-          id <- CentralApi.id("e2e-client")
-          refused <- central.post(clients, Fixtures.client(id, tenantId = tenantId, redirectUris = Set("https://app.example.test/cb")))
-        yield assertTrue(
-          refused.status == Status.BadRequest,
-          refused.body.contains("not client_secret"),
-          refused.body.contains("sender-constrained"),
-          refused.body.contains("pushed authorization"),
-        )
+    test("a FAPI 2.0 tenant names every violation of a client_secret client with bearer tokens and no PAR") {
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-secret")
+        refused <- withNewTenant(central): tenantId =>
+          registering(central, Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect)))(ZIO.succeed(_))
+      yield assertTrue(
+        refused.status == Status.BadRequest,
+        refused.body.contains("not client_secret"),
+        refused.body.contains("sender-constrained"),
+        refused.body.contains("pushed authorization"),
+      )
     },
     test("a FAPI 2.0 tenant refuses a public client") {
-      withTenant: (central, tenantId) =>
-        for
-          id <- CentralApi.id("e2e-client")
-          refused <- central.post(
-            clients,
-            Fixtures.client(id, tenantId = tenantId, authMethod = "none", redirectUris = Set("https://app.example.test/cb")),
-          )
-        yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("not none"))
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-public")
+        refused <- withNewTenant(central): tenantId =>
+          registering(central, Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect), authMethod = "none"))(ZIO.succeed(_))
+      yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("not none"))
     },
-    test("a FAPI 2.0 tenant refuses a web client's private-use scheme redirect URI") {
-      withTenant: (central, tenantId) =>
-        for
-          signer <- AssertionSigner.make
-          id <- CentralApi.id("e2e-client")
-          refused <- central.post(
-            clients,
-            Json.Obj(
-              conformantClient(id, tenantId, signer).fields.filterNot(_._1 == "redirectUris") :+
-                ("redirectUris" -> Json.Arr(Json.Str("com.example.app://callback"))),
-            ),
-          )
-        // Refused by RedirectUri.validateForRegistration (the single check on a redirect
-        // URI's shape/scheme, see OAuthClientService.validateRedirectUris) before
-        // profileViolations is ever reached for this client -- same refusal, a more specific
-        // message than "https redirect URIs" naming the private-use-scheme rule directly.
-        yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("private-use schemes are not accepted"))
+    test("a FAPI 2.0 tenant refuses a private-use redirect scheme before it looks at anything else of the client") {
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-scheme")
+        signer <- AssertionSigner.make
+        refused <- withNewTenant(central): tenantId =>
+          registering(central, conformantClient(clientId, tenantId, signer, redirectUri = PrivateUseRedirect))(ZIO.succeed(_))
+      yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("private-use schemes are not accepted"))
     },
-    test("a FAPI 2.0 tenant registers a private_key_jwt client with DPoP-bound tokens behind PAR") {
-      withTenant: (central, tenantId) =>
-        for
-          signer <- AssertionSigner.make
-          id <- CentralApi.id("e2e-client")
-          accepted <- central.post(clients, conformantClient(id, tenantId, signer))
-          _ <- central.delete(clients, "clientId" -> id).ignore
-        yield assertTrue(accepted.status == Status.Created)
+    test("a FAPI 2.0 tenant accepts a conformant client") {
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-conformant")
+        signer <- AssertionSigner.make
+        created <- withNewTenant(central): tenantId =>
+          registering(central, conformantClient(clientId, tenantId, signer))(ZIO.succeed(_))
+      yield assertTrue(created.status == Status.Created)
     },
-    // Reproduces bootstrap's own sequence: PUT the tenant's mTLS termination, then register
-    // an mtlsAuth client against it in the very next request. Central's own registration
-    // path reads that header through ChallengeSettingsService.getMtlsCertificateHeader,
-    // straight off the repository -- not off the settings cache a background refresh
-    // populates on its own schedule, which would still see no header this soon after the
-    // write and refuse the registration bootstrap needs to succeed on every boot.
-    test("registers an mtlsAuth client right after the tenant's mTLS header is set, with no wait") {
-      withTenant: (central, tenantId) =>
-        for
-          _ <- setMtlsHeader(central, tenantId, "ssl-client-cert", "urlEncodedPem")
-          id <- CentralApi.id("e2e-mtls-client")
-          accepted <- central.post(
-            clients,
+    // Bootstrap does exactly this: names the header and registers a certificate client straight after. Registration
+    // has to read the header off the repository, not off the cache a notification has not refreshed yet.
+    test("a tls_client_auth client registers right after the tenant is told where to read the certificate from") {
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-mtls")
+        created <- withNewTenant(central): tenantId =>
+          setMtlsHeader(central, tenantId) *> registering(
+            central,
             Fixtures.client(
-              id,
+              id = clientId,
               tenantId = tenantId,
-              redirectUris = Set("https://app.example.test/callback"),
+              redirectUris = Set(HttpsRedirect),
+              accessTokenTtl = ConformantAccessTokenTtl,
               authMethod = "tls_client_auth",
               mtlsAuth = Some(Fixtures.mutualTlsAuth("subject_dn", "CN=e2e-mtls-client")),
               certificateBoundAccessTokens = true,
               requirePushedAuthorizationRequests = true,
             ),
-          )
-          _ <- central.delete(clients, "clientId" -> id).ignore
-        yield assertTrue(accepted.status == Status.Created)
+          )(ZIO.succeed(_))
+      yield assertTrue(created.status == Status.Created)
     },
-    test("a FAPI 2.0 tenant refuses a patch that would take a client out of the profile") {
-      withTenant: (central, tenantId) =>
-        for
-          signer <- AssertionSigner.make
-          id <- CentralApi.id("e2e-client")
-          _ <- central.post(clients, conformantClient(id, tenantId, signer))
-          _ <- eventually(central.get(clients, "tenantId" -> tenantId).flatMap(_.items("clients")))(_.exists(_.str("id").contains(id)))
-          refused <- central.put(clients, Fixtures.clientUpdate(id, "requirePushedAuthorizationRequests" -> Json.Bool(false)))
-          accepted <- central.put(clients, Fixtures.clientUpdate(id, "accessTokenTtl" -> Json.Num(7200)))
-          _ <- central.delete(clients, "clientId" -> id).ignore
-        yield assertTrue(
-          refused.status == Status.BadRequest,
-          refused.body.contains("pushed authorization"),
-          accepted.status == Status.NoContent,
-        )
+    test("a FAPI 2.0 tenant refuses a patch that takes a client out of the profile, and accepts one that does not") {
+      for
+        central <- api
+        clientId <- CentralApi.id("e2e-patch")
+        signer <- AssertionSigner.make
+        (withoutPar, longerTtl) <- withNewTenant(central): tenantId =>
+          registering(central, conformantClient(clientId, tenantId, signer)): _ =>
+            for
+              _ <- eventually(central.get(clients, "tenantId" -> tenantId).flatMap(_.items("clients")))(_.exists(_.str("id").contains(clientId)))
+              withoutPar <- central.put(clients, Fixtures.clientUpdate(clientId, "requirePushedAuthorizationRequests" -> Json.Bool(false)))
+              longerTtl <- central.put(clients, Fixtures.clientUpdate(clientId, "accessTokenTtl" -> Json.Num(LongerAccessTokenTtl)))
+            yield (withoutPar, longerTtl)
+      yield assertTrue(
+        withoutPar.status == Status.BadRequest,
+        withoutPar.body.contains("pushed authorization"),
+        longerTtl.status == Status.NoContent,
+      )
     },
     test("a tenant created on standard admits client_secret and public clients") {
       for
         central <- api
+        secretClient <- CentralApi.id("e2e-secret")
+        publicClient <- CentralApi.id("e2e-public")
         result <- SecurityProfiles.withTenant(central, "standard"): tenantId =>
-          for
-            secretClient <- CentralApi.id("e2e-secret")
-            publicClient <- CentralApi.id("e2e-public")
-            secret <- central.post(clients, Fixtures.client(secretClient, tenantId = tenantId))
-            public <- central.post(clients, Fixtures.client(publicClient, tenantId = tenantId, authMethod = "none"))
-            _ <- central.delete(clients, "clientId" -> secretClient).ignore
-            _ <- central.delete(clients, "clientId" -> publicClient).ignore
-          yield (secret.status, public.status)
+          registering(central, Fixtures.client(secretClient, tenantId = tenantId)): secret =>
+            registering(central, Fixtures.client(publicClient, tenantId = tenantId, authMethod = "none")): public =>
+              ZIO.succeed((secret.status, public.status))
       yield assertTrue(result == (Status.Created, Status.Created))
     },
     test("a tenant's profile cannot be changed through its challenge settings, in either direction") {
@@ -181,35 +180,51 @@ object SecurityProfileApiSpec extends CentralApiSpec:
           SecurityProfiles.set(central, tenantId, "standard").zip(profileOf(central, tenantId))
         toFapi2 <- SecurityProfiles.withTenant(central, "standard"): tenantId =>
           SecurityProfiles.set(central, tenantId, "fapi2").zip(profileOf(central, tenantId))
+        (standardAnswer, fapi2Stays) = toStandard
+        (fapi2Answer, standardStays) = toFapi2
       yield assertTrue(
-        toStandard._1.status == Status.BadRequest,
-        toStandard._1.body.contains("cannot be changed"),
-        toStandard._2.contains("fapi2"),
-        toFapi2._1.status == Status.BadRequest,
-        toFapi2._2.contains("standard"),
+        standardAnswer.status == Status.BadRequest,
+        standardAnswer.body.contains("cannot be changed"),
+        fapi2Stays.contains("fapi2"),
+        fapi2Answer.status == Status.BadRequest,
+        standardStays.contains("standard"),
       )
     },
     test("challenge settings that restate the tenant's profile are accepted") {
-      withTenant: (central, tenantId) =>
-        for
-          current <- central.get("/configuration/challenges/challenge-settings", "tenantId" -> tenantId).flatMap(_.obj)
-          settings <- ZIO.fromOption(current.obj("settings")).orElseFail(RuntimeException(s"No settings: $current"))
-          written <- central.put("/configuration/challenges/challenge-settings", settings)
-        yield assertTrue(settings.str("securityProfile").contains("fapi2"), written.status == Status.NoContent)
-    },
-    test("posting an existing tenant again with another profile is refused") {
       for
         central <- api
-        result <- SecurityProfiles.withTenant(central, "fapi2"): tenantId =>
+        (settings, written) <- withNewTenant(central): tenantId =>
+          for
+            current <- central.get(challengeSettings, "tenantId" -> tenantId).flatMap(_.obj)
+            settings <- ZIO.fromOption(current.obj("settings")).orElseFail(RuntimeException(s"No settings: $current"))
+            written <- central.put(challengeSettings, settings)
+          yield (settings, written)
+      yield assertTrue(settings.str("securityProfile").contains("fapi2"), written.status == Status.NoContent)
+    },
+    test("posting an existing tenant again with another profile is refused and leaves the profile alone") {
+      for
+        central <- api
+        (refused, profile) <- SecurityProfiles.withTenant(central, "fapi2"): tenantId =>
           for
             refused <- central.post(tenants, Fixtures.tenant(tenantId, securityProfile = Some("standard")))
             profile <- profileOf(central, tenantId)
           yield (refused, profile)
-        (refused, profile) = result
       yield assertTrue(
         refused.status == Status.BadRequest,
         refused.body.contains("cannot be changed"),
         profile.contains("fapi2"),
       )
+    },
+    // The update of a tenant states only its id, description and edge: the profile is not a member of it, so naming another
+    // one there changes nothing -- the tenant's profile is read from its settings, which refuse the change.
+    test("putting a tenant that names another profile updates it and leaves the profile alone") {
+      for
+        central <- api
+        (updated, profile) <- SecurityProfiles.withTenant(central, "fapi2"): tenantId =>
+          for
+            updated <- central.put(tenants, Fixtures.tenant(tenantId, description = "renamed", securityProfile = Some("standard")))
+            profile <- profileOf(central, tenantId)
+          yield (updated, profile)
+      yield assertTrue(updated.status == Status.NoContent, profile.contains("fapi2"))
     },
   )

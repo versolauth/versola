@@ -96,12 +96,11 @@ object EdgeFixture:
         * authenticates one way. The fixture generates the certificate and exposes it as
         * [[EdgeFixture.certificate]]. */
       mutualTls: Boolean,
-      /** #420/#421: register the client as a native app fronted by edge -- `application_type`
-        * `native`, `tls_client_auth` by a certificate issued by the CA auth's own mutual-TLS
-        * listener trusts (held by edge as `edgeClientCertificate`), PAR, DPoP-bound tokens and
-        * an https App Link redirect ([[EdgeFixture.nativeRedirectUri]]). No login preset is
-        * registered: a native app is served by the native endpoints, never by `/login`. Mutually
-        * exclusive with `privateKeyJwt` and `mutualTls`. */
+      /** #420/#421: an app on a device rather than a web client -- registered `applicationType = native`,
+        * PAR required and its tokens bound to the device's DPoP key, signing in through edge's `/native`
+        * endpoints, which authenticate to auth with a certificate by subject. On its own the fixture
+        * generates that certificate from auth's listener CA ([[EdgeFixture.certificate]]); with
+        * [[issuedCertificate]] or [[enrolledCertificate]] central or the edge supplies it. No login preset. */
       nativeApp: Boolean,
       /** #440: central issues the certificate edge presents, from its own CA, rather than the
         * fixture supplying one -- `tls_client_auth` by the issued certificate's subject. Alone,
@@ -143,25 +142,13 @@ object EdgeFixture:
       // holding this URI, and central resolves a token's audience by URI.
       _ <- central.delete("/configuration/resources", "resourceId" -> config.resourceId)
 
-      signer <- ZIO.when(config.privateKeyJwt)(AssertionSigner.make)
-      selfSigned <- ZIO.when(config.mutualTls)(EdgeCertificate.make())
-      groupCertificate <- ZIO.foreach(config.groupCertificate)(group => EdgeCertificate.make(uris = List(groupName(group))))
-      certificate = selfSigned.orElse(groupCertificate)
-      nativeCommonName = s"e2e-native-${clientId.takeRight(12)}"
-      nativeCertificate <- ZIO.when(config.nativeApp && !config.issuedCertificate && !config.enrolledCertificate)(
-        EdgeCertificate.forAuthListener(nativeCommonName),
-      )
+      credential <- credentialOf(config, clientId)
 
-      // Central refuses to register an mtlsAuth client until the tenant names a header for
-      // it (`ClientController`'s own check) -- and `EdgeSpec`'s bootstrap, unlike
-      // `Flows.layer`, never runs the shared setup that configures one. The vocabulary is
-      // the exact one `Flows.layer` uses, not this fixture's own choice: this call
-      // overwrites every field, and a spec run after `Flows.layer` has already configured
-      // the tenant must not clear it out from under specs that share this same backend.
-      _ <- ZIO.when(
-        config.mutualTls || config.groupCertificate.isDefined ||
-          ((config.issuedCertificate || config.enrolledCertificate) && !config.nativeApp),
-      )(
+      // Central refuses to register an mtlsAuth client until the tenant names a header for it, and a spec's
+      // bootstrap, unlike `Flows.layer`, never runs the shared setup that configures one. The vocabulary is
+      // the exact one `Flows.layer` uses: this call overwrites every field, and a spec run after
+      // `Flows.layer` has configured the tenant must not clear it out from under specs sharing this backend.
+      _ <- ZIO.when(credential.needsCertificateHeader)(
         auth.upsertChallengeSettings(
           acrVocabulary = Map(
             Acr.OtpLevel -> List("otp"),
@@ -176,32 +163,21 @@ object EdgeFixture:
       registered <- auth.registerClient(
         clientId,
         "Edge Test Client",
-        redirectUris = if config.nativeApp then Set(nativeRedirectUri) else Set(edge.completeUri),
+        redirectUris = Set(if config.nativeApp then nativeRedirectUri else edge.completeUri),
         allowedScopes = config.scopes,
         authFlow = Some(Flows.loginPasswordAuthFlow),
-        // Publishing keys is registering the method that reads them: central refuses a
-        // client_secret client that carries a jwks nothing would ever verify against.
-        authMethod =
-          if config.privateKeyJwt then "private_key_jwt"
-          else if config.mutualTls then "self_signed_tls_client_auth"
-          else if config.nativeApp || config.issuedCertificate || config.enrolledCertificate || config.groupCertificate.isDefined then
-            "tls_client_auth"
-          else "client_secret",
-        mtlsAuth =
-          if config.mutualTls then Some(Fixtures.selfSignedTlsClientAuth)
-          else if config.groupCertificate.isDefined then config.groupCertificate.map(group => Fixtures.mutualTlsAuth("san_uri", groupName(group)))
-          else if config.issuedCertificate || config.enrolledCertificate then None
-          else if config.nativeApp then Some(Fixtures.mutualTlsAuth("subject_dn", s"CN=$nativeCommonName"))
-          else None,
-        jwks = signer.map(_.jwks).orElse(selfSigned.map(_.jwks)),
-        edgeSigningKey = signer.map(_.privateJwk),
-        edgeClientCertificate = certificate.orElse(nativeCertificate).map(_.edgeClientCertificate),
+        authMethod = credential.authMethod,
+        mtlsAuth = credential.mtlsAuth,
+        certificateBoundAccessTokens = config.mutualTls || credential.needsCertificateHeader,
+        jwks = credential.signer.map(_.jwks).orElse(credential.certificate.filter(_ => config.mutualTls).map(_.jwks)),
         requireSignedRequestObject = config.requireSignedRequestObject,
         requirePushedAuthorizationRequests = config.requirePushedAuthorizationRequests || config.nativeApp,
+        edgeSigningKey = credential.signer.map(_.privateJwk),
+        edgeClientCertificate = credential.certificate.map(_.edgeClientCertificate),
         dpopBoundAccessTokens = config.nativeApp,
-        applicationType = Option.when(config.nativeApp)("native"),
         issueEdgeClientCertificate = config.issuedCertificate,
         enrollEdgeClientCertificate = config.enrolledCertificate,
+        applicationType = Option.when(config.nativeApp)("native"),
       ).success
 
       userId <- auth.registerUser(login = Some(login))
@@ -230,9 +206,8 @@ object EdgeFixture:
         ),
       ).flatMap(expect("register the proxied resource"))
 
-      // One permission covering every endpoint the fixture's user is meant to reach. Edge
-      // denies by default, so the endpoints left out of this set are unreachable without any
-      // further configuration.
+      // One permission covering every endpoint the fixture's user is meant to reach. Edge denies by default,
+      // so the endpoints left out of this set are unreachable without any further configuration.
       permission <- CentralApi.permission("edge")
       _ <- central.post(
         "/configuration/permissions",
@@ -248,27 +223,27 @@ object EdgeFixture:
       _ <- auth.assignUserRoles(userId, Set(roleId))
       _ <- auth.flushUserOutbox()
 
-      _ <- ZIO.unless(config.nativeApp)(central.post(
-        "/configuration/auth-request-presets",
-        Fixtures.presets(
-          clientId,
-          Fixtures.preset(
-            presetId,
-            redirectUri = edge.completeUri,
-            postLoginRedirectUri = postLoginRedirectUri,
-            postLogoutRedirectUri = config.postLogoutRedirectUri,
-            scope = config.presetScope,
-            cookiePath = config.cookiePath,
+      // A native app starts its sign-in through `/native/start`, not through a preset.
+      _ <- ZIO.unless(config.nativeApp):
+        central.post(
+          "/configuration/auth-request-presets",
+          Fixtures.presets(
+            clientId,
+            Fixtures.preset(
+              presetId,
+              redirectUri = edge.completeUri,
+              postLoginRedirectUri = postLoginRedirectUri,
+              postLogoutRedirectUri = config.postLogoutRedirectUri,
+              scope = config.presetScope,
+              cookiePath = config.cookiePath,
+            ),
           ),
-        ),
-      ).flatMap(expect("register the login preset")))
+        ).flatMap(expect("register the login preset"))
 
       _ <- auth.syncConfiguration()
       _ <- edge.syncConfiguration
 
-      _ <- ZIO.when(config.awaitProxyReady)(
-        awaitProxy(auth, edge, presetId, login, password, config, byName),
-      )
+      _ <- ZIO.when(config.awaitProxyReady)(awaitProxy(auth, edge, presetId, login, password, config))
     yield EdgeFixture(
       clientId = clientId,
       clientSecret = registered.secret,
@@ -282,9 +257,45 @@ object EdgeFixture:
       resourceId = config.resourceId,
       resourceUri = config.resourceUri,
       endpoints = byName,
-      signer = signer,
-      certificate = certificate.orElse(nativeCertificate),
+      signer = credential.signer,
+      certificate = credential.certificate,
     )
+
+  /** What the client authenticates with, generated for the mode the config names. */
+  private case class Credential(
+      signer: Option[AssertionSigner],
+      certificate: Option[EdgeCertificate],
+      authMethod: String,
+      mtlsAuth: Option[Json],
+      needsCertificateHeader: Boolean,
+  )
+
+  private def credentialOf(config: Config, clientId: String): Task[Credential] =
+    val centralSupplied = config.issuedCertificate || config.enrolledCertificate
+    for
+      signer <- ZIO.when(config.privateKeyJwt)(AssertionSigner.make)
+      selfSigned <- ZIO.when(config.mutualTls)(EdgeCertificate.make())
+      group <- ZIO.foreach(config.groupCertificate)(id => EdgeCertificate.make(uris = List(groupName(id))))
+      native <- ZIO.when(config.nativeApp && !centralSupplied)(EdgeCertificate.forAuthListener(nativeCommonName(clientId)))
+    yield Credential(
+      signer = signer,
+      certificate = selfSigned.orElse(group).orElse(native),
+      authMethod =
+        if config.privateKeyJwt then "private_key_jwt"
+        // Publishing keys is registering the method that reads them: central refuses a client_secret client
+        // that carries a jwks nothing would ever verify against.
+        else if config.mutualTls then "self_signed_tls_client_auth"
+        else if config.nativeApp || centralSupplied || config.groupCertificate.isDefined then "tls_client_auth"
+        else "client_secret",
+      mtlsAuth =
+        if config.nativeApp && !centralSupplied then Some(Fixtures.mutualTlsAuth("subject_dn", s"CN=${nativeCommonName(clientId)}"))
+        else config.groupCertificate.map(id => Fixtures.mutualTlsAuth("san_uri", groupName(id))),
+      needsCertificateHeader =
+        config.mutualTls || config.groupCertificate.isDefined || (centralSupplied && !config.nativeApp),
+    )
+
+  /** The subject of the certificate a native client's edge presents, which its `mtlsAuth` names. */
+  private def nativeCommonName(clientId: String): String = s"e2e-native-${clientId.takeRight(12)}"
 
   /** The name central puts in the certificate of every edge of a group (`EdgeIdentityNames.groupUri`). */
   def groupName(groupId: String): String = s"urn:versola:edge-group:$groupId"
@@ -294,8 +305,7 @@ object EdgeFixture:
     */
   val postLoginRedirectUri = "http://localhost:3000"
 
-  /** The App Link a native fixture registers. Never dereferenced: the spec reads the code off
-    * auth's redirect to it, the way the OS would hand it to the app. */
+  /** The App Link a native app's sign-in returns to. Never served: the test reads the redirect. */
   val nativeRedirectUri = "https://app.e2e.versola.test/callback"
 
   /** Blocks until the edge's resource and permission caches carry this fixture.
@@ -321,14 +331,11 @@ object EdgeFixture:
       login: String,
       password: String,
       config: Config,
-      endpointIds: Map[String, String],
   ): Task[Unit] =
-    // A templated path would have to be filled in to route, so probe a literal one.
-    val probe = config.endpoints.find(endpoint => endpoint.permitted && !endpoint.path.contains("{"))
-      .getOrElse(
-        throw IllegalArgumentException("awaitProxyReady needs a permitted endpoint with a literal path to probe"),
-      )
     for
+      // A templated path would have to be filled in to route, so probe a literal one.
+      probe <- ZIO.fromOption(config.endpoints.find(endpoint => endpoint.permitted && !endpoint.path.contains("{")))
+        .orElseFail(IllegalArgumentException("awaitProxyReady needs a permitted endpoint with a literal path to probe"))
       lastError <- Ref.make(Option.empty[Throwable])
       probeOnce = edge.browserLogin(auth, presetId, login, password)
         .flatMap(session =>
