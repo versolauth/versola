@@ -289,6 +289,7 @@ object EdgeFixture:
         else "client_secret",
       mtlsAuth =
         if config.nativeApp && !centralSupplied then Some(Fixtures.mutualTlsAuth("subject_dn", s"CN=${nativeCommonName(clientId)}"))
+        else if config.mutualTls then Some(Fixtures.selfSignedTlsClientAuth)
         else config.groupCertificate.map(id => Fixtures.mutualTlsAuth("san_uri", groupName(id))),
       needsCertificateHeader =
         config.mutualTls || config.groupCertificate.isDefined || (centralSupplied && !config.nativeApp),
