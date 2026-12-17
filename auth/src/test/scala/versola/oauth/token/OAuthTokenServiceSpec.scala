@@ -216,6 +216,25 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
     mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, TestEnvConfig.clientCertificateDnsName)),
   )
 
+  /** A native app's client as edge fronts it: authenticates with edge's certificate, which every
+    * installation shares, and is therefore bound to a per-device DPoP key instead. */
+  val edgeFrontedNative = mtlsClient.copy(applicationType = ApplicationType.native, dpopBoundAccessTokens = true)
+
+  /** The stubs an authorization-code exchange needs to run to the end, for a case about the
+    * tokens it issues rather than about the code. */
+  def exchangeCodeStubs(env: Env): UIO[Unit] =
+    for
+      // One answer for every MAC the exchange computes: the stub cannot tell the code's lookup
+      // from the refresh token's, so a case reads the lookup's argument to see it was this one.
+      _ <- env.securityService.mac.succeedsWith(codeMac1)
+      _ <- env.authCodeRepo.find.succeedsWith(Some(authorizationCodeRecord.copy(scope = scope1)))
+      _ <- env.authCodeRepo.markAsUsed.succeedsWith(Right(()))
+      _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken1)
+      _ <- env.propertyGenerator.nextRefreshToken.succeedsWith(refreshToken1)
+      _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
+      _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+    yield ()
+
   /** RFC 8705 §3.4: authenticates by secret, and asks for its tokens to be bound anyway. */
   val certificateBoundClient = testClient.copy(certificateBoundAccessTokens = true)
   val jkt2 = "R0NfNEZOWnR5LURXcHFxMzBqWnlKR0hUTjBkMkhnbEI"
@@ -256,7 +275,7 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
     for
       _ <- env.clientService.find.succeedsWith(Some(client))
       _ <- env.clientService.verifySecret.succeedsWith(Some(client))
-      // read for a public client only, which a `fapi2` tenant refuses outright
+      // only consulted for a public client, which a fapi2 tenant would refuse outright
       _ <- env.clientService.getSecurityProfile.succeedsWith(SecurityProfile.standard)
       _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
       _ <- env.tokenRepo.findToken.succeedsWith(Some(record))
@@ -2183,29 +2202,86 @@ object OAuthTokenServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.clientService.verifySecret.calls.isEmpty,
         )
       },
-      test("binds an edge-fronted native client's tokens to the device key alone, never edge's certificate") {
+      test("an edge-fronted native client's tokens carry its device key and nothing of edge's certificate") {
         val env = new Env
-        val native = mtlsClient.copy(applicationType = ApplicationType.native, dpopBoundAccessTokens = true)
         for
-          _ <- env.clientService.find.succeedsWith(Some(native))
-          _ <- env.securityService.mac.succeedsWith(codeMac1)
-          _ <- env.authCodeRepo.find.succeedsWith(Some(authorizationCodeRecord.copy(scope = scope1)))
-          _ <- env.authCodeRepo.markAsUsed.succeedsWith(Right(()))
-          _ <- env.propertyGenerator.nextAccessToken.succeedsWith(accessToken1)
-          _ <- env.propertyGenerator.nextRefreshToken.succeedsWith(refreshToken1)
-          _ <- env.securityService.mac.succeedsWith(refreshTokenMac1)
-          _ <- env.tokenRepo.createRefreshToken.succeedsWith(())
-          _ <- env.userRepo.findRolesByUserAndTenant.succeedsWith(List.empty)
+          _ <- env.clientService.find.succeedsWith(Some(edgeFrontedNative))
+          _ <- exchangeCodeStubs(env)
 
-          request = CodeExchangeRequest(authCode1, redirectUri1, Some(codeVerifier1))
-          credentials = ClientIdWithSecret(clientId1, None)
-
-          result <- env.service.exchangeAuthorizationCode(request, credentials, Some(jkt1), Some(clientCertificate1))
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, Some(codeVerifier1)),
+            ClientIdWithSecret(clientId1, None),
+            Some(jkt1),
+            Some(clientCertificate1),
+          )
+          persisted = env.tokenRepo.createRefreshToken.calls.collect { case (_, _, record, _) => record.cnf }
         yield assertTrue(
           result.cnf.flatMap(_.jkt).contains(jkt1),
           result.cnf.flatMap(_.x5tS256).isEmpty,
-          env.tokenRepo.createRefreshToken.calls.head._3.cnf.flatMap(_.x5tS256).isEmpty,
-          env.tokenRepo.createRefreshToken.calls.head._3.cnf.flatMap(_.jkt).contains(jkt1),
+          persisted == List(Some(Cnf.dpop(jkt1))),
+          env.authCodeRepo.find.calls == List(codeMac1),
+        )
+      },
+      test("a native client that registered certificate-bound tokens is still bound: the flag outranks the exception") {
+        val env = new Env
+        for
+          _ <- env.clientService.find.succeedsWith(Some(edgeFrontedNative.copy(certificateBoundAccessTokens = true)))
+          _ <- exchangeCodeStubs(env)
+
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, Some(codeVerifier1)),
+            ClientIdWithSecret(clientId1, None),
+            Some(jkt1),
+            Some(clientCertificate1),
+          )
+        yield assertTrue(
+          result.cnf.flatMap(_.jkt).contains(jkt1),
+          result.cnf.flatMap(_.x5tS256).contains(certificateThumbprint1),
+        )
+      },
+      test("refreshing an edge-fronted native grant takes the same device key and ignores edge's certificate") {
+        val record = (now: Instant) => boundRecord(now, Some(Cnf.dpop(jkt1)))
+        for
+          now <- Clock.instant
+          same <- refreshOver(new Env, edgeFrontedNative, record(now), Some(clientCertificate1), dpopJkt = Some(jkt1))
+          other <- refreshOver(new Env, edgeFrontedNative, record(now), Some(clientCertificate1), dpopJkt = Some(jkt2))
+          unproven <- refreshOver(new Env, edgeFrontedNative, record(now), Some(clientCertificate1), dpopJkt = None)
+        yield assertTrue(
+          same.toOption.flatMap(_.cnf) == Some(Cnf.dpop(jkt1)),
+          other == Left(TokenEndpointError.InvalidGrant.RefreshTokenKeyMismatch),
+          // a DPoP-bound client that sends no proof never reaches the grant's own key check
+          unproven == Left(TokenEndpointError.InvalidDpopProof("client is registered for DPoP-bound access tokens")),
+        )
+      },
+      test("a web client authenticated by the same registration is bound to its certificate") {
+        val env = new Env
+        for
+          _ <- env.clientService.find.succeedsWith(Some(mtlsClient))
+          _ <- exchangeCodeStubs(env)
+
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, Some(codeVerifier1)),
+            ClientIdWithSecret(clientId1, None),
+            None,
+            Some(clientCertificate1),
+          )
+        yield assertTrue(result.cnf.flatMap(_.x5tS256).contains(certificateThumbprint1))
+      },
+      test("a public client of a fapi2 tenant is refused before any code is looked up") {
+        val env = new Env
+        for
+          _ <- env.clientService.verifySecret.succeedsWith(Some(publicClient))
+          _ <- env.clientService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+
+          result <- env.service.exchangeAuthorizationCode(
+            CodeExchangeRequest(authCode1, redirectUri1, Some(codeVerifier1)),
+            ClientIdWithSecret(publicClientId, None),
+            None,
+            None,
+          ).either
+        yield assertTrue(
+          result == Left(TokenEndpointError.InvalidClient),
+          env.authCodeRepo.find.calls.isEmpty,
         )
       },
       test("authenticates a subject_dn client against the certificate's RFC 4514 subject") {
