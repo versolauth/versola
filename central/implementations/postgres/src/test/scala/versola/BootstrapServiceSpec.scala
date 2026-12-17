@@ -4,9 +4,15 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, JWK}
 import org.scalamock.stubs.ZIOStubs
-import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.CentralConfig
-import versola.central.configuration.challenges.{ChallengeSettingsRecord, ChallengeSettingsService}
+import versola.central.configuration.roles.RoleGrantGuard
+import versola.central.configuration.challenges.{
+  ChallengeSettingsRecord,
+  ChallengeSettingsRepository,
+  ChallengeSettingsService,
+  MtlsCertificateEncoding,
+}
+import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.clients.ApplicationType
 import versola.central.configuration.clients.{
   AuthFactor,
@@ -23,10 +29,10 @@ import versola.central.configuration.forms.FormPreviews
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.themes.{ThemeRecord, ThemeRepository}
 import versola.central.configuration.{InjectRule, InjectTarget}
+import versola.util.{Base64Url, EnvName, Phone, Secret, SecureRandom, TestCertificates}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, RateLimitWindow}
 import versola.util.theme.{ThemeOverrides, ThemeTokens}
-import versola.util.{Base64Url, EnvName, Phone, Secret, SecureRandom, TestCertificates}
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
@@ -43,8 +49,8 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       UUID.nameUUIDFromBytes(s"$method $path".getBytes(StandardCharsets.UTF_8)),
     )
 
-  private def mtlsSeed(certificate: String) =
-    CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(Some(certificate), "ssl-client-cert", "urlEncodedPem")
+  private def mtlsSeed(certificate: Option[String]): CentralConfig.BootstrapConfig.CentralAdminMtlsSeed =
+    CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(certificate, "ssl-client-cert", "urlEncodedPem")
 
   /** The stored `central-admin` a previous boot left behind, varying only the one column
     * [[BootstrapService.authMethodMismatch]] reads. */
@@ -96,7 +102,104 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private def utilitySeed(secret: Option[Secret] = None, publicKeyJwk: Option[Json.Obj] = None) =
     CentralConfig.BootstrapConfig.UtilityClientSeed(ClientId("utils"), secret, publicKeyJwk)
 
+  /** `seedMtlsTermination` is a private step of the private `Impl`, reachable only through a whole
+    * boot, which would need every repository bootstrap touches. It reads and writes nothing but
+    * the challenge-settings repository, so the step is run on an `Impl` built with that one
+    * collaborator and nothing else.
+    */
+  private def seedMtlsTermination(
+      repository: ChallengeSettingsRepository,
+      seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
+  ): Task[Unit] =
+    ZIO.attempt:
+      val implementation = Class.forName("versola.BootstrapService$Impl")
+      val constructor = implementation.getDeclaredConstructors.head
+      constructor.setAccessible(true)
+      val arguments = constructor.getParameterTypes.map: parameter =>
+        if parameter.isAssignableFrom(repository.getClass) then repository else null
+      val instance = constructor.newInstance(arguments*)
+      val step = implementation.getDeclaredMethods.find(_.getName.endsWith("seedMtlsTermination")).get
+      step.setAccessible(true)
+      step.invoke(instance, TenantId("default"), seed).asInstanceOf[Task[Unit]]
+    .flatten
+    .catchAll:
+      case failure: java.lang.reflect.InvocationTargetException => ZIO.fail(failure.getCause)
+      case other => ZIO.fail(other)
+
+  private def seedMtlsRecord(header: Option[String], encoding: Option[MtlsCertificateEncoding]): ChallengeSettingsRecord =
+    BootstrapService
+      .defaultChallengeSettings(TenantId("default"), CentralConfig.PasskeyConfig("localhost", List("http://localhost")))
+      .copy(mtlsCertificateHeader = header, mtlsCertificateEncoding = encoding)
+
+  private def mtlsSuite = suite("seedMtlsTermination")(
+    test("writes the seeded header and encoding where the tenant has none") {
+      val repository = stub[ChallengeSettingsRepository]
+      for
+        _ <- repository.findByTenant.succeedsWith(Some(seedMtlsRecord(None, None)))
+        _ <- repository.upsert.succeedsWith(true)
+        _ <- seedMtlsTermination(repository, Some(mtlsSeed(None)))
+        written = repository.upsert.calls
+      yield assertTrue(
+        written.map(_.mtlsCertificateHeader) == List(Some("ssl-client-cert")),
+        written.map(_.mtlsCertificateEncoding) == List(Some(MtlsCertificateEncoding.urlEncodedPem)),
+      )
+    },
+    test("keeps the header an operator already chose") {
+      val repository = stub[ChallengeSettingsRepository]
+      for
+        _ <- repository.findByTenant.succeedsWith(
+          Some(seedMtlsRecord(Some("x-forwarded-client-cert"), Some(MtlsCertificateEncoding.base64Der))),
+        )
+        _ <- seedMtlsTermination(repository, Some(mtlsSeed(None)))
+        writes = repository.upsert.times
+      yield assertTrue(writes == 0)
+    },
+    test("writes nothing, and does not fail the boot, for a tenant without a settings row") {
+      val repository = stub[ChallengeSettingsRepository]
+      for
+        _ <- repository.findByTenant.succeedsWith(None)
+        outcome <- seedMtlsTermination(repository, Some(mtlsSeed(None))).either
+        writes = repository.upsert.times
+      yield assertTrue(outcome.isRight, writes == 0)
+    },
+    test("refuses a blank certificate header before reading anything") {
+      val repository = stub[ChallengeSettingsRepository]
+      val blank = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "  ", "urlEncodedPem")
+      for
+        outcome <- seedMtlsTermination(repository, Some(blank)).either
+        reads = repository.findByTenant.times
+        writes = repository.upsert.times
+      yield assertTrue(
+        outcome.left.map(_.getMessage) == Left("bootstrap.central-admin-mtls.certificate-header must not be blank"),
+        reads == 0,
+        writes == 0,
+      )
+    },
+    test("refuses an encoding that is none of the known ones, naming it and the known ones") {
+      val repository = stub[ChallengeSettingsRepository]
+      val unknown = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "ssl-client-cert", "rot13")
+      for
+        outcome <- seedMtlsTermination(repository, Some(unknown)).either
+        writes = repository.upsert.times
+        message = outcome.left.toOption.map(_.getMessage).getOrElse("")
+      yield assertTrue(
+        outcome.isLeft,
+        message.contains("certificate-encoding 'rot13'"),
+        message.contains("urlEncodedPem") && message.contains("base64Der"),
+        writes == 0,
+      )
+    },
+    test("does nothing without a seed") {
+      val repository = stub[ChallengeSettingsRepository]
+      for
+        _ <- seedMtlsTermination(repository, None)
+        reads = repository.findByTenant.times
+      yield assertTrue(reads == 0)
+    },
+  ) @@ TestAspect.silentLogging
+
   def spec = suite("BootstrapService")(
+    mtlsSuite,
     test("a tenant created later starts with the catalog that bootstrap writes: its permissions, its roles and the registration role") {
       val access = BootstrapService.builtInAccess
       assertTrue(
@@ -187,23 +290,20 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         settingsRefreshes = settings.refreshNow.times
       yield assertTrue(clientRefreshes == 1, settingsRefreshes == 1)
     },
-    // #353: the default tenant is FAPI 2.0, and tls_client_auth by edge is what it admits for
-    // an edge-fronted web client.
-    test("registers central-admin as tls_client_auth by its certificate's subject DN, behind PAR, when given one") {
-      val certificate = TestCertificates.generate(subject = "CN=central-admin,O=Versola")
-      val credential = BootstrapService.centralAdminCredential(Some(mtlsSeed(certificate.bundle)))
+    test("central-admin presents the certificate the seed carries: tls_client_auth on its subject, inside the profile") {
+      val generated = TestCertificates.generate(subject = "CN=central-admin,O=Versola")
+      val credential = BootstrapService.centralAdminCredential(Some(mtlsSeed(Some(generated.bundle))))
       assertTrue(
         credential.map(_.authMethod) == Right(AuthMethod.tls_client_auth),
-        credential.map(_.mtlsAuth) == Right(Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, certificate.subjectDn))),
-        credential.map(_.edgeClientCertificate.map(_.pem)) == Right(Some(certificate.bundle)),
+        credential.map(_.mtlsAuth) == Right(Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, generated.subjectDn))),
+        credential.map(_.edgeClientCertificate.map(_.pem)) == Right(Some(generated.bundle)),
+        credential.map(_.issueEdgeClientCertificate) == Right(false),
         credential.map(_.requirePushedAuthorizationRequests) == Right(true),
         credential.exists(_.conformant),
       )
     },
-    test("has central issue central-admin's tls_client_auth certificate when the seed carries none") {
-      val credential = BootstrapService.centralAdminCredential(
-        Some(CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "ssl-client-cert", "urlEncodedPem")),
-      )
+    test("central-admin asks central's CA for its certificate when the seed carries none") {
+      val credential = BootstrapService.centralAdminCredential(Some(mtlsSeed(None)))
       assertTrue(
         credential.map(_.authMethod) == Right(AuthMethod.tls_client_auth),
         credential.map(_.mtlsAuth) == Right(None),
@@ -213,15 +313,23 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         credential.exists(_.conformant),
       )
     },
-    test("keeps central-admin on client_secret, outside the profile, without a certificate") {
+    test("central-admin keeps its client secret, outside the FAPI 2.0 profile, when there is no mTLS seed") {
       val credential = BootstrapService.centralAdminCredential(None)
       assertTrue(
         credential.map(_.authMethod) == Right(AuthMethod.client_secret),
+        credential.map(_.mtlsAuth) == Right(None),
+        credential.map(_.issueEdgeClientCertificate) == Right(false),
         credential.exists(!_.conformant),
       )
     },
-    test("refuses to boot on a certificate that could not be presented") {
-      assertTrue(BootstrapService.centralAdminCredential(Some(mtlsSeed("not a pem"))).isLeft)
+    test("boot is refused when the seeded certificate is not a certificate") {
+      assertTrue(BootstrapService.centralAdminCredential(Some(mtlsSeed(Some("not a pem")))).isLeft)
+    },
+    test("the refusal of an unreadable certificate names the setting that carried it") {
+      assertTrue(
+        BootstrapService.centralAdminCredential(Some(mtlsSeed(Some("not a pem"))))
+          .left.exists(_.startsWith("bootstrap.central-admin-mtls.certificate")),
+      )
     },
     test("adds an OTP factor and phone outside production") {
       val envName = EnvName.Test("local")
@@ -819,6 +927,20 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         ).exists(_.contains("bootstrap.utility-client calls for client_secret")),
       )
     },
+    test("the refusal says which client, which two methods, which setting and what to do about it") {
+      val reason = BootstrapService.authMethodMismatch(
+        Some(centralAdminRecord(AuthMethod.tls_client_auth)),
+        AuthMethod.client_secret,
+        "bootstrap.central-admin-mtls",
+      )
+      assertTrue(
+        reason == Some(
+          "'central-admin' is registered with tls_client_auth, but bootstrap.central-admin-mtls calls for client_secret. " +
+            "A client's authentication method is fixed when it is created: restore the configuration " +
+            "it was created under, or delete the client so that this boot registers it again",
+        ),
+      )
+    },
     test("does not refuse a boot that calls for the method the client already holds") {
       assertTrue(
         BootstrapService.authMethodMismatch(
@@ -856,6 +978,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       assertTrue(
         credential.map(_.authMethod) == Right(AuthMethod.client_secret),
         credential.exists(_.secret.nonEmpty),
+        credential.exists(_.jwks.isEmpty),
         credential.exists(!_.conformant),
       )
     },

@@ -225,137 +225,194 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
     },
   )
 
-  /** A web client edge fronts with `tls_client_auth` behind PAR: what FAPI 2.0 admits. */
+  // ── tenant security profile ──────────────────────────────────────────────────────────────
+
+  private val Https = "https://app.example/callback"
+
+  /** A conformant web client: certificate-authenticated, sender-constrained, pushing its requests, one https redirect. */
   private val conformant = InvalidRegistrationConfiguration.ProfileSubject(
     authMethod = AuthMethod.tls_client_auth,
     senderConstrained = true,
     requirePushedAuthorizationRequests = true,
-    redirectUris = Set(RedirectUri("https://app.example/callback")),
+    redirectUris = Set(RedirectUri(Https)),
     native = false,
   )
 
   private def fapi2(subject: InvalidRegistrationConfiguration.ProfileSubject, allowHttpLoopback: Boolean = false) =
     InvalidRegistrationConfiguration.profileViolations(SecurityProfile.fapi2, subject, allowHttpLoopback)
 
-  private val securityProfileSuite = suite("profileViolations")(
-    test("admits an edge-fronted tls_client_auth web client behind PAR") {
+  private def redirects(uris: String*) = uris.map(RedirectUri(_)).toSet
+
+  private val profileViolationsSuite = suite("profileViolations")(
+    test("a conformant client has none") {
       assertTrue(fapi2(conformant).isEmpty)
     },
-    test("admits every confidential method FAPI 2.0 leaves a client") {
-      assertTrue(
-        List(AuthMethod.private_key_jwt, AuthMethod.tls_client_auth, AuthMethod.self_signed_tls_client_auth)
-          .forall(method => fapi2(conformant.copy(authMethod = method)).isEmpty),
-      )
+    test("admits each credential that is not a shared secret") {
+      val methods = List(AuthMethod.private_key_jwt, AuthMethod.tls_client_auth, AuthMethod.self_signed_tls_client_auth)
+      assertTrue(methods.forall(method => fapi2(conformant.copy(authMethod = method)).isEmpty))
     },
-    test("refuses a client_secret client and a public one") {
+    test("refuses client_secret and none, naming the method") {
       assertTrue(
         fapi2(conformant.copy(authMethod = AuthMethod.client_secret)).exists(_.contains("not client_secret")),
         fapi2(conformant.copy(authMethod = AuthMethod.none)).exists(_.contains("not none")),
       )
     },
-    test("refuses bearer access tokens") {
+    test("refuses a client whose tokens are not sender-constrained") {
       assertTrue(fapi2(conformant.copy(senderConstrained = false)).exists(_.contains("sender-constrained")))
     },
-    test("refuses a client with redirect URIs that does not require PAR, but not a service client") {
+    test("requires pushed authorization requests of a client with redirect URIs only") {
+      val service = conformant.copy(redirectUris = Set.empty, requirePushedAuthorizationRequests = false)
       assertTrue(
         fapi2(conformant.copy(requirePushedAuthorizationRequests = false)).exists(_.contains("pushed authorization")),
-        fapi2(conformant.copy(requirePushedAuthorizationRequests = false, redirectUris = Set.empty)).isEmpty,
+        fapi2(service).isEmpty,
       )
     },
-    test("refuses an http redirect URI, and a loopback one for a web client") {
-      val loopback = RedirectUri("http://127.0.0.1:8123/callback")
+    test("refuses http to a host that is not loopback, even where loopback is allowed") {
+      val subject = conformant.copy(redirectUris = redirects("http://app.example/callback"))
       assertTrue(
-        fapi2(conformant.copy(redirectUris = Set(RedirectUri("http://app.example/callback")))).exists(_.contains("https")),
-        fapi2(conformant.copy(redirectUris = Set(loopback))).exists(_.contains("https")),
-        fapi2(conformant.copy(redirectUris = Set(RedirectUri("com.example.app://callback")))).exists(_.contains("https")),
+        fapi2(subject).exists(_.contains("https")),
+        fapi2(subject, allowHttpLoopback = true).exists(_.contains("https")),
+        fapi2(subject.copy(native = true)).exists(_.contains("https")),
       )
     },
-    test("admits a loopback http redirect URI for a native client, or outside production for any") {
-      val loopback = Set(RedirectUri("http://127.0.0.1:8123/callback"), RedirectUri("http://localhost:9005/complete"))
+    test("refuses loopback http for a web client, and a private-use scheme for any client") {
       assertTrue(
-        fapi2(conformant.copy(redirectUris = loopback, native = true)).isEmpty,
-        fapi2(conformant.copy(redirectUris = loopback), allowHttpLoopback = true).isEmpty,
-        fapi2(conformant.copy(redirectUris = Set(RedirectUri("http://app.example/cb"))), allowHttpLoopback = true).nonEmpty,
+        fapi2(conformant.copy(redirectUris = redirects("http://127.0.0.1:8080/cb"))).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("com.example.app:/callback"))).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("com.example.app:/callback"), native = true)).exists(_.contains("https")),
       )
     },
-    // #421: a native client fronted by edge authenticates with edge's certificate but has its
-    // tokens bound to the device's DPoP key rather than to that certificate.
-    test("admits a native client edge authenticates with tls_client_auth whose tokens are DPoP-bound") {
+    test("admits loopback http, 127.0.0.1 and localhost, to a native client or when the environment allows it") {
+      val loopback = conformant.copy(redirectUris = redirects("http://127.0.0.1:8080/cb", "http://localhost:3000/cb"))
       assertTrue(
-        fapi2(conformant.copy(native = true, redirectUris = Set(RedirectUri("https://app.example/app-link")))).isEmpty,
+        fapi2(loopback.copy(native = true)).isEmpty,
+        fapi2(loopback, allowHttpLoopback = true).isEmpty,
       )
     },
-    test("reports every violation, not only the first") {
-      val subject = InvalidRegistrationConfiguration.ProfileSubject(
+    test("admits a native client authenticated by certificate, redirecting over https with DPoP-bound tokens") {
+      assertTrue(fapi2(conformant.copy(native = true)).isEmpty)
+    },
+    test("reads the scheme without regard to case") {
+      assertTrue(fapi2(conformant.copy(redirectUris = redirects("HTTPS://app.example/cb"))).isEmpty)
+    },
+    test("refuses an https redirect URI that names no host") {
+      assertTrue(
+        fapi2(conformant.copy(redirectUris = redirects("https:///callback"))).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("https:callback"))).exists(_.contains("https")),
+      )
+    },
+    test("reports every defect, authentication first and then the constraint, pushing and each redirect") {
+      val subject = conformant.copy(
         authMethod = AuthMethod.none,
         senderConstrained = false,
         requirePushedAuthorizationRequests = false,
-        redirectUris = Set(RedirectUri("http://app.example/a"), RedirectUri("http://app.example/b")),
-        native = false,
+        redirectUris = redirects("http://b.example/cb", "http://a.example/cb"),
       )
-      assertTrue(fapi2(subject).size == 5)
-    },
-    test("admits anything under the standard profile") {
+      val violations = fapi2(subject)
       assertTrue(
-        InvalidRegistrationConfiguration.profileViolations(
-          SecurityProfile.standard,
-          conformant.copy(authMethod = AuthMethod.none, senderConstrained = false, requirePushedAuthorizationRequests = false),
-          allowHttpLoopback = false,
-        ).isEmpty,
+        violations.size == 5,
+        violations(0).contains("not none"),
+        violations(1).contains("sender-constrained"),
+        violations(2).contains("pushed authorization"),
+        // redirects come last, sorted, so the same client always reads the same list
+        violations(3).contains("http://a.example/cb"),
+        violations(4).contains("http://b.example/cb"),
+      )
+    },
+    test("the standard profile has nothing to say about any client") {
+      val defective = conformant.copy(authMethod = AuthMethod.none, senderConstrained = false, redirectUris = redirects("http://x.example"))
+      assertTrue(
+        InvalidRegistrationConfiguration.profileViolations(SecurityProfile.standard, defective, allowHttpLoopback = false).isEmpty,
       )
     },
   )
 
-  private def edgeFrontedNative(
+  private val validateSecurityProfileSuite = suite("validateSecurityProfile")(
+    test("is absent for a client the profile admits") {
+      assertTrue(
+        InvalidRegistrationConfiguration.validateSecurityProfile(clientId, SecurityProfile.fapi2, conformant, false).isEmpty,
+      )
+    },
+    test("carries every violation in one reason, joined by a semicolon, under the client's id") {
+      val subject = conformant.copy(authMethod = AuthMethod.client_secret, senderConstrained = false)
+      val violations = fapi2(subject)
+      val failure = InvalidRegistrationConfiguration.validateSecurityProfile(clientId, SecurityProfile.fapi2, subject, false)
+      assertTrue(
+        violations.size == 2,
+        failure.map(_.reason) == Some(violations.mkString("; ")),
+        failure.map(_.clientId) == Some(clientId),
+      )
+    },
+  )
+
+  // ── native clients fronted by edge ────────────────────────────────────────────────────────
+
+  private def native(
       applicationType: ApplicationType = ApplicationType.native,
       authMethod: AuthMethod = AuthMethod.tls_client_auth,
       hasEdgeClientCertificate: Boolean = true,
       requirePushedAuthorizationRequests: Boolean = true,
       dpopBoundAccessTokens: Boolean = true,
       certificateBoundAccessTokens: Boolean = false,
-      redirectUris: Set[String] = Set("https://app.example.com/callback"),
-  ) = InvalidRegistrationConfiguration.validateEdgeFrontedNative(
-    clientId,
-    applicationType,
-    authMethod,
-    hasEdgeClientCertificate,
-    requirePushedAuthorizationRequests,
-    dpopBoundAccessTokens,
-    certificateBoundAccessTokens,
-    redirectUris,
-  ).map(_.reason)
+      redirectUris: Set[String] = Set(Https),
+  ): Option[String] =
+    InvalidRegistrationConfiguration.validateEdgeFrontedNative(
+      clientId,
+      applicationType,
+      authMethod,
+      hasEdgeClientCertificate,
+      requirePushedAuthorizationRequests,
+      dpopBoundAccessTokens,
+      certificateBoundAccessTokens,
+      redirectUris,
+    ).map(_.reason)
 
   private val edgeFrontedNativeSuite = suite("validateEdgeFrontedNative")(
-    test("accepts a native tls_client_auth client registered for edge") {
-      assertTrue(edgeFrontedNative().isEmpty)
+    test("accepts a native client holding what edge needs to act for it") {
+      assertTrue(native().isEmpty)
     },
-    test("leaves a public native client and any web client alone") {
+    test("ignores a public native client, and every web client whatever it sets") {
       assertTrue(
-        edgeFrontedNative(authMethod = AuthMethod.none, hasEdgeClientCertificate = false, dpopBoundAccessTokens = false).isEmpty,
-        edgeFrontedNative(applicationType = ApplicationType.web, requirePushedAuthorizationRequests = false).isEmpty,
+        native(authMethod = AuthMethod.none, hasEdgeClientCertificate = false, redirectUris = Set.empty).isEmpty,
+        native(applicationType = ApplicationType.web, authMethod = AuthMethod.client_secret, redirectUris = Set.empty).isEmpty,
+        native(applicationType = ApplicationType.web, hasEdgeClientCertificate = false, dpopBoundAccessTokens = false).isEmpty,
       )
     },
-    test("refuses a native client with a credential the app would have to keep") {
+    test("refuses the methods a native app cannot present, naming the method") {
       assertTrue(
-        edgeFrontedNative(authMethod = AuthMethod.client_secret).exists(_.contains("client_secret")),
-        edgeFrontedNative(authMethod = AuthMethod.self_signed_tls_client_auth).exists(_.contains("self_signed_tls_client_auth")),
+        native(authMethod = AuthMethod.client_secret).exists(_.contains("client_secret")),
+        native(authMethod = AuthMethod.private_key_jwt).exists(_.contains("private_key_jwt")),
+        native(authMethod = AuthMethod.self_signed_tls_client_auth).exists(_.contains("self_signed_tls_client_auth")),
       )
     },
-    test("refuses each missing requirement of the edge-fronted split") {
+    test("names the field each missing requirement is about") {
       assertTrue(
-        edgeFrontedNative(hasEdgeClientCertificate = false).exists(_.contains("edgeClientCertificate")),
-        edgeFrontedNative(requirePushedAuthorizationRequests = false).exists(_.contains("requirePushedAuthorizationRequests")),
-        edgeFrontedNative(dpopBoundAccessTokens = false).exists(_.contains("dpopBoundAccessTokens")),
-        edgeFrontedNative(certificateBoundAccessTokens = true).exists(_.contains("certificateBoundAccessTokens")),
-        edgeFrontedNative(redirectUris = Set.empty).exists(_.contains("redirect URI")),
+        native(hasEdgeClientCertificate = false).exists(_.contains("edgeClientCertificate")),
+        native(requirePushedAuthorizationRequests = false).exists(_.contains("requirePushedAuthorizationRequests")),
+        native(dpopBoundAccessTokens = false).exists(_.contains("dpopBoundAccessTokens")),
+        native(certificateBoundAccessTokens = true).exists(_.contains("certificateBoundAccessTokens")),
+        native(redirectUris = Set.empty).exists(_.contains("redirect URI")),
       )
     },
-    test("refuses a custom-scheme or plain-http redirect URI") {
+    test("refuses a custom-scheme or http redirect, naming the URI") {
       assertTrue(
-        edgeFrontedNative(redirectUris = Set("https://app.example.com/cb", "com.example.app:/cb"))
-          .exists(_.contains("com.example.app:/cb")),
-        edgeFrontedNative(redirectUris = Set("http://localhost:3000/cb")).exists(_.contains("http://localhost:3000/cb")),
+        native(redirectUris = Set("com.example.app:/callback")).exists(_.contains("com.example.app:/callback")),
+        native(redirectUris = Set("http://app.example/cb")).exists(_.contains("http://app.example/cb")),
       )
+    },
+    test("always names the first of several bad redirects in sorted order") {
+      assertTrue(
+        native(redirectUris = Set("http://z.example/cb", Https, "http://a.example/cb")).exists(_.contains("http://a.example/cb")),
+      )
+    },
+    test("refuses a redirect that is not a URI at all, and an https one without a host") {
+      assertTrue(
+        native(redirectUris = Set("not a uri")).exists(_.contains("not a uri")),
+        native(redirectUris = Set("https:///callback")).exists(_.contains("https:///callback")),
+      )
+    },
+    test("accepts an https redirect written with an upper-case scheme") {
+      assertTrue(native(redirectUris = Set("HTTPS://app.example/cb")).isEmpty)
     },
   )
 
@@ -398,9 +455,10 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
 
   def spec = suite("InvalidRegistrationConfiguration")(
     consentFlowKeptSuite,
-    securityProfileSuite,
     edgeSigningKeySuite,
-    edgeFrontedNativeSuite,
     issuedEdgeClientCertificateSuite,
     edgeClientCertificateSuite,
+    profileViolationsSuite,
+    validateSecurityProfileSuite,
+    edgeFrontedNativeSuite,
   )

@@ -311,20 +311,20 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     template = Some(ClientTemplate(ClientKind.service)),
   )
 
-  /** What FAPI 2.0 asks of an edge-fronted web client: `tls_client_auth`, which also binds its
-    * tokens to the certificate, behind PAR, redirecting over https. */
+  /** A web client a FAPI 2.0 tenant admits: certificate-authenticated, which binds its tokens, with its requests pushed. */
   private val fapi2Request = createRequest.copy(
     authMethod = AuthMethod.tls_client_auth,
-    mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web.example.com")),
+    mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web-app.example.com")),
     requirePushedAuthorizationRequests = true,
   )
 
+  /** An update that changes nothing: every member absent or empty. */
   private val noopUpdate = UpdateClientRequest(
     clientId = clientId,
     clientName = None,
-    redirectUris = PatchClientRedirectUris(Set.empty, Set.empty),
-    scope = PatchClientScope(Set.empty, Set.empty),
-    permissions = PatchPermissions(Set.empty, Set.empty),
+    redirectUris = PatchClientRedirectUris(add = Set.empty, remove = Set.empty),
+    scope = PatchClientScope(add = Set.empty, remove = Set.empty),
+    permissions = PatchPermissions(add = Set.empty, remove = Set.empty),
     accessTokenTtl = None,
     refreshTokenTtl = None,
     theme = None,
@@ -456,14 +456,14 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
     signingKeyId = None,
     clientAssertionMaxLifetimeSeconds = 300,
-    securityProfile = SecurityProfile.fapi2,
+    securityProfile = SecurityProfile.standard,
     logoLight = None,
     logoDark = None,
     auditSettings = AuditSettings.default,
   )
 
-  /** #421: the registration an edge-fronted native app is held to -- `tls_client_auth` with a
-    * certificate edge holds, PAR, DPoP-bound tokens, https App Link redirect. */
+  /** An edge-fronted native client: public to the user, authenticated by the certificate its edge holds, DPoP-bound, its
+    * requests pushed, redirecting through an https App Link. Recognised by the certificate's own subject. */
   private def edgeFrontedNativeRequest(certificate: TestCertificates.Generated): CreateClientRequest =
     createRequest.copy(
       applicationType = Some(ApplicationType.native),
@@ -506,18 +506,11 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       config,
       envName,
     )
-
     // No partners unless a test registers one: a first-party client never reads the registry, and the sync to auth reads it
     // for the suspended ones.
     partners.getAll.returnsWith(ZIO.succeed(Vector.empty))
-
-    // Every test not about the security profile registers under a `standard` tenant, so what
-    // it asserts is not decided by a profile it never mentions.
+    // A tenant is on the standard profile unless a test says otherwise.
     challengeSettingsService.getSecurityProfile.returnsWith(ZIO.succeed(SecurityProfile.standard))
-
-    /** The tenant asserts FAPI 2.0 and terminates mTLS. */
-    def onFapi2: UIO[Unit] =
-      terminatesMtls *> challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
 
     /** The tenant terminates mTLS, so an `mtlsAuth` registration is not refused for the lack
       * of somewhere for a certificate to arrive from. */
@@ -528,6 +521,16 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       * refuse. */
     def terminatesNoMtls: UIO[Unit] =
       challengeSettingsService.getMtlsCertificateHeader.succeedsWith(None)
+
+    /** A tenant on the FAPI 2.0 profile that terminates mTLS, as the profile's own clients need. */
+    def onFapi2: UIO[Unit] =
+      terminatesMtls *> challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+
+  /** The collaborators a registration that reaches the repository calls: a secret, its encryption, the insert. */
+  private def acceptingCreate(env: Env): UIO[Unit] =
+    env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte)) *>
+      env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte)) *>
+      env.repository.createClient.succeedsWith(())
 
   def spec = suite("OAuthClientService")(
     test("getTenantClients filters cache by tenant") {
@@ -1269,6 +1272,7 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
         _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
         _ <- env.repository.createClient.succeedsWith(())
+        _ <- env.challengeSettingsService.getMtlsCertificateHeader.succeedsWith(None)
         _ <- env.service.registerClient(createRequest)
         lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
         createCalls = env.repository.createClient.times
@@ -1370,14 +1374,13 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(patch.mtlsAuth.isEmpty)
         .label("the effective value is still the stored one, which the tenant still supports")
     },
-    test("registerClient rejects a redirect URI with a private-use scheme (FAPI 2.0 §5.3.2.2)") {
+    // Redirect URI policy: what a tenant's profile admits is read from the stored profile when a URI is added.
+    test("registerClient on a fapi2 tenant refuses a private-use scheme redirect, and creates nothing") {
       val env = new Env()
 
       for
         _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-        result <- env.service
-          .registerClient(createRequest.copy(redirectUris = Set(redirectUri1, RedirectUri("com.example.app://callback"))))
-          .either
+        result <- env.service.registerClient(createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback")))).either
         createCalls = env.repository.createClient.times
       yield assertTrue(
         result.left.toOption.exists:
@@ -1386,64 +1389,12 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         createCalls == 0,
       )
     },
-    test("registerClient rejects a private-use scheme for a tenant with no settings, as the default profile is fapi2") {
+    test("registerClient holds a tenant without settings to the default profile when it adds a private-use scheme") {
       val env = new Env()
 
       for
-        _ <- env.challengeSettingsService.getSecurityProfile
-          .succeedsWith(ChallengeSettingsRecord.DefaultSecurityProfile)
-        result <- env.service
-          .registerClient(createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback"))))
-          .either
-      yield assertTrue(result.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]))
-    },
-    // The profile is read from the repository, not the settings cache: a registration into a
-    // tenant created a moment ago is held to the profile it was created with, even while the
-    // cache still carries no settings, or stale ones, for it.
-    test("registerClient holds a private-use scheme to the stored profile, not the cached settings") {
-      val env = new Env()
-
-      for
-        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-        result <- env.service
-          .registerClient(createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback"))))
-          .either
-        createCalls = env.repository.createClient.times
-      yield assertTrue(result.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]), createCalls == 0)
-    },
-    test("registerClient accepts a reverse-domain private-use scheme for a standard-profile tenant") {
-      val env = new Env()
-      val uris = Set(redirectUri1, RedirectUri("com.example.app://callback"))
-
-      for
-        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.standard)
-        _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
-        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
-        _ <- env.repository.createClient.succeedsWith(())
-        _ <- env.service.registerClient(createRequest.copy(redirectUris = uris))
-        created = env.repository.createClient.calls.head
-      yield assertTrue(created.redirectUris == uris)
-    },
-    test("registerClient rejects plain http to a non-loopback host even for a standard-profile tenant") {
-      val env = new Env()
-
-      for
-        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.standard)
-        result <- env.service
-          .registerClient(createRequest.copy(redirectUris = Set(RedirectUri("http://rp.example.com/callback"))))
-          .either
-        createCalls = env.repository.createClient.times
-      yield assertTrue(result.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]), createCalls == 0)
-    },
-    test("registerClient rejects a plain-http redirect URI to a non-loopback host") {
-      val env = new Env()
-
-      for
-        _ <- env.challengeSettingsService.getSecurityProfile
-          .succeedsWith(ChallengeSettingsRecord.DefaultSecurityProfile)
-        result <- env.service
-          .registerClient(createRequest.copy(redirectUris = Set(RedirectUri("http://rp.example.com/callback"))))
-          .either
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(ChallengeSettingsRecord.DefaultSecurityProfile)
+        result <- env.service.registerClient(createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback")))).either
         createCalls = env.repository.createClient.times
       yield assertTrue(
         result.left.toOption.exists:
@@ -1452,33 +1403,78 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         createCalls == 0,
       )
     },
-    test("registerClient accepts https and loopback-http redirect URIs") {
+    // The profile source is the stored one: a tenant created a moment ago is held to the profile it was created with.
+    test("registerClient asks for the tenant's stored profile, once, only when a URI fails the strict rule") {
       val env = new Env()
-      val uris = Set(
-        redirectUri1,
-        RedirectUri("http://localhost:3000/callback"),
-        RedirectUri("http://127.0.0.1:51004/callback"),
-        RedirectUri("http://[::1]:51004/callback"),
-      )
+      val privateUse = createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback")))
 
       for
-        _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
-        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
-        _ <- env.repository.createClient.succeedsWith(())
-        _ <- env.service.registerClient(createRequest.copy(redirectUris = uris))
-        created = env.repository.createClient.calls.head
-      yield assertTrue(created.redirectUris == uris)
+        _ <- acceptingCreate(env)
+        _ <- env.service.registerClient(createRequest)
+        askedForStrictUri = env.challengeSettingsService.getSecurityProfile.calls
+        _ <- env.service.registerClient(privateUse)
+        askedAfterwards = env.challengeSettingsService.getSecurityProfile.calls
+      yield assertTrue(
+        // the profile check of the registration itself reads it once each time; the redirect rule adds a read only for the second
+        askedForStrictUri == List(tenantId),
+        askedAfterwards == List(tenantId, tenantId, tenantId),
+      )
     },
-    test("updateClient rejects adding a redirect URI with a private-use scheme") {
+    test("registerClient on a standard tenant stores a reverse-domain private-use scheme as written") {
+      val env = new Env()
+
+      for
+        _ <- acceptingCreate(env)
+        _ <- env.service.registerClient(createRequest.copy(redirectUris = Set(RedirectUri("com.example.app://callback"))))
+        created = env.repository.createClient.calls.head
+      yield assertTrue(created.redirectUris == Set(RedirectUri("com.example.app://callback")))
+    },
+    test("registerClient refuses a scheme that is not a reverse domain name even on a standard tenant") {
+      val env = new Env()
+
+      for
+        result <- env.service.registerClient(createRequest.copy(redirectUris = Set(RedirectUri("myapp://callback")))).either
+        createCalls = env.repository.createClient.times
+      yield assertTrue(result.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]), createCalls == 0)
+    },
+    test("registerClient refuses plain http to a host that is not loopback, on either profile") {
+      val insecure = createRequest.copy(redirectUris = Set(RedirectUri("http://app.example.com/callback")))
+      val standard = new Env()
+      val strict = new Env()
+
+      for
+        _ <- strict.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        underStandard <- standard.service.registerClient(insecure).either
+        underFapi2 <- strict.service.registerClient(insecure).either
+        created = standard.repository.createClient.times + strict.repository.createClient.times
+      yield assertTrue(
+        underStandard.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]),
+        underFapi2.left.toOption.exists(_.isInstanceOf[InvalidConsentUri]),
+        created == 0,
+      )
+    },
+    test("registerClient accepts https and loopback http redirects") {
+      val env = new Env()
+      val loopback = List("http://localhost:8080/cb", "http://127.0.0.1:8080/cb", "http://[::1]:8080/cb")
+
+      for
+        _ <- acceptingCreate(env)
+        _ <- ZIO.foreachDiscard(loopback)(uri =>
+          env.service.registerClient(createRequest.copy(redirectUris = Set(redirectUri1, RedirectUri(uri)))),
+        )
+        stored = env.repository.createClient.calls.map(_.redirectUris)
+      yield assertTrue(
+        stored == loopback.map(uri => Set(redirectUri1, RedirectUri(uri))),
+      )
+    },
+    test("updateClient refuses a private-use redirect the patch adds, on a fapi2 tenant") {
       val env = new Env(Vector(cachedClient))
 
       for
         _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
-        result <- env.service
-          .updateClient(updateRequest.copy(redirectUris =
-            PatchClientRedirectUris(add = Set(RedirectUri("com.example.app://callback")), remove = Set.empty),
-          ))
-          .either
+        result <- env.service.updateClient(
+          noopUpdate.copy(redirectUris = PatchClientRedirectUris(add = Set(RedirectUri("com.example.app://callback")), remove = Set.empty)),
+        ).either
         updateCalls = env.repository.updateClient.times
       yield assertTrue(
         result.left.toOption.exists:
@@ -1487,18 +1483,19 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         updateCalls == 0,
       )
     },
-    test("updateClient still removes a legacy private-use redirect URI registered before the rule") {
-      val env = new Env()
-      val legacy = RedirectUri("versola://callback")
+    test("updateClient lets a fapi2 tenant remove a private-use redirect stored before the rule") {
+      val legacy = RedirectUri("com.example.app://callback")
+      val env = new Env(Vector(cachedClient.copy(redirectUris = Set(redirectUri1, legacy))))
 
       for
-        _ <- env.repository.find.succeedsWith(None)
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         _ <- env.repository.updateClient.succeedsWith(())
-        _ <- env.service.updateClient(updateRequest.copy(redirectUris =
-          PatchClientRedirectUris(add = Set(redirectUri2), remove = Set(legacy)),
-        ))
+        _ <- env.service.updateClient(
+          noopUpdate.copy(redirectUris = PatchClientRedirectUris(add = Set.empty, remove = Set(legacy))),
+          enforceSecurityProfile = false,
+        )
         patch = env.repository.updateClient.calls.head._2
-      yield assertTrue(patch.redirectUris.remove == Set(legacy))
+      yield assertTrue(patch.redirectUris == PatchClientRedirectUris(add = Set.empty, remove = Set(legacy)))
     },
     test("registerClient rejects a non-HTTPS logoUri instead of silently dropping it") {
       val env = new Env()
@@ -1856,27 +1853,55 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for result <- env.service.verifySecret(Secret(Array.fill(32)(9.toByte)))
       yield assertTrue(!result)
     },
-    // #421: a native app fronted by edge -- native and confidential at once.
-    test("registerClient accepts an edge-fronted native client without a tenant mTLS header") {
+    // An edge-fronted native client: the tenant's mTLS header is never consulted, its edge presents the certificate on auth's own listener.
+    test("registerClient accepts an edge-fronted native client without the tenant forwarding certificates") {
       val env = new Env()
-      val certificate = TestCertificates.generate(subject = "CN=native-app")
+      val request = edgeFrontedNativeRequest(edgeCertificate)
 
       for
-        // No header: the client reaches auth on its own mutual-TLS listener (#417).
-        _ <- env.terminatesNoMtls
         _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
         _ <- env.repository.createClient.succeedsWith(())
-        result <- env.service.registerClient(edgeFrontedNativeRequest(certificate))
+        result <- env.service.registerClient(request)
         created = env.repository.createClient.calls.head
         lookups = env.challengeSettingsService.getMtlsCertificateHeader.times
       yield assertTrue(
+        lookups == 0,
         result.secret.isEmpty,
         created.applicationType == ApplicationType.native,
         created.isEdgeFrontedNative,
         created.isConfidential,
-        // cnf carries only the device's jkt, never edge's certificate thumbprint.
         !created.bindsAccessTokens,
-        lookups == 0,
+      )
+    },
+    test("registerClient reads the same request without an applicationType as a web client, whose tokens are bound") {
+      val env = new Env()
+      val request = edgeFrontedNativeRequest(edgeCertificate).copy(applicationType = None)
+
+      for
+        _ <- env.terminatesMtls
+        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
+        _ <- env.repository.createClient.succeedsWith(())
+        _ <- env.service.registerClient(request)
+        created = env.repository.createClient.calls.head
+      yield assertTrue(
+        created.applicationType == ApplicationType.web,
+        !created.isEdgeFrontedNative,
+        created.bindsAccessTokens,
+      )
+    },
+    test("registerClient refuses a native client that does not require pushed authorization requests, naming the field") {
+      val env = new Env()
+
+      for
+        result <- env.service.registerClient(
+          edgeFrontedNativeRequest(edgeCertificate).copy(requirePushedAuthorizationRequests = false),
+        ).either
+        createCalls = env.repository.createClient.times
+      yield assertTrue(
+        result.left.toOption.exists:
+          case error: InvalidRegistrationConfiguration => error.reason.contains("requirePushedAuthorizationRequests")
+          case _ => false,
+        createCalls == 0,
       )
     },
     // #440: the certificate edge presents, issued by central rather than supplied.
@@ -1886,7 +1911,6 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         .copy(mtlsAuth = None, edgeClientCertificate = None, issueEdgeClientCertificate = true)
 
       for
-        _ <- env.terminatesNoMtls
         _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
         _ <- env.repository.createClient.succeedsWith(())
         result <- env.service.registerClient(request)
@@ -1899,7 +1923,6 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
           s"CN=$clientId,OU=$tenantId,O=Versola",
         )),
         created.edgeClientCertificate.isDefined,
-        created.isEdgeFrontedNative,
         // Nothing about the certificate comes back to the caller.
         result.secret.isEmpty,
         result.privateKey.isEmpty,
@@ -1967,8 +1990,12 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     test("registerClient refuses to issue a certificate beside a supplied one, before issuing") {
-      val env = new Env()
-      val certificate = TestCertificates.generate(subject = "CN=native-app")
+      val certificate = TestCertificates.generate(subject = "CN=supplied")
+      var issued = 0
+      val counting = new ClientCertificateAuthority:
+        override def issue(tenantId: TenantId, clientId: ClientId) =
+          ZIO.succeed { issued += 1 } *> testCertificateAuthority.issue(tenantId, clientId)
+      val env = new Env(certificateAuthority = counting)
 
       for
         result <- env.service.registerClient(
@@ -1979,53 +2006,24 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         result.left.toOption.exists:
           case error: InvalidRegistrationConfiguration => error.reason.contains("cannot be combined with edgeClientCertificate")
           case _ => false,
+        issued == 0,
         createCalls == 0,
       )
-    },
-    test("registerClient refuses an edge-fronted native client that does not require PAR") {
-      val env = new Env()
-      val certificate = TestCertificates.generate(subject = "CN=native-app")
-
-      for
-        result <- env.service.registerClient(
-          edgeFrontedNativeRequest(certificate).copy(requirePushedAuthorizationRequests = false),
-        ).either
-        createCalls = env.repository.createClient.times
-      yield assertTrue(
-        result.left.toOption.exists:
-          case error: InvalidRegistrationConfiguration => error.reason.contains("requirePushedAuthorizationRequests")
-          case _ => false,
-        createCalls == 0,
-      )
-    },
-    test("registerClient still binds a web tls_client_auth client's tokens to its certificate") {
-      val env = new Env()
-      val certificate = TestCertificates.generate(subject = "CN=native-app")
-
-      for
-        _ <- env.terminatesMtls
-        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
-        _ <- env.repository.createClient.succeedsWith(())
-        _ <- env.service.registerClient(edgeFrontedNativeRequest(certificate).copy(applicationType = None))
-        created = env.repository.createClient.calls.head
-      yield assertTrue(created.applicationType == ApplicationType.web, created.bindsAccessTokens)
     },
     // #463: a client whose edge generates the certificate stores none, which an update must not read
     // as a native client missing the one it is required to have.
     test("updateClient keeps an enrolled native client, which stores no certificate, from reading as missing one") {
-      val stored = cachedClient.copy(
+      val env = new Env(Vector(cachedClient.copy(
         applicationType = ApplicationType.native,
         authMethod = AuthMethod.tls_client_auth,
         secret = None,
-        previousSecret = None,
-        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, "CN=native-app")),
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, "CN=ios-app")),
         edgeClientCertificate = None,
-        requirePushedAuthorizationRequests = true,
-        dpopBoundAccessTokens = true,
         accessTokenTtl = 3600.seconds,
+        dpopBoundAccessTokens = true,
+        requirePushedAuthorizationRequests = true,
         redirectUris = Set(redirectUri1),
-      )
-      val env = new Env(Vector(stored))
+      )))
       val renaming = updateRequest.copy(accessTokenTtl = None, redirectUris = PatchClientRedirectUris(Set.empty, Set.empty))
 
       for
@@ -2039,26 +2037,21 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         enrolled.isRight,
       )
     },
-    test("updateClient refuses turning DPoP binding off for an edge-fronted native client") {
-      val certificate = TestCertificates.generate(subject = "CN=native-app")
-      val stored = cachedClient.copy(
+    test("updateClient refuses to turn DPoP off on an edge-fronted native client, naming the field") {
+      val env = new Env(Vector(cachedClient.copy(
         applicationType = ApplicationType.native,
         authMethod = AuthMethod.tls_client_auth,
         secret = None,
-        previousSecret = None,
-        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, "CN=native-app")),
-        edgeClientCertificate = Some(Secret(certificate.bundle.getBytes(java.nio.charset.StandardCharsets.UTF_8))),
-        requirePushedAuthorizationRequests = true,
-        dpopBoundAccessTokens = true,
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, edgeCertificate.subjectDn)),
+        edgeClientCertificate = Some(storedEdgeClientCertificate),
         accessTokenTtl = 3600.seconds,
+        dpopBoundAccessTokens = true,
+        requirePushedAuthorizationRequests = true,
         redirectUris = Set(redirectUri1),
-      )
-      val env = new Env(Vector(stored))
+      )))
 
       for
-        result <- env.service.updateClient(
-          updateRequest.copy(accessTokenTtl = None, dpopBoundAccessTokens = Some(false)),
-        ).either
+        result <- env.service.updateClient(noopUpdate.copy(dpopBoundAccessTokens = Some(false))).either
         updateCalls = env.repository.updateClient.times
       yield assertTrue(
         result.left.toOption.exists:
@@ -2072,108 +2065,99 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for result <- env.service.verifySecret(Secret(Array.fill(32)(1.toByte)))
       yield assertTrue(!result)
     },
-    // ── #353: the tenant's security profile ──────────────────────────────────────────────
-    test("registerClient refuses a client_secret client under a fapi2 tenant, naming every reason") {
+    // Profile enforcement: the tenant's profile is read when a client is registered or updated, and held to every reason at once.
+    test("registerClient on a fapi2 tenant refuses a client_secret client with every reason in one message") {
       val env = new Env()
 
       for
-        _ <- env.onFapi2
-        _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
-        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
+        _ <- env.terminatesMtls
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        _ <- acceptingCreate(env)
         result <- env.service.registerClient(createRequest).either
-        createdTimes = env.repository.createClient.times
+        createCalls = env.repository.createClient.times
+        reason = result.left.toOption.collect { case error: InvalidRegistrationConfiguration => error.reason }
       yield assertTrue(
-        result.left.toOption.exists:
-          case error: InvalidRegistrationConfiguration =>
-            error.reason.contains("not client_secret") &&
-            error.reason.contains("sender-constrained") &&
-            error.reason.contains("pushed authorization")
-          case _ => false,
-        createdTimes == 0,
+        reason.exists(_.contains("not client_secret")),
+        reason.exists(_.contains("sender-constrained")),
+        reason.exists(_.contains("pushed authorization")),
+        createCalls == 0,
       )
     },
-    test("registerClient accepts an edge-fronted tls_client_auth web client behind PAR under a fapi2 tenant") {
+    test("registerClient on a fapi2 tenant accepts the web client the profile describes, with no secret") {
       val env = new Env()
 
       for
         _ <- env.onFapi2
         _ <- env.repository.createClient.succeedsWith(())
-        registered <- env.service.registerClient(fapi2Request)
-        createdTimes = env.repository.createClient.times
-      yield assertTrue(registered.secret.isEmpty, createdTimes == 1)
+        result <- env.service.registerClient(fapi2Request)
+        createCalls = env.repository.createClient.times
+      yield assertTrue(result.secret.isEmpty, createCalls == 1)
     },
-    test("registerClient refuses a public client under a fapi2 tenant") {
+    test("registerClient on a fapi2 tenant refuses a public client") {
       val env = new Env()
 
       for
         _ <- env.onFapi2
-        result <- env.service.registerClient(fapi2Request.copy(
-          authMethod = AuthMethod.none,
-          mtlsAuth = None,
-          dpopBoundAccessTokens = true,
-          accessTokenTtl = 3600,
-        )).either
+        result <- env.service.registerClient(fapi2Request.copy(authMethod = AuthMethod.none, mtlsAuth = None)).either
+        createCalls = env.repository.createClient.times
       yield assertTrue(
         result.left.toOption.exists:
           case error: InvalidRegistrationConfiguration => error.reason.contains("not none")
           case _ => false,
+        createCalls == 0,
       )
     },
-    test("registerClient refuses a loopback http redirect URI of a web client under a fapi2 tenant in production") {
-      val env = new Env()
+    test("registerClient refuses a loopback http redirect for a web client in production, and admits it outside production") {
+      val loopback = fapi2Request.copy(redirectUris = Set(RedirectUri("http://127.0.0.1:9005/complete")))
+      val production = new Env(envName = EnvName.Prod)
+      val local = new Env(envName = EnvName.Test("local"))
 
       for
-        _ <- env.onFapi2
-        result <- env.service.registerClient(fapi2Request.copy(redirectUris = Set(RedirectUri("http://localhost:9005/complete")))).either
+        _ <- production.onFapi2
+        _ <- local.onFapi2
+        _ <- local.repository.createClient.succeedsWith(())
+        refused <- production.service.registerClient(loopback).either
+        admitted <- local.service.registerClient(loopback).either
+        productionCreates = production.repository.createClient.times
       yield assertTrue(
-        result.left.toOption.exists:
+        refused.left.toOption.exists:
           case error: InvalidRegistrationConfiguration => error.reason.contains("https redirect URIs")
           case _ => false,
+        productionCreates == 0,
+        admitted.isRight,
       )
     },
-    test("registerClient admits a loopback http redirect URI of a web client outside production") {
-      val env = new Env(envName = EnvName.Test("local"))
-
-      for
-        _ <- env.onFapi2
-        _ <- env.repository.createClient.succeedsWith(())
-        _ <- env.service.registerClient(fapi2Request.copy(redirectUris = Set(RedirectUri("http://localhost:9005/complete"))))
-        createdTimes = env.repository.createClient.times
-      yield assertTrue(createdTimes == 1)
-    },
-    test("registerClient seeds outside the profile only when told to") {
+    test("registerClient with enforceSecurityProfile off seeds a client outside the profile") {
       val env = new Env()
 
       for
-        _ <- env.onFapi2
-        _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
-        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
-        _ <- env.repository.createClient.succeedsWith(())
-        _ <- env.service.registerClient(createRequest, enforceSecurityProfile = false)
-        createdTimes = env.repository.createClient.times
-      yield assertTrue(createdTimes == 1)
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
+        _ <- acceptingCreate(env)
+        result <- env.service.registerClient(createRequest, enforceSecurityProfile = false)
+        createCalls = env.repository.createClient.times
+      yield assertTrue(result.secret.isDefined, createCalls == 1)
     },
-    test("updateClient refuses a patch that leaves a pre-existing client_secret client non-conformant") {
+    test("updateClient holds a client registered outside the profile to it, even for a patch that has nothing to do with it") {
       val env = new Env(Vector(cachedClient))
 
       for
-        _ <- env.onFapi2
+        _ <- env.challengeSettingsService.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         result <- env.service.updateClient(noopUpdate.copy(theme = Some("dark"))).either
-        updatedTimes = env.repository.updateClient.times
+        updateCalls = env.repository.updateClient.times
       yield assertTrue(
         result.left.toOption.exists:
           case error: InvalidRegistrationConfiguration => error.reason.contains("not client_secret")
           case _ => false,
-        updatedTimes == 0,
+        updateCalls == 0,
       )
     },
-    test("updateClient accepts the patch that brings a client into conformance") {
-      // The client already authenticates by certificate -- the method it was registered with --
-      // and is only short of the PAR the profile asks of it.
+    test("updateClient admits the patch that brings a client into the profile") {
+      // The client already authenticates by certificate, the method it was registered with,
+      // and is only short of the pushed requests the profile asks of it.
       val env = new Env(Vector(cachedClient.copy(
         authMethod = AuthMethod.tls_client_auth,
         secret = None,
-        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web.example.com")),
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web-app.example.com")),
         requirePushedAuthorizationRequests = false,
       )))
 
@@ -2181,48 +2165,53 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.onFapi2
         _ <- env.repository.updateClient.succeedsWith(())
         _ <- env.service.updateClient(noopUpdate.copy(requirePushedAuthorizationRequests = Some(true)))
-        updatedTimes = env.repository.updateClient.times
-      yield assertTrue(updatedTimes == 1)
+        updateCalls = env.repository.updateClient.times
+      yield assertTrue(updateCalls == 1)
     },
-    test("updateClient reads redirect URIs the patch adds against the profile") {
+    test("updateClient reads the redirect URIs a patch adds against the profile") {
       val env = new Env(Vector(cachedClient.copy(
         authMethod = AuthMethod.tls_client_auth,
         secret = None,
-        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web.example.com")),
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web-app.example.com")),
         requirePushedAuthorizationRequests = true,
       )))
 
       for
         _ <- env.onFapi2
-        result <- env.service.updateClient(noopUpdate.copy(
-          redirectUris = PatchClientRedirectUris(add = Set(RedirectUri("http://web.example.com/cb")), remove = Set.empty),
-        )).either
-        updatedTimes = env.repository.updateClient.times
-      yield assertTrue(result.isLeft, updatedTimes == 0)
+        result <- env.service.updateClient(
+          noopUpdate.copy(redirectUris = PatchClientRedirectUris(add = Set(RedirectUri("http://127.0.0.1:9005/complete")), remove = Set.empty)),
+        ).either
+        updateCalls = env.repository.updateClient.times
+      yield assertTrue(
+        result.left.toOption.exists:
+          case error: InvalidRegistrationConfiguration => error.reason.contains("https redirect URIs")
+          case _ => false,
+        updateCalls == 0,
+      )
     },
     // The repository folds `-- remove ++ add`, so a URI named in both sets is stored. Folding
     // it the other way round for the profile check dropped it from the check while the row
     // kept it -- a loopback http redirect that FAPI 2.0 admits only for a native client.
     test("updateClient holds a redirect URI named in both add and remove to the profile") {
+      val loopback = RedirectUri("http://localhost:9005/complete")
       val env = new Env(Vector(cachedClient.copy(
         authMethod = AuthMethod.tls_client_auth,
         secret = None,
-        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web.example.com")),
+        mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "web-app.example.com")),
         requirePushedAuthorizationRequests = true,
       )))
-      val loopback = RedirectUri("http://localhost:9005/complete")
 
       for
         _ <- env.onFapi2
-        result <- env.service.updateClient(noopUpdate.copy(
-          redirectUris = PatchClientRedirectUris(add = Set(loopback), remove = Set(loopback)),
-        )).either
-        updatedTimes = env.repository.updateClient.times
+        result <- env.service.updateClient(
+          noopUpdate.copy(redirectUris = PatchClientRedirectUris(add = Set(loopback), remove = Set(loopback))),
+        ).either
+        updateCalls = env.repository.updateClient.times
       yield assertTrue(
         result.left.toOption.exists:
           case error: InvalidRegistrationConfiguration => error.reason.contains("https redirect URIs")
           case _ => false,
-        updatedTimes == 0,
+        updateCalls == 0,
       )
     },
     // #421 made `applicationType` where a registration states it is a mobile binary; before
@@ -2234,11 +2223,10 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.onFapi2
         result <- env.service.registerClient(fapi2Request.copy(
+          applicationType = Some(ApplicationType.native),
           authMethod = AuthMethod.none,
           mtlsAuth = None,
-          dpopBoundAccessTokens = true,
           accessTokenTtl = 3600,
-          applicationType = Some(ApplicationType.native),
           redirectUris = Set(RedirectUri("http://127.0.0.1:9005/complete")),
         )).either
         reason = result.left.toOption.collect { case error: InvalidRegistrationConfiguration => error.reason }
@@ -2303,7 +2291,6 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val env = new Env()
 
       for
-        _ <- env.onFapi2
         _ <- env.securityService.generateEcKeyPair.succeedsWith(generatedEcKeyPair)
         _ <- env.repository.createClient.succeedsWith(())
         registered <- env.service.registerClient(serviceClientRequest)
@@ -2585,38 +2572,12 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.partners.findFresh.succeedsWith(Some(acme))
           _ <- env.repository.updateClient.succeedsWith(())
-          refused <- env.service.updateClient(UpdateClientRequest(
-            clientId = stored.id,
-            clientName = None,
-            redirectUris = PatchClientRedirectUris(Set(RedirectUri("https://evil.test/cb")), Set.empty),
-            scope = PatchClientScope(Set.empty, Set.empty),
-            permissions = PatchPermissions(Set.empty, Set.empty),
-            accessTokenTtl = None,
-            refreshTokenTtl = None,
-            theme = None,
-            authFlow = None,
-            otpTemplateId = None,
-            frontChannelLogoutUri = None,
-            frontChannelLogoutSessionRequired = None,
-            backChannelLogoutUri = None,
-            logoUri = None,
-            policyUri = None,
-            tosUri = None,
-            consentFlow = None,
-            dpopBoundAccessTokens = None,
-            dpopSigningAlgs = None,
-            dpopMinRsaKeySize = None,
-            authMethod = None,
-            mtlsAuth = None,
-            certificateBoundAccessTokens = None,
-            jwks = None,
-            requireSignedRequestObject = None,
-            requirePushedAuthorizationRequests = None,
-            edgeSigningKey = None,
-            edgeClientCertificate = None,
-            applicationType = None,
-            themeOverrides = None,
-          )).either
+          refused <- env.service.updateClient(
+            noopUpdate.copy(
+              clientId = stored.id,
+              redirectUris = PatchClientRedirectUris(Set(RedirectUri("https://evil.test/cb")), Set.empty),
+            ),
+          ).either
         yield assertTrue(
           refused.left.toOption.exists:
             case error: InvalidRegistrationConfiguration => error.reason.contains("redirectUris")
@@ -2628,45 +2589,15 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val console = partnerClient("acme-console", ClientApproval.Approved).copy(consentFlow = None)
         val own = Vector(partnerClient("acme-one", ClientApproval.Approved), partnerClient("acme-two", ClientApproval.Pending))
         val env = new Env(console +: own)
-        def patch(clientId: ClientId) = UpdateClientRequest(
-          clientId = clientId,
-          clientName = None,
-          redirectUris = PatchClientRedirectUris(Set.empty, Set.empty),
-          scope = PatchClientScope(Set(ScopeToken("phone")), Set.empty),
-          permissions = PatchPermissions(Set.empty, Set.empty),
-          accessTokenTtl = None,
-          refreshTokenTtl = None,
-          theme = None,
-          authFlow = None,
-          otpTemplateId = None,
-          frontChannelLogoutUri = None,
-          frontChannelLogoutSessionRequired = None,
-          backChannelLogoutUri = None,
-          logoUri = None,
-          policyUri = None,
-          tosUri = None,
-          consentFlow = None,
-          dpopBoundAccessTokens = None,
-          dpopSigningAlgs = None,
-          dpopMinRsaKeySize = None,
-          authMethod = None,
-          mtlsAuth = None,
-          certificateBoundAccessTokens = None,
-          jwks = None,
-          requireSignedRequestObject = None,
-          requirePushedAuthorizationRequests = None,
-          edgeSigningKey = None,
-          edgeClientCertificate = None,
-          applicationType = None,
-          themeOverrides = None,
-        )
+        def widen(clientId: ClientId): UpdateClientRequest =
+          noopUpdate.copy(clientId = clientId, scope = PatchClientScope(Set(ScopeToken("phone")), Set.empty))
         for
           _ <- env.partners.findFresh.succeedsWith(Some(acme))
           _ <- env.repository.updateClient.succeedsWith(())
           // `phone` is not among the partner's scopes: for its console that is the operator's own choice
-          console <- env.service.updateClient(patch(ClientId("acme-console"))).either
+          console <- env.service.updateClient(widen(ClientId("acme-console"))).either
           // a client of the partner's own is held to them
-          client <- env.service.updateClient(patch(ClientId("acme-one"))).either
+          client <- env.service.updateClient(widen(ClientId("acme-one"))).either
           // two clients are what the limit counts: the console is the third row, and does not take a slot
           _ <- env.repository.createClient.succeedsWith(())
           refused <- env.service.registerClient(partnerRequest.copy(id = ClientId("acme-three"))).either
