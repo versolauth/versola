@@ -50,6 +50,7 @@ enum NativeError:
   case UnknownClient
   case InvalidRequest(description: String)
   case UnsupportedGrantType
+
   /** RFC 9449 §7.1 `invalid_dpop_proof`. */
   case InvalidDpopProof(description: String)
   case InvalidGrant(description: String)

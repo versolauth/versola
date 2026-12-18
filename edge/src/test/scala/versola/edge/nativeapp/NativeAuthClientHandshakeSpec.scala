@@ -84,7 +84,14 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       routes = Handler.fromFunctionZIO[Request]: request =>
         request.body.asString.flatMap: body =>
           seen
-            .update(_ :+ Seen(request.method, request.path.encode, request.remoteCertificate, request.rawHeader("Content-Type"), body, request.rawHeader("DPoP")))
+            .update(_ :+ Seen(
+              request.method,
+              request.path.encode,
+              request.remoteCertificate,
+              request.rawHeader("Content-Type"),
+              body,
+              request.rawHeader("DPoP"),
+            ))
             .as(answer(request))
       .toRoutes.handleError(_ => Response.status(Status.InternalServerError))
       port <- Server.install(routes).provideEnvironment(environment)
@@ -130,7 +137,12 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
   private def form(fields: (String, String)*) = Form(fields.map((name, value) => FormField.simpleField(name, value))*)
 
   /** A client over the listener, built in the caller's scope. */
-  private def authClient(listening: Listening, pins: Set[String], pathPrefix: String = "", host: String = "localhost"): ZIO[Scope, Throwable, NativeAuthClient] =
+  private def authClient(
+      listening: Listening,
+      pins: Set[String],
+      pathPrefix: String = "",
+      host: String = "localhost",
+  ): ZIO[Scope, Throwable, NativeAuthClient] =
     for
       files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
       http <- Client.default.build.map(_.get[Client])

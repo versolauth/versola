@@ -1,8 +1,8 @@
 package versola.edge.nativeapp
 
+import com.nimbusds.jose.crypto.ECDSASigner
 import com.nimbusds.jose.jwk.gen.ECKeyGenerator
 import com.nimbusds.jose.jwk.{Curve, ECKey}
-import com.nimbusds.jose.crypto.ECDSASigner
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import versola.edge.dpop.{DpopPolicyService, DpopReplayGuard}
@@ -92,7 +92,9 @@ object NativeServiceSpec extends ZIOSpecDefault:
       jwt.serialize()
 
   private def encoded(fields: Map[String, String]): String =
-    fields.map((name, value) => s"${URLEncoder.encode(name, StandardCharsets.UTF_8)}=${URLEncoder.encode(value, StandardCharsets.UTF_8)}").mkString("&")
+    fields.map((name, value) => s"${URLEncoder.encode(name, StandardCharsets.UTF_8)}=${URLEncoder.encode(value, StandardCharsets.UTF_8)}").mkString(
+      "&",
+    )
 
   /** A post to `path` on this edge carrying `body` exactly as given, with the proof when one is given. */
   private def rawRequest(path: String, body: String, contentType: String = FormContentType, proof: Option[String] = None): Request =
@@ -305,7 +307,9 @@ object NativeServiceSpec extends ZIOSpecDefault:
         calls <- h.calls.get
       yield assertTrue(unknown.exists(_.isInstanceOf[NativeError.RateLimited]), calls.size == SlowLimit.burst)
     },
-    test("the limit an edge applies without being told one is 60 a minute with a burst of 20: counting on an operator's edge, refusing on a partner's") {
+    test(
+      "the limit an edge applies without being told one is 60 a minute with a burst of 20: counting on an operator's edge, refusing on a partner's",
+    ) {
       val operators = NativeStartLimit.effective(None, EdgeMode.FirstParty, ClientIpSource.Forwarded)
       val partners = NativeStartLimit.effective(None, EdgeMode.Partner, ClientIpSource.Forwarded)
       assertTrue(
@@ -516,7 +520,17 @@ object NativeServiceSpec extends ZIOSpecDefault:
         _ <- h.service.start(NativeClientId, start)
         names <- h.calls.get.map(_.head.names)
       yield assertTrue(
-        names == List("response_type", "redirect_uri", "code_challenge", "code_challenge_method", "state", "dpop_jkt", "scope", "nonce", "authorization_details"),
+        names == List(
+          "response_type",
+          "redirect_uri",
+          "code_challenge",
+          "code_challenge_method",
+          "state",
+          "dpop_jkt",
+          "scope",
+          "nonce",
+          "authorization_details",
+        ),
       )
     },
     test("a repeated resource is passed on value by value, and a repeated scope is refused") {
@@ -594,7 +608,10 @@ object NativeServiceSpec extends ZIOSpecDefault:
         missing <- failure(h.service.start(NativeClientId, startRequest(device)))
         now <- Clock.instant
         issued = missing.collect { case NativeError.NonceRequired(nonce) => nonce }
-        stale <- failure(h.service.start(NativeClientId, request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = Some("forged"))))))
+        stale <- failure(h.service.start(
+          NativeClientId,
+          request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = Some("forged")))),
+        ))
         accepted <- h.service.start(
           NativeClientId,
           request(startPath(), Map.empty, Some(device.proof(s"$EdgeUrl${startPath()}", nonce = issued))),
@@ -845,7 +862,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a refresh passes on scope and every resource in that order, but never a client id, assertion or secret the device adds") {
-      val body = "client_id=other&resource=https%3A%2F%2Fa.example&refresh_token=rt-1&client_assertion=x&scope=openid&resource=https%3A%2F%2Fb.example&client_secret=s"
+      val body =
+        "client_id=other&resource=https%3A%2F%2Fa.example&refresh_token=rt-1&client_assertion=x&scope=openid&resource=https%3A%2F%2Fb.example&client_secret=s"
       for
         h <- harness()
         _ <- h.service.refresh(NativeClientId, rawRefresh(body))
@@ -861,7 +879,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       for
         h <- harness()
         noProof <- failure(h.service.refresh(NativeClientId, request(s"/native/token/$NativeClientId", Map("refresh_token" -> "rt"), None)))
-        otherGrant <- failure(h.service.refresh(NativeClientId, refreshRequest(device, Map("grant_type" -> "client_credentials", "refresh_token" -> "rt"))))
+        otherGrant <-
+          failure(h.service.refresh(NativeClientId, refreshRequest(device, Map("grant_type" -> "client_credentials", "refresh_token" -> "rt"))))
         explicit <- h.service.refresh(NativeClientId, refreshRequest(device, Map("grant_type" -> "refresh_token", "refresh_token" -> "rt")))
         calls <- h.calls.get
       yield assertTrue(
