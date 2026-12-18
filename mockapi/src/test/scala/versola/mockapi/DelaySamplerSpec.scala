@@ -12,6 +12,7 @@ object DelaySamplerSpec extends ZIOSpecDefault:
   private val write = DelaySampler.make(MixtureWeights.write)
 
   private val RelativeTolerance = 0.10
+
   /** The calibration verdict's tolerance is absolute (versolauth/versola#376), in milliseconds. */
   private val GateToleranceMillis = 2.0
   private val ClampMillis = 50.0

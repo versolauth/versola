@@ -2,9 +2,9 @@ package versola.loadgen.config
 
 import versola.loadgen.provision.CampaignBlueprint
 import versola.util.{Dpop, SecretConfigChecks}
-import zio.config.magnolia.deriveConfig
 import zio.Config
 import zio.Duration
+import zio.config.magnolia.deriveConfig
 import zio.config.typesafe.TypesafeConfigProvider
 import zio.test.*
 
