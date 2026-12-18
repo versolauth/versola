@@ -183,4 +183,35 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           texts.forall(!_.contains("Seq Scan on user_directory")),
         )
       },
+      test("the release of a deleted cell's users finds them by the (cell, user) index, cell by cell, and never reads the whole directory") {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- xa.connect:
+            sql"""INSERT INTO user_directory (user_id, cell_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, CASE WHEN n % 10 = 0 THEN 'move-spec-lost' ELSE 'kz-' || (n % 10) END
+                  FROM generate_series(1, 6000) AS n""".update.run()
+          _ <- xa.connect:
+            sql"""INSERT INTO retired_cells (cell_id, heir, retired_at, release_ordered_at)
+                  VALUES ('move-spec-lost', NULL, now(), now())""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          _ <- xa.connect(sql"ANALYZE retired_cells".update.run())
+          plan = (limit: Int) =>
+            xa.connect:
+              sql"""EXPLAIN SELECT held.user_id FROM retired_cells r
+                    CROSS JOIN LATERAL (
+                      SELECT d.user_id FROM user_directory d WHERE d.cell_id = r.cell_id LIMIT $limit FOR UPDATE SKIP LOCKED
+                    ) held
+                    WHERE r.release_ordered_at IS NOT NULL
+                    LIMIT $limit""".query[String].run().mkString("\n")
+          held <- plan(500)
+          // the cell is emptied, and its row stays: what every later pass reads
+          released <- env.moves.releaseOrphans(1000)
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          emptied <- plan(500)
+        yield assertTrue(
+          released == 600,
+          List(held, emptied).forall(_.contains("user_directory_cell_idx")),
+          List(held, emptied).forall(!_.contains("Seq Scan on user_directory")),
+        )
+      },
     )

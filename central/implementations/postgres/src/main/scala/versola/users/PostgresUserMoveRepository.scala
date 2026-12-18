@@ -210,10 +210,15 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
   override def releaseOrphans(limit: Int): Task[Int] =
     xa.connectMeasured("release-orphaned-users"):
       // one statement, so that the rows that name the users go together with the directory row; the data-modifying parts run whether or not they are read
+      // the users are found cell by cell, each by a bounded range of `user_directory_cell_idx`: joined to the cells as a set, the planner reads the
+      // whole directory, on every pass and for ever after the first order, since the row of an emptied cell stays
       sql"""WITH doomed AS (
-              SELECT user_id FROM user_directory
-              WHERE cell_id IN (SELECT cell_id FROM retired_cells WHERE release_ordered_at IS NOT NULL)
-              LIMIT $limit FOR UPDATE SKIP LOCKED
+              SELECT held.user_id FROM retired_cells r
+              CROSS JOIN LATERAL (
+                SELECT d.user_id FROM user_directory d WHERE d.cell_id = r.cell_id LIMIT $limit FOR UPDATE SKIP LOCKED
+              ) held
+              WHERE r.release_ordered_at IS NOT NULL
+              LIMIT $limit
             ),
             gone_identifiers AS (DELETE FROM identifier_directory WHERE user_id IN (SELECT user_id FROM doomed)),
             gone_events AS (DELETE FROM user_outbox WHERE user_id IN (SELECT user_id FROM doomed)),
