@@ -442,7 +442,10 @@ object RequestObjectSpec extends ZIOSpecDefault:
       for
         missing <- RequestObject.replayKey(body(set("jti", Json.Str("j")), drop("exp"))).either
         text <- RequestObject.replayKey(body(set("jti", Json.Str("j")), set("exp", Json.Str("soon")))).either
-        fractional <- RequestObject.replayKey(body(set("jti", Json.Str("j")), set("exp", Json.Num(BigDecimal(now.getEpochSecond + 60) + BigDecimal("0.0000000001"))))).either
+        fractional <- RequestObject.replayKey(body(
+          set("jti", Json.Str("j")),
+          set("exp", Json.Num(BigDecimal(now.getEpochSecond + 60) + BigDecimal("0.0000000001"))),
+        )).either
       yield assertTrue(
         missing == Left(RequestObject.Error.MissingClaim("exp")),
         text == Left(RequestObject.Error.MalformedClaim("exp")),

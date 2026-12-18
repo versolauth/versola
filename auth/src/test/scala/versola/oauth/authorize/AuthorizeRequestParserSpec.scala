@@ -1,5 +1,6 @@
 package versola.oauth.authorize
 
+import com.nimbusds.jose.jwk.Curve
 import versola.auth.TestEnvConfig
 import versola.oauth.authorize.model.*
 import versola.oauth.client.OAuthConfigurationService
@@ -28,7 +29,6 @@ import zio.json.ast.Json
 import zio.prelude.{NonEmptyList, NonEmptySet}
 import zio.test.*
 
-import com.nimbusds.jose.jwk.Curve
 import java.security.KeyPairGenerator
 import java.security.interfaces.ECPrivateKey
 import java.util.UUID
