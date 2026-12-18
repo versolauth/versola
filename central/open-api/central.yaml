@@ -3157,7 +3157,9 @@ paths:
       summary: Read the topology
       description: |
         The partitions, regions and cells central knows, in one piece. A partition is one
-        jurisdiction (its own issuer, keys and directory; a deployment has one), a region is one
+        jurisdiction (its own issuer, keys and directory). A central serves one: it writes it at its
+        first start (`partition-id` of its configuration, else `default`), and no call creates one.
+        Another jurisdiction is a deployment of its own. A region is one
         metro inside it, and a cell is the capacity unit: one `auth` deployment with its own
         database, holding a fixed set of users. An edge site and a cell are each in one region.
         An installation that registered none of these behaves as it did before they existed. The
@@ -3172,28 +3174,6 @@ paths:
                 $ref: '#/components/schemas/TopologyResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
-
-  /configuration/partitions:
-    post:
-      tags: [Topology]
-      summary: Create a partition
-      description: |
-        Creates the partition of this central. A central serves one partition: a second one, under any id, is refused with `409`.
-        Another jurisdiction is a deployment of its own, with its own central.
-      operationId: createPartition
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/Partition'
-      responses:
-        '201':
-          description: Partition created.
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '409':
-          description: This central already has a partition, with this id or another.
 
   /configuration/regions:
     post:

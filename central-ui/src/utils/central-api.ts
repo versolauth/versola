@@ -1545,10 +1545,6 @@ export async function releaseRetiredCell(cellId: string): Promise<RetiredCellRel
   return request<RetiredCellRelease>('/configuration/cells/retired/release', { method: 'POST', body: { cellId } });
 }
 
-export async function createPartition(id: string): Promise<void> {
-  await requestVoid('/configuration/partitions', { method: 'POST', body: { id } });
-}
-
 export async function createRegion(id: string, partitionId: string): Promise<void> {
   await requestVoid('/configuration/regions', { method: 'POST', body: { id, partitionId } });
 }

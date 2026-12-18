@@ -86,7 +86,7 @@ test('opens a cell: placement, addresses, what is fixed, and a delete that waits
   expect(await axe(page)).toEqual([]);
 });
 
-test('adds a region with a new partition when there is none, then registers a closed cell in it', async ({ page }) => {
+test('adds a region to the partition central has, without asking for one, then registers a closed cell in it', async ({ page }) => {
   const api = await loadAdminApp(page, { path: cellsPath });
 
   await page.getByRole('button', { name: 'Add region' }).click();
@@ -96,12 +96,13 @@ test('adds a region with a new partition when there is none, then registers a cl
   await region.getByLabel('Region ID *').fill('Almaty');
   await expect(region.getByRole('alert')).toContainText('Lowercase letters');
   await region.getByLabel('Region ID *').fill('almaty');
-  await region.getByLabel('Partition ID *').fill('kz');
+  // the partition is central's own, written at its first start: the form neither asks for one nor creates one
+  await expect(region.getByLabel(/Partition/)).toHaveCount(0);
   await region.getByRole('button', { name: 'Add region', exact: true }).click();
 
-  expect((await findRequest(api.requests, 'POST', '/configuration/partitions')).body).toEqual({ id: 'kz' });
-  expect((await findRequest(api.requests, 'POST', '/configuration/regions')).body).toEqual({ id: 'almaty', partitionId: 'kz' });
-  await expect(page.getByRole('region', { name: 'Region almaty' })).toContainText('Partition kz');
+  expect((await findRequest(api.requests, 'POST', '/configuration/regions')).body).toEqual({ id: 'almaty', partitionId: 'default' });
+  expect(api.requests.filter(request => request.pathname === '/configuration/partitions')).toEqual([]);
+  await expect(page.getByRole('region', { name: 'Region almaty' })).toContainText('Partition default');
 
   await page.getByRole('button', { name: '+ Register Cell' }).click();
   const create = panel(page, 'Register cell');
@@ -130,15 +131,13 @@ test('adds a region with a new partition when there is none, then registers a cl
   await expect(page.locator('versola-data-table')).toContainText('kz-1');
 });
 
-test('a region is added to an existing partition without creating one', async ({ page }) => {
+test('a region is added to the partition of the deployment, which the form does not ask for', async ({ page }) => {
   const api = await loadAdminApp(page, { path: cellsPath, state: topology });
 
   await page.getByRole('button', { name: 'Add region' }).click();
   const region = panel(page, 'Add region');
-  await expect(region.getByLabel('Partition *')).toHaveValue('kz');
-  // a central serves one partition: the one it has is the only choice, and no second one is offered
-  await expect(region.getByLabel('Partition *').locator('option')).toHaveText(['kz']);
-  await expect(region.getByLabel('Partition ID *')).toHaveCount(0);
+  // a central serves one partition: nothing to choose
+  await expect(region.getByLabel(/Partition/)).toHaveCount(0);
   await region.getByLabel('Region ID *').fill('almaty');
   await expect(region.getByRole('alert')).toContainText('A region with this ID already exists.');
   await region.getByLabel('Region ID *').fill('aktau');

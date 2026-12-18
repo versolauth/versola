@@ -29,7 +29,7 @@ object TopologyApiSpec extends CentralApiSpec:
   private def publicKey(kid: String): UIO[Json.Obj] =
     CellIdentity.generate(kid).flatMap(_.publicJwk).orDie
 
-  /** The partition is the one the staged central has ([[CellStand.partition]]): a central serves one, so a case cannot make its own. */
+  /** The partition is the one the staged central wrote at start ([[CellStand.partition]]): a central serves one, and nothing creates another. */
   private def ids(central: CentralApi): Task[Ids] =
     for
       partition <- CellStand.partition(central)
@@ -83,21 +83,16 @@ object TopologyApiSpec extends CentralApiSpec:
       central.delete("/configuration/regions", "regionId" -> ids.otherRegion)).ignore
 
   def spec = suite("Central API: topology")(
-    test("a central has one partition: the one it has is refused again, and a second one under another id is refused with 409 and not stored") {
+    test("a central has one partition from its first start, and no call that makes another") {
       for
         central <- api
         ids <- ids(central)
         other <- CentralApi.id("e2e-partition")
-        again <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
-        second <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(other)))
+        created <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(other)))
         region <- central.post("/configuration/regions", region(ids.region, other))
         stored <- central.get("/configuration/topology").flatMap(_.obj).map(_.objs("partitions").flatMap(_.str("id")))
-      yield assertTrue(again.status == Status.Conflict).label("the same id") &&
-        assertTrue(
-          second.status == Status.Conflict,
-          second.body.contains(ids.partition),
-        ).label(s"another id names the one that exists: ${second.body}") &&
-        assertTrue(region.status == Status.BadRequest).label("no region is made in a partition that was refused") &&
+      yield assertTrue(!created.status.isSuccess).label(s"there is no endpoint that creates a partition: ${created.status}") &&
+        assertTrue(region.status == Status.BadRequest).label("no region is made in a partition central does not have") &&
         assertTrue(stored == Chunk(ids.partition)).label("one partition is stored")
     },
     test("a region and a cell are registered, read back, changed and removed, in the order the rules allow") {

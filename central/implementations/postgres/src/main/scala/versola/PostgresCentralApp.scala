@@ -444,6 +444,8 @@ object PostgresCentralApp extends VersolaApp("central"):
       HandoffKeySettings.live >++>
       CellFingerprints.live >++>
       TopologyService.live >++>
+      // the partition of this central is there before anything registers a region in it
+      ZLayer(ZIO.serviceWithZIO[TopologyService](_.ensurePartition)) >++>
       EdgeIdentityService.live >++>
       LocaleCompletenessValidator.live >++> LocaleService.live >++>
       JwksService.live >++>

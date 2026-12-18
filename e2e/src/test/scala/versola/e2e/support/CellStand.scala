@@ -162,21 +162,15 @@ object CellStand:
 
   private val StartTimeout = 4.minutes
 
-  private val Partition = "e2e-stand"
-
-  /** The partition of the staged central: the one it has, or [[Partition]], created now. A central serves one partition, so every spec that registers a
-    * region or a cell does it in this one, whichever spec ran first. */
+  /** The partition of the staged central: the one it wrote at its first start. A central serves one partition and nobody creates one, so every spec that
+    * registers a region or a cell does it in this one. */
   def partition(central: CentralApi): Task[String] =
-    def held = central.get("/configuration/topology").flatMap(_.obj).map(_.objs("partitions").headOption.flatMap(_.str("id")))
-    held.flatMap:
-      case Some(id) => ZIO.succeed(id)
-      case None =>
-        // a spec that runs at the same time may have created it meanwhile: the conflict is not an error, and the one that is stored is the answer
-        central.post(
-          "/configuration/partitions",
-          Json.Obj("id" -> Json.Str(Partition)),
-        ).flatMap(accepted("the stand's partition", _, Status.Conflict)) *>
-          held.someOrFail(RuntimeException("central has no partition after one was created"))
+    central
+      .get("/configuration/topology")
+      .flatMap(_.obj)
+      .map(_.objs("partitions").headOption.flatMap(_.str("id")))
+      .someOrFail(RuntimeException("the staged central has no partition: it writes one at start"))
+
   private val Region = "e2e-stand-region"
 
   /** `postgres { url, user, password }` of the running auth's `env.conf`: the server the second cell's database is made on. */

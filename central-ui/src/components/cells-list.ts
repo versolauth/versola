@@ -3,7 +3,7 @@ import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
 import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region, RetiredCell } from '../types';
-import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, releaseRetiredCell, rotateCellHandoffKey, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
+import { cancelCellRetirement, createCell, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, releaseRetiredCell, rotateCellHandoffKey, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { auditHistoryWarning, auditRefusalText, auditUsersText, holdsAuditHistory } from '../utils/cell-audit';
 import { formatDateTime, formatWithOffset, localZone } from '../utils/date-format';
@@ -44,7 +44,6 @@ const STATES: Array<{ id: CellState; label: string; text: string }> = [
   { id: 'draining', label: 'Draining', text: 'No new users, and the users it holds are being moved to other cells.' },
 ];
 
-const NEW_PARTITION = '__new__';
 
 /** How often the progress of a running rebalance is read again. */
 const REBALANCE_POLL_MS = 5000;
@@ -114,7 +113,6 @@ export class VersolaCellsList extends LitElement {
   @state() private draftCertificates = '';
   @state() private draftPublicKeys = '';
   @state() private draftPartitionId = '';
-  @state() private draftNewPartitionId = '';
   @state() private draftSites: string[] = [];
   @state() private rebalances: CellRebalance[] = [];
   /** The cell the "Move users out" dialog is open for. */
@@ -493,7 +491,7 @@ export class VersolaCellsList extends LitElement {
   private get draftSnapshot(): string {
     return JSON.stringify([
       this.draftId, this.draftRegionId, this.draftState, this.draftWeight, this.draftInternalUrl, this.draftMtlsUrl,
-      this.draftCertificates, this.draftPublicKeys, this.draftPartitionId, this.draftNewPartitionId, [...this.draftSites].sort(),
+      this.draftCertificates, this.draftPublicKeys, this.draftPartitionId, [...this.draftSites].sort(),
     ]);
   }
 
@@ -517,8 +515,7 @@ export class VersolaCellsList extends LitElement {
     this.draftMtlsUrl = cell?.mtlsUrl ?? '';
     this.draftCertificates = (cell?.trustedCertificates ?? []).join('\n');
     this.draftPublicKeys = publicKeysText(cell?.publicKeys ?? []);
-    this.draftPartitionId = this.partitions[0]?.id ?? NEW_PARTITION;
-    this.draftNewPartitionId = '';
+    this.draftPartitionId = this.partitions[0]?.id ?? '';
     this.draftSites = region ? this.edges.filter(edge => edge.regionId === region.id).map(edge => edge.id) : [];
     this.formError = '';
     this.submitted = false;
@@ -562,14 +559,6 @@ export class VersolaCellsList extends LitElement {
   private get publicKeysError(): string {
     if (!this.draftPublicKeys.trim() && !this.submitted) return '';
     return parsePublicKeys(this.draftPublicKeys).error;
-  }
-
-  private get newPartitionError(): string {
-    if (this.draftPartitionId !== NEW_PARTITION) return '';
-    const id = this.draftNewPartitionId.trim();
-    if (!id) return this.submitted ? 'A partition ID is required.' : '';
-    if (!validId(id)) return ID_RULE;
-    return '';
   }
 
   private async handleSubmit(event: Event) {
@@ -657,19 +646,17 @@ export class VersolaCellsList extends LitElement {
   }
 
   private async saveRegion() {
-    if (this.idError || !this.draftId.trim() || this.newPartitionError) return;
-    const fresh = this.draftPartitionId === NEW_PARTITION;
-    const partitionId = fresh ? this.draftNewPartitionId.trim() : this.draftPartitionId;
-    if (!partitionId) return;
+    if (this.idError || !this.draftId.trim()) return;
+    // central writes its one partition at its first start, so there is always one to put the region in
+    const partitionId = this.draftPartitionId || this.partitions[0]?.id;
+    if (!partitionId) {
+      this.formError = 'central reports no partition. Reload the page; it writes one when it starts.';
+      return;
+    }
     const id = this.draftId.trim();
     this.isSaving = true;
     this.formError = '';
     try {
-      if (fresh) {
-        await createPartition(partitionId);
-        this.partitions = [...this.partitions, { id: partitionId }].sort((a, b) => a.id.localeCompare(b.id));
-        this.draftPartitionId = partitionId;
-      }
       await createRegion(id, partitionId);
       this.regions = [...this.regions, { id, partitionId }].sort((a, b) => a.id.localeCompare(b.id));
       dispatchRecordRoute(this, { edit: null, create: false });
@@ -1458,17 +1445,15 @@ export class VersolaCellsList extends LitElement {
           <h3>Region</h3>
           <p class="editor-sub">One metro, a failure domain: the cells and the edge sites of one place. The ID does not change later.</p>
           ${this.field('region-id', 'Region ID *', this.draftId, this.idError, value => this.draftId = value, { placeholder: 'e.g. almaty', hint: ID_RULE, mono: true })}
-          ${this.partitions.length ? html`
+          ${this.partitions.length > 1 ? html`
             <div class="form-group">
               <label for="region-partition">Partition *</label>
               <select id="region-partition" class="compact-input" .value=${this.draftPartitionId} aria-describedby="region-partition-hint"
                 @change=${(e: Event) => this.draftPartitionId = (e.target as HTMLSelectElement).value}>
                 ${this.partitions.map(partition => html`<option value=${partition.id} ?selected=${partition.id === this.draftPartitionId}>${partition.id}</option>`)}
               </select>
-              <div class="hint" id="region-partition-hint">A partition is one jurisdiction, with its own issuer, keys and directory. A deployment has one: another jurisdiction is a deployment of its own.</div>
+              <div class="hint" id="region-partition-hint">A partition is one jurisdiction, with its own issuer, keys and directory. A deployment has one.</div>
             </div>` : ''}
-          ${this.draftPartitionId === NEW_PARTITION ? this.field('region-new-partition', 'Partition ID *', this.draftNewPartitionId, this.newPartitionError,
-            value => this.draftNewPartitionId = value, { placeholder: 'e.g. kz', hint: 'One jurisdiction, with its own issuer, keys and directory. Created with the region.', mono: true }) : ''}
         </div>
       </form>
     `;

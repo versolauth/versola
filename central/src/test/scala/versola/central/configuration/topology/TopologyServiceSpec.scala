@@ -174,38 +174,46 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
 
   def spec = suite("TopologyService")(
     suite("partitions and regions")(
-      test("the first partition of a central is created") {
+      test("a central with no partition writes the one its configuration names at start") {
+        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("kz")))
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
+          _ <- env.repository.createPartition.succeedsWith(true)
+          _ <- env.service.ensurePartition
+        yield assertTrue(env.repository.createPartition.calls == List(kz))
+      },
+      test("a central with no partition and none configured writes `default`") {
         val env = new Env
         for
           _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
           _ <- env.repository.createPartition.succeedsWith(true)
-          result <- env.service.createPartition(kz).either
-        yield assertTrue(result.isRight, env.repository.createPartition.calls == List(kz))
+          _ <- env.service.ensurePartition
+        yield assertTrue(env.repository.createPartition.calls == List(PartitionRecord(TopologyService.DefaultPartition)))
       },
-      test("a partition that already exists is a conflict, and nothing is written") {
-        val env = new Env
-        for
-          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
-          result <- env.service.createPartition(kz).either
-        yield assertTrue(conflict(result), env.repository.createPartition.calls.isEmpty)
-      },
-      test("a second partition is a conflict that names the one the central has, and nothing is written: a central serves one partition") {
-        val env = new Env
-        for
-          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
-          result <- env.service.createPartition(PartitionRecord(PartitionId("uz"))).either
-        yield assertTrue(
-          result.left.exists { case TopologyError.Conflict(message) => message.contains(s"'${kz.id}'"); case _ => false },
-          env.repository.createPartition.calls.isEmpty,
-        )
-      },
-      test("a partition another writer stored between the check and the write is a conflict") {
-        val env = new Env
+      test("another replica that wrote the same partition first is not an error") {
+        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("kz")))
         for
           _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
           _ <- env.repository.createPartition.succeedsWith(false)
-          result <- env.service.createPartition(kz).either
-        yield assertTrue(conflict(result))
+          result <- env.service.ensurePartition.either
+        yield assertTrue(result.isRight)
+      },
+      test("a central that has its partition writes nothing at start, whether the configuration names it or names none") {
+        ZIO
+          .foreach(List(Some("kz"), None)): configured =>
+            val env = new Env(TestCentralConfig.config.copy(partitionId = configured))
+            env.repository.getPartitions.succeedsWith(Vector(kz)) *> env.service.ensurePartition.either.map(_ -> env.repository.createPartition.calls)
+          .map(results => assertTrue(results.forall((result, written) => result.isRight && written.isEmpty)))
+      },
+      test("a central configured with another partition than the one it has does not start, and writes no second one") {
+        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("uz")))
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
+          result <- env.service.ensurePartition.either
+        yield assertTrue(
+          result.left.exists(error => error.getMessage.contains("'uz'") && error.getMessage.contains("'kz'")),
+          env.repository.createPartition.calls.isEmpty,
+        )
       },
       test("a region is created in a partition that exists") {
         val env = new Env

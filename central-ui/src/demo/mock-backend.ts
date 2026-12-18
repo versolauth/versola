@@ -657,7 +657,8 @@ const defaultState: MockConfigState = {
     'tenant-bravo': [{ id: 'bravo-admin', description: { en: 'Bravo admin' }, permissions: ['bravo:read'], active: true }],
   },
   edges: [],
-  partitions: [],
+  // central writes its one partition at its first start
+  partitions: [{ id: 'default' }],
   regions: [],
   cells: [],
   retiredCells: [],
@@ -1672,26 +1673,6 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         return { ...retired, users: retired.users ?? 0, usersMore: retired.usersMore ?? false };
       });
       await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells }));
-      return;
-    }
-
-    if (pathname === '/configuration/partitions' && method === 'POST') {
-      const payload = body as { id: string };
-      if (state.partitions.some(partition => partition.id === payload.id)) {
-        await route.fulfill({ status: 409, contentType: 'text/plain', body: `partition '${payload.id}' already exists` });
-        return;
-      }
-      // a central serves one partition
-      if (state.partitions.length > 0) {
-        await route.fulfill({
-          status: 409,
-          contentType: 'text/plain',
-          body: `this central already has the partition '${state.partitions[0].id}': a central serves one partition, and another jurisdiction is a deployment of its own`,
-        });
-        return;
-      }
-      state.partitions = [...state.partitions, { id: payload.id }];
-      await route.fulfill({ status: 201, body: '' });
       return;
     }
 

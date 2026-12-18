@@ -30,7 +30,6 @@ object TopologyController extends AuditedController:
 
   def endpoints = List(
     getTopologyEndpoint,
-    createPartitionEndpoint,
     createRegionEndpoint,
     deleteRegionEndpoint,
     createCellEndpoint,
@@ -156,16 +155,6 @@ object TopologyController extends AuditedController:
             ),
         )
       yield Response.json(response.toJson)
-    }
-
-  val createPartitionEndpoint =
-    (Method.POST / "configuration" / "partitions").audited(Audit.change("partition", Audit.create)) -> handler { (request: Request) =>
-      for
-        _ <- authorizeBasic(request)
-        body <- request.bodyAs[PartitionRecord]
-        _ <- Audit.target(body.id)
-        response <- answered(Status.Created)(ZIO.serviceWithZIO[TopologyService](_.createPartition(body)))
-      yield response
     }
 
   val createRegionEndpoint =

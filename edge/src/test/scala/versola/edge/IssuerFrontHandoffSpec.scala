@@ -499,4 +499,4 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
         )
       },
     ),
-  )
+  ) @@ TestAspect.sequential
