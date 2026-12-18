@@ -1,15 +1,9 @@
 package versola.e2e.flows.provision
 
 import versola.e2e.support.*
-import versola.loadgen.config.{
-  ProvisionConfig,
-  ProvisionPasskeyConfig,
-  ProvisionPresetConfig,
-  ProvisionResourcesConfig,
-  TargetsConfig,
-}
+import versola.loadgen.config.{ProvisionConfig, ProvisionPasskeyConfig, ProvisionPresetConfig, ProvisionResourcesConfig, TargetsConfig}
 import versola.loadgen.protocol.HttpAdminClient
-import versola.loadgen.provision.{CampaignBlueprint, Provisioner, FlowResources}
+import versola.loadgen.provision.{CampaignBlueprint, FlowResources, Provisioner}
 import zio.*
 import zio.http.{Client, Method, Status}
 import zio.test.*

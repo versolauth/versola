@@ -28,6 +28,7 @@ object PrivateKeyJwtSpec extends E2ESpec:
   private val Fapi2RedirectUri = "https://app.example.test/callback"
   private val ProbeAttempts = 100
   private val ProbeSpacing = 100.millis
+
   /** `FutureLeeway` of the verifier: how far ahead of the server's clock `nbf` and `iat` may be. */
   private val FutureLeeway = 10.seconds
   private val BeyondFutureLeeway = 120.seconds

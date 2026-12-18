@@ -90,7 +90,10 @@ object NativeAppFlowSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & Ed
 
   /** A client registered a moment ago reaches edge's cache and auth's by a notification the registering request does not
     * wait for. An early answer that says "not there yet" is a fresh sync of both and another try, not a result. */
-  private def untilCachesCatchUp[R, A](call: ZIO[R, Throwable, A])(status: A => Status, pending: Set[Status]): ZIO[R & EdgeApi & OAuthClient, Throwable, A] =
+  private def untilCachesCatchUp[R, A](call: ZIO[R, Throwable, A])(
+      status: A => Status,
+      pending: Set[Status],
+  ): ZIO[R & EdgeApi & OAuthClient, Throwable, A] =
     for
       edgeApi <- ZIO.service[EdgeApi]
       authApi <- ZIO.service[OAuthClient]

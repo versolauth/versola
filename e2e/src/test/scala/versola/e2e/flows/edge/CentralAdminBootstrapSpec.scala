@@ -33,7 +33,9 @@ object CentralAdminBootstrapSpec extends ZIOSpec[CentralApi & EdgeApi]:
       for
         central <- ZIO.service[CentralApi]
         listed <- adminClient(central)
-          .repeat(Schedule.spaced(ListingPollInterval) *> Schedule.recurUntil[Option[Json.Obj]](_.exists(_.str("authMethod").contains("tls_client_auth"))))
+          .repeat(
+            Schedule.spaced(ListingPollInterval) *> Schedule.recurUntil[Option[Json.Obj]](_.exists(_.str("authMethod").contains("tls_client_auth"))),
+          )
           .timeout(ListingDeadline)
           .someOrFail(RuntimeException(s"The listing never showed '$AdminClientId' as tls_client_auth"))
       yield assertTrue(
