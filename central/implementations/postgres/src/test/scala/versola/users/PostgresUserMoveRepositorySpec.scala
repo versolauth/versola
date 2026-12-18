@@ -175,13 +175,97 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
                     AND (m.user_id IS NULL OR m.phase = 'done' OR (m.phase = 'failed' AND m.updated_at <= now()))
                   ORDER BY d.user_id LIMIT 1""".query[String].run()
           range <- xa.connect:
-            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id = 'kz-1' ORDER BY user_id DESC LIMIT 1""".query[String].run()
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id >= 'kz-1' AND cell_id <= 'kz-1'
+                  ORDER BY cell_id DESC, user_id DESC LIMIT 1""".query[String].run()
           texts = List(drain, rebalance, range).map(_.mkString("\n"))
         yield assertTrue(
           texts.forall(_.contains("user_directory_cell_idx")),
           texts.forall(!_.contains("Sort")),
           texts.forall(!_.contains("Seq Scan on user_directory")),
         )
+      },
+      test(
+        "the ends of a cell's ids are read from the (cell, user) index even when the cell is most of the table and the newest ids are another cell's",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // the old cell holds four fifths of the table, and every user that registered after them went to another cell: the shape in which a walk of the
+          // primary key backwards looks cheap (a row of the cell in every other) and reads every newer row
+          _ <- xa.connect:
+            sql"""INSERT INTO user_directory (user_id, cell_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, CASE WHEN n <= 40000 THEN 'kz-1' ELSE 'kz-2' END
+                  FROM generate_series(1, 50000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          before <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id = 'kz-1' ORDER BY user_id DESC LIMIT 1""".query[String].run()
+          smallest <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id >= 'kz-1' AND cell_id <= 'kz-1' ORDER BY cell_id, user_id LIMIT 1""".query[
+              String,
+            ].run()
+          largest <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id >= 'kz-1' AND cell_id <= 'kz-1'
+                  ORDER BY cell_id DESC, user_id DESC LIMIT 1""".query[String].run()
+          range <- env.moves.userIdRange(CellId("kz-1"))
+          texts = List(smallest, largest).map(_.mkString("\n"))
+        yield assertTrue(
+          // the shape is the one that matters: the statement this replaced walks the primary key
+          before.mkString("\n").contains("user_directory_pkey"),
+          texts.forall(_.contains("user_directory_cell_idx")),
+          texts.forall(!_.contains("user_directory_pkey")),
+          texts.forall(!_.contains("Seq Scan on user_directory")),
+          range.map(_._2).contains(UserId(UUID.fromString("00000000-0000-7000-8000-000000040000"))),
+        )
+      },
+      test(
+        "the check that a cell holds a user, made when it is retired, reads the (cell, user) index even when the cell is the newer, larger part of the table",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // the cell is four fifths of the table and all its users are newer than the other cell's: ascending by the primary key would read the other's first
+          _ <- xa.connect:
+            sql"""INSERT INTO user_directory (user_id, cell_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, CASE WHEN n <= 10000 THEN 'kz-1' ELSE 'kz-2' END
+                  FROM generate_series(1, 50000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          before <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory WHERE cell_id = 'kz-2' ORDER BY user_id LIMIT 1""".query[String].run()
+          held <- xa.connect:
+            sql"""EXPLAIN SELECT 1 FROM (
+                    (SELECT user_id FROM user_directory WHERE cell_id >= 'kz-2' AND cell_id <= 'kz-2' ORDER BY cell_id, user_id LIMIT 1)
+                    UNION ALL
+                    (SELECT user_id FROM user_directory WHERE cell_id IS NULL AND true ORDER BY user_id LIMIT 1)
+                  ) held LIMIT 1""".query[String].run()
+          text = held.mkString("\n")
+        yield assertTrue(
+          before.mkString("\n").contains("user_directory_pkey"),
+          text.contains("user_directory_cell_idx"),
+          !text.contains("user_directory_pkey"),
+          !text.contains("Seq Scan on user_directory"),
+        )
+      },
+      test("ending an exhausted rebalance reads only its own unfinished moves, by the partial index, and never the directory") {
+        val rebalance = UUID.fromString("00000000-0000-7000-8000-0000000000f1")
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- xa.connect:
+            sql"""INSERT INTO cell_rebalances (id, from_cell, to_cell, requested, started, state, created_at, updated_at)
+                  VALUES ($rebalance, 'kz-1', 'kz-2', 5000, 5000, 'running', now(), now())""".update.run()
+          // a rebalance that moved five thousand users: all done but a handful, as the end of a large one
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id, rebalance_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-1', 'kz-2',
+                         CASE WHEN n % 1000 = 0 THEN 'leaving' ELSE 'done' END, now(), now(), 0, NULL, 'rebalance', now(),
+                         ('00000000-0000-7000-9000-' || lpad(n::text, 12, '0'))::uuid, $rebalance
+                  FROM generate_series(1, 5000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_moves".update.run())
+          lines <- xa.connect:
+            sql"""EXPLAIN UPDATE cell_rebalances SET state = 'done', updated_at = now()
+                  WHERE id = $rebalance AND state = 'running'
+                    AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $rebalance AND phase NOT IN ('done', 'failed'))""".query[
+              String,
+            ].run()
+          text = lines.mkString("\n")
+        yield assertTrue(text.contains("user_moves_open_rebalance_idx"), !text.contains("user_directory"), !text.contains("Seq Scan on user_moves"))
       },
       test("the release of a deleted cell's users finds them by the (cell, user) index, cell by cell, and never reads the whole directory") {
         for

@@ -171,7 +171,8 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         one <- processorOf(first)
         two <- processorOf(second)
         pass <- one.processOnce.fork
-        _ <- ZIO.yieldNow.repeatN(20)
+        // until the first instance has claimed the retirement and asked the cell for the first batch: a fixed number of yields is not that on a busy machine
+        _ <- ZIO.yieldNow.repeatUntil(_ => first.client.exportTombstones.calls.nonEmpty)
         // the first batch is stored with the lease; the second instance polls at the start, in the middle of a batch, and between two batches
         atStart <- two.processOnce
         _ <- TestClock.adjust(10.seconds)

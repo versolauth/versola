@@ -83,19 +83,24 @@ trait CellRebalanceRepository:
   /** Stores `rebalance`. `false`, and nothing stored, when a rebalance of the same cell is running. */
   def create(rebalance: CellRebalance): Task[Boolean]
 
-  /** The rebalances, newest first, with what became of their moves. */
+  /** The rebalances, newest first, with what became of their moves: counted from the moves for a rebalance that is running, and read from what it stored
+    * when it ended for a finished one (counted only for one that ended before it stored them, or with moves still unfinished). */
   def list(limit: Int): Task[Vector[CellRebalanceStatus]]
+
+  /** The rebalances that are running, with what became of their moves so far: no finished rebalance is read or counted. */
+  def listRunning: Task[Vector[CellRebalanceStatus]]
 
   /** The rebalances that are running. */
   def running: Task[Vector[CellRebalance]]
 
-  /** `Running` to `Stopped`. `false` when there is no such rebalance or it is not running. */
+  /** `Running` to `Stopped`. `false` when there is no such rebalance or it is not running. The moves and failures so far are stored with it when none of its
+    * moves is unfinished; otherwise they are counted when read, the unfinished ones being still to end. */
   def stop(id: UUID, now: Instant): Task[Boolean]
 
-  /** `Running` to `Done`, when it has started all it was asked for and none of its moves is unfinished. `false` otherwise. */
+  /** `Running` to `Done`, when it has started all it was asked for and none of its moves is unfinished. `false` otherwise. Stores what it moved and what failed. */
   def finishIfComplete(id: UUID, now: Instant): Task[Boolean]
 
-  /** `Running` to `Done`, when the cell has no user the rebalance may still take (every user has an unfinished move, or failed one in this rebalance, or
-    * failed one after `retryBefore`) and none of its moves is unfinished, whatever it has started: it was asked for more users than it could move.
-    * `false` otherwise. */
-  def finishIfExhausted(id: UUID, now: Instant, retryBefore: Instant): Task[Boolean]
+  /** `Running` to `Done`, when none of its moves is unfinished, whatever it has started. For the caller that has learnt, from [[RebalanceStart.Exhausted]],
+    * that the cell has no user the rebalance may still take: it was asked for more users than it could move. `false` when it is not running or has a move
+    * unfinished. Stores what it moved and what failed. */
+  def finishIfExhausted(id: UUID, now: Instant): Task[Boolean]

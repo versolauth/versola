@@ -196,10 +196,12 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
       def count(query: Frag): Long = query.query[Long].run().head
       // One statement: each of two would read its own snapshot (READ COMMITTED), and a user the placement gives this cell in between would be
       // in neither. Each branch is an `ORDER BY ... LIMIT 1` so that it is an index probe, `user_directory_cell_idx` and the partial
-      // `user_directory_unplaced_idx`: without the order the planner takes a scan of the table for a cell that has many users.
+      // `user_directory_unplaced_idx`: without the order the planner takes a scan of the table for a cell that has many users. The cell's branch is
+      // ordered by the cell as well, with the cell as a range, so that the planner cannot walk the primary key and filter (it does, for a cell that is most of
+      // the table and whose users are newer than a great many of another cell's: it reads all of those, see `UserMoveRepository.userIdRange`).
       def holdsUsers(cell: CellId, withUnplaced: Boolean): Boolean =
         sql"""SELECT 1 FROM (
-                (SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id LIMIT 1)
+                (SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell ORDER BY cell_id, user_id LIMIT 1)
                 UNION ALL
                 (SELECT user_id FROM user_directory WHERE cell_id IS NULL AND $withUnplaced ORDER BY user_id LIMIT 1)
               ) held LIMIT 1""".query[Int].run().nonEmpty

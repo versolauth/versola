@@ -9,7 +9,7 @@
 # by a cell (HandoffSealsForged) and the keys that sign a handoff (versola-handoff-keys.rules.yaml). The second group of this file is the hop edge makes
 # when a sign-in belongs to another cell.
 # Not alerted, because nothing measures it yet: a user directory that cannot be read (the error code `directory_unavailable` is in the log line of the
-# request, not in a metric). A cell that is `draining` and does not empty is CellDrainStalled, from central_cell_users_remaining.
+# request, not in a metric). A cell that is `draining` and does not empty is CellDrainStalled, from central_cell_users_remaining and the moves that finished out of it.
 groups:
   - name: versola-cells
     rules:
@@ -17,12 +17,14 @@ groups:
         expr: |
           max by (namespace, cell) (central_cell_users_remaining) > 0
           and
-          max by (namespace, cell) (central_cell_users_remaining) >= max by (namespace, cell) (central_cell_users_remaining offset 30m)
+          max by (namespace, cell) (central_cell_users_remaining offset 30m) > 0
+          unless on (namespace, cell)
+          sum by (namespace, cell) (increase(central_user_moves_finished_total{outcome="done"}[30m])) > 0
         labels:
           severity: warning
         annotations:
           summary: "Cell {{ $labels.cell }} has not emptied by a single user for 30 minutes in {{ $labels.namespace }}"
-          description: "For 30 minutes the users still to be moved out of cell {{ $labels.cell }} (central_cell_users_remaining, the users the directory still places in a draining cell, or what a rebalance of it has not moved) did not decrease although it is above 0. Every instance of central sets the same value, so the maximum is taken. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+          description: "For 30 minutes cell {{ $labels.cell }} has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
 
       - alert: UserMoveParked
         expr: max by (namespace) (central_user_moves{phase="flipped"}) > 0

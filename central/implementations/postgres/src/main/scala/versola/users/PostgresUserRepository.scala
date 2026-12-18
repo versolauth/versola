@@ -60,14 +60,13 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
               FROM retired_cells r
             ) counted WHERE counted.held > 0""".query[(CellId, Long)].run().toMap
 
-  override def countInCell(cell: CellId, withUnplaced: Boolean): Task[Long] =
-    xa.connectMeasured("count-users-in-cell"):
-      // one statement, so that a user placed meanwhile is counted once and not in neither or both of two snapshots; each branch is an index
-      // range of its own (`user_directory_cell_idx`, and the small partial `user_directory_unplaced_idx`), which an `OR` would not be
-      sql"""SELECT COUNT(*) FROM (
-              SELECT 1 FROM user_directory WHERE cell_id = $cell
+  override def countInCellUpTo(cell: CellId, withUnplaced: Boolean, cap: Long): Task[Long] =
+    xa.connectMeasured("count-users-in-cell-up-to"):
+      // each branch stops at `cap` rows of its index range, so the cost is bounded by `cap` and not by the size of the cell; the sum is cut at `cap` again
+      sql"""SELECT LEAST(COALESCE(SUM(held), 0), $cap)::BIGINT FROM (
+              SELECT COUNT(*) AS held FROM (SELECT 1 FROM user_directory WHERE cell_id = $cell LIMIT $cap) placed
               UNION ALL
-              SELECT 1 FROM user_directory WHERE cell_id IS NULL AND $withUnplaced
+              SELECT COUNT(*) FROM (SELECT 1 FROM user_directory WHERE cell_id IS NULL AND $withUnplaced LIMIT $cap) unplaced
             ) counted""".query[Long].run().head
 
   override def placeUnplaced(cell: CellId, limit: Int): Task[Int] =
@@ -207,16 +206,17 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
   override def delete(id: UserId): Task[Unit] =
     for
       eventId <- secureRandom.nextUUIDv7
-      _ <- xa.transactMeasured("delete-user"):
-        // The cell is read by the delete itself, in the same transaction: once the row is gone nothing else says
-        // which `auth` holds the user, and the event is delivered later.
-        val held = sql"DELETE FROM user_directory WHERE user_id = $id RETURNING cell_id, last_event_id".returning[Deleted].run().headOption
-        // the row's lock was taken by the delete: the event follows the user's previous one
-        enqueueEventSql(
-          id,
-          UserEventIds.after(held.flatMap(_.lastEventId), eventId),
-          OutboxEvent.DeleteUser(userId = id, cell = held.flatMap(_.cellId)),
-        )
+      _ <- retryingDeadlock:
+        xa.transactMeasured("delete-user"):
+          // The cell is read by the delete itself, in the same transaction: once the row is gone nothing else says
+          // which `auth` holds the user, and the event is delivered later.
+          val held = sql"DELETE FROM user_directory WHERE user_id = $id RETURNING cell_id, last_event_id".returning[Deleted].run().headOption
+          // the row's lock was taken by the delete: the event follows the user's previous one
+          enqueueEventSql(
+            id,
+            UserEventIds.after(held.flatMap(_.lastEventId), eventId),
+            OutboxEvent.DeleteUser(userId = id, cell = held.flatMap(_.cellId)),
+          )
     yield ()
 
   override def pendingEvents(id: UserId): Task[Vector[OutboxEvent]] =

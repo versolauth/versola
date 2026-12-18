@@ -313,8 +313,15 @@ tests:
         values: "1000-100x10 0x60"
       - series: "central_cell_users_remaining{namespace=\"stage\", cell=\"kz-2\", pod=\"central-0\"}"
         values: "0x70"
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-3\", outcome=\"done\", pod=\"central-0\"}"
+        values: "0+10x70"
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-5\", outcome=\"done\", pod=\"central-0\"}"
+        values: "0+100x10 1000x60"
+      # moves out of kz-2 only fail: a failed move is not the cell emptying
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-2\", outcome=\"failed\", pod=\"central-1\"}"
+        values: "0+1x70"
     alert_rule_test:
-      # the series are 20 minutes old: nothing is known of 30 minutes ago, and a drain that has just begun is not stalled
+      # the series are 20 minutes old: the cell had nothing to move out 30 minutes ago, and a drain that has just begun is not stalled
       - eval_time: 20m
         alertname: CellDrainStalled
         exp_alerts: []
@@ -327,7 +334,7 @@ tests:
               severity: "warning"
             exp_annotations:
               summary: "Cell kz-2 has not emptied by a single user for 30 minutes in prod"
-              description: "For 30 minutes the users still to be moved out of cell kz-2 (central_cell_users_remaining, the users the directory still places in a draining cell, or what a rebalance of it has not moved) did not decrease although it is above 0. Every instance of central sets the same value, so the maximum is taken. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+              description: "For 30 minutes cell kz-2 has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
       - eval_time: 65m
         alertname: CellDrainStalled
         exp_alerts:
@@ -337,7 +344,7 @@ tests:
               severity: "warning"
             exp_annotations:
               summary: "Cell kz-2 has not emptied by a single user for 30 minutes in prod"
-              description: "For 30 minutes the users still to be moved out of cell kz-2 (central_cell_users_remaining, the users the directory still places in a draining cell, or what a rebalance of it has not moved) did not decrease although it is above 0. Every instance of central sets the same value, so the maximum is taken. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+              description: "For 30 minutes cell kz-2 has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
 
   # a rebalance of prod kz-4 starts at minute 20 with 500 users to move and moves none: the series is 30 minutes old at minute 50
   - interval: 1m
@@ -357,17 +364,51 @@ tests:
               severity: "warning"
             exp_annotations:
               summary: "Cell kz-4 has not emptied by a single user for 30 minutes in prod"
-              description: "For 30 minutes the users still to be moved out of cell kz-4 (central_cell_users_remaining, the users the directory still places in a draining cell, or what a rebalance of it has not moved) did not decrease although it is above 0. Every instance of central sets the same value, so the maximum is taken. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+              description: "For 30 minutes cell kz-4 has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
 
   # a drain that is slow but moves users (one in ten minutes) is not stalled
   - interval: 1m
     input_series:
       - series: "central_cell_users_remaining{namespace=\"prod\", cell=\"kz-6\", pod=\"central-0\"}"
-        values: "1000 1000 1000 1000 1000 1000 1000 1000 1000 1000 999 999 999 999 999 999 999 999 999 999 998 998 998 998 998 998 998 998 998 998 997 997 997 997 997 997 997 997 997 997 996 996 996 996 996 996 996 996 996 996"
+        values: "1000x9 999x9 998x9 997x9 996x9 995x9 994x9"
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-6\", outcome=\"done\", pod=\"central-0\"}"
+        values: "0x9 1x9 2x9 3x9 4x9 5x9 6x9"
     alert_rule_test:
       - eval_time: 45m
         alertname: CellDrainStalled
         exp_alerts: []
+      - eval_time: 65m
+        alertname: CellDrainStalled
+        exp_alerts: []
+
+  # a large cell is drained: the users left are counted up to 10000 and the gauge stays there for hours, while moves finish on two instances of
+  # central (prod kz-7): not stalled. stage kz-7 is the same cell with the moves stopped at minute 20: stalled from minute 50
+  - interval: 1m
+    input_series:
+      - series: "central_cell_users_remaining{namespace=\"prod\", cell=\"kz-7\", pod=\"central-0\"}"
+        values: "10000x90"
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-7\", outcome=\"done\", pod=\"central-0\"}"
+        values: "0+30x90"
+      - series: "central_user_moves_finished_total{namespace=\"prod\", cell=\"kz-7\", outcome=\"done\", pod=\"central-1\"}"
+        values: "0+25x90"
+      - series: "central_cell_users_remaining{namespace=\"stage\", cell=\"kz-7\", pod=\"central-0\"}"
+        values: "10000x90"
+      - series: "central_user_moves_finished_total{namespace=\"stage\", cell=\"kz-7\", outcome=\"done\", pod=\"central-0\"}"
+        values: "0+30x20 600x70"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: CellDrainStalled
+        exp_alerts: []
+      - eval_time: 80m
+        alertname: CellDrainStalled
+        exp_alerts:
+          - exp_labels:
+              namespace: "stage"
+              cell: "kz-7"
+              severity: "warning"
+            exp_annotations:
+              summary: "Cell kz-7 has not emptied by a single user for 30 minutes in stage"
+              description: "For 30 minutes cell kz-7 has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
 
   # --- the handoff edge forwards (group versola-handoff) ---
 

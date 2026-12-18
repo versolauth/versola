@@ -8701,7 +8701,12 @@ components:
             users:
               type: integer
               format: int64
-              description: How many users the directory places in the cell.
+              description: >-
+                How many users the directory places in the cell, counted up to 10000: the exact number of a large cell is a read of every one of its
+                rows, which nothing an operator decides needs. `usersMore` says when there are more.
+            usersMore:
+              type: boolean
+              description: There are more than `users` (the cell holds more than 10000 users).
             moving:
               type: integer
               format: int64
@@ -8713,7 +8718,8 @@ components:
                 How many users left the cell per minute over the last five minutes (or since the first of them left, when that is less, and at least
                 30 seconds), read from the directory's record of departures, so that every instance of central answers the same. Present only for a cell that
                 is `draining` or has a move leaving it. Absent when nobody left the cell in the last two minutes: the rate is unknown, and nothing should be
-                estimated from it. The console divides `users` (or what a rebalance has left to move) by it for the time left.
+                estimated from it. The console divides `users` (or what a rebalance has left to move) by it for the time left, and gives no time left
+                while `usersMore` is true.
             tokens:
               type: integer
               format: int64
@@ -8760,7 +8766,7 @@ components:
                 `sessions-secret`, `session-cookie-secret`, `user-agent-cookie-secret`, `antifraud-subject-secret`, `issuer`, `mutual-tls-external-url`) in which the cell differs from another cell of its
                 partition that answered; empty when it agrees with them or did not answer. Names only one of two cells gives are not
                 compared.
-          required: [users, moving, drainBlockedSettings, settingsDiffer, moveBlockers]
+          required: [users, usersMore, moving, drainBlockedSettings, settingsDiffer, moveBlockers]
     CellHandoffKeyStatus:
       type: object
       description: >-

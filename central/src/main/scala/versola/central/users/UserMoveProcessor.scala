@@ -151,6 +151,9 @@ object UserMoveProcessor:
 
   /** Claims released because the cell the directory named had no user behind them. */
   private val claimsReleased = Metric.counter("central_user_claims_released_total")
+
+  /** Moves that ended, by outcome and by the cell the user was leaving: a closed set, the registered cells. The alert on a drain that does not empty
+    * reads it by cell. */
   private val finished = Metric.counter("central_user_moves_finished_total")
 
   /** Users released from the directory because the cell it placed them in was deleted as lost. */
@@ -460,7 +463,7 @@ object UserMoveProcessor:
         liveAt <- kept.liveAt.fold(Clock.instant)(ZIO.succeed(_))
         _ <- at(Step.Complete, kept)(unlessGone(client.completeDeparture(kept.fromCell, kept.userId, kept.moveId, digest, liveAt)))
         done <- advance(Step.Complete, kept, MovePhase.Kept, MovePhase.Done)
-        _ <- ZIO.when(done)(finished.tagged(MetricLabel("outcome", "done")).increment)
+        _ <- ZIO.when(done)(finished.tagged(MetricLabel("outcome", "done"), MetricLabel("cell", kept.fromCell)).increment)
       yield ()
 
     /** Gives up a move that is before its flip: the move goes to `abandoning` (guarded by the phase this instance saw, which is
@@ -502,7 +505,7 @@ object UserMoveProcessor:
         _ <- ZIO.when(released)(claimReleased(move))
         over <- if released then ZIO.succeed(true) else at(Step.Cleanup, move)(repo.abandoned(userId = move.userId, moveId = move.moveId, now = now))
         _ <- ZIO.when(over):
-          finished.tagged(MetricLabel("outcome", "failed")).increment *>
+          finished.tagged(MetricLabel("outcome", "failed"), MetricLabel("cell", move.fromCell)).increment *>
             ZIO.logWarning(
               s"user move ${move.userId} ${move.fromCell} -> ${move.toCell} was abandoned: ${move.error.getOrElse(MoveError.DepartFailed)}",
             )

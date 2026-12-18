@@ -107,6 +107,21 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       updatedAt = later(id.toLong),
     )
 
+  /** [[UserMoveRepository.startRebalanceMove]] as the user it started, for the cases that do not care how a start that did not happen came about. */
+  private def rebalanceMove(env: UserMoveRepositorySpec.Env)(
+      rebalanceId: UUID,
+      from: CellId,
+      to: CellId,
+      moveId: UUID,
+      cap: Int,
+      now: Instant,
+      retryBefore: Instant,
+      point: UserId,
+  ) =
+    env.moves.startRebalanceMove(rebalanceId, from, to, moveId, cap, now, retryBefore, point).map:
+      case RebalanceStart.Started(user) => Some(user)
+      case _ => None
+
   private def users5(env: UserMoveRepositorySpec.Env) = ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
 
   /** The cells kz-1, kz-2 and kz-3 are registered for the length of each case: a move is started only to a cell that is. */
@@ -1286,6 +1301,16 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             none <- env.moves.userIdRange(kz3)
           yield assertTrue(range.contains((user(1), user(5))), none.isEmpty)
         },
+        test("the ends of a cell's ids are found when the users of another cell have many larger ids, and many smaller ones") {
+          for
+            _ <- ZIO.foreachDiscard(10 to 40)(n => placed(env, user(n), kz2))
+            _ <- ZIO.foreachDiscard(3 to 5)(n => placed(env, user(n), kz1))
+            _ <- ZIO.foreachDiscard(41 to 60)(n => placed(env, user(n), kz3))
+            oldest <- env.moves.userIdRange(kz1)
+            middle <- env.moves.userIdRange(kz2)
+            newest <- env.moves.userIdRange(kz3)
+          yield assertTrue(oldest.contains((user(3), user(5))), middle.contains((user(10), user(40))), newest.contains((user(41), user(60))))
+        },
         test(
           "a move is started from the point given on, in the order of the id, with the reason rebalance, and the count of the rebalance is raised",
         ) {
@@ -1293,9 +1318,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- users5(env)
             created <- env.rebalances.create(r)
-            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(3))
-            second <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(3))
-            third <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(3), retryBefore = t0, point = user(3))
+            first <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(3))
+            second <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(3))
+            third <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(3), retryBefore = t0, point = user(3))
             found <- env.moves.find(user(3))
             listed <- env.rebalances.list(10)
           yield assertTrue(
@@ -1313,8 +1338,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- users5(env)
             _ <- env.rebalances.create(r)
-            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(5))
-            second <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(5))
+            first <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(5))
+            second <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(5))
           yield assertTrue(first.contains(user(5)), second.contains(user(1)))
         },
         test("users with an unfinished move, and users whose last move failed less than retryAfter ago, are skipped") {
@@ -1326,7 +1351,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.moves.start(move(user(2), to = kz3))
             _ <- giveUp(env, user(2), MovePhase.Leaving, MoveError.DepartFailed, later(100))
             taken <- ZIO.foreach(1 to 5)(n =>
-              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(200 + n), retryBefore = later(100 - 1), point = user(1)),
+              rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(200 + n), retryBefore = later(100 - 1), point = user(1)),
             )
           yield assertTrue(taken.flatten == Vector(user(3), user(4), user(5)))
         },
@@ -1337,7 +1362,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.rebalances.create(r)
             _ <- env.moves.start(move(user(1), to = kz3))
             _ <- giveUp(env, user(1), MovePhase.Leaving, MoveError.DepartFailed, later(100))
-            taken <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(800), retryBefore = later(200), point = user(1))
+            taken <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(800), retryBefore = later(200), point = user(1))
           yield assertTrue(taken.contains(user(1)))
         },
         test("a user whose last move failed in this rebalance is not offered again by it, and is by the next one") {
@@ -1346,18 +1371,18 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- ZIO.foreachDiscard(1 to 2)(n => placed(env, user(n), kz1))
             _ <- env.rebalances.create(r)
-            first <- env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(1)), cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            first <- rebalanceMove(env)(r.id, kz1, kz2, moveIdOf(user(1)), cap = 9, now = later(1), retryBefore = t0, point = user(1))
             _ <- giveUpStarted(env, user(1), moveIdOf(user(1)), MovePhase.Leaving, MoveError.ArriveFailed, later(2))
             // the retry time has passed, and still the rebalance that saw it fail leaves it alone: the next candidate is the other user, then nobody
             second <-
-              env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(2)), cap = 9, now = later(900), retryBefore = later(800), point = user(1))
+              rebalanceMove(env)(r.id, kz1, kz2, moveIdOf(user(2)), cap = 9, now = later(900), retryBefore = later(800), point = user(1))
             _ <- giveUpStarted(env, user(2), moveIdOf(user(2)), MovePhase.Leaving, MoveError.ArriveFailed, later(901))
             third <-
-              env.moves.startRebalanceMove(r.id, kz1, kz2, UUID.randomUUID(), cap = 9, now = later(1800), retryBefore = later(1700), point = user(1))
+              rebalanceMove(env)(r.id, kz1, kz2, UUID.randomUUID(), cap = 9, now = later(1800), retryBefore = later(1700), point = user(1))
             // a cell has one running rebalance at a time
             _ <- env.rebalances.stop(r.id, later(1799))
             _ <- env.rebalances.create(next)
-            other <- env.moves.startRebalanceMove(
+            other <- rebalanceMove(env)(
               next.id,
               kz1,
               kz2,
@@ -1369,13 +1394,30 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             )
           yield assertTrue(first.contains(user(1)), second.contains(user(2)), third.isEmpty, other.contains(user(1)))
         },
+        test("a target that is not registered, or has a retirement, takes nobody, and the cell is not said to be exhausted for it") {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            gone <- env.moves.startRebalanceMove(r.id, kz1, CellId("kz-9"), drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.fixtures.retiring(kz2)
+            retiring <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(2), retryBefore = t0, point = user(1))
+            open <- env.moves.startRebalanceMove(r.id, kz1, kz3, drainMoveId, cap = 9, now = later(3), retryBefore = t0, point = user(1))
+            listed <- env.rebalances.list(10)
+          yield assertTrue(
+            gone == RebalanceStart.NotStarted,
+            retiring == RebalanceStart.NotStarted,
+            open == RebalanceStart.Started(user(1)),
+            listed.map(_.rebalance.started) == Vector(1),
+          )
+        },
         test("at most cap moves of the rebalance leave the cell at a time") {
           val r = rebalance(1, requested = 5)
           for
             _ <- users5(env)
             _ <- env.rebalances.create(r)
             started <- ZIO.foreach(1 to 5)(_ =>
-              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = user(1)),
+              rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = user(1)),
             )
           yield assertTrue(started.flatten.size == 2)
         },
@@ -1385,13 +1427,13 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- users5(env)
             _ <- env.rebalances.create(r)
             started <- ZIO.foreachPar(1 to 8)(_ =>
-              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1)),
+              rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1)),
             )
             listed <- env.rebalances.list(10)
           yield assertTrue(started.flatten.size == 3, started.flatten.distinct.size == 3, listed.map(_.rebalance.started) == Vector(3))
         },
         test(
-          "a rebalance that has started fewer than it was asked for ends as done once the cell has nobody left to take and no move is unfinished",
+          "a rebalance that has started fewer than it was asked for ends as done once the search finds nobody left to take and no move is unfinished",
         ) {
           val r = rebalance(1, requested = 5)
           for
@@ -1400,17 +1442,25 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.rebalances.create(r)
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(2), retryBefore = t0, point = user(1))
-            // both are taken, and their moves are unfinished
-            whileMoving <- env.rebalances.finishIfExhausted(r.id, later(3), t0)
+            // both are taken: the search finds nobody, but their moves are unfinished
+            whileMoving <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(3), retryBefore = t0, point = user(1))
+            notEnded <- env.rebalances.finishIfExhausted(r.id, later(3))
             // both fail in this rebalance, which then offers neither again
             _ <- giveUpStarted(env, user(1), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
             _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
-            ended <- env.rebalances.finishIfExhausted(r.id, later(5), later(3))
+            nobody <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(5), retryBefore = later(3), point = user(1))
+            ended <- env.rebalances.finishIfExhausted(r.id, later(5))
             listed <- env.rebalances.list(10)
-          yield assertTrue(!whileMoving, ended, listed.map(_.rebalance.state) == Vector(RebalanceState.Done))
+          yield assertTrue(
+            whileMoving == RebalanceStart.Exhausted,
+            !notEnded,
+            nobody == RebalanceStart.Exhausted,
+            ended,
+            listed.map(l => (l.rebalance.state, l.moved, l.failed)) == Vector((RebalanceState.Done, 0L, 2L)),
+          )
         },
         test(
-          "a rebalance is not ended as exhausted while the cell has a user it may take, one that failed in it is not one, and a stopped one stays stopped",
+          "the search says the cell is exhausted only when it read all of it: a user it may take, one that failed in the rebalance, and a cell it gave up on",
         ) {
           val r = rebalance(1, requested = 5)
           for
@@ -1419,14 +1469,40 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- env.rebalances.create(r)
             _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
             _ <- giveUpStarted(env, user(1), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(2))
-            // user 2 has no move: there is a candidate
-            withCandidate <- env.rebalances.finishIfExhausted(r.id, later(3), later(2))
-            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(4), retryBefore = later(2), point = user(1))
-            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(5))
-            // both failed in this rebalance: it offers neither again
-            ended <- env.rebalances.finishIfExhausted(r.id, later(6), later(5))
-            again <- env.rebalances.finishIfExhausted(r.id, later(7), later(5))
-          yield assertTrue(!withCandidate, ended, !again)
+            // user 2 has no move: there is a candidate, but the cap is reached, so nothing is started and nothing is said of the cell
+            fromPoint <-
+              env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(2)), cap = 0, now = later(3), retryBefore = later(2), point = user(2))
+            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, moveIdOf(user(2)), cap = 9, now = later(4), retryBefore = later(2), point = user(1))
+            _ <- giveUpStarted(env, user(2), moveIdOf(user(2)), MovePhase.Leaving, MoveError.DepartFailed, later(5))
+            // both failed in this rebalance: it offers neither again, from whatever point it looks
+            nobodyFromStart <-
+              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(6), retryBefore = later(5), point = user(1))
+            nobodyFromEnd <-
+              env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(6), retryBefore = later(5), point = user(2))
+            ended <- env.rebalances.finishIfExhausted(r.id, later(7))
+            again <- env.rebalances.finishIfExhausted(r.id, later(8))
+          yield assertTrue(
+            fromPoint == RebalanceStart.NotStarted,
+            nobodyFromStart == RebalanceStart.Exhausted,
+            nobodyFromEnd == RebalanceStart.Exhausted,
+            ended,
+            !again,
+          )
+        },
+        test(
+          "a candidate beyond the batches one call reads is not exhaustion: nothing is started, the call says so, and the rebalance is not ended",
+        ) {
+          val r = rebalance(1, requested = 5)
+          val behind = env.bounds.batch * env.bounds.rounds
+          for
+            _ <- ZIO.foreachDiscard(1 to behind + 1)(n => placed(env, user(n), kz1))
+            _ <- ZIO.foreachDiscard(1 to behind)(n => env.moves.start(move(user(n), to = kz3)))
+            _ <- env.rebalances.create(r)
+            // the user that may be taken is the last, further than `rounds` batches from either the point or the start
+            gaveUp <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(1), retryBefore = t0, point = user(1))
+            // from a point next to it, the search finds it
+            found <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(3), retryBefore = t0, point = user(behind + 1))
+          yield assertTrue(gaveUp == RebalanceStart.NotStarted, found == RebalanceStart.Started(user(behind + 1)))
         },
         test("a rebalance that is stopped, done, or unknown starts nothing") {
           val r = rebalance(1)
@@ -1434,9 +1510,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             _ <- users5(env)
             _ <- env.rebalances.create(r)
             stopped <- env.rebalances.stop(r.id, later(1))
-            afterStop <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
+            afterStop <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
             unknown <-
-              env.moves.startRebalanceMove(UUID.randomUUID(), kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
+              rebalanceMove(env)(UUID.randomUUID(), kz1, kz2, drainMoveId, cap = 4, now = later(2), retryBefore = t0, point = user(1))
             stoppedAgain <- env.rebalances.stop(r.id, later(3))
           yield assertTrue(stopped, afterStop.isEmpty, unknown.isEmpty, !stoppedAgain)
         },
@@ -1455,8 +1531,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- users5(env)
             _ <- env.rebalances.create(r)
-            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
-            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
             whileMoving <- env.rebalances.finishIfComplete(r.id, later(2))
             _ <- env.moves.advance(
               userId = user(1),
@@ -1477,12 +1553,91 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             listed.map(l => (l.rebalance.state, l.moved, l.failed, l.remaining)) == Vector((RebalanceState.Done, 1L, 1L, 0L)),
           )
         },
+        test("what a rebalance moved and what failed in it reads the same after it ended as before, with the moves no longer counted") {
+          val r = rebalance(1, requested = 2)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(3),
+              notBefore = later(3),
+            )
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(3))
+            before <- env.rebalances.list(10)
+            running <- env.rebalances.listRunning
+            _ <- env.rebalances.finishIfComplete(r.id, later(4))
+            // the user's next move takes it out of a running rebalance's count (above); a finished one keeps what it stored
+            _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(5)))
+            after <- env.rebalances.list(10)
+            noneRunning <- env.rebalances.listRunning
+          yield assertTrue(
+            before.map(l => (l.moved, l.failed)) == Vector((1L, 1L)),
+            running == before,
+            after.map(l => (l.rebalance.state, l.moved, l.failed)) == Vector((RebalanceState.Done, 1L, 1L)),
+            noneRunning.isEmpty,
+          )
+        },
+        test("a rebalance that is stopped stores what it moved when none of its moves is unfinished, and counts them while one is") {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(2),
+              notBefore = later(2),
+            )
+            stopped <- env.rebalances.stop(r.id, later(3))
+            // the move of user 2 is still in flight: it finishes after the stop, and the listing follows it
+            whileInFlight <- env.rebalances.list(10)
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
+            afterwards <- env.rebalances.list(10)
+          yield assertTrue(
+            stopped,
+            whileInFlight.map(l => (l.rebalance.state, l.moved, l.failed)) == Vector((RebalanceState.Stopped, 1L, 0L)),
+            afterwards.map(l => (l.moved, l.failed)) == Vector((1L, 1L)),
+          )
+        },
+        test("a rebalance that is stopped with nothing in flight keeps the numbers it stopped with") {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(2),
+              notBefore = later(2),
+            )
+            before <- env.rebalances.list(10)
+            _ <- env.rebalances.stop(r.id, later(3))
+            _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(5)))
+            after <- env.rebalances.list(10)
+          yield assertTrue(
+            before.map(l => (l.moved, l.failed)) == Vector((1L, 0L)),
+            after.map(l => (l.rebalance.state, l.moved, l.failed)) == Vector((RebalanceState.Stopped, 1L, 0L)),
+          )
+        },
         test("it is not done while it has started fewer than it was asked for") {
           val r = rebalance(1, requested = 3)
           for
             _ <- users5(env)
             _ <- env.rebalances.create(r)
-            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
             _ <- env.moves.advance(
               userId = user(1),
               moveId = moveIdOf(user(1)),
@@ -1499,7 +1654,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           for
             _ <- placed(env, user(1), kz1)
             _ <- env.rebalances.create(r)
-            _ <- env.moves.startRebalanceMove(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
             _ <- env.moves.advance(
               userId = user(1),
               moveId = moveIdOf(user(1)),

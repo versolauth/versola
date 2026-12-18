@@ -71,7 +71,9 @@ object CellRebalanceServiceSpec extends ZIOSpecDefault, ZIOStubs:
     )
     val ready: UIO[Unit] =
       topology.getCells.succeedsWith(registered) *> topology.getRegions.succeedsWith(regions) *> rebalances.running.succeedsWith(rebalancing) *>
-        rebalances.create.succeedsWith(true) *> random.nextUUIDv7.succeedsWith(rebalanceId) *> users.countInCell.succeedsWith(held)
+        rebalances.create.succeedsWith(true) *> random.nextUUIDv7.succeedsWith(rebalanceId) *> users.countInCellUpTo.returnsZIO((_, _, cap) =>
+          ZIO.succeed(math.min(held, cap)),
+        )
 
   private def start(env: Env, from: String, to: Option[String], count: Int) =
     env.ready *> env.service.start(CellId(from), to.map(CellId(_)), count).either
@@ -140,8 +142,8 @@ object CellRebalanceServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- start(configured, "kz-1", Some("kz-2"), 3)
         _ <- start(other, "kz-1", Some("kz-2"), 3)
       yield assertTrue(
-        configured.users.countInCell.calls == List((CellId("kz-1"), true)),
-        other.users.countInCell.calls == List((CellId("kz-1"), false)),
+        configured.users.countInCellUpTo.calls == List((CellId("kz-1"), true, 4L)),
+        other.users.countInCellUpTo.calls == List((CellId("kz-1"), false, 4L)),
       )
     },
     test("a cell that is not registered, as the source or as the target, is refused") {

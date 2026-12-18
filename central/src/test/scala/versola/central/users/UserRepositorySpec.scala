@@ -277,13 +277,13 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           deletes.toSet == Set(OutboxEvent.DeleteUser(userId = userId1, cell = Some(cell)), OutboxEvent.DeleteUser(userId = userId2, cell = None)),
         )
       },
-      test("countInCell counts the users of no cell with those of the cell when asked to, and not otherwise") {
+      test("countInCellUpTo counts the users of no cell with those of the cell when asked to, and not otherwise") {
         for
           _ <- createIn(env, userId1, Some(cell), email)
           _ <- create(env, userId2, phone)
-          without <- env.repository.countInCell(cell, withUnplaced = false)
-          withThem <- env.repository.countInCell(cell, withUnplaced = true)
-          other <- env.repository.countInCell(otherCell, withUnplaced = false)
+          without <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 1000L)
+          withThem <- env.repository.countInCellUpTo(cell, withUnplaced = true, cap = 1000L)
+          other <- env.repository.countInCellUpTo(otherCell, withUnplaced = false, cap = 1000L)
         yield assertTrue(without == 1L, withThem == 2L, other == 0L)
       },
       test("placeUnplaced gives the cell to the users that have none, at most limit at a time, and leaves the others as they are") {
@@ -350,23 +350,37 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           queued.map(_.id).distinct.size == queued.size,
         )
       },
-      test("countInCell counts none for a cell without users") {
+      test("countInCellUpTo counts none for a cell without users") {
         for
           _ <- createIn(env, userId1, Some(otherCell), email)
-          held <- env.repository.countInCell(cell, withUnplaced = false)
+          held <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 1000L)
         yield assertTrue(held == 0L)
       },
-      test("countInCell counts the users of the cell, and not those of another cell or of no cell") {
+      test("countInCellUpTo counts the users of the cell, and not those of another cell or of no cell") {
         for
           _ <- createIn(env, userId1, Some(cell), email)
           _ <- createIn(env, userId2, Some(cell), phone)
           _ <- createIn(env, userId3, Some(otherCell), otherPhone)
           _ <- create(env, UserId(UUID.fromString("00000000-0000-0000-0000-000000000004")), login)
-          held <- env.repository.countInCell(cell, withUnplaced = false)
-          other <- env.repository.countInCell(otherCell, withUnplaced = false)
+          held <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 1000L)
+          other <- env.repository.countInCellUpTo(otherCell, withUnplaced = false, cap = 1000L)
           _ <- env.repository.delete(userId1)
-          afterDelete <- env.repository.countInCell(cell, withUnplaced = false)
+          afterDelete <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 1000L)
         yield assertTrue(held == 2L, other == 1L, afterDelete == 1L)
+      },
+      test("countInCellUpTo counts exactly below the cap, stops at the cap, and counts the users of no cell only when asked to") {
+        for
+          _ <- createIn(env, userId1, Some(cell), email)
+          _ <- createIn(env, userId2, Some(cell), phone)
+          _ <- createIn(env, userId3, Some(otherCell), otherPhone)
+          _ <- create(env, UserId(UUID.fromString("00000000-0000-0000-0000-000000000004")), login)
+          above <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 3L)
+          exact <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 2L)
+          capped <- env.repository.countInCellUpTo(cell, withUnplaced = false, cap = 1L)
+          withThem <- env.repository.countInCellUpTo(cell, withUnplaced = true, cap = 10L)
+          cappedWithThem <- env.repository.countInCellUpTo(cell, withUnplaced = true, cap = 2L)
+          none <- env.repository.countInCellUpTo(CellId("kz-3"), withUnplaced = false, cap = 5L)
+        yield assertTrue(above == 2L, exact == 2L, capped == 1L, withThem == 3L, cappedWithThem == 2L, none == 0L)
       },
       test("deleteEvent drops a dispatched event from the outbox") {
         for

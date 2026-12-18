@@ -5,7 +5,7 @@ import { heirCandidates, retirementFailureText, retirementPercent, retirementPro
 const retirement = (copied: number, total: number | null): CellRetirement =>
   ({ id: 'r1', heir: 'b', state: 'running', copied, total, failure: null, startedAt: '2026-11-29T10:00:00Z', updatedAt: '2026-11-29T10:01:00Z' });
 const cell = (id: string, regionId: string, extra: Partial<CellStatus> = {}): CellStatus =>
-  ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state: 'closed', weight: 0, publicKeys: [], users: 0, moving: 0, ...extra });
+  ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state: 'closed', weight: 0, publicKeys: [], users: 0, usersMore: false, moving: 0, ...extra });
 const regions: Region[] = [{ id: 'almaty', partitionId: 'kz' }, { id: 'tashkent', partitionId: 'uz' }];
 
 describe('retirement text', () => {

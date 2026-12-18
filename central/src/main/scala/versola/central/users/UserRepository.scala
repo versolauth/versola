@@ -19,9 +19,11 @@ trait UserRepository:
   /** The user an identifier belongs to, in any cell. */
   def findByIdentifier(identifier: DirectoryIdentifier): Task[Option[UserDirectoryRecord]]
 
-  /** How many users the directory places in `cell`. Users of another cell are not counted; users of no cell are, when `withUnplaced`
-    * (the cell is the one the configured `auth` is, see [[UserPlacement]]), and are not otherwise. */
-  def countInCell(cell: CellId, withUnplaced: Boolean): Task[Long]
+  /** How many users the directory places in `cell`, reading at most `cap` of them: the answer is the count, or `cap` when there are `cap` or more. Users of
+    * another cell are not counted; users of no cell are, when `withUnplaced` (the cell is the one the configured `auth` is, see [[UserPlacement]]), and are
+    * not otherwise. The cost is bounded by `cap`, not by the size of the cell: nothing needs the exact number of a large cell, and a count of every row of
+    * one costs seconds. */
+  def countInCellUpTo(cell: CellId, withUnplaced: Boolean, cap: Long): Task[Long]
 
   /** How many users the directory places in each cell that was deleted (`retired_cells`), counted up to `cap` each; a deleted cell that holds none is
     * not in the answer. Those are the users of cells deleted as lost. */

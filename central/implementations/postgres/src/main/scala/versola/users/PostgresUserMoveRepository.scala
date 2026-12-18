@@ -14,6 +14,7 @@ import versola.central.users.{
   MovePhase,
   MoveReason,
   MoveStart,
+  RebalanceStart,
   UserId,
   UserMove,
   UserMoveRepository,
@@ -44,6 +45,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
   private case class WindowCount(users: Long, earliest: Option[Instant], latest: Option[Instant]) derives DbCodec
   private case class RebalanceProgress(requested: Int, started: Int, state: String) derives DbCodec
   private case class Blocked(userId: UserId, error: String) derives DbCodec
+
+  /** How a walk over the cell's users ended: on a candidate, at the end of the cell's ids, or after its batches were used up. */
+  private enum Walk:
+    case Found(user: UserId)
+    case End
+    case GaveUp
+
   private case class Batch(found: Option[UserId], last: Option[UserId], size: Int) derives DbCodec
 
   override def find(userId: UserId): Task[Option[UserMove]] =
@@ -74,6 +82,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     * Lock order: see [[versola.central.configuration.topology.TopologyRepository.createCell]]; only this one row of `cells` is locked. */
   private def targetOf(to: CellId)(using DbCon): MoveStart =
     if sql"SELECT id FROM cells WHERE id = $to FOR SHARE".query[String].run().isEmpty then MoveStart.TargetGone
+    else if sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to".query[Long].run().head > 0 then MoveStart.TargetRetiring
+    else MoveStart.Started
+
+  /** The same answer without the lock: for a refusal before work that is not worth doing for a target that is gone or retiring. It decides nothing: a target
+    * seen open here may be retired a moment later, which [[targetOf]], taken right before the move is recorded, is what guards. */
+  private def targetSeen(to: CellId)(using DbCon): MoveStart =
+    if sql"SELECT id FROM cells WHERE id = $to".query[String].run().isEmpty then MoveStart.TargetGone
     else if sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to".query[Long].run().head > 0 then MoveStart.TargetRetiring
     else MoveStart.Started
 
@@ -282,7 +297,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       point: UserId,
   ): Task[Option[UserId]] =
     xa.transactMeasured("start-drain-move"):
-      startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point)
+      startMove(MoveReason.Drain, rebalance = None, from, to, moveId, cap, now, retryBefore, point) match
+        case RebalanceStart.Started(user) => Some(user)
+        case _ => None
 
   override def startRebalanceMove(
       rebalanceId: UUID,
@@ -293,15 +310,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       now: Instant,
       retryBefore: Instant,
       point: UserId,
-  ): Task[Option[UserId]] =
+  ): Task[RebalanceStart] =
     xa.transactMeasured("start-rebalance-move"):
       startMove(MoveReason.Rebalance, Some(rebalanceId), from, to, moveId, cap, now, retryBefore, point)
 
   override def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]] =
     xa.connectMeasured("user-id-range-of-cell"):
-      // both served by user_directory (cell_id, user_id): the first and the last entry of the cell
-      val smallest = sql"SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id LIMIT 1".query[UserId].run().headOption
-      val largest = sql"SELECT user_id FROM user_directory WHERE cell_id = $cell ORDER BY user_id DESC LIMIT 1".query[UserId].run().headOption
+      // the first and the last entry of the cell in user_directory (cell_id, user_id). The range form and the order by the cell as well keep the planner off the
+      // primary key: with `cell_id = $cell ORDER BY user_id [DESC] LIMIT 1` it walks the key and filters, which for a cell whose users are older than a
+      // great many of another cell's reads all of those (469 ms for 4.3 million rows)
+      val smallest = sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
+                           ORDER BY cell_id, user_id LIMIT 1""".query[UserId].run().headOption
+      val largest = sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
+                          ORDER BY cell_id DESC, user_id DESC LIMIT 1""".query[UserId].run().headOption
       smallest.zip(largest)
 
   /** The one place a move that is paced by cell is started, for the drain and for a rebalance: one at a time per cell across the
@@ -317,7 +338,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       now: Instant,
       retryBefore: Instant,
       point: UserId,
-  )(using DbTx): Option[UserId] =
+  )(using DbTx): RebalanceStart =
     val lockKey = s"drain:$from"
     // a user whose last move failed in this very rebalance is not taken again by it; the nil id is no rebalance's, so a drain skips nobody
     val thisRebalance = rebalance.getOrElse(UUID(0L, 0L))
@@ -328,13 +349,15 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     val active = sql"""SELECT COUNT(*) FROM user_moves
                        WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')"""
       .query[Long].run().head
-    if !wanted || active >= cap || targetOf(to) != MoveStart.Started then None
+    // the target is looked at here without a lock, so that a target that is gone is refused before a search of the cell; the row is locked only once a user
+    // is found (below), so that the search, which reads up to `rounds` batches, does not hold it against a change of the cell
+    if !wanted || active >= cap || targetSeen(to) != MoveStart.Started then RebalanceStart.NotStarted
     else
       // A bounded batch of the cell's directory rows from `start` on, in the order of the id, each joined to its move by the primary key, so that the cost
       // does not depend on how many moves the table has ever held (a join of the whole directory of the cell against it read all of them). The first of the
       // batch that may be moved is the candidate; when none is, the next batch begins after the batch's last row.
-      @tailrec def candidate(start: UserId, inclusive: Boolean, rounds: Int): Option[UserId] =
-        if rounds == 0 then None
+      @tailrec def candidate(start: UserId, inclusive: Boolean, rounds: Int): Walk =
+        if rounds == 0 then Walk.GaveUp
         else
           val batch = sql"""WITH nxt AS MATERIALIZED (
                               SELECT user_id FROM user_directory
@@ -348,39 +371,47 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
                                    (SELECT user_id FROM nxt ORDER BY user_id DESC LIMIT 1),
                                    (SELECT COUNT(*) FROM nxt)""".query[Batch].run().head
           batch.found match
-            case Some(found) => Some(found)
+            case Some(found) => Walk.Found(found)
             // the batch was the end of the cell's ids
-            case None if batch.size < bounds.batch => None
+            case None if batch.size < bounds.batch => Walk.End
             case None =>
               batch.last match
                 case Some(last) => candidate(start = last, inclusive = false, rounds = rounds - 1)
-                case None => None
+                case None => Walk.End
       val first = UserId(UUID(0L, 0L))
-      val chosen =
-        candidate(start = point, inclusive = true, rounds = bounds.rounds)
-          .orElse(candidate(start = first, inclusive = true, rounds = bounds.rounds))
-      chosen.flatMap: userId =>
-        val move = UserMove(
-          userId = userId,
-          fromCell = from,
-          toCell = to,
-          phase = MovePhase.Leaving,
-          startedAt = now,
-          updatedAt = now,
-          attempts = 0,
-          error = None,
-          reason = reason,
-          notBefore = now,
-          departedAt = None,
-          moveId = moveId,
-          digest = None,
-          liveAt = None,
-        )
-        Option.when(upsert(move)):
-          rebalance.foreach: id =>
-            sql"UPDATE user_moves SET rebalance_id = $id WHERE user_id = $userId".update.run()
-            sql"UPDATE cell_rebalances SET started = started + 1, updated_at = $now WHERE id = $id".update.run()
-          userId
+      // The walk from the start of the cell's ids that ends on a short batch has read every user of the cell, so it is the one that says nobody is left; the
+      // one from the point is only where to look first. A walk that used up its batches says nothing about the rest.
+      val walk = candidate(start = point, inclusive = true, rounds = bounds.rounds) match
+        case found: Walk.Found => found
+        case _ => candidate(start = first, inclusive = true, rounds = bounds.rounds)
+      walk match
+        case Walk.End => RebalanceStart.Exhausted
+        case Walk.GaveUp => RebalanceStart.NotStarted
+        // the target's row is locked from here to the end of the transaction, so that a retirement of it is either seen now or waits for this move to be recorded
+        case Walk.Found(_) if targetOf(to) != MoveStart.Started => RebalanceStart.NotStarted
+        case Walk.Found(userId) =>
+          val move = UserMove(
+            userId = userId,
+            fromCell = from,
+            toCell = to,
+            phase = MovePhase.Leaving,
+            startedAt = now,
+            updatedAt = now,
+            attempts = 0,
+            error = None,
+            reason = reason,
+            notBefore = now,
+            departedAt = None,
+            moveId = moveId,
+            digest = None,
+            liveAt = None,
+          )
+          if upsert(move) then
+            rebalance.foreach: id =>
+              sql"UPDATE user_moves SET rebalance_id = $id WHERE user_id = $userId".update.run()
+              sql"UPDATE cell_rebalances SET started = started + 1, updated_at = $now WHERE id = $id".update.run()
+            RebalanceStart.Started(userId)
+          else RebalanceStart.NotStarted
 
   override def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean] =
     xa.transactMeasured("release-user-claim"):

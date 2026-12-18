@@ -402,7 +402,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(cell, closed, draining))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- env.retirements.create.succeedsWith(RetirementStart.Started)
@@ -419,7 +419,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.retirements.create.calls.map(_.cellId) == List(closed.id),
           env.repository.retireCell.calls.isEmpty,
           // The state rule is first: a cell that is not closed is refused without the directory being asked.
-          env.users.countInCell.calls.map(_._1) == List(closed.id),
+          env.users.countInCellUpTo.calls.map(_._1) == List(closed.id),
         )
       },
       test("a closed cell that the directory still places users in is refused with their number, and nothing is deleted") {
@@ -428,12 +428,27 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(closed))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(3L)
+          _ <- env.users.countInCellUpTo.succeedsWith(3L)
           result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(
           conflict(result),
           result.left.exists(_.asInstanceOf[TopologyError].message.contains("3 user")),
-          env.users.countInCell.calls.map(_._1) == List(closed.id),
+          env.users.countInCellUpTo.calls.map(_._1) == List(closed.id),
+          env.repository.retireCell.calls.isEmpty,
+        )
+      },
+      test("a closed cell with many users is refused with an \"at least\" number, and the directory is read only up to the bound") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+        for
+          _ <- env.stored(cells = Vector(closed))
+          _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
+          _ <- env.users.countInCellUpTo.returnsZIO((_, _, cap) => ZIO.succeed(cap))
+          result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+        yield assertTrue(
+          conflict(result),
+          result.left.exists(_.asInstanceOf[TopologyError].message.contains(s"at least ${TopologyService.ShownUsers} user")),
+          env.users.countInCellUpTo.calls.map(_._3) == List(TopologyService.ShownUsers),
           env.repository.retireCell.calls.isEmpty,
         )
       },
@@ -446,7 +461,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             _ <- TestClock.setTime(Instant.parse("2027-01-04T00:00:00Z"))
             _ <- env.stored(cells = Vector(closed), departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = lastLeft, more = false)))
             _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.users.countInCellUpTo.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.auth.departuresSummary.succeedsWith(summary(0))
             plain <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -478,7 +493,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
               departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
             )
             _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.users.countInCellUpTo.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.auth.departuresSummary.succeedsWith(summary(0))
             result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = true).either
@@ -541,7 +556,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
               departures = Map(CellId("kz-9") -> CellDepartures(users = 1, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
             )
             _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.users.countInCellUpTo.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.auth.departuresSummary.succeedsWith(summary(0))
             result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -557,7 +572,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
               cells = Vector(closed, open),
               departures = Map(closed.id -> CellDepartures(users = 2, lastLeftAt = Instant.parse("2027-01-03T10:00:00Z"), more = false)),
             )
-            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.users.countInCellUpTo.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.random.nextUUIDv7.succeedsWith(retirementId)
             _ <- env.retirements.create.succeedsWith(RetirementStart.Started)
@@ -584,7 +599,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
             departures = Map(closed.id -> CellDepartures(users = UserMoveRepository.DepartureCap, lastLeftAt = lastLeft, more = true)),
           )
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           plain <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -601,16 +616,16 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
         for
           _ <- env.stored(cells = Vector(cell, closed))
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- ZIO.foreachDiscard(1 to 5)(_ => env.service.cellStatuses)
-          inside = (env.users.countInCell.calls.size, env.moves.departuresOf.calls.size, env.auth.departuresSummary.calls.size)
+          inside = (env.users.countInCellUpTo.calls.size, env.moves.departuresOf.calls.size, env.auth.departuresSummary.calls.size)
           _ <- TestClock.adjust(TestCentralConfig.config.userMoves.cellStatusTtl.plus(1.second))
           _ <- env.service.cellStatuses
         yield assertTrue(
           inside == (2, 2, 2),
-          env.users.countInCell.calls.size == 4,
+          env.users.countInCellUpTo.calls.size == 4,
           env.auth.departuresSummary.calls.size == 4,
         )
       },
@@ -622,7 +637,8 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.stored(cells = Vector(closed))
           departures <- Ref.make(Option.empty[CellDepartures])
           _ <- env.moves.departuresOf.returnsZIO(_ => departures.get)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
@@ -651,7 +667,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <-
             env.stored(cells = Vector(closed, quiet), departures = Map(closed.id -> CellDepartures(users = 3, lastLeftAt = lastLeft, more = false)))
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses
@@ -666,7 +682,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(closed))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(true)
           result <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
         yield assertTrue(
@@ -683,7 +699,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(closed))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.succeedsWith(summary(4))
           refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -702,7 +718,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(closed))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.failsWith(new RuntimeException("connection refused"))
           refused <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -715,7 +731,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
         for
           _ <- env.stored(cells = Vector(closed))
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(false)
           _ <- env.auth.departuresSummary.returnsZIO(_ => ZIO.never)
           fiber <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either.fork
@@ -730,14 +746,14 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(closed, draining))
           _ <- env.repository.retireCell.succeedsWith(RetireResult.Retired)
-          _ <- env.users.countInCell.succeedsWith(3L)
+          _ <- env.users.countInCellUpTo.succeedsWith(3L)
           emptying <- env.service.deleteCell(draining.id, lost = true, force = false, heir = None, discardAudit = false).either
           _ <- env.service.deleteCell(closed.id, lost = true, force = false, heir = None, discardAudit = false)
         yield assertTrue(
           conflict(emptying),
           env.repository.retireCell.calls.map(_._1) == List(closed.id),
           // the directory, the moves and the cell itself are not what decides here
-          env.users.countInCell.calls.isEmpty,
+          env.users.countInCellUpTo.calls.isEmpty,
           env.moves.involvesUnfinished.calls.isEmpty,
           env.auth.departuresSummary.calls.isEmpty,
         )
@@ -755,13 +771,33 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(draining))
           _ <- env.moves.blockedIn.succeedsWith(blocked)
-          _ <- env.users.countInCell.succeedsWith(9L)
+          _ <- env.users.countInCellUpTo.succeedsWith(9L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses
         yield assertTrue(
           statuses(draining.id).moveBlockers == blocked,
           env.moves.blockedIn.calls == List((draining.id, MoveBlockers.Shown)),
+        )
+      },
+      test(
+        "the users of a cell are counted up to the cap and one more: a larger cell says the cap and that there are more, a smaller one its number",
+      ) {
+        val env = new Env
+        val large = cell.copy(id = CellId("kz-3"))
+        val small = cell.copy(id = CellId("kz-4"), regionId = astana.id)
+        for
+          _ <- env.stored(cells = Vector(large, small))
+          _ <- env.users.countInCellUpTo.returnsZIO((id, _, cap) => ZIO.succeed(if id == large.id then cap else 9999L))
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(large.id).users == RetiredCell.HeldCap.toLong,
+          statuses(large.id).usersMore,
+          statuses(small.id).users == 9999L,
+          !statuses(small.id).usersMore,
+          env.users.countInCellUpTo.calls.map(_._3).distinct == List(RetiredCell.HeldCap + 1L),
         )
       },
       test(
@@ -781,7 +817,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
               idle.id -> DepartureWindow(users = 500, firstLeftAt = now.minusSeconds(60), lastLeftAt = now.minusSeconds(1)),
             ),
           )
-          _ <- env.users.countInCell.succeedsWith(10L)
+          _ <- env.users.countInCellUpTo.succeedsWith(10L)
           // the open cell has a move leaving it: a rebalance
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map(rebalancing.id -> 2L))
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
@@ -802,7 +838,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val silent = cell.copy(id = CellId("kz-4"), regionId = astana.id)
         for
           _ <- env.stored(cells = Vector(draining, silent))
-          _ <- env.users.countInCell.returnsZIO((id, _) => ZIO.succeed(if id == draining.id then 7L else 2L))
+          _ <- env.users.countInCellUpTo.returnsZIO((id, _, _) => ZIO.succeed(if id == draining.id then 7L else 2L))
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map(draining.id -> 3L))
           _ <-
             env.auth.departuresSummary.returnsZIO(id => if id == draining.id then ZIO.succeed(summary(5)) else ZIO.fail(new RuntimeException("down")))
@@ -810,6 +846,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(
           statuses(draining.id) == CellStatus(
             users = 7,
+            usersMore = false,
             moving = 3,
             departures = Some(summary(5)),
             drainBlocked = None,
@@ -822,6 +859,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           // the cell that does not answer is not an error of the request, and a cell that is not draining is never "blocked"
           statuses(silent.id) == CellStatus(
             users = 2,
+            usersMore = false,
             moving = 0,
             departures = None,
             drainBlocked = None,
@@ -840,7 +878,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val weightless = cell.copy(id = CellId("kz-5"), weight = 0)
         for
           _ <- env.stored(cells = Vector(draining, closed, weightless))
-          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.users.countInCellUpTo.succeedsWith(1L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses
@@ -854,7 +892,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val open = cell.copy(id = CellId("kz-2"), publicKeys = List(key2))
         for
           _ <- env.stored(cells = Vector(draining, open))
-          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.users.countInCellUpTo.succeedsWith(1L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- env.fingerprints.set(open.id, Some(FakeCellFingerprints.of(Map("passwords-secret" -> "zz"))))
@@ -878,7 +916,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val kz3 = cell.copy(id = CellId("kz-3"), publicKeys = List(otherCellKey))
         for
           _ <- env.stored(cells = Vector(cell, kz2, kz3))
-          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.users.countInCellUpTo.succeedsWith(1L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- env.fingerprints.set(kz2.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
@@ -896,7 +934,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val uz1 = cell.copy(id = CellId("uz-1"), regionId = other.id, publicKeys = List(key2))
         for
           _ <- env.stored(regions = Vector(almaty, other), cells = Vector(cell, uz1))
-          _ <- env.users.countInCell.succeedsWith(1L)
+          _ <- env.users.countInCellUpTo.succeedsWith(1L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           _ <- env.fingerprints.set(uz1.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
@@ -1129,7 +1167,10 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         updatedAt = Instant.EPOCH,
       )
     def ready(env: Env, cells: Vector[CellRecord], retiring: Vector[CellRetirement] = Vector.empty): UIO[Unit] =
-      env.stored(cells = cells, retiring = retiring) *> env.users.countInCell.succeedsWith(0L) *> env.moves.involvesUnfinished.succeedsWith(false) *>
+      env.stored(
+        cells = cells,
+        retiring = retiring,
+      ) *> env.users.countInCellUpTo.succeedsWith(0L) *> env.moves.involvesUnfinished.succeedsWith(false) *>
         env.retirements.create.succeedsWith(RetirementStart.Started) *> env.random.nextUUIDv7.succeedsWith(retirementId) *>
         env.repository.retireCell.succeedsWith(RetireResult.Retired)
     suite("retiring a cell: its answers go to an heir before it is deleted")(
@@ -1153,7 +1194,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         def refused(result: RetireResult) =
           for
             _ <- env.stored(cells = Vector(closed, open))
-            _ <- env.users.countInCell.succeedsWith(0L)
+            _ <- env.users.countInCellUpTo.succeedsWith(0L)
             _ <- env.moves.involvesUnfinished.succeedsWith(false)
             _ <- env.repository.retireCell.succeedsWith(result)
             outcome <- env.service.deleteCell(closed.id, lost = false, force = true, heir = None, discardAudit = false).either
@@ -1260,9 +1301,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- ready(env, Vector(closed, open))
-          _ <- env.users.countInCell.succeedsWith(2L)
+          _ <- env.users.countInCellUpTo.succeedsWith(2L)
           holds <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.involvesUnfinished.succeedsWith(true)
           moving <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
           notClosed <- env.service.deleteCell(open.id, lost = false, force = false, heir = None, discardAudit = false).either
@@ -1313,7 +1354,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           result == Right(CellDeletion.Deleted(None)),
           call._2 == Some(open.id),
           call._4,
-          env.users.countInCell.calls.isEmpty,
+          env.users.countInCellUpTo.calls.isEmpty,
           env.moves.involvesUnfinished.calls.isEmpty,
           env.retirements.create.calls.isEmpty,
         )
@@ -1434,7 +1475,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         val env = new Env
         for
           _ <- env.stored(cells = Vector(closed, open), retiring = Vector(under(closed, open)))
-          _ <- env.users.countInCell.succeedsWith(0L)
+          _ <- env.users.countInCellUpTo.succeedsWith(0L)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses

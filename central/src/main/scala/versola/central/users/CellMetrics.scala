@@ -9,7 +9,8 @@ import zio.{Ref, Schedule, UIO, URLayer, ZIO, ZLayer}
   * instance of central publishes the same numbers and the alert takes the maximum:
   *
   *  - `central_cells{state}`: how many cells are `open`, `closed` and `draining`;
-  *  - `central_cell_users_remaining{cell}`: for a cell that is being drained, the users the directory still places in it; for a cell that a rebalance is
+  *  - `central_cell_users_remaining{cell}`: for a cell that is being drained, the users the directory still places in it, counted up to [[RetiredCell.HeldCap]] (a
+  *    larger cell stays at the cap until fewer are left: whether it empties is read from the moves that finish out of it); for a cell that a rebalance is
   *    moving users out of, what the rebalance has not moved yet ([[CellRebalanceStatus.remaining]]). Only those cells have a series, so the number of series
   *    is bounded by the number of cells; a cell that stops being drained or rebalanced is set to 0 once and is not read again.
   */
@@ -19,9 +20,6 @@ trait CellMetrics:
 object CellMetrics:
   private val cells = Metric.gauge("central_cells")
   private val remaining = Metric.gauge("central_cell_users_remaining")
-
-  /** The rebalances looked at for the ones that are running: they are listed newest first, and a cell has at most one running, so a handful is enough. */
-  private val RebalancesRead = 100
 
   val live: URLayer[TopologyRepository & UserRepository & CellRebalanceRepository & CentralConfig, CellMetrics] =
     ZLayer.fromZIO:
@@ -45,9 +43,9 @@ object CellMetrics:
       (for
         all <- topology.getCells
         _ <- ZIO.foreachDiscard(CellState.values)(state => cells.tagged(MetricLabel("state", state.code)).set(all.count(_.state == state).toDouble))
-        moving <- rebalances.list(RebalancesRead).map(_.filter(_.rebalance.state == RebalanceState.Running))
+        moving <- rebalances.listRunning
         draining <- ZIO.foreach(all.filter(_.state == CellState.Draining)): cell =>
-          users.countInCell(cell.id, withUnplaced = config.auth.cellId.contains(cell.id)).map(cell.id -> _)
+          users.countInCellUpTo(cell.id, withUnplaced = config.auth.cellId.contains(cell.id), cap = RetiredCell.HeldCap.toLong).map(cell.id -> _)
         // a cell that is draining is moving everybody, which a rebalance of it is refused for, so a cell is named once
         counts = draining.toMap ++ moving.filter(status => all.exists(_.id == status.rebalance.fromCell)).map(status =>
           status.rebalance.fromCell -> status.remaining,

@@ -1893,3 +1893,109 @@ test('a read-only console lists the deleted cells without the action', async ({ 
   await expect(deletedSection(page)).toContainText('kz-9');
   await expect(deletedSection(page).getByRole('button', { name: /Actions for deleted cell/ })).toHaveCount(0);
 });
+
+// ── the users of a cell are counted only up to 10,000 ──
+
+const capped = (extra: Record<string, unknown> = {}) => ({ ...extra, users: 10000, usersMore: true });
+
+test('a cell that holds more users than central counts shows 10,000+ in the table and the record, and an exact count stays exact', async ({ page }) => {
+  const state = { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, ...capped() } : item) };
+  await loadAdminApp(page, { path: cellsPath, state });
+
+  const table = page.locator('versola-data-table').first();
+  await expect(table.getByRole('row').filter({ hasText: 'kz-1' })).toContainText('10,000+');
+  await expect(table.getByRole('row').filter({ hasText: 'kz-2' })).toContainText('340');
+  await expect(table.getByRole('row').filter({ hasText: 'kz-2' })).not.toContainText('340+');
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByRole('region', { name: 'Users and moves' })).toContainText('10,000+');
+  expect(await axe(page)).toEqual([]);
+});
+
+test('the mock never serves more than the cap: a cell holding more is shown as 10,000+', async ({ page }) => {
+  const state = { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, users: 2_500_000 } : item) };
+  await loadAdminApp(page, { path: cellsPath, state });
+  await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-1' })).toContainText('10,000+');
+});
+
+test('a draining cell with more users than counted shows the rate and no time estimate; an exact one shows the estimate', async ({ page }) => {
+  const draining = (extra: Record<string, unknown>) => ({
+    ...busy, cells: busy.cells.map(item => item.id === 'kz-2' ? { ...item, movedPerMinute: 10, ...extra } : item),
+  });
+  await loadAdminApp(page, { path: cellsPath, state: draining(capped()) });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const progress = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(progress.getByText('Users left', { exact: true })).toBeVisible();
+  await expect(progress).toContainText('10,000+');
+  await expect(progress).toContainText('about 10 users a minute');
+  await expect(progress).toContainText('The time left appears once fewer than 10,000 users are left.');
+  await expect(progress).not.toContainText('left at the current rate');
+  expect(await axe(page)).toEqual([]);
+
+  await loadAdminApp(page, { path: cellsPath, state: draining({ users: 1200 }) });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const exact = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(exact).toContainText('about 2 h left at the current rate');
+  await expect(exact).not.toContainText('fewer than 10,000');
+});
+
+test('a capped cell without a known rate shows neither rate nor estimate', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-2' ? { ...item, ...capped() } : item) } });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const progress = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(progress).toContainText('10,000+');
+  await expect(progress.getByText('Time left', { exact: true })).toHaveCount(0);
+});
+
+test('the rebalance dialog of a capped cell does not refuse a count above 10,000 and says the server checks it; an exact cell refuses', async ({ page }) => {
+  const withCap = { ...withRoom, cells: withRoom.cells.map(item => item.id === 'kz-1' ? { ...item, ...capped() } : item) };
+  const api = await loadAdminApp(page, { path: cellsPath, state: withCap });
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  const dialog = rebalanceDialog(page);
+  await expect(dialog).toContainText('The cell holds more than 10,000 users.');
+  const count = dialog.getByLabel('Number of users');
+  await count.fill('25000');
+  await dialog.getByRole('button', { name: 'Move users' }).click();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  expect((await findRequest(api.requests, 'POST', '/configuration/cells/rebalance')).body).toMatchObject({ from: 'kz-1', count: 25000 });
+
+  // the form of the count is still checked
+  await loadAdminApp(page, { path: cellsPath, state: withCap });
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  await rebalanceDialog(page).getByLabel('Number of users').fill('ten');
+  await rebalanceDialog(page).getByRole('button', { name: 'Move users' }).click();
+  await expect(rebalanceDialog(page).getByRole('alert')).toHaveText('A whole number, 1 or more.');
+
+  // an uncapped cell still refuses on the client
+  await loadAdminApp(page, { path: cellsPath, state: withRoom });
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  await rebalanceDialog(page).getByLabel('Number of users').fill('25000');
+  await rebalanceDialog(page).getByRole('button', { name: 'Move users' }).click();
+  await expect(rebalanceDialog(page).getByRole('alert')).toHaveText('The cell holds 1200 users.');
+});
+
+test('a refusal invalid_count of central is shown in the dialog of a capped cell', async ({ page }) => {
+  const withCap = { ...withRoom, cells: withRoom.cells.map(item => item.id === 'kz-1' ? { ...item, ...capped() } : item) };
+  await loadAdminApp(page, { path: cellsPath, state: withCap });
+  await page.route('**/configuration/cells/rebalance', route => route.fulfill({ status: 400, contentType: 'application/json', body: JSON.stringify({ error: 'invalid_count' }) }));
+  await page.getByRole('button', { name: 'Actions for kz-1' }).click();
+  await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
+  await rebalanceDialog(page).getByLabel('Number of users').fill('9999999');
+  await rebalanceDialog(page).getByRole('button', { name: 'Move users' }).click();
+  await expect(rebalanceDialog(page)).toContainText('A whole number, 1 or more.');
+});
+
+test('the drain confirmation and the lost-cell dialog of a capped cell say "more than 10,000"', async ({ page }) => {
+  const cappedBusy = { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, ...capped() } : item.id === 'kz-3' ? { ...item, ...capped(), state: 'closed' as const } : item) };
+  await loadAdminApp(page, { path: cellsPath, state: { ...cappedBusy, cells: cappedBusy.cells.map(item => item.id === 'kz-3' ? { ...item, state: 'open' as const } : item) } });
+  await savePlacement(page, 'kz-1', 'draining', '100');
+  await expect(page.getByRole('dialog', { name: 'Drain the cell?' })).toContainText('Every user of this cell (more than 10,000) will be moved');
+  await page.getByRole('dialog', { name: 'Drain the cell?' }).getByRole('button', { name: 'Cancel' }).click();
+
+  await loadAdminApp(page, { path: cellsPath, state: cappedBusy });
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  await expect(page.getByRole('dialog', { name: 'Delete a lost cell' })).toContainText('More than 10,000 users the directory still places in it stay in the directory');
+});

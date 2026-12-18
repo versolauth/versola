@@ -28,9 +28,10 @@ import './side-panel';
 import { ID_RULE, PUBLIC_KEYS_HINT, addressError, certificatesOf, parsePublicKeys, publicKeysText, validId } from '../utils/topology-input';
 import type { ApiError } from '../utils/central-api';
 import { heirCandidates, retirementFailureText, retirementPercent, retirementProgressText, retirementRefusalText } from '../utils/retirement';
-import { moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftText } from '../utils/rebalance';
+import { moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftCappedText, timeLeftText } from '../utils/rebalance';
 import { moveBlockersText } from '../utils/user-moves';
-import { heldRetiredCells, heldUsersText, releaseBlock, releaseDialogText, releaseFailureText, releasing } from '../utils/retired-cells';
+import { heldUsersSentence, heldUsersText } from '../utils/capped-users';
+import { heldRetiredCells, releaseBlock, releaseDialogText, releaseFailureText, releasing } from '../utils/retired-cells';
 import './user-moves-list';
 
 type CellFilter = 'all' | CellState;
@@ -430,7 +431,7 @@ export class VersolaCellsList extends LitElement {
     const from = this.rebalanceFrom;
     if (!from || this.isRebalancing) return;
     this.rebalanceSubmitted = true;
-    if (rebalanceCountError(this.rebalanceCount, from.users)) return;
+    if (rebalanceCountError(this.rebalanceCount, from.users, from.usersMore)) return;
     this.isRebalancing = true;
     this.rebalanceError = '';
     try {
@@ -612,7 +613,7 @@ export class VersolaCellsList extends LitElement {
     try {
       if (mode === 'create') {
         await createCell(next);
-        this.cells = [...this.cells, { ...next, users: 0, moving: 0 }].sort((a, b) => a.id.localeCompare(b.id));
+        this.cells = [...this.cells, { ...next, users: 0, usersMore: false, moving: 0 }].sort((a, b) => a.id.localeCompare(b.id));
         dispatchRecordRoute(this, { id: next.id, edit: null, create: false });
       } else {
         await updateCell(next);
@@ -631,7 +632,8 @@ export class VersolaCellsList extends LitElement {
   private async confirmPlacement(existing: Cell, next: Cell): Promise<boolean> {
     const risks = placementRisks(existing, next, this.cells, this.regions);
     if (risks.drains) {
-      const users = this.cells.find(cell => cell.id === existing.id)?.users ?? 0;
+      const held = this.cells.find(cell => cell.id === existing.id);
+      const users = held?.usersMore ? 'more than 10,000' : String(held?.users ?? 0);
       const confirmed = await confirmDestructiveAction({
         title: 'Drain the cell?',
         messagePrefix: 'Set cell ',
@@ -818,7 +820,7 @@ export class VersolaCellsList extends LitElement {
       title: 'Delete a lost cell',
       messagePrefix: 'Delete cell ',
       messageSubject: cell.id,
-      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. The ${cell.users} user(s) the directory still places in it stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
+      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. ${cell.usersMore ? `More than ${cell.users.toLocaleString('en-US')} users` : `The ${cell.users} user(s)`} the directory still places in it stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
       confirmLabel: 'Delete as lost',
       acknowledgement: audit?.acknowledgement,
     });
@@ -950,7 +952,7 @@ export class VersolaCellsList extends LitElement {
       { id: 'region', label: 'Region', cell: cell => html`<div class="chips"><span class="chip">${cell.regionId}</span></div>` },
       { id: 'state', label: 'State', cell: cell => html`<div class="chips">${this.stateChip(cell)}</div>${cell.retirement ? html`<div class="hint">${this.retirementCell(cell.retirement)}</div>` : ''}` },
       { id: 'weight', label: 'Weight', class: 'muted', cell: cell => String(cell.weight) },
-      { id: 'users', label: 'Users', class: 'muted', cell: cell => String(cell.users) },
+      { id: 'users', label: 'Users', class: 'muted', cell: cell => heldUsersText(cell) },
       { id: 'moving', label: 'Moving', class: 'muted', cell: cell => String(cell.moving) },
       { id: 'address', label: 'Address', cell: cell => html`<span class="mono">${cell.internalUrl}</span>` },
     ];
@@ -1115,9 +1117,9 @@ export class VersolaCellsList extends LitElement {
         subheading=${draining ? 'The users of this cell are being moved to the other cells of its partition.' : 'The users the directory places in this cell, and the moves that leave it.'} .body=${html`
         ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
         ${this.moveBlockers(cell)}
-        ${this.row(draining ? 'Users left' : 'Users', html`${cell.users}`)}
+        ${this.row(draining ? 'Users left' : 'Users', html`${heldUsersText(cell)}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
-        ${draining ? this.timeLeftRows(cell.users, cell) : ''}
+        ${draining ? this.timeLeftRows(cell.users, cell, cell.usersMore) : ''}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
         ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}
         ${cell.auditHistory && holdsAuditHistory(cell)
@@ -1134,11 +1136,13 @@ export class VersolaCellsList extends LitElement {
 
   /** The rate users leave the cell at, and the time the `remaining` users take at it: central's observed rate of the last minutes, so nothing is shown
    *  while it is unknown (nobody left lately). */
-  private timeLeftRows(remaining: number, cell: CellStatus) {
-    const left = timeLeftText(remaining, cell.movedPerMinute);
+  private timeLeftRows(remaining: number, cell: CellStatus, remainingCapped = false) {
+    const rate = moveRateText(cell.movedPerMinute);
+    // more users than were counted: how many are left is not known, so no time is promised from the rate
+    const left = remainingCapped ? (rate ? timeLeftCappedText(remaining) : '') : timeLeftText(remaining, cell.movedPerMinute);
     if (!left) return '';
-    return html`${this.row('Rate', html`${moveRateText(cell.movedPerMinute)}<div class="hint">Over the last few minutes; the same on every instance of central.</div>`)}
-      ${this.row('Time left', html`${left}`)}`;
+    return html`${this.row('Rate', html`${rate}<div class="hint">Over the last few minutes; the same on every instance of central.</div>`)}
+      ${this.row('Time left', remainingCapped ? html`Not known yet<div class="hint">${left}</div>` : html`${left}`)}`;
   }
 
   /** The latest rebalance of the cell: how far it has got, and a way to stop it while it runs. */
@@ -1217,7 +1221,7 @@ export class VersolaCellsList extends LitElement {
     const from = this.rebalanceFrom;
     if (!from) return '';
     const targets = rebalanceTargets(from, this.cells, this.regions);
-    const countError = this.rebalanceSubmitted ? rebalanceCountError(this.rebalanceCount, from.users) : '';
+    const countError = this.rebalanceSubmitted ? rebalanceCountError(this.rebalanceCount, from.users, from.usersMore) : '';
     return html`
       <dialog class="modal" aria-labelledby="rebalance-title" @close=${() => this.closeRebalance()}>
         <form @submit=${this.submitRebalance} novalidate>
@@ -1229,7 +1233,7 @@ export class VersolaCellsList extends LitElement {
               aria-invalid=${countError ? 'true' : nothing} aria-describedby=${countError ? 'rebalance-count-error' : 'rebalance-count-hint'}
               @input=${(e: Event) => { this.rebalanceCount = (e.target as HTMLInputElement).value; }} />
             ${countError ? html`<div class="error-message" id="rebalance-count-error" role="alert">${countError}</div>`
-              : html`<div class="hint" id="rebalance-count-hint">The cell holds ${from.users} user${from.users === 1 ? '' : 's'}.</div>`}
+              : html`<div class="hint" id="rebalance-count-hint">The cell holds ${heldUsersSentence(from)}.${from.usersMore ? ' Central checks the number you enter against the users the cell holds.' : ''}</div>`}
           </div>
           <div class="form-group">
             <label for="rebalance-target">Target cell (Optional)</label>

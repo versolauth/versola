@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { CellStatus, Region } from '../types';
-import { REBALANCE_COUNT_RULE, moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftText } from './rebalance';
+import { REBALANCE_COUNT_RULE, moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftCappedText, timeLeftText } from './rebalance';
 
 const cell = (id: string, regionId: string, state: CellStatus['state'] = 'open'): CellStatus =>
-  ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state, weight: 100, publicKeys: [], users: 0, moving: 0 });
+  ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state, weight: 100, publicKeys: [], users: 0, usersMore: false, moving: 0 });
 const regions: Region[] = [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }, { id: 'tashkent', partitionId: 'uz' }];
 
 describe('rebalance input', () => {
@@ -15,6 +15,16 @@ describe('rebalance input', () => {
     expect(rebalanceCountError('101', 100)).toBe('The cell holds 100 users.');
     expect(rebalanceCountError('2', 1)).toBe('The cell holds 1 user.');
     expect(rebalanceCountError('99999999999999999999', 100)).toBe(REBALANCE_COUNT_RULE);
+  });
+
+  it('does not compare the count with the users of a cell that holds more than were counted, and still checks its form', () => {
+    expect(rebalanceCountError('25000', 10000, true)).toBe('');
+    expect(rebalanceCountError('25000', 10000, false)).toBe('The cell holds 10000 users.');
+    for (const bad of ['', '0', '2.5', 'ten']) expect(rebalanceCountError(bad, 10000, true)).toBe(REBALANCE_COUNT_RULE);
+  });
+
+  it('says when the time left of a drain of a capped cell appears', () => {
+    expect(timeLeftCappedText(10000)).toBe('The time left appears once fewer than 10,000 users are left.');
   });
 
   it('offers the open cells of the partition but the cell itself, and no cell of another partition', () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RetiredCell } from '../types';
-import { heldRetiredCells, heldUsersSentence, heldUsersText, releaseBlock, releaseDialogText, releaseFailureText, releasing } from './retired-cells';
+import { heldUsersSentence, heldUsersText } from './capped-users';
+import { heldRetiredCells, releaseBlock, releaseDialogText, releaseFailureText, releasing } from './retired-cells';
 
 const retired = (cellId: string, users: number, extra: Partial<RetiredCell> = {}): RetiredCell =>
   ({ cellId, retiredAt: '2026-12-01T10:00:00Z', users, usersMore: false, ...extra });

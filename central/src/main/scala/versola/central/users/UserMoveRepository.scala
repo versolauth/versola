@@ -133,7 +133,8 @@ trait UserMoveRepository:
     * how many there are, and the first `limit` of them (by user id) with the code. What a drain or a rebalance of the cell cannot get past. */
   def blockedIn(cell: CellId, limit: Int): Task[MoveBlockers]
 
-  /** The smallest and the largest id of the users the directory places in `cell`; none when it places nobody there. */
+  /** The smallest and the largest id of the users the directory places in `cell`; none when it places nobody there. Read from the two ends of the
+    * (cell, user) index, however many newer users other cells have. */
   def userIdRange(cell: CellId): Task[Option[(UserId, UserId)]]
 
   /** Like [[startDrain]] for the rebalance `rebalanceId`, with reason `Rebalance`: at most `cap` moves with that reason that leave `from`
@@ -147,7 +148,10 @@ trait UserMoveRepository:
     *
     * The candidates are read from `point` on in batches of [[UserMoveRepository.CandidateBounds]] directory rows, at most [[UserMoveRepository.CandidateBounds]]
     * batches in a call, so that the cost of a call does not grow with the history of moves; when a call finds nobody that way it starts nothing, and the
-    * next call, with another point, looks elsewhere. */
+    * next call, with another point, looks elsewhere ([[RebalanceStart.NotStarted]]). A call whose search walked the whole cell, wrap included, and found
+    * nobody says so ([[RebalanceStart.Exhausted]]): that is what [[CellRebalanceRepository.finishIfExhausted]] is asked on.
+    *
+    * The target's row is locked only once a user is found, right before the move is recorded, so that a search of many batches does not hold it. */
   def startRebalanceMove(
       rebalanceId: UUID,
       from: CellId,
@@ -157,7 +161,7 @@ trait UserMoveRepository:
       now: Instant,
       retryBefore: Instant,
       point: UserId,
-  ): Task[Option[UserId]]
+  ): Task[RebalanceStart]
 
   /** The directory has no user behind the claim of `userId` at `from`: a registration crashed after it claimed the address and before it
     * created the user. In one transaction, when the directory row names `from`, was written at or before `createdBefore` and the
@@ -165,6 +169,20 @@ trait UserMoveRepository:
     * `failed` with error [[MoveError.ClaimReleased]]. `false`, and nothing changed, otherwise (a young claim, a user that went
     * elsewhere, one with an event in the outbox, a move that is not `abandoning`). */
   def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean]
+
+/** What [[UserMoveRepository.startRebalanceMove]] did. */
+enum RebalanceStart:
+  /** A move of this user was started. */
+  case Started(user: UserId)
+
+  /** Nothing was started, and the cell has nobody the rebalance may take: the search read the whole cell, from the start of its ids to the end, and found
+    * nobody (everybody has an unfinished move, or failed one in this rebalance, or failed one after the retry time). The cap or the count may be reached, the
+    * target may be refused, or the cell's moves may still be unfinished: [[CellRebalanceRepository.finishIfExhausted]] decides whether that ends it. */
+  case Exhausted
+
+  /** Nothing was started, and that says nothing about the cell: the cap is reached, the rebalance is not running or has started what it was asked for, the
+    * target is refused, or the search gave up after [[UserMoveRepository.CandidateBounds]] batches. */
+  case NotStarted
 
 /** What [[UserMoveRepository.start]] did. */
 enum MoveStart:

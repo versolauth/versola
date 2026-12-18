@@ -506,8 +506,9 @@ export interface PublicJwk {
 
 /** A cell as `GET /configuration/topology` answers it: the record, and what the users and the moves add to it. */
 export interface CellStatus extends Cell {
-  /** How many users the directory places in the cell. */
+  /** How many users the directory places in the cell, counted up to a cap (10,000); `usersMore` says there are more. */
   users: number;
+  usersMore: boolean;
   /** How many moves that leave the cell are not finished. */
   moving: number;
   /** The refresh tokens of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */

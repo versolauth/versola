@@ -1028,7 +1028,7 @@ const consoleShots: DocsShot[] = [
       await page.getByRole('button', { name: 'Actions for kz-1' }).click();
       await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
       const dialog = page.getByRole('dialog', { name: 'Move users out of kz-1' });
-      await expect(dialog).toContainText('The cell holds 18240 users.');
+      await expect(dialog).toContainText('The cell holds more than 10,000 users.');
       await dialog.getByLabel('Number of users').fill('500');
       await dialog.getByLabel('Target cell (Optional)').selectOption('kz-3');
     },

@@ -1,4 +1,5 @@
 import type { Cell, CellStatus, Region } from '../types';
+import { heldUsersSentence } from './capped-users';
 
 /** What an operator types and sees when moving part of a cell (`POST /configuration/cells/rebalance`), checked where central checks it. */
 
@@ -22,11 +23,12 @@ export const settingsText = (names: string[]): string => names.map(name => SETTI
 export const REBALANCE_COUNT_RULE = 'A whole number, 1 or more.';
 
 /** `''` when `text` is a count of users to move out of a cell that holds `users`: a whole number of at least 1, and no more than the
- *  cell holds (central takes what it finds, but a count above the users is a mistake worth saying so). */
-export function rebalanceCountError(text: string, users: number): string {
+ *  cell holds (central takes what it finds, but a count above the users is a mistake worth saying so). When the cell holds more than it was counted
+ *  (`usersMore`) the number of users is not known, so only central checks the count against it. */
+export function rebalanceCountError(text: string, users: number, usersMore = false): string {
   const trimmed = text.trim();
   if (!/^\d+$/.test(trimmed) || Number(trimmed) < 1 || !Number.isSafeInteger(Number(trimmed))) return REBALANCE_COUNT_RULE;
-  return Number(trimmed) > users ? `The cell holds ${users} user${users === 1 ? '' : 's'}.` : '';
+  return !usersMore && Number(trimmed) > users ? `The cell holds ${heldUsersSentence({ users, usersMore })}.` : '';
 }
 
 /** The cells that may take users moved out of `from`: of its partition, open, and not `from` itself. */
@@ -87,6 +89,10 @@ export function timeLeftText(remaining: number, perMinute: number | undefined): 
 }
 
 /** `about 120 users a minute`, with a decimal below ten; `''` when the rate is unknown. */
+/** Why no time is estimated for a drain of a cell that holds more users than were counted: the users left are not known until they are fewer than the cap. */
+export const timeLeftCappedText = (cap: number): string =>
+  `The time left appears once fewer than ${cap.toLocaleString('en-US')} users are left.`;
+
 export function moveRateText(perMinute: number | undefined): string {
   if (perMinute === undefined || !Number.isFinite(perMinute) || perMinute <= 0) return '';
   const shown = perMinute < 10 ? (Math.round(perMinute * 10) / 10).toString() : Math.round(perMinute).toString();

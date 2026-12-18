@@ -89,7 +89,8 @@ object CellRebalanceService:
         _ <- ZIO.fail(RebalanceRefusal.Running).when(running.exists(_.fromCell == from))
         _ <- agree(source, target.fold(takers)(Vector(_)))
         // more than the cell has would empty it, and then move out every user who registers later: the rebalance ends when it has started `count`
-        held <- users.countInCell(from, withUnplaced = configuredCell.contains(from))
+        // only "more than count" is asked, so the read stops one user past it; below that the number is exact, and it is what the refusal names
+        held <- users.countInCellUpTo(from, withUnplaced = configuredCell.contains(from), cap = count.toLong + 1)
         _ <- ZIO.fail(RebalanceRefusal.CountAboveUsers(held)).when(count > held)
         now <- Clock.instant
         id <- secureRandom.nextUUIDv7

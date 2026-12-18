@@ -235,7 +235,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
       now: Instant,
       retryBefore: Instant,
       point: UserId,
-  ): Task[Option[UserId]] =
+  ): Task[RebalanceStart] =
     ZIO.dieMessage("the rebalance is not under test with this repository")
 
   override def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean] =

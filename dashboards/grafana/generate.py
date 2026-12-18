@@ -779,15 +779,16 @@ def cells(b: Board) -> None:
               "stays in the source cell). Healthy: done only. Action: failed raises UserMovesFailing; GET /users/moves lists the failed moves with the closed code in `error` "
               "(a cell that does not answer is cell_unavailable or cell_timeout: restore it; arrive_too_large, export_too_large and invalid_document are the user's own data).")
     b.ts("Users left to move out of cells", [(f"max by (cell) (central_cell_users_remaining{{{central}}})", "{{cell}}")], minimum=0, w=8, h=8,
-         desc="Question: is a drain or a rebalance emptying its cell, and how long is left? For each cell that is draining, the users the directory still places in it; for each "
-              "cell a rebalance is moving users out of, the users it has not moved yet. A line that falls is healthy: its slope is the rate, and the time left is the value over the "
-              "slope (the cell's page in the console says it, from the same data). A cell has a line only while it is draining or rebalancing, and ends at 0. Action: a line that does "
-              "not fall for 30 minutes while above 0 raises CellDrainStalled: GET /configuration/topology gives `drainBlocked` of the cell (no_open_cell, settings_differ, "
+         desc="Question: is a drain or a rebalance emptying its cell, and how long is left? For each cell that is draining, the users the directory still places in it, counted up to "
+              "10000 (a larger cell stays at 10000 until fewer are left: its progress is User moves finished by outcome); for each cell a rebalance is moving users out of, the "
+              "users it has not moved yet. A line that falls is healthy: its slope is the rate, and the time left is the value over the "
+              "slope (the cell's page in the console says it, from the same data). A cell has a line only while it is draining or rebalancing, and ends at 0. Action: a cell with "
+              "users left and no move out of it finished for 30 minutes raises CellDrainStalled: GET /configuration/topology gives `drainBlocked` of the cell (no_open_cell, settings_differ, "
               "cell_unavailable) and `moveBlockers` (users whose move cannot succeed); GET /users/moves with the cell gives the phase and `error` of the oldest moves. A drain "
               "that is slower than wanted is raised with user-moves.parallel (12 by default, 32 at most), not by starting more drains.")
     b.ts("Cells by state", [(f"max by (state) (central_cells{{{central}}})", "{{state}}")], minimum=0, stack=True, w=8, h=8,
          desc="Question: how many cells are open, closed and draining? The cells registered in each state, as central counts them. Healthy: the open cells are the ones that take "
-              "sign-ins, and draining is empty except while a cell is being emptied. Action: a cell that stays draining while Users left to move out of cells does not fall is "
+              "sign-ins, and draining is empty except while a cell is being emptied. Action: a cell that stays draining while no move out of it finishes is "
               "CellDrainStalled; no open cell at all is EdgeIssuerRefusing (no sign-in can start).")
     b.ts("Moves that broke an invariant, rows left behind", [
         (f"sum(rate(central_user_move_redelivered_total{{{central}}}[$__rate_interval]))", "rows changed after the departure (central)"),

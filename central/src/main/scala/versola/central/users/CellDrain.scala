@@ -166,6 +166,10 @@ object CellDrain:
                   case None => ZIO.succeed(started)
       next(0)
 
+    /** A search of the cell found nobody left to take ([[RebalanceStart.Exhausted]]): done, if none of its moves is still unfinished. */
+    private def finishIfExhausted(rebalance: CellRebalance): Task[Boolean] =
+      Clock.instant.flatMap(rebalances.finishIfExhausted(rebalance.id, _))
+
     /** One running rebalance: a cell that is gone or is being drained ends it (`stopped`: the drain takes everybody), and so does a cell it was
       * told to move users to that is not registered or not open any more (it would wait for it for ever, and a rebalance that is running
       * stops a new one of the cell); otherwise moves are started to the cell it names, or to the open cells of the partition by weight. It is `done` once
@@ -178,27 +182,34 @@ object CellDrain:
             case Some(to) => cells.filter(cell => cell.id == to && cell.state == CellState.Open)
             case None => takers(candidates(from, cells, regions))
           agreeing(from, targets).flatMap: allowed =>
-            startUpTo(
-              from = from,
-              pick = roll => if rebalance.toCell.isDefined then allowed.headOption.map(_.id) else CellPlacement.pick(allowed, roll),
-            ): (target, moveId, now) =>
-              moves.userIdRange(from.id).flatMap:
-                case None => ZIO.none
-                case Some((smallest, largest)) =>
-                  Random.nextDouble.flatMap: roll =>
-                    moves.startRebalanceMove(
-                      rebalanceId = rebalance.id,
-                      from = from.id,
-                      to = target,
-                      moveId = moveId,
-                      cap = settings.parallel,
-                      now = now,
-                      retryBefore = now.minus(settings.retryAfter),
-                      point = pointBetween(smallest, largest, roll),
-                    )
-            .flatMap: started =>
-              Clock.instant.flatMap: now =>
-                (rebalances.finishIfComplete(rebalance.id, now) *>
-                  // a pass that started nothing may be one that found nobody left to take
-                  ZIO.when(started == 0)(rebalances.finishIfExhausted(rebalance.id, now, now.minus(settings.retryAfter)))).as(started)
+            // the ends of the cell's ids are read once for the pass, not for each move it starts: the point of each is drawn between them
+            moves.userIdRange(from.id).flatMap:
+              // nobody in the cell: nothing to start, and nobody left to take
+              case None => finishIfExhausted(rebalance).as(0)
+              case Some((smallest, largest)) =>
+                for
+                  exhausted <- Ref.make(false)
+                  started <- startUpTo(
+                    from = from,
+                    pick = roll => if rebalance.toCell.isDefined then allowed.headOption.map(_.id) else CellPlacement.pick(allowed, roll),
+                  ): (target, moveId, now) =>
+                    Random.nextDouble.flatMap: roll =>
+                      moves.startRebalanceMove(
+                        rebalanceId = rebalance.id,
+                        from = from.id,
+                        to = target,
+                        moveId = moveId,
+                        cap = settings.parallel,
+                        now = now,
+                        retryBefore = now.minus(settings.retryAfter),
+                        point = pointBetween(smallest, largest, roll),
+                      ).flatMap:
+                        case RebalanceStart.Started(user) => ZIO.some(user)
+                        case RebalanceStart.Exhausted => exhausted.set(true).as(None)
+                        case RebalanceStart.NotStarted => ZIO.none
+                  now <- Clock.instant
+                  _ <- rebalances.finishIfComplete(rebalance.id, now)
+                  // the search read the whole cell and found nobody: done, unless a move of the rebalance is still unfinished
+                  _ <- exhausted.get.flatMap(ZIO.when(_)(rebalances.finishIfExhausted(rebalance.id, now)))
+                yield started
         case _ => Clock.instant.flatMap(rebalances.stop(rebalance.id, _)).as(0)

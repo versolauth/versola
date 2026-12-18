@@ -8,14 +8,6 @@ export const heldRetiredCells = (retired: RetiredCell[] | undefined): RetiredCel
 /** Whether the release of the addresses was ordered and is not finished: central removes the users in batches, and `users` goes down to 0. */
 export const releasing = (cell: Pick<RetiredCell, 'releaseOrderedAt' | 'users'>): boolean => Boolean(cell.releaseOrderedAt) && cell.users > 0;
 
-/** "3", or "10,000+" when central counted no further than its cap and there are more. */
-export const heldUsersText = (cell: Pick<RetiredCell, 'users' | 'usersMore'>): string =>
-  cell.usersMore ? `${cell.users.toLocaleString('en-US')}+` : String(cell.users);
-
-/** "1 user" / "3 users" / "more than 10,000 users", for a sentence. */
-export const heldUsersSentence = (cell: Pick<RetiredCell, 'users' | 'usersMore'>): string =>
-  cell.usersMore ? `more than ${cell.users.toLocaleString('en-US')} users` : `${cell.users} user${cell.users === 1 ? '' : 's'}`;
-
 /** Why the release cannot be ordered now; empty when it can. */
 export const releaseBlock = (cell: Pick<RetiredCell, 'releaseOrderedAt' | 'users'>): string =>
   releasing(cell) ? 'The addresses are being released. The list shrinks as the users are removed.' : '';

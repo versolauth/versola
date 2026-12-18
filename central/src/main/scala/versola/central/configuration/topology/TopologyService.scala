@@ -106,6 +106,7 @@ enum CellDeletion:
   */
 case class CellStatus(
     users: Long,
+    usersMore: Boolean,
     moving: Long,
     departures: Option[AuthClient.DeparturesSummary],
     drainBlocked: Option[String],
@@ -205,6 +206,9 @@ trait TopologyService:
   def setEdgeRegion(edgeId: EdgeId, regionId: Option[RegionId]): IO[Throwable | TopologyError, Unit]
 
 object TopologyService:
+  /** The most users of a cell that a refusal to delete it counts; past it the refusal says "at least". */
+  val ShownUsers = 1000L
+
   val live: URLayer[
     TopologyRepository & EdgeService & UserRepository & CentralConfig & UserMoveRepository & AuthClient & CellFingerprints &
       CellRetirementRepository & SecureRandom & SecurityService & AuditEvents,
@@ -508,9 +512,13 @@ object TopologyService:
           s"cell '$id' is the heir of the retirement of cell '${under.find(_.heir == id).fold("")(_.cellId)}': wait for it, or cancel it",
         ))
           .when(under.exists(_.heir == id))
-        held <- if lost then ZIO.succeed(0L) else users.countInCell(id, withUnplaced = config.auth.cellId.contains(id))
-        _ <- ZIO.fail(TopologyError.Conflict(s"cell '$id' still holds $held user(s) in the directory: they are moved out first"))
-          .when(held > 0)
+        // the refusal names the number, but a read of the whole cell is not worth it: up to ShownUsers it is exact, past that it says "at least"
+        held <- if lost then ZIO.succeed(0L) else users.countInCellUpTo(id, withUnplaced = config.auth.cellId.contains(id), cap = ShownUsers)
+        _ <- ZIO.fail(TopologyError.Conflict(
+          s"cell '$id' still holds ${
+              if held >= ShownUsers then s"at least $held" else held.toString
+            } user(s) in the directory: they are moved out first",
+        )).when(held > 0)
         _ <- ZIO.unless(lost)(checkNoMoves(id))
         // read after the two checks above: a user that left the cell before them is counted, and none can leave it after
         history <- auditHistoryOf(id)
@@ -691,7 +699,8 @@ object TopologyService:
               if noOpen.isDefined then ZIO.none
               else CellDrain.blockedBySettings(cell, CellDrain.takers(CellDrain.candidates(cell, cells, regions)), fingerprints)
           yield cell.id -> CellStatus(
-            users = held.users,
+            users = HeldUsers.of(held.users).users,
+            usersMore = HeldUsers.of(held.users).more,
             moving = moving.getOrElse(cell.id, 0L),
             departures = held.departures,
             drainBlocked = noOpen.orElse(bySettings.map(_._1)),
@@ -715,7 +724,8 @@ object TopologyService:
         known <- memo.get.map(_.get(cell).filter(entry => now.isBefore(entry.at.plus(config.userMoves.cellStatusTtl))))
         held <- known.fold(
           for
-            count <- users.countInCell(cell, withUnplaced = config.auth.cellId.contains(cell))
+            // up to the cap and one more, which is how "more" is known: a count of every row of a large cell is not worth a poll of the console
+            count <- users.countInCellUpTo(cell, withUnplaced = config.auth.cellId.contains(cell), cap = RetiredCell.HeldCap + 1L)
             departures <- summaryOf(cell)
             history <- auditHistoryOf(cell)
             blockers <- moves.blockedIn(cell, MoveBlockers.Shown)

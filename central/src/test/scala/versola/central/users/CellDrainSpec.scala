@@ -87,8 +87,8 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
   private def rebalanceUsers(f: Fixture, n: Int) =
     f.moves.userIdRange.succeedsWith(Some((user(1), user(99)))) *>
       f.moves.startRebalanceMove.returnsZIOOnCall:
-        case call if call <= n => ZIO.some(user(call))
-        case _ => ZIO.none
+        case call if call <= n => ZIO.succeed(RebalanceStart.Started(user(call)))
+        case _ => ZIO.succeed(RebalanceStart.NotStarted)
 
   def spec = suite("CellDrain")(
     test("the users of a draining cell are moved to an open cell of the same partition, and to none of another partition") {
@@ -266,6 +266,8 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
           calls.forall(_._1 == rebalanceId),
           calls.forall(call => call._2 == CellId("kz-1") && call._3 == CellId("kz-2")),
           calls.forall(_._5 == settings.parallel),
+          // the ends of the cell's ids are read once for the pass, not once for each of the moves it started
+          f.moves.userIdRange.calls.size == 1,
           f.moves.startDrain.calls.isEmpty,
           f.rebalances.finishIfComplete.calls == List((rebalanceId, Instant.EPOCH)),
         )
@@ -309,7 +311,7 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         for
           drain <- f.drain
           _ <- f.moves.userIdRange.succeedsWith(Some((smallest, largest)))
-          _ <- f.moves.startRebalanceMove.succeedsWith(None)
+          _ <- f.moves.startRebalanceMove.succeedsWith(RebalanceStart.NotStarted)
           _ <- TestRandom.feedDoubles(0.0, 0.5)
           _ <- drain.processOnce
           point = f.moves.startRebalanceMove.calls.head._8
@@ -361,21 +363,28 @@ object CellDrainSpec extends ZIOSpecDefault, ZIOStubs:
         )
       },
       test(
-        "a pass that started nothing asks whether the cell has nobody left to take, with the time a failed move is retried after; one that started a move does not",
+        "a rebalance is ended as exhausted only when the store says its search read the whole cell and found nobody, or the cell has nobody at all",
       ) {
-        val starting = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))
-        val exhausted = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))
+        def fixture = Fixture(Vector(cell("kz-1", almaty), cell("kz-2", astana)), Vector(rebalanceOf(Some(CellId("kz-2")))))
+        val starting = fixture
+        val silent = fixture
+        val exhausted = fixture
+        val empty = fixture
         for
-          startingDrain <- starting.drain
-          exhaustedDrain <- exhausted.drain
+          drains <- ZIO.foreach(List(starting, silent, exhausted, empty))(_.drain)
           _ <- rebalanceUsers(starting, 1)
-          // the cell's users are all taken, or failing: the store starts nothing
-          _ <- rebalanceUsers(exhausted, 0)
-          _ <- startingDrain.processOnce
-          _ <- exhaustedDrain.processOnce
+          // the cap is reached, or the search gave up after its batches: nothing is said of the cell
+          _ <- rebalanceUsers(silent, 0)
+          // the cell's users are all taken, or failing
+          _ <- exhausted.moves.userIdRange.succeedsWith(Some((user(1), user(99))))
+          _ <- exhausted.moves.startRebalanceMove.succeedsWith(RebalanceStart.Exhausted)
+          _ <- empty.moves.userIdRange.succeedsWith(None)
+          _ <- ZIO.foreachDiscard(drains)(_.processOnce)
         yield assertTrue(
           starting.rebalances.finishIfExhausted.calls.isEmpty,
-          exhausted.rebalances.finishIfExhausted.calls == List((rebalanceId, Instant.EPOCH, Instant.EPOCH.minus(settings.retryAfter))),
+          silent.rebalances.finishIfExhausted.calls.isEmpty,
+          exhausted.rebalances.finishIfExhausted.calls == List((rebalanceId, Instant.EPOCH)),
+          empty.rebalances.finishIfExhausted.calls == List((rebalanceId, Instant.EPOCH)),
         )
       },
       test("a rebalance of a cell that is gone, or is being drained, is stopped and starts nothing: the drain takes everybody") {
