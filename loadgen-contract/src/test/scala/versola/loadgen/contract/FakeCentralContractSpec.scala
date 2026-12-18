@@ -3,8 +3,8 @@ package versola.loadgen.contract
 import versola.central.configuration.*
 import versola.central.configuration.challenges.UpsertChallengeSettingsRequest
 import versola.central.configuration.clients.*
-import versola.loadgen.provision.{CampaignBlueprint, FakeCentral, FlowResources, ProvisionFixtures, Provisioner}
 import versola.loadgen.protocol.HttpAdminClient
+import versola.loadgen.provision.{CampaignBlueprint, FakeCentral, FlowResources, ProvisionFixtures, Provisioner}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -74,18 +74,18 @@ object FakeCentralContractSpec extends ZIOSpecDefault:
       // The flows loadgen really ships: the fixture's placeholders are not shaped like an auth flow.
       flows <- FlowResources.load
       calls <- ZIO
-      .foreach(List(standard, fapi2)): provision =>
-        for
-          fake <- FakeCentral.make()
-          _ <- TestClient.addRoutes(fake.handler.toRoutes)
-          client <- ZIO.service[Client]
-          admin <- HttpAdminClient.make(client, ProvisionFixtures.targets, provision)
-          blueprint = CampaignBlueprint(ProvisionFixtures.targets, provision, flows)
-          _ <- Provisioner.run(admin, blueprint)
-          _ <- Provisioner.run(admin, blueprint)
-          state <- fake.snapshot
-        yield state.calls.toList
-      .provide(TestClient.layer)
+        .foreach(List(standard, fapi2)): provision =>
+          for
+            fake <- FakeCentral.make()
+            _ <- TestClient.addRoutes(fake.handler.toRoutes)
+            client <- ZIO.service[Client]
+            admin <- HttpAdminClient.make(client, ProvisionFixtures.targets, provision)
+            blueprint = CampaignBlueprint(ProvisionFixtures.targets, provision, flows)
+            _ <- Provisioner.run(admin, blueprint)
+            _ <- Provisioner.run(admin, blueprint)
+            state <- fake.snapshot
+          yield state.calls.toList
+        .provide(TestClient.layer)
     yield calls.flatten
 
   /** The dotted path of every member of `body`, nested objects included. */

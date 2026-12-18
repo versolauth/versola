@@ -1017,8 +1017,7 @@ object HttpAdminClient:
       edgeId: Option[String],
       securityProfile: String,
       adminUserId: String,
-  )
-    derives JsonEncoder
+  ) derives JsonEncoder
 
   private case class UpdateTenantBody(id: String, description: String, edgeId: Option[String]) derives JsonEncoder
 
