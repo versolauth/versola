@@ -9,17 +9,18 @@ import versola.oauth.challenge.password.PasswordService
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PasskeySettings}
 import versola.oauth.conversation.ConversationRenderService
+import versola.oauth.conversation.ConversationRenderService.StepView
 import versola.oauth.model.RefreshToken
 import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.SessionService
 import versola.oauth.session.model.SessionId
 import versola.oauth.session.model.{PublicSessionId, SessionUnderUserAgent}
 import versola.user.UserRepository
-import versola.user.model.UserId
+import versola.user.model.{Login, UserId, UserRecord}
 import versola.user.move.{DepartureRefusal, UserDepartures}
 import versola.util.audit.{AuditDraft, AuditEvents}
 import versola.util.http.{NoopTracing, Observability}
-import versola.util.{Base64, MAC, Secret, UnitSpecBase}
+import versola.util.{Base64, Email, MAC, Phone, Secret, UnitSpecBase}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -58,6 +59,12 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
     expiresAt = Instant.EPOCH,
     idleExpiresAt = None,
     userAgent = None,
+  )
+
+  private val namedUser = UserRecord.empty(userId).copy(
+    email = Some(Email("alex@example.com")),
+    phone = Some(Phone("+12025550123")),
+    claims = Json.Obj("name" -> Json.Str(" Alex Morgan ")),
   )
 
   private val otherDeviceSession = ownSession.copy(publicId = PublicSessionId("session-on-another-device"))
@@ -245,11 +252,13 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         expectedStatus = Status.Ok,
         resourceSecrets = List(accountResourceSecret, previousAccountResourceSecret),
         callerSecret = previousAccountResourceSecret,
-        setup = (configuration, sessionService, passkeyRepository, _, _, renderService, passwordService, _) =>
-          sessionService.listByUser.succeedsWith(List(ownSession)) *>
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
       ),
       controllerTestCase(
@@ -440,11 +449,13 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         description = "renders the page with the caller's own sessions and passkeys",
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
-        setup = (configuration, sessionService, passkeyRepository, _, _, renderService, passwordService, _) =>
-          sessionService.listByUser.succeedsWith(List(ownSession)) *>
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           val (_, sessionService, passkeyRepository, _, _, renderService, _, _) = stubs
@@ -458,16 +469,114 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         description = "marks the session the page is viewed from using edge's injected sid",
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
-        setup = (configuration, sessionService, passkeyRepository, _, _, renderService, passwordService, _) =>
-          sessionService.listByUser.succeedsWith(List(ownSession, otherDeviceSession)) *>
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession, otherDeviceSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
             configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
             renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
         verify = (_, stubs) =>
           ZIO.succeed(assertTrue(
             stubs._6.renderAccount.calls.map(_._2.sessions.map(session => (session.id, session.current))) ==
               List(List((ownSessionId, true), (otherDeviceSession.publicId, false))),
+          )),
+      ),
+      controllerTestCase(
+        description = "names the caller by their name claim and masks their email",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(Some(namedUser)) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._5.find.calls == List(userId),
+            stubs._6.renderAccount.calls.map(_._2.user) == List(Some(StepView.AccountUser(
+              name = Some("Alex Morgan"),
+              identifier = Some("a•••x@example.com"),
+            ))),
+          )),
+      ),
+      controllerTestCase(
+        description = "masks the phone number of a caller without an email",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId).copy(phone = Some(Phone("+12025550123"))))) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._5.find.calls == List(userId),
+            stubs._6.renderAccount.calls.map(_._2.user) == List(Some(StepView.AccountUser(
+              name = None,
+              identifier = Some(Phone.mask(Phone("+12025550123"))),
+            ))),
+          )),
+      ),
+      controllerTestCase(
+        description = "does not name a caller who has no name, email or phone",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId).copy(login = Some(Login("alex"))))) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._5.find.calls == List(userId),
+            stubs._6.renderAccount.calls.map(_._2.user) == List(None),
+          )),
+      ),
+      controllerTestCase(
+        description = "tells the page a passkey can be added when the client's tenant has passkey settings",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(Some(passkeySettings)) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._1.getPasskeySettings.calls == List(clientId),
+            stubs._6.renderAccount.calls.map(_._2.passkeysEnabled) == List(true),
+          )),
+      ),
+      controllerTestCase(
+        description = "tells the page no passkey can be added when the tenant has no passkey settings, and still lists the ones the user has",
+        request = Request.get(URL.empty / "settings"),
+        expectedStatus = Status.Ok,
+        setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
+          userRepository.find.succeedsWith(None) *>
+            sessionService.listByUser.succeedsWith(List(ownSession)) *>
+            passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
+            passwordService.hasPassword.succeedsWith(false) *>
+            configuration.getPasswordRegex.succeedsWith(passwordRegex) *>
+            configuration.getPasskeySettings.succeedsWith(None) *>
+            renderService.renderAccount.succeedsWith(Response.text("<html>account</html>")),
+        verify = (_, stubs) =>
+          ZIO.succeed(assertTrue(
+            stubs._6.renderAccount.calls.map(_._2.passkeysEnabled) == List(false),
+            stubs._6.renderAccount.calls.map(_._2.passkeys.size) == List(1),
           )),
       ),
     ),

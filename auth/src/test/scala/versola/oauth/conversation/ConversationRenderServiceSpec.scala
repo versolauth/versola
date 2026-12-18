@@ -228,7 +228,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
       (service, id) =>
         service.renderAccount(
           id.getOrElse(clientId),
-          StepView.AccountSettings(sessions = Nil, passkeys = Nil, hasPassword = false, passwordRegex = ".*"),
+          StepView.AccountSettings(user = None, sessions = Nil, passkeys = Nil, passkeysEnabled = true, hasPassword = false, passwordRegex = ".*"),
           None,
         ),
     ),
@@ -1293,7 +1293,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           _ <- env.configuration.getTenantLogo.succeedsWith(None)
           response <- env.service.renderAccount(
             clientId,
-            StepView.AccountSettings(sessions = Nil, passkeys = Nil, hasPassword = false, passwordRegex = ".*"),
+            StepView.AccountSettings(user = None, sessions = Nil, passkeys = Nil, passkeysEnabled = true, hasPassword = false, passwordRegex = ".*"),
             None,
           )
           body <- response.body.asString
@@ -1311,7 +1311,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           _ <- env.configuration.getTenantLogo.succeedsWith(None)
           response <- env.service.renderAccount(
             clientId,
-            StepView.AccountSettings(sessions = Nil, passkeys = Nil, hasPassword = false, passwordRegex = ".*"),
+            StepView.AccountSettings(user = None, sessions = Nil, passkeys = Nil, passkeysEnabled = true, hasPassword = false, passwordRegex = ".*"),
             None,
           )
           body <- response.body.asString
@@ -1327,7 +1327,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           _ <- env.configuration.getTenantLogo.succeedsWith(None)
           response <- env.service.renderAccount(
             clientId,
-            StepView.AccountSettings(sessions = Nil, passkeys = Nil, hasPassword = false, passwordRegex = ".*"),
+            StepView.AccountSettings(user = None, sessions = Nil, passkeys = Nil, passkeysEnabled = true, hasPassword = false, passwordRegex = ".*"),
             None,
           )
           body <- response.body.asString

@@ -43,6 +43,34 @@ object AccountSettingsSpec extends E2ESpec:
         assertTrue(str(step, "type").contains("auth-settings"))
           .label("the page must render the account settings step")
     },
+    test("names the caller with a masked email, never the address itself") {
+      for
+        (s, auth) <- setup(Flows.Id.EmailOtp)
+        email = s.email.get
+        // The page is rendered for whoever edge says the caller is; no session of theirs is needed to read who they are.
+        result <- auth.accountPage(AccountCaller(s.userId, s.clientId, UUID.randomUUID().toString))
+        step <- result.formStep
+        identifier = step.fields.collectFirst { case ("user", user: Json.Obj) => user }.flatMap(str(_, "identifier"))
+      yield assertTrue(result.status == Status.Ok) &&
+        assertTrue(identifier.exists(_.endsWith(email.dropWhile(_ != '@'))))
+          .label("the caller's email must be shown with its domain") &&
+        assertTrue(identifier.exists(_.contains("•")) && !result.body.contains(email))
+          .label("the address itself must not be on the page")
+    },
+    test("does not name a caller who has only a login") {
+      for
+        (s, auth) <- setup(Flows.Id.LoginPassword)
+        caller <- login(s, auth)
+        step <- auth.accountPage(caller).flatMap(_.formStep)
+      yield assertTrue(!step.fields.exists((name, value) => name == "user" && value != Json.Null))
+    },
+    test("tells the page a passkey can be added for a client whose tenant has passkey settings") {
+      for
+        (s, auth) <- setup(Flows.Id.LoginPassword)
+        caller <- login(s, auth)
+        step <- auth.accountPage(caller).flatMap(_.formStep)
+      yield assertTrue(step.fields.collectFirst { case ("passkeysEnabled", Json.Bool(enabled)) => enabled }.contains(true))
+    },
     test("lists sessions and flags the current one") {
       for
         (s, auth) <- setup(Flows.Id.LoginPassword)

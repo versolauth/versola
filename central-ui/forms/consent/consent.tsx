@@ -1,8 +1,9 @@
 import { render } from 'solid-js/web';
-import { createSignal, Show } from 'solid-js';
-import { PageBrand } from '../shared/brand';
+import { createSignal, onCleanup, onMount, Show } from 'solid-js';
+import { ClientBadge, PageBrand } from '../shared/brand';
 import { pickClientName } from '../shared/client-name';
 import { LocaleSelector, createTranslations } from '../shared/locale';
+import { scrollBehavior } from '../shared/motion';
 import type { BaseFormConfig } from '../shared/config';
 
 type ConsentScope = {
@@ -38,23 +39,6 @@ declare global {
   interface Window {
     __VERSOLA_FORM__?: FormConfig;
   }
-}
-
-// The partner's icon at the top of the card: its logo, or its initial on a tile in the theme colour
-// when it has none (or it fails to load). Icon only, never a text logo.
-function ClientIcon(props: { logoUri?: string; name?: string }) {
-  const [failed, setFailed] = createSignal(false);
-  const initial = () => Array.from(props.name?.trim() ?? '')[0]?.toLocaleUpperCase();
-  return (
-    <Show
-      when={props.logoUri && !failed()}
-      fallback={<Show when={initial()}>{(letter) => <div class="consent-icon consent-icon-initial" aria-hidden="true">{letter()}</div>}</Show>}
-    >
-      <div class="consent-icon" aria-hidden="true">
-        <img src={props.logoUri} alt="" referrerpolicy="no-referrer" onError={() => setFailed(true)} />
-      </div>
-    </Show>
-  );
 }
 
 function UserBadge(props: { user: NonNullable<ConsentStep['user']>; label: string }) {
@@ -107,12 +91,40 @@ function ConsentForm(props: { config: FormConfig }) {
       localizations[currentLocale()] || scope.claims[index] || '',
     ).filter(claim => claim && claim.trim().toLowerCase() !== scopeDescription(scope).trim().toLowerCase());
 
+  // On a phone the list scrolls inside the card (consent.css). How many scopes are still below its
+  // edge is counted here and said in words, because a phone draws no scrollbar to say it.
+  let list: HTMLDivElement | undefined;
+  const [below, setBelow] = createSignal(0);
+  const [scrolls, setScrolls] = createSignal(false);
+  const measure = () => {
+    if (!list) return;
+    const edge = list.getBoundingClientRect().bottom;
+    setScrolls(list.scrollHeight - list.clientHeight > 1);
+    setBelow(Array.from(list.querySelectorAll('.consent-scope')).filter(item => item.getBoundingClientRect().bottom > edge + 4).length);
+  };
+  const showMore = () => list?.scrollBy({ top: Math.max(list.clientHeight - 48, 48), behavior: scrollBehavior() });
+  onMount(() => {
+    measure();
+    if (!list || typeof ResizeObserver === 'undefined') return;
+    // The list's own box changes with the window, its content with the language and the font.
+    const observer = new ResizeObserver(measure);
+    observer.observe(list);
+    if (list.firstElementChild) observer.observe(list.firstElementChild);
+    onCleanup(() => observer.disconnect());
+  });
+
   return (
     <>
       <PageBrand logo={props.config.logo} />
     <div class="container">
       <LocaleSelector config={props.config} current={currentLocale()} onChange={changeLocale} />
-      <ClientIcon logoUri={step.logoUri} name={clientName()} />
+      {/* The same badge, in the same place, as on the sign-in screens before this one. Consent is only ever asked
+          for a partner's app, and a consent step names the app itself (the Forms preview has no other source). */}
+      <ClientBadge
+        client={{ name: step.clientName, names: step.clientNames, logo: step.logoUri, partner: true }}
+        locale={currentLocale()}
+        defaultLocale={props.config.defaultLocale}
+      />
       <h1>{t().title}</h1>
       <p class="consent-description">
         {descriptionParts().map((part, index) => index % 2 === 1 ? <strong class="consent-client">{part}</strong> : part)}
@@ -123,10 +135,20 @@ function ConsentForm(props: { config: FormConfig }) {
       <Show when={props.config.error}>
         <div class="error-text error-text-block" role="alert">{t()[props.config.error!] ?? props.config.error}</div>
       </Show>
-      <form method="post">
+      <form method="post" class="consent-grant">
         <input type="hidden" name="csrf" value={props.config.csrf ?? ''} />
         <input type="hidden" name="scope" value={grantedScope()} />
-        <div class="consent-scopes-container">
+        <div class="consent-scopes-frame">
+        <div
+          class="consent-scopes-container"
+          classList={{ 'consent-scopes-more': below() > 0 }}
+          ref={list}
+          onScroll={measure}
+          // Reachable by keyboard where no checkbox inside can take the focus (nothing is optional).
+          tabindex={scrolls() ? 0 : undefined}
+          role={scrolls() ? 'group' : undefined}
+          aria-label={scrolls() ? t().scopes_label ?? 'Requested scopes' : undefined}
+        >
           <ul class="consent-scopes" aria-label={t().scopes_label ?? 'Requested scopes'}>
             {scopes.map(s => (
               <li class="consent-scope">
@@ -151,11 +173,18 @@ function ConsentForm(props: { config: FormConfig }) {
             ))}
           </ul>
         </div>
+        <Show when={below() > 0}>
+          <button type="button" class="consent-more" onClick={showMore}>
+            {(t().more_below ?? '{count} more below').replace('{count}', String(below()))}
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 3v10M3.5 8.5 8 13l4.5-4.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          </button>
+        </Show>
+        </div>
         <button type="submit" formAction={`/challenge/consent?ui_locale=${currentLocale()}`} class="btn btn-primary">
           {t().allow_button}
         </button>
       </form>
-      <form method="post" action={`/challenge/consent/deny?ui_locale=${currentLocale()}`}>
+      <form method="post" class="consent-deny" action={`/challenge/consent/deny?ui_locale=${currentLocale()}`}>
         <input type="hidden" name="csrf" value={props.config.csrf ?? ''} />
         <button type="submit" class="btn btn-secondary btn-quiet">{t().deny_button}</button>
       </form>
