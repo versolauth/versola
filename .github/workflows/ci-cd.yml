@@ -715,10 +715,20 @@ jobs:
       # decode mismatch is reported as "provisioning broke" instead of being lost among other e2e failures.
       - name: Run loadgen provisioning against a real central
         if: github.event_name != 'release'
+        env:
+          # The e2e specs that read or write the services' database directly have no default URL, so a
+          # local run cannot silently hit an unrelated Postgres; here it is the job's `postgres` service.
+          E2E_DB_URL: jdbc:postgresql://localhost:5432/auth
+          E2E_CENTRAL_DB_URL: jdbc:postgresql://localhost:5432/auth
         run: sbt "e2e/testOnly versola.e2e.flows.provision.LoadgenProvisionSpec"
 
       - name: Run e2e tests
         if: github.event_name != 'release'
+        env:
+          # The e2e specs that read or write the services' database directly have no default URL, so a
+          # local run cannot silently hit an unrelated Postgres; here it is the job's `postgres` service.
+          E2E_DB_URL: jdbc:postgresql://localhost:5432/auth
+          E2E_CENTRAL_DB_URL: jdbc:postgresql://localhost:5432/auth
         run: sbt e2e/test
 
       - name: Stop services
