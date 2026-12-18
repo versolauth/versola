@@ -94,7 +94,8 @@ trait CellRebalanceRepository:
   def running: Task[Vector[CellRebalance]]
 
   /** `Running` to `Stopped`. `false` when there is no such rebalance or it is not running. The moves and failures so far are stored with it when none of its
-    * moves is unfinished; otherwise they are counted when read, the unfinished ones being still to end. */
+    * moves is unfinished; otherwise they are counted when read until the last of those moves ends, and stored then ([[UserMoveRepository.advance]],
+    * [[UserMoveRepository.abandoned]]), so that a later move of one of its users does not change them. */
   def stop(id: UUID, now: Instant): Task[Boolean]
 
   /** `Running` to `Done`, when it has started all it was asked for and none of its moves is unfinished. `false` otherwise. Stores what it moved and what failed. */

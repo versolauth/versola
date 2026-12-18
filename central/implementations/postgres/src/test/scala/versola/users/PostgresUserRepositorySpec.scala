@@ -13,6 +13,8 @@ import zio.test.*
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.util.Try
 
 object PostgresUserRepositorySpec extends PostgresSpec, UserRepositorySpec:
 
@@ -89,6 +91,51 @@ object PostgresUserRepositorySpec extends PostgresSpec, UserRepositorySpec:
           queued(2).isAfter(now.plusSeconds(590)),
           afterDelete.size == 2,
           !afterDelete.head.isAfter(now),
+        )
+      } @@ TestAspect.withLiveClock,
+      test("a deletion of a user that is chosen as the victim of a deadlock is made again, and the user is deleted") {
+        val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000003"))
+        val held = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.repository.create(
+            user = UserDirectoryRecord(user, None),
+            identifiers = Nil,
+            event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+            eventId = UUID.randomUUID(),
+          )
+          _ <- xa.connect(sql"INSERT INTO identifier_directory (kind, mac, user_id) VALUES ('email', decode('01', 'hex'), $user)".update.run())
+          // The locks of a claim of the user's address, in its order: the identifier's row, then the user's. The deletion takes them the other way round
+          // (the user's row, then the identifier's by the cascade), so once it is seen waiting for the identifier and this transaction asks for the user's
+          // row, the two wait for each other. The deletion waited first, so it is the one PostgreSQL ends (`40P01`) when its `deadlock_timeout` passes.
+          // What happens next is not fixed: the deletion made again may take the user's row before this transaction is woken, and then either of the two
+          // may be the one ended. So nothing is asserted of this transaction but that it saw the deletion wait.
+          claiming <- xa.transact:
+            sql"SELECT 1 FROM identifier_directory WHERE user_id = $user FOR UPDATE".query[Int].run()
+            held.countDown()
+            // the view of the other sessions is kept for the length of a transaction unless it is dropped: each look is a fresh one
+            def waiting = sql"""SELECT COUNT(*) FROM (SELECT pg_stat_clear_snapshot()) fresh, pg_stat_activity
+                                WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                                  AND query LIKE 'DELETE FROM user_directory WHERE user_id = %'""".query[Long].run().head
+            var polls = 0
+            while waiting == 0 && polls < 400 do
+              Thread.sleep(25)
+              polls += 1
+            val seenWaiting = waiting > 0
+            Try(sql"SELECT 1 FROM user_directory WHERE user_id = $user FOR UPDATE".query[Int].run())
+            seenWaiting
+          .fork
+          _ <- ZIO.attemptBlocking(held.await(20, TimeUnit.SECONDS))
+          deleted <- env.repository.delete(user).either
+          seenWaiting <- claiming.join
+          found <- env.repository.find(user)
+          events <- env.repository.pendingEvents(user)
+        yield assertTrue(
+          // the deletion waited for a lock of a transaction that then waited for the deletion's: it was ended at least once, and succeeded all the same
+          seenWaiting,
+          deleted.isRight,
+          found.isEmpty,
+          events.count { case _: OutboxEvent.DeleteUser => true; case _ => false } == 1,
         )
       } @@ TestAspect.withLiveClock,
       test(

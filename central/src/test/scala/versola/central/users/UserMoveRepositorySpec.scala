@@ -1609,6 +1609,65 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             afterwards.map(l => (l.moved, l.failed)) == Vector((1L, 1L)),
           )
         },
+        test(
+          "a rebalance stopped with a move in flight stores its numbers when that move ends: a later move of one of its users does not change them",
+        ) {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(2),
+              notBefore = later(2),
+            )
+            _ <- env.rebalances.stop(r.id, later(3))
+            // the move of user 2 was in flight at the stop and fails now: the last move of the rebalance has ended
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(4))
+            ended <- env.rebalances.list(10)
+            // both users are moved again, by an administrator: their rows of the moves are no longer the rebalance's
+            _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(5)))
+            _ <- env.moves.start(move(user(2), from = kz1, to = kz2, startedAt = later(5)))
+            afterwards <- env.rebalances.list(10)
+          yield assertTrue(
+            ended.map(l => (l.rebalance.state, l.moved, l.failed)) == Vector((RebalanceState.Stopped, 1L, 1L)),
+            afterwards.map(l => (l.moved, l.failed)) == Vector((1L, 1L)),
+          )
+        },
+        test(
+          "a rebalance stopped with two moves in flight stores its numbers only when the last of them ends, and counts the one that ended as done",
+        ) {
+          val r = rebalance(1, requested = 3)
+          for
+            _ <- users5(env)
+            _ <- env.rebalances.create(r)
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 4, now = later(1), retryBefore = t0, point = user(1))
+            _ <- env.rebalances.stop(r.id, later(2))
+            _ <- giveUpStarted(env, user(2), drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(3))
+            // user 2 is moved again while the move of user 1 is still in flight: nothing was stored yet, so the failure is no longer counted
+            _ <- env.moves.start(move(user(2), from = kz1, to = kz2, startedAt = later(4)))
+            oneInFlight <- env.rebalances.list(10)
+            _ <- env.moves.advance(
+              userId = user(1),
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              to = MovePhase.Done,
+              now = later(5),
+              notBefore = later(5),
+            )
+            _ <- env.moves.start(move(user(1), from = kz2, to = kz1, startedAt = later(6)))
+            afterwards <- env.rebalances.list(10)
+          yield assertTrue(
+            oneInFlight.map(l => (l.moved, l.failed)) == Vector((0L, 0L)),
+            afterwards.map(l => (l.moved, l.failed)) == Vector((1L, 0L)),
+          )
+        },
         test("a rebalance that is stopped with nothing in flight keeps the numbers it stopped with") {
           val r = rebalance(1, requested = 3)
           for

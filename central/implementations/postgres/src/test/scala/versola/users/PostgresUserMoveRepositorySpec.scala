@@ -3,7 +3,17 @@ package versola.users
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.central.configuration.topology.CellId
-import versola.central.users.{MovePhase, OutboxEvent, UserDirectoryRecord, UserId, UserMoveRepository, UserMoveRepositorySpec}
+import versola.central.users.{
+  CellRebalance,
+  MovePhase,
+  OutboxEvent,
+  RebalanceStart,
+  RebalanceState,
+  UserDirectoryRecord,
+  UserId,
+  UserMoveRepository,
+  UserMoveRepositorySpec,
+}
 import versola.util.SecureRandom
 import versola.util.postgres.PostgresSpec
 import zio.*
@@ -11,6 +21,7 @@ import zio.test.*
 
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec:
 
@@ -267,6 +278,147 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           text = lines.mkString("\n")
         yield assertTrue(text.contains("user_moves_open_rebalance_idx"), !text.contains("user_directory"), !text.contains("Seq Scan on user_moves"))
       },
+      test(
+        "a batch of candidates is read from the (cell, user) index even past the last user of a cell that is most of the table, where the key's order reads every newer user",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          // the shape of the ends of a cell's ids (above): the old cell is four fifths of the table and every later user is another cell's. A search that
+          // begins at or past the last user of the old cell finds none of it on the primary key and reads every newer row to learn that
+          _ <- xa.connect:
+            sql"""INSERT INTO user_directory (user_id, cell_id)
+                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, CASE WHEN n <= 40000 THEN 'kz-1' ELSE 'kz-2' END
+                  FROM generate_series(1, 50000) AS n""".update.run()
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          before <- xa.connect:
+            sql"""EXPLAIN SELECT user_id FROM user_directory
+                  WHERE cell_id = 'kz-1' AND user_id >= '00000000-0000-7000-8000-000000040001'::uuid
+                  ORDER BY user_id LIMIT 500""".query[String].run()
+          plans <- ZIO.foreach(List("000000000001", "000000020000", "000000040001")): start =>
+            val from = UUID.fromString(s"00000000-0000-7000-8000-$start")
+            xa.connect:
+              sql"""EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT user_id FROM user_directory
+                    WHERE cell_id >= 'kz-1' AND cell_id <= 'kz-1' AND user_id >= $from AND (true OR user_id > $from)
+                    ORDER BY cell_id, user_id LIMIT 500""".query[String].run().mkString("\n")
+          // rows the scans went through, whatever they returned: none of them reads the ten thousand rows of the other cell
+          read = plans.map(plan => "Rows Removed by Filter: (\\d+)".r.findAllMatchIn(plan).map(_.group(1).toLong).sum)
+        yield assertTrue(
+          // the shape is the one that matters: the statement this replaced walks the primary key
+          before.mkString("\n").contains("user_directory_pkey"),
+          plans.forall(_.contains("user_directory_cell_idx")),
+          plans.forall(!_.contains("user_directory_pkey")),
+          plans.forall(!_.contains("Seq Scan on user_directory")),
+          read == List(0L, 0L, 0L),
+        )
+      },
+      test("a search that finds nobody to move does not wait for the target cell's row: it is locked only when a move is about to be recorded") {
+        val from = CellId("kz-1")
+        val to = CellId("kz-2")
+        val rebalance = UUID.fromString("00000000-0000-7000-8000-00000000a001")
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          now <- Clock.instant
+          _ <- env.fixtures.registerCells(from, to)
+          _ <- env.rebalances.create(
+            CellRebalance(
+              id = rebalance,
+              fromCell = from,
+              toCell = Some(to),
+              requested = 5,
+              started = 0,
+              state = RebalanceState.Running,
+              createdAt = now,
+              updatedAt = now,
+            ),
+          )
+          // what an update or a retirement of the target does: its row is locked until the transaction ends
+          locking <- xa.transact:
+            sql"SELECT 1 FROM cells WHERE id = ${to: String} FOR UPDATE".query[Int].run()
+            held.countDown()
+            release.await(20, TimeUnit.SECONDS)
+          .fork
+          _ <- ZIO.attemptBlocking(held.await(20, TimeUnit.SECONDS))
+          // the cell has no user: the search reads it to its end and answers, with the target's row still locked by the other transaction
+          start <- env.moves
+            .startRebalanceMove(
+              rebalanceId = rebalance,
+              from = from,
+              to = to,
+              moveId = UUID.fromString("00000000-0000-7000-8000-00000000b001"),
+              cap = 4,
+              now = now,
+              retryBefore = now,
+              point = UserId(UUID(0L, 0L)),
+            )
+            .timeout(10.seconds)
+          _ <- ZIO.succeed(release.countDown()) *> locking.join
+          _ <- env.fixtures.removeCells(from, to)
+        yield assertTrue(start.contains(RebalanceStart.Exhausted))
+      } @@ TestAspect.withLiveClock,
+      test(
+        "a move is recorded under the lock of the target cell's row: it waits for a deletion of the target that holds the row, and then starts nothing",
+      ) {
+        val from = CellId("kz-1")
+        val to = CellId("kz-2")
+        val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+        val rebalance = UUID.fromString("00000000-0000-7000-8000-00000000a002")
+        val held = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          now <- Clock.instant
+          _ <- env.fixtures.registerCells(from, to)
+          _ <- env.users.create(
+            user = UserDirectoryRecord(user, Some(from)),
+            identifiers = Nil,
+            event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+            eventId = UUID.randomUUID(),
+          )
+          _ <- env.rebalances.create(
+            CellRebalance(
+              id = rebalance,
+              fromCell = from,
+              toCell = Some(to),
+              requested = 5,
+              started = 0,
+              state = RebalanceState.Running,
+              createdAt = now,
+              updatedAt = now,
+            ),
+          )
+          // the deletion of the target: its row is locked, and it is deleted once the start of the move is seen waiting for that lock
+          deleting <- xa.transact:
+            sql"SELECT 1 FROM cells WHERE id = ${to: String} FOR UPDATE".query[Int].run()
+            held.countDown()
+            // the view of the other sessions is kept for the length of a transaction unless it is dropped: each look is a fresh one
+            def waiting = sql"""SELECT COUNT(*) FROM (SELECT pg_stat_clear_snapshot()) fresh, pg_stat_activity
+                                WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                                  AND query LIKE 'SELECT id FROM cells WHERE id = % FOR SHARE'""".query[Long].run().head
+            var polls = 0
+            while waiting == 0 && polls < 400 do
+              Thread.sleep(25)
+              polls += 1
+            val seenWaiting = waiting > 0
+            sql"DELETE FROM cells WHERE id = ${to: String}".update.run()
+            seenWaiting
+          .fork
+          _ <- ZIO.attemptBlocking(held.await(20, TimeUnit.SECONDS))
+          start <- env.moves.startRebalanceMove(
+            rebalanceId = rebalance,
+            from = from,
+            to = to,
+            moveId = UUID.fromString("00000000-0000-7000-8000-00000000b002"),
+            cap = 4,
+            now = now,
+            retryBefore = now,
+            point = UserId(UUID(0L, 0L)),
+          )
+          seenWaiting <- deleting.join
+          move <- env.moves.find(user)
+          _ <- env.fixtures.removeCells(from, to)
+        yield assertTrue(seenWaiting, start == RebalanceStart.NotStarted, move.isEmpty)
+      } @@ TestAspect.withLiveClock,
       test("the release of a deleted cell's users finds them by the (cell, user) index, cell by cell, and never reads the whole directory") {
         for
           xa <- ZIO.service[TransactorZIO]

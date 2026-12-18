@@ -1223,11 +1223,8 @@ def build_antifraud() -> Board:
     b.row("auth — SMS budget")
     b.ts("Refused / s by reason and mode", [(f"sum by (reason, mode) ({r('antifraud_sms_budget_refused_total')})", "{{reason}} ({{mode}})")], unit="ops", stack=True, minimum=0,
          desc="Codes the SMS budget closed a range to: `cap` (sentPerHour reached), `conversion` (too few codes verified: entered, or passed by passkey). `shadow` means the code went out all the same and the number is what enforcing would refuse; `enforce` is a refusal that happened. Empty while the budget is off (the default).")
-    b.ts("Ranges not tracked / evicted per s", [
-        (r("antifraud_sms_budget_full_total"), "not tracked (table full)"),
-        (r("antifraud_sms_budget_evicted_total"), "evicted"),
-    ], unit="ops", minimum=0,
-         desc="`not tracked`: a code to a new range went out unchecked because the table of ranges was full: the budget no longer protects that tenant, and it is a sign of an attack or a table too small. `evicted`: a range was dropped to make room. Empty is healthy.")
+    b.ts("SMS budget writes that failed per s", [(f"sum by (what) ({r('antifraud_sms_budget_failed_total')})", "{{what}}")], unit="ops", minimum=0,
+         desc="The writes of the SMS budget (kept in the cell's database) that do not fail the request they are made on: `verify` (a verified code that was not counted, so a range looks less converted than it is), `release` (a code that was not given back, so a range looks fuller than it is) and `prune` (rows past the hour not deleted). Empty is healthy. While it is not, check the cell's database; a code to send that cannot be counted fails the sign-in step and shows as errors on that endpoint, not here.")
 
     # -- event pipeline ---------------------------------------------------------------------
     ev = "antifraud_events_"

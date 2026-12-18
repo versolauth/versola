@@ -75,7 +75,8 @@ class PostgresCellRebalanceRepository(xa: TransactorZIO) extends CellRebalanceRe
             FROM cell_rebalances WHERE state = 'running' ORDER BY created_at, id""".query[CellRebalance].run()
 
   /** What the rebalance moved and what failed in it, written when it leaves `running`, so that a finished one is not counted again whenever it is listed. Not
-    * written while one of its moves is unfinished (a stopped rebalance lets the moves in flight finish): those are counted when read, as they may still change. */
+    * written while one of its moves is unfinished (a stopped rebalance lets the moves in flight finish): until the last of them ends they are counted when
+    * read, and the move that ends last stores them (`PostgresUserMoveRepository.settleEnded`). */
   private def storeCounts(id: UUID)(using DbCon): Unit =
     sql"""UPDATE cell_rebalances SET
             moved = (SELECT COUNT(*) FROM user_moves WHERE rebalance_id = $id AND phase = 'done'),

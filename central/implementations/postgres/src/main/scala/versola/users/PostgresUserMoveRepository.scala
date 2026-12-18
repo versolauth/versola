@@ -118,9 +118,29 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
             WHERE user_id = $userId AND move_id = $moveId AND phase = 'leaving'""".update.run() > 0
 
   override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
-    xa.connectMeasured("advance-user-move"):
-      sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
-            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}""".update.run() > 0
+    xa.transactMeasured("advance-user-move"):
+      val advanced = sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
+                           WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}
+                           RETURNING rebalance_id""".returning[Option[UUID]].run()
+      if to == MovePhase.Done || to == MovePhase.Failed then advanced.flatten.foreach(settleEnded)
+      advanced.nonEmpty
+
+  /** A move of the rebalance `id` has just ended, in this transaction. When the rebalance ended before it (it was stopped with moves in flight) and this was
+    * the last of them, what it moved and what failed is stored now, as it is for a rebalance that ends with none in flight: counted when read, the numbers
+    * of an ended rebalance would fall with each of its users that is moved again (a user has one row of `user_moves`).
+    *
+    * The row of the rebalance is locked first, in a statement of its own: two moves that end at once each see the other as unfinished, and so does a stop
+    * that commits meanwhile; the one that takes the lock second counts in a statement that begins after the first committed. Lock order: a row of
+    * `user_moves`, then the row of `cell_rebalances`, as [[startMove]] takes them. */
+  private def settleEnded(id: UUID)(using DbTx): Unit =
+    val ended = sql"SELECT state <> 'running' AND moved IS NULL FROM cell_rebalances WHERE id = $id FOR UPDATE".query[Boolean].run().headOption
+    if ended.contains(true) then
+      sql"""UPDATE cell_rebalances SET
+              moved = (SELECT COUNT(*) FROM user_moves WHERE rebalance_id = $id AND phase = 'done'),
+              failed = (SELECT COUNT(*) FROM user_moves WHERE rebalance_id = $id AND phase = 'failed')
+            WHERE id = $id
+              AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $id AND phase NOT IN ('done', 'failed'))""".update.run()
+    ()
 
   override def retry(
       userId: UserId,
@@ -163,9 +183,12 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
             WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code} AND phase IN ('leaving', 'exported', 'arrived')""".update.run() > 0
 
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
-    xa.connectMeasured("abandoned-user-move"):
-      sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now
-            WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'""".update.run() > 0
+    xa.transactMeasured("abandoned-user-move"):
+      val failed = sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now
+                         WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'
+                         RETURNING rebalance_id""".returning[Option[UUID]].run()
+      failed.flatten.foreach(settleEnded)
+      failed.nonEmpty
 
   override def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean] =
     xa.connectMeasured("release-user-move"):
@@ -355,14 +378,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     else
       // A bounded batch of the cell's directory rows from `start` on, in the order of the id, each joined to its move by the primary key, so that the cost
       // does not depend on how many moves the table has ever held (a join of the whole directory of the cell against it read all of them). The first of the
-      // batch that may be moved is the candidate; when none is, the next batch begins after the batch's last row.
+      // batch that may be moved is the candidate; when none is, the next batch begins after the batch's last row. The cell is a range and the order names it,
+      // as in [[userIdRange]]: with `cell_id = $from ORDER BY user_id` the planner walks the primary key from `start` and filters, which past the last user of
+      // the cell reads every newer user of every other cell.
       @tailrec def candidate(start: UserId, inclusive: Boolean, rounds: Int): Walk =
         if rounds == 0 then Walk.GaveUp
         else
           val batch = sql"""WITH nxt AS MATERIALIZED (
                               SELECT user_id FROM user_directory
-                              WHERE cell_id = $from AND user_id >= $start AND ($inclusive OR user_id > $start)
-                              ORDER BY user_id LIMIT ${bounds.batch}
+                              WHERE cell_id >= $from AND cell_id <= $from AND user_id >= $start AND ($inclusive OR user_id > $start)
+                              ORDER BY cell_id, user_id LIMIT ${bounds.batch}
                             )
                             SELECT (SELECT n.user_id FROM nxt n LEFT JOIN user_moves m ON m.user_id = n.user_id
                                     WHERE m.user_id IS NULL OR m.phase = 'done'
@@ -424,7 +449,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
         sql"DELETE FROM identifier_directory WHERE user_id = $userId".update.run()
         sql"DELETE FROM user_directory WHERE user_id = $userId".update.run()
         sql"""UPDATE user_moves SET phase = 'failed', error = ${MoveError.ClaimReleased}, updated_at = $now
-              WHERE user_id = $userId AND phase = 'abandoning'""".update.run()
+              WHERE user_id = $userId AND phase = 'abandoning'
+              RETURNING rebalance_id""".returning[Option[UUID]].run().flatten.foreach(settleEnded)
         true
 
 object PostgresUserMoveRepository:
