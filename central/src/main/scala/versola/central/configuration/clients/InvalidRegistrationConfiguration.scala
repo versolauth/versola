@@ -5,9 +5,11 @@ import versola.central.configuration.partners.PartnerId
 import versola.central.configuration.{ConsentFlowDto, CreateClientRequest, UpdateClientRequest}
 import versola.util.theme.ThemeOverrides
 import versola.util.{ClientAssertion, Dpop, JsonWebKeySet, Patch, PrivateClientCertificate, PrivateJsonWebKey, RedirectUri}
-import zio.http.{Scheme, URL}
 import zio.json.ast.Json
 import zio.{Duration, duration2DurationOps}
+
+import java.net.URI
+import scala.util.Try
 
 /** Raised when a client's settings cannot be satisfied or contradict each other, for example an
   * access token lifetime beyond the allowed maximum or an `mtlsAuth` the tenant cannot terminate.
@@ -398,28 +400,15 @@ object InvalidRegistrationConfiguration:
         ),
       )
 
-  // ── #353: the tenant's security profile ────────────────────────────────────────────────
-  //
-  // Kept apart from the per-setting checks above on purpose: those say whether a client's
-  // settings can work at all, whatever tenant it is in, while these say whether a client that
-  // works is one its tenant's asserted profile admits. A client can pass every check above and
-  // still be refused here, and the same client is accepted unchanged in a `standard` tenant.
+  // ── tenant security profile ────────────────────────────────────────────────────────────────
 
-  /** What [[profileViolations]] reads off a client -- the registration after a create or a
-    * patch has been applied to it, never the request alone, since a patch that leaves a
-    * setting untouched still has to leave the client conformant.
+  /** The facts about a client that a tenant's [[SecurityProfile]] reads. Describes the client as it will be after a create or
+    * after a patch is applied, never the raw request: the caller builds the record first.
     *
-    * @param senderConstrained whether an access token issued to the client is bound to a key
-    *                          (RFC 9449 DPoP) or to a certificate (RFC 8705 §3) -- read off
-    *                          the record ([[OAuthClientRecord.dpopBoundAccessTokens]] or
-    *                          [[OAuthClientRecord.bindsAccessTokens]]) rather than recomputed
-    *                          from its columns, so a change to what binds a token changes
-    *                          what is conformant with it.
-    * @param native            the client was registered as a mobile or desktop binary, the
-    *                          one kind FAPI 2.0 lets redirect to a loopback `http` URI. Read
-    *                          off [[ApplicationType]] (#421), which is where a registration
-    *                          states this; the console's `device` template is still honoured
-    *                          for clients registered before that field existed.
+    * @param senderConstrained its access tokens are bound to a key or a certificate (RFC 9449, RFC 8705 §3).
+    * @param native            the one kind FAPI 2.0 lets redirect to a loopback `http` URI (RFC 8252 §7.3). Read off
+    *                          [[ApplicationType]] (#421), which is where a registration states this; the console's `device`
+    *                          template is still honoured for clients registered before that field existed.
     */
   case class ProfileSubject(
       authMethod: AuthMethod,
@@ -436,64 +425,65 @@ object InvalidRegistrationConfiguration:
         senderConstrained = client.dpopBoundAccessTokens || client.bindsAccessTokens,
         requirePushedAuthorizationRequests = client.requirePushedAuthorizationRequests,
         redirectUris = client.redirectUris,
-        native = client.applicationType == ApplicationType.native ||
-          client.template.exists(_.kind == ClientKind.device),
+        native = client.applicationType == ApplicationType.native || client.template.exists(_.kind == ClientKind.device),
       )
 
-  /** The authentication methods FAPI 2.0 §5.3.2.1 leaves a client: confidential ones, with a
-    * credential that is not a shared secret. */
+  /** FAPI 2.0 Security Profile §5.3.2.1: confidential clients only, and the credential is not a shared secret. */
   val Fapi2AuthMethods: Set[AuthMethod] =
     Set(AuthMethod.private_key_jwt, AuthMethod.tls_client_auth, AuthMethod.self_signed_tls_client_auth)
 
-  /** Every way `subject` falls short of `profile`, in a stable order -- empty for a client the
-    * profile admits, and always empty under [[SecurityProfile.standard]].
+  /** Every way `subject` falls short of `profile`, in a stable order; empty when the profile admits it. All of them are
+    * returned rather than the first, so an operator switching a tenant to FAPI 2.0 gets the whole list of fixes at once.
     *
-    * All of them rather than the first: the same list answers an operator switching a tenant
-    * to FAPI 2.0, who needs to know everything to fix in each client, not the first thing.
-    *
-    * FAPI 2.0 Security Profile:
-    *  - §5.3.2.1: no public clients, and client authentication by `private_key_jwt` or mTLS
-    *    only -- a `client_secret` is out as well as `none`;
-    *  - §5.3.2.2: sender-constrained access tokens, by DPoP or by certificate;
-    *  - §5.3.2.2: PAR for every authorization request, so for every client that makes them --
-    *    which is every client with a redirect URI;
-    *  - §5.3.2.2 / #361: `https` redirect URIs, except a native client's loopback `http` one
-    *    (RFC 8252 §7.3).
-    *
-    * @param allowHttpLoopback admits a loopback `http` redirect URI for any client, not only a
-    *                          native one. Only outside production, where the local stack's edge
-    *                          is itself served at `http://localhost` and could otherwise not
-    *                          front a single web client of a FAPI 2.0 tenant.
+    * @param allowHttpLoopback lets any client, not only a native one, redirect to a loopback `http` URI. Set outside production,
+    *                          where the local stack's edge itself lives on `http://localhost`.
     */
-  def profileViolations(
-      profile: SecurityProfile,
-      subject: ProfileSubject,
-      allowHttpLoopback: Boolean,
-  ): List[String] =
+  def profileViolations(profile: SecurityProfile, subject: ProfileSubject, allowHttpLoopback: Boolean): List[String] =
     profile match
       case SecurityProfile.standard => Nil
-      case SecurityProfile.fapi2 =>
-        List(
-          Option.when(!Fapi2AuthMethods.contains(subject.authMethod))(
-            s"FAPI 2.0 admits confidential clients only (private_key_jwt, tls_client_auth or " +
-              s"self_signed_tls_client_auth), not ${subject.authMethod}",
-          ),
-          Option.when(!subject.senderConstrained)(
-            "FAPI 2.0 requires sender-constrained access tokens: set dpopBoundAccessTokens, or " +
-              "authenticate with or bind tokens to a certificate",
-          ),
-          Option.when(subject.redirectUris.nonEmpty && !subject.requirePushedAuthorizationRequests)(
-            "FAPI 2.0 requires pushed authorization requests for a client with redirect URIs: " +
-              "set requirePushedAuthorizationRequests",
-          ),
-        ).flatten ++
-          subject.redirectUris.toList.sortBy(uri => uri: String)
-            .filterNot(uri => admittedRedirectUri(uri, subject.native || allowHttpLoopback))
-            .map(uri =>
-              s"FAPI 2.0 requires https redirect URIs (loopback http only for a native client), not '$uri'",
-            )
+      case SecurityProfile.fapi2 => fapi2Violations(subject, loopbackAllowed = subject.native || allowHttpLoopback)
 
-  /** [[profileViolations]] as a registration failure: every reason, in one message. */
+  private def fapi2Violations(subject: ProfileSubject, loopbackAllowed: Boolean): List[String] =
+    val authMethod = Option.unless(Fapi2AuthMethods.contains(subject.authMethod)):
+      "FAPI 2.0 admits confidential clients only (private_key_jwt, tls_client_auth or self_signed_tls_client_auth), " +
+        s"not ${subject.authMethod}"
+
+    // §5.3.2.2: DPoP (RFC 9449) or mutual TLS (RFC 8705 §3).
+    val senderConstraint = Option.unless(subject.senderConstrained):
+      "FAPI 2.0 requires sender-constrained access tokens: set dpopBoundAccessTokens, " +
+        "or authenticate with or bind tokens to a certificate"
+
+    // A service client has no redirect, so there is no authorization request to push.
+    val pushedRequests = Option.when(subject.redirectUris.nonEmpty && !subject.requirePushedAuthorizationRequests):
+      "FAPI 2.0 requires pushed authorization requests for a client with redirect URIs: set requirePushedAuthorizationRequests"
+
+    val redirects = subject.redirectUris.toList.map(_.toString).sorted
+      .filterNot(admittedRedirectUri(_, loopbackAllowed))
+      .map(uri => s"FAPI 2.0 requires https redirect URIs (loopback http only for a native client), not '$uri'")
+
+    List(authMethod, senderConstraint, pushedRequests).flatten ++ redirects
+
+  /** The scheme (lower-cased) and host of a redirect URI, when it parses and names a host. One reading shared by the profile
+    * check and the edge-fronted native check, so they cannot disagree on what a host-bearing `https` URI is. */
+  private def schemeAndHost(uri: String): Option[(String, String)] =
+    Try(URI(uri)).toOption.flatMap: parsed =>
+      for
+        scheme <- Option(parsed.getScheme)
+        host <- Option(parsed.getHost)
+      yield (scheme.toLowerCase, host)
+
+  /** `https`, or `http` to a loopback host where that is allowed. A private-use scheme is never admitted.
+    *
+    * [[RedirectUri.isLoopback]] rather than a second list: the two decide the same question -- whether plain HTTP is tolerated
+    * for this host -- and a copy here would let the structural check and the profile check drift apart on what counts as loopback. */
+  private def admittedRedirectUri(uri: String, loopbackAllowed: Boolean): Boolean =
+    schemeAndHost(uri).exists:
+      case ("https", _) => true
+      case ("http", host) => loopbackAllowed && RedirectUri.isLoopback(host)
+      case _ => false
+
+  /** The tenant-policy question -- does this tenant admit this working client -- kept apart from
+    * [[validateEdgeFrontedNative]], which asks whether a native client can work at all. One failure carries every reason. */
   def validateSecurityProfile(
       clientId: ClientId,
       profile: SecurityProfile,
@@ -502,37 +492,16 @@ object InvalidRegistrationConfiguration:
   ): Option[InvalidRegistrationConfiguration] =
     profileViolations(profile, subject, allowHttpLoopback) match
       case Nil => None
-      case reasons => Some(InvalidRegistrationConfiguration(clientId, reasons.mkString("; ")))
+      case violations => Some(InvalidRegistrationConfiguration(clientId, violations.mkString("; ")))
 
-  /** [[RedirectUri.isLoopback]] rather than a second list: the two decide the same question
-    * -- whether plain HTTP is tolerated for this host -- and a copy here would let the
-    * structural check and the profile check drift apart on what counts as loopback. */
-  private def admittedRedirectUri(uri: RedirectUri, loopbackAllowed: Boolean): Boolean =
-    URL.decode(uri).toOption.exists: url =>
-      url.scheme.contains(Scheme.HTTPS) ||
-        (loopbackAllowed && url.scheme.contains(Scheme.HTTP) && url.host.exists(RedirectUri.isLoopback))
+  // ── native clients fronted by edge (#421) ──────────────────────────────────────────────────
 
-  // ── #421: applicationType (web/native) for an edge-fronted native client ───────────────
-
-  /** #421: a native app is either public ([[AuthMethod.none]], calling auth directly) or
-    * fronted by edge, which authenticates as the client with `tls_client_auth` on auth's own
-    * mutual-TLS listener while the device holds the DPoP key (#420). Nothing in between: the
-    * app cannot keep a secret or a signing key, and `self_signed_tls_client_auth` cannot use
-    * the listener, which rejects a certificate no trusted anchor issued in the handshake.
+  /** What a native client's settings must look like for it to work at all, whatever the tenant's profile. A web client is
+    * never held to it.
     *
-    * For the edge-fronted case, what makes the split safe has to be registered, not assumed:
-    *   - `edgeClientCertificate`, because edge is the only party that can authenticate;
-    *   - `requirePushedAuthorizationRequests`, because the authorization request -- and the
-    *     `dpop_jkt` binding the code to the device key -- is only trustworthy when edge
-    *     pushed it over the authenticated back channel;
-    *   - `dpopBoundAccessTokens`, because the device key is the only sender constraint;
-    *   - no `certificateBoundAccessTokens`: edge's certificate is shared by every install,
-    *     so `cnf` must carry only the device's `jkt` (`OAuthClientRecord.bindsAccessTokens`);
-    *   - https redirect URIs only: App Links / Universal Links are bound to a verified
-    *     domain, a custom scheme can be claimed by any app on the device.
-    *
-    * A `web` client is left entirely alone.
-    */
+    * A native app is public (`none`), or fronted by edge: edge authenticates as the client with `tls_client_auth` on auth's
+    * mutual-TLS listener while the device holds the DPoP key (#420). `self_signed_tls_client_auth` is out because that
+    * listener refuses a certificate no trusted CA issued. */
   def validateEdgeFrontedNative(
       clientId: ClientId,
       applicationType: ApplicationType,
@@ -563,20 +532,14 @@ object InvalidRegistrationConfiguration:
               invalid("fronted by edge needs at least one https redirect URI (App Link / Universal Link)")
             else
               // Sorted so a client with several bad ones is always told about the same one.
-              redirectUris.toList.sorted.find(!isHttpsWithHost(_)).flatMap(uri =>
-                invalid(s"fronted by edge accepts only https redirect URIs (App Links / Universal Links), not '$uri'"),
-              )
-          case other =>
-            invalid(
-              s"cannot authenticate with $other - a native app is public (none) or fronted by edge (tls_client_auth)",
-            )
+              redirectUris.toList.sorted.find(!isHttpsWithHost(_)).flatMap: uri =>
+                invalid(s"fronted by edge accepts only https redirect URIs (App Links / Universal Links), not '$uri'")
+          case AuthMethod.client_secret | AuthMethod.private_key_jwt | AuthMethod.self_signed_tls_client_auth =>
+            invalid(s"cannot authenticate with $authMethod - a native app is public (none) or fronted by edge (tls_client_auth)")
 
-  /** An `https` URI naming a host -- an App Link / Universal Link, the only redirect an
-    * edge-fronted native client may register. Anything that does not parse at all is not one
-    * either, so it is refused with the same reason rather than passed through. */
+  /** An App Link / Universal Link: `https` naming a host, the only redirect an edge-fronted native client may register. */
   private def isHttpsWithHost(uri: String): Boolean =
-    scala.util.Try(java.net.URI(uri)).toOption.exists: parsed =>
-      Option(parsed.getScheme).exists(_.equalsIgnoreCase("https")) && parsed.getHost != null
+    schemeAndHost(uri).exists((scheme, _) => scheme == "https")
 
   // ── typed registration: what each kind of client is held to ────────────────────────────────
   //

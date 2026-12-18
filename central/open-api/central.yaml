@@ -3941,15 +3941,19 @@ components:
       type: string
       format: uri
       description: |
-        An absolute URI with no fragment. A value being registered (a new client, or a
-        patch's `add`) must be `https` with a host, or `http` to a loopback address
-        (`localhost`, `127.0.0.1`, `[::1]`) for a native app's local listener (FAPI 2.0
-        Security Profile §5.3.2.2, RFC 8252 §7.3). Private-use schemes
-        (`com.example.app://...`) are refused under the tenant's default `fapi2`
-        security profile -- native apps register a claimed `https` redirect (App Links /
-        Universal Links) instead; a `standard`-profile tenant may register a
-        reverse-domain private-use scheme (RFC 8252 §7.1). A patch's `remove` still accepts
-        any value already stored, so a client registered before this rule can be cleaned up.
+        An absolute URI without a fragment.
+
+        A value being registered (a new client, or a patch's `add`) must be `https` with a host,
+        or `http` to a loopback address (`localhost`, `127.0.0.1`, `[::1]`) for a native app's
+        local listener (FAPI 2.0 Security Profile §5.3.2.2, RFC 8252 §7.3).
+
+        Private-use (reverse-domain) schemes such as `com.example.app://callback` are refused
+        under the tenant's default `fapi2` security profile; a native app registers a claimed
+        `https` redirect (App Links / Universal Links) instead. A tenant on the `standard`
+        profile may register a reverse-domain private-use scheme (RFC 8252 §7.1).
+
+        A patch's `remove` still accepts any value already stored, so a client registered
+        before this rule can be cleaned up.
       examples: ['https://app.example.com/callback']
     ResourceUri:
       type: string

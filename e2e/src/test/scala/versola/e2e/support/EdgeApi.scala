@@ -45,6 +45,11 @@ final class EdgeApi(client: Client, config: E2EConfig):
   def proxyUrl(resourceId: String, path: String): String =
     s"${config.edgeUrl}/resources/$resourceId$path"
 
+  /** The URL of one of edge's native-app endpoints (`start`, `complete`, `token`, `revoke`), which is the `htu`
+    * of the proof a device signs for it. */
+  def nativeUrl(endpoint: String, clientId: String): String =
+    s"${config.edgeUrl}/native/$endpoint/$clientId"
+
   /** GET /login/{presetId} — the entry point a first-party app links to. Answers a 303 to the
     * OP's `/authorize`, having minted and stored the PKCE verifier and state itself.
     */
@@ -68,13 +73,8 @@ final class EdgeApi(client: Client, config: E2EConfig):
   def completeWith(cookie: Option[(String, String)], params: (String, String)*): Task[Response] =
     send(Method.GET, "/complete", params, None, EdgeAuth.None, cookie.toList)
 
-  /** The URL of `POST /native/{endpoint}/{clientId}` (#420) -- also the `htu` a start proof
-    * is signed for. */
-  def nativeUrl(endpoint: String, clientId: String): String =
-    s"${config.edgeUrl}/native/$endpoint/$clientId"
-
-  /** `POST /native/{endpoint}/{clientId}` as a native app sends it: a form body and the
-    * device's `DPoP` proof, when it has one. */
+  /** POST /native/{endpoint}/{clientId} -- what an app's SDK calls on edge. The form is sent urlencoded and the proof,
+    * if any, in the `DPoP` header exactly as signed: edge relays both to auth untouched. */
   def native(
       endpoint: String,
       clientId: String,
@@ -84,10 +84,9 @@ final class EdgeApi(client: Client, config: E2EConfig):
   ): Task[Response] =
     for
       url <- ZIO.fromEither(URL.decode(nativeUrl(endpoint, clientId))).mapError(RuntimeException(_))
-      base = Request.post(url, formBody(form))
-        .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
+      base = Request.post(url, formBody(form)).addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
       withProof = proof.fold(base)(value => base.addHeader(Header.Custom("DPoP", value)))
-      request = headers.foldLeft(withProof)((r, h) => r.addHeader(h._1, h._2))
+      request = headers.foldLeft(withProof)((current, header) => current.addHeader(header._1, header._2))
       response <- Client.batched(request).provide(ZLayer.succeed(client))
     yield response
 
@@ -247,11 +246,10 @@ final class EdgeApi(client: Client, config: E2EConfig):
         .orElseFail(RuntimeException(s"the OP returned no state: $back"))
     yield EdgeCallback(code, state, EdgeApi.loginCookie(started))
 
-  /** The browser leg of the native flow (#420): the system browser opened on auth's
-    * `/authorize` with the `request_uri` `/native/start` handed back, the user signing in, and
-    * auth redirecting to the app's App Link -- which is not followed, the way the OS hands the
-    * URL to the app instead. Goes to auth directly: edge is not on this leg at all.
-    */
+  /** The browser leg of a native sign-in, straight against auth (edge is not on it): the request pushed by
+    * `/native/start` is redeemed at `authorization_endpoint` by `client_id` and `request_uri`, the user signs in
+    * with login and password, and the redirect to the app's link is read without being followed -- an App Link
+    * has no server to reach. */
   def nativeAuthorize(
       auth: OAuthClient,
       authorizationEndpoint: String,
@@ -260,9 +258,9 @@ final class EdgeApi(client: Client, config: E2EConfig):
       login: String,
       password: String,
   ): Task[NativeCallback] =
-    def encode(value: String) = java.net.URLEncoder.encode(value, "UTF-8")
+    def enc(value: String) = java.net.URLEncoder.encode(value, "UTF-8")
     for
-      authorized <- auth.probe(Method.GET, s"$authorizationEndpoint?client_id=${encode(clientId)}&request_uri=${encode(requestUri)}")
+      authorized <- auth.probe(Method.GET, s"$authorizationEndpoint?client_id=${enc(clientId)}&request_uri=${enc(requestUri)}")
       conversation <- ZIO.fromOption(OAuthClient.extractConversationCookie(authorized))
         .orElseFail(RuntimeException(s"the OP started no conversation (status=${authorized.status})"))
       challenge <- auth.getChallenge(conversation)
@@ -270,13 +268,12 @@ final class EdgeApi(client: Client, config: E2EConfig):
       back <- ZIO.fromOption(submitted.response.header(Header.Location).map(_.url.encode))
         .orElseFail(RuntimeException(s"the OP did not redirect back (status=${submitted.response.status})"))
       backUrl <- ZIO.fromEither(URL.decode(back)).mapError(RuntimeException(_))
-      param = (name: String) =>
-        ZIO.fromOption(backUrl.queryParams.getAll(name).headOption)
-          .orElseFail(RuntimeException(s"the OP's redirect carries no $name: $back"))
-      code <- param("code")
-      state <- param("state")
-      iss <- param("iss")
-    yield NativeCallback(back, code, state, iss)
+      parameter = (name: String) =>
+        ZIO.fromOption(backUrl.queryParams.getAll(name).headOption).orElseFail(RuntimeException(s"the redirect carries no '$name': $back"))
+      code <- parameter("code")
+      state <- parameter("state")
+      iss <- parameter("iss")
+    yield NativeCallback(redirect = back, code = code, state = state, iss = iss)
 
   /** Signs a user in the way a browser does, all the way to the `EDGE_SESSION` cookie. */
   def browserLogin(
@@ -334,12 +331,12 @@ final class EdgeApi(client: Client, config: E2EConfig):
         .mkString("&"),
     )
 
-/** What the OS hands a native app from auth's redirect to its App Link. */
-case class NativeCallback(redirect: String, code: String, state: String, iss: String)
-
 /** The parameters the OP hands back to the edge's `/complete`, with the `EDGE_LOGIN_<state>` cookie `/login`
   * set on the browser that began the login. */
 case class EdgeCallback(code: String, state: String, loginCookie: Option[(String, String)])
+
+/** Where a native sign-in ended: the redirect to the app's link and the parameters it carries. */
+case class NativeCallback(redirect: String, code: String, state: String, iss: String)
 
 /** What the browser keeps after a completed edge login. */
 case class EdgeSession(cookie: String, response: Response):

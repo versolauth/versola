@@ -92,9 +92,10 @@ trait OAuthClientService:
       partner: Option[PartnerRecord] = None,
   ): IO[InvalidRegistrationConfiguration | Throwable, Unit]
 
-  /** @param enforceSecurityProfile holds the client, as the patch leaves it, to its tenant's
-    *                               [[SecurityProfile]]. Only bootstrap turns it off, and only
-    *                               for a seeded client it cannot yet make conformant -- every
+  /** Applies `request` to a stored client, refusing it when the client it would leave is invalid. Nothing is written then.
+    *
+    * @param enforceSecurityProfile the client as it will be stored must be admitted by its tenant's [[SecurityProfile]]. Only
+    *                               bootstrap turns it off, and only for a seeded client it cannot yet make conformant; every
     *                               API caller is held to the profile.
     * @param edgeCertificateEnrolled the client has its edge generate the certificate (#463), so
     *                                none is stored on it and an update must not read that as a
@@ -204,22 +205,23 @@ object OAuthClientService:
       envName: EnvName,
   ) extends OAuthClientService:
 
-    /** Outside production the local stack's own edge is served at `http://localhost`, and so is
-      * every web client it fronts -- see [[InvalidRegistrationConfiguration.profileViolations]]. */
+    /** Loopback `http` redirects are admitted for every client, not only native ones, outside production: the local stack's
+      * own edge lives on `http://localhost`. */
     private val allowHttpLoopback: Boolean = envName.isTest
 
-    /** Last of the registration checks, so a client that could not work at all is told why
-      * before it is told that its tenant would not admit it. */
-    private def validateSecurityProfile(
-        client: OAuthClientRecord,
-    ): IO[InvalidRegistrationConfiguration | Throwable, Unit] =
+    /** Whether the tenant's profile admits the client as it will be stored. The last of the registration checks, so a client
+      * that cannot work at all is told that before it is told the tenant would not admit it. The profile is read through the
+      * repository, so a registration right after a profile switch is held to the profile just stored. */
+    private def validateSecurityProfile(client: OAuthClientRecord): IO[InvalidRegistrationConfiguration | Throwable, Unit] =
       challengeSettingsService.getSecurityProfile(client.tenantId).flatMap: profile =>
-        ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateSecurityProfile(
-          client.id,
-          profile,
-          InvalidRegistrationConfiguration.ProfileSubject.of(client),
-          allowHttpLoopback,
-        ))(ZIO.fail(_))
+        ZIO.foreachDiscard(
+          InvalidRegistrationConfiguration.validateSecurityProfile(
+            clientId = client.id,
+            profile = profile,
+            subject = InvalidRegistrationConfiguration.ProfileSubject.of(client),
+            allowHttpLoopback = allowHttpLoopback,
+          ),
+        )(ZIO.fail(_))
 
     override def getAllClients: Task[Vector[OAuthClientRecord]] =
       cache.get
@@ -422,9 +424,9 @@ object OAuthClientService:
           requirePushedAuthorizationRequests = request.requirePushedAuthorizationRequests,
           dpopBoundAccessTokens = request.dpopBoundAccessTokens,
           certificateBoundAccessTokens = request.certificateBoundAccessTokens,
-          redirectUris = request.redirectUris.map(uri => uri: String),
+          redirectUris = request.redirectUris.map(_.toString),
         ))(ZIO.fail(_))
-        // An edge-fronted native client reaches auth on its own mutual-TLS listener (#417),
+        // An edge-fronted native client authenticates on auth's own mutual-TLS listener (#417),
         // which reads the certificate off the handshake -- the tenant header is never consulted. Neither is it for a
         // partner's client, whose edge presents the group's certificate on that same listener (#549).
         _ <- validateMtlsTermination(
@@ -483,7 +485,8 @@ object OAuthClientService:
           approval = if request.partnerId.isDefined then approval else ClientApproval.Approved,
         )
         _ <- validatePartnerClient(request.id, partner, PartnerClientRules.Subject.of(client), allowOutsideLimits)
-        _ <- validateSecurityProfile(client).when(enforceSecurityProfile)
+        // Last, on the record as it will be stored, so `bindsAccessTokens` and the normalised `mtlsAuth` are what the check sees.
+        _ <- ZIO.when(enforceSecurityProfile)(validateSecurityProfile(client))
         _ <- ZIO.unless(dryRun):
           clientRepository.createClient(client).mapError:
             // made by the repository under the partner's row lock: the same refusal as the count the registration checked against the cache
@@ -534,7 +537,7 @@ object OAuthClientService:
               case Some(Patch.Deleted) => false
               case None => client.consentFlow.isDefined,
           ))(ZIO.fail(_))
-        // Only what the patch adds: a URI registered before this rule existed stays removable.
+        // Only what the patch adds is held to the registration policy: a URI stored before the rule stays removable.
         _ <- validateRedirectUris(current.map(_.tenantId), request.redirectUris.add)
         edgeSigningKey <- ZIO.foreach(current)(effectiveEdgeSigningKey(request, _)).map(_.flatten)
         edgeCertificate = current.flatMap(effectiveEdgeClientCertificate(request, _))
@@ -542,8 +545,9 @@ object OAuthClientService:
           // What the client would be once the patch is applied, for the two checks that read
           // both fields at once. Everything below reads `applyTo`/`getOrElse` the same way:
           // a patch that leaves a setting alone still has to leave the client valid.
-          val applicationType = request.applicationType.getOrElse(client.applicationType)
           val authMethod = client.authMethod
+          val patched = patchedForProfile(request, client)
+          val applicationType = patched.applicationType
           ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateAccessTokenTtl(
             clientId = request.clientId,
             accessTokenTtl = request.accessTokenTtl.map(Duration.fromSeconds).getOrElse(client.accessTokenTtl),
@@ -578,21 +582,18 @@ object OAuthClientService:
             applicationType = applicationType,
             authMethod = authMethod,
             hasEdgeClientCertificate = edgeCertificate.isDefined || edgeCertificateEnrolled,
-            requirePushedAuthorizationRequests =
-              request.requirePushedAuthorizationRequests.getOrElse(client.requirePushedAuthorizationRequests),
-            dpopBoundAccessTokens = request.dpopBoundAccessTokens.getOrElse(client.dpopBoundAccessTokens),
-            certificateBoundAccessTokens =
-              request.certificateBoundAccessTokens.getOrElse(client.certificateBoundAccessTokens),
-            redirectUris = (client.redirectUris -- request.redirectUris.remove ++ request.redirectUris.add)
-              .map(uri => uri: String),
+            requirePushedAuthorizationRequests = patched.requirePushedAuthorizationRequests,
+            dpopBoundAccessTokens = patched.dpopBoundAccessTokens,
+            certificateBoundAccessTokens = patched.certificateBoundAccessTokens,
+            redirectUris = patched.redirectUris.map(_.toString),
           ))(ZIO.fail(_)) *> validateMtlsTermination(
             request.clientId,
             client.tenantId,
-            request.mtlsAuth.applyTo(client.mtlsAuth)
+            patched.mtlsAuth
               .filterNot(_ => isEdgeFrontedNative(applicationType, authMethod) || client.partnerId.isDefined),
           ) *> partnerOf(request.clientId, client.partnerId).flatMap(partner =>
             validatePartnerClient(request.clientId, partner, PartnerClientRules.Subject.of(patchedForPartner(request, client)), allowOutsideLimits),
-          ) *> validateSecurityProfile(patchedForProfile(request, client)).when(enforceSecurityProfile)
+          ) *> ZIO.when(enforceSecurityProfile)(validateSecurityProfile(patched))
         edgeSigningKeyPatch <- ZIO.foreach(request.edgeSigningKey):
           case Patch.Modified(key) => encryptEdgeSigningKey(key).map(Patch.Modified(_))
           case Patch.Deleted => ZIO.succeed(Patch.Deleted)
@@ -656,8 +657,8 @@ object OAuthClientService:
     override def deletePreviousClientSecret(clientId: ClientId): IO[ClientHasNoSecret | Throwable, Unit] =
       rejectSecretlessClient(clientId) *> clientRepository.deletePreviousClientSecret(clientId)
 
-    /** The client as the patch will leave it, in the settings the security profile reads --
-      * the rest is left as stored, since nothing the profile checks depends on it.
+    /** The stored client with what the patch would leave of the settings a [[SecurityProfile]] reads; the rest is left as
+      * stored, since nothing the profile checks depends on it.
       *
       * `redirectUris` is folded in the order the repository folds it (`-- remove ++ add`, see
       * `PostgresOAuthClientRepository.updateClient`), not the reverse: a URI named in both
@@ -669,9 +670,8 @@ object OAuthClientService:
         mtlsAuth = request.mtlsAuth.applyTo(client.mtlsAuth),
         certificateBoundAccessTokens = request.certificateBoundAccessTokens.getOrElse(client.certificateBoundAccessTokens),
         dpopBoundAccessTokens = request.dpopBoundAccessTokens.getOrElse(client.dpopBoundAccessTokens),
-        requirePushedAuthorizationRequests =
-          request.requirePushedAuthorizationRequests.getOrElse(client.requirePushedAuthorizationRequests),
-        redirectUris = client.redirectUris -- request.redirectUris.remove ++ request.redirectUris.add,
+        requirePushedAuthorizationRequests = request.requirePushedAuthorizationRequests.getOrElse(client.requirePushedAuthorizationRequests),
+        redirectUris = (client.redirectUris -- request.redirectUris.remove) ++ request.redirectUris.add,
         applicationType = request.applicationType.getOrElse(client.applicationType),
       )
 
@@ -720,17 +720,14 @@ object OAuthClientService:
           client.secret.exists(MessageDigest.isEqual(provided, _)) ||
             client.previousSecret.exists(MessageDigest.isEqual(provided, _))
 
+    /** Native and `tls_client_auth` together: an app whose edge authenticates for it. Same predicate as
+      * [[OAuthClientRecord.isEdgeFrontedNative]], evaluated here on inputs from before a patch is applied. */
     private def isEdgeFrontedNative(applicationType: ApplicationType, authMethod: AuthMethod): Boolean =
       applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
 
-    /** Reads the tenant's challenge settings only when there is an `mtlsAuth` to justify it:
-      * every other registration would pay for a lookup whose answer it has no use for.
-      *
-      * Read through the repository ([[ChallengeSettingsService.getMtlsCertificateHeader]]),
-      * not the cache: bootstrap sets this header and registers `central-admin` against it in
-      * the same process (`BootstrapService.seedMtlsTermination` then `seedClient`), and the
-      * cache's refresh interval does not run between the two. The cached [[getSettings]]
-      * would see no header yet and refuse the very registration that just set it.
+    /** Reads the tenant's mTLS header only when there is an `mtlsAuth` to justify it: every other registration would pay
+      * for a lookup whose answer it has no use for. Through the repository, because bootstrap sets the header and registers a
+      * client against it before any cache refresh.
       */
     private def validateMtlsTermination(
         clientId: ClientId,
@@ -738,12 +735,8 @@ object OAuthClientService:
         mtlsAuth: Option[MutualTlsAuth],
     ): IO[InvalidRegistrationConfiguration | Throwable, Unit] =
       ZIO.when(mtlsAuth.nonEmpty):
-        challengeSettingsService.getMtlsCertificateHeader(tenantId).flatMap: mtlsCertificateHeader =>
-          ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateMtlsTermination(
-            clientId,
-            mtlsAuth,
-            mtlsCertificateHeader,
-          ))(ZIO.fail(_))
+        challengeSettingsService.getMtlsCertificateHeader(tenantId).flatMap: header =>
+          ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateMtlsTermination(clientId, mtlsAuth, header))(ZIO.fail(_))
       .unit
 
     /** An unparsable URI clears the column, matching how create drops undecodable URIs.
@@ -793,36 +786,30 @@ object OAuthClientService:
               ZIO.fail(InvalidConsentUri(field, "must be an absolute HTTPS URL"))
             case Right(_) => ZIO.unit
 
-    /** FAPI 2.0 Security Profile §5.3.2.2-8: a redirect URI is registered only as `https://`, or
-      * `http://` to a loopback address (RFC 8252 §7.3). The request body's decoder has already
-      * applied the structural check ([[RedirectUri.parse]]); this is the registration policy on
-      * top of it. See [[RedirectUri.validateForRegistration]].
+    /** The registration policy for redirect URIs ([[RedirectUri.validateForRegistration]]): `https` with a host, or `http` to
+      * loopback (FAPI 2.0 §5.3.2.2, RFC 8252 §7.3). A reverse-domain private-use scheme (RFC 8252 §7.1) is admitted only when
+      * the tenant is on [[SecurityProfile.standard]].
       *
-      * A tenant on the `standard` security profile may additionally register a reverse-domain
-      * private-use scheme (RFC 8252 §7.1) -- plain OAuth permits one for native apps, FAPI 2.0
-      * does not. The profile is read only when a URI actually needs that allowance, like
-      * [[validateMtlsTermination]] reads its settings; a tenant with no settings, or a patch to
-      * a client that cannot be found, is held to the default profile (`fapi2`).
-      *
-      * Read through the repository, as [[validateSecurityProfile]] reads it and for its reason:
-      * a registration that follows a profile switch has to be held to the profile the switch
-      * just stored, which the cache may not carry yet.
+      * The profile is read only when a URI fails the strict check, like [[validateMtlsTermination]] reads its settings. A tenant
+      * with no settings, or a patch to a client that cannot be found (`tenantId` empty), is held to the default profile
+      * (`fapi2`). Read through the repository, as [[validateSecurityProfile]] reads it: a registration that follows a profile
+      * switch has to be held to the profile the switch just stored, which the cache may not carry yet.
       */
-    private def validateRedirectUris(
-        tenantId: Option[TenantId],
-        uris: Set[RedirectUri],
-    ): IO[InvalidConsentUri | Throwable, Unit] =
-      val strictlyInvalid = uris.filter(RedirectUri.validateForRegistration(_).isLeft)
-      ZIO.unless(strictlyInvalid.isEmpty):
-        for
-          profile <- ZIO.foreach(tenantId)(challengeSettingsService.getSecurityProfile)
-            .map(_.getOrElse(ChallengeSettingsRecord.DefaultSecurityProfile))
-          allowPrivateUseSchemes = profile == SecurityProfile.standard
-          _ <- ZIO.foreachDiscard(strictlyInvalid): uri =>
-            ZIO.fromEither(RedirectUri.validateForRegistration(uri, allowPrivateUseSchemes))
-              .mapError(reason => InvalidConsentUri("redirectUris", s"'$uri': $reason"))
-        yield ()
-      .unit
+    private def validateRedirectUris(tenantId: Option[TenantId], uris: Set[RedirectUri]): IO[InvalidConsentUri | Throwable, Unit] =
+      def refusals(allowPrivateUseSchemes: Boolean): List[InvalidConsentUri] =
+        uris.toList.map(_.toString).sorted.flatMap: uri =>
+          RedirectUri.validateForRegistration(uri, allowPrivateUseSchemes).left.toOption
+            .map(reason => InvalidConsentUri("redirectUris", s"'$uri': $reason"))
+
+      val strict = refusals(allowPrivateUseSchemes = false)
+      if strict.isEmpty then ZIO.unit
+      else
+        ZIO.foreach(tenantId)(challengeSettingsService.getSecurityProfile)
+          .map(_.getOrElse(ChallengeSettingsRecord.DefaultSecurityProfile))
+          .flatMap: profile =>
+            // Under any profile but `standard` the strict result already is the answer.
+            val remaining = if profile == SecurityProfile.standard then refusals(allowPrivateUseSchemes = true) else strict
+            ZIO.foreachDiscard(remaining.headOption)(ZIO.fail(_))
 
     /** Unlike `logoUri`/`policyUri`/`tosUri` (browser-loaded consent links, HTTPS-only), a
       * logout notification URI may target `http://localhost` for local development - matching

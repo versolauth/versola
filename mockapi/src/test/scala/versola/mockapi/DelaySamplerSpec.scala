@@ -11,13 +11,50 @@ object DelaySamplerSpec extends ZIOSpecDefault:
   private val read = DelaySampler.make(MixtureWeights.read)
   private val write = DelaySampler.make(MixtureWeights.write)
 
+  private val RelativeTolerance = 0.10
+
+  /** The calibration verdict's tolerance is absolute (versolauth/versola#376), in milliseconds. */
+  private val GateToleranceMillis = 2.0
+  private val ClampMillis = 50.0
+  private val ReadP90Millis = 24.238
+  private val ReadMeanMillis = 10.597
+
   private def withinPercent(achieved: Double, target: Double, tolerance: Double): Boolean =
     math.abs(achieved - target) <= tolerance * target
 
+  private def withinMillis(achieved: Double, target: Double): Boolean =
+    math.abs(achieved - target) <= GateToleranceMillis
+
+  private def millisAt(sampler: DelaySampler, quantile: Double): Double =
+    sampler.tableQuantileMicros(quantile) / 1000.0
+
+  private def shareOf(sampler: DelaySampler)(predicate: Int => Boolean): Double =
+    (0 until sampler.size).count(i => predicate(sampler.microsAt(i))).toDouble / sampler.size
+
   def spec = suite("DelaySampler")(
+    suite("construction")(
+      test("rejects weights that do not sum to one or are negative") {
+        assertTrue(
+          scala.util.Try(DelaySampler.make(MixtureWeights(0.5, 0.5, 0.5))).isFailure,
+          scala.util.Try(DelaySampler.make(MixtureWeights(1.2, -0.2, 0.0))).isFailure,
+        )
+      },
+      test("targetsFor and weightsFor agree with the named constants") {
+        assertTrue(
+          DelaySampler.targetsFor(DelayProfile.Read) == DelaySampler.readTargets,
+          DelaySampler.targetsFor(DelayProfile.Write) == DelaySampler.writeTargets,
+          DelaySampler.weightsFor(DelayProfile.Read) == MixtureWeights.read,
+          DelaySampler.weightsFor(DelayProfile.Write) == MixtureWeights.write,
+        )
+      },
+    ),
     suite("table")(
       test("has the 65,536 entries the dev spec requires") {
-        assertTrue(read.size == DelaySampler.TableSize, write.size == DelaySampler.TableSize)
+        assertTrue(
+          DelaySampler.TableSize == 65536,
+          read.size == DelaySampler.TableSize,
+          write.size == DelaySampler.TableSize,
+        )
       },
       test("respects the 1 ms floor and the 50 ms clamp") {
         val readEntries = (0 until read.size).map(read.microsAt)
@@ -36,44 +73,31 @@ object DelaySamplerSpec extends ZIOSpecDefault:
       },
     ),
     suite("read mixture")(
-      test("meets its own targets within the self-check's relative tolerance") {
+      test("table quantiles sit within 10% of the design targets") {
         val targets = DelaySampler.readTargets
-        val p50 = read.tableQuantileMicros(0.50) / 1000.0
-        val p95 = read.tableQuantileMicros(0.95) / 1000.0
-        val p99 = read.tableQuantileMicros(0.99) / 1000.0
         assertTrue(
-          withinPercent(p50, targets.p50Millis, 0.10),
-          withinPercent(p95, targets.p95Millis, 0.10),
-          withinPercent(p99, targets.p99Millis, 0.10),
+          withinPercent(millisAt(read, 0.50), targets.p50Millis, RelativeTolerance),
+          withinPercent(millisAt(read, 0.95), targets.p95Millis, RelativeTolerance),
+          withinPercent(millisAt(read, 0.99), targets.p99Millis, RelativeTolerance),
         )
       },
-      // The gap this closes: the self-check above only ever checked a *relative* tolerance, so
-      // it could not have caught the p99 the calibration gate actually rejects -- the gate's own
-      // tolerance is a 2 ms absolute budget (`CalibrationVerdict.tolerance`), never a percentage,
-      // because the same 10% reads very differently at 6 ms and at 46 ms (versolauth/versola#376).
-      test("meets its own targets within the calibration gate's absolute 2 ms tolerance") {
+      test("p50, p95 and p99 are inside the calibration gate's absolute tolerance") {
         val targets = DelaySampler.readTargets
-        def withinMillis(achievedMillis: Double, targetMillis: Double): Boolean =
-          math.abs(achievedMillis - targetMillis) <= 2.0
         assertTrue(
-          withinMillis(read.tableQuantileMicros(0.50) / 1000.0, targets.p50Millis),
-          withinMillis(read.tableQuantileMicros(0.99) / 1000.0, targets.p99Millis),
+          withinMillis(millisAt(read, 0.50), targets.p50Millis),
+          withinMillis(millisAt(read, 0.95), targets.p95Millis),
+          withinMillis(millisAt(read, 0.99), targets.p99Millis),
         )
       },
-      // Not the design doc's rounded composite -- the doc's own p50≈6/p95≈30/p99≈46 line was
-      // never reproducible from the branch parameters under any floor rule, and is corrected to
-      // these branch-derived numbers instead (versolauth/versola#376). p90/mean have no
-      // acceptance criterion of their own; asserted here only so a future change to the branch
-      // parameters or the floor rule cannot silently drift without a test noticing.
-      test("has the branch-derived p90 and mean") {
+      test("p90 and the mean match the numbers derived from the branches") {
         assertTrue(
-          withinPercent(read.tableQuantileMicros(0.90) / 1000.0, 24.238, 0.15),
-          withinPercent(read.tableMeanMicros / 1000.0, 10.597, 0.10),
+          withinPercent(millisAt(read, 0.90), ReadP90Millis, 0.15),
+          withinPercent(read.tableMeanMicros / 1000.0, ReadMeanMillis, 0.10),
         )
       },
       test("keeps the bulk of its mass in the sub-10 ms cache branch") {
-        val fastShare = (0 until read.size).count(i => read.microsAt(i) <= 10000).toDouble / read.size
-        val tailShare = (0 until read.size).count(i => read.microsAt(i) >= 41000).toDouble / read.size
+        val fastShare = shareOf(read)(_ <= 10000)
+        val tailShare = shareOf(read)(_ >= 41000)
         assertTrue(fastShare > 0.66, fastShare < 0.70, tailShare > 0.02, tailShare < 0.05)
       },
     ),
@@ -85,28 +109,27 @@ object DelaySamplerSpec extends ZIOSpecDefault:
           write.tableMeanMicros > read.tableMeanMicros,
         )
       },
-      test("meets its own targets within the self-check's relative tolerance") {
+      test("table quantiles sit within 10% of the design targets") {
         val targets = DelaySampler.writeTargets
         assertTrue(
-          withinPercent(write.tableQuantileMicros(0.50) / 1000.0, targets.p50Millis, 0.10),
-          withinPercent(write.tableQuantileMicros(0.95) / 1000.0, targets.p95Millis, 0.10),
-          withinPercent(write.tableQuantileMicros(0.99) / 1000.0, targets.p99Millis, 0.10),
+          withinPercent(millisAt(write, 0.50), targets.p50Millis, RelativeTolerance),
+          withinPercent(millisAt(write, 0.95), targets.p95Millis, RelativeTolerance),
+          withinPercent(millisAt(write, 0.99), targets.p99Millis, RelativeTolerance),
         )
       },
-      // See the read-mixture suite's identical test for why this tolerance exists alongside the
-      // relative one above (versolauth/versola#376).
-      test("meets its own targets within the calibration gate's absolute 2 ms tolerance") {
+      test("p50, p95 and p99 are inside the calibration gate's absolute tolerance") {
         val targets = DelaySampler.writeTargets
-        def withinMillis(achievedMillis: Double, targetMillis: Double): Boolean =
-          math.abs(achievedMillis - targetMillis) <= 2.0
         assertTrue(
-          withinMillis(write.tableQuantileMicros(0.50) / 1000.0, targets.p50Millis),
-          withinMillis(write.tableQuantileMicros(0.99) / 1000.0, targets.p99Millis),
+          withinMillis(millisAt(write, 0.50), targets.p50Millis),
+          withinMillis(millisAt(write, 0.95), targets.p95Millis),
+          withinMillis(millisAt(write, 0.99), targets.p99Millis),
+          // the write p99 is a real quantile of the mixture, not the clamp value
+          millisAt(write, 0.99) < ClampMillis,
         )
       },
       test("carries the heavier core-banking tail the write weights ask for") {
-        val writeTail = (0 until write.size).count(i => write.microsAt(i) >= 41000).toDouble / write.size
-        val readTail = (0 until read.size).count(i => read.microsAt(i) >= 41000).toDouble / read.size
+        val writeTail = shareOf(write)(_ >= 41000)
+        val readTail = shareOf(read)(_ >= 41000)
         assertTrue(writeTail > 0.10, writeTail < 0.14, writeTail > 3 * readTail)
       },
     ),

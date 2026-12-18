@@ -1,54 +1,57 @@
 package versola.edge.nativeapp
 
+import versola.edge.EdgeConfig
+import versola.edge.OAuthClientService
 import versola.edge.dpop.{DpopPolicyService, DpopReplayGuard, DpopVerifier}
-import versola.edge.model.{ClientCredential, ClientId}
-import versola.edge.{EdgeConfig, OAuthClientService}
+import versola.edge.model.ClientCredential
+import versola.edge.model.ClientId
 import versola.util.{Base64, Dpop, DpopNonce, PrivateClientCertificate, SecureRandom, SecurityService}
 import zio.http.*
-import zio.json.{DecoderOps, EncoderOps, JsonCodec, JsonDecoder, jsonField}
-import zio.{Clock, Duration, IO, URLayer, ZIO, ZLayer}
+import zio.json.*
+import zio.{Clock, IO, Task, URLayer, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
+import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
-/** The four native endpoints of #420, fronting a mobile app under FAPI 2.0.
+/** FAPI 2.0 for mobile apps (#420): the four native endpoints.
   *
-  * The client role is split: edge authenticates as the client (`tls_client_auth` on auth's
-  * mutual-TLS listener, see [[NativeAuthClient]]), the device sender-constrains the tokens with
-  * a DPoP key that never leaves it. Edge holds no login record and no token of its own for
-  * these clients: what `/native/start` would have stored travels as a sealed [[NativeBlob]],
-  * and auth remains the only token store.
+  * The app logs the user in through the system browser against auth. Edge is the OAuth client
+  * toward auth and authenticates with the client's certificate over auth's mutual-TLS listener;
+  * the device holds a DPoP key that never leaves it, and the tokens are bound to that key.
   *
-  * Proofs a device addresses to auth (`/native/complete`, `/native/token`, `/native/revoke`) are
-  * checked here for what edge can check on its own -- signature, `htm`, `htu`, `iat` and, for
-  * `complete`, the key the flow started with -- and then forwarded byte for byte. Their `jti`
-  * and `nonce` are auth's to judge: auth keeps the replay cache for those, and a
-  * `use_dpop_nonce` answer travels back to the device untouched along with its `DPoP-Nonce`.
+  * Edge keeps no per-login state. What a web login would store (PKCE verifier, `state`, the
+  * device's key thumbprint, the redirect URI, an expiry) is sealed into a [[NativeBlob]] that
+  * the app carries from `/native/start` to `/native/complete`.
   *
-  * `/native/start`'s proof is the exception, and the one thing edge does remember. Its `htu` is
-  * edge's own URI, so the proof is never forwarded and auth is never in a position to judge it;
-  * without a guard here an observed one is replayable for the whole `iat` window, on an
-  * endpoint that carries no client credential at all -- each replay minting a further pushed
-  * request at auth and a further blob bound to a key the replayer does not hold. RFC 9449
-  * §4.3 step 12 / §11.1 is applied to it with the same [[DpopReplayGuard]] the proxied path uses.
+  * Proofs for complete, token and revoke are addressed to auth's mutual-TLS alias and forwarded
+  * to it unchanged, so edge checks only what it can check of them (signature, method, address,
+  * age, key strength); their `jti` replay and `nonce` are auth's to judge, and a
+  * `use_dpop_nonce` answer travels back untouched. The proof of `/native/start` is addressed to
+  * edge itself and never reaches auth, so it is the one thing edge remembers: RFC 9449 §4.3
+  * step 12 / §11.1 is applied to it with the same [[DpopReplayGuard]] the proxied path uses.
+  * Otherwise an observed proof could be replayed for the whole `iat` window on an endpoint
+  * without any client credential, each replay minting a pushed request at auth and a blob.
   */
 trait NativeService:
   def start(clientId: String, request: Request): IO[NativeError | Throwable, Response]
   def complete(clientId: String, request: Request): IO[NativeError | Throwable, Response]
+
+  /** `/native/token`: the refresh grant. */
   def refresh(clientId: String, request: Request): IO[NativeError | Throwable, Response]
   def revoke(clientId: String, request: Request): IO[NativeError | Throwable, Response]
 
-/** What edge refuses on its own, before or instead of calling auth. Rendered as RFC 6749 §5.2
-  * error objects -- the same shape auth's own refusals come back in, so the SDK reads one
-  * format whoever answered. */
+/** What edge itself refuses; rendered by [[NativeController.render]]. */
 enum NativeError:
-  /** The path names no native client of a tenant served by this edge, or this edge is not
-    * configured for native clients at all. */
+  /** The client is not one this edge fronts: unknown, not native, or `native` is not configured.
+    * The three are not told apart. */
   case UnknownClient
   case InvalidRequest(description: String)
   case UnsupportedGrantType
+
+  /** RFC 9449 §7.1 `invalid_dpop_proof`. */
   case InvalidDpopProof(description: String)
   case InvalidGrant(description: String)
 
@@ -62,10 +65,6 @@ enum NativeError:
 
 object NativeService:
 
-  /** `/native/start`'s answer. `authorization_endpoint` plus `client_id` and `request_uri` is
-    * the whole of what the system browser is opened on; `token_endpoint` and
-    * `revocation_endpoint` are the `htu` values the device must sign its later proofs for --
-    * auth's mutual-TLS aliases, since that is where edge forwards them. */
   final case class StartResponse(
       @jsonField("client_id") clientId: String,
       @jsonField("request_uri") requestUri: String,
@@ -77,35 +76,8 @@ object NativeService:
       @jsonField("revocation_endpoint") revocationEndpoint: String,
   ) derives JsonCodec
 
-  private final case class PushedAuthorizationResponse(
-      @jsonField("request_uri") requestUri: String,
-      @jsonField("expires_in") expiresIn: Long,
-  ) derives JsonDecoder
-
-  /** A client of the four endpoints, resolved once per request: the `native` block this edge
-    * was configured with, the certificate it authenticates as the client with, and the only
-    * thing the flow reads off the registration itself. */
-  private final case class NativeClient(
-      id: String,
-      native: EdgeConfig.Native,
-      certificate: PrivateClientCertificate.Material,
-      redirectUris: Set[String],
-  )
-
-  /** The authorization request edge builds on the app's behalf: the form pushed to `/par`, and
-    * separately the values only edge knows, which the sealed blob carries to
-    * `/native/complete`. */
-  private final case class AuthorizationRequest(
-      redirectUri: String,
-      codeVerifier: String,
-      state: String,
-      jkt: String,
-      pushed: Form,
-  )
-
-  /** Authorization request parameters the app may set on `/native/start`, passed to `/par`
-    * as given. Everything that decides the security of the flow -- `response_type`, PKCE,
-    * `state`, `dpop_jkt`, `client_id` -- is edge's and cannot be supplied. */
+  /** The parameters of the app's start request that are passed on to auth; nothing else it
+    * sends is, so it cannot choose PKCE, `state` or the key binding. */
   val PassThroughParameters: List[String] = List(
     "scope",
     "nonce",
@@ -119,14 +91,69 @@ object NativeService:
     "authorization_details",
   )
 
-  /** Parameters that may legitimately repeat (RFC 8707 §2). */
-  private val Repeatable: Set[String] = Set("resource")
+  /** Parameters that may legitimately appear more than once (RFC 8707). */
+  private val RepeatableParameters = Set("resource")
+
+  /** Upper bound on `resource` values (RFC 8707) one request may carry: they are forwarded to auth one by one. */
+  private val MaxResources = 16
+
+  private val FormMediaType = "application/x-www-form-urlencoded"
+
+  /** The largest form body any native endpoint reads. */
+  private val MaxFormBytes = 16 * 1024
+
+  private val CodeVerifierBytes = 32
+  private val StateBytes = 16
+  private val IdempotencyKey = "Idempotency-Key"
+  private val DefaultIatLeeway = zio.Duration.fromSeconds(60)
+
+  private final case class ParPushed(
+      @jsonField("request_uri") requestUri: String,
+      @jsonField("expires_in") expiresIn: Long,
+  ) derives JsonDecoder
 
   val live: URLayer[
     EdgeConfig & OAuthClientService & NativeAuthClient & DpopPolicyService & DpopReplayGuard &
       SecureRandom & SecurityService & NativeStartLimit,
     NativeService,
   ] = ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _))
+
+  /** A client of the four endpoints, resolved once per request. */
+  private final case class NativeClient(
+      id: String,
+      native: EdgeConfig.Native,
+      certificate: PrivateClientCertificate.Material,
+      redirectUris: Set[String],
+  )
+
+  /** What edge decides for a start: the form that is pushed to `/par`, and the values only edge
+    * knows, which the blob carries on to `/native/complete`. */
+  private final case class AuthorizationRequest(
+      redirectUri: String,
+      codeVerifier: String,
+      state: String,
+      jkt: String,
+      pushed: Form,
+  )
+
+  /** The inbound form, read by parameter name. */
+  private final class Params(fields: List[(String, String)]):
+    /** Every value given for `name`; a parameter that may not repeat and does is refused. */
+    def all(name: String): IO[NativeError, List[String]] =
+      val values = fields.collect { case (`name`, value) => value }
+      if !RepeatableParameters.contains(name) then
+        ZIO.cond(values.size <= 1, values, NativeError.InvalidRequest(s"$name must not be repeated"))
+      else if values.exists(_.isEmpty) then ZIO.fail(NativeError.InvalidRequest(s"$name must not be empty"))
+      else ZIO.cond(values.size <= MaxResources, values, NativeError.InvalidRequest(s"$name must not be given more than $MaxResources times"))
+
+    /** The value of `name`; an empty one counts as not given. */
+    def first(name: String): IO[NativeError, Option[String]] =
+      all(name).map(_.headOption.filter(_.nonEmpty))
+
+    def mandatory(name: String): IO[NativeError, String] =
+      first(name).flatMap:
+        case Some(value) => ZIO.succeed(value)
+        case None => ZIO.fail(NativeError.InvalidRequest(s"$name is required"))
 
   class Impl(
       config: EdgeConfig,
@@ -139,147 +166,160 @@ object NativeService:
       startLimit: NativeStartLimit,
   ) extends NativeService:
 
-    private val defaultIatLeeway = Duration.fromSeconds(60)
-
     override def start(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
-        // First, before anything is verified, looked up or written: this is the call a flood makes
+        // Before anything is verified, looked up or written: this is the call a flood makes.
         _ <- startLimit.enforce(request)
         client <- nativeClient(clientId)
-        proof <- verifyProof(request, htu = ownUri(request.path), checkOwnNonce = true)
-        // §4.3 step 12: a proof addressed to edge goes no further, so edge is the only party
-        // that can refuse its second use. Before the form is read, so a replay costs nothing
-        // past the verification it has already paid for.
-        fresh <- replayGuard.recordIfAbsent(proof.jkt, proof.jti, proof.iat)
-        _ <- ZIO.fail(NativeError.InvalidDpopProof("proof has already been used")).unless(fresh)
-        form <- readForm(request)
-        authorization <- authorizationRequest(form, client, proof)
-        relayed <- authClient.par(clientId, client.certificate, authorization.pushed)
+        proof <- verifyProof(request, edgeAddressOf(request.path), checkOwnNonce = true)
+        // §4.3 step 12. Ahead of the form, so a replayed proof costs no more than its verification.
+        _ <- spendProof(proof)
+        params <- readParams(request)
+        authorization <- authorizationRequest(params, client, proof)
+        answer <- authClient.par(clientId, client.certificate, authorization.pushed)
         response <-
-          if relayed.status.isSuccess then startResponse(client, authorization, relayed)
-          else ZIO.succeed(relayed.toResponse)
+          if answer.status.isSuccess then startResponse(client, authorization, answer)
+          else ZIO.succeed(answer.toResponse)
       yield response
 
     override def complete(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
         client <- nativeClient(clientId)
-        form <- readForm(request)
-        code <- required(form, "code")
-        blob <- openBlob(form, client)
-        proof <- verifyProof(request, htu = authUri(client.native, "token"), checkOwnNonce = false)
-        // RFC 9449 §10: auth refuses this too (the code is bound to `dpop_jkt`), but a proof by
-        // another key is refused here without spending the call -- or the code.
-        _ <- ZIO.fail(NativeError.InvalidGrant("DPoP proof is signed by a different key than the one the flow started with"))
-          .unless(constantTimeEquals(proof.jkt, blob.jkt))
-        relayed <- authClient.token(
+        params <- readParams(request)
+        code <- params.mandatory("code")
+        blob <- openBlob(params, client)
+        proof <- verifyProof(request, deviceUri(client.native, "token"), checkOwnNonce = false)
+        // Judged here rather than by auth: a code redeemed under the wrong key would be spent.
+        _ <- ensure(
+          constantTimeEquals(proof.jkt, blob.jkt),
+          NativeError.InvalidGrant("DPoP proof is signed by a different key than the one the flow started with"),
+        )
+        headers <- forwardedHeaders(request)
+        answer <- authClient.token(
           clientId,
           client.certificate,
-          formOf(List(
+          formOf(
             "grant_type" -> "authorization_code",
             "code" -> code,
             "redirect_uri" -> blob.redirectUri,
             "code_verifier" -> blob.codeVerifier,
-          )),
-          forwarded(request),
+          ),
+          headers,
         )
-      yield relayed.toResponse
+      yield answer.toResponse
 
     override def refresh(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
         client <- nativeClient(clientId)
-        form <- readForm(request)
-        grantType <- optional(form, "grant_type")
-        _ <- ZIO.fail(NativeError.UnsupportedGrantType).when(grantType.exists(_ != "refresh_token"))
-        refreshToken <- required(form, "refresh_token")
-        scope <- optional(form, "scope")
-        resources <- values(form, "resource")
-        _ <- verifyProof(request, htu = authUri(client.native, "token"), checkOwnNonce = false)
-        relayed <- authClient.token(
-          clientId,
+        params <- readParams(request)
+        grantType <- params.first("grant_type")
+        _ <- ensure(grantType.forall(_ == "refresh_token"), NativeError.UnsupportedGrantType)
+        refreshToken <- params.mandatory("refresh_token")
+        scope <- params.first("scope")
+        resources <- params.all("resource")
+        _ <- verifyProof(request, deviceUri(client.native, "token"), checkOwnNonce = false)
+        headers <- forwardedHeaders(request)
+        answer <- authClient.token(
+          client.id,
           client.certificate,
           formOf(
-            List("grant_type" -> "refresh_token", "refresh_token" -> refreshToken) ++
-              scope.map("scope" -> _).toList ++ resources.map("resource" -> _),
+            (List("grant_type" -> "refresh_token", "refresh_token" -> refreshToken) ++
+              scope.map("scope" -> _) ++ resources.map("resource" -> _))*,
           ),
-          forwarded(request),
+          headers,
         )
-      yield relayed.toResponse
+      yield answer.toResponse
 
     override def revoke(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
         client <- nativeClient(clientId)
-        form <- readForm(request)
-        token <- required(form, "token")
-        hint <- optional(form, "token_type_hint")
-        _ <- verifyProof(request, htu = authUri(client.native, "revoke"), checkOwnNonce = false)
-        relayed <- authClient.revoke(
-          clientId,
+        params <- readParams(request)
+        token <- params.mandatory("token")
+        hint <- params.first("token_type_hint")
+        _ <- verifyProof(request, deviceUri(client.native, "revoke"), checkOwnNonce = false)
+        headers <- forwardedHeaders(request)
+        answer <- authClient.revoke(
+          client.id,
           client.certificate,
-          formOf(List("token" -> token) ++ hint.map("token_type_hint" -> _).toList),
-          forwarded(request),
+          formOf((List("token" -> token) ++ hint.map("token_type_hint" -> _))*),
+          headers,
         )
-      yield relayed.toResponse
+      yield answer.toResponse
 
-    /** The client the path names, as long as it is one this edge fronts natively: a `native`
-      * client of a tenant assigned to this edge (central syncs no other tenant's clients here)
-      * for which edge holds the certificate. Anything else is indistinguishable from nothing. */
+    // ---- clients -------------------------------------------------------------------------
+
+    /** Unknown, web and unconfigured are indistinguishable on purpose. */
     private def nativeClient(clientId: String): IO[NativeError, NativeClient] =
+      val unknown = NativeError.UnknownClient
       for
-        native <- ZIO.fromOption(config.native).orElseFail(NativeError.UnknownClient)
-        client <- clientService.findClient(ClientId(clientId))
-          .someOrFail(NativeError.UnknownClient)
-          .filterOrFail(_.isEdgeFrontedNative)(NativeError.UnknownClient)
-        certificate <- client.credential match
+        native <- ZIO.fromOption(config.native).orElseFail(unknown)
+        registered <- clientService.findClient(ClientId(clientId)).someOrFail(unknown)
+        _ <- ensure(registered.isEdgeFrontedNative, unknown)
+        certificate <- registered.credential match
           case ClientCredential.MutualTls(material) => ZIO.succeed(material)
-          case _ => ZIO.fail(NativeError.UnknownClient)
-      yield NativeClient(clientId, native, certificate, client.redirectUris)
+          case _ => ZIO.fail(unknown)
+      yield NativeClient(clientId, native, certificate, registered.redirectUris)
 
-    /** What `/native/start` decides before auth is called. The three values only edge knows are
-      * kept beside the form they were pushed in, because the blob has to carry them back to
-      * `/native/complete` -- where they are all edge has to judge the code by. */
+    // ---- start ---------------------------------------------------------------------------
+
+    private def spendProof(proof: Dpop.Proof): IO[NativeError, Unit] =
+      replayGuard.recordIfAbsent(proof.jkt, proof.jti, proof.iat).flatMap: unseen =>
+        ensure(unseen, NativeError.InvalidDpopProof("proof has already been used"))
+
     private def authorizationRequest(
-        form: Form,
+        params: Params,
         client: NativeClient,
         proof: Dpop.Proof,
     ): IO[NativeError, AuthorizationRequest] =
       for
-        redirectUri <- chooseRedirectUri(form, client.redirectUris)
-        passThrough <- ZIO.foreach(PassThroughParameters)(name => values(form, name).map(name -> _))
-        codeVerifier <- secureRandom.nextBytes(32).map(Base64.urlEncode)
-        state <- secureRandom.nextBytes(16).map(Base64.urlEncode)
+        redirectUri <- redirectUriOf(params, client)
+        passedOn <- ZIO.foreach(PassThroughParameters)(name => params.all(name).map(_.map(name -> _)))
+        codeVerifier <- secureRandom.nextBytes(CodeVerifierBytes).map(Base64.urlEncode)
+        state <- secureRandom.nextBytes(StateBytes).map(Base64.urlEncode)
       yield AuthorizationRequest(
         redirectUri = redirectUri,
         codeVerifier = codeVerifier,
         state = state,
         jkt = proof.jkt,
         pushed = formOf(
-          List(
+          (List(
             "response_type" -> "code",
             "redirect_uri" -> redirectUri,
-            "code_challenge" -> codeChallenge(codeVerifier),
+            "code_challenge" -> s256(codeVerifier),
             "code_challenge_method" -> "S256",
             "state" -> state,
-            // RFC 9449 §10: the code auth issues is redeemable only with a proof by this key.
             Dpop.Jkt.Parameter -> proof.jkt,
-          ) ++ passThrough.flatMap((name, supplied) => supplied.map(name -> _)),
+          ) ++ passedOn.flatten)*,
         ),
       )
 
-    /** Auth accepted the pushed request: the app is handed what opens the system browser, and
-      * the sealed blob it must present at `/native/complete`. Both expire together, at
-      * whichever comes first of auth's lifetime for the `request_uri` and this edge's
-      * `blob-ttl` -- a blob outliving the request it names would be good for nothing. */
+    /** A named URI must be a registered one; with none named, the only registered one is used. */
+    private def redirectUriOf(params: Params, client: NativeClient): IO[NativeError, String] =
+      params.first("redirect_uri").flatMap:
+        case Some(named) if client.redirectUris.contains(named) => ZIO.succeed(named)
+        case Some(_) => ZIO.fail(NativeError.InvalidRequest("redirect_uri is not registered for this client"))
+        case None =>
+          client.redirectUris.toList match
+            case Nil => ZIO.fail(NativeError.InvalidRequest("client has no registered redirect_uri"))
+            case single :: Nil => ZIO.succeed(single)
+            case _ => ZIO.fail(NativeError.InvalidRequest("redirect_uri is required - the client registered several"))
+
+    /** Auth accepted the pushed request: the app gets what opens the system browser, and the
+      * sealed blob it must present at `/native/complete`. Both end at the earlier of auth's
+      * lifetime for the `request_uri` and this edge's `blob-ttl`, since a blob that outlived the
+      * request it names would be good for nothing. */
     private def startResponse(
         client: NativeClient,
         authorization: AuthorizationRequest,
-        relayed: NativeAuthClient.Relayed,
+        answer: NativeAuthClient.Relayed,
     ): IO[NativeError | Throwable, Response] =
       for
-        par <- ZIO.fromEither(relayed.bodyAsString.fromJson[PushedAuthorizationResponse])
+        pushed <- ZIO.fromEither(answer.bodyAsString.fromJson[ParPushed])
           .mapError(reason => RuntimeException(s"auth's /par answered an unreadable body: $reason"))
+        _ <- ZIO.fail(RuntimeException("auth's /par answered an unusable expires_in")).when(pushed.expiresIn <= 0)
         now <- Clock.instant
-        lifetime = Math.min(par.expiresIn, client.native.blobTtl.toSeconds)
-        blob <- NativeBlob.seal(
+        lifetime = pushed.expiresIn.min(client.native.blobTtl.toSeconds)
+        sealedBlob <- NativeBlob.seal(
           NativeBlob(
             version = NativeBlob.CurrentVersion,
             clientId = client.id,
@@ -289,66 +329,56 @@ object NativeService:
             redirectUri = authorization.redirectUri,
             expiresAt = now.getEpochSecond + lifetime,
           ),
-          blobKey(client.native),
+          sealingKey(client.native),
           securityService,
         )
-      yield Response
-        .json(
-          StartResponse(
-            clientId = client.id,
-            requestUri = par.requestUri,
-            expiresIn = lifetime,
-            authorizationEndpoint = (config.versolaUrl / "authorize").encode,
-            state = authorization.state,
-            blob = blob,
-            tokenEndpoint = authUri(client.native, "token"),
-            revocationEndpoint = authUri(client.native, "revoke"),
-          ).toJson,
+        body = StartResponse(
+          clientId = client.id,
+          requestUri = pushed.requestUri,
+          expiresIn = lifetime,
+          authorizationEndpoint = (config.versolaUrl / "authorize").encode,
+          state = authorization.state,
+          blob = sealedBlob,
+          tokenEndpoint = deviceUri(client.native, "token"),
+          revocationEndpoint = deviceUri(client.native, "revoke"),
         )
-        .addHeader(Header.CacheControl.NoStore)
+      yield Response.json(body.toJson).addHeader(Header.CacheControl.NoStore)
 
-    /** The blob `/native/start` sealed, reopened and held to everything it named: this client,
-      * its own lifetime, the `state` the app came back with, and the authorization server edge
-      * actually pushed to. Everything edge knows about the request is in here -- it kept no
-      * record of its own -- so a blob that fails any of these is a code worth nothing. */
-    private def openBlob(form: Form, client: NativeClient): IO[NativeError, NativeBlob] =
+    // ---- complete ------------------------------------------------------------------------
+
+    /** The blob `/native/start` sealed, reopened and held to what it names: this client, its own
+      * lifetime, the `state` the app came back with, and the authorization server edge pushed
+      * to. Edge kept no record, so a blob failing any of these is a code worth nothing. */
+    private def openBlob(params: Params, client: NativeClient): IO[NativeError, NativeBlob] =
+      def refuse(reason: String) = NativeError.InvalidGrant(reason)
       for
-        state <- required(form, "state")
-        iss <- required(form, "iss")
-        sealedBlob <- required(form, "blob")
-        blob <- NativeBlob.open(sealedBlob, blobKey(client.native), securityService)
-          .orElseFail(NativeError.InvalidGrant("blob is not one this edge issued"))
+        state <- params.mandatory("state")
+        iss <- params.mandatory("iss")
+        presented <- params.mandatory("blob")
+        blob <- NativeBlob.open(presented, sealingKey(client.native), securityService)
+          .mapError(_ => refuse("blob is not one this edge issued"))
+        _ <- ensure(constantTimeEquals(blob.clientId, client.id), refuse("blob was issued for another client"))
         now <- Clock.instant
-        _ <- ZIO.fail(NativeError.InvalidGrant("blob was issued for another client"))
-          .unless(constantTimeEquals(blob.clientId, client.id))
-        _ <- ZIO.fail(NativeError.InvalidGrant("blob has expired"))
-          .when(now.getEpochSecond >= blob.expiresAt)
-        _ <- ZIO.fail(NativeError.InvalidGrant("state does not match the authorization request"))
-          .unless(constantTimeEquals(blob.state, state))
-        // RFC 9207: the response names the issuer that produced it, which has to be the one
-        // edge pushed to -- otherwise the code may be a mix-up from another authorization server.
-        // Compared against auth's own `jwt.issuer` (native.issuer), not edge's `versolaUrl`: the
-        // two are separate settings, and assuming them equal is exactly the RFC 9207 mix-up this
-        // check exists to catch, not a shortcut past it.
-        _ <- ZIO.fail(NativeError.InvalidGrant("iss is not the authorization server the request was pushed to"))
-          .unless(iss.stripSuffix("/") == client.native.issuer(config.versolaUrl).encode.stripSuffix("/"))
+        _ <- ensure(now.getEpochSecond < blob.expiresAt, refuse("blob has expired"))
+        _ <- ensure(constantTimeEquals(state, blob.state), refuse("state does not match the authorization request"))
+        // Against auth's own `jwt.issuer` (native.issuer), not an assumed `versolaUrl`: taking
+        // the two as equal is the RFC 9207 mix-up this check is there to catch.
+        expectedIss = client.native.issuer(config.versolaUrl).encode
+        _ <- ensure(
+          constantTimeEquals(withoutTrailingSlash(iss), withoutTrailingSlash(expectedIss)),
+          refuse("iss is not the authorization server the request was pushed to"),
+        )
       yield blob
 
-    /** @param checkOwnNonce whether this edge's own nonce policy applies to the proof. Only
-      * `start`'s proof is addressed to edge (`htu` is edge's own URI): edge is the only party
-      * that will ever see it, so it is the only party that can demand a nonce of it. A proof
-      * addressed to auth (`complete`, `refresh`, `revoke`) is forwarded byte for byte, and its
-      * `nonce` is auth's alone to judge -- one auth issued in an earlier `use_dpop_nonce` round
-      * trip would never satisfy edge's own, differently-salted nonce store, so applying this
-      * edge's policy to a forwarded proof would refuse every one of them with no way for the
-      * device to ever produce a proof both stores would accept.
-      */
+    // ---- proofs --------------------------------------------------------------------------
+
+    /** RFC 9449 §4.3: a proof for `POST htu`. These are not resource requests, so no `ath`. */
     private def verifyProof(request: Request, htu: String, checkOwnNonce: Boolean): IO[NativeError, Dpop.Proof] =
       for
-        header <- DpopVerifier.proofHeader(request).mapError {
-          case DpopVerifier.Error.MultipleProofs => NativeError.InvalidDpopProof("request must contain exactly one DPoP header")
+        header <- DpopVerifier.proofHeader(request).mapError:
+          case DpopVerifier.Error.MultipleProofs =>
+            NativeError.InvalidDpopProof("request must contain exactly one DPoP header")
           case _ => NativeError.InvalidDpopProof("request must carry a DPoP proof from the device key")
-        }
         algorithms <- dpopPolicy.allowedAlgorithms
         now <- Clock.instant
         proof <- Dpop.verify(
@@ -357,82 +387,82 @@ object NativeService:
           expectedMethod = Method.POST,
           expectedUri = htu,
           now = now,
-          iatLeeway = config.dpop.fold(defaultIatLeeway)(_.iatLeeway),
-        ).mapError(reason => NativeError.InvalidDpopProof(reason.toString))
-        _ <- checkNonce(proof, now).when(checkOwnNonce)
+          iatLeeway = config.dpop.fold(DefaultIatLeeway)(_.iatLeeway),
+        ).mapError(error => NativeError.InvalidDpopProof(error.toString))
+        _ <- demandOwnNonce(proof, now).when(checkOwnNonce)
       yield proof
 
-    /** RFC 9449 §9 / §4.3 step 10, applied here the way [[DpopVerifier]] applies it to the
-      * proxied path: where central has this edge requiring a nonce, every proof -- a native
-      * one included -- must carry one this edge issued, or a caller already given a challenge
-      * walks straight past it on a nonce-less retry (§11.3's downgrade).
-      */
-    private def checkNonce(proof: Dpop.Proof, now: Instant): IO[NativeError, Unit] =
-      dpopPolicy.requireNonce.flatMap:
-        case false => ZIO.unit
-        case true =>
-          val dpop = dpopSettings
-          val issued = proof.nonce.exists(DpopNonce.verify(dpop.nonceSalt, _, now, dpop.nonceTtl).isRight)
-          ZIO.fail(NativeError.NonceRequired(DpopNonce.issue(dpop.nonceSalt, now))).unless(issued).unit
-
-    /** `native` cannot be configured without `dpop` (`EdgeConfig.validated` refuses it), so
-      * this is total for any request that reached an endpoint at all. */
-    private def dpopSettings: EdgeConfig.Dpop =
-      config.dpop.getOrElse(
-        throw IllegalStateException("native configured without dpop -- EdgeConfig.validated should have refused this"),
+    /** RFC 9449 §9 / §4.3 step 10, as [[DpopVerifier]] applies it to the proxied path: where
+      * central has this edge requiring a nonce the proof must carry one this edge issued, or a
+      * caller already given a challenge walks past it by retrying without (§11.3). */
+    private def demandOwnNonce(proof: Dpop.Proof, now: Instant): IO[NativeError, Unit] =
+      ZIO.ifZIO(dpopPolicy.requireNonce)(
+        for
+          // `native` cannot be configured without `dpop` (`EdgeConfig.validated`), so this never dies.
+          dpop <- ZIO.fromOption(config.dpop).orDieWith: _ =>
+            IllegalStateException("native configured without dpop -- EdgeConfig.validated should have refused this")
+          acceptable = proof.nonce.exists(DpopNonce.verify(dpop.nonceSalt, _, now, dpop.nonceTtl).isRight)
+          _ <- ensure(acceptable, NativeError.NonceRequired(DpopNonce.issue(dpop.nonceSalt, now)))
+        yield (),
+        ZIO.unit,
       )
 
-    /** The redirect URI to push: the one the app named, which must be registered, or the
-      * client's only one. Auth validates it again at `/par`; this only spares the call. */
-    private def chooseRedirectUri(form: Form, registered: Set[String]): IO[NativeError, String] =
-      optional(form, "redirect_uri").flatMap:
-        case Some(uri) if registered.contains(uri) => ZIO.succeed(uri)
-        case Some(_) => ZIO.fail(NativeError.InvalidRequest("redirect_uri is not registered for this client"))
-        case None if registered.sizeIs == 1 => ZIO.succeed(registered.head)
-        case None => ZIO.fail(NativeError.InvalidRequest("redirect_uri is required - the client registered several"))
-
-    private def readForm(request: Request): IO[NativeError, Form] =
-      request.body.asURLEncodedForm.orElseFail(
-        NativeError.InvalidRequest("body must be application/x-www-form-urlencoded"),
-      )
-
-    /** A form edge states itself, so every value is already a simple field -- unlike the
-      * inbound one, which is read through [[values]]. */
-    private def formOf(fields: List[(String, String)]): Form =
-      Form(fields.map(FormField.simpleField(_, _))*)
-
-    /** RFC 7636 §4.2, the `S256` transformation -- the only one FAPI 2.0 §5.3.2.2 admits. */
-    private def codeChallenge(codeVerifier: String): String =
-      Base64.urlEncode(
-        MessageDigest.getInstance("SHA-256").digest(codeVerifier.getBytes(StandardCharsets.US_ASCII)),
-      )
-
-    private def values(form: Form, name: String): IO[NativeError, List[String]] =
-      val all = form.formData.filter(_.name == name).toList.flatMap(_.stringValue)
-      if all.sizeIs > 1 && !Repeatable.contains(name) then
-        ZIO.fail(NativeError.InvalidRequest(s"$name must not be repeated"))
-      else ZIO.succeed(all)
-
-    private def optional(form: Form, name: String): IO[NativeError, Option[String]] =
-      values(form, name).map(_.headOption.filter(_.nonEmpty))
-
-    private def required(form: Form, name: String): IO[NativeError, String] =
-      optional(form, name).someOrFail(NativeError.InvalidRequest(s"$name is required"))
-
-    private def forwarded(request: Request): Headers =
-      Headers(request.headers.toList.filter(h => NativeAuthClient.ForwardedHeaders.contains(h.headerName.toLowerCase)))
-
-    private def blobKey(native: EdgeConfig.Native) = SecretKeySpec(native.blobKey, "AES")
-
-    /** Auth's endpoint on its mutual-TLS listener, as auth names it -- the `htu` of a proof it
-      * will verify there (`CoreConfig.endpointUri`). */
-    private def authUri(native: EdgeConfig.Native, path: String): String =
-      s"${native.externalUrl.encode.stripSuffix("/")}/$path"
-
-    /** This edge's own URI for `path`, built as [[DpopVerifier]] builds it: the configured
-      * public origin, never the inbound `Host`. */
-    private def ownUri(path: Path): String =
+    /** Edge's own address for the start proof: the configured public origin and the path as
+      * sent, never the inbound `Host`, which a hop could choose. Built as [[DpopVerifier]] builds
+      * the `htu` of the proxied path. */
+    private def edgeAddressOf(path: Path): String =
       config.edgeUrl.copy(path = Path.empty, queryParams = QueryParams.empty, fragment = None).encode + path.encode
+
+    /** What the device signs its token and revocation proofs for: auth's mutual-TLS listener as auth names it. */
+    private def deviceUri(native: EdgeConfig.Native, endpoint: String): String =
+      withoutTrailingSlash(native.externalUrl.encode) + "/" + endpoint
+
+    /** What auth is shown of the device's headers: its proof as sent, and at most one idempotency key. */
+    private def forwardedHeaders(request: Request): IO[NativeError, Headers] =
+      for
+        sent = request.headers.toList.filter(h => NativeAuthClient.ForwardedHeaders(h.headerName.toLowerCase))
+        _ <- ensure(
+          sent.count(_.headerName.equalsIgnoreCase(IdempotencyKey)) <= 1,
+          NativeError.InvalidRequest("Idempotency-Key must not be repeated"),
+        )
+      yield Headers(sent)
+
+    // ---- small helpers -------------------------------------------------------------------
+
+    /** The form of a request: `application/x-www-form-urlencoded` and no larger than
+      * [[MaxFormBytes]], checked on the declared length and again on what is actually read.
+      * Decoded with zio-http's [[QueryParams]] and not its `Form`, which joins a repeated name
+      * into one value and so would hide the repeats the rules of [[Params]] refuse. */
+    private def readParams(request: Request): IO[NativeError, Params] =
+      val notAForm = NativeError.InvalidRequest("body must be application/x-www-form-urlencoded")
+      val tooLarge = NativeError.InvalidRequest(s"body must not exceed $MaxFormBytes bytes")
+      for
+        _ <- ensure(isFormContentType(request), notAForm)
+        _ <- ensure(request.header(Header.ContentLength).forall(_.length <= MaxFormBytes), tooLarge)
+        bytes <- request.body.asStream.take(MaxFormBytes + 1L).runCollect.orElseFail(notAForm)
+        _ <- ensure(bytes.length <= MaxFormBytes, tooLarge)
+        decoded = QueryParams.decode(String(bytes.toArray, StandardCharsets.UTF_8), Charsets.Utf8)
+      yield Params(decoded.map.toList.flatMap((name, values) => values.toList.map(name -> _)))
+
+    /** The media type alone: parameters such as `charset` and the letter case do not matter. zio-http
+      * leaves a header whose media type is not lower case unparsed, hence the raw value. */
+    private def isFormContentType(request: Request): Boolean =
+      request.rawHeader(Header.ContentType.name).exists: value =>
+        value.takeWhile(_ != ';').trim.equalsIgnoreCase(FormMediaType)
+
+    private def formOf(fields: (String, String)*): Form =
+      Form(fields.map((name, value) => FormField.simpleField(name, value))*)
+
+    private def ensure(holds: Boolean, otherwise: => NativeError): IO[NativeError, Unit] =
+      ZIO.cond(holds, (), otherwise)
+
+    private def sealingKey(native: EdgeConfig.Native): SecretKey = SecretKeySpec(native.blobKey, "AES")
+
+    /** RFC 7636 §4.2 `S256`, the only method FAPI 2.0 §5.3.2.2 admits. */
+    private def s256(verifier: String): String =
+      Base64.urlEncode(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)))
+
+    private def withoutTrailingSlash(value: String): String = value.stripSuffix("/")
 
     private def constantTimeEquals(a: String, b: String): Boolean =
       MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8))

@@ -1,9 +1,10 @@
 package versola.loadgen.seed
 
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.loadgen.config.{LoadgenConfig, PopulationConfig, SeedConfig, SutDatabaseConfig}
+import versola.loadgen.config.{LoadgenConfig, PopulationConfig, SeedConfig, SutDatabaseConfig, WarmSessionSeedConfig}
 import versola.loadgen.model.VirtualUser
 import versola.loadgen.protocol.DpopKeyPool
+import versola.loadgen.provision.CampaignBlueprint
 import versola.loadgen.seed.SutSchema.SchemaOwner
 import versola.loadgen.store.LoadgenMigrations
 import versola.util.EnvName
@@ -60,24 +61,38 @@ object Seeder:
         DpopKeyPool
           .derive(settings.keySeed, settings.keyPoolSize, settings.algorithm.getOrElse(Dpop.Algorithm.ES256))
           .mapError(error => InvalidPopulation(error.toString))
+      warmSessions = seedConfig.warmSessions.map(warmSessionConfig(_, seedConfig, config))
       services = SeedServices(
         sut = SutWriter(CopySink.OfConnection(auth), CopySink.OfConnection(central), config.population.phonePrefix),
         store = CopySink.OfTransactor(store),
         hasher = BulkHasher(security, random, seedConfig.passwordsSecret, seedConfig.hashParallelism),
-        minter = seedConfig.warmSessions.map: warm =>
-          BulkTokenMinter(security, random, warm.refreshTokensSecret, warm.sessionsSecret, seedConfig.hashParallelism, dpop),
+        minter = seedConfig.warmSessions.map(tokenMinter(_, security, random, seedConfig.hashParallelism, dpop)),
         storeQueries = StoreQueries(store),
       )
-      warmSessions = seedConfig.warmSessions.map: warm =>
-        WarmSessionConfig(
-          audience = warm.audience,
-          scope = versola.loadgen.provision.CampaignBlueprint.scopes.toList,
-          refreshTokenTtl = config.session.refreshTokenTtl,
-          names = versola.loadgen.provision.CampaignBlueprint.Names(seedConfig.namespace),
-        )
       _ <- ZIO.logInfo("Seeding mobile warm sessions (dev spec §10 step 6)").when(warmSessions.isDefined)
       _ <- run(services, config.population, seedConfig, warmSessions)
     yield ()
+
+  private def tokenMinter(
+      warm: WarmSessionSeedConfig,
+      security: SecurityService,
+      random: SecureRandom,
+      parallelism: Int,
+      dpop: Option[DpopKeyPool],
+  ): BulkTokenMinter =
+    BulkTokenMinter(security, random, warm.refreshTokensSecret, warm.sessionsSecret, parallelism, dpop)
+
+  private def warmSessionConfig(
+      warm: WarmSessionSeedConfig,
+      seedConfig: SeedConfig,
+      config: LoadgenConfig,
+  ): WarmSessionConfig =
+    WarmSessionConfig(
+      audience = warm.audience,
+      scope = CampaignBlueprint.scopes.toList,
+      refreshTokenTtl = config.session.refreshTokenTtl,
+      names = CampaignBlueprint.Names(seedConfig.namespace),
+    )
 
   /** The pre-flight the §3.4 guard exists for. Both layers, both fatal, and both before the
     * expensive part: the entire value of catching a schema change is catching it at minute zero.
@@ -125,58 +140,11 @@ object Seeder:
       )
       _ <- ZIO.foreachDiscard(batches(resume, target, seedConfig.batchSize)): (from, until) =>
         seedBatch(services, population, seedConfig, warmSessions, from, until)
-      _ <- warmSessions.fold(ZIO.unit): config =>
-        backfillWarmSessions(services, population, seedConfig, config, upTo = resume - 1)
+      // Ids below the resume point existed before this run, so the batch loop never reaches them.
+      _ <- ZIO.foreachDiscard(warmSessions): warm =>
+        backfillWarmSessions(services, population, seedConfig, warm, upTo = resume - 1)
       _ <- analyze(services)
       _ <- ZIO.logInfo("Seed complete")
-    yield ()
-
-  /** §10 step 6's retrofit path: a population seeded *before* `warm-sessions` was ever turned on
-    * has no warm sessions to lose, and [[run]]'s own batches above only ever cover ids the store
-    * does not have yet. Every id below `resume` at the time this run started is otherwise
-    * permanently out of [[run]]'s reach -- resumable seeding by design never revisits an id it
-    * has already written -- so this covers that whole prefix on every run, not just once.
-    *
-    * Deliberately not folded into [[seedBatch]]'s loop: that loop's cost is Argon2 and P-256, and
-    * a batch already paid for both is not paying for them again here -- [[SutWriter.writeWarmSessionsOnly]]
-    * touches `refresh_tokens` and `vu_sessions` alone.
-    */
-  private def backfillWarmSessions(
-      services: SeedServices,
-      population: PopulationConfig,
-      seedConfig: SeedConfig,
-      warmSessions: WarmSessionConfig,
-      upTo: Long,
-  ): Task[Unit] =
-    if upTo < 1 then ZIO.unit
-    else
-      ZIO.logInfo(s"Backfilling warm mobile sessions onto the existing population 1..$upTo (dev spec §10 step 6)") *>
-        ZIO.foreachDiscard(batches(1, upTo, seedConfig.batchSize)): (from, until) =>
-          backfillBatch(services, population, seedConfig, warmSessions, from, until)
-
-  private def backfillBatch(
-      services: SeedServices,
-      population: PopulationConfig,
-      seedConfig: SeedConfig,
-      warmSessions: WarmSessionConfig,
-      from: Long,
-      until: Long,
-  ): Task[Unit] =
-    for
-      now <- Clock.instant
-      planned = Chunk.fromIterable((from until until).map(PopulationPlan.userOf(population, seedConfig.shardCount, _)))
-      minted <- services.minter match
-        case Some(minter) => minter.mintAll(planned.filter(SeedRows.needsWarmSession).map(_.id)).map(_.toMap)
-        case None => ZIO.succeed(Map.empty[Long, RefreshTokenMaterial])
-      seeded = planned.map(user => SeededUser(user = user, password = None, passkey = None, refreshToken = minted.get(user.id)))
-      _ <- services.sut.writeWarmSessionsOnly(seeded, now, from, until, warmSessions)
-      _ <- services.store.execute(s"DELETE FROM vu_sessions WHERE user_id >= $from AND user_id < $until")
-      vuSessionRows = withVuSessions(seeded, now, Some(warmSessions))
-      _ <- services.store.copyIn(SeedRows.vuSessionsCopyStatement, vuSessionRows).flatMap: written =>
-        ZIO
-          .fail(ShortCopy("vu_sessions", vuSessionRows.size.toLong, written))
-          .when(written != vuSessionRows.size.toLong)
-      _ <- ZIO.logInfo(s"Backfilled warm sessions for ids $from..${until - 1}")
     yield ()
 
   /** Where a run picks up: `max(vu_users.id) + 1`, or 1 on an empty store.
@@ -216,24 +184,19 @@ object Seeder:
   ): Task[Unit] =
     for
       now <- Clock.instant
-      planned = Chunk.fromIterable((from until until).map(PopulationPlan.userOf(population, seedConfig.shardCount, _)))
+      planned = plan(population, seedConfig, from, until)
       hashed <- services.hasher.hashAll(
         planned.filter(SeedRows.needsPassword).map(user => user.id -> PopulationPlan.passwordOf(user.id)),
       )
       passkeys <- enrol(planned)
-      minted <- mint(services, warmSessions, planned)
-      seeded = assemble(planned, hashed, passkeys, minted)
+      tokens <- mintFor(services, warmSessions, planned)
+      seeded = assemble(planned, hashed, passkeys, tokens)
       _ <- services.sut.write(seeded, seedConfig.tenantId, now, from, until, warmSessions)
-      // Cleared on every attempt, not just a genuine resume: `vu_sessions` is this batch's own
-      // table, unlike the SUT's, and an attempt that minted tokens and died before the `vu_users`
-      // copy below would otherwise leave this id range's sessions behind for the retry's COPY to
-      // collide with on the primary key.
-      _ <- services.store.execute(s"DELETE FROM vu_sessions WHERE user_id >= $from AND user_id < $until")
-      vuSessionRows = withVuSessions(seeded, now, warmSessions)
-      _ <- services.store.copyIn(SeedRows.vuSessionsCopyStatement, vuSessionRows).flatMap: written =>
-        ZIO
-          .fail(ShortCopy("vu_sessions", vuSessionRows.size.toLong, written))
-          .when(written != vuSessionRows.size.toLong)
+      // Cleared on every attempt, so a retry after a crash in the middle of this batch cannot
+      // collide with the rows the interrupted attempt got as far as writing.
+      _ <- clearVuSessions(services, from, until)
+      _ <- copyVuSessions(services, seeded, warmSessions, now)
+      // Last, which is what makes `max(vu_users.id)` a safe resume point.
       _ <- services.store.copyIn(SeedRows.vuUsersCopyStatement, seeded.map(SeedRows.vuUsers)).flatMap: written =>
         ZIO
           .fail(ShortCopy("vu_users", seeded.size.toLong, written))
@@ -241,12 +204,12 @@ object Seeder:
       _ <- ZIO.logInfo(s"Seeded ids $from..${until - 1}")
     yield ()
 
-  /** §10 step 6, mobile cohort only (see [[SeedRows.needsWarmSession]]). `Map`, not `Chunk`, for
-    * the same reason [[assemble]]'s `hashed`/`passkeys` already are: this batch's users, its
-    * passwords and its warm sessions are drawn from three different filtered subsets of the same
-    * id range, and only a lookup by id recombines them correctly in [[assemble]].
-    */
-  private def mint(
+  private def plan(population: PopulationConfig, seedConfig: SeedConfig, from: Long, until: Long): Chunk[VirtualUser] =
+    Chunk.fromIterable((from until until).map(PopulationPlan.userOf(population, seedConfig.shardCount, _)))
+
+  /** Refresh-token material for the mobile cohort of `planned`; nothing when warm sessions are
+    * off or there is no minter to draw it with. */
+  private def mintFor(
       services: SeedServices,
       warmSessions: Option[WarmSessionConfig],
       planned: Chunk[VirtualUser],
@@ -254,24 +217,86 @@ object Seeder:
     (warmSessions, services.minter) match
       case (Some(_), Some(minter)) =>
         minter.mintAll(planned.filter(SeedRows.needsWarmSession).map(_.id)).map(_.toMap)
-      case _ =>
-        ZIO.succeed(Map.empty)
+      case _ => ZIO.succeed(Map.empty)
 
-  private def withVuSessions(
+  private def clearVuSessions(services: SeedServices, from: Long, until: Long): Task[Unit] =
+    services.store.execute(s"DELETE FROM vu_sessions WHERE user_id >= $from AND user_id < $until")
+
+  /** One `vu_sessions` row per seeded user that has refresh-token material, and none when warm
+    * sessions are off. */
+  private def copyVuSessions(
+      services: SeedServices,
       seeded: Chunk[SeededUser],
-      now: Instant,
       warmSessions: Option[WarmSessionConfig],
-  ): Chunk[String] =
-    warmSessions.fold(Chunk.empty[String]): config =>
+      now: Instant,
+  ): Task[Unit] =
+    val rows = warmSessions.fold(Chunk.empty[String]): config =>
+      val refreshExpiresAt = now.plusSeconds(config.refreshTokenTtl.toSeconds)
       seeded.flatMap: seededUser =>
         seededUser.refreshToken.map: material =>
           SeedRows.vuSessions(
-            seeded = seededUser,
-            material = material,
+            seededUser,
+            material,
             clientId = SeedRows.mobileClientId(config.names, seededUser.user.credential),
             now = now,
-            refreshExpiresAt = now.plusSeconds(config.refreshTokenTtl.toSeconds),
+            refreshExpiresAt = refreshExpiresAt,
           )
+    if rows.isEmpty then ZIO.unit
+    else
+      services.store.copyIn(SeedRows.vuSessionsCopyStatement, rows).flatMap: written =>
+        ZIO.fail(ShortCopy("vu_sessions", rows.size.toLong, written)).when(written != rows.size.toLong).unit
+
+  /** Retrofits warm sessions onto ids that existed before this run (dev spec §10 step 6), in
+    * batches of `seed.batch-size`. Passwords and passkeys are left exactly as they are: a
+    * passkey's key pair is not a function of the id, so regenerating it would lock the user out.
+    *
+    * Only users without a `vu_sessions` row are warmed. A user that has one keeps it, because a
+    * campaign may have rotated that refresh token since it was seeded and replacing it would
+    * strand a live session. Without a minter there is nothing to draw tokens with, so the
+    * backfill is skipped rather than reported as done.
+    */
+  private def backfillWarmSessions(
+      services: SeedServices,
+      population: PopulationConfig,
+      seedConfig: SeedConfig,
+      warmSessions: WarmSessionConfig,
+      upTo: Long,
+  ): Task[Unit] =
+    if upTo < 1L then ZIO.unit
+    else if services.minter.isEmpty then
+      ZIO.logWarning(s"seed.warm-sessions is set but no token minter is wired; skipping the backfill of 1..$upTo")
+    else
+      for
+        _ <- ZIO.logInfo(s"Backfilling warm mobile sessions onto the existing population 1..$upTo (dev spec §10 step 6)")
+        counts <- ZIO.foreach(batches(1L, upTo, seedConfig.batchSize)): (from, until) =>
+          backfillBatch(services, population, seedConfig, warmSessions, from, until)
+        _ <- ZIO.logInfo(
+          s"Backfill complete: ${counts.map(_._1).sum} sessions added, ${counts.map(_._2).sum} users already warm",
+        )
+      yield ()
+
+  /** @return how many sessions were added and how many users already had one */
+  private def backfillBatch(
+      services: SeedServices,
+      population: PopulationConfig,
+      seedConfig: SeedConfig,
+      warmSessions: WarmSessionConfig,
+      from: Long,
+      until: Long,
+  ): Task[(Int, Int)] =
+    for
+      now <- Clock.instant
+      alreadyWarm <- services.storeQueries.usersWithSession(from, until)
+      cold = plan(population, seedConfig, from, until).filterNot(user => alreadyWarm.contains(user.id))
+      tokens <- mintFor(services, Some(warmSessions), cold)
+      seeded = assemble(cold, Chunk.empty, Map.empty, tokens)
+      _ <- services.sut.writeWarmSessionsOnly(seeded.filter(_.refreshToken.isDefined), now, from, until, warmSessions)
+      _ <- copyVuSessions(services, seeded, Some(warmSessions), now)
+      added = tokens.size
+      _ <- ZIO.logInfo(
+        s"Backfilled warm sessions for ids $from..${until - 1}: $added added, ${alreadyWarm.size} already warm",
+      )
+    yield (added, alreadyWarm.size)
 
   /** P-256 key pairs for the passkey cohort (§10 step 3). Sequential on purpose: generating one
     * is ~0.1 ms against Argon2's ~30 ms, so it is not the cost centre, and `SecureRandom`
@@ -287,7 +312,7 @@ object Seeder:
       planned: Chunk[VirtualUser],
       hashed: Chunk[HashedPassword],
       passkeys: Map[Long, PasskeyMaterial],
-      refreshTokens: Map[Long, RefreshTokenMaterial],
+      tokens: Map[Long, RefreshTokenMaterial],
   ): Chunk[SeededUser] =
     val byId = hashed.map(password => password.id -> password).toMap
     planned.map: user =>
@@ -299,7 +324,7 @@ object Seeder:
         ),
         password = byId.get(user.id),
         passkey = passkey,
-        refreshToken = refreshTokens.get(user.id),
+        refreshToken = tokens.get(user.id),
       )
 
   /** §10 step 7. Every table the seeder touched, including the emulator's own `vu_users`: the
@@ -360,9 +385,11 @@ object Seeder:
   private def secureRandom: ZIO[Scope, Throwable, SecureRandom] =
     SecureRandom.live.build.map(_.get[SecureRandom])
 
-/** The sinks and services one batch needs, bundled so [[Seeder.run]] takes one parameter instead
-  * of several and so a test can substitute any of them. `minter` is `None` exactly when
-  * `seed.warm-sessions` is absent from config -- see [[SeedConfig.warmSessions]].
+/** The seeder's collaborators, gathered so [[Seeder.run]] can be driven by a test against real
+  * databases.
+  *
+  * @param minter
+  *   present iff `seed.warm-sessions` is configured
   */
 case class SeedServices(
     sut: SutWriter,

@@ -5,7 +5,7 @@ import com.nimbusds.jose.jwk.{Curve, ECKey}
 import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import org.scalamock.stubs.ZIOStubs
-import versola.audit.ClientAuthFailures
+import versola.audit.{AuthAuditDetails, ClientAuthFailures}
 import versola.auth.TestEnvConfig
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{
@@ -19,7 +19,9 @@ import versola.oauth.client.model.{
   OAuthClientRecord,
   SecurityProfile,
 }
-import versola.util.{ClientAssertion, JsonWebKeySet, Secret, TestCertificates}
+import versola.oauth.mtls.ClientCertificate
+import versola.util.audit.{AuditKind, AuditOutcome}
+import versola.util.{ClientAssertion, JsonWebKeySet, JwtAudience, Secret, TestCertificates}
 import zio.*
 import zio.http.{Request, URL}
 import zio.json.*
@@ -27,145 +29,54 @@ import zio.json.ast.Json
 import zio.test.*
 
 import java.security.KeyPairGenerator
+import java.security.cert.X509Certificate
 import java.security.interfaces.{ECPrivateKey, ECPublicKey}
 import java.time.Instant
 import java.util.Date
 
-/** RFC 7523 §2.2 `private_key_jwt` and RFC 8705 §2.2 `self_signed_tls_client_auth` as the
-  * authenticator sees them: which credential a client's registration makes acceptable -- the
-  * two read the same `jwks` column and must not be interchangeable -- and what the replay
-  * guard's answer does to the request.
+/** How the authenticator turns a presented credential into a decision: which credential a
+  * client's registration makes acceptable, what the tenant's security profile adds, and what
+  * is told to the audit log.
   *
-  * The assertion service under test is the real one -- the rule being checked is how
-  * verification and replay combine into an authentication decision, so only the repository the
-  * replay guard reads is stood in for.
+  * The assertion service and the replay guard are real; only the configuration it reads is a
+  * stub, because the rule under test is how verification, replay and profile combine.
   */
 object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
 
-  private val keyPairGenerator = KeyPairGenerator.getInstance("EC")
-  keyPairGenerator.initialize(Curve.P_256.toECParameterSpec)
-  private val keyPair = keyPairGenerator.generateKeyPair()
-  private val privateKey = keyPair.getPrivate.asInstanceOf[ECPrivateKey]
-  private val jwk = ECKey.Builder(Curve.P_256, keyPair.getPublic.asInstanceOf[ECPublicKey]).keyID("ec-1").build()
+  // Keys and clients -------------------------------------------------------------------------
+
+  private val generator = KeyPairGenerator.getInstance("EC")
+  generator.initialize(Curve.P_256.toECParameterSpec)
+  private val pair = generator.generateKeyPair()
+  private val signingKey = pair.getPrivate.asInstanceOf[ECPrivateKey]
+  private val registeredJwk = ECKey.Builder(Curve.P_256, pair.getPublic.asInstanceOf[ECPublicKey]).keyID("ec-1").build()
 
   private val clientId = ClientId("assertion-client")
   private val issuer = TestEnvConfig.coreConfig.jwt.issuer
 
-  private val keySet = JsonWebKeySet(
-    Json.Obj("keys" -> Json.Arr(jwk.toJSONString.fromJson[Json.Obj].toOption.get)),
+  private val registeredKeys = JsonWebKeySet(
+    Json.Obj("keys" -> Json.Arr(registeredJwk.toJSONString.fromJson[Json.Obj].fold(message => sys.error(message), identity))),
   )
 
-  /** A client that authenticates by assertion. It keeps the secret every `web` client is
-    * issued, which is what makes "the secret is no longer accepted" a rule to check rather
-    * than a consequence of there being none. */
+  private val SessionSubject = "CN=tls-session,O=Versola,C=KZ"
+  private val sessionCertificate = TestCertificates.generate(subject = SessionSubject)
+
+  /** Authenticates by assertion yet still carries the secret every web client is issued, so that
+    * "the secret no longer works" is a rule being checked rather than a consequence of there
+    * being none. */
   private val assertionClient = TestEnvConfig.mtlsClient(clientId).copy(
     authMethod = AuthMethod.private_key_jwt,
     mtlsAuth = None,
     secret = Some(Secret(Array.fill(32)(1.toByte))),
-    jwks = Some(keySet),
+    jwks = Some(registeredKeys),
   )
 
-  private def assertion(
-      now: Instant,
-      audience: String = issuer,
-      jti: String = "jti-1",
-      subject: String = clientId,
-  ): String =
-    val claims = JWTClaimsSet.Builder()
-      .issuer(subject)
-      .subject(subject)
-      .audience(audience)
-      .jwtID(jti)
-      .expirationTime(Date.from(now.plusSeconds(60)))
-      .build()
-    val jwt = SignedJWT(JWSHeader.Builder(JWSAlgorithm.ES256).keyID("ec-1").build(), claims)
-    jwt.sign(ECDSASigner(privateKey))
-    jwt.serialize()
-
-  private val failures: ClientAuthFailures = ClientAuthFailures.noop
-
-  /** Remembers what it is given, which is all the authenticator's decision depends on. */
-  private class RecordingRepository(seen: Ref[Set[(String, String)]]) extends ClientAssertionRepository:
-    override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
-      seen.modify(recorded => (!recorded((clientId, jti)), recorded + ((clientId, jti))))
-
-  private def authentication(
-      client: Option[OAuthClientRecord],
-      repository: ClientAssertionRepository,
-      profile: SecurityProfile = SecurityProfile.fapi2,
-      reported: ClientAuthFailures = failures,
-  ) =
-    val configuration = stub[OAuthConfigurationService]
-    configuration.getSecurityProfile.returnsWith(ZIO.succeed(profile))
-    configuration.find.returnsWith(ZIO.succeed(client))
-    configuration.verifySecret.returnsWith(ZIO.succeed(client))
-    configuration.getClientAssertionSigningAlgorithms.returnsWith(
-      ZIO.succeed(ClientAssertion.Algorithm.Default),
-    )
-    configuration.getClientAssertionMaxLifetime.returnsWith(ZIO.succeed(5.minutes))
-    ClientAuthentication.Impl(
-      configuration,
-      ClientAssertionService.Impl(repository, configuration),
-      TestEnvConfig.coreConfig,
-      reported,
-    )
-
-  /** Keeps what the authenticator tells the audit log, which is all a case about it needs. */
-  private final class RecordingFailures(seen: Ref[List[(String, String, String)]]) extends ClientAuthFailures:
-    override def failed(clientId: String, reason: String, method: String): UIO[Unit] = seen.update(_ :+ ((clientId, reason, method)))
-    override def refused(
-        kind: versola.util.audit.AuditKind,
-        outcome: versola.util.audit.AuditOutcome,
-        clientId: Option[String],
-        reason: String,
-        details: versola.audit.AuthAuditDetails.Coalesced,
-    ): UIO[Unit] = ZIO.unit
-    val all: UIO[List[(String, String, String)]] = seen.get
-
-  private object UnreachableRepository extends ClientAssertionRepository:
-    override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
-      ZIO.fail(RuntimeException("no connection"))
-
-  private def reporting = Ref.make(List.empty[(String, String, String)]).map(RecordingFailures(_))
-
-  private def recording = Ref.make(Set.empty[(String, String)]).map(RecordingRepository(_))
-
-  /** A certificate that exists only for these tests, so which source a value came from is
-    * visible in the subject: nothing else in the fixtures carries this DN. */
-  private val sessionCertificate = TestCertificates.generate(subject = "CN=tls-session,O=Versola,C=KZ")
-
-  private val sessionSubjectDn = "CN=tls-session,O=Versola,C=KZ"
-
-  /** An authenticator whose tenant reads nginx's header, for the cases that turn on which of
-    * the two certificate sources is consulted. */
-  private def certificateReader(source: Option[MtlsCertificateSource]) =
-    val configuration = stub[OAuthConfigurationService]
-    configuration.find.returnsWith(ZIO.succeed(Some(TestEnvConfig.mtlsClient(clientId))))
-    configuration.getMtlsCertificateSource.returnsWith(ZIO.succeed(source))
-    ClientAuthentication.Impl(
-      configuration,
-      ClientAssertionService.Impl(RecordingRepository(null), configuration),
-      TestEnvConfig.coreConfig,
-      failures,
-    )
-
-  private def requestWith(
-      certificate: Option[java.security.cert.X509Certificate],
-      header: Option[String],
-  ): Request =
-    val base = Request.get(URL.empty).copy(remoteCertificate = certificate)
-    header.fold(base)(value => base.addHeader("ssl-client-cert", value))
-
-  /** A client that authenticates by RFC 8705 §2.2: its certificate's public key is one of the
-    * keys it registered, and there is no subject value anywhere in its registration. */
   private val selfSignedClient = TestEnvConfig.mtlsClient(clientId).copy(
     authMethod = AuthMethod.self_signed_tls_client_auth,
     mtlsAuth = Some(MutualTlsAuth.SelfSignedTlsClientAuth()),
     jwks = Some(TestEnvConfig.clientCertificateKeySet),
   )
 
-  /** A public client, which a bare `client_id` authenticates -- unless its tenant asserts
-    * FAPI 2.0 (#353). */
   private val publicClient = TestEnvConfig.mtlsClient(ClientId("public-client")).copy(
     authMethod = AuthMethod.none,
     mtlsAuth = None,
@@ -173,396 +84,431 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     jwks = None,
   )
 
-  private def profiled(client: OAuthClientRecord, profile: SecurityProfile) =
+  private val secretClient = TestEnvConfig.mtlsClient(ClientId("secret-client")).copy(
+    authMethod = AuthMethod.client_secret,
+    mtlsAuth = None,
+    secret = Some(Secret(Array.fill(32)(2.toByte))),
+  )
+
+  private val nativeClient = TestEnvConfig.mtlsClient(ClientId("native-client")).copy(
+    applicationType = ApplicationType.native,
+  )
+
+  // Collaborators ----------------------------------------------------------------------------
+
+  private def signAssertion(now: Instant, jti: String = "jti-1", aud: String = issuer, subject: String = clientId): String =
+    val claims = JWTClaimsSet.Builder()
+      .issuer(subject)
+      .subject(subject)
+      .audience(aud)
+      .jwtID(jti)
+      .expirationTime(Date.from(now.plusSeconds(60)))
+      .build()
+    val jwt = SignedJWT(JWSHeader.Builder(JWSAlgorithm.ES256).keyID("ec-1").build(), claims)
+    jwt.sign(ECDSASigner(signingKey))
+    jwt.serialize()
+
+  private object UnreachableGuard extends ClientAssertionRepository:
+    override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
+      ZIO.fail(RuntimeException("no connection"))
+
+  /** Keeps the refusals the authenticator reports, as (client, reason, method). */
+  private final class Reporter(seen: Ref[List[(String, String, String)]]) extends ClientAuthFailures:
+    override def failed(clientId: String, reason: String, method: String): UIO[Unit] =
+      seen.update(_ :+ ((clientId, reason, method)))
+    override def refused(
+        kind: AuditKind,
+        outcome: AuditOutcome,
+        clientId: Option[String],
+        reason: String,
+        details: AuthAuditDetails.Coalesced,
+    ): UIO[Unit] = ZIO.unit
+    val all: UIO[List[(String, String, String)]] = seen.get
+
+  private val reporter: UIO[Reporter] = Ref.make(List.empty[(String, String, String)]).map(Reporter(_))
+
+  /** An authenticator over a configuration that knows `client`, and the stub it reads, so a case
+    * can see which questions were asked. */
+  private def rig(
+      client: Option[OAuthClientRecord],
+      profile: SecurityProfile = SecurityProfile.fapi2,
+      guard: ClientAssertionRepository = InMemoryClientAssertionRepository.make,
+      failures: ClientAuthFailures = ClientAuthFailures.noop,
+      certificateSource: Option[MtlsCertificateSource] = None,
+  ) =
     val configuration = stub[OAuthConfigurationService]
-    configuration.find.returnsWith(ZIO.succeed(Some(client)))
-    configuration.verifySecret.returnsWith(ZIO.succeed(Some(client)))
+    configuration.find.returnsWith(ZIO.succeed(client))
+    configuration.verifySecret.returnsWith(ZIO.succeed(client))
     configuration.getSecurityProfile.returnsWith(ZIO.succeed(profile))
     configuration.getClientAssertionSigningAlgorithms.returnsWith(ZIO.succeed(ClientAssertion.Algorithm.Default))
     configuration.getClientAssertionMaxLifetime.returnsWith(ZIO.succeed(5.minutes))
-    (
-      ClientAuthentication.Impl(
-        configuration,
-        ClientAssertionService.Impl(RecordingRepository(null), configuration),
-        TestEnvConfig.coreConfig,
-        failures,
-      ),
-      configuration,
+    configuration.getMtlsCertificateSource.returnsWith(ZIO.succeed(certificateSource))
+    val authenticator = ClientAuthentication.Impl(
+      oauthClientService = configuration,
+      clientAssertionService = ClientAssertionService.Impl(repository = guard, configurationService = configuration),
+      config = TestEnvConfig.coreConfig,
+      failures = failures,
     )
+    (configuration, authenticator)
 
-  private val securityProfileSuite = suite("security profile")(
-    test("refuses a public client of a fapi2 tenant at every endpoint") {
-      val (authenticator, _) = profiled(publicClient, SecurityProfile.fapi2)
-      for results <- ZIO.foreach(AuthenticatedEndpoint.values.toList)(endpoint =>
-          authenticator.authenticate(ClientIdWithSecret(publicClient.id, None), None, endpoint).either,
+  private def authenticator(
+      client: Option[OAuthClientRecord],
+      profile: SecurityProfile = SecurityProfile.fapi2,
+      guard: ClientAssertionRepository = InMemoryClientAssertionRepository.make,
+      failures: ClientAuthFailures = ClientAuthFailures.noop,
+  ): ClientAuthentication = rig(client, profile, guard, failures)._2
+
+  private def byAssertion(
+      auth: ClientAuthentication,
+      assertion: String,
+      endpoint: AuthenticatedEndpoint = AuthenticatedEndpoint.Token,
+  ) =
+    auth.authenticate(ClientIdWithAssertion(clientId, assertion), certificate = None, endpoint = endpoint).either
+
+  private def bySecret(
+      auth: ClientAuthentication,
+      id: ClientId = clientId,
+      secret: Option[Secret] = None,
+      certificate: Option[ClientCertificate] = None,
+      endpoint: AuthenticatedEndpoint = AuthenticatedEndpoint.Token,
+  ) =
+    auth.authenticate(ClientIdWithSecret(id, secret), certificate = certificate, endpoint = endpoint).either
+
+  private def connectionRequest(certificate: Option[X509Certificate]): Request =
+    Request.get(URL.empty).copy(remoteCertificate = certificate)
+
+  // Suites -----------------------------------------------------------------------------------
+
+  private val assertionSuite = suite("private_key_jwt")(
+    test("a client whose registered keys verify its assertion is authenticated") {
+      for
+        now <- Clock.instant
+        result <- byAssertion(authenticator(Some(assertionClient)), signAssertion(now))
+      yield assertTrue(result.map(_.id) == Right(clientId))
+    },
+    test("an assertion carrying a different client's name is refused") {
+      for
+        now <- Clock.instant
+        result <- byAssertion(authenticator(Some(assertionClient)), signAssertion(now, subject = "intruder"))
+      yield assertTrue(result == Left(()))
+    },
+    test("a client that never registered the method is refused however well the assertion verifies") {
+      for
+        now <- Clock.instant
+        result <- byAssertion(
+          authenticator(Some(assertionClient.copy(authMethod = AuthMethod.client_secret, jwks = None))),
+          signAssertion(now),
         )
-      yield assertTrue(results.forall(_ == Left(())))
+      yield assertTrue(result == Left(()))
     },
-    // #352: on a standard tenant a public client still revokes its own tokens by client_id --
-    // RFC 7009 §2.1 has it prove the token was issued to it, not a credential it has none of.
-    test("authenticates a public client of a standard tenant by its bare client_id, as before") {
-      val (authenticator, _) = profiled(publicClient, SecurityProfile.standard)
+    test("an unknown client is refused") {
       for
-        token <- authenticator.authenticate(ClientIdWithSecret(publicClient.id, None), None, AuthenticatedEndpoint.Token).either
-        revoke <- authenticator.authenticate(ClientIdWithSecret(publicClient.id, None), None, AuthenticatedEndpoint.Revocation).either
-      yield assertTrue(token == Right(publicClient), revoke == Right(publicClient))
+        now <- Clock.instant
+        result <- byAssertion(authenticator(None), signAssertion(now))
+      yield assertTrue(result == Left(()))
     },
-    test("never reads the profile for a confidential client") {
-      val confidential = publicClient.copy(authMethod = AuthMethod.client_secret, secret = Some(Secret(Array.fill(32)(1.toByte))))
-      val (authenticator, configuration) = profiled(confidential, SecurityProfile.fapi2)
+    test("the secret of a client that registered keys is not a credential") {
+      bySecret(authenticator(Some(assertionClient)), secret = assertionClient.secret)
+        .map(result => assertTrue(result == Left(())))
+    },
+    test("keys a self-signed client registered for its certificate do not verify an assertion") {
       for
-        result <- authenticator.authenticate(
-          ClientIdWithSecret(confidential.id, Some(Secret(Array.fill(32)(1.toByte)))),
-          None,
-          AuthenticatedEndpoint.Token,
-        ).either
-        lookups = configuration.getSecurityProfile.times
-      yield assertTrue(result == Right(confidential), lookups == 0)
+        now <- Clock.instant
+        result <- byAssertion(authenticator(Some(selfSignedClient.copy(jwks = Some(registeredKeys)))), signAssertion(now))
+      yield assertTrue(result == Left(()))
+    },
+    test("a jti the guard has already recorded for the client is refused") {
+      for
+        now <- Clock.instant
+        auth = authenticator(Some(assertionClient))
+        first <- byAssertion(auth, signAssertion(now))
+        replay <- byAssertion(auth, signAssertion(now))
+      yield assertTrue(first.isRight, replay == Left(()))
+    },
+    test("the guard keys on client and jti, so two clients may use the same jti") {
+      val other = ClientId("other-assertion-client")
+      val guard = InMemoryClientAssertionRepository.make
+      for
+        now <- Clock.instant
+        mine <- byAssertion(authenticator(Some(assertionClient), guard = guard), signAssertion(now))
+        theirs <- authenticator(Some(assertionClient.copy(id = other)), guard = guard)
+          .authenticate(
+            ClientIdWithAssertion(other, signAssertion(now, subject = other)),
+            certificate = None,
+            endpoint = AuthenticatedEndpoint.Token,
+          ).either
+        recorded <- guard.entries
+      yield assertTrue(mine.isRight, theirs.isRight, recorded.size == 2)
+    },
+    test("an unreachable guard is this server's failure, not the client's") {
+      for
+        now <- Clock.instant
+        result <- byAssertion(authenticator(Some(assertionClient), guard = UnreachableGuard), signAssertion(now))
+      yield assertTrue(result.left.exists(_.isInstanceOf[Throwable]))
+    },
+  )
+
+  private val InvalidAssertion = List((clientId: String, "invalid_assertion", "private_key_jwt"))
+
+  /** One assertion presented for `aud`: the verdict, what the audit log was told, and how often
+    * the tenant's profile was asked for. */
+  private def present(
+      profile: SecurityProfile,
+      aud: String,
+      endpoint: AuthenticatedEndpoint = AuthenticatedEndpoint.Token,
+      jti: String = "jti-1",
+  ) =
+    for
+      now <- Clock.instant
+      reported <- reporter
+      rigged = rig(Some(assertionClient), profile, failures = reported)
+      result <- byAssertion(rigged._2, signAssertion(now, jti = jti, aud = aud), endpoint)
+      seen <- reported.all
+    yield (result, seen, rigged._1.getSecurityProfile.calls.size)
+
+  private val audienceSuite = suite("audience by security profile")(
+    test("fapi2: an assertion addressed to the token endpoint is refused as invalid_assertion") {
+      present(SecurityProfile.fapi2, s"$issuer/token").map: (result, seen, lookups) =>
+        assertTrue(result == Left(()), seen == InvalidAssertion, lookups == 1)
+    },
+    test("fapi2: an assertion addressed to the issuer is accepted, with nothing reported") {
+      present(SecurityProfile.fapi2, issuer).map: (result, seen, lookups) =>
+        assertTrue(result.isRight, seen.isEmpty, lookups == 1)
+    },
+    test("standard: the endpoint reached is an accepted audience") {
+      present(SecurityProfile.standard, s"$issuer/par", AuthenticatedEndpoint.PushedAuthorizationRequest)
+        .map((result, seen, _) => assertTrue(result.isRight, seen.isEmpty))
+    },
+    test("standard: another endpoint's URL is refused as invalid_assertion") {
+      present(SecurityProfile.standard, s"$issuer/par", AuthenticatedEndpoint.Revocation)
+        .map((result, seen, _) => assertTrue(result == Left(()), seen == InvalidAssertion))
+    },
+    test("standard: the bare issuer is accepted, with or without a trailing slash") {
+      val base = issuer.stripSuffix("/")
+      for
+        plain <- present(SecurityProfile.standard, base, jti = "jti-plain")
+        slashed <- present(SecurityProfile.standard, issuer, jti = "jti-issuer")
+      yield assertTrue(plain._1.isRight, slashed._1.isRight)
+    },
+    test("standard: an audience that merely contains the issuer is refused") {
+      present(SecurityProfile.standard, s"$issuer/elsewhere")
+        .map((result, seen, _) => assertTrue(result == Left(()), seen == InvalidAssertion))
+    },
+    test("AuthenticatedEndpoint.audience is issuer-only for fapi2 and issuer-or-endpoint for standard") {
+      val withSlash = "https://idp.test/"
+      assertTrue(
+        AuthenticatedEndpoint.Token.audience("https://idp.test", SecurityProfile.fapi2) ==
+          JwtAudience.IssuerOnly("https://idp.test"),
+        AuthenticatedEndpoint.Token.audience("https://idp.test", SecurityProfile.standard) ==
+          JwtAudience.AnyOf(Set("https://idp.test", "https://idp.test/token")),
+        AuthenticatedEndpoint.Introspection.acceptedAudiences(withSlash) ==
+          Set("https://idp.test/", "https://idp.test", "https://idp.test/introspect"),
+        !AuthenticatedEndpoint.Revocation.acceptedAudiences("https://idp.test").contains("https://idp.test/token"),
+        AuthenticatedEndpoint.values.map(_.path).toSet == Set("/token", "/par", "/introspect", "/revoke"),
+      )
+    },
+  )
+
+  private val certificateSuite = suite("tls client authentication")(
+    test("a self-signed client whose certificate carries a key it registered") {
+      bySecret(authenticator(Some(selfSignedClient)), certificate = Some(TestEnvConfig.clientCertificate))
+        .map(result => assertTrue(result.map(_.id) == Right(clientId)))
+    },
+    test("a self-signed client presenting a certificate with a key it never registered") {
+      bySecret(authenticator(Some(selfSignedClient)), certificate = Some(TestEnvConfig.otherClientCertificate))
+        .map(result => assertTrue(result == Left(())))
+    },
+    test("a self-signed client presenting no certificate") {
+      bySecret(authenticator(Some(selfSignedClient))).map(result => assertTrue(result == Left(())))
+    },
+    test("a subject-matched client accepts its own certificate and not another's") {
+      val auth = authenticator(Some(TestEnvConfig.mtlsClient(clientId)))
+      for
+        matched <- bySecret(auth, certificate = Some(TestEnvConfig.clientCertificate))
+        other <- bySecret(auth, certificate = Some(TestEnvConfig.otherClientCertificate))
+      yield assertTrue(matched.map(_.id) == Right(clientId), other == Left(()))
+    },
+  )
+
+  private val certificateReadingSuite = suite("reading the certificate")(
+    test("the certificate of the connection is used when the listener terminated one") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)))
+      auth.certificate(
+        connectionRequest(Some(sessionCertificate.certificate)),
+        ClientIdWithSecret(clientId, None),
+        CertificateRelevance.Authentication,
+      ).map(read => assertTrue(read.map(_.subjectDn) == Some(SessionSubject)))
+    },
+    test("the connection's certificate wins over a header naming another one") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)), certificateSource = Some(TestEnvConfig.nginxCertificateSource))
+      val request = connectionRequest(Some(sessionCertificate.certificate))
+        .addHeader("ssl-client-cert", TestEnvConfig.escapedClientCertificatePem)
+      auth.certificate(request, ClientIdWithSecret(clientId, None), CertificateRelevance.Authentication)
+        .map(read => assertTrue(read.map(_.subjectDn) == Some(SessionSubject)))
+    },
+    test("the header is read when nothing came off the connection") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)), certificateSource = Some(TestEnvConfig.nginxCertificateSource))
+      val request = connectionRequest(None).addHeader("ssl-client-cert", TestEnvConfig.escapedClientCertificatePem)
+      auth.certificate(request, ClientIdWithSecret(clientId, None), CertificateRelevance.Authentication)
+        .map(read => assertTrue(read.map(_.subjectDn) == Some(TestEnvConfig.clientCertificateSubjectDn)))
+    },
+    test("an edge-fronted native client authenticates with the certificate but binds nothing to it") {
+      val (_, auth) = rig(Some(nativeClient))
+      auth.certificate(
+        connectionRequest(Some(sessionCertificate.certificate)),
+        ClientIdWithSecret(nativeClient.id, None),
+        CertificateRelevance.TokenIssuance,
+      ).map: read =>
+        assertTrue(
+          !nativeClient.bindsAccessTokens,
+          nativeClient.authenticatesWithCertificate,
+          read.map(_.subjectDn) == Some(SessionSubject),
+        )
+    },
+    test("a web client of the same registration is read too, for authentication and for issuance") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)))
+      def read(relevance: CertificateRelevance) =
+        auth.certificate(connectionRequest(Some(sessionCertificate.certificate)), ClientIdWithSecret(clientId, None), relevance)
+      for
+        authentication <- read(CertificateRelevance.Authentication)
+        issuance <- read(CertificateRelevance.TokenIssuance)
+      yield assertTrue(authentication.isDefined, issuance.isDefined)
+    },
+    test("nothing is read for a client that neither authenticates with a certificate nor binds tokens") {
+      val (_, auth) = rig(Some(secretClient))
+      def read(relevance: CertificateRelevance) =
+        auth.certificate(connectionRequest(Some(sessionCertificate.certificate)), ClientIdWithSecret(secretClient.id, None), relevance)
+      for
+        authentication <- read(CertificateRelevance.Authentication)
+        issuance <- read(CertificateRelevance.TokenIssuance)
+      yield assertTrue(authentication.isEmpty, issuance.isEmpty)
+    },
+    test("a client that binds tokens without authenticating by certificate is read only for issuance") {
+      val binder = secretClient.copy(certificateBoundAccessTokens = true)
+      val (_, auth) = rig(Some(binder))
+      def read(relevance: CertificateRelevance) =
+        auth.certificate(connectionRequest(Some(sessionCertificate.certificate)), ClientIdWithSecret(binder.id, None), relevance)
+      for
+        authentication <- read(CertificateRelevance.Authentication)
+        issuance <- read(CertificateRelevance.TokenIssuance)
+      yield assertTrue(authentication.isEmpty, issuance.isDefined)
+    },
+  )
+
+  private val profileSuite = suite("public clients and the security profile")(
+    test("a fapi2 tenant refuses a public client at every endpoint") {
+      ZIO.foreach(AuthenticatedEndpoint.values.toList): endpoint =>
+        bySecret(authenticator(Some(publicClient), SecurityProfile.fapi2), id = publicClient.id, endpoint = endpoint)
+      .map(results => assertTrue(results.forall(_ == Left(()))))
+    },
+    test("a fapi2 tenant refuses a public client whether or not the caller demands a secret") {
+      ZIO.foreach(List(true, false)): demanded =>
+        authenticator(Some(publicClient), SecurityProfile.fapi2)
+          .authenticate(ClientIdWithSecret(publicClient.id, None), None, AuthenticatedEndpoint.Token, secretRequired = demanded)
+          .either
+      .map(results => assertTrue(results.forall(_ == Left(()))))
+    },
+    test("a standard tenant authenticates a public client by its bare client_id, at /token and /revoke") {
+      def at(endpoint: AuthenticatedEndpoint) =
+        bySecret(authenticator(Some(publicClient), SecurityProfile.standard), id = publicClient.id, endpoint = endpoint)
+      for
+        token <- at(AuthenticatedEndpoint.Token)
+        revocation <- at(AuthenticatedEndpoint.Revocation)
+      yield assertTrue(token.map(_.id) == Right(publicClient.id), revocation.map(_.id) == Right(publicClient.id))
+    },
+    test("a confidential client is authenticated without asking for the tenant's profile") {
+      val (configuration, auth) = rig(Some(secretClient), SecurityProfile.fapi2)
+      for result <- bySecret(auth, id = secretClient.id, secret = secretClient.secret)
+      yield assertTrue(result.isRight, configuration.getSecurityProfile.calls.isEmpty)
+    },
+  )
+
+  private val auditSuite = suite("audit log (client.auth_failed)")(
+    test("a wrong secret, or one for no client, is invalid_credentials under client_secret") {
+      for
+        reported <- reporter
+        result <- bySecret(authenticator(None, failures = reported), secret = Some(Secret(Array.fill(32)(9.toByte))))
+        seen <- reported.all
+      yield assertTrue(result == Left(()), seen == List((clientId: String, "invalid_credentials", "client_secret")))
+    },
+    test("a secret for a client that registered keys is method_mismatch") {
+      for
+        reported <- reporter
+        _ <- bySecret(authenticator(Some(assertionClient), failures = reported), secret = assertionClient.secret)
+        seen <- reported.all
+      yield assertTrue(seen == List((clientId: String, "method_mismatch", "client_secret")))
+    },
+    test("an assertion for the wrong audience is invalid_assertion under private_key_jwt") {
+      for
+        now <- Clock.instant
+        reported <- reporter
+        result <- byAssertion(authenticator(Some(assertionClient), failures = reported), signAssertion(now, aud = "https://elsewhere.example"))
+        seen <- reported.all
+      yield assertTrue(result == Left(()), seen == List((clientId: String, "invalid_assertion", "private_key_jwt")))
+    },
+    test("an assertion from a client without the method is method_mismatch under private_key_jwt") {
+      for
+        now <- Clock.instant
+        reported <- reporter
+        _ <- byAssertion(authenticator(Some(secretClient.copy(id = clientId)), failures = reported), signAssertion(now))
+        seen <- reported.all
+      yield assertTrue(seen == List((clientId: String, "method_mismatch", "private_key_jwt")))
+    },
+    test("a replayed jti is reported once, the first success not at all") {
+      for
+        now <- Clock.instant
+        reported <- reporter
+        auth = authenticator(Some(assertionClient), failures = reported)
+        _ <- byAssertion(auth, signAssertion(now))
+        afterFirst <- reported.all
+        _ <- byAssertion(auth, signAssertion(now))
+        afterReplay <- reported.all
+      yield assertTrue(afterFirst.isEmpty, afterReplay.map(_._2) == List("invalid_assertion"))
+    },
+    test("a missing or unregistered certificate is certificate_mismatch each time") {
+      for
+        reported <- reporter
+        auth = authenticator(Some(selfSignedClient), failures = reported)
+        _ <- bySecret(auth)
+        _ <- bySecret(auth, certificate = Some(TestEnvConfig.otherClientCertificate))
+        seen <- reported.all
+      yield assertTrue(seen.map(_._2) == List("certificate_mismatch", "certificate_mismatch"))
+    },
+    test("a missing secret where one is required is secret_required") {
+      for
+        reported <- reporter
+        _ <- authenticator(Some(secretClient), failures = reported)
+          .authenticate(ClientIdWithSecret(secretClient.id, None), None, AuthenticatedEndpoint.Token, secretRequired = true)
+          .either
+        seen <- reported.all
+      yield assertTrue(seen.map(_._2) == List("secret_required"))
+    },
+    test("a public client of a fapi2 tenant is profile_refused, under the method it registered") {
+      for
+        reported <- reporter
+        _ <- bySecret(authenticator(Some(publicClient), SecurityProfile.fapi2, failures = reported), id = publicClient.id)
+        seen <- reported.all
+      yield assertTrue(seen == List((publicClient.id: String, "profile_refused", AuthMethod.none.toString)))
+    },
+    test("success and an unreachable guard report nothing") {
+      for
+        now <- Clock.instant
+        reported <- reporter
+        ok <- byAssertion(authenticator(Some(assertionClient), failures = reported), signAssertion(now))
+        down <- byAssertion(
+          authenticator(Some(assertionClient), guard = UnreachableGuard, failures = reported),
+          signAssertion(now, jti = "other"),
+        )
+        seen <- reported.all
+      yield assertTrue(ok.isRight, down.isLeft, seen.isEmpty)
     },
   )
 
   def spec = suite("ClientAuthentication")(
-    securityProfileSuite,
-    test("authenticates a client whose registered keys verify the assertion it presented") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        result <- authentication(Some(assertionClient), repository).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result.map(_.id) == Right(clientId))
-    },
-    test("FAPI 2.0 §5.3.2.1-8: refuses an assertion addressed to the endpoint rather than the issuer") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        result <- authentication(Some(assertionClient), repository).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now, audience = s"$issuer/token")),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-    },
-    test("a standard-profile tenant accepts an assertion addressed to the endpoint it arrived at, and not to another") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        authenticator = authentication(Some(assertionClient), repository, SecurityProfile.standard)
-        atPar <- authenticator.authenticate(
-          ClientIdWithAssertion(clientId, assertion(now, audience = s"$issuer/par")),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.PushedAuthorizationRequest,
-        ).either
-        // The same assertion at a different endpoint: `aud` names a server this request did
-        // not reach, which is what RFC 7523 §3's audience check is for.
-        atRevocation <- authenticator.authenticate(
-          ClientIdWithAssertion(clientId, assertion(now, audience = s"$issuer/par", jti = "jti-2")),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Revocation,
-        ).either
-      yield assertTrue(atPar.isRight, atRevocation == Left(()))
-    },
-    test("accepts the issuer identifier as the audience, which FAPI 2.0 and the OAuth security BCP read it as") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        result <- authentication(Some(assertionClient), repository).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now, audience = issuer)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result.isRight)
-    },
-    test("refuses an assertion for a client that registered no keys, however well it verifies") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        result <- authentication(
-          Some(assertionClient.copy(authMethod = AuthMethod.client_secret, jwks = None)),
-          repository,
-        ).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-    },
-    test("refuses the secret of a client that registered keys, so the method cannot be declined") {
-      for
-        repository <- recording
-        result <- authentication(Some(assertionClient), repository).authenticate(
-          ClientIdWithSecret(clientId, assertionClient.secret),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-    },
-    test("refuses a jti the replay guard has already recorded for that client") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        authenticator = authentication(Some(assertionClient), repository)
-        first <- authenticator.authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-        replay <- authenticator.authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(first.isRight, replay == Left(()))
-    },
-    test("reports an unreachable replay guard as this server's failure, not the client's") {
-      val unreachable = new ClientAssertionRepository:
-        override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
-          ZIO.fail(RuntimeException("no connection"))
-
-      for
-        now <- Clock.instant
-        result <- authentication(Some(assertionClient), unreachable).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result.left.exists(_.isInstanceOf[Throwable]))
-    },
-    test("authenticates a self-signed client whose certificate carries a key it registered") {
-      for
-        repository <- recording
-        result <- authentication(Some(selfSignedClient), repository).authenticate(
-          ClientIdWithSecret(clientId, None),
-          certificate = Some(TestEnvConfig.clientCertificate),
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result.map(_.id) == Right(clientId))
-        .label("RFC 8705 §2.2: the key is the credential, so no subject is compared")
-    },
-    test("refuses a self-signed client presenting a certificate whose key it never registered") {
-      for
-        repository <- recording
-        result <- authentication(Some(selfSignedClient), repository).authenticate(
-          ClientIdWithSecret(clientId, None),
-          certificate = Some(TestEnvConfig.otherClientCertificate),
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-    },
-    test("refuses a self-signed client that presented no certificate at all") {
-      for
-        repository <- recording
-        result <- authentication(Some(selfSignedClient), repository).authenticate(
-          ClientIdWithSecret(clientId, None),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-    },
-    test("refuses an assertion signed with the keys a self-signed client registered for §2.2") {
-      for
-        now <- Clock.instant
-        repository <- recording
-        result <- authentication(
-          Some(selfSignedClient.copy(jwks = Some(keySet))),
-          repository,
-        ).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(result == Left(()))
-        .label("those keys are matched against a certificate; an assertion is a second credential")
-    },
-    test("still matches a §2.1 client by subject, keys or no keys in the picture") {
-      for
-        repository <- recording
-        authenticator = authentication(Some(TestEnvConfig.mtlsClient(clientId)), repository)
-        matched <- authenticator.authenticate(
-          ClientIdWithSecret(clientId, None),
-          certificate = Some(TestEnvConfig.clientCertificate),
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-        mismatched <- authenticator.authenticate(
-          ClientIdWithSecret(clientId, None),
-          certificate = Some(TestEnvConfig.otherClientCertificate),
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(matched.map(_.id) == Right(clientId), mismatched == Left(()))
-    },
-    // RFC 8705 §5: a listener `auth` terminates itself validates the chain against anchors it
-    // was configured with, which is a stronger fact than a header asserting the same thing.
-    // Where both exist the header is not consulted at all -- see `readCertificate`.
-    test("reads the certificate off the connection when the listener terminated one") {
-      for
-        result <- certificateReader(source = None).certificate(
-          requestWith(Some(sessionCertificate.certificate), header = None),
-          ClientIdWithSecret(clientId, None),
-          CertificateRelevance.Authentication,
-        )
-      yield assertTrue(result.map(_.subjectDn) == Some(sessionSubjectDn))
-        .label("no header is configured for this tenant, and a certificate is still found")
-    },
-    test("prefers the connection's certificate over a header naming a different one") {
-      for
-        result <- certificateReader(source = Some(TestEnvConfig.nginxCertificateSource)).certificate(
-          requestWith(
-            Some(sessionCertificate.certificate),
-            header = Some(TestEnvConfig.escapedClientCertificatePem),
-          ),
-          ClientIdWithSecret(clientId, None),
-          CertificateRelevance.Authentication,
-        )
-      yield assertTrue(
-        result.map(_.subjectDn) == Some(sessionSubjectDn),
-        result.map(_.subjectDn) != Some(TestEnvConfig.clientCertificateSubjectDn),
-      ).label("a request over the mTLS listener cannot talk its way out of what it presented")
-    },
-    // #420: an edge-fronted native client binds nothing to its certificate, but still
-    // authenticates with it -- so /token has to read it for the client's sake alone.
-    test("reads the certificate at /token for an edge-fronted native client whose tokens it does not bind") {
-      val native = TestEnvConfig.mtlsClient(clientId).copy(applicationType = ApplicationType.native)
-      val configuration = stub[OAuthConfigurationService]
-      configuration.find.returnsWith(ZIO.succeed(Some(native)))
-      configuration.getMtlsCertificateSource.returnsWith(ZIO.succeed(None))
-      val reader = ClientAuthentication.Impl(
-        configuration,
-        ClientAssertionService.Impl(RecordingRepository(null), configuration),
-        TestEnvConfig.coreConfig,
-        failures,
-      )
-      for
-        result <- reader.certificate(
-          requestWith(Some(sessionCertificate.certificate), header = None),
-          ClientIdWithSecret(clientId, None),
-          CertificateRelevance.TokenIssuance,
-        )
-      yield assertTrue(!native.bindsAccessTokens, result.map(_.subjectDn) == Some(sessionSubjectDn))
-    },
-    test("still reads the header when nothing came off the connection") {
-      for
-        result <- certificateReader(source = Some(TestEnvConfig.nginxCertificateSource)).certificate(
-          requestWith(certificate = None, header = Some(TestEnvConfig.escapedClientCertificatePem)),
-          ClientIdWithSecret(clientId, None),
-          CertificateRelevance.Authentication,
-        )
-      yield assertTrue(result.map(_.subjectDn) == Some(TestEnvConfig.clientCertificateSubjectDn))
-        .label("§6.5 is how every tenant works today and is not disturbed by the listener")
-    },
-    test("records the jti against the client, so two clients may use the same one") {
-      val otherId = ClientId("other-assertion-client")
-      for
-        now <- Clock.instant
-        repository <- recording
-        mine <- authentication(Some(assertionClient), repository).authenticate(
-          ClientIdWithAssertion(clientId, assertion(now)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-        theirs <- authentication(
-          Some(assertionClient.copy(id = otherId)),
-          repository,
-        ).authenticate(
-          ClientIdWithAssertion(otherId, assertion(now, subject = otherId)),
-          certificate = None,
-          endpoint = AuthenticatedEndpoint.Token,
-        ).either
-      yield assertTrue(mine.isRight, theirs.isRight)
-    },
-    suite("audit log (client.auth_failed)")(
-      test("a wrong secret, or one for no client, is reported as invalid_credentials with the method the client registered") {
-        for
-          repository <- recording
-          reported <- reporting
-          result <- authentication(None, repository, reported = reported).authenticate(
-            ClientIdWithSecret(clientId, Some(Secret(Array.fill(32)(9.toByte)))),
-            certificate = None,
-            endpoint = AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(result == Left(()), seen == List((clientId: String, "invalid_credentials", "client_secret")))
-      },
-      test("the secret of a client that registered keys is reported as method_mismatch") {
-        for
-          repository <- recording
-          reported <- reporting
-          _ <- authentication(Some(assertionClient), repository, reported = reported).authenticate(
-            ClientIdWithSecret(clientId, assertionClient.secret),
-            certificate = None,
-            endpoint = AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(seen.map(_._2) == List("method_mismatch"))
-      },
-      test("an assertion that does not verify is reported as invalid_assertion, with no assertion in what is passed on") {
-        for
-          now <- Clock.instant
-          repository <- recording
-          reported <- reporting
-          result <- authentication(Some(assertionClient), repository, reported = reported).authenticate(
-            ClientIdWithAssertion(clientId, assertion(now, audience = s"$issuer/token")),
-            certificate = None,
-            endpoint = AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(result == Left(()), seen == List((clientId: String, "invalid_assertion", "private_key_jwt")))
-      },
-      test("a replayed jti is the same failure") {
-        for
-          now <- Clock.instant
-          repository <- recording
-          reported <- reporting
-          authenticator = authentication(Some(assertionClient), repository, reported = reported)
-          _ <- authenticator.authenticate(ClientIdWithAssertion(clientId, assertion(now)), None, AuthenticatedEndpoint.Token).either
-          _ <- authenticator.authenticate(ClientIdWithAssertion(clientId, assertion(now)), None, AuthenticatedEndpoint.Token).either
-          seen <- reported.all
-        yield assertTrue(seen.map(_._2) == List("invalid_assertion"))
-      },
-      test("a certificate that is missing or is not the registered one is reported as certificate_mismatch") {
-        for
-          repository <- recording
-          reported <- reporting
-          authenticator = authentication(Some(selfSignedClient), repository, reported = reported)
-          _ <- authenticator.authenticate(ClientIdWithSecret(clientId, None), None, AuthenticatedEndpoint.Token).either
-          _ <- authenticator.authenticate(
-            ClientIdWithSecret(clientId, None),
-            Some(TestEnvConfig.otherClientCertificate),
-            AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(seen.map(_._2) == List("certificate_mismatch", "certificate_mismatch"))
-      },
-      test("a public client of a fapi2 tenant is reported as profile_refused") {
-        for
-          repository <- recording
-          reported <- reporting
-          _ <- authentication(Some(publicClient), repository, SecurityProfile.fapi2, reported).authenticate(
-            ClientIdWithSecret(publicClient.id, None),
-            None,
-            AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(seen.map(_._2).contains("profile_refused"))
-      },
-      test("a client that authenticates, and an unreachable replay guard (this server's failure), report nothing") {
-        for
-          now <- Clock.instant
-          repository <- recording
-          reported <- reporting
-          ok <- authentication(Some(assertionClient), repository, reported = reported).authenticate(
-            ClientIdWithAssertion(clientId, assertion(now)),
-            None,
-            AuthenticatedEndpoint.Token,
-          ).either
-          down <- authentication(Some(assertionClient), UnreachableRepository, reported = reported).authenticate(
-            ClientIdWithAssertion(clientId, assertion(now, jti = "other")),
-            None,
-            AuthenticatedEndpoint.Token,
-          ).either
-          seen <- reported.all
-        yield assertTrue(ok.isRight, down.isLeft, seen.isEmpty)
-      },
-    ),
+    assertionSuite,
+    audienceSuite,
+    certificateSuite,
+    certificateReadingSuite,
+    profileSuite,
+    auditSuite,
   ) @@ TestAspect.silentLogging

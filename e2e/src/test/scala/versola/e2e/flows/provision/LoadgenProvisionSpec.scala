@@ -1,152 +1,146 @@
 package versola.e2e.flows.provision
 
 import versola.e2e.support.*
-import versola.loadgen.config.*
+import versola.loadgen.config.{ProvisionConfig, ProvisionPasskeyConfig, ProvisionPresetConfig, ProvisionResourcesConfig, TargetsConfig}
 import versola.loadgen.protocol.HttpAdminClient
 import versola.loadgen.provision.{CampaignBlueprint, FlowResources, Provisioner}
 import zio.*
-import zio.http.{Client, Method}
-import zio.json.ast.Json
+import zio.http.{Client, Method, Status}
 import zio.test.*
 
-/** `loadgen provision` against a real central, not [[versola.loadgen.provision.FakeCentral]].
+/** Loadgen's real provisioner, admin client, blueprint and flow resources, unmodified, against the staged central.
   *
-  * `FakeCentral` is a hand-maintained stand-in, kept in step with central's DTOs by eye (see its
-  * own doc comment): it has twice let a wire-shape mismatch between loadgen's admin client and
-  * central's real decoder pass loadgen's own suite, because the shape it never modelled -- an
-  * `authFlow` central actually validates, an `audience` central actually patches -- was exactly
-  * the one that had drifted. This spec runs loadgen's real [[Provisioner]] and [[HttpAdminClient]],
-  * unmodified, against the same staged central/auth/edge the rest of `e2e` drives, so a decode
-  * error on either side fails here instead of on a live campaign.
+  * loadgen's own specs talk to a hand-maintained `FakeCentral`, which can agree with the provisioner on a wire shape
+  * central's decoders would refuse. Here the same code writes to the real one, so that drift fails in this spec. It
+  * also proves the provisioner authenticates the way a production one does: `private_key_jwt` with DPoP-bound
+  * tokens, over edge's proxy.
   *
-  * Provisions the campaign's real client ids ([[CampaignBlueprint.clientIds]]), the same ones
-  * production writes -- there is exactly one of these per e2e run (a fresh Postgres per CI job),
-  * so nothing else in the suite creates or reads them.
+  * The standard campaign writes the campaign's real, fixed client ids, so only one run per fresh database is supported.
   */
 object LoadgenProvisionSpec extends ZIOSpec[Client & E2EConfig & EdgeApi & OAuthClient & CentralApi]:
+
+  private val ProvisionAttempts = 40
+  private val ProvisionSpacing = 2.seconds
+  private val SyncAttempts = 5
+  private val SyncSpacing = 1.second
+  private val StandardPresetId = "e2e-web-otp"
+  private val MobileRedirectUri = "https://app.e2e.versola.test/callback"
+  private val PaymentAmountThreshold = 1_000_000L
 
   override val bootstrap: ZLayer[Any, Any, Client & E2EConfig & EdgeApi & OAuthClient & CentralApi] =
     (E2EConfig.live ++ Client.default) >+> (EdgeApi.live ++ OAuthClient.live ++ CentralApi.live)
 
-  override val aspects: Chunk[TestAspectAtLeastR[TestEnvironment]] =
-    Chunk(TestAspect.withLiveClock)
+  override val aspects: Chunk[TestAspectAtLeastR[TestEnvironment]] = Chunk(TestAspect.withLiveClock)
 
-  private def targets(c: E2EConfig): TargetsConfig =
+  /** The mock is never reached while provisioning, so its address only has to parse. */
+  private def targets(config: E2EConfig): TargetsConfig =
     TargetsConfig(
-      authUrl = c.authUrl,
-      edgeUrl = c.edgeUrl,
-      // Unused by `provision` (only auth's token endpoint and edge's proxy are called), and
-      // never dereferenced by central either -- the resource URIs below are stored, not read.
-      mockUrl = "http://e2e-mockapi.invalid:8100",
-      origin = c.redirectUri,
+      authUrl = config.authUrl,
+      edgeUrl = config.edgeUrl,
+      mockUrl = "http://mock.invalid",
+      origin = config.redirectUri,
+      authUrls = Nil,
     )
 
-  private def provision(c: E2EConfig): ProvisionConfig =
+  private def provision(config: E2EConfig): ProvisionConfig =
     ProvisionConfig(
       tenantId = Fixtures.suiteTenant,
-      provisionerClientId = c.provisionerClientId,
-      provisionerPrivateKey = Some(Config.Secret(c.provisionerPrivateKey)),
-      mobileRedirectUri = "https://app.versola.test/e2e-callback",
+      provisionerClientId = config.provisionerClientId,
+      provisionerSecret = None,
+      provisionerPrivateKey = Some(Config.Secret(config.provisionerPrivateKey)),
+      mobileRedirectUri = MobileRedirectUri,
       resources = ProvisionResourcesConfig(
-        coreUri = "http://e2e-mockapi-core.invalid:8100",
-        payUri = "http://e2e-mockapi-pay.invalid:8100",
-        notifyUri = "http://e2e-mockapi-notify.invalid:8100",
+        coreUri = "http://core.mock.invalid",
+        payUri = "http://pay.mock.invalid",
+        notifyUri = "http://notify.mock.invalid",
       ),
       preset = ProvisionPresetConfig(
-        id = "e2e-web-otp",
+        id = StandardPresetId,
         cookieDomain = None,
         cookiePath = Some("/"),
-        postLogoutRedirectUri = Some(s"${c.redirectUri}/goodbye"),
+        postLogoutRedirectUri = Some(s"${config.redirectUri}/logged-out"),
       ),
-      passkey = ProvisionPasskeyConfig(rpId = "localhost", rpName = "Versola E2E", userVerification = "preferred"),
-      paymentAmountThreshold = 1000000L,
+      passkey = ProvisionPasskeyConfig(rpId = "localhost", rpName = "e2e", userVerification = "preferred"),
+      paymentAmountThreshold = PaymentAmountThreshold,
     )
 
-  /** A campaign of its own: a tenant it creates on the profile it is run for, and ids scoped under
-    * a namespace so that it can sit beside the standard campaign above in one central. */
-  private def fapi2Provision(c: E2EConfig, tenantId: String, namespace: String): ProvisionConfig =
-    val base = provision(c)
-    // A preset id is a primary key across tenants, like a client id, and the standard case above
-    // already holds `e2e-web-otp`.
+  /** A campaign of its own: a tenant it creates on the profile it is run for, and ids scoped under a namespace so
+    * that it can sit beside the standard campaign in one central. A preset id is a primary key across tenants, like
+    * a client id, and the standard campaign already holds `e2e-web-otp`. */
+  private def fapi2Provision(config: E2EConfig, tenantId: String, namespace: String, adminId: String): ProvisionConfig =
+    val base = provision(config)
     base.copy(
       tenantId = tenantId,
       namespace = Some(namespace),
       fapi2 = true,
+      tenantAdminUserId = Some(adminId),
       preset = base.preset.copy(id = s"$namespace-web-otp"),
     )
 
+  /** Retried for as long as auth's cache turns over: the campaign's clients are read by auth on its own schedule. */
+  private def provisionWithRetry(
+      client: Client,
+      config: E2EConfig,
+      campaign: ProvisionConfig,
+      blueprint: CampaignBlueprint,
+  ) =
+    HttpAdminClient.make(client, targets(config), campaign).flatMap(admin => Provisioner.run(admin, blueprint))
+      .retry(Schedule.spaced(ProvisionSpacing) && Schedule.recurs(ProvisionAttempts))
+
   def spec = suite("loadgen provision: the real admin client against a real central")(
-    // The tenant's profile is fixed when it is created, and `default` is on fapi2: a fapi2
-    // campaign gets a tenant of its own, created by `provision`, whose clients are the
-    // certificate clients the profile admits -- registered against the real central, which
-    // refuses a client_secret one outright.
+    // The tenant's profile is fixed when it is created, and `default` is on fapi2: a fapi2 campaign gets a tenant of
+    // its own, created by `provision`, whose clients are the certificate clients the profile admits -- registered
+    // against the real central, which refuses a client_secret one outright.
     test("provisions a fapi2 campaign into a tenant of its own, beside the standard one") {
       for
-        c <- ZIO.service[E2EConfig]
         client <- ZIO.service[Client]
-        centralApi <- ZIO.service[CentralApi]
+        config <- ZIO.service[E2EConfig]
+        central <- ZIO.service[CentralApi]
+        flows <- FlowResources.load
         tenantId <- CentralApi.id("e2e-lg-fapi2")
         // Becomes part of a resource id, which central holds to `^[a-z][a-z0-9-]*$`.
         namespace = "lg" + tenantId.filter(_.isLetterOrDigit).toLowerCase.takeRight(10)
-        // Central creates a tenant only for an administrator: the one bootstrap seeded
-        adminId <- centralApi.tenantAdminId
-        config = fapi2Provision(c, tenantId, namespace).copy(tenantAdminUserId = Some(adminId))
-        flows <- FlowResources.load
-        blueprint = CampaignBlueprint(targets(c), config, flows)
-        admin <- HttpAdminClient.make(client, targets(c), config)
-        created <- Provisioner.run(admin, blueprint)
-          .retry(Schedule.recurs(40) && Schedule.spaced(2.seconds))
-          .ensuring(centralApi.delete("/configuration/tenants", "tenantId" -> tenantId).ignore)
-      yield assertTrue(created.keySet == blueprint.clients.map(_.clientId).toSet, blueprint.tenant.securityProfile == "fapi2")
+        // Central creates a tenant only for an administrator: the one bootstrap seeded.
+        adminId <- central.tenantAdminId
+        campaign = fapi2Provision(config, tenantId, namespace, adminId)
+        blueprint = CampaignBlueprint(targets(config), campaign, flows)
+        created <- provisionWithRetry(client, config, campaign, blueprint)
+          .ensuring(central.delete("/configuration/tenants", "tenantId" -> tenantId).ignore)
+      yield assertTrue(
+        created.keySet == blueprint.clients.map(_.clientId).toSet,
+        blueprint.tenant.securityProfile == "fapi2",
+      )
     },
-    test("provisions the campaign's clients, and a second pass changes nothing") {
+    // Auth and edge read central on a schedule (`configuration-cache-refresh-interval`, a minute in the dev config),
+    // which is why the sync is forced first and the provisioner retried through one turn of it.
+    test("provisions the standard campaign into the suite tenant, twice, and the provisioner's client reads it back through edge") {
       for
-        c <- ZIO.service[E2EConfig]
         client <- ZIO.service[Client]
+        config <- ZIO.service[E2EConfig]
+        central <- ZIO.service[CentralApi]
         auth <- ZIO.service[OAuthClient]
-        edgeApi <- ZIO.service[EdgeApi]
-        centralApi <- ZIO.service[CentralApi]
-        // Central seeds the `utils` client into its own store at bootstrap, but a token for it
-        // is not reliably issuable until auth's own client cache has turned over. Forcing a
-        // sync here (which does make auth re-fetch `configuration/clients/sync` from central --
-        // confirmed in its own log) is not sufficient by itself: empirically, the very next
-        // token request can still 401 for a further ~20-60s even after this call answers 200
-        // (versolauth/versola#412 -- filed separately; root cause not yet pinned down beyond
-        // "auth's own periodic configuration-cache-refresh-interval eventually resolves it, an
-        // explicit sync does not reliably do so sooner"). Retried on a 5xx for the reason
-        // `HttpAdminClient.syncConfiguration` is: this makes central call auth over a pooled
-        // connection, and one auth closed while it sat idle surfaces here as a 500 on the first
-        // attempt.
-        _ <- centralApi.postEmpty("/service/configuration/sync")
-          .filterOrFail(_.response.status.isSuccess)(RuntimeException("initial sync did not succeed"))
-          .retry(Schedule.recurs(5) && Schedule.spaced(1.second))
+        edge <- ZIO.service[EdgeApi]
         flows <- FlowResources.load
-        blueprint = CampaignBlueprint(targets(c), provision(c), flows)
-        admin <- HttpAdminClient.make(client, targets(c), provision(c))
-        // Bounded to comfortably clear a full `configuration-cache-refresh-interval` (dev
-        // default: 1 minute) rather than the sync race above -- `provision` is re-runnable by
-        // construction (see `Provisioner`'s own doc comment), so retrying the whole first pass
-        // is exactly as safe as the "finishes a run that died halfway" case its own suite
-        // already covers.
-        firstPass <- Provisioner.run(admin, blueprint)
-          .retry(Schedule.recurs(40) && Schedule.spaced(2.seconds))
-        secondPass <- Provisioner.run(admin, blueprint)
-        session <- ProvisionerCredential.session(auth, c, List("resource://central"))
-        listed <- edgeApi.proxyDpop(
+        campaign = provision(config)
+        blueprint = CampaignBlueprint(targets(config), campaign, flows)
+        _ <- central.postEmpty("/service/configuration/sync")
+          .repeat(Schedule.recurUntil[ApiResult](_.status.isSuccess) && Schedule.spaced(SyncSpacing) && Schedule.recurs(SyncAttempts))
+        first <- provisionWithRetry(client, config, campaign, blueprint)
+        second <- provisionWithRetry(client, config, campaign, blueprint)
+        session <- ProvisionerCredential.session(auth, config, List("resource://central"))
+        listed <- edge.proxyDpop(
           Method.GET,
           "central",
           "/configuration/clients",
           session,
           query = List("tenantId" -> Fixtures.suiteTenant),
         )
-        body <- listed.obj
-        ids = body.get("clients").toList.flatMap:
-          case Json.Arr(entries) => entries.toList.flatMap(_.asObject).flatMap(_.get("id")).collect { case Json.Str(id) => id }
-          case _ => Nil
+        registered <- listed.items("clients").map(_.flatMap(_.str("id")).toSet)
       yield assertTrue(
-        firstPass.keySet == CampaignBlueprint.clientIds.toSet,
-        secondPass.keySet == CampaignBlueprint.clientIds.toSet,
-        CampaignBlueprint.clientIds.forall(ids.contains),
+        first.keySet == CampaignBlueprint.clientIds.toSet,
+        second.keySet == CampaignBlueprint.clientIds.toSet,
+        listed.status == Status.Ok,
+        CampaignBlueprint.clientIds.toSet.subsetOf(registered),
       )
     },
-  )
+  ) @@ TestAspect.sequential

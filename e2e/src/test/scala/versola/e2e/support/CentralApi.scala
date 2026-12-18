@@ -217,14 +217,13 @@ object CentralApi:
 
   /** Creates the suite's `standard` tenant first -- see [[SecurityProfiles]]. */
   val live: ZLayer[Client & E2EConfig, Nothing, CentralApi] =
-    ZLayer.fromZIO(
+    ZLayer.fromZIO:
       for
         client <- ZIO.service[Client]
         config <- ZIO.service[E2EConfig]
         api = CentralApi(client, config, Some("central" -> config.resourceSecret))
         _ <- SecurityProfiles.ensureSuiteTenant(api).orDie
-      yield api,
-    )
+      yield api
 
   // ── Unique identifiers ──────────────────────────────────────────────────
   //

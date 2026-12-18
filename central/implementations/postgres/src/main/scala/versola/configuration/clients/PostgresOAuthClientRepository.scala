@@ -32,6 +32,7 @@ import zio.{Duration, IO, Task, ZIO, ZLayer}
 
 import java.sql.SQLException
 import java.time.Instant
+import scala.util.Try
 
 class PostgresOAuthClientRepository(
     xa: TransactorZIO,
@@ -55,8 +56,8 @@ class PostgresOAuthClientRepository(
     override def toArrayObj(entity: Dpop.Algorithm): Object = entity.toString
   given DbCodec[JsonWebKeySet] = jsonBCodec[JsonWebKeySet]
   given DbCodec[AuthMethod] = DbCodec.StringCodec.biMap(decodeAuthMethod, _.toString)
-  given DbCodec[ClientTemplate] = jsonBCodec[ClientTemplate]
   given DbCodec[ApplicationType] = DbCodec.StringCodec.biMap(decodeApplicationType, _.toString)
+  given DbCodec[ClientTemplate] = jsonBCodec[ClientTemplate]
   given DbCodec[ThemeOverrides] = jsonBCodec[ThemeOverrides]
   given DbCodec[Instant] = DbCodec.InstantCodec
   given DbCodec[PartnerId] = DbCodec.StringCodec.biMap(PartnerId(_), identity[String])
@@ -78,8 +79,9 @@ class PostgresOAuthClientRepository(
     AuthMethod.values.find(_.toString == name)
       .getOrElse(throw IllegalStateException(s"unknown client auth method: $name"))
 
+  /** A corrupt row, as for [[decodeAuthMethod]]: guessing `web` would serve a native app's client as one it is not. */
   private def decodeApplicationType(name: String): ApplicationType =
-    ApplicationType.values.find(_.toString == name)
+    Try(ApplicationType.valueOf(name))
       .getOrElse(throw IllegalStateException(s"unknown client application type: $name"))
 
   private def decodeApproval(code: String): ClientApproval =

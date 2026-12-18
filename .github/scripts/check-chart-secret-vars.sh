@@ -1,182 +1,143 @@
 #!/usr/bin/env bash
 #
-# Asserts that the secret env vars k8s/versola injects are exactly the ones
-# scripts/gen-env.scala generates, per service.
+# Checks that, for each of auth, central and edge, the secret env vars k8s/versola injects through
+# `secretKeyRef` from `secrets.existingSecret` are exactly the variables scripts/gen-env.scala writes
+# to `<service>.generated-secrets.env` for the `vps` target. The same is checked for the
+# k8s/versola-edge chart against the generator's `edge` set.
 #
-# Why this exists: the chart's `versola.requiredSecretVars` (templates/_helpers.tpl)
-# and gen-env.scala's writeGeneratedSecrets calls are two independent enumerations
-# of one thing -- the `${VAR}` placeholders a service's env.conf resolves against
-# the process environment. Nothing tied them together, so they drifted: the DPoP
-# work added DPOP_NONCES_SECRET to auth and EDGE_INTERNAL_SECRET /
-# EDGE_DPOP_NONCE_SALT to edge, the chart's list was not updated, and every pod
-# installed with a generated config died on an unresolved HOCON substitution.
+# Why it exists: the chart's `versola.requiredSecretVars` and the generator are two independent
+# enumerations of one fact, and they drifted once -- the DPoP work added DPOP_NONCES_SECRET to auth
+# and EDGE_INTERNAL_SECRET / EDGE_DPOP_NONCE_SALT to edge without touching the chart list, so pods
+# running generated configs died on an unresolved HOCON substitution. Both directions fail:
+#   generated, not injected -> CrashLoopBackOff on an unresolved ${VAR};
+#   injected, not generated -> `helm install` fails on a Secret key nobody has, and the operator
+#                              has to invent a value.
 #
-# The two directions fail differently, and both are failures:
-#   - generated but not injected: the pod CrashLoopBackOffs at startup, because
-#     `${VAR}` has nothing to resolve against.
-#   - injected but not generated: `helm install` fails on a missing Secret key,
-#     and whoever hits it has to invent a value the generator never produced.
+# The comparison is between GENERATED ARTIFACTS: the generator is run and its output read. Reading
+# Scala literals under-reports, because POSTGRES_PASSWORD and ADMIN_BOOTSTRAP_PASSWORD come from
+# separately appended sequences.
 #
-# This compares GENERATED ARTIFACTS, not source text. An earlier draft parsed the
-# Seq literals out of gen-env.scala and got the wrong answer: POSTGRES_PASSWORD and
-# ADMIN_BOOTSTRAP_PASSWORD arrive via separate `authExtras`/`centralExtras`/`edgeExtras`
-# sequences appended with `++`, so a reader of the literal alone under-reports every
-# service. Running the generator and reading what it wrote cannot drift from what it
-# does.
+# One extra rule: ANTIFRAUD_SUBJECT_SECRET must render with `optional: true` in auth's Deployment.
+# An upgrade whose Secret predates the key must not leave pods in CreateContainerConfigError (auth
+# falls back to SESSIONS_SECRET).
 #
-# Requires: helm, scala-cli (CI has both -- see ci-cd.yml's "Set up Scala CLI").
-#
-# Usage: .github/scripts/check-chart-secret-vars.sh
+# Needs: helm, scala-cli, git. No arguments.
 
 set -euo pipefail
 
-CHART="k8s/versola"
-SERVICES=(auth central edge)
-
 repo_root="$(git rev-parse --show-toplevel)"
-work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
-
-# `vps` is the only non-interactive target that placeholders secrets out and so
-# writes the *.generated-secrets.env files at all; `local` and `docker-local` do
-# not produce the artifact this compares against. ENV_NAME is set because vps
-# otherwise resolves `env` to "prod", and the values below are never connected
-# to -- the generator only writes them into a config file.
-#
-# Run from a scratch directory, not the repo: gen-env writes .local/env/<target>/
-# relative to the working directory, and .local is not gitignored.
-generate_secrets() {
-  (
-    cd "$work"
-    # --server=false: the bloop path asks repo.scala-lang.org first, and a hung host cost 25 min here.
-    ENV_NAME=ci-check \
-    AUTH_URL=https://ci.invalid \
-    POSTGRES_HOST=ci.invalid:5432 \
-      scala-cli run --server=false "$repo_root/scripts/gen-env.scala" <<< "vps" >/dev/null
-  )
-}
-
-# One service at a time: the rendered manifest holds three Deployments, and the
-# point is to check each service's own list, not their union.
-injected_vars() {
-  local svc="$1" enable_auth=false enable_central=false enable_edge=false
-  case "$svc" in
-    auth) enable_auth=true ;;
-    central) enable_central=true ;;
-    edge) enable_edge=true ;;
-  esac
-
-  helm template check "$repo_root/$CHART" \
-    --set secrets.existingSecret=ci-check \
-    --set console.enabled=false \
-    --set "services.auth.enabled=$enable_auth" \
-    --set "services.central.enabled=$enable_central" \
-    --set "services.edge.enabled=$enable_edge" \
-    --set "services.$svc.config.existingSecret=ci-check" \
-  | awk '
-      # `- name: FOO` remembers FOO; the secretKeyRef naming our test Secret
-      # three lines later is what confirms FOO came from secrets.existingSecret
-      # rather than being one of the chart’s plain env vars (PORT, DPORT, ...).
-      /^[[:space:]]*-[[:space:]]*name:[[:space:]]*[A-Z_]+[[:space:]]*$/ {
-        candidate = $NF; next
-      }
-      /^[[:space:]]*name:[[:space:]]*ci-check[[:space:]]*$/ {
-        if (candidate != "") { print candidate; candidate = "" }
-      }
-    ' \
-  | sort -u
-}
-
-# The same extraction over k8s/versola-edge, whose single workload is an edge and so must inject what
-# the generator writes for `edge`.
+CHART="k8s/versola"
 REMOTE_EDGE_CHART="k8s/versola-edge"
+SERVICES=(auth central edge)
+# Secret name given to every secretKeyRef in the renders below. It is what tells an injected secret
+# (`name: ci-check` under secretKeyRef) from a plain value such as PORT.
+SECRET_NAME="ci-check"
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+# The generator writes `.local/env/<target>/` relative to its working directory, and `.local` is not
+# gitignored in every checkout, so it runs from the scratch directory. `vps` is the one target that
+# is non-interactive and writes *.generated-secrets.env.
+# --server=false: the bloop path asks the Scala repository first, and a hung host once cost 25 minutes.
+(
+  cd "$scratch"
+  ENV_NAME=ci-check AUTH_URL=https://ci.invalid POSTGRES_HOST=ci.invalid:5432 \
+    scala-cli run --server=false "$repo_root/scripts/gen-env.scala" <<<"vps" >/dev/null
+)
+
+# Variable names of one service's generated secrets, sorted and unique.
+generated_vars() {
+  cut -d= -f1 "$scratch/.local/env/vps/$1.generated-secrets.env" | sort -u
+}
+
+# Reads a render on stdin and prints the names of the env entries whose secretKeyRef names
+# $SECRET_NAME: an UPPER_SNAKE `- name:` line followed, with nothing between but `valueFrom:` and
+# `secretKeyRef:`, by a `name: ci-check` line. Any other line forgets the candidate.
+secret_backed_vars() {
+  awk -v secret="$SECRET_NAME" '
+    /^[[:space:]]*-[[:space:]]*name:[[:space:]]*[A-Z0-9_]+[[:space:]]*$/ { candidate = $NF; next }
+    $0 ~ "^[[:space:]]*name:[[:space:]]*" secret "[[:space:]]*$" { if (candidate != "") print candidate }
+    /^[[:space:]]*(valueFrom|secretKeyRef):[[:space:]]*$/ { next }
+    { candidate = "" }
+  ' | sort -u
+}
+
+# Renders k8s/versola with only one service enabled: the point is each service's own list, not the
+# union of the three.
+chart_vars() {
+  local service="$1" other
+  local args=(--set "secrets.existingSecret=$SECRET_NAME" --set console.enabled=false
+              --set "services.${service}.config.existingSecret=$SECRET_NAME")
+  for other in "${SERVICES[@]}"; do
+    [ "$other" = "$service" ] || args+=(--set "services.${other}.enabled=false")
+  done
+  helm template check "$repo_root/$CHART" "${args[@]}" | secret_backed_vars
+}
+
+# The same extraction over the remote edge chart, whose single workload is an edge.
 remote_edge_vars() {
   helm template check "$repo_root/$REMOTE_EDGE_CHART" \
-    --set secrets.existingSecret=ci-check \
+    --set "secrets.existingSecret=$SECRET_NAME" \
     --set config.existingSecret=ci-config \
     --set central.mtlsUrl=https://central-mtls.ci.invalid \
     --set central.enrollment.url=https://central.ci.invalid \
     --set central.enrollment.token=ci-token \
     --set 'central.pins[0]=-----BEGIN CERTIFICATE-----' \
-  | awk '
-      /^[[:space:]]*-[[:space:]]*name:[[:space:]]*[A-Z_]+[[:space:]]*$/ { candidate = $NF; next }
-      /^[[:space:]]*name:[[:space:]]*ci-check[[:space:]]*$/ { if (candidate != "") { print candidate; candidate = "" } }
-    ' \
-  | sort -u
+    | secret_backed_vars
 }
-
-generated_vars() {
-  cut -d= -f1 "$work/.local/env/vps/$1.generated-secrets.env" | sort -u
-}
-
-echo "==> generating secrets with scripts/gen-env.scala (target vps)"
-generate_secrets
 
 failed=0
-for svc in "${SERVICES[@]}"; do
-  generated="$(generated_vars "$svc")"
-  injected="$(injected_vars "$svc")"
 
+# Compares the generated and injected sets for one subject and reports the difference.
+compare() {
+  local subject="$1" generated="$2" injected="$3" missing extra
   if [ -z "$injected" ]; then
-    echo "    ${svc}: chart injected no secret env vars -- check the chart or this script's parsing" >&2
+    echo "    ${subject}: injected no secret env vars -- check the chart or this script's parsing" >&2
     failed=1
-    continue
+    return
   fi
-
   missing="$(comm -23 <(echo "$generated") <(echo "$injected"))"
   extra="$(comm -13 <(echo "$generated") <(echo "$injected"))"
-
   if [ -z "$missing" ] && [ -z "$extra" ]; then
-    echo "    ok      ${svc} ($(echo "$generated" | wc -l | tr -d ' ') vars)"
-    continue
+    echo "    ok      ${subject} ($(echo "$generated" | wc -l | tr -d ' ') vars)"
+    return
   fi
-
   failed=1
-  [ -n "$missing" ] && echo "    ${svc}: generated but NOT injected by the chart: $(echo "$missing" | tr '\n' ' ')" >&2
-  [ -n "$extra" ] && echo "    ${svc}: injected by the chart but NOT generated: $(echo "$extra" | tr '\n' ' ')" >&2
+  [ -z "$missing" ] || echo "    ${subject}: generated but NOT injected by the chart: $(echo "$missing" | tr '\n' ' ')" >&2
+  [ -z "$extra" ] || echo "    ${subject}: injected by the chart but NOT generated: $(echo "$extra" | tr '\n' ' ')" >&2
+}
+
+echo "==> generator (vps) vs ${CHART}"
+for service in "${SERVICES[@]}"; do
+  compare "$service" "$(generated_vars "$service")" "$(chart_vars "$service")"
 done
 
-generated="$(generated_vars edge)"
-injected="$(remote_edge_vars)"
-missing="$(comm -23 <(echo "$generated") <(echo "$injected"))"
-extra="$(comm -13 <(echo "$generated") <(echo "$injected"))"
-if [ -z "$injected" ]; then
-  echo "    ${REMOTE_EDGE_CHART}: injected no secret env vars -- check the chart or this script's parsing" >&2
-  failed=1
-elif [ -z "$missing" ] && [ -z "$extra" ]; then
-  echo "    ok      ${REMOTE_EDGE_CHART} ($(echo "$generated" | wc -l | tr -d ' ') vars)"
-else
-  failed=1
-  [ -n "$missing" ] && echo "    ${REMOTE_EDGE_CHART}: generated but NOT injected by the chart: $(echo "$missing" | tr '\n' ' ')" >&2
-  [ -n "$extra" ] && echo "    ${REMOTE_EDGE_CHART}: injected by the chart but NOT generated: $(echo "$extra" | tr '\n' ' ')" >&2
-fi
+echo "==> generator (edge) vs ${REMOTE_EDGE_CHART}"
+compare "$REMOTE_EDGE_CHART" "$(generated_vars edge)" "$(remote_edge_vars)"
 
-# A key added after a release shipped must not stop that release's pods: its own Secret
-# (secrets.existingSecret) lacks the key, and a required secretKeyRef then fails the pod with
-# CreateContainerConfigError. ANTIFRAUD_SUBJECT_SECRET is optional (auth falls back on
-# SESSIONS_SECRET), so the chart has to render it that way.
-optional_rendered="$(helm template check "$repo_root/$CHART" \
-    --set secrets.existingSecret=ci-check --set console.enabled=false \
-    --set services.central.enabled=false --set services.edge.enabled=false \
-    --set services.auth.config.existingSecret=ci-check \
-  | grep -A5 'name: ANTIFRAUD_SUBJECT_SECRET' | grep -c 'optional: true' || true)"
-if [ "$optional_rendered" -ne 1 ]; then
-  echo "FAIL: ANTIFRAUD_SUBJECT_SECRET must be rendered with 'optional: true' (an upgrade with an older Secret would break)." >&2
+if [ "$failed" -ne 0 ]; then
+  cat >&2 <<'EOF'
+
+FAIL: k8s/versola, k8s/versola-edge and scripts/gen-env.scala disagree about a service's secrets.
+Update `versola.requiredSecretVars` in k8s/versola/templates/_helpers.tpl so it matches what the
+generator writes, and `versola-edge.secretVars` in the k8s/versola-edge chart's helpers, which must
+equal the `edge` list. Mind the key naming: `versola.secretKeyFor` prefixes a variable with its
+service unless the kebab-cased name already starts with it, and leaves CENTRAL_SECRET_KEY and
+CLIENT_SECRETS_SECRET bare, because auth and central must read the identical value.
+EOF
   exit 1
 fi
 
-echo
-if [ "$failed" -ne 0 ]; then
-  cat >&2 <<'MSG'
-FAIL: k8s/versola, k8s/versola-edge and scripts/gen-env.scala disagree about a service's secrets.
-
-Update `versola.requiredSecretVars` in k8s/versola/templates/_helpers.tpl to
-match what the generator writes (and `versola-edge.secretVars` in k8s/versola-edge/templates/_helpers.tpl,
-which must equal the `edge` list). Check the key naming too: versola.secretKeyFor
-prefixes a var with its service unless the kebab-cased name already starts with
-it, and leaves CENTRAL_SECRET_KEY / CLIENT_SECRETS_SECRET bare because auth and
-central must read the identical value.
-MSG
+# The optional-secret rule runs only on a consistent pair, so its own failure is not hidden by the
+# listing above.
+optional_rendered="$(helm template check "$repo_root/$CHART" \
+    --set "secrets.existingSecret=$SECRET_NAME" --set console.enabled=false \
+    --set services.central.enabled=false --set services.edge.enabled=false \
+    --set "services.auth.config.existingSecret=$SECRET_NAME" \
+  | grep -A5 'name: ANTIFRAUD_SUBJECT_SECRET' | grep -c 'optional: true' || true)"
+if [ "$optional_rendered" -ne 1 ]; then
+  echo "FAIL: ANTIFRAUD_SUBJECT_SECRET must be rendered with 'optional: true' (an upgrade with an older Secret would break)." >&2
   exit 1
 fi
 

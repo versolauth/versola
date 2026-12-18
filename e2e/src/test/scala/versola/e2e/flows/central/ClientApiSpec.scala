@@ -321,7 +321,6 @@ object ClientApiSpec extends CentralApiSpec:
         id <- CentralApi.id("e2e-client")
         // A freshly created tenant has no challenge settings naming a certificate header, so
         // auth would never look for this client's certificate (RFC 8705 §6.5).
-        // A new tenant is on FAPI 2.0, which this test's client_secret client is not about.
         _ <- central.post("/configuration/tenants", Fixtures.tenant(tenantId, securityProfile = Some("standard")))
         rejected <- central.post(
           path,
@@ -479,53 +478,50 @@ object ClientApiSpec extends CentralApiSpec:
       yield assertTrue(rejected.status == Status.BadRequest) &&
         assertTrue(rejected.body.contains("redirectUris"))
     },
-    test("a redirect URI with a private-use scheme is refused (FAPI 2.0 §5.3.2.2)") {
+    test("a private-use scheme redirect URI is refused in a FAPI 2.0 tenant") {
       for
         central <- api
         id <- CentralApi.id("e2e-client")
-        // The suite's own tenant is on `standard`, which admits the scheme: the refusal is
-        // FAPI 2.0's, so it is asked of a tenant on that profile.
+        // The suite's own tenant is on `standard`, which admits the scheme: the refusal is FAPI 2.0's (§5.3.2.2), so it is
+        // asked of a tenant on that profile.
         rejected <- SecurityProfiles.withFapi2Tenant(central): tenantId =>
-          central.post(
-            path,
-            Fixtures.client(id, tenantId = tenantId, redirectUris = Set("com.example.app://callback")),
-          )
-        _ <- central.delete(path, "clientId" -> id).ignore
-      yield assertTrue(rejected.status == Status.BadRequest) &&
-        assertTrue(rejected.body.contains("redirectUris"))
-          .label("any app can claim a custom scheme, so the code it carries has no authenticated destination")
+          central.post(path, Fixtures.client(id, tenantId = tenantId, redirectUris = Set("com.example.app://callback")))
+            .ensuring(central.delete(path, "clientId" -> id).ignore)
+      yield assertTrue(rejected.status == Status.BadRequest, rejected.body.contains("redirectUris"))
     },
-    test("a standard-profile tenant may register a reverse-domain private-use scheme") {
+    // RFC 8252 §7.1 and §7.3: a reverse-domain scheme is a private-use one; a loopback address is the other native form.
+    test("a standard tenant admits a reverse-domain private-use scheme and loopback redirects, and refuses plain http") {
+      def listedIn(central: CentralApi, tenantId: String, clientId: String): Task[Option[Json.Obj]] =
+        central.get(path, "tenantId" -> tenantId).flatMap(_.items("clients")).map(_.find(_.str("id").contains(clientId)))
       for
         central <- api
-        tenantId <- CentralApi.id("e2e-standard")
-        id <- CentralApi.id("e2e-client")
-        _ <- central.post("/configuration/tenants", Fixtures.tenant(tenantId, securityProfile = Some("standard")))
-        // Central's settings cache catches up asynchronously; a refused attempt stores nothing.
-        created <- eventually(
-          central.post(path, Fixtures.client(id, tenantId = tenantId, redirectUris = Set("com.example.app://callback"))),
-        )(_.status == Status.Created)
-        _ <- central.delete(path, "clientId" -> id).ignore
-        _ <- central.delete("/configuration/tenants", "tenantId" -> tenantId).ignore
-      yield assertTrue(created.status == Status.Created)
-        .label("RFC 8252 §7.1 allows it outside FAPI 2.0; the default fapi2 profile does not")
-    },
-    test("a plain HTTP redirect URI to a non-loopback host is refused") {
-      for
-        central <- api
-        id <- CentralApi.id("e2e-client")
-        rejected <- central.post(path, Fixtures.client(id, redirectUris = Set("http://app.test/callback")))
-        _ <- central.delete(path, "clientId" -> id).ignore
-      yield assertTrue(rejected.status == Status.BadRequest)
-    },
-    test("HTTPS and loopback HTTP redirect URIs are stored") {
-      val uris = Set("https://app.test/callback", "http://127.0.0.1:51004/callback", "http://[::1]:51004/callback")
-      for
-        central <- api
-        id <- CentralApi.id("e2e-client")
-        record <- withClient(central, Fixtures.client(id, redirectUris = uris))(_ => read(central, id))
-      yield assertTrue(record.map(_.strings("redirectUris")).contains(uris))
-        .label("RFC 8252 §7.3: a native app's loopback listener is the one place plain HTTP is allowed")
+        tenantId <- CentralApi.id("e2e-tenant")
+        schemeId <- CentralApi.id("e2e-client")
+        plainId <- CentralApi.id("e2e-client")
+        storedId <- CentralApi.id("e2e-client")
+        redirects = Set("https://app.test/callback", "http://127.0.0.1:51004/callback", "http://[::1]:51004/callback")
+        outcome <- (
+          for
+            _ <- central.post("/configuration/tenants", Fixtures.tenant(tenantId, securityProfile = Some("standard")))
+            // Central reads the tenant's profile from a cache a notification refreshes: until it has, the new tenant is judged as FAPI 2.0.
+            scheme <- eventually(
+              central.post(path, Fixtures.client(schemeId, tenantId = tenantId, redirectUris = Set("com.example.app://callback"))),
+            )(_.status == Status.Created)
+            plain <- central.post(path, Fixtures.client(plainId, tenantId = tenantId, redirectUris = Set("http://app.test/callback")))
+            stored <- central.post(path, Fixtures.client(storedId, tenantId = tenantId, redirectUris = redirects))
+            record <- eventually(listedIn(central, tenantId, storedId))(_.isDefined)
+          yield (scheme, plain, stored, record)
+        ).ensuring(
+          ZIO.foreachDiscard(List(schemeId, plainId, storedId))(id => central.delete(path, "clientId" -> id).ignore) *>
+            central.delete("/configuration/tenants", "tenantId" -> tenantId).ignore,
+        )
+        (scheme, plain, stored, record) = outcome
+      yield assertTrue(
+        scheme.status == Status.Created,
+        plain.status == Status.BadRequest,
+        stored.status == Status.Created,
+        record.map(_.strings("redirectUris")).contains(redirects),
+      )
     },
     test("a permission outside the documented alphabet is refused") {
       for
@@ -786,19 +782,17 @@ object ClientApiSpec extends CentralApiSpec:
         }
       yield assertTrue(rejected.status == Status.BadRequest)
     },
-    test("an update refuses to add a redirect URI with a private-use scheme") {
+    test("an update that adds a redirect URI the registration would refuse is refused, and the client is left as it was") {
       for
         central <- api
         id <- CentralApi.id("e2e-client")
         outcome <- withClient(central, Fixtures.client(id)) { clientId =>
-          central.put(
-            path,
-            Fixtures.clientUpdate(clientId, "redirectUris" -> Fixtures.patch(add = Set("versola://callback"))),
-          ).zip(read(central, id))
+          central.put(path, Fixtures.clientUpdate(clientId, "redirectUris" -> Fixtures.patch(add = Set("versola://callback"))))
+            .zip(read(central, clientId))
         }
         (rejected, record) = outcome
       yield assertTrue(rejected.status == Status.BadRequest) &&
-        assertTrue(record.exists(!_.strings("redirectUris").contains("versola://callback")))
+        assertTrue(!record.exists(_.strings("redirectUris").contains("versola://callback")))
           .label("validation that only runs on the create path is validation an update can bypass")
     },
     test("an update that states only empty patches changes nothing, and is accepted") {

@@ -277,9 +277,7 @@ object CampaignReport:
         case Some(foreign) =>
           Left(s"report for campaign '${foreign.campaign}' handed to the '$campaign' merge (driver ${foreign.driverId})")
         case None => Right(())
-      merged <- reports.foldLeft[Either[String, Map[MeasurementId, org.HdrHistogram.Histogram]]](Right(Map.empty)):
-        case (Left(error), _) => Left(error)
-        case (Right(accumulated), one) => HistogramWire.decodeReport(one).map(HistogramWire.merge(_, accumulated))
+      merged <- HistogramWire.mergeReports(reports)
     yield
       val (checks, notEvaluated) = evaluate(merged, taxonomy, health, run, thresholds)
       // The interval each driver actually wrote a snapshot in, not this coordinator's own

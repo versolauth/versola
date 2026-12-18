@@ -272,38 +272,24 @@ object OAuthClientsSyncClientSpec extends ZIOSpecDefault:
           case _ => false,
       )
     },
-    // #420: what decides whether the native endpoints serve a client, and where they may send it.
     test("carries a native client's application type and redirect URIs, and reads an application type of web as not native") {
       val certificateCiphertext = Base64.urlEncode(Array.fill(32)(54.toByte))
+      def record(id: String, applicationType: String, redirectUris: Set[String]) =
+        SyncClientRecordMirror(
+          id = ClientId(id),
+          secret = None,
+          accessTokenTtl = 15.minutes,
+          permissions = Set.empty,
+          requireSignedRequestObject = false,
+          requirePushedAuthorizationRequests = false,
+          edgeSigningKey = None,
+          edgeClientCertificate = Some(certificateCiphertext),
+          applicationType = applicationType,
+          redirectUris = redirectUris,
+          edgeCertificateSubject = None,
+        )
       val body = SyncResponseMirror(
-        Vector(
-          SyncClientRecordMirror(
-            ClientId("mobile"),
-            None,
-            15.minutes,
-            edgeClientCertificate = Some(certificateCiphertext),
-            applicationType = "native",
-            redirectUris = Set("https://app.example/cb"),
-            permissions = Set.empty,
-            requireSignedRequestObject = false,
-            requirePushedAuthorizationRequests = false,
-            edgeSigningKey = None,
-            edgeCertificateSubject = None,
-          ),
-          SyncClientRecordMirror(
-            ClientId("legacy"),
-            None,
-            15.minutes,
-            edgeClientCertificate = Some(certificateCiphertext),
-            permissions = Set.empty,
-            requireSignedRequestObject = false,
-            requirePushedAuthorizationRequests = false,
-            edgeSigningKey = None,
-            applicationType = "web",
-            redirectUris = Set.empty,
-            edgeCertificateSubject = None,
-          ),
-        ),
+        Vector(record("mobile", "native", Set("https://app.example/cb")), record("legacy", "web", Set.empty)),
       ).toJson
       for
         _ <- TestClient.addRoutes(Handler.succeed(Response.json(body)).toRoutes)
@@ -320,7 +306,40 @@ object OAuthClientsSyncClientSpec extends ZIOSpecDefault:
         clients(ClientId("mobile")).isEdgeFrontedNative,
         clients(ClientId("mobile")).redirectUris == Set("https://app.example/cb"),
         !clients(ClientId("legacy")).isEdgeFrontedNative,
+        clients(ClientId("legacy")).redirectUris.isEmpty,
       )
+    },
+    test("a native client that holds a secret instead of a certificate is not edge-fronted native") {
+      val secretCiphertext = Base64.urlEncode(Array.fill(32)(55.toByte))
+      val body = SyncResponseMirror(
+        Vector(
+          SyncClientRecordMirror(
+            id = ClientId("odd"),
+            secret = Some(secretCiphertext),
+            accessTokenTtl = 15.minutes,
+            permissions = Set.empty,
+            requireSignedRequestObject = false,
+            requirePushedAuthorizationRequests = false,
+            edgeSigningKey = None,
+            edgeClientCertificate = None,
+            applicationType = "native",
+            redirectUris = Set("https://app.example/cb"),
+            edgeCertificateSubject = None,
+          ),
+        ),
+      ).toJson
+      for
+        _ <- TestClient.addRoutes(Handler.succeed(Response.json(body)).toRoutes)
+        client <- ZIO.service[Client]
+        service = OAuthClientsSyncClient.Impl(
+          client,
+          config,
+          fakeSecurityService(Map(secretCiphertext -> decryptedSecretA)),
+          centralSyncTokenService,
+          noEnrollment,
+        )
+        clients <- service.getAll
+      yield assertTrue(!clients(ClientId("odd")).isEdgeFrontedNative)
     },
     test("fails the whole sync on an unusable certificate rather than dropping the client") {
       val certificateCiphertext = Base64.urlEncode(Array.fill(32)(53.toByte))

@@ -1,55 +1,60 @@
 package versola.e2e.flows.edge
 
-import versola.e2e.support.{*, given}
+import versola.e2e.support.*
 import zio.*
-import zio.http.{Client, Header, Status, URL}
+import zio.http.{Client, Header, Status}
+import zio.json.ast.Json
 import zio.test.*
 
-/** #353: the bootstrapped `central-admin` client is FAPI 2.0-conformant on the stack
-  * `gen-env.scala`'s `local` target writes -- RFC 8705 §2.1 `tls_client_auth`, with the
-  * certificate central hands the edge fronting it, behind PAR.
+/** The client bootstrap seeds for central's own admin console, as FAPI 2.0 (#353) requires it: `tls_client_auth`
+  * by the certificate edge presents, pushed authorization required, and no secret anywhere.
   *
-  * The `/login` case is what proves the wiring rather than the registration: a client that
-  * requires PAR is pushed to auth's `/par` by edge before the browser is redirected, and `/par`
-  * authenticates the client -- so a redirect carrying a `request_uri` means edge presented the
-  * certificate through the TLS terminator and auth recognised it by its subject.
+  * Bootstrap writes that client again on every start, and central lists clients from a cache, so the first test
+  * waits for the listing to show the method before it reads the rest. The second shows the registration works,
+  * not merely that it was stored: edge's login for the client pushes its request over a handshake whose certificate
+  * the terminator forwards, and auth accepts it only if the certificate's subject is the one registered.
   */
 object CentralAdminBootstrapSpec extends ZIOSpec[CentralApi & EdgeApi]:
+
+  private val AdminClientId = "central-admin"
+  private val ListingDeadline = 10.seconds
+  private val ListingPollInterval = 200.millis
+
   override val bootstrap: ZLayer[Any, Any, CentralApi & EdgeApi] =
     (E2EConfig.live ++ Client.default) >>> (CentralApi.live ++ EdgeApi.live)
 
-  private val presetId = "central-admin"
+  private def adminClient(central: CentralApi): Task[Option[Json.Obj]] =
+    central.get("/configuration/clients", "tenantId" -> Fixtures.defaultTenant)
+      .flatMap(_.items("clients"))
+      .map(_.find(_.str("id").contains(AdminClientId)))
 
   def spec = suite("central-admin bootstrap")(
-    test("central-admin is registered as tls_client_auth, behind PAR, holding no secret") {
+    test("registers central-admin with tls_client_auth by subject, pushed authorization required and no secret") {
       for
         central <- ZIO.service[CentralApi]
-        // Central lists from a cache a Postgres notification refreshes; bootstrap re-patches the
-        // client on every start, so give the listing time to settle.
-        read = central.get("/configuration/clients", "tenantId" -> Fixtures.defaultTenant).flatMap(_.items("clients"))
-          .map(_.find(_.str("id").contains("central-admin")))
-        admin <- read
-          .repeat(Schedule.spaced(
-            200.millis,
-          ) *> Schedule.recurUntil[Option[zio.json.ast.Json.Obj]](_.exists(_.str("authMethod").contains("tls_client_auth"))))
-          .timeout(10.seconds)
-          .someOrElseZIO(read)
+        listed <- adminClient(central)
+          .repeat(
+            Schedule.spaced(ListingPollInterval) *> Schedule.recurUntil[Option[Json.Obj]](_.exists(_.str("authMethod").contains("tls_client_auth"))),
+          )
+          .timeout(ListingDeadline)
+          .someOrFail(RuntimeException(s"The listing never showed '$AdminClientId' as tls_client_auth"))
       yield assertTrue(
-        admin.flatMap(_.str("authMethod")).contains("tls_client_auth"),
-        admin.flatMap(_.bool("requirePushedAuthorizationRequests")).contains(true),
-        admin.flatMap(_.bool("secretRotation")).contains(false),
-        admin.flatMap(_.obj("mtlsAuth")).flatMap(_.str("subjectType")).contains("subject_dn"),
+        listed.flatMap(_.str("authMethod")).contains("tls_client_auth"),
+        listed.flatMap(_.bool("requirePushedAuthorizationRequests")).contains(true),
+        listed.flatMap(_.bool("secretRotation")).contains(false),
+        listed.flatMap(_.obj("mtlsAuth")).flatMap(_.str("subjectType")).contains("subject_dn"),
       )
     },
-    test("/login/central-admin pushes the request to /par as that client and redirects with a request_uri") {
+    test("lets edge push central-admin's authorization request, authenticated by its certificate") {
       for
-        edgeApi <- ZIO.service[EdgeApi]
-        started <- edgeApi.login(presetId)
-        url <- ZIO.fromEither(URL.decode(started.header(Header.Location).map(_.url.encode).getOrElse("")))
+        edge <- ZIO.service[EdgeApi]
+        started <- edge.login(AdminClientId)
+        redirect = started.header(Header.Location).map(_.url)
+        queryOf = (name: String) => redirect.flatMap(_.queryParams.getAll(name).headOption)
       yield assertTrue(
         started.status == Status.SeeOther,
-        url.queryParams.getAll("request_uri").headOption.exists(_.startsWith("urn:")),
-        url.queryParams.getAll("client_id").contains("central-admin"),
+        queryOf("request_uri").exists(_.startsWith("urn:")),
+        queryOf("client_id").contains(AdminClientId),
       )
     },
   ) @@ TestAspect.withLiveClock

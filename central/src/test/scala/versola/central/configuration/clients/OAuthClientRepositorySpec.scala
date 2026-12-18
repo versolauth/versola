@@ -374,6 +374,79 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
           found.map(_.dpopMinRsaKeySize) === Some(None),
         )
       },
+      test("update client should set, replace and clear the edge client certificate and leave the signing key alone") {
+        val keyed = client.copy(edgeSigningKey = Some(secret1))
+        def patchCertificate(patch: Patch[Secret]) =
+          env.repository.updateClient(clientId, OAuthClientPatch.empty.copy(edgeClientCertificate = Some(patch)))
+        def stored = env.repository.find(clientId).map(_.flatMap(_.edgeClientCertificate))
+
+        for
+          _ <- env.repository.createClient(keyed)
+          _ <- patchCertificate(Patch.Modified(secret1))
+          set <- stored
+          _ <- patchCertificate(Patch.Modified(secret2))
+          replaced <- stored
+          _ <- env.repository.updateClient(clientId, OAuthClientPatch.empty.copy(accessTokenTtl = Some(10.minutes)))
+          untouched <- stored
+          _ <- patchCertificate(Patch.Deleted)
+          cleared <- stored
+          found <- env.repository.find(clientId)
+        yield assertTrue(
+          set === Some(secret1),
+          replaced === Some(secret2),
+          untouched === Some(secret2),
+          cleared === None,
+          found.map(_.edgeSigningKey) === Some(Some(secret1)),
+        )
+      },
+      test("update client should write every patchable field to its own column") {
+        val patched = OAuthClientPatch.empty.copy(
+          clientName = Some(Map("en" -> "Renamed")),
+          accessTokenTtl = Some(11.minutes),
+          refreshTokenTtl = Some(12.minutes),
+          authFlow = Some(Patch.Deleted),
+          frontChannelLogoutUri = Some(Patch.Modified(frontLogoutUri)),
+          frontChannelLogoutSessionRequired = Some(true),
+          backChannelLogoutUri = Some(Patch.Modified(backLogoutUri)),
+          logoUri = Some(Patch.Modified("https://example.com/logo.png")),
+          policyUri = Some(Patch.Modified("https://example.com/policy")),
+          tosUri = Some(Patch.Modified("https://example.com/tos")),
+          dpopBoundAccessTokens = Some(true),
+          dpopSigningAlgs = Some(Set(Dpop.Algorithm.ES256)),
+          certificateBoundAccessTokens = Some(true),
+          requireSignedRequestObject = Some(true),
+          requirePushedAuthorizationRequests = Some(true),
+          edgeSigningKey = Some(Patch.Modified(secret2)),
+          edgeClientCertificate = Some(Patch.Modified(secret2)),
+          applicationType = Some(ApplicationType.native),
+        )
+        val expected = client.copy(
+          clientName = Map("en" -> "Renamed"),
+          accessTokenTtl = 11.minutes,
+          refreshTokenTtl = 12.minutes,
+          authFlow = None,
+          frontChannelLogoutUri = Some(frontLogoutUri),
+          frontChannelLogoutSessionRequired = true,
+          backChannelLogoutUri = Some(backLogoutUri),
+          logoUri = Some("https://example.com/logo.png"),
+          policyUri = Some("https://example.com/policy"),
+          tosUri = Some("https://example.com/tos"),
+          dpopBoundAccessTokens = true,
+          dpopSigningAlgs = Set(Dpop.Algorithm.ES256),
+          certificateBoundAccessTokens = true,
+          requireSignedRequestObject = true,
+          requirePushedAuthorizationRequests = true,
+          edgeSigningKey = Some(secret2),
+          edgeClientCertificate = Some(secret2),
+          applicationType = ApplicationType.native,
+        )
+
+        for
+          _ <- env.repository.createClient(client)
+          _ <- env.repository.updateClient(clientId, patched)
+          found <- env.repository.find(clientId)
+        yield assertTrue(found === Some(expected))
+      },
       test("update client should leave the method and both secrets alone") {
         val rotated = client.copy(previousSecret = Some(secret2))
 

@@ -2,6 +2,7 @@ package versola.util
 
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.{Curve, ECKey, JWKSet, KeyUse, RSAKey}
+import com.nimbusds.jwt.SignedJWT
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
@@ -168,6 +169,40 @@ object PrivateJsonWebKeySpec extends ZIOSpecDefault:
     },
   )
 
+  private def verifiableKeys(published: JsonWebKeySet): Task[JWT.PublicKeys] =
+    ZIO.fromEither(published.publicKeys).mapError(error => IllegalStateException(error.toString))
+
+  /** Signs a request object with `key`, verifies it the way a fapi2 tenant would, and hands back
+    * both the token and the verified claims. */
+  private def signedAndVerified(
+      key: PrivateJsonWebKey,
+      published: JsonWebKeySet,
+      parameters: Map[String, Chunk[String]],
+  ): Task[(String, Json.Obj)] =
+    for
+      signing <- ZIO.fromEither(key.signing).mapError(error => IllegalStateException(error.toString))
+      token <- RequestObject.sign(
+        parameters = parameters,
+        clientId = ClientId,
+        audience = Issuer,
+        algorithm = signing.algorithm,
+        keyId = signing.keyId,
+        privateKey = signing.privateKey,
+      )
+      keys <- verifiableKeys(published)
+      now <- Clock.instant
+      claims <- RequestObject.verify(
+        token = token,
+        keys = keys,
+        allowedAlgorithms = ClientAssertion.Algorithm.Default,
+        clientId = ClientId,
+        audience = JwtAudience.IssuerOnly(Issuer),
+        now = now,
+        maxLifetime = 10.minutes,
+        requireNotBefore = true,
+      ).mapError(error => IllegalStateException(error.toString))
+    yield (token, claims)
+
   private val roundTripSuite = suite("round trips")(
     test("an assertion issued with the key verifies against the published public half") {
       for
@@ -179,10 +214,11 @@ object PrivateJsonWebKeySpec extends ZIOSpecDefault:
           keyId = signing.keyId,
           privateKey = signing.privateKey,
         )
+        keys <- verifiableKeys(keySet(rsaJwk()))
         now <- Clock.instant
         verified <- ClientAssertion.verify(
           token = token,
-          keys = keySet(rsaJwk()).publicKeys.toOption.get,
+          keys = keys,
           allowedAlgorithms = ClientAssertion.Algorithm.Default,
           clientId = ClientId,
           audience = JwtAudience.IssuerOnly(Issuer),
@@ -194,47 +230,39 @@ object PrivateJsonWebKeySpec extends ZIOSpecDefault:
     test("an EC key round trips the same way, so the enum is not RSA-only in practice") {
       for
         signing <- ZIO.fromEither(PrivateJsonWebKey(ecJwk).signing)
-        token <- ClientAssertion.issue(ClientId, Issuer, signing.algorithm, signing.keyId, signing.privateKey)
-        now <- Clock.instant
-        verified <- ClientAssertion.verify(
-          token,
-          keySet(ecJwk).publicKeys.toOption.get,
-          ClientAssertion.Algorithm.Default,
-          ClientId,
-          JwtAudience.IssuerOnly(Issuer),
-          now,
-          5.minutes,
-        ).either
-      yield assertTrue(verified.isRight)
-    },
-    test("a signed request object verifies and yields back the parameters it was given") {
-      for
-        signing <- ZIO.fromEither(PrivateJsonWebKey(rsaJwk()).signing)
-        token <- RequestObject.sign(
-          parameters = Map(
-            "client_id" -> Chunk(ClientId),
-            "response_type" -> Chunk("code"),
-            "scope" -> Chunk("openid email"),
-            "resource" -> Chunk("https://a.example", "https://b.example"),
-          ),
+        token <- ClientAssertion.issue(
           clientId = ClientId,
           audience = Issuer,
           algorithm = signing.algorithm,
           keyId = signing.keyId,
           privateKey = signing.privateKey,
         )
+        keys <- verifiableKeys(keySet(ecJwk))
         now <- Clock.instant
-        claims <- RequestObject.verify(
+        verified <- ClientAssertion.verify(
           token = token,
-          keys = keySet(rsaJwk()).publicKeys.toOption.get,
+          keys = keys,
           allowedAlgorithms = ClientAssertion.Algorithm.Default,
           clientId = ClientId,
           audience = JwtAudience.IssuerOnly(Issuer),
           now = now,
-          maxLifetime = 10.minutes,
-          requireNotBefore = true,
+          maxLifetime = 5.minutes,
+        ).either
+      yield assertTrue(verified.isRight)
+    },
+    test("a signed request object verifies and yields back the parameters it was given") {
+      for
+        result <- signedAndVerified(
+          PrivateJsonWebKey(rsaJwk()),
+          keySet(rsaJwk()),
+          Map(
+            "client_id" -> Chunk(ClientId),
+            "response_type" -> Chunk("code"),
+            "scope" -> Chunk("openid email"),
+            "resource" -> Chunk("https://a.example", "https://b.example"),
+          ),
         )
-        parameters = RequestObject.parameters(claims)
+        parameters = RequestObject.parameters(result._2)
       yield assertTrue(
         parameters("response_type") == Chunk("code"),
         parameters("scope") == Chunk("openid email"),
@@ -244,52 +272,31 @@ object PrivateJsonWebKeySpec extends ZIOSpecDefault:
     },
     test("a signed object carries no `sub`, which verification refuses as an assertion") {
       // RFC 9101 §10.8: an object carrying `sub` = the client is indistinguishable from a
-      // client assertion over the same key set, so `sign` must never produce one.
+      // client assertion over the same key set, so `sign` must never produce one. Verification
+      // would fail with ImpersonatesClientAssertion, so the payload is read as well.
       for
-        signing <- ZIO.fromEither(PrivateJsonWebKey(rsaJwk()).signing)
-        token <- RequestObject.sign(
-          Map("client_id" -> Chunk(ClientId)),
-          ClientId,
-          Issuer,
-          signing.algorithm,
-          signing.keyId,
-          signing.privateKey,
-        )
+        result <- signedAndVerified(PrivateJsonWebKey(rsaJwk()), keySet(rsaJwk()), Map("client_id" -> Chunk(ClientId)))
+        payload = SignedJWT.parse(result._1).getPayload.toString
+      yield assertTrue(result._2.get("sub").isEmpty, !payload.contains("\"sub\""))
+    },
+    test("a signed object is stamped with the request-object type and verifies under fapi2 settings") {
+      for
+        result <- signedAndVerified(PrivateJsonWebKey(ecJwk), keySet(ecJwk), Map("client_id" -> Chunk(ClientId)))
+        header = SignedJWT.parse(result._1).getHeader
         now <- Clock.instant
-        claims <- RequestObject.verify(
-          token,
-          keySet(rsaJwk()).publicKeys.toOption.get,
-          ClientAssertion.Algorithm.Default,
-          ClientId,
-          JwtAudience.IssuerOnly(Issuer),
-          now,
-          10.minutes,
-          requireNotBefore = true,
-        )
-      yield assertTrue(claims.get("sub").isEmpty)
+      yield assertTrue(
+        header.getType.getType == RequestObject.Type,
+        result._2.get("nbf") == Some(Json.Num(now.getEpochSecond)),
+        result._2.get("nbf") == result._2.get("iat"),
+      )
     },
     test("a caller cannot smuggle its own `iss` in as a request parameter") {
       for
-        signing <- ZIO.fromEither(PrivateJsonWebKey(rsaJwk()).signing)
-        token <- RequestObject.sign(
+        result <- signedAndVerified(
+          PrivateJsonWebKey(rsaJwk()),
+          keySet(rsaJwk()),
           Map("client_id" -> Chunk(ClientId), "iss" -> Chunk("https://attacker.example")),
-          ClientId,
-          Issuer,
-          signing.algorithm,
-          signing.keyId,
-          signing.privateKey,
         )
-        now <- Clock.instant
-        claims <- RequestObject.verify(
-          token,
-          keySet(rsaJwk()).publicKeys.toOption.get,
-          ClientAssertion.Algorithm.Default,
-          ClientId,
-          JwtAudience.IssuerOnly(Issuer),
-          now,
-          10.minutes,
-          requireNotBefore = true,
-        )
-      yield assertTrue(claims.get("iss") == Some(Json.Str(ClientId)))
+      yield assertTrue(result._2.get("iss") == Some(Json.Str(ClientId)))
     },
   )

@@ -51,10 +51,11 @@ case class EdgeConfig(
     // default available is not a stricter one -- zio-http's ClientSSLConfig.Default is
     // Netty's InsecureTrustManagerFactory, which authenticates no server at
     // all. An internal endpoint rarely carries a publicly-trusted certificate,
-    // so this names the one it presents -- a pin, not a CA: zio-http's client
-    // performs no hostname verification (see SSOClient's own comment on
-    // `internalTrust`), so a CA anchor would trust any certificate it has ever
-    // issued, for any host, to stand in for this one. `EdgeConfig.validated`
+    // so this names the one it presents -- a pin, not a CA. The connection is
+    // authenticated by the pin and, on top of it, by the host name of the URL dialled, which
+    // Netty's client checks against the names in the certificate (it does so by default from
+    // Netty 4.2): the pinned leaf must name that host. A CA anchor would instead trust any
+    // certificate it has ever issued to stand in for this one. `EdgeConfig.validated`
     // refuses to start with anything this file's `BasicConstraints` mark as a
     // CA, so the file is a leaf certificate or nothing runs.
     //
@@ -76,8 +77,8 @@ case class EdgeConfig(
     // EdgeService.extractAccessToken), so the downgrade this exists to close
     // cannot reopen just because the block is missing.
     dpop: Option[EdgeConfig.Dpop] = None,
-    // The `/native/*` back channel for mobile apps under FAPI 2.0 (#420). Absent leaves those
-    // endpoints answering 404 for every client -- nothing else about this edge changes.
+    // The native endpoints for mobile apps (FAPI 2.0, #420). Absent: every one of them
+    // answers 404, for every client, and nothing else about this edge changes. Needs `dpop`.
     native: Option[EdgeConfig.Native] = None,
     // What this edge is to the operator's installation (#555): see [[EdgeMode]]. Defaults to
     // the only mode that existed before the key did, so every configuration written without
@@ -338,9 +339,9 @@ object EdgeConfig:
         if certificate.asInstanceOf[X509Certificate].getBasicConstraints != -1 then
           throw IllegalArgumentException(
             s"$name ($path) is a certificate authority, not a leaf. " +
-              "zio-http's client performs no hostname verification on this connection, so trusting a " +
-              "CA would accept any certificate it has issued -- for any host -- as this internal " +
-              "endpoint. Point this at the specific certificate the endpoint presents instead.",
+              "trusting a CA would accept any certificate it has issued as this internal " +
+              "endpoint, wherever the pin is used. Point this at the specific certificate the " +
+              "endpoint presents instead, a leaf that names the host edge dials.",
           )
     }
 
@@ -488,23 +489,24 @@ object EdgeConfig:
       nonceTtl: Duration,
   )
 
-  /** The native-app back channel (#420): edge authenticates to auth as a native client with
-    * the `tls_client_auth` certificate central synced, straight on auth's own mutual-TLS
-    * listener (`MPORT`, #417) -- no TLS terminator in between -- while the device's DPoP key
-    * is the only sender constraint on the tokens.
+  /** What the native endpoints need to act as the OAuth client of a mobile app (#420).
     *
-    * @param authMutualTlsUrl how this edge reaches auth's mutual-TLS listener.
-    * @param authMutualTlsExternalUrl what auth calls that listener (its `mutual-tls.external-url`,
-    *   the `mtls_endpoint_aliases` origin). It is the origin of the `htu` a device proof for
-    *   `/token` must carry, since edge forwards the proof unchanged to that listener. Defaults
-    *   to [[authMutualTlsUrl]], which is right wherever edge and the listener share a network.
-    * @param trustedCertificates PEM paths of the certificates the listener may present -- pins, not
-    *   CAs (several only to overlap a rotation, see `versolaInternalTrustedCertificates`), for the same reason as `versolaInternalTrustedCertificates`: zio-http's client does
-    *   no hostname verification. `EdgeConfig.validated` refuses a CA here.
-    * @param blobKey the AES-256-GCM key sealing the stateless blob `/native/start` hands the app
-    *   in place of a stored login record. Its own key, not `tokenEncryption`'s.
-    * @param blobTtl how long a blob can be redeemed after `/native/start`. Bounded above by the
-    *   single-use `request_uri` and code in any case.
+    * Edge reaches auth over auth's own mutual-TLS listener, presenting the certificate central
+    * synced for the client (RFC 8705 §2.1); the device's DPoP key never leaves the device.
+    *
+    * @param authMutualTlsUrl where this edge reaches that listener. `/par`, `/token` and `/revoke`
+    *   are called relative to it.
+    * @param authMutualTlsExternalUrl what auth itself calls the listener (its `mutual-tls.external-url`,
+    *   the origin of `mtls_endpoint_aliases`). It is the origin of the `htu` the device signs
+    *   its token and revocation proofs for, so it may differ from the address edge connects to.
+    *   Absent: the same as [[authMutualTlsUrl]].
+    * @param trustedCertificates PEM paths of the leaf certificate(s) the listener may present: pins, not
+    *   CAs, for the reasons given on `versolaInternalTrustedCertificates`. The leaf must also name
+    *   the host of [[authMutualTlsUrl]] (a DNS name or IP in its subject alternative names): the
+    *   client verifies the host it dials as well as the pin. Several only to overlap a rotation.
+    * @param blobKey AES-256-GCM key that seals the blob carried from `/native/start` to
+    *   `/native/complete`. A key of its own, never shared with token encryption.
+    * @param blobTtl the longest a blob can be redeemed after the start that sealed it.
     * @param authIssuer the `iss` auth's authorization responses carry -- its `jwt.issuer`
     *   (`CoreConfig.JwtConfig.issuer`), a setting of auth's own and not derived from
     *   [[versolaUrl]]. Absent defaults to `versolaUrl` via [[issuer]] below, which is right
@@ -520,6 +522,7 @@ object EdgeConfig:
       blobTtl: Duration = Duration.fromSeconds(600),
       authIssuer: Option[URL] = None,
   ):
+    /** The address proofs for the token and revocation endpoints are signed for. */
     def externalUrl: URL = authMutualTlsExternalUrl.getOrElse(authMutualTlsUrl)
 
     /** RFC 9207 `iss` comparison target: [[authIssuer]] if this deployment names one, else
