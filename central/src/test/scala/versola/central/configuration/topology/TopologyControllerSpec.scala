@@ -6,7 +6,7 @@ import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.audit.AuditHook
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupKind, EdgeId, EdgeRecord, EdgeService}
 import versola.central.configuration.resources.ResourceService
-import versola.central.users.{AuthClient, CellRetirement, RetiredCell, RetirementState}
+import versola.central.users.{AuthClient, CellRetirement, HeldUsers, RetiredCell, RetirementState}
 import versola.central.{TestAdminAuth, TestCentralConfig}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome, AuditTenants, AuditUnavailable}
 import versola.util.http.Observability
@@ -162,6 +162,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         )
         _ <- stubs.resources.verifySecret.succeedsWith(true)
         _ <- stubs.edges.find.succeedsWith(Some(edgeRecord))
+        _ <- stubs.topology.retiredHeld.succeedsWith(Map.empty)
         _ <- setup(stubs)
         authed = if authorized then request.addHeader(TestAdminAuth.basicAuthHeader) else request
         response <- client.batched(authed)
@@ -184,6 +185,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val cells = URL.root / "configuration" / "cells"
   private val syncUrl = cells / "sync"
   private val rotateUrl = cells / "handoff-key" / "rotate"
+  private val releaseUrl = cells / "retired" / "release"
 
   def spec = suite("topology endpoints")(
     testCase(
@@ -608,7 +610,12 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             Vector(almaty),
             Vector(cell),
             Map.empty,
-            Vector(RetiredCell(CellId("kz-0"), Some(CellId("kz-1")), Instant.parse("2026-11-29T10:00:00Z"))),
+            Vector(RetiredCell(
+              cellId = CellId("kz-0"),
+              heir = Some(CellId("kz-1")),
+              retiredAt = Instant.parse("2026-11-29T10:00:00Z"),
+              releaseOrderedAt = None,
+            )),
           ),
         ) *>
           stubs.topology.cellStatuses.succeedsWith(
@@ -657,6 +664,92 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
             !retirement.contains("cursor"),
             body.fields.collectFirst { case ("retiredCells", Json.Arr(rows)) => rows.size }.contains(1),
           ),
+    ),
+    testCase(
+      description =
+        "a deleted cell says how many users the directory still places in it and when their release was ordered; one that holds none says 0",
+      request = Request.get(URL.root / "configuration" / "topology"),
+      expectedStatus = Status.Ok,
+      setup = stubs =>
+        stubs.topology.get.succeedsWith(
+          Topology(
+            partitions = Vector(kz),
+            regions = Vector(almaty),
+            cells = Vector(cell),
+            edgeRegions = Map.empty,
+            retired = Vector(
+              RetiredCell(cellId = CellId("kz-0"), heir = None, retiredAt = Instant.parse("2026-11-29T10:00:00Z"), releaseOrderedAt = None),
+              RetiredCell(
+                cellId = CellId("kz-8"),
+                heir = None,
+                retiredAt = Instant.parse("2026-11-29T10:00:00Z"),
+                releaseOrderedAt = Some(Instant.parse("2026-11-30T10:00:00Z")),
+              ),
+            ),
+          ),
+        ) *> stubs.topology.cellStatuses.succeedsWith(Map.empty) *>
+          stubs.topology.retiredHeld.succeedsWith(Map(CellId("kz-8") -> HeldUsers(users = 10000L, more = true))),
+      verify = (response, _) =>
+        for body <- response.body.asString.map(_.fromJson[Json.Obj].toOption.get)
+        yield assertTrue(
+          body.fields.collectFirst { case ("retiredCells", rows) => rows }.contains(
+            Json.Arr(
+              Json.Obj(
+                "cellId" -> Json.Str("kz-0"),
+                "retiredAt" -> Json.Str("2026-11-29T10:00:00Z"),
+                "users" -> Json.Num(0),
+                "usersMore" -> Json.Bool(false),
+              ),
+              Json.Obj(
+                "cellId" -> Json.Str("kz-8"),
+                "retiredAt" -> Json.Str("2026-11-29T10:00:00Z"),
+                "users" -> Json.Num(10000),
+                "usersMore" -> Json.Bool(true),
+                "releaseOrderedAt" -> Json.Str("2026-11-30T10:00:00Z"),
+              ),
+            ),
+          ),
+        ),
+    ),
+    // `POST /configuration/cells/retired/release`: the users of a cell deleted as lost
+    testCase(
+      description = "ordering the release of a deleted cell's users answers 202 with how many are to be released",
+      request = json(Method.POST, releaseUrl, """{"cellId":"kz-0"}"""),
+      expectedStatus = Status.Accepted,
+      setup = _.topology.releaseUsers.succeedsWith(HeldUsers(users = 3L, more = false)),
+      verify = (response, stubs) =>
+        for body <- response.body.asString
+        yield assertTrue(
+          body.fromJson[Json] == Right(Json.Obj("users" -> Json.Num(3), "more" -> Json.Bool(false))),
+          stubs.topology.releaseUsers.calls == List(CellId("kz-0")),
+        ),
+    ),
+    testCase(
+      description = "ordering the release for an id that is not a deleted cell is a 404",
+      request = json(Method.POST, releaseUrl, """{"cellId":"kz-1"}"""),
+      expectedStatus = Status.NotFound,
+      setup = _.topology.releaseUsers.failsWith(TopologyError.Missing("'kz-1' is not a cell that was deleted")),
+    ),
+    testCase(
+      description = "the release is ordered by an administrator only: the call of a cell's auth changes nothing",
+      request = json(Method.POST, releaseUrl, """{"cellId":"kz-0"}""").addHeader(Header.Authorization.Bearer(cellToken)),
+      authorized = false,
+      registry = TestCentralConfig.registryOf(cell),
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.releaseUsers.calls.isEmpty)),
+    ),
+    testCase(
+      description = "ordering the release with no credential at all changes nothing",
+      request = json(Method.POST, releaseUrl, """{"cellId":"kz-0"}"""),
+      authorized = false,
+      expectedStatus = Status.Unauthorized,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.releaseUsers.calls.isEmpty)),
+    ),
+    testCase(
+      description = "a release with no cell id is a bad request and changes nothing",
+      request = json(Method.POST, releaseUrl, """{}"""),
+      expectedStatus = Status.BadRequest,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.topology.releaseUsers.calls.isEmpty)),
     ),
     testCase(
       description = "an edge is put in a region, and a body that names none takes it out",

@@ -23,6 +23,10 @@ trait UserRepository:
     * (the cell is the one the configured `auth` is, see [[UserPlacement]]), and are not otherwise. */
   def countInCell(cell: CellId, withUnplaced: Boolean): Task[Long]
 
+  /** How many users the directory places in each cell that was deleted (`retired_cells`), counted up to `cap` each; a deleted cell that holds none is
+    * not in the answer. Those are the users of cells deleted as lost. */
+  def countInRetiredCells(cap: Int): Task[Map[CellId, Long]]
+
   /** Gives `cell` to at most `limit` users that have none ([[UserPlacement]]); rows another transaction holds are left for the next call.
     * @return how many were given the cell */
   def placeUnplaced(cell: CellId, limit: Int): Task[Int]

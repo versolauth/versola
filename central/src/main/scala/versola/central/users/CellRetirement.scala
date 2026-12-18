@@ -65,8 +65,39 @@ case class CellRetirement(
 )
 
 /** A cell that was deleted, and the cell that answers for it now; none when it was deleted with no heir (the last of its partition, or lost): nothing
-  * answers for it, and the row is only the record that its id is taken for good. */
-case class RetiredCell(cellId: CellId, heir: Option[CellId], retiredAt: Instant) derives JsonCodec, Schema
+  * answers for it, and the row is only the record that its id is taken for good.
+  *
+  * @param releaseOrderedAt when an operator ordered the users the directory still places in the cell to be released
+  *   ([[versola.central.configuration.topology.TopologyService.releaseUsers]]); none until then */
+case class RetiredCell(cellId: CellId, heir: Option[CellId], retiredAt: Instant, releaseOrderedAt: Option[Instant])
+
+/** A deleted cell as the console reads it.
+  *
+  * @param users how many users the directory still places in it, counted up to [[RetiredCell.HeldCap]]: the users of a cell deleted as lost, whose
+  *   identifiers stay taken until they are released
+  * @param usersMore there are more than `users` */
+case class RetiredCellResponse(
+    cellId: CellId,
+    heir: Option[CellId],
+    retiredAt: Instant,
+    users: Long,
+    usersMore: Boolean,
+    releaseOrderedAt: Option[Instant],
+) derives JsonCodec, Schema
+
+/** How many users a deleted cell still holds in the directory, counted up to [[RetiredCell.HeldCap]]; `more` when there are more. */
+case class HeldUsers(users: Long, more: Boolean) derives JsonCodec, Schema
+
+object HeldUsers:
+  val none: HeldUsers = HeldUsers(users = 0L, more = false)
+
+  /** @param counted the count as it was read with a limit of `HeldCap + 1` */
+  def of(counted: Long): HeldUsers = HeldUsers(users = counted.min(RetiredCell.HeldCap.toLong), more = counted > RetiredCell.HeldCap)
+
+object RetiredCell:
+  /** The users of a deleted cell are counted up to this many: the number is for an operator to read, and a count of every row of a cell of millions
+    * is not worth a poll of the console. */
+  val HeldCap: Int = 10000
 
 /** A retirement as the console reads it. */
 case class CellRetirementResponse(

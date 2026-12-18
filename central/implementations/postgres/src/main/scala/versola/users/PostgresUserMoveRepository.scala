@@ -212,7 +212,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       // one statement, so that the rows that name the users go together with the directory row; the data-modifying parts run whether or not they are read
       sql"""WITH doomed AS (
               SELECT user_id FROM user_directory
-              WHERE cell_id IN (SELECT cell_id FROM retired_cells)
+              WHERE cell_id IN (SELECT cell_id FROM retired_cells WHERE release_ordered_at IS NOT NULL)
               LIMIT $limit FOR UPDATE SKIP LOCKED
             ),
             gone_identifiers AS (DELETE FROM identifier_directory WHERE user_id IN (SELECT user_id FROM doomed)),

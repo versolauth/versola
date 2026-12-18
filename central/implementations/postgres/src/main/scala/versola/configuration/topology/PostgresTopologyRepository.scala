@@ -178,7 +178,11 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
 
   override def getRetiredCells: Task[Vector[RetiredCell]] =
     xa.connectMeasured("get-retired-cells"):
-      sql"SELECT cell_id, heir, retired_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run()
+      sql"SELECT cell_id, heir, retired_at, release_ordered_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run()
+
+  override def orderRelease(id: CellId, now: Instant): Task[Boolean] =
+    xa.connectMeasured("order-retired-cell-release"):
+      sql"UPDATE retired_cells SET release_ordered_at = COALESCE(release_ordered_at, $now) WHERE cell_id = $id".update.run() > 0
 
   override def retireCell(
       id: CellId,
@@ -241,7 +245,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
           FROM cells ORDER BY id
         """.query[CellRecord].run(),
         edgeRegions = sql"SELECT id, region_id FROM edges WHERE region_id IS NOT NULL".query[(EdgeId, RegionId)].run().toMap,
-        retired = sql"SELECT cell_id, heir, retired_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run(),
+        retired = sql"SELECT cell_id, heir, retired_at, release_ordered_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run(),
       )
 
   override def getEdgeRegions: Task[Map[EdgeId, RegionId]] =

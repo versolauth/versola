@@ -482,8 +482,10 @@ export type MockConfigState = {
   partitions: Array<{ id: string }>;
   regions: Array<{ id: string; partitionId: string }>;
   cells: CellDto[];
-  /** The deleted cells and the heirs that answer for them. */
-  retiredCells: Array<{ cellId: string; heir?: string; retiredAt: string }>;
+  /** The deleted cells and the heirs that answer for them, with the users the directory still places in them (a cell deleted as lost keeps its users). */
+  retiredCells: Array<{ cellId: string; heir?: string; retiredAt: string; users?: number; usersMore?: boolean; releaseOrderedAt?: string; releaseReads?: number }>;
+  /** With true an ordered release does not progress: `users` stay, so a test can look at the Releasing state. */
+  releaseHolds?: boolean;
   /** The latest move of each user (`GET /users/moves`), and which cell the directory places each user in (what `POST /users/move` checks the target against). */
   moves: UserMoveDto[];
   /** With a code, `POST /users/moves/resolve` with `redeliver` answers `502 redelivery_failed` with it as the reason. */
@@ -1654,7 +1656,20 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         drainBlockedSettings: cell.drainBlockedSettings ?? [],
         moveBlockers: cell.moveBlockers ?? { users: 0, first: [] },
       }));
-      await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells: state.retiredCells }));
+      // An ordered release runs in the background in central: the first read after the order still counts the users, the next finds none.
+      const retiredCells = state.retiredCells.map(({ releaseReads, ...retired }) => {
+        if (retired.releaseOrderedAt && !state.releaseHolds) {
+          const reads = releaseReads ?? 0;
+          const item = state.retiredCells.find(candidate => candidate.cellId === retired.cellId);
+          if (item) item.releaseReads = reads + 1;
+          if (reads >= 1) {
+            if (item) { item.users = 0; item.usersMore = false; }
+            return { ...retired, users: 0, usersMore: false };
+          }
+        }
+        return { ...retired, users: retired.users ?? 0, usersMore: retired.usersMore ?? false };
+      });
+      await route.fulfill(json({ partitions: state.partitions, regions: state.regions, cells, retiredCells }));
       return;
     }
 
@@ -1805,9 +1820,23 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
           return;
         }
         state.cells = state.cells.filter(candidate => candidate.id !== cellId);
+        // A cell deleted as lost leaves its users in the directory: it is listed as deleted with them until their addresses are released.
+        if (cell && lost) state.retiredCells = [...state.retiredCells, { cellId: cell.id, retiredAt: new Date().toISOString(), users: cell.users ?? 0, usersMore: false }];
         await route.fulfill({ status: 204, body: '' });
         return;
       }
+    }
+
+    // The release of the addresses of a deleted cell's users: ordered, it runs in the background; ordering again answers the same.
+    if (pathname === '/configuration/cells/retired/release' && method === 'POST') {
+      const retired = state.retiredCells.find(candidate => candidate.cellId === (body as { cellId?: string }).cellId);
+      if (!retired) {
+        await route.fulfill({ status: 404, contentType: 'text/plain', body: 'topology_missing' });
+        return;
+      }
+      retired.releaseOrderedAt ??= new Date().toISOString();
+      await route.fulfill({ status: 202, contentType: 'application/json', body: JSON.stringify({ users: retired.users ?? 0, more: retired.usersMore ?? false }) });
+      return;
     }
 
     // The key of a cell replaced on request: the new one signs from now, every earlier one (a waiting replacement too) is deleted.

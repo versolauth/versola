@@ -586,6 +586,17 @@ export interface RetiredCell {
   cellId: string;
   heir?: string;
   retiredAt: string;
+  /** How many users the directory still places in the deleted cell, counted up to a cap (10,000); `usersMore` says there are more. */
+  users: number;
+  usersMore: boolean;
+  /** When an operator ordered the addresses of those users released; absent when not ordered. */
+  releaseOrderedAt?: string;
+}
+
+/** What `POST /configuration/cells/retired/release` answers: how many users are to be released. */
+export interface RetiredCellRelease {
+  users: number;
+  more: boolean;
 }
 
 export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'kept' | 'abandoning' | 'done' | 'failed';

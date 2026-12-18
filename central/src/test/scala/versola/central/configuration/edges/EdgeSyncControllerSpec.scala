@@ -869,7 +869,12 @@ object EdgeSyncControllerSpec extends ZIOSpecDefault, ZIOStubs:
         setup = _.topology.snapshot.succeedsWith(
           topology(
             edgeRegions = Map.empty,
-            retired = Vector(RetiredCell(CellId("kz-0"), Some(CellId("kz-1")), Instant.parse("2026-11-29T10:00:00Z"))),
+            retired = Vector(RetiredCell(
+              cellId = CellId("kz-0"),
+              heir = Some(CellId("kz-1")),
+              retiredAt = Instant.parse("2026-11-29T10:00:00Z"),
+              releaseOrderedAt = None,
+            )),
           ),
         ),
         verify = (response, _) =>

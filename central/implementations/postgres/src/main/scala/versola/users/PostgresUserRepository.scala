@@ -52,6 +52,14 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
             WHERE i.kind = ${identifier.kind.code} AND i.mac = ${identifier.mac}"""
         .query[UserDirectoryRecord].run().headOption
 
+  override def countInRetiredCells(cap: Int): Task[Map[CellId, Long]] =
+    xa.connectMeasured("count-users-in-retired-cells"):
+      // a bounded range of `user_directory_cell_idx` per deleted cell, and there are few of those
+      sql"""SELECT counted.cell_id, counted.held FROM (
+              SELECT r.cell_id, (SELECT COUNT(*) FROM (SELECT 1 FROM user_directory d WHERE d.cell_id = r.cell_id LIMIT $cap) held) AS held
+              FROM retired_cells r
+            ) counted WHERE counted.held > 0""".query[(CellId, Long)].run().toMap
+
   override def countInCell(cell: CellId, withUnplaced: Boolean): Task[Long] =
     xa.connectMeasured("count-users-in-cell"):
       // one statement, so that a user placed meanwhile is counted once and not in neither or both of two snapshots; each branch is an index

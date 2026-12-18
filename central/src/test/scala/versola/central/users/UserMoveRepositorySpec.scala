@@ -156,6 +156,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- ZIO.foreachDiscard(orphans)(placed(env, _, lost))
           _ <- placed(env, u4, kz1)
           _ <- env.fixtures.deleted(lost)
+          held <- env.users.countInRetiredCells(2)
+          _ <- env.fixtures.releaseOrdered(lost)
           first <- env.moves.releaseOrphans(2)
           second <- env.moves.releaseOrphans(2)
           third <- env.moves.releaseOrphans(2)
@@ -170,6 +172,33 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           events.map(_.isEmpty) == List(true, true, true, false),
           // the address of a released user is free again
           claimedAgain.id == u5,
+          // counted up to the cap, before any was released
+          held.get(lost).contains(2L),
+        )
+      },
+      test("the users of a deleted cell are left until their release is ordered: the deletion alone releases nobody") {
+        val lost = CellId("move-spec-lost")
+        for
+          _ <- placed(env, u1, lost)
+          _ <- env.fixtures.deleted(lost)
+          before <- env.moves.releaseOrphans(10)
+          kept <- env.users.find(u1)
+          taken <- env.users.claim(List(key.email(Email(s"$u1@example.com"))), UserDirectoryRecord(u5, Some(kz1)))
+          held <- env.users.countInRetiredCells(10)
+          _ <- env.fixtures.releaseOrdered(lost)
+          after <- env.moves.releaseOrphans(10)
+          gone <- env.users.find(u1)
+          emptied <- env.users.countInRetiredCells(10)
+        yield assertTrue(
+          before == 0,
+          kept.isDefined,
+          // the address is still its owner's
+          taken.id == u1,
+          held.get(lost).contains(1L),
+          after == 1,
+          gone.isEmpty,
+          // a deleted cell that holds nobody is not in the answer
+          !emptied.contains(lost),
         )
       },
       test("with no deleted cell, nobody is released") {
@@ -1502,6 +1531,9 @@ object UserMoveRepositorySpec:
 
     /** Records the cell as deleted, with no heir: its id is taken and nothing answers for it (what [[UserMoveRepositorySpec.Fixtures.removeCells]] also takes away). */
     def deleted(cell: CellId): Task[Unit]
+
+    /** Records that an operator ordered the users of the deleted cell to be released. */
+    def releaseOrdered(cell: CellId): Task[Unit]
 
   /** `bounds` are those `moves` was built with: a spec reads them to put more users in the way than one search looks at, and a small pair keeps that cheap. */
   case class Env(

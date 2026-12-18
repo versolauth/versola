@@ -138,7 +138,9 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           _ <- edge(env, site)
           regionOfEdge <- announced(env.repository.setEdgeRegion(site, Some(almaty.id)))
           retired <-
-            announced(xa.connect(sql"INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES ('topology-spec-gone', NULL, now())".update.run()))
+            announced(xa.connect(
+              sql"INSERT INTO retired_cells (cell_id, heir, retired_at, release_ordered_at) VALUES ('topology-spec-gone', NULL, now(), NULL)".update.run(),
+            ))
         yield assertTrue(List(partition, region, regionOfEdge, retired) == List.fill(4)(("cell_change", ""))))
       } @@ TestAspect.withLiveClock,
     )

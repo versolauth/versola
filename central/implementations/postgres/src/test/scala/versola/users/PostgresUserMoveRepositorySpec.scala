@@ -52,7 +52,12 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
 
           override def deleted(cell: CellId): Task[Unit] =
             xa.connect:
-              sql"INSERT INTO retired_cells (cell_id, heir, retired_at) VALUES (${cell: String}, NULL, now())".update.run()
+              sql"INSERT INTO retired_cells (cell_id, heir, retired_at, release_ordered_at) VALUES (${cell: String}, NULL, now(), NULL)".update.run()
+            .unit
+
+          override def releaseOrdered(cell: CellId): Task[Unit] =
+            xa.connect:
+              sql"UPDATE retired_cells SET release_ordered_at = now() WHERE cell_id = ${cell: String}".update.run()
             .unit
 
           override def retiring(cell: CellId): Task[Unit] =

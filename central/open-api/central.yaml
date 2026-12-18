@@ -3480,6 +3480,52 @@ paths:
         '404':
           description: There is no such cell.
 
+  /configuration/cells/retired/release:
+    post:
+      tags: [Topology]
+      summary: Release the users of a deleted cell from the directory
+      description: >-
+        For a cell that was deleted as lost (`DELETE /configuration/cells` with `lost=true`): its database is gone, and the directory still places
+        its users in it, so they can sign in nowhere and their emails, phones and logins stay taken. This route orders those users to be released:
+        central deletes the directory row of each, its identifiers and the events that waited for the cell, in the background and in batches, after
+        which the addresses can be registered again, by new users with new ids. **It cannot be undone**, and a deletion never starts it: use it once
+        the data of the cell will not come back. Progress is `users` of the cell in `retiredCells` of `GET /configuration/topology`, which goes down
+        to `0`. Ordering it again changes nothing and answers the same way. The audit log records it as a change of the cell
+        (`action:release-users`) with a note of how many users were to be released.
+      operationId: releaseRetiredCellUsers
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                cellId:
+                  $ref: '#/components/schemas/TopologyId'
+              required: [cellId]
+      responses:
+        '202':
+          description: The release is ordered. The body says how many users the cell holds now, which are the ones to be released.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  users:
+                    type: integer
+                    format: int64
+                    description: How many users the directory places in the deleted cell, counted up to 10000.
+                  more:
+                    type: boolean
+                    description: There are more than `users`.
+                required: [users, more]
+        '400':
+          description: 'The body is not an object with a `cellId`.'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: The id is not one of a cell that was deleted (`topology_missing`).
+
   /configuration/cells/rebalance:
     post:
       tags: [Topology]
@@ -8591,7 +8637,21 @@ components:
               retiredAt:
                 type: string
                 format: date-time
-            required: [cellId, retiredAt]
+              users:
+                type: integer
+                format: int64
+                description: >-
+                  How many users the directory still places in the deleted cell, counted up to 10000: the users of a cell deleted as lost, who can sign in
+                  nowhere and whose identifiers stay taken until they are released (`POST /configuration/cells/retired/release`). `0` for a cell
+                  that was emptied before it was deleted.
+              usersMore:
+                type: boolean
+                description: There are more than `users`.
+              releaseOrderedAt:
+                type: string
+                format: date-time
+                description: When the release of the cell's users was ordered; absent until it is.
+            required: [cellId, retiredAt, users, usersMore]
       required: [partitions, regions, cells, retiredCells]
     CellRetirement:
       type: object

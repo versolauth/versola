@@ -12,6 +12,7 @@ import versola.central.users.{
   CellRetirementRepository,
   DepartureWindow,
   FakeCellFingerprints,
+  HeldUsers,
   MoveBlocker,
   MoveBlockers,
   RetiredCell,
@@ -1365,7 +1366,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       test("an id of a cell that was deleted is not registered again, and a cell that was not is") {
         val env = new Env
         for
-          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
+          _ <- env.stored(retired =
+            Vector(RetiredCell(cellId = CellId("kz-1"), heir = Some(CellId("kz-3")), retiredAt = Instant.EPOCH, releaseOrderedAt = None)),
+          )
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           again <- env.service.createCell(closedCell).either
           fresh <- env.service.createCell(closedCell.copy(id = CellId("kz-7"), publicKeys = List(key2))).either
@@ -1374,7 +1377,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       test("the id of a cell that answered for a deleted one is not registered again either, and one deleted with no heir row is") {
         val env = new Env
         for
-          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), Some(CellId("kz-3")), Instant.EPOCH)))
+          _ <- env.stored(retired =
+            Vector(RetiredCell(cellId = CellId("kz-1"), heir = Some(CellId("kz-3")), retiredAt = Instant.EPOCH, releaseOrderedAt = None)),
+          )
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           heir <- env.service.createCell(closedCell.copy(id = CellId("kz-3"))).either
           freed <- env.service.createCell(closedCell.copy(id = CellId("kz-4"), publicKeys = List(key2))).either
@@ -1383,10 +1388,38 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
       test("the id of a cell that was deleted with no heir is not registered again either: every deleted id is taken") {
         val env = new Env
         for
-          _ <- env.stored(retired = Vector(RetiredCell(CellId("kz-1"), None, Instant.EPOCH)))
+          _ <- env.stored(retired = Vector(RetiredCell(cellId = CellId("kz-1"), heir = None, retiredAt = Instant.EPOCH, releaseOrderedAt = None)))
           _ <- env.repository.createCell.succeedsWith(CellCreation.Created)
           again <- env.service.createCell(closedCell).either
         yield assertTrue(conflict(again), env.repository.createCell.calls.isEmpty)
+      },
+      test("the release of a deleted cell's users is ordered once the cell is recorded as deleted, and answers how many it holds, up to the cap") {
+        val env = new Env
+        val lost = CellId("kz-1")
+        for
+          now <- Clock.instant
+          _ <- env.repository.orderRelease.succeedsWith(true)
+          _ <- env.users.countInRetiredCells.succeedsWith(Map(lost -> 3L))
+          few <- env.service.releaseUsers(lost)
+          _ <- env.users.countInRetiredCells.succeedsWith(Map(lost -> (RetiredCell.HeldCap + 1L)))
+          many <- env.service.releaseUsers(lost)
+          _ <- env.users.countInRetiredCells.succeedsWith(Map.empty)
+          none <- env.service.releaseUsers(lost)
+        yield assertTrue(
+          few == HeldUsers(users = 3L, more = false),
+          many == HeldUsers(users = RetiredCell.HeldCap.toLong, more = true),
+          none == HeldUsers.none,
+          env.repository.orderRelease.calls == List.fill(3)((lost, now)),
+          // one more than the cap is read, which is how "more" is known
+          env.users.countInRetiredCells.calls.distinct == List(RetiredCell.HeldCap + 1),
+        )
+      },
+      test("the release of the users of a cell that was not deleted is refused as missing, and nothing is counted") {
+        val env = new Env
+        for
+          _ <- env.repository.orderRelease.succeedsWith(false)
+          result <- env.service.releaseUsers(CellId("kz-9")).either
+        yield assertTrue(missing(result), env.users.countInRetiredCells.calls.isEmpty)
       },
       test("a retirement is cancelled by its id, and one that is not there is missing") {
         val env = new Env

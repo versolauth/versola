@@ -651,6 +651,7 @@ object BootstrapService:
         endpointId("POST", "/configuration/cells/rebalance"),
         endpointId("DELETE", "/configuration/cells/rebalances"),
         endpointId("DELETE", "/configuration/cells/retirements"),
+        endpointId("POST", "/configuration/cells/retired/release"),
       ),
     ),
     (
@@ -1100,6 +1101,7 @@ object BootstrapService:
     "POST" -> "/configuration/cells/rebalance",
     "DELETE" -> "/configuration/cells/rebalances",
     "DELETE" -> "/configuration/cells/retirements",
+    "POST" -> "/configuration/cells/retired/release",
     "GET" -> "/configuration/partners",
     "POST" -> "/configuration/partners",
     "PUT" -> "/configuration/partners",

@@ -2,8 +2,8 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
-import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region } from '../types';
-import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, rotateCellHandoffKey, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
+import type { Cell, CellRebalance, CellRetirement, CellState, CellStatus, Edge, Partition, Region, RetiredCell } from '../types';
+import { cancelCellRetirement, createCell, createPartition, createRegion, deleteCell, deleteRegion, fetchCellRebalances, fetchEdges, fetchTopology, releaseRetiredCell, rotateCellHandoffKey, setEdgeRegion, startCellRebalance, stopCellRebalance, updateCell } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { auditHistoryWarning, auditRefusalText, auditUsersText, holdsAuditHistory } from '../utils/cell-audit';
 import { formatDateTime, formatWithOffset, localZone } from '../utils/date-format';
@@ -30,6 +30,7 @@ import type { ApiError } from '../utils/central-api';
 import { heirCandidates, retirementFailureText, retirementPercent, retirementProgressText, retirementRefusalText } from '../utils/retirement';
 import { moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftText } from '../utils/rebalance';
 import { moveBlockersText } from '../utils/user-moves';
+import { heldRetiredCells, heldUsersText, releaseBlock, releaseDialogText, releaseFailureText, releasing } from '../utils/retired-cells';
 import './user-moves-list';
 
 type CellFilter = 'all' | CellState;
@@ -88,6 +89,12 @@ export class VersolaCellsList extends LitElement {
   @state() private cells: CellStatus[] = [];
   @state() private regions: Region[] = [];
   @state() private partitions: Partition[] = [];
+  /** The deleted cells (`retiredCells` of the topology); the list below the table shows those that still hold users. */
+  @state() private retired: RetiredCell[] = [];
+  /** The deleted cell whose release is being ordered: a second click sends nothing until the answer. */
+  @state() private releasingCell: string | null = null;
+  /** What the last order of a release came to, shown above the list of deleted cells. */
+  @state() private releaseFeedback: { kind: 'ok' | 'error'; text: string } | null = null;
   @state() private edges: Edge[] = [];
   @state() private searchQuery = '';
   @state() private filter: CellFilter = 'all';
@@ -182,6 +189,24 @@ export class VersolaCellsList extends LitElement {
 
       .regions {
         margin-top: var(--spacing-xl);
+      }
+
+      .retired {
+        margin-top: var(--spacing-xl);
+      }
+
+      .retired h2 {
+        margin: 0 0 var(--spacing-xs);
+        font-size: var(--text-lg);
+      }
+
+      .retired .sub {
+        margin: 0 0 var(--spacing-md);
+        color: var(--text-secondary);
+      }
+
+      .retired .banner {
+        margin-bottom: var(--spacing-md);
       }
 
       .region-actions {
@@ -328,6 +353,7 @@ export class VersolaCellsList extends LitElement {
       ]);
       if (edgesFailed) this.actionError = 'The edge sites could not be loaded, so they cannot be edited until the page is reloaded.';
       this.cells = topology.cells;
+      this.retired = topology.retiredCells ?? [];
       this.regions = topology.regions;
       this.partitions = topology.partitions;
       this.edges = edges;
@@ -335,6 +361,7 @@ export class VersolaCellsList extends LitElement {
     } catch (error) {
       this.errorMessage = error instanceof Error ? error.message : 'Failed to load cells';
       this.cells = [];
+      this.retired = [];
       this.regions = [];
       this.partitions = [];
       this.edges = [];
@@ -351,16 +378,24 @@ export class VersolaCellsList extends LitElement {
       const next = await fetchCellRebalances();
       const ended = this.rebalances.some(before => before.state === 'running' && next.find(rebalance => rebalance.id === before.id)?.state !== 'running');
       this.rebalances = next;
-      if (ended) this.cells = (await fetchTopology()).cells;
+      if (ended) await this.reloadTopology();
     } catch { /* the next read tries again; what is shown stays */ }
   }
 
   /** A retirement that is under way is read again: its progress, a failure, and its end (the cell is gone from the topology). */
   private async refreshRetirements() {
-    if (!this.cells.some(cell => cell.retirement)) return;
+    // A release that was ordered goes on in central; the users it still holds go down to 0 on the following reads, and the row goes with the last.
+    if (!this.cells.some(cell => cell.retirement) && !this.retired.some(releasing)) return;
     try {
-      this.cells = (await fetchTopology()).cells;
+      await this.reloadTopology();
     } catch { /* the next read tries again; what is shown stays */ }
+  }
+
+  /** The cells and the deleted cells, read again together: a cell deleted as lost appears in the second at once. */
+  private async reloadTopology() {
+    const topology = await fetchTopology();
+    this.cells = topology.cells;
+    this.retired = topology.retiredCells ?? [];
   }
 
   // ── moving users out ──
@@ -717,7 +752,7 @@ export class VersolaCellsList extends LitElement {
         if (this.route.id === cell.id) dispatchRecordRoute(this, { id: null, edit: null, create: false, layout: null });
       } else {
         // The cell stays, closed, with its retirement: read it back, and the poll follows it to the end.
-        this.cells = (await fetchTopology()).cells;
+        await this.reloadTopology();
       }
     } catch (error) {
       const details = (error as ApiError).details;
@@ -737,7 +772,7 @@ export class VersolaCellsList extends LitElement {
       this.actionError = error instanceof Error ? error.message : 'Failed to cancel the retirement';
     }
     try {
-      this.cells = (await fetchTopology()).cells;
+      await this.reloadTopology();
     } catch { /* the next poll reads it again */ }
   }
 
@@ -761,7 +796,7 @@ export class VersolaCellsList extends LitElement {
       this.cells = this.cells.map(candidate => candidate.id === cell.id ? { ...candidate, handoffKey: { keyId } } : candidate);
       this.keyFeedback = { cellId: cell.id, kind: 'ok', text: keyReplacedText(cell.id) };
       try {
-        this.cells = (await fetchTopology()).cells;
+        await this.reloadTopology();
       } catch { /* the poll or the next read shows it */ }
     } catch (error) {
       this.keyFeedback = { cellId: cell.id, kind: 'error', text: error instanceof Error ? error.message : 'Failed to replace the handoff key' };
@@ -783,7 +818,7 @@ export class VersolaCellsList extends LitElement {
       title: 'Delete a lost cell',
       messagePrefix: 'Delete cell ',
       messageSubject: cell.id,
-      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. The ${cell.users} user(s) the directory still places in it stay in the directory and cannot sign in until they are deleted. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
+      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. The ${cell.users} user(s) the directory still places in it stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
       confirmLabel: 'Delete as lost',
       acknowledgement: audit?.acknowledgement,
     });
@@ -798,6 +833,8 @@ export class VersolaCellsList extends LitElement {
       await deleteCell(cell.id, options);
       this.cells = this.cells.filter(candidate => candidate.id !== cell.id);
       if (this.route.id === cell.id) dispatchRecordRoute(this, { id: null, edit: null, create: false, layout: null });
+      // The users it held are still in the directory: the deleted cell is listed at once, with them.
+      try { await this.reloadTopology(); } catch { /* the next read shows it */ }
     } catch (error) {
       const refusal = deleteRefusal(error);
       if (refusal.kind === 'tokens' && !options.force) {
@@ -815,6 +852,31 @@ export class VersolaCellsList extends LitElement {
       }
       this.actionError = auditRefusalText((error as ApiError).details, at => formatDateTime(at, localZone())) ?? refusal.message;
     }
+  }
+
+  /** Releases the addresses of the users a deleted cell still holds, after a confirmation that says what is removed and that nothing comes back. */
+  private async handleReleaseAddresses(retired: RetiredCell) {
+    if (this.releasingCell || releasing(retired)) return;
+    const confirmed = await confirmDestructiveAction({
+      title: 'Release addresses',
+      messagePrefix: 'Release the addresses of the users of deleted cell ',
+      messageSubject: retired.cellId,
+      messageSuffix: `? ${releaseDialogText(retired)}`,
+      confirmLabel: 'Release addresses',
+    });
+    if (!confirmed || this.releasingCell) return;
+    this.releasingCell = retired.cellId;
+    this.releaseFeedback = null;
+    try {
+      await releaseRetiredCell(retired.cellId);
+      this.releaseFeedback = { kind: 'ok', text: `The release of the addresses of deleted cell ${retired.cellId} is ordered. It runs in the background: the users still held go down as they are removed.` };
+    } catch (error) {
+      this.releaseFeedback = { kind: 'error', text: releaseFailureText(error) };
+    } finally {
+      this.releasingCell = null;
+    }
+    // Read again either way: what was ordered shows as Releasing, and a cell that is not a deleted cell any more is gone from the list.
+    try { await this.reloadTopology(); } catch { /* the next poll reads it again */ }
   }
 
   private async handleDeleteRegion(region: Region) {
@@ -911,6 +973,39 @@ export class VersolaCellsList extends LitElement {
         .menuLabel=${(cell: CellStatus) => `Actions for ${cell.id}`}
         @row-select=${(e: CustomEvent<{ row: CellStatus }>) => this.openView(e.detail.row)}
       ></versola-data-table>
+    `;
+  }
+
+  /** The deleted cells whose users the directory still places in them: their addresses stay taken until an operator releases them. */
+  private renderRetired() {
+    const held = heldRetiredCells(this.retired);
+    if (held.length === 0) return nothing;
+    const zone = localZone();
+    const columns: DataTableColumn<RetiredCell>[] = [
+      { id: 'cell', label: 'Cell', cell: retired => html`<span class="row-title">${retired.cellId}</span>` },
+      { id: 'deleted', label: 'Deleted', class: 'muted', cell: retired => formatDateTime(retired.retiredAt, zone) },
+      { id: 'users', label: 'Users still held', class: 'muted', cell: retired => heldUsersText(retired) },
+      { id: 'state', label: 'State', cell: retired => releasing(retired)
+        ? html`<div class="chips"><span class="chip warn">Releasing</span></div><div class="hint">Ordered ${formatDateTime(retired.releaseOrderedAt ?? '', zone)}</div>`
+        : html`<div class="chips"><span class="chip">Addresses held</span></div>` },
+    ];
+    const menuItems = (retired: RetiredCell): RowMenuItem[] => [
+      { label: 'Release addresses', danger: true, ariaLabel: `Release the addresses of deleted cell ${retired.cellId}`,
+        disabledReason: releaseBlock(retired) || (this.releasingCell === retired.cellId ? 'The order is being sent.' : undefined), onSelect: () => void this.handleReleaseAddresses(retired) },
+    ];
+    return html`
+      <section class="retired" aria-labelledby="retired-title">
+        <h2 id="retired-title">Deleted cells</h2>
+        <p class="sub">The users of these cells are still in the directory, so they cannot sign in and their emails, phones and logins stay taken. Release the addresses only when the data of the cell will not come back.</p>
+        ${this.releaseFeedback ? html`<div class="banner ${this.releaseFeedback.kind === 'ok' ? 'ok' : 'warn'}" role=${this.releaseFeedback.kind === 'ok' ? 'status' : 'alert'}><div class="banner-text">${this.releaseFeedback.text}</div></div>` : nothing}
+        <versola-data-table
+          .columns=${columns}
+          .rows=${held}
+          .rowKey=${(retired: RetiredCell) => retired.cellId}
+          .menuItems=${this.canManage ? menuItems : null}
+          .menuLabel=${(retired: RetiredCell) => `Actions for deleted cell ${retired.cellId}`}
+        ></versola-data-table>
+      </section>
     `;
   }
 
@@ -1213,7 +1308,7 @@ export class VersolaCellsList extends LitElement {
           actionLabel="Delete cell" .actionAriaLabel=${`Delete cell ${cell.id}`}
           .disabledReason=${cell.retirement ? 'The cell is being retired: cancel the retirement first.' : cell.state === 'closed' ? '' : 'Only a closed cell is deleted: close it first, once it holds no users.'}
           @action=${() => this.handleDeleteCell(cell)}></versola-danger-card>
-        <versola-danger-card heading="The cell is lost" text="The cell is gone for good with its database. Deletes it although the directory still places users in it: they stay in the directory and cannot sign in until they are deleted. Not the way to retire a working cell."
+        <versola-danger-card heading="The cell is lost" text="The cell is gone for good with its database. Deletes it although the directory still places users in it: they stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. Not the way to retire a working cell."
           actionLabel="Delete as lost" .actionAriaLabel=${`Delete cell ${cell.id} as lost`}
           .disabledReason=${cell.state === 'closed' ? '' : 'Only a closed cell is deleted: close it first.'}
           @action=${() => this.handleDeleteLostCell(cell)}></versola-danger-card>` : ''}
@@ -1465,6 +1560,7 @@ export class VersolaCellsList extends LitElement {
           ${this.renderToolbar()}
           ${this.filteredCells.length === 0 ? html`<versola-empty-state heading="No cells match"></versola-empty-state>` : this.renderTable()}
         `}
+        ${this.renderRetired()}
         ${this.cells.length > 0 ? html`<versola-user-moves id="user-moves" .cells=${this.cells} .canResolve=${this.canManageUsers} .filterTo=${this.movesFocus}></versola-user-moves>` : ''}
         ${this.renderRegions()}
       `}

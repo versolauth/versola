@@ -102,9 +102,10 @@ trait UserMoveRepository:
   /** Deletes at most `limit` records of departures made before `before`, the oldest first. @return how many were deleted */
   def pruneFormerCells(before: Instant, limit: Int): Task[Int]
 
-  /** Releases at most `limit` users the directory places in a cell that was deleted (a retired cell: its id is never registered again, and nothing can answer for
-    * its users): their directory row, their identifiers, so that the addresses can be registered again, and the events waiting for the cell. Those users are
-    * what a cell deleted as `lost` leaves behind. Safe to call from several instances at once. @return how many were released */
+  /** Releases at most `limit` users the directory places in a deleted cell whose release an operator ordered ([[versola.central.configuration.topology.TopologyRepository.orderRelease]];
+    * a retired cell: its id is never registered again, and nothing can answer for its users): their directory row, their identifiers, so that the addresses can
+    * be registered again, and the events waiting for the cell. Those users are what a cell deleted as `lost` leaves behind; the users of a deleted cell whose
+    * release was not ordered are left as they are. It cannot be undone. Safe to call from several instances at once. @return how many were released */
   def releaseOrphans(limit: Int): Task[Int]
 
   /** The moves, newest first, of `cell` (moves from it and moves to it) and of `phase`, the ones that are not asked for left

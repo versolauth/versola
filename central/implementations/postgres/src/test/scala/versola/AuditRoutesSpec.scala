@@ -182,6 +182,8 @@ object AuditRoutesSpec extends ZIOSpecDefault:
     else if method == Method.DELETE && path == "/configuration/cells/retirements" then "action:cancel-retirement"
     // replacing a cell's handoff key is an action of the cell, named for what it replaces: the last segment says only `rotate`
     else if method == Method.POST && path == "/configuration/cells/handoff-key/rotate" then "action:rotate-handoff-key"
+    // releasing the users of a deleted cell is an action of the cell, named for what is released: the last segment says only `release`
+    else if method == Method.POST && path == "/configuration/cells/retired/release" then "action:release-users"
     // resolving a parked move is an action of the user's move, named for what it does: the last segment says only `resolve`
     else if method == Method.POST && path == "/users/moves/resolve" then "action:resolve-move"
     else if actions.contains(last) then s"action:$last"

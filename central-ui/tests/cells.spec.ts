@@ -531,11 +531,12 @@ test('a lost cell is deleted with lost=true after its own warning, not as a reti
 
   await page.getByRole('button', { name: 'Open cell kz-3' }).click();
   const lost = panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' });
-  await expect(lost).toContainText('cannot sign in until they are deleted');
+  await expect(lost).toContainText('their emails, phones and logins stay taken until they are released under Deleted cells');
   await lost.getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
   const dialog = page.getByRole('dialog', { name: 'Delete a lost cell' });
   await expect(dialog).toContainText('gone for good');
   await expect(dialog).toContainText('7 user(s)');
+  await expect(dialog).toContainText('stay taken until they are released under Deleted cells');
   await page.getByRole('button', { name: 'Delete as lost' }).click();
 
   await expect.poll(() => deleteCellRequests(api).map(request => request.searchParams).at(-1)).toEqual({ cellId: 'kz-3', lost: 'true' });
@@ -1795,4 +1796,100 @@ test('a console without users:manage shows a parked move and no way to resolve i
   await expect(parkedRow(page)).toContainText('7 failed attempts');
   await expect(parkedRow(page).getByRole('button', { name: /^Deliver the rows/ })).toHaveCount(0);
   await expect(parkedRow(page).getByRole('button', { name: /^Try the move/ })).toHaveCount(0);
+});
+
+// ── deleted cells: releasing the addresses of the users the directory still places in them ──
+
+const deleted = (cellId: string, users: number, extra: Record<string, unknown> = {}) =>
+  ({ cellId, retiredAt: '2026-12-01T10:00:00Z', users, usersMore: false, ...extra });
+const deletedSection = (page: import('@playwright/test').Page) => page.getByRole('region', { name: 'Deleted cells' });
+
+test('the Deleted cells section is absent when no deleted cell holds users', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, retiredCells: [deleted('kz-9', 0), deleted('kz-8', 0, { releaseOrderedAt: '2026-12-02T10:00:00Z' }), { cellId: 'kz-7', retiredAt: '2026-12-01T10:00:00Z' }] } });
+
+  await expect(page.getByRole('button', { name: 'Open cell kz-1' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Deleted cells' })).toHaveCount(0);
+});
+
+test('lists a deleted cell that still holds users, with when it was deleted, how many and that the addresses are held', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, retiredCells: [deleted('kz-9', 7), deleted('kz-8', 0), deleted('kz-6', 10000, { usersMore: true })] } });
+
+  const section = deletedSection(page);
+  await expect(section.getByRole('columnheader')).toHaveText(['Cell', 'Deleted', 'Users still held', 'State', 'Actions']);
+  await expect(section.getByRole('row')).toHaveCount(3);
+  const row = section.getByRole('row').filter({ hasText: 'kz-9' });
+  await expect(row).toContainText('Dec 1, 2026');
+  await expect(row).toContainText('7');
+  await expect(row).toContainText('Addresses held');
+  await expect(section.getByRole('row').filter({ hasText: 'kz-6' })).toContainText('10,000+');
+  // nothing is held in kz-8: it is not listed
+  await expect(section).not.toContainText('kz-8');
+  await expect(section).toContainText('the data of the cell will not come back');
+  expect(await axe(page)).toEqual([]);
+});
+
+test('Release addresses asks first, says what it does, and sends the cell id; the row then says Releasing and is not offered again', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: cellsPath, state: { ...busy, releaseHolds: true, retiredCells: [deleted('kz-9', 7)] } });
+
+  await deletedSection(page).getByRole('button', { name: 'Actions for deleted cell kz-9' }).click();
+  await page.getByRole('menuitem', { name: 'Release the addresses of deleted cell kz-9' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Release addresses' });
+  await expect(dialog).toContainText('The 7 users of this deleted cell are removed from the directory');
+  await expect(dialog).toContainText('registered again, as new users with new ids');
+  await expect(dialog).toContainText('Nothing of the old users can be restored afterwards, even if the database of the cell is found or restored from a backup');
+  await expect(dialog).toContainText('Use this only when the data of the cell will not come back');
+  // cancelling sends nothing
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  expect(api.requests.filter(request => request.pathname === '/configuration/cells/retired/release')).toHaveLength(0);
+
+  await deletedSection(page).getByRole('button', { name: 'Actions for deleted cell kz-9' }).click();
+  await page.getByRole('menuitem', { name: 'Release the addresses of deleted cell kz-9' }).click();
+  await page.getByRole('dialog', { name: 'Release addresses' }).getByRole('button', { name: 'Release addresses' }).click();
+
+  expect((await findRequest(api.requests, 'POST', '/configuration/cells/retired/release')).body).toEqual({ cellId: 'kz-9' });
+  const row = deletedSection(page).getByRole('row').filter({ hasText: 'kz-9' });
+  await expect(row).toContainText('Releasing');
+  await expect(deletedSection(page)).toContainText('The release of the addresses of deleted cell kz-9 is ordered');
+  await row.getByRole('button', { name: 'Actions for deleted cell kz-9' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Release the addresses of deleted cell kz-9' })).toHaveAttribute('aria-disabled', 'true');
+  await expect(page.getByRole('menuitem', { name: 'Release the addresses of deleted cell kz-9' })).toContainText('being released');
+});
+
+test('when the users have all been removed, the row and the section go with the next poll', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, retiredCells: [deleted('kz-9', 7, { releaseOrderedAt: '2026-12-02T10:00:00Z', releaseReads: 0 })] } });
+
+  // loaded with the release ordered and the users still held; the poll five seconds later finds none
+  await expect(deletedSection(page)).toContainText('Releasing');
+  await expect(page.getByRole('heading', { name: 'Deleted cells' })).toHaveCount(0, { timeout: 15_000 });
+});
+
+test('a cell deleted as lost is listed under Deleted cells with its users', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-3' ? { ...item, users: 7 } : item) } });
+
+  await page.getByRole('button', { name: 'Open cell kz-3' }).click();
+  await panel(page, 'kz-3').getByRole('region', { name: 'The cell is lost' }).getByRole('button', { name: 'Delete cell kz-3 as lost' }).click();
+  await page.getByRole('button', { name: 'Delete as lost' }).click();
+
+  const row = deletedSection(page).getByRole('row').filter({ hasText: 'kz-3' });
+  await expect(row).toContainText('7');
+  await expect(row).toContainText('Addresses held');
+});
+
+test('a release central answers 404 to shows an error and re-reads the list', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, retiredCells: [deleted('kz-9', 7)] } });
+  // the cell is gone from central's topology between the read and the click
+  await page.route('**/configuration/cells/retired/release', route => route.fulfill({ status: 404, contentType: 'text/plain', body: 'topology_missing' }));
+
+  await deletedSection(page).getByRole('button', { name: 'Actions for deleted cell kz-9' }).click();
+  await page.getByRole('menuitem', { name: 'Release the addresses of deleted cell kz-9' }).click();
+  await page.getByRole('dialog', { name: 'Release addresses' }).getByRole('button', { name: 'Release addresses' }).click();
+
+  await expect(deletedSection(page).getByRole('alert')).toContainText('not a deleted cell any more');
+});
+
+test('a read-only console lists the deleted cells without the action', async ({ page }) => {
+  await loadAdminApp(page, { path: cellsPath, state: { ...busy, myPermissions: readOnly, retiredCells: [deleted('kz-9', 7)] } });
+
+  await expect(deletedSection(page)).toContainText('kz-9');
+  await expect(deletedSection(page).getByRole('button', { name: /Actions for deleted cell/ })).toHaveCount(0);
 });

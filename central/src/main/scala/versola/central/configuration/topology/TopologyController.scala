@@ -3,7 +3,7 @@ package versola.central.configuration.topology
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.{EdgeId, EdgeService}
 import versola.central.configuration.resources.ResourceService
-import versola.central.users.{CellRetirementResponse, MoveBlockers, RetiredCell}
+import versola.central.users.{CellRetirementResponse, HeldUsers, MoveBlockers, RetiredCell, RetiredCellResponse}
 import versola.central.{Caller, CentralConfig, SecretTransport, authorizeAuth, authorizeBasic}
 import versola.util.http.{Observability, Unauthorized}
 import versola.util.{Base64, SecurityService}
@@ -38,6 +38,7 @@ object TopologyController extends AuditedController:
     deleteCellEndpoint,
     cancelRetirementEndpoint,
     rotateHandoffKeyEndpoint,
+    releaseRetiredCellUsersEndpoint,
     setEdgeRegionEndpoint,
     cellsSyncEndpoint,
   )
@@ -135,6 +136,7 @@ object TopologyController extends AuditedController:
         topology <- ZIO.serviceWithZIO[TopologyService](_.get)
         statuses <- ZIO.serviceWithZIO[TopologyService](_.cellStatuses)
         keys <- ZIO.serviceWithZIO[CellRegistry](_.handoffKeys)
+        held <- ZIO.serviceWithZIO[TopologyService](_.retiredHeld)
         now <- Clock.instant
         response = TopologyResponse(
           partitions = topology.partitions,
@@ -142,7 +144,16 @@ object TopologyController extends AuditedController:
           cells = topology.cells.map(cell =>
             CellResponse.of(cell = cell, status = statuses.get(cell.id), handoffKey = HandoffKeyStatus.of(keys.getOrElse(cell.id, Vector.empty), now)),
           ),
-          retiredCells = topology.retired,
+          retiredCells = topology.retired.map: cell =>
+            val users = held.getOrElse(cell.cellId, HeldUsers.none)
+            RetiredCellResponse(
+              cellId = cell.cellId,
+              heir = cell.heir,
+              retiredAt = cell.retiredAt,
+              users = users.users,
+              usersMore = users.more,
+              releaseOrderedAt = cell.releaseOrderedAt,
+            ),
         )
       yield Response.json(response.toJson)
     }
@@ -262,6 +273,25 @@ object TopologyController extends AuditedController:
         yield response
       }
 
+  /** Orders the users the directory still places in a deleted cell to be released ([[TopologyService.releaseUsers]]): what an operator does for a
+    * cell deleted as lost, once its data will not come back. Answers `202 {"users", "more"}` with how many are to be released (they are released in the
+    * background); `404` when the id is not a deleted cell. The audit row says how many. */
+  val releaseRetiredCellUsersEndpoint =
+    (Method.POST / "configuration" / "cells" / "retired" / "release").audited(Audit.change("cell", Audit.action("release-users"))) ->
+      handler { (request: Request) =>
+        for
+          _ <- authorizeBasic(request)
+          body <- request.bodyAs[ReleaseRetiredCellUsersRequest]
+          _ <- Audit.target(body.cellId)
+          response <- ZIO.serviceWithZIO[TopologyService](_.releaseUsers(body.cellId))
+            .tap(held => Audit.note(s"release of ${if held.more then "at least " else ""}${held.users} user(s) of the deleted cell ordered"))
+            .map(held => Response.json(held.toJson).status(Status.Accepted))
+            .catchAll:
+              case error: TopologyError => refusal(error)
+              case failure: Throwable => ZIO.fail(failure)
+        yield response
+      }
+
   /** Where one of the operator's own edge sites is. A body with no `regionId` takes the edge out of any region. */
   val setEdgeRegionEndpoint =
     (Method.PUT / "configuration" / "edges" / "region").audited(Audit.change("edge", Audit.action("region"))) -> handler {
@@ -312,7 +342,7 @@ case class TopologyResponse(
     partitions: Vector[PartitionRecord],
     regions: Vector[RegionRecord],
     cells: Vector[CellResponse],
-    retiredCells: Vector[RetiredCell],
+    retiredCells: Vector[RetiredCellResponse],
 ) derives Schema, JsonCodec
 
 /** A cell as the console reads it: the record, and what the cell's users and moves add to it (versolauth/versola#1051).
@@ -415,6 +445,8 @@ object CellResponse:
     )
 
 case class RotateHandoffKeyRequest(cellId: CellId) derives Schema, JsonCodec
+
+case class ReleaseRetiredCellUsersRequest(cellId: CellId) derives Schema, JsonCodec
 
 /** @param keyId the id (the `kid`) of the new key, which signs from the moment of the answer; the key itself is never returned */
 case class RotateHandoffKeyResponse(keyId: String) derives Schema, JsonCodec

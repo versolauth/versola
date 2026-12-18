@@ -61,6 +61,10 @@ trait TopologyRepository:
   /** The cells that were deleted, each with the cell that answers for it now ([[RetiredCell]]). An id in it is never registered again. */
   def getRetiredCells: Task[Vector[RetiredCell]]
 
+  /** Records that the users the directory still places in the deleted cell `id` are to be released, as of `now`; an order that was already made keeps
+    * its instant. @return false when `id` is not a deleted cell */
+  def orderRelease(id: CellId, now: Instant): Task[Boolean]
+
   /** Deletes the cell, its handoff keys (the cell's row is locked first, as for [[addHandoffKey]]) and records the cell that answers for it, in one transaction ([[RetireResult]] says why nothing was done).
     *
     *  - `retirement` is the retirement the deletion completes: its row is removed with the cell, and a deletion whose retirement is gone

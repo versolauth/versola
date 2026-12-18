@@ -284,7 +284,12 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
           yield assertTrue(
             result == RetireResult.Retired,
             stored.map(_.id) == Vector(cellId(2)),
-            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(cellId(1), Some(cellId(2)), later(3))),
+            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(
+              cellId = cellId(1),
+              heir = Some(cellId(2)),
+              retiredAt = later(3),
+              releaseOrderedAt = None,
+            )),
             retirements.isEmpty,
           )
         },
@@ -308,7 +313,12 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
             missing <- env.topology.retireCell(id = cellId(1), heir = None, retirement = None, lost = false, unplacedHere = false, now = t0)
           yield assertTrue(
             result == RetireResult.Retired,
-            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(cellId(1), None, t0)),
+            retired.filter(_.cellId.startsWith("retire-spec-")) == Vector(RetiredCell(
+              cellId = cellId(1),
+              heir = None,
+              retiredAt = t0,
+              releaseOrderedAt = None,
+            )),
             missing == RetireResult.NoSuchCell,
           )
         },

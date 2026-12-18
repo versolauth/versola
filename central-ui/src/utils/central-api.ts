@@ -44,6 +44,7 @@ import type {
   Resource,
   ResourceEndpoint,
   ResourceEndpointId,
+  RetiredCellRelease,
   Role,
   ServiceKey,
   SecurityProfile,
@@ -1528,13 +1529,20 @@ export async function deleteCellLimits(cellId: string): Promise<void> {
 
 /** Partitions, regions and cells in one read. */
 export async function fetchTopology(): Promise<Topology> {
-  const response = await request<Topology>('/configuration/topology');
+  // Not the 60 s read cache: the screen polls this to follow a retirement or a release of addresses, and a cached answer would show no progress.
+  const response = await request<Topology>('/configuration/topology', { fresh: true });
   return {
     partitions: sortById(response.partitions),
     regions: sortById(response.regions),
     cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null, handoffKey: cell.handoffKey ?? null }))),
-    retiredCells: response.retiredCells ?? [],
+    retiredCells: (response.retiredCells ?? []).map(retired => ({ ...retired, users: retired.users ?? 0, usersMore: retired.usersMore ?? false })),
   };
+}
+
+/** Orders the release of the addresses of the users a deleted cell still holds in the directory; central does it in the background, in batches.
+ *  Ordering again answers the same; a `404` means the id is not a deleted cell. */
+export async function releaseRetiredCell(cellId: string): Promise<RetiredCellRelease> {
+  return request<RetiredCellRelease>('/configuration/cells/retired/release', { method: 'POST', body: { cellId } });
 }
 
 export async function createPartition(id: string): Promise<void> {

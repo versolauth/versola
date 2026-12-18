@@ -175,6 +175,8 @@ object UserMoveProcessor:
           dispatching,
           report.repeat(Schedule.spaced(settings.pollInterval)),
           pruneFormerCells.repeat(Schedule.spaced(settings.formerCellsEvery)),
+          // only for the deleted cells an operator ordered it for: with none, the statement reads an empty list of cells
+          releaseOrphans.repeat(Schedule.spaced(settings.pollInterval)),
         ),
       ).forkScoped.flatMap(fiber => fiberRef.set(Some(fiber)))
 
@@ -266,7 +268,7 @@ object UserMoveProcessor:
       Clock.instant.flatMap(now => batches(now.minus(AuditSources.Retention), UserMoveSettings.MaxPruneBatches)).catchAllCause: cause =>
         ZIO.logWarningCause("the records of the cells users left could not be pruned", cause)
 
-    /** Releases the users the directory still places in a cell that was deleted as lost ([[UserMoveRepository.releaseOrphans]]): in batches of
+    /** Releases the users the directory still places in a deleted cell whose release an operator ordered ([[UserMoveRepository.releaseOrphans]]): in batches of
       * [[UserMoveSettings.formerCellsBatch]], at most [[UserMoveSettings.MaxPruneBatches]] of them in a pass, so that a cell of many users is worked off over several
       * passes and a pass never holds the instance. One line when a pass released any (an event no request owns), and the count of them. A failure is logged and
       * the next pass tries again. */

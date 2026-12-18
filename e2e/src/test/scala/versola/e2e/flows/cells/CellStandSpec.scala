@@ -633,6 +633,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         .unless(user.get("move").flatMap(_.asObject).flatMap(_.str("phase")).contains("done"))
     yield user
 
+  /** What the topology says of a cell that was deleted. */
+  private def retiredOfTopology(central: CentralApi, id: String): Task[Json.Obj] =
+    central.get("/configuration/topology").flatMap(_.items("retiredCells")).flatMap: cells =>
+      ZIO.fromOption(cells.find(_.str("cellId").contains(id))).orElseFail(RuntimeException(s"the topology has no deleted cell $id"))
+
   /** What the topology says of a cell. */
   private def cellOfTopology(central: CentralApi, id: String): Task[Json.Obj] =
     central.get("/configuration/topology").flatMap(_.items("cells")).flatMap: cells =>
@@ -2908,6 +2913,66 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             .label("the cell is gone") &&
           assertTrue(reportedCell(after, id).exists(_.str("missing").contains("cell_deleted")), after.get("partial").contains(Json.Arr()))
             .label(s"the report says the history before the move was in the deleted cell: ${after.objs("cells").map(_.toJson)}")
+    },
+    // versolauth/versola#557: a cell whose database is gone is deleted as lost, and its users stay in the directory until an operator releases them.
+    test(
+      "the users of a cell deleted as lost keep their addresses until an operator orders their release, after which the address registers as a new user",
+    ) {
+      ZIO.scoped:
+        for
+          s <- stand
+          central <- ZIO.service[CentralApi]
+          edge <- ZIO.service[EdgeApi]
+          d <- s.doomed
+          id = d.cell.id
+          lost <- loginUserOfCell(s, d.cell, d.takesUsers)
+          email <- ZIO.fromOption(lost.setup.email).orElseFail(RuntimeException("the registration setup has no email"))
+          // The cell is gone with its database: closed as a deletion asks, stopped, and deleted as lost although the directory places a user in it.
+          _ <- d.closed
+          _ <- d.stop
+          deleted <- central.delete("/configuration/cells", "cellId" -> id, "lost" -> "true")
+          _ <- edge.syncConfiguration
+          held <- retiredOfTopology(central, id)
+          // Only a deleted cell has users to release.
+          registered <- central.post("/configuration/cells/retired/release", Json.Obj("cellId" -> Json.Str(s.first.id)))
+          // The deletion alone releases nobody. Central's loop looks every second (`user-moves.poll-interval`): several of its passes are let go by,
+          // which is the one way to see that something does not happen.
+          _ <- ZIO.sleep(4.seconds)
+          kept <- central.get("/users", "id" -> lost.userId.toString).flatMap(_.items("users"))
+          stillHeld <- retiredOfTopology(central, id)
+          ordered <- central.post("/configuration/cells/retired/release", Json.Obj("cellId" -> Json.Str(id)))
+          orderedBody <- ordered.obj
+          // Released in the background, in batches: awaited, within a bound, until the cell holds nobody.
+          released <- retiredOfTopology(central, id)
+            .repeat(
+              Schedule.recurUntil[Json.Obj](cell => number(cell, "users").contains(0L)) && Schedule.spaced(500.millis) && Schedule.recurs(120),
+            ).map(_._1)
+          gone <- central.get("/users", "id" -> lost.userId.toString).flatMap(_.items("users"))
+          // Ordered again: nothing changes, and the answer is the same kind.
+          again <- central.post("/configuration/cells/retired/release", Json.Obj("cellId" -> Json.Str(id)))
+          // The address is free: typed at cell 1 it registers, as a user the directory did not have.
+          anew <- register(s.first, lost.setup, email)
+          sub <- subject(anew.tokens.accessToken)
+          found <- central.get("/users", "email" -> email).flatMap(_.items("users"))
+        yield assertTrue(deleted.status == Status.NoContent).label(s"the cell is deleted as lost: ${deleted.status} ${deleted.body}") &&
+          assertTrue(
+            number(held, "users").exists(_ >= 1L),
+            held.get("usersMore").contains(Json.Bool(false)),
+            held.str("releaseOrderedAt").isEmpty,
+          ).label(s"the deleted cell says what it still holds: ${held.toJson}") &&
+          assertTrue(registered.status == Status.NotFound).label(s"a registered cell has no users to release: ${registered.status}") &&
+          assertTrue(kept.map(_.str("id")).toList == List(Some(lost.userId.toString)), number(stillHeld, "users") == number(held, "users"))
+            .label(s"until it is ordered the user stays in the directory: ${kept.map(_.toJson)} ${stillHeld.toJson}") &&
+          assertTrue(ordered.status == Status.Accepted, number(orderedBody, "users") == number(held, "users"))
+            .label(s"the order is accepted with the number of users: ${ordered.status} ${ordered.body}") &&
+          assertTrue(number(released, "users").contains(0L), released.str("releaseOrderedAt").isDefined, gone.isEmpty)
+            .label(s"the user is released from the directory: ${released.toJson} ${gone.map(_.toJson)}") &&
+          assertTrue(again.status == Status.Accepted).label(s"ordering it again is accepted: ${again.status}") &&
+          assertTrue(
+            sub.exists(_ != lost.userId.toString),
+            found.map(_.str("id")).toList == List(sub),
+            found.forall(user => user.str("cell").exists(cell => cell == s.first.id || cell == s.second.id)),
+          ).label(s"the address registers again as a new user of a cell that is there: $sub ${found.map(_.toJson)}")
     },
     // The issuer is one address: a client reaches the cells through edge and needs nothing else (versolauth/versola#547, #1044).
     test("a user of cell 1 at the issuer's address: code exchange, rotation, introspection, userinfo with and without DPoP, replay and revocation") {

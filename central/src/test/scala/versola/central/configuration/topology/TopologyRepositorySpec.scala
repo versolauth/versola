@@ -352,6 +352,27 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
           !afterRetire.exists(_.cellId.startsWith("topology-spec-")),
         )
       },
+      test("the release of a deleted cell's users is ordered once and keeps the instant of the first order; a cell that was not deleted has none") {
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-of-lost"))
+          registered <- env.repository.orderRelease(cell.id, created.plusSeconds(1))
+          _ <- deleteClosed(env, cell.id)
+          before <- env.repository.getRetiredCells
+          first <- env.repository.orderRelease(cell.id, created.plusSeconds(60))
+          again <- env.repository.orderRelease(cell.id, created.plusSeconds(120))
+          after <- env.repository.getRetiredCells
+          unknown <- env.repository.orderRelease(CellId("topology-spec-never"), created)
+        yield assertTrue(
+          !registered,
+          before.find(_.cellId == cell.id).map(_.releaseOrderedAt).contains(None),
+          first,
+          again,
+          after.find(_.cellId == cell.id).flatMap(_.releaseOrderedAt).contains(created.plusSeconds(60)),
+          !unknown,
+        )
+      },
       test("deleting a cell removes its key, and so does retiring it") {
         val second = cell.copy(id = CellId("topology-spec-3"), publicKeys = List(jwk("third-cell-key")))
         for

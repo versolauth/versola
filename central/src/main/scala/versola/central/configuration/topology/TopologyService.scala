@@ -11,6 +11,7 @@ import versola.central.users.{
   CellRetirement,
   CellRetirementRepository,
   FingerprintRefusal,
+  HeldUsers,
   MoveBlockers,
   RetiredCell,
   RetirementStart,
@@ -184,6 +185,18 @@ trait TopologyService:
 
   /** Cancels the retirement `id`: the cell stays registered and closed, and what the heir was given stays there (it expires). */
   def cancelRetirement(id: UUID): IO[Throwable | TopologyError, Unit]
+
+  /** Orders the users the directory still places in the deleted cell `id` to be released: the users of a cell deleted as `lost`, who can sign in
+    * nowhere and whose identifiers stay taken. The directory row of each, its identifiers and the events waiting for the cell are deleted in the
+    * background, in batches ([[versola.central.users.UserMoveRepository.releaseOrphans]]), after which the addresses can be registered again, by new
+    * users. It cannot be undone, which is why a deletion does not start it and an operator does. Ordering it again changes nothing.
+    * [[TopologyError.Missing]] when `id` is not a deleted cell.
+    *
+    * @return how many users the cell holds now, which are the ones to be released */
+  def releaseUsers(id: CellId): IO[Throwable | TopologyError, HeldUsers]
+
+  /** How many users the directory still places in each deleted cell; a cell that holds none is not in the answer. */
+  def retiredHeld: Task[Map[CellId, HeldUsers]]
 
   /** The status of every cell: its users, its unfinished moves, what it reports of its departures, and why a draining one is stuck. */
   def cellStatuses: Task[Map[CellId, CellStatus]]
@@ -541,6 +554,17 @@ object TopologyService:
         result <- repository.retireCell(id, heir, retirement = None, lost = lost, unplacedHere = config.auth.cellId.contains(id), now = now)
         _ <- retired(id, result)
       yield CellDeletion.Deleted(discarded)
+
+    override def retiredHeld: Task[Map[CellId, HeldUsers]] =
+      users.countInRetiredCells(RetiredCell.HeldCap + 1).map(_.view.mapValues(HeldUsers.of).toMap)
+
+    override def releaseUsers(id: CellId): IO[Throwable | TopologyError, HeldUsers] =
+      for
+        now <- Clock.instant
+        ordered <- repository.orderRelease(id, now)
+        _ <- ZIO.fail(TopologyError.Missing(s"'$id' is not a cell that was deleted")).unless(ordered)
+        held <- retiredHeld
+      yield held.getOrElse(id, HeldUsers.none)
 
     /** What the transaction that deletes a cell refused, as the refusal of the request. */
     private def retired(id: CellId, result: RetireResult): IO[TopologyError, Unit] = result match

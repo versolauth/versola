@@ -690,6 +690,15 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         BootstrapService.centralInjects("POST", "/configuration/cells/handoff-key/rotate") == BootstrapService.actorInjects,
       )
     },
+    test("releasing the users of a deleted cell is registered for the console with edges:manage and no other permission") {
+      val grantedBy = (method: String, path: String) =>
+        BootstrapService.permissionCatalog.filter(_._3.contains(endpointId(method, path))).map(_._1.toString)
+      assertTrue(
+        BootstrapService.centralEndpoints(EnvName.Prod).contains("POST" -> "/configuration/cells/retired/release"),
+        grantedBy("POST", "/configuration/cells/retired/release") == List("edges:manage"),
+        BootstrapService.centralInjects("POST", "/configuration/cells/retired/release") == BootstrapService.actorInjects,
+      )
+    },
     test("every route central serves for an administrator is in the endpoint catalogue and in some permission, but the known gaps") {
       // Routes served and documented that no permission names yet: a gap that predates this check. A route added without a catalogue entry
       // fails here, and so does one of these that is catalogued, so that the list only shrinks.
