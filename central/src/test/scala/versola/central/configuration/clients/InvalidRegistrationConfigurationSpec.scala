@@ -2,9 +2,9 @@ package versola.central.configuration.clients
 
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.RSAKey
+import versola.central.TestClients
 import versola.central.configuration.ConsentFlowDto
 import versola.central.configuration.challenges.SecurityProfile
-import versola.central.TestClients
 import versola.central.configuration.tenants.TenantId
 import versola.util.{JsonWebKeySet, Patch, PrivateClientCertificate, PrivateJsonWebKey, RedirectUri, TestCertificates, UnitSpecBase}
 import zio.json.*

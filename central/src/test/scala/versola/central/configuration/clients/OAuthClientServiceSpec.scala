@@ -3,11 +3,7 @@ package versola.central.configuration.clients
 import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.{Curve, ECKey}
 import org.scalamock.stubs.{Stub, ZIOStubs}
-import versola.central.configuration.challenges.{
-  ChallengeSettingsRecord,
-  ChallengeSettingsService,
-  SecurityProfile,
-}
+import versola.central.configuration.challenges.{ChallengeSettingsRecord, ChallengeSettingsService, SecurityProfile}
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.edges.{EdgeCertificate, EdgeGroupId}
 import versola.central.configuration.partners.{
