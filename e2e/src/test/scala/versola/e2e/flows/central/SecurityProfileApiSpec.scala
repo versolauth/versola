@@ -19,6 +19,7 @@ object SecurityProfileApiSpec extends CentralApiSpec:
   private val challengeSettings = "/configuration/challenges/challenge-settings"
   private val HttpsRedirect = "https://app.example.test/callback"
   private val PrivateUseRedirect = "com.example.app://callback"
+
   /** The access token lifetime floor of FAPI 2.0, and a longer one the profile also admits. */
   private val ConformantAccessTokenTtl = 3600
   private val LongerAccessTokenTtl = 7200

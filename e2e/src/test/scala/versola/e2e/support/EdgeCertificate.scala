@@ -128,8 +128,19 @@ object EdgeCertificate:
           Seq("-extfile", file.toString)
         openssl(
           Seq(
-            "x509", "-req", "-in", requestFile.toString, "-CA", caCertificate.toString, "-CAkey", caKey.toString,
-            "-CAcreateserial", "-out", certificateFile.toString, "-days", ValidityDays,
+            "x509",
+            "-req",
+            "-in",
+            requestFile.toString,
+            "-CA",
+            caCertificate.toString,
+            "-CAkey",
+            caKey.toString,
+            "-CAcreateserial",
+            "-out",
+            certificateFile.toString,
+            "-days",
+            ValidityDays,
           ) ++ extensions.getOrElse(Nil)*,
         )
         EdgeCertificate(
@@ -147,10 +158,22 @@ object EdgeCertificate:
       val key = directory.resolve("ca.key").nn
       val certificate = directory.resolve("ca.crt").nn
       openssl(
-        "req", "-x509", "-newkey", s"rsa:$RsaKeyBits", "-nodes", "-days", ValidityDays,
-        "-keyout", key.toString, "-out", certificate.toString, "-subj", "/CN=e2e-stranger-ca",
+        "req",
+        "-x509",
+        "-newkey",
+        s"rsa:$RsaKeyBits",
+        "-nodes",
+        "-days",
+        ValidityDays,
+        "-keyout",
+        key.toString,
+        "-out",
+        certificate.toString,
+        "-subj",
+        "/CN=e2e-stranger-ca",
         // A certificate authority, as the trusted ones are: what makes it a stranger is that nothing lists it.
-        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext",
+        "basicConstraints=critical,CA:TRUE",
       )
       key.toFile.nn.deleteOnExit()
       certificate.toFile.nn.deleteOnExit()
@@ -179,8 +202,16 @@ object EdgeCertificate:
         val requestFile = directory.resolve("csr.pem").nn
         openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", s"rsa_keygen_bits:$RsaKeyBits", "-out", keyFile.toString)
         openssl(
-          "req", "-new", "-key", keyFile.toString, "-out", requestFile.toString, "-subj", s"/CN=$edgeId",
-          "-addext", s"subjectAltName=URI:urn:versola:edge:$edgeId,URI:urn:versola:edge-group:$groupId",
+          "req",
+          "-new",
+          "-key",
+          keyFile.toString,
+          "-out",
+          requestFile.toString,
+          "-subj",
+          s"/CN=$edgeId",
+          "-addext",
+          s"subjectAltName=URI:urn:versola:edge:$edgeId,URI:urn:versola:edge-group:$groupId",
         )
         Files.readString(requestFile).nn
 

@@ -21,6 +21,7 @@ object JarFlowSpec extends E2ESpec:
 
   private val Fapi2RedirectUri = "https://app.example.test/callback"
   private val ObjectLifetime = 60
+
   /** `FutureLeeway` of the verifier: how far ahead of the server's clock `nbf` and `iat` may be. */
   private val FutureLeeway = 60
 
