@@ -705,7 +705,15 @@ object BootstrapService:
       (
         RoleId("support"),
         localized("Support Engineer", "Инженер поддержки"),
-        List("users:read", "users:manage", "users:credentials", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
+        List(
+          "users:read",
+          "users:manage",
+          "users:credentials",
+          "oauth:read",
+          "access:read",
+          "security:read",
+          "resources:read",
+        ).map(Permission(_)) :+ accountPermission,
       ),
       (
         RoleId("frontend-developer"),

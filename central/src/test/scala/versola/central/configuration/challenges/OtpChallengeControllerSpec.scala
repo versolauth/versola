@@ -1,18 +1,18 @@
 package versola.central.configuration.challenges
 
-import versola.central.configuration.roles.RoleGrantGuard
-import versola.central.configuration.permissions.PermissionService
-import versola.central.configuration.clients.{ClientId, OAuthClientRecord, OAuthClientService}
-import versola.central.TestClients
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
-import versola.central.configuration.edges.EdgeService
-import versola.central.configuration.resources.ResourceService
+import versola.central.TestClients
 import versola.central.audit.{AuditHook, TestAuditHook}
+import versola.central.configuration.clients.{ClientId, OAuthClientRecord, OAuthClientService}
+import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.permissions.Permission
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.roles.{RoleId, RoleRecord, RoleRepository, RoleService}
-import versola.central.users.{UserId, UserService}
 import versola.central.configuration.tenants.TenantId
+import versola.central.users.{UserId, UserService}
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
 import versola.util.{JWT, Patch}
@@ -151,7 +151,9 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         response <- client.batched(withActor(requestWithAuth).addHeader(Header.Accept(MediaType.application.json)))
         verifyResult <- verify(response, service)
         settingsVerifyResult <- settingsVerify(response, challengeSettingsService)
-      yield assertTrue(response.status == expectedStatus) && verifyResult && settingsVerifyResult && roleVerify(roleRepository) && rolesVerify(roleServiceStub)
+      yield assertTrue(response.status == expectedStatus) && verifyResult && settingsVerifyResult && roleVerify(roleRepository) && rolesVerify(
+        roleServiceStub,
+      )
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
 
   private def upsertWithProfile(
@@ -243,7 +245,13 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Option.when(t == tenantId)(
             Map(
               // the role every registration is given by default exists in the tenant and grants nothing
-              ChallengeSettingsRecord.DefaultRoleId -> RoleRecord(ChallengeSettingsRecord.DefaultRoleId, tenantId, Map.empty, Set.empty, active = true),
+              ChallengeSettingsRecord.DefaultRoleId -> RoleRecord(
+                ChallengeSettingsRecord.DefaultRoleId,
+                tenantId,
+                Map.empty,
+                Set.empty,
+                active = true,
+              ),
               supportRoleId -> RoleRecord(supportRoleId, tenantId, Map.empty, held, active = true),
               adminRoleId -> RoleRecord(adminRoleId, tenantId, Map.empty, held + Permission("security:manage"), active = true),
             ).get(id),
@@ -360,7 +368,8 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       settingsSetup = service => service.getSettings.succeedsWith(Some(settings())) *> service.patchSettings.succeedsWith(()),
       settingsVerify = (_, service) =>
         val calls = service.patchSettings.times
-        ZIO.succeed(assertTrue(calls == 1)),
+        ZIO.succeed(assertTrue(calls == 1))
+      ,
       rolesVerify = roles => assertTrue(roles.findRole.calls == List((tenantId, supportRoleId))),
     ),
     controllerTestCase(
@@ -384,10 +393,13 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       request = asAdministrator(upsertWithProfile(None, defaultRoles = Set(ChallengeSettingsRecord.DefaultRoleId, adminRoleId))),
       expectedStatus = Status.Forbidden,
       settingsSetup = service =>
-        service.getSettings.succeedsWith(None) *> service.getSecurityProfile.succeedsWith(SecurityProfile.fapi2) *> service.upsertSettings.succeedsWith(()),
+        service.getSettings.succeedsWith(None) *> service.getSecurityProfile.succeedsWith(
+          SecurityProfile.fapi2,
+        ) *> service.upsertSettings.succeedsWith(()),
       settingsVerify = (_, service) =>
         val calls = service.upsertSettings.times
-        ZIO.succeed(assertTrue(calls == 0)),
+        ZIO.succeed(assertTrue(calls == 0))
+      ,
       rolesVerify = roles => assertTrue(roles.findRole.calls.toSet == Set((tenantId, ChallengeSettingsRecord.DefaultRoleId), (tenantId, adminRoleId))),
     ),
     controllerTestCase(
