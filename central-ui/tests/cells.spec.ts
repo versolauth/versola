@@ -136,6 +136,9 @@ test('a region is added to an existing partition without creating one', async ({
   await page.getByRole('button', { name: 'Add region' }).click();
   const region = panel(page, 'Add region');
   await expect(region.getByLabel('Partition *')).toHaveValue('kz');
+  // a central serves one partition: the one it has is the only choice, and no second one is offered
+  await expect(region.getByLabel('Partition *').locator('option')).toHaveText(['kz']);
+  await expect(region.getByLabel('Partition ID *')).toHaveCount(0);
   await region.getByLabel('Region ID *').fill('almaty');
   await expect(region.getByRole('alert')).toContainText('A region with this ID already exists.');
   await region.getByLabel('Region ID *').fill('aktau');

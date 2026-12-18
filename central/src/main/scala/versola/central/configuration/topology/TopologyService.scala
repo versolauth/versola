@@ -128,6 +128,9 @@ trait TopologyService:
     * its version, which two reads of two instants would not make. */
   def snapshot: Task[Topology]
 
+  /** The partition of this central. A second one, under any id, is a conflict: a central serves one partition. The two reads and the write are not one
+    * statement, so two operators who create two different partitions at the same instant on an empty central may both succeed; nothing else writes a
+    * partition, and the rule is kept here and not in the table. */
   def createPartition(record: PartitionRecord): IO[Throwable | TopologyError, Unit]
 
   /** In a partition that exists. */
@@ -362,8 +365,20 @@ object TopologyService:
     override def snapshot: Task[Topology] = repository.getTopology
 
     override def createPartition(record: PartitionRecord): IO[Throwable | TopologyError, Unit] =
-      repository.createPartition(record).flatMap: created =>
-        ZIO.fail(TopologyError.Conflict(s"partition '${record.id}' already exists")).unless(created).unit
+      for
+        existing <- repository.getPartitions
+        _ <- ZIO.fail(TopologyError.Conflict(s"partition '${record.id}' already exists")).when(existing.exists(_.id == record.id))
+        // A central serves one partition: a user is placed among all its open cells and is moved only inside a partition, so with a second one new users
+        // would be placed in cells they could never be moved out of. Another jurisdiction is a deployment of its own, with its own central.
+        _ <- ZIO.foreachDiscard(existing.headOption): held =>
+          ZIO.fail(
+            TopologyError.Conflict(
+              s"this central already has the partition '${held.id}': a central serves one partition, and another jurisdiction is a deployment of its own",
+            ),
+          )
+        created <- repository.createPartition(record)
+        _ <- ZIO.fail(TopologyError.Conflict(s"partition '${record.id}' already exists")).unless(created)
+      yield ()
 
     override def createRegion(record: RegionRecord): IO[Throwable | TopologyError, Unit] =
       for

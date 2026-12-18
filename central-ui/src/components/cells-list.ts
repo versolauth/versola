@@ -569,7 +569,7 @@ export class VersolaCellsList extends LitElement {
     const id = this.draftNewPartitionId.trim();
     if (!id) return this.submitted ? 'A partition ID is required.' : '';
     if (!validId(id)) return ID_RULE;
-    return this.partitions.some(partition => partition.id === id) ? 'A partition with this ID already exists.' : '';
+    return '';
   }
 
   private async handleSubmit(event: Event) {
@@ -1464,9 +1464,8 @@ export class VersolaCellsList extends LitElement {
               <select id="region-partition" class="compact-input" .value=${this.draftPartitionId} aria-describedby="region-partition-hint"
                 @change=${(e: Event) => this.draftPartitionId = (e.target as HTMLSelectElement).value}>
                 ${this.partitions.map(partition => html`<option value=${partition.id} ?selected=${partition.id === this.draftPartitionId}>${partition.id}</option>`)}
-                <option value=${NEW_PARTITION} ?selected=${this.draftPartitionId === NEW_PARTITION}>New partition…</option>
               </select>
-              <div class="hint" id="region-partition-hint">A partition is one jurisdiction, with its own issuer, keys and directory. A deployment has one.</div>
+              <div class="hint" id="region-partition-hint">A partition is one jurisdiction, with its own issuer, keys and directory. A deployment has one: another jurisdiction is a deployment of its own.</div>
             </div>` : ''}
           ${this.draftPartitionId === NEW_PARTITION ? this.field('region-new-partition', 'Partition ID *', this.draftNewPartitionId, this.newPartitionError,
             value => this.draftNewPartitionId = value, { placeholder: 'e.g. kz', hint: 'One jurisdiction, with its own issuer, keys and directory. Created with the region.', mono: true }) : ''}

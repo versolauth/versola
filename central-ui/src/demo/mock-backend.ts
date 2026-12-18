@@ -1681,6 +1681,15 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 409, contentType: 'text/plain', body: `partition '${payload.id}' already exists` });
         return;
       }
+      // a central serves one partition
+      if (state.partitions.length > 0) {
+        await route.fulfill({
+          status: 409,
+          contentType: 'text/plain',
+          body: `this central already has the partition '${state.partitions[0].id}': a central serves one partition, and another jurisdiction is a deployment of its own`,
+        });
+        return;
+      }
       state.partitions = [...state.partitions, { id: payload.id }];
       await route.fulfill({ status: 201, body: '' });
       return;

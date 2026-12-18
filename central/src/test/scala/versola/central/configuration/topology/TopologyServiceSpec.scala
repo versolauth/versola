@@ -174,9 +174,35 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
 
   def spec = suite("TopologyService")(
     suite("partitions and regions")(
-      test("a partition that already exists is a conflict") {
+      test("the first partition of a central is created") {
         val env = new Env
         for
+          _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
+          _ <- env.repository.createPartition.succeedsWith(true)
+          result <- env.service.createPartition(kz).either
+        yield assertTrue(result.isRight, env.repository.createPartition.calls == List(kz))
+      },
+      test("a partition that already exists is a conflict, and nothing is written") {
+        val env = new Env
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
+          result <- env.service.createPartition(kz).either
+        yield assertTrue(conflict(result), env.repository.createPartition.calls.isEmpty)
+      },
+      test("a second partition is a conflict that names the one the central has, and nothing is written: a central serves one partition") {
+        val env = new Env
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
+          result <- env.service.createPartition(PartitionRecord(PartitionId("uz"))).either
+        yield assertTrue(
+          result.left.exists { case TopologyError.Conflict(message) => message.contains(s"'${kz.id}'"); case _ => false },
+          env.repository.createPartition.calls.isEmpty,
+        )
+      },
+      test("a partition another writer stored between the check and the write is a conflict") {
+        val env = new Env
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
           _ <- env.repository.createPartition.succeedsWith(false)
           result <- env.service.createPartition(kz).either
         yield assertTrue(conflict(result))

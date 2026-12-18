@@ -29,9 +29,10 @@ object TopologyApiSpec extends CentralApiSpec:
   private def publicKey(kid: String): UIO[Json.Obj] =
     CellIdentity.generate(kid).flatMap(_.publicJwk).orDie
 
-  private def ids: UIO[Ids] =
+  /** The partition is the one the staged central has ([[CellStand.partition]]): a central serves one, so a case cannot make its own. */
+  private def ids(central: CentralApi): Task[Ids] =
     for
-      partition <- CentralApi.id("e2e-partition")
+      partition <- CellStand.partition(central)
       region <- CentralApi.id("e2e-region")
       otherRegion <- CentralApi.id("e2e-region")
       cell <- CentralApi.id("e2e-cell")
@@ -82,12 +83,28 @@ object TopologyApiSpec extends CentralApiSpec:
       central.delete("/configuration/regions", "regionId" -> ids.otherRegion)).ignore
 
   def spec = suite("Central API: topology")(
-    test("a partition, a region and a cell are registered, read back, changed and removed, in the order the rules allow") {
+    test("a central has one partition: the one it has is refused again, and a second one under another id is refused with 409 and not stored") {
       for
         central <- api
-        ids <- ids
+        ids <- ids(central)
+        other <- CentralApi.id("e2e-partition")
+        again <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
+        second <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(other)))
+        region <- central.post("/configuration/regions", region(ids.region, other))
+        stored <- central.get("/configuration/topology").flatMap(_.obj).map(_.objs("partitions").flatMap(_.str("id")))
+      yield assertTrue(again.status == Status.Conflict).label("the same id") &&
+        assertTrue(
+          second.status == Status.Conflict,
+          second.body.contains(ids.partition),
+        ).label(s"another id names the one that exists: ${second.body}") &&
+        assertTrue(region.status == Status.BadRequest).label("no region is made in a partition that was refused") &&
+        assertTrue(stored == Chunk(ids.partition)).label("one partition is stored")
+    },
+    test("a region and a cell are registered, read back, changed and removed, in the order the rules allow") {
+      for
+        central <- api
+        ids <- ids(central)
         result <- (for
-          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
           _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
           _ <- created(central, "/configuration/cells", cell(ids.cell, ids.region, ids.key))
           listed <- cells(central)
@@ -122,9 +139,8 @@ object TopologyApiSpec extends CentralApiSpec:
     test("a cell created in any state but closed is refused with 400, and nothing is registered") {
       for
         central <- api
-        ids <- ids
+        ids <- ids(central)
         result <- (for
-          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
           _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
           open <- central.post("/configuration/cells", cell(ids.cell, ids.region, ids.key, state = "open"))
           listed <- cells(central)
@@ -135,9 +151,8 @@ object TopologyApiSpec extends CentralApiSpec:
     test("a cell is refused in a region that does not exist, with a negative weight, and with a mutual-TLS address without TLS") {
       for
         central <- api
-        ids <- ids
+        ids <- ids(central)
         result <- (for
-          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
           _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
           noRegion <- central.post("/configuration/cells", cell(ids.cell, ids.otherRegion, ids.key))
           negative <- central.post("/configuration/cells", cell(ids.cell, ids.region, ids.key, weight = -1))
@@ -154,9 +169,8 @@ object TopologyApiSpec extends CentralApiSpec:
     test("a cell is refused with no key, with a key that is not a public RSA key, and with a key another cell holds") {
       for
         central <- api
-        ids <- ids
+        ids <- ids(central)
         result <- (for
-          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
           _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
           withoutKeys = Json.Obj(cell(ids.cell, ids.region, ids.key).fields.filterNot(_._1 == "publicKeys"))
           noField <- central.post("/configuration/cells", withoutKeys)
@@ -199,10 +213,9 @@ object TopologyApiSpec extends CentralApiSpec:
     test("an edge of the operator is put in a region and syncs the cells with its own region; a partner's edge is refused them") {
       for
         central <- api
-        ids <- ids
+        ids <- ids(central)
         tenantId <- CentralApi.id("e2e-tenant")
         result <- (for
-          _ <- created(central, "/configuration/partitions", Json.Obj("id" -> Json.Str(ids.partition)))
           _ <- created(central, "/configuration/regions", region(ids.region, ids.partition))
           _ <- created(central, "/configuration/cells", cell(ids.cell, ids.region, ids.key))
           own <- createFirstParty(central, tenantId)

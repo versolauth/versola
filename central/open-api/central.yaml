@@ -3177,6 +3177,9 @@ paths:
     post:
       tags: [Topology]
       summary: Create a partition
+      description: |
+        Creates the partition of this central. A central serves one partition: a second one, under any id, is refused with `409`.
+        Another jurisdiction is a deployment of its own, with its own central.
       operationId: createPartition
       requestBody:
         required: true
@@ -3190,7 +3193,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: A partition with this id already exists.
+          description: This central already has a partition, with this id or another.
 
   /configuration/regions:
     post:

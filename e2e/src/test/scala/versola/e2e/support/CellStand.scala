@@ -163,6 +163,20 @@ object CellStand:
   private val StartTimeout = 4.minutes
 
   private val Partition = "e2e-stand"
+
+  /** The partition of the staged central: the one it has, or [[Partition]], created now. A central serves one partition, so every spec that registers a
+    * region or a cell does it in this one, whichever spec ran first. */
+  def partition(central: CentralApi): Task[String] =
+    def held = central.get("/configuration/topology").flatMap(_.obj).map(_.objs("partitions").headOption.flatMap(_.str("id")))
+    held.flatMap:
+      case Some(id) => ZIO.succeed(id)
+      case None =>
+        // a spec that runs at the same time may have created it meanwhile: the conflict is not an error, and the one that is stored is the answer
+        central.post(
+          "/configuration/partitions",
+          Json.Obj("id" -> Json.Str(Partition)),
+        ).flatMap(accepted("the stand's partition", _, Status.Conflict)) *>
+          held.someOrFail(RuntimeException("central has no partition after one was created"))
   private val Region = "e2e-stand-region"
 
   /** `postgres { url, user, password }` of the running auth's `env.conf`: the server the second cell's database is made on. */
@@ -389,9 +403,8 @@ object CellStand:
     ZIO.acquireRelease(
       for
         _ <- remove
-        partition <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(Partition)))
-        _ <- accepted("the stand's partition", partition, Status.Conflict)
-        region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(Partition)))
+        partition <- partition(central)
+        region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(partition)))
         _ <- accepted("the stand's region", region)
         one <- central.post("/configuration/cells", closed(first))
         _ <- accepted("the first cell", one)
@@ -414,9 +427,8 @@ object CellStand:
       firstKey <- CellIdentity.stagedAuth(config)
       firstPublicKey <- firstKey.publicJwk
       pin <- pinOf(config)
-      partition <- central.post("/configuration/partitions", Json.Obj("id" -> Json.Str(Partition)))
-      _ <- accepted("the stand's partition", partition, Status.Conflict)
-      region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(Partition)))
+      partition <- partition(central)
+      region <- central.post("/configuration/regions", Json.Obj("id" -> Json.Str(Region), "partitionId" -> Json.Str(partition)))
       _ <- accepted("the stand's region", region, Status.Conflict)
       one <- central.post(
         "/configuration/cells",
