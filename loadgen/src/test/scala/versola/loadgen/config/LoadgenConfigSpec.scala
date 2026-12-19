@@ -253,7 +253,7 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           config.provision.map(_.paymentAmountThreshold) == Some(1000000L),
           config.provision.exists(_.provisionerSecret.nonEmpty),
           config.provision.exists(_.provisionerPrivateKey.isEmpty),
-          config.seed.map(_.auth.url) == Some("jdbc:postgresql://auth-db:5432/auth"),
+          config.seed.flatMap(_.auth).map(_.url) == Some("jdbc:postgresql://auth-db:5432/auth"),
           config.seed.map(_.central.user) == Some("central"),
           config.seed.map(_.tenantId) == Some("loadgen-standard"),
           config.seed.map(_.shardCount) == Some(8),
@@ -515,6 +515,44 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
             .exit
         yield assertTrue(noHashers.isFailure, negativeHashers.isFailure, noBatch.isFailure)
       },
+      // versolauth/versola#1080. A file written before cells existed names none of the three keys.
+      test("a config that names no cell and no issuer address decodes as a deployment with one auth") {
+        for config <- loadConfig(hocon)
+        yield assertTrue(
+          config.population.cells.isEmpty,
+          config.seed.exists(_.cells.isEmpty),
+          config.seed.map(SeedConfig.targets(_).map(_.cell)) == Some(List(None)),
+          config.targets.issuerUrl.isEmpty,
+          config.targets.oidcUrl == "http://auth:8080",
+        )
+      },
+      test("decodes the cells of the plan, a database for each, and the issuer address") {
+        for config <- loadConfig(withCells(hocon))
+        yield assertTrue(
+          config.population.cells.map(cell => (cell.id: String, cell.share)) == List(("eu-1", 0.7), ("eu-2", 0.3)),
+          config.seed.flatMap(_.auth).isEmpty,
+          config.seed.map(SeedConfig.targets(_).map(target => (target.cell.map(id => id: String), target.database.url))) == Some(
+            List(
+              (Some("eu-1"), "jdbc:postgresql://auth-eu-1-db:5432/auth"),
+              (Some("eu-2"), "jdbc:postgresql://auth-eu-2-db:5432/auth"),
+            ),
+          ),
+          config.targets.issuerUrl == Some("https://id.example.test"),
+          config.targets.oidcUrl == "https://id.example.test",
+          // still read: `role = antifraud` addresses an auth itself
+          config.targets.authUrl == "http://auth:8080",
+        )
+      },
+      // Both, and the seeder would have to guess which database a user of no cell goes to; neither, and it has none.
+      test("rejects a seed that names both auth and cells, neither, a cell twice, or a cell id no cell could have") {
+        for
+          both <- loadConfig(withCells(hocon).replace("  central {", seedAuth + "\n  central {")).exit
+          neither <- loadConfig(hocon.replace(seedAuth, "")).exit
+          twice <- loadConfig(withCells(hocon).replace("""{ id = "eu-2", auth""", """{ id = "eu-1", auth""")).exit
+          misspelt <- loadConfig(withCells(hocon).replace("""{ id = "eu-2", share""", """{ id = "EU 2", share""")).exit
+          valid <- loadConfig(withCells(hocon)).exit
+        yield assertTrue(both.isFailure, neither.isFailure, twice.isFailure, misspelt.isFailure, valid.isSuccess)
+      },
       test("decodes a coordinator config, which owns no shard") {
         for config <- TypesafeConfigProvider
             .fromHoconString(
@@ -713,6 +751,42 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
        |  ]
        |}
        |""".stripMargin
+
+  private val seedAuth =
+    """  auth {
+      |    url      = "jdbc:postgresql://auth-db:5432/auth"
+      |    user     = "auth"
+      |    password = "authpass"
+      |  }""".stripMargin
+
+  /** The same campaign against a deployment with two cells behind one issuer address. */
+  private def withCells(source: String): String =
+    val changed = source
+      .replace(
+        seedAuth,
+        """  cells = [
+          |    { id = "eu-1", auth { url = "jdbc:postgresql://auth-eu-1-db:5432/auth", user = "auth", password = "authpass" } },
+          |    { id = "eu-2", auth { url = "jdbc:postgresql://auth-eu-2-db:5432/auth", user = "auth", password = "authpass" } },
+          |  ]""".stripMargin,
+      )
+      .replace(
+        "population {",
+        """population {
+          |  cells = [
+          |    { id = "eu-1", share = 0.7 },
+          |    { id = "eu-2", share = 0.3 },
+          |  ]""".stripMargin,
+      )
+      .replace(
+        """  auth-url    = "http://auth:8080"""",
+        """  auth-url    = "http://auth:8080"
+          |  issuer-url  = "https://id.example.test"""".stripMargin,
+      )
+    require(
+      changed.contains("auth-eu-2-db") && changed.contains("issuer-url") && changed.contains("share = 0.3"),
+      "the fixture no longer has what withCells replaces",
+    )
+    changed
 
   private def loadConfig(source: String) =
     TypesafeConfigProvider.fromHoconString(source).kebabCase.load(loadgenConfigDescriptor)

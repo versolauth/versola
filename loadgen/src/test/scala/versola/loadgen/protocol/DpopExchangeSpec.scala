@@ -66,6 +66,38 @@ object DpopExchangeSpec extends ZIOSpecDefault:
   private def key = DpopKeyPool.derive("exchange-spec", 1).map(_.keyFor(0L))
 
   def spec = suite("the DPoP token exchange")(
+    // auth checks `htu` against the issuer it publishes. Behind an edge that serves the issuer, that is the edge's
+    // address, and it is also the only address that reaches the cell of every user.
+    // The test client routes by path alone, so where the request went is read off the proof: `htu` is the endpoint
+    // the client was built with, the one it dialled.
+    test("with an issuer address the proof names the issuer's token endpoint, not auth's") {
+      val issuer = "http://issuer.test"
+      for
+        proofs <- Ref.make(Vector.empty[String])
+        _ <- TestClient.addRoutes(
+          Routes(
+            Method.POST / "token" -> handler: (request: Request) =>
+              proofs.update(_ ++ request.rawHeader("DPoP").toVector).as(Response.json(tokens)),
+          ),
+        )
+        client <- ZIO.service[Client]
+        auth <- HttpAuthClient.make(client, targets.copy(issuerUrl = Some(issuer)), StubSut.registry, StubSut.requestTimeout)
+        direct <- HttpAuthClient.make(client, targets, StubSut.registry, StubSut.requestTimeout)
+        signing <- key
+        _ <- auth.exchangeRefresh(RefreshToken("rt-1"), StubSut.publicClient.creds, Some(signing))
+        _ <- direct.exchangeRefresh(RefreshToken("rt-1"), StubSut.publicClient.creds, Some(signing))
+        signed <- proofs.get
+        throughIssuer <- verify(signed(0), uri = issuer + "/token")
+        atAuth <- verify(signed(1))
+        // the proof made for the issuer is not one for auth's own address
+        crossed <- verify(signed(0)).exit
+      yield assertTrue(
+        signed.size == 2,
+        throughIssuer.jkt == signing.jkt,
+        atAuth.jkt == signing.jkt,
+        crossed.isFailure,
+      )
+    },
     test("sends no proof at all on a bearer run") {
       for
         endpoint <- endpointAnswering()

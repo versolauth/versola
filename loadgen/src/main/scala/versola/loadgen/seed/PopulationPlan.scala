@@ -3,7 +3,7 @@ package versola.loadgen.seed
 import versola.loadgen.config.PopulationConfig
 import versola.loadgen.model.*
 import versola.loadgen.scheduler.ShardAssignment
-import versola.util.Phone
+import versola.util.{Phone, RoutingKey}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -113,6 +113,18 @@ object PopulationPlan:
       lastSeenAt = None,
     )
 
+  /** The cell a user lives in (versolauth/versola#1080): `None` for a deployment without cells, else one of
+    * `population.cells`, drawn like every other cohort -- from the id alone, under a salt of its own, so that it is
+    * independent of the shard and of the other draws, and a re-run, a resumed run and a driver all name the same cell
+    * for an id without looking anything up.
+    *
+    * Not central's own placement: that is a hash keyed by the MAC of the address, which only a holder of
+    * `directory-secret` can compute, and it decides only where an address nobody holds goes. For a seeded user the
+    * directory row is the answer, and the seeder writes it from this.
+    */
+  def cellOf(config: PopulationConfig, id: Long): Option[RoutingKey.CellId] =
+    Option.when(config.cells.nonEmpty)(draw(id, CellSalt, cellShares(config)))
+
   /** Rejects the population mixes that produce a campaign whose load is not the one configured,
     * rather than letting the last cohort silently absorb the difference. Called once, before any
     * hashing; the seeder's cost centre is downstream of it.
@@ -156,7 +168,27 @@ object PopulationPlan:
       _ <- sharesSumToOne("platform", platformShares(config))
       _ <- sharesSumToOne("credentials", credentialShares(config))
       _ <- sharesSumToOne("roles", roleShares(config))
+      _ <- Either.cond(
+        config.cells.map(_.id).distinct.size == config.cells.size,
+        (),
+        "population.cells names a cell twice",
+      )
+      _ <- if config.cells.isEmpty then Right(()) else sharesSumToOne("cells", cellShares(config))
     yield ()
+
+  /** The plan and the seeder's databases have to name the same cells: a cell of the plan with no database has users
+    * with nowhere to go, and a database of no cell of the plan would be cleared and checked and never written.
+    */
+  def validateCells(config: PopulationConfig, seeded: List[RoutingKey.CellId]): Either[String, Unit] =
+    val planned = config.cells.map(_.id)
+    Either.cond(
+      planned.toSet == seeded.toSet,
+      (),
+      s"population.cells names ${describe(planned)} and seed.cells names ${describe(seeded)}: they must be the same cells",
+    )
+
+  private def describe(cells: List[RoutingKey.CellId]): String =
+    if cells.isEmpty then "no cell" else cells.mkString(", ")
 
   /** HOCON names the activity cohorts as free text (`population.classes[].name`) while the store
     * codes them as an enum, so the two have to be reconciled somewhere. Here, by exact name, and
@@ -186,6 +218,9 @@ object PopulationPlan:
 
   private def roleShares(config: PopulationConfig): List[(UserRole, Double)] =
     List(UserRole.RetailUser -> config.roles.retailUser, UserRole.RetailBasic -> config.roles.retailBasic)
+
+  private def cellShares(config: PopulationConfig): List[(RoutingKey.CellId, Double)] =
+    config.cells.map(cell => cell.id -> cell.share)
 
   /** Picks a cohort by where `hash(id, salt)` falls in the cumulative shares. The last cohort
     * absorbs floating-point rounding, which is safe only because [[validate]] has already
@@ -220,6 +255,7 @@ object PopulationPlan:
   private val PlatformSalt = 0x5ca1ab1e00000002L
   private val CredentialSalt = 0x5ca1ab1e00000003L
   private val RoleSalt = 0x5ca1ab1e00000004L
+  private val CellSalt = 0x5ca1ab1e00000005L
 
   /** 10,000 buckets resolves a share to 0.01%, one order of magnitude finer than the smallest
     * share the design doc's mixes use (`retail-basic` at 10%, `dormant` at 10%).

@@ -3,6 +3,7 @@ package versola.loadgen.seed
 import versola.loadgen.config.*
 import versola.loadgen.model.*
 import versola.loadgen.store.StoreCodes
+import versola.util.{Base64, RoutingKey}
 import zio.test.*
 
 /** The `COPY` encoding, away from a database.
@@ -32,7 +33,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
   private val directoryKey = versola.util.IdentifierDirectory.deriveKey(Array.fill(16)(4.toByte))
 
   private def seeded(id: Long): SeededUser =
-    SeededUser(PopulationPlan.userOf(population, 8, id), None, None, None)
+    SeededUser(user = PopulationPlan.userOf(population, 8, id), password = None, passkey = None, refreshToken = None, cell = None)
 
   /** Counts CSV fields the way Postgres' reader does: commas outside quotes. */
   private def fields(row: String): Int =
@@ -55,6 +56,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
     // first refresh is checked against `cnf.jkt`, so a NULL there is a session that cannot resume.
     test("a warm refresh token carries the user's DPoP thumbprint as cnf, and none on a bearer campaign") {
       def material(jkt: Option[String]) = RefreshTokenMaterial(
+        cell = None,
         rawToken = Array.fill(32)(6.toByte),
         tokenMac = Array.fill(32)(7.toByte),
         sessionMac = Array.fill(32)(8.toByte),
@@ -79,11 +81,64 @@ object SeedRowsSpec extends ZIOSpecDefault:
         fields(row(Some("thumb-1"))) == SutSchema.refreshTokens.columns.size,
       )
     },
+    // A cell issues a refresh token as `v1.<cell>.<base64url>` and keys it on the UTF-8 of that whole string, so the
+    // prefix is under the MAC. A seeded token has to be that, or edge cannot tell which cell holds it.
+    test("a warm token of a cell is presented under the cell's routing key, and one without a cell is plain base64url") {
+      val eu2 = RoutingKey.CellId.parse("eu-2").fold(reason => throw AssertionError(reason), identity)
+      val random = Array.tabulate(32)(index => (index * 3 + 1).toByte)
+      def material(cell: Option[RoutingKey.CellId]) = RefreshTokenMaterial(
+        cell = cell,
+        rawToken = RoutingKey.Bytes.issue(cell, random),
+        tokenMac = Array.fill(32)(7.toByte),
+        sessionMac = Array.fill(32)(8.toByte),
+        familyId = Array.fill(16)(9.toByte),
+        publicSessionId = Array.fill(16)(10.toByte),
+        dpopJkt = None,
+      )
+      val routed = material(Some(eu2))
+      val plain = material(None)
+      val session = SeedRows.vuSessions(seeded(1L), routed, clientId = "mobile-otp", now = now, refreshExpiresAt = now.plusSeconds(60))
+      val stored = SeedRows.refreshTokens(
+        seeded = seeded(1L),
+        material = routed,
+        clientId = "mobile-otp",
+        audience = List("https://core.example"),
+        scope = List("openid"),
+        amr = List("otp"),
+        now = now,
+        expiresAt = now.plusSeconds(60),
+      )
+      assertTrue(
+        routed.presented == "v1.eu-2." + Base64.urlEncode(random),
+        RoutingKey.decode(routed.presented).map(_.cell) == Right(Some(eu2)),
+        // what auth keys on when the driver presents it: the bytes the seeder took the MAC of
+        RoutingKey.Bytes.parse(routed.presented).exists(_.sameElements(routed.rawToken)),
+        routed.publicSessionIdText == "v1.eu-2." + Base64.urlEncode(routed.publicSessionId),
+        session.contains(routed.presented),
+        stored.contains(routed.publicSessionIdText),
+        plain.presented == Base64.urlEncode(random),
+        plain.rawToken.sameElements(random),
+        plain.publicSessionIdText == Base64.urlEncode(plain.publicSessionId),
+      )
+    },
+    test("the directory row names the user's cell, and no cell without cells") {
+      val eu1 = RoutingKey.CellId.parse("eu-1").fold(reason => throw AssertionError(reason), identity)
+      val inCell = SeedRows.userDirectory(seeded(1L).copy(cell = Some(eu1)))
+      val inNone = SeedRows.userDirectory(seeded(1L))
+      assertTrue(
+        inCell == "\"" + PopulationPlan.sutUserIdOf(1L) + "\",\"eu-1\"",
+        // an unquoted empty field, which is what the COPY reads as NULL
+        inNone == "\"" + PopulationPlan.sutUserIdOf(1L) + "\",",
+        fields(inCell) == SutSchema.userDirectory.columns.size,
+        fields(inNone) == SutSchema.userDirectory.columns.size,
+      )
+    },
     test("every rendered row has exactly as many fields as SutSchema declares columns") {
       val user = seeded(1L)
       val password = HashedPassword(1L, versola.util.Salt(Array.fill(16)(1.toByte)), versola.util.MAC(Array.fill(32)(2.toByte)))
       val passkey = PasskeyMaterial(Array.fill(32)(3.toByte), versola.util.Secret(Array.fill(64)(4.toByte)), Array.fill(77)(5.toByte))
       val refreshToken = RefreshTokenMaterial(
+        cell = None,
         rawToken = Array.fill(32)(6.toByte),
         tokenMac = Array.fill(32)(7.toByte),
         sessionMac = Array.fill(32)(8.toByte),
@@ -121,7 +176,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
         SutSchema.copyStatement(SutSchema.users) ==
           "COPY users (id, phone, claims) FROM STDIN WITH (FORMAT csv, NULL '')",
         SutSchema.copyStatement(SutSchema.userDirectory) ==
-          "COPY user_directory (user_id) FROM STDIN WITH (FORMAT csv, NULL '')",
+          "COPY user_directory (user_id, cell_id) FROM STDIN WITH (FORMAT csv, NULL '')",
         SutSchema.copyStatement(SutSchema.identifierDirectory) ==
           "COPY identifier_directory (kind, mac, user_id) FROM STDIN WITH (FORMAT csv, NULL '')",
       )
@@ -177,7 +232,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
         credential = CredentialKind.Passkey,
         role = UserRole.RetailBasic,
       )
-      val rendered = SeedRows.vuUsers(SeededUser(user, None, None, None)).split(',').toList
+      val rendered = SeedRows.vuUsers(SeededUser(user = user, password = None, passkey = None, refreshToken = None, cell = None)).split(',').toList
       assertTrue(
         rendered(4) == s""""${StoreCodes.activityClass.encode(ActivityClass.Dormant)}"""",
         rendered(5) == s""""${StoreCodes.platform.encode(Platform.Web)}"""",
@@ -248,7 +303,12 @@ object SeedRowsSpec extends ZIOSpecDefault:
         def execute(statement: String): zio.Task[Unit] = zio.ZIO.unit
         def atomically[A](effect: zio.Task[A]): zio.Task[A] = effect
 
-      val writer = SutWriter(short, short, PopulationConfig.DefaultPhonePrefix, directoryKey)
+      val writer = SutWriter(
+        auth = List(SutWriter.CellSink(None, short)),
+        central = short,
+        phonePrefix = PopulationConfig.DefaultPhonePrefix,
+        directoryKey = directoryKey,
+      )
       writer
         .write(zio.Chunk(seeded(1L), seeded(2L)), "default", now, 1L, 3L, None)
         .exit

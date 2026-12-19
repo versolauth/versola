@@ -2,7 +2,7 @@ package versola.loadgen.seed
 
 import versola.loadgen.model.{CredentialKind, Platform, SessionKind, VirtualUser}
 import versola.loadgen.store.StoreCodes
-import versola.util.IdentifierDirectory
+import versola.util.{IdentifierDirectory, RoutingKey}
 
 import java.time.Instant
 import java.util.UUID
@@ -16,6 +16,9 @@ case class SeededUser(
     password: Option[HashedPassword],
     passkey: Option[PasskeyMaterial],
     refreshToken: Option[RefreshTokenMaterial],
+    /** [[PopulationPlan.cellOf]] of the user: which `auth` database its rows go to and what central's directory
+      * says. `None` in a deployment without cells. */
+    cell: Option[RoutingKey.CellId],
 ):
   /** Set by [[PopulationPlan.userOf]] for every seeded user; unwrapped here rather than at four
     * call sites. A `VirtualUser` with no `sutUserId` has not been seeded, which is a defect in
@@ -135,7 +138,7 @@ object SeedRows:
       .nullValue()
       .nullValue()
       .bytes(material.sessionMac)
-      .text(base64Url(material.publicSessionId))
+      .text(material.publicSessionIdText)
       .uuid(seeded.sutUserId)
       .text(clientId)
       .textArray(audience)
@@ -181,7 +184,7 @@ object SeedRows:
       .long(user.id)
       .short(StoreCodes.sessionKind.encode(SessionKind.MobileToken))
       .text(clientId)
-      .text(base64Url(material.rawToken))
+      .text(material.presented)
       .nullValue()
       .nullValue()
       .instant(now)
@@ -239,10 +242,12 @@ object SeedRows:
   private def base64Url(bytes: Array[Byte]): String =
     java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
 
-  /** `user_directory (user_id)`: the cell is left null, the user is in the one `auth` under test. */
+  /** `user_directory (user_id, cell_id)`: the cell that holds the user, as central names it for every question about
+    * where a user is. Null without cells: the user is in the one `auth` under test. */
   def userDirectory(seeded: SeededUser): String =
     CopyRow.empty
       .uuid(seeded.sutUserId)
+      .optionalText(seeded.cell)
       .render
 
   /** `identifier_directory (kind, mac, user_id)`, the MAC central itself computes for this phone. */

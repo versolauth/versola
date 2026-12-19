@@ -1,7 +1,7 @@
 package versola.loadgen.seed
 
 import versola.loadgen.protocol.DpopKeyPool
-import versola.util.{Secret, SecureRandom, SecurityService}
+import versola.util.{RoutingKey, Secret, SecureRandom, SecurityService}
 import zio.{Chunk, Task, ZIO}
 
 /** Mints [[RefreshTokenMaterial]] in bulk for the mobile cohort's warm sessions (§10 step 6).
@@ -21,17 +21,20 @@ final class BulkTokenMinter(
     parallelism: Int,
     dpop: Option[DpopKeyPool],
 ):
-  def mintAll(ids: Chunk[Long]): Task[Chunk[(Long, RefreshTokenMaterial)]] =
+  /** @param users the ids to mint for, each with the cell that holds the user (`None` without cells) */
+  def mintAll(users: Chunk[(Long, Option[RoutingKey.CellId])]): Task[Chunk[(Long, RefreshTokenMaterial)]] =
     ZIO
-      .foreachPar(ids): id =>
+      .foreachPar(users): (id, cell) =>
         for
-          rawToken <- secureRandom.nextBytes(32)
+          random <- secureRandom.nextBytes(32)
+          rawToken = RoutingKey.Bytes.issue(cell, random)
           rawSessionId <- secureRandom.nextBytes(32)
           familyId <- secureRandom.nextBytes(16)
           publicSessionId <- secureRandom.nextBytes(16)
           tokenMac <- security.mac(Secret(rawToken), refreshTokensSecret)
           sessionMac <- security.mac(Secret(rawSessionId), sessionsSecret)
         yield id -> RefreshTokenMaterial(
+          cell = cell,
           rawToken = rawToken,
           tokenMac = tokenMac,
           sessionMac = sessionMac,

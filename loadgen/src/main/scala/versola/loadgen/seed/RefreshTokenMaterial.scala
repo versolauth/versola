@@ -1,5 +1,6 @@
 package versola.loadgen.seed
 
+import versola.util.{Base64, RoutingKey}
 import zio.Duration
 
 /** The campaign-wide values a warm session's `refresh_tokens` row needs and that this package has
@@ -37,10 +38,16 @@ case class WarmSessionConfig(
   * here come from auth's own [[versola.util.SecurityService.mac]], not from anything the seeder
   * computes itself: see [[BulkTokenMinter]].
   *
+  * @param cell
+  *   the cell that holds the user, `None` in a deployment without cells. A cell issues its opaque values under its
+  *   routing key (`v1.<cell>.`, [[RoutingKey]]), which is how `edge` sends a refresh to the cell that holds the
+  *   token; a seeded token is issued the same way, or its first refresh is placed in any cell, answered `moved` and
+  *   sent again, and a campaign would measure that detour on every warm session.
   * @param rawToken
-  *   the 32 bytes the driver will present verbatim as `refresh_token` on its first resume
-  *   (`AuthPropertyGenerator.nextRefreshToken`'s own shape) -- stored, base64url-encoded, in
-  *   `vu_sessions.refresh_token` so the emulator's own store can hand it back.
+  *   the bytes auth keys the token on, in `RefreshToken`'s own shape: 32 random bytes without a cell, and with one
+  *   the UTF-8 of `v1.<cell>.<base64url of 32 random bytes>` ([[RoutingKey.Bytes.issue]]). What the driver presents
+  *   as `refresh_token` on its first resume is [[presented]], stored in `vu_sessions.refresh_token` so the emulator's
+  *   own store can hand it back.
   * @param tokenMac
   *   `MAC(rawToken, refreshTokensSecret)`, exactly what auth recomputes on the incoming request
   *   and looks `refresh_tokens.id` up by. Getting this wrong is silent until the first refresh:
@@ -57,7 +64,7 @@ case class WarmSessionConfig(
   * @param publicSessionId
   *   16 random bytes for `refresh_tokens.public_session_id`, in
   *   [[AuthPropertyGenerator.nextPublicSessionId]]'s own shape -- observability-only on the
-  *   refresh path (`Observability.setSessionId`), never looked up.
+  *   refresh path (`Observability.setSessionId`), never looked up. Stored as [[publicSessionIdText]].
   * @param dpopJkt
   *   the RFC 7638 thumbprint of the DPoP key [[versola.loadgen.protocol.DpopKeyPool.keyFor]]
   *   assigns this user, written as `refresh_tokens.cnf = {"jkt": ...}`. `None` on a bearer
@@ -67,10 +74,18 @@ case class WarmSessionConfig(
   *   sender-constrained refresh refuses the unbound row outright.
   */
 case class RefreshTokenMaterial(
+    cell: Option[RoutingKey.CellId],
     rawToken: Array[Byte],
     tokenMac: Array[Byte],
     sessionMac: Array[Byte],
     familyId: Array[Byte],
     publicSessionId: Array[Byte],
     dpopJkt: Option[String],
-)
+):
+  /** The string a client holds for [[rawToken]]: base64url of the random bytes, or the routed string itself. */
+  def presented: String = RoutingKey.Bytes.present(rawToken)
+
+  /** `PublicSessionId.issue`'s form: base64url, under the cell's routing key when there is a cell. */
+  def publicSessionIdText: String =
+    val encoded = Base64.urlEncode(publicSessionId)
+    cell.fold(encoded)(RoutingKey.encode(_, encoded))
