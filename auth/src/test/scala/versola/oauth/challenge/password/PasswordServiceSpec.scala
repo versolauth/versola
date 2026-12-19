@@ -11,6 +11,7 @@ import versola.oauth.conversation.otp.{EmailOtpProvider, SmsOtpProvider}
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.user.UserRepository
 import versola.user.model.{UserId, UserRecord}
+import versola.user.move.DepartureRefusal
 import versola.util.*
 import zio.*
 import zio.prelude.EqualOps
@@ -245,6 +246,17 @@ object PasswordServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.passwordRepo.create.failsWith(PasswordHistoryChanged)
           result <- env.service.setPassword(userId, password, PasswordChangeEffect.Untouched).exit
         yield assert(result)(fails(equalTo(PasswordReuseError(3))))
+      },
+      test("fails with the refusal, and does not try again, when the repository refuses because the user's move began after the check") {
+        for
+          secureRandom <- ZIO.service[SecureRandom]
+          env = Env(secureRandom)
+          _ <- env.configuration.getPasswordHistorySettings.succeedsWith(PasswordHistorySettings(historySize = 5, numDifferent = 3))
+          _ <- env.passwordRepo.list.succeedsWith(Vector.empty)
+          _ <- env.securityService.hashPassword.succeedsWith(testHash)
+          _ <- env.passwordRepo.create.failsWith(DepartureRefusal.Moved("kz-2"))
+          result <- env.service.setPassword(userId, password, PasswordChangeEffect.Untouched).either
+        yield assertTrue(result == Left(DepartureRefusal.Moved("kz-2")), env.passwordRepo.create.calls.size == 1)
       },
       test("gives up when the history keeps changing under it") {
         for

@@ -19,6 +19,7 @@ import versola.oauth.session.model.{
   UserDevice,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureRefusal, RecordingDepartures, UserDepartures}
 import versola.util.audit.AuditOutcome
 import versola.util.{MAC, UnitSpecBase}
 import zio.*
@@ -101,8 +102,11 @@ object LogoutServiceSpec extends UnitSpecBase:
   private val logoutUriB = URL.decode("https://rp-b.example/logout").toOption.get
     .addQueryParams(List("iss" -> TestEnvConfig.coreConfig.jwt.issuer, "sid" -> publicSessionId1))
 
-  class Env:
+  class Env(departures: UserDepartures = UserDepartures.none):
     val sessionService = stub[SessionService]
+    // The session the logout names is the user's: asked for before it is ended (versolauth/versola#1051).
+    sessionService.find.returnsWith(ZIO.succeed(Some(sessionInfo1)))
+    sessionService.findOwner.returnsWith(ZIO.succeed(Some(userId)))
     val configuration = stub[OAuthConfigurationService]
     val outbox = stub[BackChannelOutbox]
     val audit = CapturingAuditEvents.shared()
@@ -112,6 +116,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       TestEnvConfig.coreConfig,
       outbox,
       audit,
+      departures,
     )
 
   private val agent = UserAgentRecord(
@@ -139,27 +144,105 @@ object LogoutServiceSpec extends UnitSpecBase:
 
   def spec = suite("LogoutService")(
     suite("logout")(
+      test(
+        "a user who is leaving keeps the session: refused as leaving, by the cookie's session and by the public id, and nothing is ended or sent",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map(userId -> DepartureRefusal.Leaving), tokensTo = None)
+          env = Env(departures)
+          byCookie <- env.service.logout(Right(rawSessionId), Some(redirectUri), None).either
+          byHint <- env.service.logout(Left(publicSessionId1), Some(redirectUri), None).either
+          asked <- departures.asked
+        yield assertTrue(
+          byCookie == Left(DepartureRefusal.Leaving),
+          byHint == Left(DepartureRefusal.Leaving),
+          asked == List(s"user:$userId", s"user:$userId"),
+          env.sessionService.invalidateOwned.calls.isEmpty,
+          env.outbox.submit.calls.isEmpty,
+        )
+      },
+      test(
+        "a session the repository refuses to end because the user's move began after the check is refused as that check refuses it, and nothing is sent",
+      ) {
+        for
+          departures <- RecordingDepartures.make(Map.empty, tokensTo = None)
+          env = Env(departures)
+          _ <- env.sessionService.invalidateOwned.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.logout(Left(publicSessionId1), Some(redirectUri), None).either
+          _ <- env.sessionService.invalidateOwned.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.logout(Left(publicSessionId1), Some(redirectUri), None).either
+        yield assertTrue(
+          leaving == Left(DepartureRefusal.Leaving),
+          moved == Left(DepartureRefusal.Moved("kz-2")),
+          env.outbox.submit.calls.isEmpty,
+        )
+      },
+      test("a user who is served has the session ended as before, and is asked for once") {
+        for
+          departures <- RecordingDepartures.make(Map.empty, tokensTo = None)
+          env = Env(departures)
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
+          _ <- env.configuration.find.succeedsWith(None)
+          result <- env.service.logout(Left(publicSessionId1), None, None).either
+          asked <- departures.asked
+        yield assertTrue(result.isRight, asked == List(s"user:$userId"), env.sessionService.invalidateOwned.calls.size == 1)
+      },
+      test("a session this cell does not have is not asked about, and logs out as it did: nothing to end") {
+        for
+          departures <- RecordingDepartures.make(Map(userId -> DepartureRefusal.Leaving), tokensTo = None)
+          env = Env(departures)
+          _ = env.sessionService.findOwner.returnsWith(ZIO.succeed(None))
+          _ <- env.sessionService.invalidate.succeedsWith(None)
+          result <- env.service.logout(Left(publicSessionId1), None, None).either
+          asked <- departures.asked
+        yield assertTrue(result.isRight, asked.isEmpty)
+      },
       test("returns empty logoutUris and drops the redirect when no session is found") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(None)
+          _ <- env.sessionService.invalidateOwned.succeedsWith(None)
           result <- env.service.logout(Right(rawSessionId), Some(redirectUri), Some("st-1"))
         yield assertTrue(
           result == LogoutService.LogoutResult(Nil, None, Some("st-1"), clientId = None),
           env.configuration.find.calls.isEmpty,
         )
       },
+      test(
+        "the user read to ask whether they are leaving is handed to the ending of the session, by the cookie as by the public id: it is read once",
+      ) {
+        val env = Env()
+        for
+          _ <- env.sessionService.invalidateOwned.succeedsWith(None)
+          _ <- env.service.logout(Right(rawSessionId), None, None)
+          _ <- env.service.logout(Left(publicSessionId1), None, None)
+        yield assertTrue(
+          env.sessionService.invalidateOwned.calls ==
+            List((Right(rawSessionId), userId, RevocationCause.Logout), (Left(publicSessionId1), userId, RevocationCause.Logout)),
+          env.sessionService.invalidate.calls.isEmpty,
+        )
+      },
+      test("a cookie whose session is gone has no user to hand on, and the session's tokens are still ended by the lookup that finds them") {
+        val env = Env()
+        for
+          _ = env.sessionService.find.returnsWith(ZIO.succeed(None))
+          _ <- env.sessionService.invalidate.succeedsWith(None)
+          _ <- env.service.logout(Right(rawSessionId), None, None)
+        yield assertTrue(
+          env.sessionService.invalidate.calls == List((Right(rawSessionId), RevocationCause.Logout)),
+          env.sessionService.invalidateOwned.calls.isEmpty,
+        )
+      },
       test("ends the session with the logout cause, which is what its access tokens are revoked for") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(None)
+          _ <- env.sessionService.invalidateOwned.succeedsWith(None)
           _ <- env.service.logout(Left(publicSessionId1), None, None)
-        yield assertTrue(env.sessionService.invalidate.calls == List((Left(publicSessionId1), RevocationCause.Logout)))
+        yield assertTrue(env.sessionService.invalidateOwned.calls == List((Left(publicSessionId1), userId, RevocationCause.Logout)))
       },
       test("returns empty logoutUris when the session's client is not found") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(None)
           result <- env.service.logout(Right(rawSessionId), None, None)
         yield assertTrue(result.logoutUris.isEmpty)
@@ -167,7 +250,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("returns empty logoutUris when the session's client has no frontChannelLogoutUri") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           result <- env.service.logout(Right(rawSessionId), None, None)
         yield assertTrue(result.logoutUris.isEmpty)
@@ -175,7 +258,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("adds iss and sid query params even when frontChannelLogoutSessionRequired is false") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientA))
           result <- env.service.logout(Right(rawSessionId), None, None)
         yield assertTrue(result.logoutUris == List(logoutUriA))
@@ -183,7 +266,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("adds iss and sid query params when frontChannelLogoutSessionRequired is true") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientB))
           result <- env.service.logout(Right(rawSessionId), None, None)
         yield assertTrue(result.logoutUris == List(logoutUriB))
@@ -194,7 +277,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val participants = Map(clientA.id -> clientA, clientADuplicate.id -> clientADuplicate, clientB.id -> clientB)
         val record = record1.copy(clients = List(clientA.id, clientADuplicate.id, clientB.id).map(ClientEntry(_, Instant.EPOCH)))
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(SessionInfo(mac, record)))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(SessionInfo(mac, record)))
           _ <- env.configuration.find.returnsZIO(id => ZIO.succeed(participants.get(id)))
           result <- env.service.logout(Right(rawSessionId), None, None)
         yield assertTrue(result.logoutUris == List(logoutUriA, logoutUriB))
@@ -202,7 +285,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("preserves the postLogoutRedirectUri and state when it exactly matches a registered URI") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(List(redirectUri))
           result <- env.service.logout(Left(publicSessionId1), Some(redirectUri), Some("st-2"))
@@ -214,7 +297,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("drops the postLogoutRedirectUri when no session is found, without checking the registry") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(None)
+          _ <- env.sessionService.invalidateOwned.succeedsWith(None)
           result <- env.service.logout(Right(rawSessionId), Some(redirectUri), Some("st-3"))
         yield assertTrue(result.postLogoutRedirectUri == None, env.configuration.getPostLogoutRedirectUris.calls.isEmpty)
       },
@@ -222,7 +305,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val env = Env()
         val disallowedRedirect = URL.decode("https://evil.example/steal").toOption.get
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(List(redirectUri))
           result <- env.service.logout(Right(rawSessionId), Some(disallowedRedirect), Some("st-4"))
@@ -232,7 +315,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val env = Env()
         val downgradedRedirect = URL.decode("http://example.com/callback").toOption.get
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(List(redirectUri))
           result <- env.service.logout(Right(rawSessionId), Some(downgradedRedirect), Some("st-5"))
@@ -241,7 +324,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("drops the postLogoutRedirectUri when nothing is registered for the tenant") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(Nil)
           result <- env.service.logout(Right(rawSessionId), Some(redirectUri), Some("st-6"))
@@ -253,7 +336,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val env = Env()
         val withBackChannel = clientA.copy(backChannelLogoutUri = Some(URL.decode("https://rp-a.example/backchannel").toOption.get))
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(withBackChannel))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(Nil)
           _ <- env.outbox.submit.succeedsWith(())
@@ -271,7 +354,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("pushes nothing to a participant that registered no back-channel URI") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(clientNoLogoutUri))
           _ <- env.configuration.getPostLogoutRedirectUris.succeedsWith(Nil)
           _ <- env.service.logout(Right(rawSessionId), None, None)
@@ -314,7 +397,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.sessionService.listByUser.succeedsWith(Nil)
-          ended <- env.service.invalidateSession(publicSessionId1, userId)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.AdminRevoked)
         yield assertTrue(!ended, env.sessionService.invalidate.calls.isEmpty)
           .label("a session id travels in front-channel logout URLs, so knowing one proves nothing")
       },
@@ -338,12 +421,47 @@ object LogoutServiceSpec extends UnitSpecBase:
           _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(withBackChannel))
           _ <- env.outbox.submit.succeedsWith(())
-          ended <- env.service.invalidateSession(publicSessionId1, userId)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.AdminRevoked)
         yield assertTrue(
           ended,
           env.sessionService.invalidate.calls == List((Left(publicSessionId1), RevocationCause.AdminRevoked)),
           env.outbox.submit.calls.map(_.audience.toList) == List(List(withBackChannel.id)),
         )
+      },
+    ),
+    suite("invalidateSession as superseded")(
+      test("ends the user's session with the revocation cause superseded, relying parties told") {
+        val env = Env()
+        val withBackChannel = clientA.copy(backChannelLogoutUri = Some(URL.decode("https://rp-a.example/backchannel").toOption.get))
+        for
+          _ <- env.sessionService.listByUser.succeedsWith(List(liveSession))
+          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.configuration.find.succeedsWith(Some(withBackChannel))
+          _ <- env.outbox.submit.succeedsWith(())
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.Superseded)
+        yield assertTrue(
+          ended,
+          env.sessionService.invalidate.calls == List((Left(publicSessionId1), RevocationCause.Superseded)),
+          env.outbox.submit.calls.map(_.audience.toList) == List(List(withBackChannel.id)),
+        )
+      },
+      test("records session.ended with the cause superseded") {
+        val env = Env()
+        for
+          _ <- env.sessionService.listByUser.succeedsWith(List(liveSession))
+          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.configuration.find.succeedsWith(None)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.Superseded)
+          drafts <- env.audit.recorded
+        yield assertTrue(ended, drafts.map(_.details) == List(AuthAuditDetails.SessionEnded(cause = "superseded", clients = 1)))
+      },
+      test("refuses a session that is not the user's, ending nothing and recording nothing") {
+        val env = Env()
+        for
+          _ <- env.sessionService.listByUser.succeedsWith(Nil)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.Superseded)
+          drafts <- env.audit.recorded
+        yield assertTrue(!ended, env.sessionService.invalidate.calls.isEmpty, drafts.isEmpty)
       },
     ),
     suite("forgetUserAgent")(
@@ -459,7 +577,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("an RP logout records session.ended with the user and how many relying parties took part; the actor is the request's") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(None)
           _ <- env.service.logout(Right(rawSessionId), None, None)
           drafts <- env.audit.recorded
@@ -475,7 +593,7 @@ object LogoutServiceSpec extends UnitSpecBase:
       test("a logout that found no session ended nothing and records nothing") {
         val env = Env()
         for
-          _ <- env.sessionService.invalidate.succeedsWith(None)
+          _ <- env.sessionService.invalidateOwned.succeedsWith(None)
           _ <- env.service.logout(Right(rawSessionId), None, None)
           drafts <- env.audit.recorded
         yield assertTrue(drafts.isEmpty)
@@ -487,7 +605,7 @@ object LogoutServiceSpec extends UnitSpecBase:
           _ <- env.sessionService.listByUser.succeedsWith(List(listed))
           _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(None)
-          ended <- env.service.invalidateSession(publicSessionId1, userId)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.AdminRevoked)
           drafts <- env.audit.recorded
         yield assertTrue(ended, drafts.map(_.details) == List(AuthAuditDetails.SessionEnded(cause = "admin_revoked", clients = 1)))
       },
@@ -495,7 +613,7 @@ object LogoutServiceSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.sessionService.listByUser.succeedsWith(Nil)
-          ended <- env.service.invalidateSession(publicSessionId1, userId)
+          ended <- env.service.invalidateSession(publicSessionId1, userId, RevocationCause.AdminRevoked)
           drafts <- env.audit.recorded
         yield assertTrue(!ended, drafts.isEmpty)
       },
@@ -542,9 +660,10 @@ object LogoutServiceSpec extends UnitSpecBase:
           TestEnvConfig.coreConfig,
           env.outbox,
           CapturingAuditEvents.shared(unavailable = true),
+          UserDepartures.none,
         )
         for
-          _ <- env.sessionService.invalidate.succeedsWith(Some(sessionInfo1))
+          _ <- env.sessionService.invalidateOwned.succeedsWith(Some(sessionInfo1))
           _ <- env.configuration.find.succeedsWith(Some(withBackChannel))
           _ <- env.outbox.submit.succeedsWith(())
           result <- full.logout(Right(rawSessionId), None, None)
@@ -562,6 +681,7 @@ object LogoutServiceSpec extends UnitSpecBase:
           TestEnvConfig.coreConfig,
           env.outbox,
           CapturingAuditEvents.shared(unavailable = true),
+          UserDepartures.none,
         )
         val recordA = record1.copy(clients = List(ClientEntry(clientA.id, Instant.EPOCH)))
         for
@@ -579,6 +699,7 @@ object LogoutServiceSpec extends UnitSpecBase:
           TestEnvConfig.coreConfig,
           env.outbox,
           CapturingAuditEvents.shared(unavailable = true),
+          UserDepartures.none,
         )
         for
           _ <- env.sessionService.listDevicesByUser.succeedsWith(List(UserDevice(Some(agent), None, Nil)))

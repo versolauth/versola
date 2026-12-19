@@ -11,6 +11,15 @@ final class InMemoryClientAssertionRepository(seen: Ref[Set[(String, String)]]) 
   override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
     seen.modify(recorded => (!recorded((clientId, jti)), recorded + ((clientId, jti))))
 
+  override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
+    seen.modify: recorded =>
+      jtis.find(jti => !recorded((clientId, jti))) match
+        case Some(jti) => (true, recorded + ((clientId, jti)))
+        case None => (false, recorded)
+
+  override def isRecorded(clientId: String, jti: String): Task[Boolean] =
+    seen.get.map(_.contains((clientId, jti)))
+
 object InMemoryClientAssertionRepository:
   def make: InMemoryClientAssertionRepository =
     InMemoryClientAssertionRepository(Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(Set.empty[(String, String)])))

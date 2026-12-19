@@ -3,10 +3,11 @@ package versola.oauth.conversation
 import versola.antifraud.Challenge
 import versola.oauth.client.model.ClientId
 import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep}
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.model.{AuthorizationCode, State, UserAgentData}
 import versola.oauth.session.model.{PublicSessionId, SessionId, UserAgentId}
 import versola.user.model.UserId
-import versola.util.Base64Url
+import versola.util.{Base64Url, Email, Phone, RoutingKey}
 import zio.http.URL
 import zio.json.ast.Json
 
@@ -49,6 +50,31 @@ object ConversationResult:
       userAgentId: UserAgentId,
       userAgentData: UserAgentData,
   ) extends Render
+
+  /** The user of the address typed is held by another cell: the sign-in is to be handed there (`CellHandoff`, `CellHandoffController`).
+    * The controller that took the request seals it, since the seal is bound to the cookie the request came with, and keeps the conversation
+    * (`ConversationRouter.keep`).
+    *
+    * @param conversation the conversation as it stands, which the seal is made of
+    */
+  case class Handoff(home: RoutingKey.CellId, credential: Either[Email, Phone], conversation: ConversationRecord) extends Render
+
+  /** What was submitted names a user another cell holds, and is to be checked there: the browser repeats the submission
+    * in `home` (`CellHandoff`, versolauth/versola#1048). The controller that took the submission seals it, since the
+    * seal is bound to the cookie the request came with, and then keeps this cell's conversation
+    * (`ConversationRouter.keep`).
+    *
+    * @param passkeyRequest the assertion request a passkey submission answered
+    */
+  case class Elsewhere(home: RoutingKey.CellId, passkeyRequest: Option[String]) extends Render
+
+  /** The credential was verified in this cell, which does not take users (versolauth/versola#1052): the verified registration is
+    * handed to `home`, which does. The controller that took the submission seals it, since the seal is bound to the cookie the
+    * request came with, and then keeps this cell's conversation (`ConversationRouter.keep`) and answers with the directive.
+    *
+    * @param conversation the conversation as it stands (its version is the current one, which keeping it needs)
+    */
+  case class RegistrationElsewhere(home: RoutingKey.CellId, registered: CellHandoff.Registered, conversation: ConversationRecord) extends Render
 
   case class StepPassed(record: ConversationRecord) extends Decision
 

@@ -3,7 +3,8 @@ export interface Tenant {
   id: string;
   name: string;
   description?: string;
-  edgeId?: string | null;
+  /** The group of edges that serves the tenant: every edge of it syncs the tenant's configuration. */
+  edgeGroupId?: string | null;
   /** Fixed when the tenant is created; `GET /configuration/tenants` reads it from the challenge settings. */
   securityProfile: SecurityProfile;
   /** The `kid` the tenant's tokens are signed with; `null` when it falls back to auth's configured key. */
@@ -455,12 +456,205 @@ export interface Edge {
   partnerDisplayName?: string | null;
   partnerTenantId?: string | null;
   publicUrl?: string;
+  /** The region the edge site is in; absent for an edge in none. */
+  regionId?: string | null;
   /** The not-after of the edge's current certificate and when it was last renewed; absent until enrolled. */
   certificateNotAfter?: string;
   lastRenewedAt?: string;
 }
 
 export type EdgeGroupKind = 'first_party' | 'partner';
+
+/** One metro inside a partition: a cell and an edge site are each in one region. */
+export interface Region {
+  id: string;
+  partitionId: string;
+}
+
+/** One jurisdiction, with its own issuer, keys and directory. A deployment has one. */
+export interface Partition {
+  id: string;
+}
+
+/** Whether new users are placed in a cell; a cell in any state still serves the users it holds. */
+export type CellState = 'open' | 'closed' | 'draining';
+
+/** The capacity unit: one `auth` deployment with its own database, holding a fixed set of users. */
+export interface Cell {
+  id: string;
+  regionId: string;
+  internalUrl: string;
+  mtlsUrl?: string | null;
+  /** The leaf certificates (PEM) the cell's endpoints are pinned by. */
+  trustedCertificates: string[];
+  state: CellState;
+  /** The cell's share of new users among the open cells of the deployment. */
+  weight: number;
+  /** One public RSA JWK, or two while a key is being replaced: what the cell signs its calls to central with. The first is the one
+   *  other cells encrypt to. Required by central on create and edit. */
+  publicKeys: PublicJwk[];
+}
+
+/** A public RSA key (`kty`, `kid`, `n`, `e`; no private member); other members such as `alg` or `use` are kept as they were pasted. */
+export interface PublicJwk {
+  kty: 'RSA';
+  kid: string;
+  n: string;
+  e: string;
+  [member: string]: unknown;
+}
+
+/** A cell as `GET /configuration/topology` answers it: the record, and what the users and the moves add to it. */
+export interface CellStatus extends Cell {
+  /** How many users the directory places in the cell, counted up to a cap (10,000); `usersMore` says there are more. */
+  users: number;
+  usersMore: boolean;
+  /** How many moves that leave the cell are not finished. */
+  moving: number;
+  /** The refresh tokens of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */
+  tokens?: number;
+  /** When the last of those tokens expires. */
+  tokensUntil?: string;
+  /** The browser sessions of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */
+  sessions?: number;
+  /** The retirement of the cell in progress or failed (`DELETE /configuration/cells` with an heir); absent when there is none. */
+  retirement?: CellRetirement | null;
+  /** A draining cell that cannot be emptied now: no open cell of its partition (weight above 0) can take its users (`no_open_cell`), the
+   *  open cells are not configured as it is (`settings_differ`, the names in `drainBlockedSettings`), or they did not answer. */
+  drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
+  /** With `settings_differ`: the names of the settings the draining cell differs in from the open cells. */
+  drainBlockedSettings?: string[];
+  /** The names of the settings (fingerprints) in which the cell differs from another cell of its partition that answered; empty or
+   *  absent when it agrees with them or did not answer. */
+  settingsDiffer?: string[];
+  /** What the cell still holds of the audit history of users that moved out of it: deleting the cell destroys it, so the console asks
+   *  first. Absent or null when no user left the cell inside the audit retention. */
+  auditHistory?: CellAuditHistory | null;
+  /** The key the cell signs the sign-ins it hands to another cell with, as central says it: its id, since when, and when a replacement
+   *  that is already published takes over. Never the key. Absent for a cell with no key. */
+  handoffKey?: CellHandoffKey | null;
+  /** The users whose last move out of the cell failed for a reason that trying again does not change: how many, and the first few with the closed
+   *  code of the move. A drain or a rebalance does not empty the cell while there are any. Absent from an older central. */
+  moveBlockers?: CellMoveBlockers;
+  /** How many users left the cell per minute over the last few minutes, from central's record of departures (the same on every instance). Present
+   *  for a cell that is draining or has a move leaving it; absent when nobody left lately, which is an unknown rate, and no time left is estimated from it. */
+  movedPerMinute?: number;
+}
+
+/** `moveBlockers` of a cell: `users` of them, and the first few. */
+export interface CellMoveBlockers {
+  users: number;
+  first: Array<{ userId: string; error: UserMoveError }>;
+}
+
+/** The facts about a cell's handoff key (`handoffKey` of `GET /configuration/topology`). */
+export interface CellHandoffKey {
+  keyId: string;
+  /** When the cell began to sign with it (ISO instant), as central says it. Absent only in the console between a replacement and the next read. */
+  since?: string;
+  /** When a published replacement begins to sign; absent when none waits. */
+  next?: string;
+}
+
+/** The audit log does not travel with a user: after a move it stays in the cell the user left, until the retention ends. */
+export interface CellAuditHistory {
+  /** How many users left the cell inside the retention (central looks at no more than 10 000 departures: with `more` there were more). */
+  users: number;
+  /** `users` is where central stopped reading, and there were more. */
+  more: boolean;
+  /** When the history of the last of them ends of itself. */
+  keptUntil: string;
+}
+
+export type CellRetirementState = 'running' | 'failed';
+
+/** A closed cell whose answers for moved-out users (refresh tokens, browser sessions) are being copied to its heir before it is deleted. */
+export interface CellRetirement {
+  id: string;
+  heir: string;
+  state: CellRetirementState;
+  /** Tombstones copied so far, and how many there are (`null` until counted). */
+  copied: number;
+  total: number | null;
+  /** The closed code of the last failure; see `src/utils/retirement.ts`. */
+  failure: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** A deleted cell: values that name it are answered by its heir, when it has one (a cell deleted with none is listed all the same, so that its id is not used again). */
+export interface RetiredCell {
+  cellId: string;
+  heir?: string;
+  retiredAt: string;
+  /** How many users the directory still places in the deleted cell, counted up to a cap (10,000); `usersMore` says there are more. */
+  users: number;
+  usersMore: boolean;
+  /** When an operator ordered the addresses of those users released; absent when not ordered. */
+  releaseOrderedAt?: string;
+}
+
+/** What `POST /configuration/cells/retired/release` answers: how many users are to be released. */
+export interface RetiredCellRelease {
+  users: number;
+  more: boolean;
+}
+
+export type UserMovePhase = 'leaving' | 'exported' | 'arrived' | 'flipped' | 'kept' | 'abandoning' | 'done' | 'failed';
+export type UserMoveReason = 'admin' | 'drain' | 'rebalance';
+export type UserMoveError = 'depart_failed' | 'depart_busy' | 'source_lacks_user' | 'export_failed' | 'arrive_failed' | 'target_has_user'
+  | 'user_gone' | 'flip_failed' | 'complete_failed' | 'cell_unavailable' | 'source_changed' | 'departure_exists' | 'arrive_rejected' | 'arrive_too_large' | 'export_too_large'
+  | 'invalid_document' | 'keep_failed' | 'claim_released' | 'arrive_blocked' | 'envelope_busy' | 'cell_timeout';
+
+/** One move of a user between cells; there is one per user, the latest. */
+export interface UserMove {
+  userId: string;
+  /** Names this move; what `POST /users/moves/resolve` is told, so that a move that was replaced meanwhile is not touched. */
+  moveId: string;
+  from: string;
+  to: string;
+  phase: UserMovePhase;
+  reason: UserMoveReason;
+  startedAt: string;
+  updatedAt: string;
+  attempts: number;
+  error?: UserMoveError;
+}
+
+export type CellRebalanceState = 'running' | 'done' | 'stopped';
+
+/** Part of a cell moved to other cells (`GET /configuration/cells/rebalances`): `count` users of `from`, to `to` or, with none, to the
+ *  open cells of the partition by weight. `from` keeps its state and keeps serving. */
+export interface CellRebalance {
+  id: string;
+  from: string;
+  to?: string;
+  /** How many users were asked for. */
+  count: number;
+  /** Moves it started that are done. */
+  moved: number;
+  /** Moves it started that were abandoned; not tried again by the rebalance. */
+  failed: number;
+  /** What is not moved yet: `count` less `moved` and `failed`. */
+  remaining: number;
+  state: CellRebalanceState;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/** What `GET /configuration/topology` answers. */
+export interface Topology {
+  partitions: Partition[];
+  regions: Region[];
+  cells: CellStatus[];
+  retiredCells?: RetiredCell[];
+}
+
+/** A group of edges, as `GET /configuration/edge-groups` lists it. */
+export interface EdgeGroup {
+  id: string;
+  kind: EdgeGroupKind;
+}
 
 // Partners (#549): an organisation that runs its own edge and owns clients inside the operator's tenant.
 export type PartnerStatus = 'onboarding' | 'active' | 'suspended';
@@ -549,6 +743,10 @@ export interface User {
   phone?: string;
   login?: string;
   claims: Record<string, unknown>;
+  /** The cell the directory places the user in; null: a user of no cell, which cannot be moved. */
+  cell?: string | null;
+  /** The user's latest move. While it is unfinished and the user is leaving its cell, the identifiers and claims above are empty. */
+  move?: UserMove | null;
 }
 
 // Role assignment for a user in a specific tenant

@@ -78,4 +78,9 @@ object AntifraudStatusController extends Controller:
       lastRefreshError: Option[String],
   ) derives JsonCodec
 
-  case class StatusResponse(decision: DecisionStatus, lists: ListsStatusResponse, tuning: TuningStatusResponse) derives JsonCodec
+  /** What an instance says of its antifraud. */
+  case class StatusResponse(
+      decision: DecisionStatus,
+      lists: ListsStatusResponse,
+      tuning: TuningStatusResponse,
+  ) derives JsonCodec

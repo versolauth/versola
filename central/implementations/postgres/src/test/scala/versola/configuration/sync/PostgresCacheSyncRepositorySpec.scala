@@ -27,6 +27,9 @@ object PostgresCacheSyncRepositorySpec extends ZIOSpecDefault:
       test("tenant_change ignores the payload") {
         assertTrue(parseNotification("tenant_change", "") == SyncEvent.TenantsUpdated)
       },
+      test("cell_change ignores the payload") {
+        assertTrue(parseNotification("cell_change", "") == SyncEvent.CellsUpdated)
+      },
       test("edge_change ignores the payload") {
         assertTrue(parseNotification("edge_change", "") == SyncEvent.EdgesUpdated)
       },

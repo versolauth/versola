@@ -26,7 +26,9 @@ import versola.oauth.client.model.{
 }
 import versola.oauth.consent.{ConsentDecision, ConsentService}
 import versola.oauth.conversation.ProofInput
+import versola.oauth.conversation.model.AuthId
 import versola.oauth.conversation.{ConversationRepository, ConversationResult, ConversationRouter, EmailSubmission, PhoneSubmission}
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.{AccessToken, AuthorizationCode, CodeChallenge, CodeChallengeMethod, Nonce, State}
 import versola.oauth.session.SessionService
@@ -35,7 +37,8 @@ import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.UserRepository
 import versola.user.model.UserRecord
-import versola.util.{AuthPropertyGenerator, Email, JWT, MAC, Phone, Secret, SecureRandom, SecurityService, UnitSpecBase}
+import versola.user.move.DepartureRefusal
+import versola.util.{AuthPropertyGenerator, CoreConfig, Email, JWT, MAC, Phone, RoutingKey, Secret, SecureRandom, SecurityService, UnitSpecBase}
 import zio.*
 import zio.http.URL
 import zio.prelude.{NonEmptyList, NonEmptySet}
@@ -120,6 +123,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     authorizationDetails = None,
     dpopJkt = None,
     ip = None,
+    sessionCell = None,
   )
 
   val rawSessionId = SessionId(Array.fill(32)(5.toByte))
@@ -137,11 +141,10 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     expiresAt = now.plusSeconds(86400),
   )
 
-  class Env:
+  class Env(val config: CoreConfig = TestEnvConfig.coreConfig):
     val conversationRepository = stub[ConversationRepository]
     val configurationService = stub[OAuthConfigurationService]
     val secureRandom = stub[SecureRandom]
-    val config = TestEnvConfig.coreConfig
     val securityService = stub[SecurityService]
     val sessionService = stub[SessionService]
     val authPropertyGenerator = stub[AuthPropertyGenerator]
@@ -201,7 +204,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
     for
       _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
       _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-      _ <- env.sessionService.registerClient.succeedsWith(())
+      _ <- env.sessionService.touch.succeedsWith(())
       _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(AuthorizationCode(Array.fill(16)(3.toByte)))
       _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(AccessToken(Array.fill(16)(4.toByte)))
       _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -293,6 +296,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
       for
         _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
         _ <- env.sessionService.find.succeedsWith(None)
+        _ <- env.sessionService.refuseMoved.succeedsWith(())
         _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
         _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
@@ -310,10 +314,230 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
       for
         _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
         _ <- env.sessionService.find.succeedsWith(None)
+        _ <- env.sessionService.refuseMoved.succeedsWith(())
         result <- env.service.authorize(
           baseRequest.copy(sessionId = Some(rawSessionId), prompt = Set(Prompt.none)),
         ).exit
       yield assertTrue(result.isFailure)
+    },
+    // ── a session that moved to another cell with its user (versolauth/versola#1051) ──────────
+    test("a session cookie that names a session that moved is answered SessionMoved with the cell, and nothing is started or written here") {
+      val env = Env()
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(None)
+        _ <- env.sessionService.refuseMoved.failsWith(DepartureRefusal.Moved("kz-2"))
+        result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId)))
+        // `prompt=none` is no different: the cell the session went to is the one to ask, not a `login_required`
+        none <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId), prompt = Set(Prompt.none)))
+      yield assertTrue(
+        result == AuthorizeResponse.SessionMoved("kz-2"),
+        none == AuthorizeResponse.SessionMoved("kz-2"),
+        env.conversationRepository.create.calls.isEmpty,
+        env.authorizationCodeRepository.create.calls.isEmpty,
+        env.sessionService.touch.calls.isEmpty,
+      )
+    },
+    // ── a session that lives in another cell (versolauth/versola#557, purpose `sso`) ──────────
+    test("a session cookie that names another cell, which this cell has no session of, is answered SessionElsewhere, and nothing is started here") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      val other = RoutingKey.CellId.parse("kz-2").toOption.get
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(None)
+        _ <- env.sessionService.refuseMoved.succeedsWith(())
+        result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId), sessionCell = Some(other)))
+      yield assertTrue(
+        result == AuthorizeResponse.SessionElsewhere(other),
+        env.conversationRepository.create.calls.isEmpty,
+        env.authorizationCodeRepository.create.calls.isEmpty,
+      )
+    },
+    test("a session of this very cell that is not found, a cookie that names no cell, and a request handed here are not handed on") {
+      val own = TestEnvConfig.cellId
+      val other = RoutingKey.CellId.parse("kz-2").toOption.get
+      def attempt(config: CoreConfig, request: AuthorizeRequest, handed: Boolean) =
+        val env = Env(config)
+        for
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+          _ <- env.sessionService.find.succeedsWith(None)
+          _ <- env.sessionService.refuseMoved.succeedsWith(())
+          _ <- env.conversationRepository.create.succeedsWith(())
+          result <- if handed then env.service.authorizeHanded(request) else env.service.authorize(request)
+        yield result
+      val withSession = baseRequest.copy(sessionId = Some(rawSessionId))
+      for
+        ownCell <- attempt(TestEnvConfig.cellCoreConfig, withSession.copy(sessionCell = Some(own)), handed = false)
+        noCell <- attempt(TestEnvConfig.cellCoreConfig, withSession, handed = false)
+        // an auth that is no cell has no other cell to hand to, whatever the cookie says
+        noCells <- attempt(TestEnvConfig.coreConfig, withSession.copy(sessionCell = Some(other)), handed = false)
+        // a request that was handed here is answered here
+        handedHere <- attempt(TestEnvConfig.cellCoreConfig, withSession.copy(sessionCell = Some(other)), handed = true)
+      yield assertTrue(List(ownCell, noCell, noCells, handedHere).forall(_.isInstanceOf[AuthorizeResponse.Initialize]))
+    },
+    // ── what a request may weigh in a deployment with cells (versolauth/versola#557) ──────────
+    test("a request whose parameters weigh more than 128 KiB is refused as invalid_request in a cell, before a conversation is written") {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      val large = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes + 1))))
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+        _ <- env.conversationRepository.create.succeedsWith(())
+        result <- env.service.authorize(large).exit
+      yield assertTrue(
+        result.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[Error.ParametersTooLarge]),
+        env.conversationRepository.create.calls.isEmpty,
+      )
+    },
+    test("parameters at the limit are taken in a cell, and any size in an auth that is no cell, or for a request handed here") {
+      val atLimit = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes - 4096))))
+      val over = baseRequest.copy(state = Some(State("s" * (CellHandoff.MaxParametersBytes + 1))))
+      def attempt(config: CoreConfig, request: AuthorizeRequest, handed: Boolean) =
+        val env = Env(config)
+        for
+          _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+          _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+          _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+          _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+          _ <- env.conversationRepository.create.succeedsWith(())
+          result <- (if handed then env.service.authorizeHanded(request) else env.service.authorize(request)).exit
+        yield result.isSuccess
+      for
+        limit <- attempt(TestEnvConfig.cellCoreConfig, atLimit, handed = false)
+        noCell <- attempt(TestEnvConfig.coreConfig, over, handed = false)
+        handed <- attempt(TestEnvConfig.cellCoreConfig, over, handed = true)
+      yield assertTrue(limit, noCell, handed)
+    },
+    test("the parameters of a request that is handed to the cell its session lives in are the request it made") {
+      val request = baseRequest.copy(
+        prompt = Set(Prompt.consent, Prompt.login),
+        maxAge = Some(120L),
+        state = Some(State("st")),
+        loginHint = Some(Left(emailHint)),
+        idTokenHint = Some("hint.jwt.value"),
+        resources = Nil,
+        dpopJkt = Some("jkt-1"),
+      )
+      val params = request.parameters
+      assertTrue(
+        params("client_id") == List(request.clientId: String),
+        params("redirect_uri") == List(request.redirectUri.encode),
+        params("response_type") == List("code"),
+        params("response_mode") == List("query"),
+        params("scope") == List("openid"),
+        params("state") == List("st"),
+        params("code_challenge_method") == List("S256"),
+        params("prompt") == List("consent login"),
+        params("max_age") == List("120"),
+        params("login_hint") == List("user@example.com"),
+        params("id_token_hint") == List("hint.jwt.value"),
+        params("dpop_jkt") == List("jkt-1"),
+        // what is absent is not written, and the session is not: it is the browser's cookie
+        !params.contains("nonce") && !params.contains("claims") && !params.contains("resource") && !params.contains("acr_values"),
+        !params.keys.exists(_.toLowerCase.contains("session")),
+      )
+    },
+    test("only a cookie that was presented is asked of the tombstones: a request with no session cookie is not") {
+      val env = Env()
+      val uuid = UUID.randomUUID()
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        result <- env.service.authorize(baseRequest)
+      yield assertTrue(
+        result == AuthorizeResponse.Initialize(AuthId(uuid)),
+        env.sessionService.refuseMoved.calls.isEmpty,
+      )
+    },
+    test("a session found here is not asked of the tombstones, and a lookup that fails is a failure, not a session that is not there") {
+      val env = Env()
+      val session = sessionWithAmr(Map(PassedAuthFactor.otp -> PassedFactorRecord(now, Set(AuthMethodRef.otp))))
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
+        _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
+        _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[Duration])
+        _ <- env.sessionService.touch.succeedsWith(())
+        _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(AuthorizationCode(Array.fill(16)(3.toByte)))
+        _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(AccessToken(Array.fill(16)(4.toByte)))
+        _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
+        _ <- env.securityService.mac.succeedsWith(MAC(Array.fill(32)(2.toByte)))
+        _ <- env.authorizationCodeRepository.create.succeedsWith(())
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        found <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId)))
+        failing = Env()
+        _ <- failing.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- failing.sessionService.find.succeedsWith(None)
+        _ <- failing.sessionService.refuseMoved.failsWith(RuntimeException("db down"))
+        _ <- failing.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        lost <- failing.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId))).exit
+      yield assertTrue(
+        found match
+          case AuthorizeResponse.Authorized(_, None) => true
+          case _ => false,
+        env.sessionService.refuseMoved.calls.isEmpty,
+        lost.isFailure,
+      )
+    },
+    test("what the silent path writes on the session is one call, with the session's user, the client and the idle window") {
+      val env = Env()
+      val session = sessionWithAmr(Map(PassedAuthFactor.otp -> PassedFactorRecord(now, Set(AuthMethodRef.otp))))
+      val idleTtl = durationInt(30).minutes
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
+        _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
+        _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Some(idleTtl))
+        _ <- env.sessionService.touch.succeedsWith(())
+        _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(AuthorizationCode(Array.fill(16)(3.toByte)))
+        _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(AccessToken(Array.fill(16)(4.toByte)))
+        _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
+        _ <- env.securityService.mac.succeedsWith(MAC(Array.fill(32)(2.toByte)))
+        _ <- env.authorizationCodeRepository.create.succeedsWith(())
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId)))
+      yield assertTrue(env.sessionService.touch.calls == List((SessionInfo(sessionMac, session), baseRequest.clientId, Some(idleTtl))))
+    },
+    test("a user whose move finished while the request was answered is sent where they went, and no code is issued") {
+      val env = Env()
+      val session = sessionWithAmr(Map(PassedAuthFactor.otp -> PassedFactorRecord(now, Set(AuthMethodRef.otp))))
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
+        _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
+        _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[Duration])
+        _ <- env.sessionService.touch.failsWith(DepartureRefusal.Moved("kz-2"))
+        result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId)))
+      yield assertTrue(result == AuthorizeResponse.SessionMoved("kz-2"), env.authorizationCodeRepository.create.calls.isEmpty)
+    },
+    test("a user who is leaving is asked to come back in a moment: temporarily_unavailable to the client, and no code is issued") {
+      val env = Env()
+      val session = sessionWithAmr(Map(PassedAuthFactor.otp -> PassedFactorRecord(now, Set(AuthMethodRef.otp))))
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
+        _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
+        _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[Duration])
+        _ <- env.sessionService.touch.failsWith(DepartureRefusal.Leaving)
+        result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId))).either
+      yield assertTrue(
+        result.left.toOption.exists(_.isInstanceOf[Error.TemporarilyUnavailable]),
+        result.left.toOption.collect { case e: Error.TemporarilyUnavailable => e.error.toString }.contains("temporarily_unavailable"),
+        env.authorizationCodeRepository.create.calls.isEmpty,
+      )
     },
     test("silently authorize when session amr satisfies all required factors") {
       val env = Env()
@@ -326,7 +550,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -353,7 +577,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -380,7 +604,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -405,7 +629,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -535,6 +759,89 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         submitCalls.nonEmpty,
         submitCalls.head._2 == EmailSubmission(emailHint, ProofInput.NoScript, "testcsrf1"),
       )
+    },
+    test("answer with the handoff to the home cell when the login_hint belongs to a user of another cell") {
+      val env = Env()
+      val uuid = UUID.randomUUID()
+      val home = RoutingKey.CellId.parse("kz-2").toOption.get
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        // What the router answers for an address that another cell holds: the controller seals the request and ends this conversation.
+        _ <- env.conversationRouter.submit.succeedsWith(
+          (ConversationResult.Handoff(home = home, credential = Left(emailHint), conversation = dummyConversation), dummyConversation),
+        )
+        result <- env.service.authorize(baseRequest.copy(loginHint = Some(Left(emailHint))))
+      yield assertTrue(
+        result == AuthorizeResponse.HandedOff(
+          home = home,
+          credential = Left(emailHint),
+          authId = versola.oauth.conversation.model.AuthId(uuid),
+          conversation = dummyConversation,
+        ),
+      )
+    },
+    // versolauth/versola#1052: a sign-in another cell handed to this one is answered here, whatever central would say now.
+    test("a handed request submits its login hint through the handed path of the router, and never through the one that asks central") {
+      val env = Env()
+      val uuid = UUID.randomUUID()
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        _ <- env.conversationRouter.submitHanded.succeedsWith((ConversationResult.BadRequest, dummyConversation))
+        result <- env.service.authorizeHanded(baseRequest.copy(loginHint = Some(Left(emailHint))))
+        handedCalls = env.conversationRouter.submitHanded.calls
+      yield assertTrue(
+        result == AuthorizeResponse.Initialize(versola.oauth.conversation.model.AuthId(uuid)),
+        handedCalls.map(c => (c._2, c._3)) == List((EmailSubmission(emailHint, ProofInput.NoScript, "testcsrf1"), None)),
+        env.conversationRouter.submit.calls.isEmpty,
+      )
+    },
+    test("a handed request with a phone hint does the same") {
+      val env = Env()
+      val uuid = UUID.randomUUID()
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithOtpFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(uuid)
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        _ <- env.conversationRouter.submitHanded.succeedsWith((ConversationResult.BadRequest, dummyConversation))
+        _ <- env.service.authorizeHanded(baseRequest.copy(loginHint = Some(Right(phoneHint))))
+        handedCalls = env.conversationRouter.submitHanded.calls
+      yield assertTrue(
+        handedCalls.map(_._2) == List(PhoneSubmission(phoneHint, ProofInput.NoScript, "testcsrf1")),
+        env.conversationRouter.submit.calls.isEmpty,
+      )
+    },
+    test("a plain request with a login hint is submitted through the router that may send it on, and not as handed") {
+      val env = Env()
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        _ <- env.conversationRouter.submit.succeedsWith((ConversationResult.BadRequest, dummyConversation))
+        _ <- env.service.authorize(baseRequest.copy(loginHint = Some(Left(emailHint))))
+      yield assertTrue(env.conversationRouter.submit.calls.size == 1, env.conversationRouter.submitHanded.calls.isEmpty)
+    },
+    test("a handed request with no hint submits nothing") {
+      val env = Env()
+      for
+        _ <- env.configurationService.find.succeedsWith(Some(clientWithPasswordFlow))
+        _ <- env.configurationService.getAuthConversationTtl.succeedsWith(zio.Duration.fromSeconds(900))
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
+        _ <- env.secureRandom.nextAlphanumeric.succeedsWith("testcsrf1")
+        _ <- env.conversationRepository.create.succeedsWith(())
+        _ <- env.service.authorizeHanded(baseRequest)
+      yield assertTrue(env.conversationRouter.submitHanded.calls.isEmpty, env.conversationRouter.submit.calls.isEmpty)
     },
     test("advance conversation to OTP step when login_hint phone is provided on phone+otp flow") {
       val env = Env()
@@ -709,7 +1016,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, freshSession)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -767,7 +1074,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map(Acr("otp") -> NonEmptyList(PassedAuthFactor.otp)))
         _ <- env.acrResolver.checkAcrSatisfaction.succeedsWith(Some(Acr("otp")))
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -839,7 +1146,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map(Acr("company_otp") -> NonEmptyList(PassedAuthFactor.otp)))
         _ <- env.acrResolver.checkAcrSatisfaction.succeedsWith(Some(Acr("company_otp")))
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Option.empty[zio.Duration])
-        _ <- env.sessionService.registerClient.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -1813,8 +2120,7 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.sessionService.find.succeedsWith(Some(SessionInfo(sessionMac, session)))
         _ <- env.configurationService.getAcrVocabulary.succeedsWith(Map.empty)
         _ <- env.configurationService.getSessionIdleTtl.succeedsWith(Some(idleTtl))
-        _ <- env.sessionService.registerClient.succeedsWith(())
-        _ <- env.sessionService.prolongIdle.succeedsWith(())
+        _ <- env.sessionService.touch.succeedsWith(())
         _ <- env.authPropertyGenerator.nextAuthorizationCode.succeedsWith(code)
         _ <- env.authPropertyGenerator.nextAccessToken.succeedsWith(accessToken)
         _ <- env.authPropertyGenerator.nextRefreshTokenFamilyId.succeedsWith(RefreshTokenFamilyId("family-1"))
@@ -1822,11 +2128,11 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.authorizationCodeRepository.create.succeedsWith(())
         _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.randomUUID())
         result <- env.service.authorize(baseRequest.copy(sessionId = Some(rawSessionId)))
-        prolongCalls = env.sessionService.prolongIdle.calls
+        touchCalls = env.sessionService.touch.calls
       yield assertTrue(
         result == AuthorizeResponse.Authorized(code, None),
-        prolongCalls.nonEmpty,
-        prolongCalls.head._2 == idleTtl,
+        touchCalls.map(_._3) == List(Some(idleTtl)),
+        touchCalls.map(_._2) == List(baseRequest.clientId),
       )
     },
     test("issue a signed id_token for a hybrid silent authorization") {

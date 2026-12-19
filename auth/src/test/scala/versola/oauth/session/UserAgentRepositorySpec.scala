@@ -16,6 +16,7 @@ import versola.oauth.session.model.{
   UserAgentRecord,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, FencedWrites}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
 import zio.test.*
@@ -245,7 +246,36 @@ trait UserAgentRepositorySpec extends DatabaseSpecBase[UserAgentRepositorySpec.E
         for forgotten <- env.repository.forget(userAgentId1, userId1)
         yield assertTrue(!forgotten)
       },
-    )
+    ) ++ fenceTests(env)
+
+  /** A remembered device and the browser sessions under it travel with the user (versolauth/versola#1051), so every write of them is behind the departure of
+    * the user: forgetting a device (which also ends the refresh tokens of its sessions) and remembering one (`create`, `touch`). A device that changes
+    * hands in `touch` is a write of the previous owner's rows too. */
+  private def fenceTests(env: UserAgentRepositorySpec.Env): List[Spec[Any, Any]] =
+    val arrange =
+      env.repository.create(userAgentId1, data1, ttl) *>
+        env.sessions.create(sessionMac1, session(userId1, userAgentId1, "public-1"), ttl, None, None) *>
+        Clock.instant.flatMap(now =>
+          env.sessions.createRefreshToken(tokenMac1, None, refreshToken(userId1, sessionMac1, "public-1", now, "family-1"), None),
+        )
+    val state = env.repository.findByUserId(userId1).zip(env.sessions.findToken(tokenMac1)).zip(env.sessions.findSession(sessionMac1))
+    FencedWrites.cases("forget", env.departures, userId1)(arrange, env.repository.forget(userAgentId1, userId1), state) ++
+      FencedWrites.cases("create", env.departures, userId1)(
+        ZIO.unit,
+        env.repository.create(userAgentId1, data1, ttl),
+        env.repository.findByUserId(userId1),
+      ) ++
+      FencedWrites.cases("touch", env.departures, userId1)(
+        env.repository.create(userAgentId1, data1, ttl),
+        env.repository.touch(userAgentId1, data1.copy(details = details2), ttl),
+        env.repository.findByUserId(userId1),
+      ) ++
+      // The device of a user who is leaving or gone is not taken by another user signing in on it: it is one of the rows that travel
+      FencedWrites.cases("touch of a device that another user owns, who is leaving or gone", env.departures, userId1)(
+        env.repository.create(userAgentId1, data1, ttl),
+        env.repository.touch(userAgentId1, data2, ttl),
+        env.repository.findByUserId(userId1),
+      )
 
 object UserAgentRepositorySpec:
-  case class Env(repository: UserAgentRepository, sessions: SessionRepository)
+  case class Env(repository: UserAgentRepository, sessions: SessionRepository, departures: DepartureFixtures)

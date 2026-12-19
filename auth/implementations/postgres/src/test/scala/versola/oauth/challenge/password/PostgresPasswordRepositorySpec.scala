@@ -4,6 +4,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.oauth.session.PostgresSessionRepository
+import versola.user.move.PostgresDepartureFixtures
 import versola.util.postgres.PostgresSpec
 import zio.{ZIO, ZLayer}
 
@@ -18,12 +19,13 @@ object PostgresPasswordRepositorySpec extends PostgresSpec, PasswordRepositorySp
         PostgresPasswordRepository(xa),
         PostgresSessionRepository(xa),
         PostgresAuthRevocationRepository(xa),
+        PostgresDepartureFixtures(xa),
       )
 
   override def beforeEach(env: PasswordRepositorySpec.Env) =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
       xa.connect:
-        sql"TRUNCATE TABLE users, user_agents, sso_sessions, refresh_tokens, user_passwords, auth_revocations CASCADE".update.run()
+        sql"TRUNCATE TABLE users, user_agents, sso_sessions, refresh_tokens, user_passwords, auth_revocations, user_departures CASCADE".update.run()
         // The accounts and user agents the sessions of the cases belong to: what the case's own rows reference,
         // not what the repository under test writes.
         sql"""INSERT INTO users (id, claims) VALUES (${(userId1: UUID)}, '{}'::jsonb), (${(userId2: UUID)}, '{}'::jsonb)""".update.run()

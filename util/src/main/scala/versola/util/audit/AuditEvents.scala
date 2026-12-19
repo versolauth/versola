@@ -28,6 +28,15 @@ trait AuditEvents:
     * `block` it waits as `record` does and then drops the event, counted. */
   def recordBestEffort(draft: AuditDraft): UIO[Unit]
 
+  /** Writes the event to the log's storage before it answers, and fails when it could not: for an event that something else is owed
+    * until it is stored (the queue of [[record]] is memory, and a full one drops). The event is stored under `id` and `at`, which the
+    * caller derives from what the event is about, so that writing it again (a caller that did not learn the first write committed) stores
+    * it once: the row is keyed by `(id, at)` and a second insert does nothing. A tenant that switched its log off has no event, and the
+    * call succeeds.
+    *
+    * An implementation with no storage of its own (a test double, [[AuditEvents.noop]]) takes the event as [[recordBestEffort]] does. */
+  def recordDurably(draft: AuditDraft, id: UUID, at: Instant): Task[Unit] = recordBestEffort(draft)
+
 /** What the services say of the tenants whose events they record: which tenant an event belongs to when its request did not say, and
   * whether the tenant keeps a log at all (the tenant's switch in its Security settings). */
 trait AuditTenants:
@@ -141,6 +150,7 @@ object AuditEvents:
         _ <- report.run
         _ <- Writer(queue, repository, sizing, source, report, intake, closing, inHand, suspects).run
       yield Impl(
+        repository = repository,
         intake = intake,
         closing = closing,
         report = report,
@@ -160,6 +170,7 @@ object AuditEvents:
   private case class Intake(closed: Boolean, inflight: Int)
 
   private class Impl(
+      repository: AuditEventRepository,
       intake: Ref[Intake],
       closing: Promise[Nothing, Unit],
       report: EventReport,
@@ -179,6 +190,11 @@ object AuditEvents:
 
     override def recordBestEffort(draft: AuditDraft): UIO[Unit] =
       fill(draft).flatMap(wanted(_)(admitted(_, bestEffort = true))).catchAll(_ => ZIO.unit)
+
+    override def recordDurably(draft: AuditDraft, id: UUID, at: Instant): Task[Unit] =
+      fill(draft).flatMap: filled =>
+        val event = filled.copy(id = id, at = at)
+        wanted(event)(stored => repository.insertBatch(List(stored)) *> AuditMetrics.recorded(source, stored, catalog))
 
     /** An event of a tenant that has switched its log off is not recorded, and is not counted: it never was an event of the log. An
       * event that belongs to no tenant is always recorded. */

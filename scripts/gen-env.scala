@@ -556,7 +556,12 @@ def secretKeyField(usePlaceholder: Boolean, value: String, envVar: String): Stri
 // written here that the schema doesn't list, or a schema key that isn't
 // written, stops the run -- naming the keys, never their values.
 def writeGeneratedSecrets(dir: File, target: SecretTarget, service: String, secrets: Seq[(String, String)]): Unit =
-  SecretSchema.verifyKeys(target, service, secrets.map((k, _) => k))
+  writeGeneratedSecrets(dir, target, service, secrets, omitted = Set.empty)
+
+// `omitted`: schema keys this service's config of THIS run does not ask for, so none is written (the administrator's bootstrap password,
+// for a further cell: see bootstrapBlock).
+def writeGeneratedSecrets(dir: File, target: SecretTarget, service: String, secrets: Seq[(String, String)], omitted: Set[String]): Unit =
+  SecretSchema.verifyKeys(target, service, secrets.map((k, _) => k), omitted)
   val content = secrets.map((k, v) => s"$k=$v").mkString("\n") + "\n"
   writeFile(dir, s"$service.generated-secrets.env", content)
 
@@ -616,7 +621,7 @@ enum OnMissing(val json: String):
   /** Take the candidate on a first install only; on an upgrade a missing value is an
     * error, because something already depends on the real one: either something outside the
     * store holds it (POSTGRES_PASSWORD: the role in Postgres has a password of its own), or
-    * data it protects is stored (PASSWORDS_SECRET, REFRESH_TOKENS_SECRET, CLIENT_SECRETS_SECRET,
+    * data it protects is stored (PASSWORDS_SECRET, REFRESH_TOKENS_SECRET, CLIENT_SECRETS_SECRET, DIRECTORY_SECRET,
     * EDGE_TOKEN_ENC_KEY, CENTRAL_RESOURCE_SECRET, the signing, edge and utils key pairs). */
   case GenerateOnFirstInstallOnly extends OnMissing("generate-on-first-install-only")
 
@@ -685,7 +690,7 @@ object SecretSchema:
     * applied for a deployment (a deployment with no record is revision 1) and compare `since`
     * with that; this file only says what the current content is. Removing or renaming a secret
     * is not described by `since`. */
-  val Revision = 2
+  val Revision = 3
 
   /** `since` of everything the schema started with: the secrets that existed before it had a
     * revision at all. Deliberately a constant of its own and not `Revision`, which moves. */
@@ -749,7 +754,7 @@ object SecretSchema:
   val specs: List[SecretSpec] = List(
     // auth
     base64Url("ACCESS_TOKENS_SECRET", List("auth"), 32),
-    // The AES key central encrypts client secrets, JWKS signing keys, edge keys and resource secrets with.
+    // The AES key central encrypts client secrets, JWKS signing keys, edge keys and resource secrets with at rest.
     bound("CLIENT_SECRETS_SECRET", List("auth", "central"), 16),
     // The MAC key of every stored refresh token: a fresh one turns each of them, the long-lived
     // on-device offline_access ones included, into invalid_grant for good.
@@ -773,8 +778,67 @@ object SecretSchema:
     // usable `alg`. EC P-256 (ES256) from gen-env; an older deployment may still hold an RSA key.
     // (a fresh pair next to the real one leaves two kids in play -- develop.md, "Onboarding")
     grouped("JWT_PRIVATE_KEY", List("auth"), SecretType.SigningPrivateKey, None, "jwt", onMissing = OnMissing.GenerateOnFirstInstallOnly),
-    base64Url("CENTRAL_SECRET_KEY", List("auth", "central"), 32),
+    // The auth's service key (versolauth/versola#1050): the private half and its kid at auth (`central.private-key`,
+    // `central.key-id`), the public half at central (`auth.public-keys`). It signs auth's calls to central and opens
+    // what central encrypts to it; central already trusts the public half: a fresh pair makes every call 401.
+    grouped(
+      "AUTH_SERVICE_PRIVATE_KEY",
+      List("auth"),
+      SecretType.RsaPrivateKey,
+      None,
+      "auth-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
+    grouped(
+      "AUTH_SERVICE_KEY_ID",
+      List("auth"),
+      SecretType.KeyId,
+      None,
+      "auth-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
+    // The public half of central's service key, which signs central's calls to auth (`central.public-key-jwk`).
+    grouped(
+      "CENTRAL_SERVICE_PUBLIC_JWK",
+      List("auth"),
+      SecretType.PublicJwk,
+      None,
+      "central-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
     // central
+    // central's service key (`service-key.private-key`, `service-key.key-id`); auth holds the public half above.
+    grouped(
+      "CENTRAL_SERVICE_PRIVATE_KEY",
+      List("central"),
+      SecretType.RsaPrivateKey,
+      None,
+      "central-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
+    grouped(
+      "CENTRAL_SERVICE_KEY_ID",
+      List("central"),
+      SecretType.KeyId,
+      None,
+      "central-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
+    // The public half of auth's service key (`auth.public-keys`).
+    grouped(
+      "AUTH_SERVICE_PUBLIC_JWK",
+      List("central"),
+      SecretType.PublicJwk,
+      None,
+      "auth-service-key",
+      onMissing = OnMissing.GenerateOnFirstInstallOnly,
+      since = 2,
+    ),
     // central decodes it as a plain `Secret` (any length), and keeps the stored one once the
     // resource exists (seedAuthResource); auth reads it back by sync, so `generate` is harmless.
     opaque("ACCOUNT_RESOURCE_SECRET", List("central")),
@@ -783,6 +847,9 @@ object SecretSchema:
     // and operator tools present the value from the store, so a fresh one after the first install
     // is a 401 for them. (A rotation through the admin API changes central's copy, not the store's.)
     opaque("CENTRAL_RESOURCE_SECRET", List("central"), OnMissing.GenerateOnFirstInstallOnly),
+    // What the key of the identifier MACs in central's directory of users is derived from (IdentifierDirectory). Only
+    // central holds it. With a fresh one no stored phone, email or login is found, and each registers a second account.
+    bound("DIRECTORY_SECRET", List("central"), 32, since = 3),
     grouped("JWKS_JSON", List("central"), SecretType.JwkSet, None, "jwt", onMissing = OnMissing.GenerateOnFirstInstallOnly),
     // The edge's key pair: the private half and its kid at the edge, the public half at central.
     // (central already trusts the real public key: a fresh edge pair makes every sync call 401)
@@ -875,7 +942,11 @@ object SecretSchema:
   /** Stops the run when `written` (the keys about to be written, names only) isn't exactly the
     * schema's set for `service` on `target`. The message names keys and nothing else. */
   def verifyKeys(target: SecretTarget, service: String, written: Seq[String]): Unit =
-    val expected = keysFor(target, service)
+    verifyKeys(target, service, written, omitted = Set.empty)
+
+  /** The same, for a run whose config leaves out `omitted` of the schema's keys for `service`: they are expected not to be written. */
+  def verifyKeys(target: SecretTarget, service: String, written: Seq[String], omitted: Set[String]): Unit =
+    val expected = keysFor(target, service) -- omitted
     val actual = written.toSet
     val missing = (expected -- actual).toList.sorted
     val unexpected = (actual -- expected).toList.sorted
@@ -1068,9 +1139,84 @@ def genJwtSigningKey(rng: SecureRandom, today: String): EcKey = genEcKey(rng, s"
 /** The JWKS central is bootstrapped with: only the public half of the key auth holds. */
 def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
 
+/** What a further cell of a deployment takes from the first cell's secrets, and what it makes for itself (versolauth/versola#547).
+  *
+  * Central compares what each cell says it holds (`CellFingerprints.Names` in `auth`) and refuses to move a user between cells that differ
+  * (`cell_settings_differ`): a user moved to a cell that hashes passwords, MACs refresh tokens or signs session cookies under another secret
+  * cannot sign in there. gen-env makes every secret fresh at random in every run, whatever the target, so a further cell has to be given the
+  * first cell's values: `--shared-secrets-from=<the first cell's auth.generated-secrets.env>`. The file is the one `writeGeneratedSecrets`
+  * wrote for `auth` (`KEY=value` lines), so only the targets that write it (docker-local, vps, k8s) can use the flag.
+  *
+  * The service key pair, the cell id, the database password and every secret of a cell that only that cell uses are the cell's own, always
+  * generated here. The issuer (`--auth-url`) and `mutual-tls.external-url` (`--mtls-domain`) are fingerprinted too but are not secrets: they
+  * are flags, and are the same value in every run.
+  */
+object CellSecrets:
+  /** The secrets in `CellFingerprints.Names`, by the environment name they travel under. `password-hashing`, `issuer` and
+    * `mutual-tls-external-url` of that list are not secrets (see above). */
+  val Fingerprinted: List[String] = List(
+    "PASSWORDS_SECRET",
+    "REFRESH_TOKENS_SECRET",
+    "SESSIONS_SECRET",
+    "SESSION_COOKIE_SECRET",
+    "USER_AGENT_COOKIE_SECRET",
+    "ANTIFRAUD_SUBJECT_SECRET",
+  )
+
+  /** Equal across cells for a reason of their own, which central does not compare: `JWT_PRIVATE_KEY` is the key every cell signs its tokens with,
+    * and a cell finds it among the keys central publishes (`JwksService.resolveSigningKey`), so a key of its own is no key that central
+    * lists; `CLIENT_SECRETS_SECRET` is listed by the schema for `auth` and `central` together. */
+  val AlsoShared: List[String] = List("JWT_PRIVATE_KEY", "CLIENT_SECRETS_SECRET")
+
+  val Names: List[String] = Fingerprinted ++ AlsoShared
+
+  /** The `KEY=value` lines of an env file; a line without `=` or starting with `#` is skipped. The value is everything after the first `=`
+    * (a base64 key ends with `=`). */
+  def parse(content: String): Map[String, String] =
+    content.linesIterator.map(_.trim).filter(line => line.nonEmpty && !line.startsWith("#") && line.contains('=')).map { line =>
+      val at = line.indexOf('=')
+      line.substring(0, at) -> line.substring(at + 1)
+    }.toMap
+
+  /** The shared values in `content`. Fails naming the keys that are missing or empty, never a value. */
+  def sharedFrom(content: String, source: String): Map[String, String] =
+    val found = parse(content)
+    val missing = Names.filter(name => found.get(name).forall(_.isEmpty))
+    if missing.nonEmpty then
+      throw RuntimeException(
+        s"--shared-secrets-from $source does not hold ${missing.mkString(", ")}: it must be the auth.generated-secrets.env of the first cell",
+      )
+    Names.map(name => name -> found(name)).toMap
+
+  def read(file: String): Map[String, String] =
+    val content = scala.util.Try(java.nio.file.Files.readString(java.nio.file.Path.of(file))).fold(
+      e => throw RuntimeException(s"cannot read --shared-secrets-from $file: ${e.getMessage}"),
+      identity,
+    )
+    sharedFrom(content, file)
+
+  /** Whether the run must have the flag: a further cell for a target whose secrets are not one store's (vps and k8s). docker-local takes its
+    * values from the one OpenBao of the stand (an existing value wins over a generated one), so there a fresh value is replaced by the first
+    * cell's, and the flag is allowed but not required. A target that writes no secrets file cannot take it at all. */
+  def required(extraCell: Boolean, target: String): Boolean = extraCell && (target == "vps" || target == "k8s")
+
+  /** The refusal of a further cell for a target that needs the flag, or of the flag where it makes no sense. */
+  def problem(extraCell: Boolean, hasShared: Boolean, target: String): Option[String] =
+    if required(extraCell, target) && !hasShared then
+      Some(
+        s"a further cell (--central-public-jwk-file) of target $target needs --shared-secrets-from=<the first cell's auth.generated-secrets.env>: " +
+          s"every secret is generated fresh in each run, and central refuses to move a user between cells that differ (cell_settings_differ) in " +
+          s"${Fingerprinted.mkString(", ")}",
+      )
+    else if hasShared && !extraCell then Some("--shared-secrets-from is for a further cell: it goes with --central-public-jwk-file and --cell-id")
+    else None
+
 @main def genEnv(args: String*): Unit =
   cliArgs = parseCliArgs(args)
   val rng = SecureRandom()
+  // A further cell takes what central compares across cells from the first cell's secrets (CellSecrets); empty for any other run.
+  val sharedSecrets: Map[String, String] = cliArgs.get("shared-secrets-from").filter(_.nonEmpty).fold(Map.empty[String, String])(CellSecrets.read)
+  def sharedOr(name: String, generated: => String): String = sharedSecrets.getOrElse(name, generated)
 
   // ── Key pairs ─────────────────────────────────────────────────────────────────
   println("Generating EC (P-256) and RSA-2048 key pairs...")
@@ -1086,32 +1232,41 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // Only this key is published: an extra verify-only key whose private half nobody holds would
   // be confusing (develop.md, "Onboarding"). An operator who wants PS256 generates a key in
   // central and selects it for the tenant, which publishes it then.
-  val jwtKey = genJwtSigningKey(rng, today)
+  // A further cell signs with the first cell's key (CellSecrets.AlsoShared): only its private half is used by this run's auth.conf.
+  val jwtKey = sharedSecrets.get("JWT_PRIVATE_KEY").fold(genJwtSigningKey(rng, today))(shared => EcKey(shared, "", "", ""))
   // Edge key: central encrypts each edge's client secrets with the public half and
   // verifies the edge's sync tokens against it; the edge signs/decrypts with the private half.
-  val generatedEdgeKey = genRsaKey(rng, s"edge-$today")
+  val generatedEdgeKey = genRsaKey(rng, s"edge-$today", alg = "PS256")
+  // Service keys (versolauth/versola#1050): auth signs its calls to central with `authServiceKey` and central
+  // verifies them with its public half; central signs its calls to auth with `centralServiceKey`. Every further
+  // cell of a deployment has a pair of its own: a run with --cell-id and --central-public-jwk-file (below).
+  val centralServiceKey = genRsaKey(rng, s"central-$today", alg = "PS256")
   val jwks = jwtJwks(jwtKey)
 
   // ── Admin user ID ─────────────────────────────────────────────────────────────
   val adminUserId = genUUIDv7(rng) // stable across restarts; seeded in both auth and central
 
   // ── Random secrets ────────────────────────────────────────────────────────────
-  val centralSecretKey = rand(rng, 32)    // shared: auth↔central (edge doesn't read it)
-  val clientSecretsSecret = rand(rng, 16) // shared: auth + central (central: AES key of client secrets, signing keys, resource secrets at rest)
+  val clientSecretsSecret = sharedOr(
+    "CLIENT_SECRETS_SECRET",
+    rand(rng, 16),
+  )                                   // shared: auth + central (central: AES key of client secrets, signing keys, resource secrets at rest)
+  val directorySecret = rand(rng, 32) // central only: the key of the identifier MACs in its directory of users is derived from it
   val accessTokensSecret = rand(rng, 32)
-  val refreshTokensSecret = rand(rng, 32)
+  val refreshTokensSecret = sharedOr("REFRESH_TOKENS_SECRET", rand(rng, 32))
   val authCodesSecret = rand(rng, 32)
-  val sessionsSecret = rand(rng, 32)
-  val passwordsSecret = rand(rng, 16)
-  val conversationCookieSecret = rand(rng, 32) // auth only: signs the SSO_CONVERSATION cookie
-  val sessionCookieSecret = rand(rng, 32)
-  val userAgentCookieSecret = rand(rng, 32) // auth only: signs the SSO_USER_AGENT_ID cookie
+  val sessionsSecret = sharedOr("SESSIONS_SECRET", rand(rng, 32))
+  val passwordsSecret = sharedOr("PASSWORDS_SECRET", rand(rng, 16))
+  val conversationCookieSecret = rand(rng, 32) // auth only: signs the __Host-SSO_CONVERSATION cookie
+  val sessionCookieSecret = sharedOr("SESSION_COOKIE_SECRET", rand(rng, 32))
+  val userAgentCookieSecret = sharedOr("USER_AGENT_COOKIE_SECRET", rand(rng, 32)) // auth only: signs the __Host-SSO_USER_AGENT_ID cookie
   val edgeTokenEncKey = rand(rng, 32)
   val edgeSessionsSecret = rand(rng, 32)
-  val edgeInternalSecret = rand(rng, 32)     // authorizes edge's non-prod /service/configuration/sync
-  val parRequestsSecret = rand(rng, 32)      // auth only: keys the stored request_uri references
-  val dpopNoncesSecret = rand(rng, 32)       // auth only: authenticates DPoP-Nonce values
-  val antifraudSubjectSecret = rand(rng, 32) // auth only: keys the hash of a destination in the antifraud event log
+  val edgeInternalSecret = rand(rng, 32) // authorizes edge's non-prod /service/configuration/sync
+  val parRequestsSecret = rand(rng, 32)  // auth only: keys the stored request_uri references
+  val dpopNoncesSecret = rand(rng, 32)   // auth only: authenticates DPoP-Nonce values
+  val antifraudSubjectSecret =
+    sharedOr("ANTIFRAUD_SUBJECT_SECRET", rand(rng, 32)) // auth only: keys the hash of a destination in the antifraud event log
   // Edge's own nonce space, kept apart from auth's: RFC 9449 §9 has the resource server
   // issue nonces under its own key, so a nonce minted by auth is not valid at edge.
   val edgeDpopNonceSalt = rand(rng, 32)
@@ -1271,6 +1426,41 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       )
       // the public half is central's to hold: nothing of this run's central configuration uses it
       RsaKey(padded, "", keyId)
+
+  // A further cell of an installation that already runs (versolauth/versola#1050): its `auth` has a pair of its own (generated
+  // above like any other run's) and trusts the central that exists, whose service key this run did not generate -- its public half
+  // is the one `central.service-public-key.jwk` of the run that made that central. Given that file, this run writes the auth side
+  // (and the edge's) only, the way a remote edge's run does: a central.conf made here would carry a service key nobody trusts.
+  val extraCell = cliArgs.get("central-public-jwk-file").exists(_.nonEmpty)
+  CellSecrets.problem(extraCell, sharedSecrets.nonEmpty, target).foreach(message => throw RuntimeException(message))
+  if extraCell && sharedSecrets.isEmpty then
+    println(
+      s"  WARNING: a further cell with target $target and no --shared-secrets-from: its secrets are fresh, so central will refuse to move users between " +
+        s"it and the first cell (cell_settings_differ) unless ${CellSecrets.Fingerprinted.mkString(", ")} are made equal by hand",
+    )
+  // The cell this auth is (see cellIdLine below). Named in its key's kid: central refuses two cells with the same kid, and two
+  // runs on one day would otherwise both say `auth-<date>`.
+  val cellId: Option[String] = cliArgs.get("cell-id").filter(_.nonEmpty).orElse(if isLocal then Some("local-1") else None)
+  // The partition central serves (`partition-id`, required): central writes it at its first start and the id does not change afterwards, so it is
+  // asked for. `--partition-id` for any target, PARTITION_ID for vps (set by its caller, like ENV_NAME); the local targets have one of their own.
+  val partitionId: String =
+    cliArgs.get("partition-id").filter(_.nonEmpty).getOrElse:
+      if isLocal || isDockerLocal then "local"
+      else if isVps then sys.env.get("PARTITION_ID").map(_.trim).filter(_.nonEmpty).getOrElse("default")
+      else if extraCell then "default" // a further cell has no central of its own
+      else prompt("  Partition ID (one jurisdiction; it cannot be changed after central's first start) [default]: ", "default")
+  val authServiceKey = genRsaKey(rng, cellId.fold(s"auth-$today")(id => s"auth-$id-$today"), alg = "PS256")
+  val centralServicePublicJwk: String =
+    if !extraCell then centralServiceKey.jwk
+    else
+      val file = cliArgs("central-public-jwk-file")
+      val raw = scala.util.Try(java.nio.file.Files.readString(java.nio.file.Path.of(file))).fold(
+        e => throw RuntimeException(s"cannot read --central-public-jwk-file $file: ${e.getMessage}"),
+        identity,
+      ).trim
+      if !raw.startsWith("{") || !raw.contains("\"kid\"") || raw.contains("\"d\":") then
+        throw RuntimeException(s"$file does not hold a public JWK with a kid (the central.service-public-key.jwk of the run that made central)")
+      raw
 
   // central refuses to seed itself an admin API nobody can call: both blocks below are
   // always emitted (bootstrap.resource-secret and bootstrap.utility-client), never left
@@ -1776,8 +1966,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   val authPgUser = prompt(s"  Postgres user [$pgUserDefault]: ", pgUserDefault, flag = "auth-postgres-user")
   val authPgPass = prompt(s"  Postgres password [$pgPassDefault]: ", pgPassDefault, flag = "auth-postgres-password")
 
-  section("\n── Auth bootstrap admin user ──────────────────────────────────────────────")
-  val bootstrapLogin = prompt("  Admin login [admin]: ", "admin", flag = "admin-login")
+  // A further cell does not bootstrap the administrator (see bootstrapBlock): nothing to ask for it.
+  if !extraCell then section("\n── Auth bootstrap admin user ──────────────────────────────────────────────")
+  val bootstrapLogin = if extraCell then "admin" else prompt("  Admin login [admin]: ", "admin", flag = "admin-login")
   // vps's default here is a freshly random value, not the fixed
   // "Admin1234!" the other envs use -- unlike Postgres's password (see
   // pgPassDefault above), nothing outside this script already owns this
@@ -1785,7 +1976,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   // keeping the first one it sees is exactly right here, no manual
   // seeding needed.
   val bootstrapPasswordDefault = if isVps then rand(rng, 16) else "Admin1234!"
-  val bootstrapPassword = prompt("  Admin bootstrap password [Admin1234!]: ", bootstrapPasswordDefault, flag = "admin-password")
+  val bootstrapPassword =
+    if extraCell then bootstrapPasswordDefault
+    else prompt("  Admin bootstrap password [Admin1234!]: ", bootstrapPasswordDefault, flag = "admin-password")
 
   section("\n── Central service ───────────────────────────────────────────────────")
   // edgeCompleteUrl (edgeUrl + "/complete") is always appended to this list
@@ -1965,21 +2158,48 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
         |#   ip-header = "X-Real-IP"
         |# }
         |""".stripMargin
+  // The cell this auth is, when a deployment is made of several (versolauth/versola#547):
+  // named at the front of the opaque values it issues and in the `cell` JOSE header of
+  // its tokens, so a router can find their home cell without a lookup. Set for the local
+  // stack so e2e exercises the prefixed values; every other target starts without one,
+  // which leaves it exactly as it was (no prefix, no claim) until an operator names it.
+  // `--cell-id` names it for any target; every cell of a deployment has its own and the same `jwt.issuer`.
+  val cellIdLine = cellId.fold("# cell-id = \"kz-1\"")(id => s"cell-id = \"$id\"")
+
+  // The administrator lives in one cell, the one central's directory names: the cell of the configured `auth` (`auth.cell-id` of
+  // central.conf). A further cell of the deployment (--central-public-jwk-file) gets no bootstrap block: with one it would create a user
+  // with the administrator's login of its own, and a sign-in placed in that cell would be checked against it and refused instead of
+  // being handed to the cell that holds the administrator.
+  val bootstrapBlock =
+    if extraCell then ""
+    else
+      s"""bootstrap {
+         |  login = "$bootstrapLogin"
+         |  password = ${secretField((isVps || isKubernetes), bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
+         |  admin-user-id = "$adminUserId"
+         |}
+         |
+         |""".stripMargin
 
   val authConf =
     s"""env = $env
        |
        |configuration-cache-refresh-interval = "$configurationCacheRefreshInterval"
        |
+       |# The cell this deployment is, when it is one of several. Globally unique, lowercase
+       |# letters, digits and hyphens (`kz-1`). Leave unset on a single-cell deployment.
+       |$cellIdLine
+       |
+       |# How often a cell reads the cells and its own handoff key from central: a replaced key reaches every
+       |# instance of every cell within this. Between 5 seconds and 5 minutes.
+       |# cells-refresh-interval = "15 seconds"
+       |
+       |# How long a cell waits for central to answer a directory call (which cell holds an address, a claim of a registration, ...) before the step is refused as unavailable. Between 500 milliseconds and 30 seconds.
+       |# directory-timeout = "3 seconds"
+       |
        |# otel-exporter = "http://localhost:4317"
        |
-       |bootstrap {
-       |  login = "$bootstrapLogin"
-       |  password = ${secretField((isVps || isKubernetes), bootstrapPassword, "ADMIN_BOOTSTRAP_PASSWORD")}
-       |  admin-user-id = "$adminUserId"
-       |}
-       |
-       |security {
+       |${bootstrapBlock}security {
        |  access-tokens-secret         = ${secretField(useOpenBao, accessTokensSecret, "ACCESS_TOKENS_SECRET")}
        |  client-secrets-secret        = ${secretField(useOpenBao, clientSecretsSecret, "CLIENT_SECRETS_SECRET")}
        |  refresh-tokens-secret        = ${secretField(useOpenBao, refreshTokensSecret, "REFRESH_TOKENS_SECRET")}
@@ -2066,6 +2286,12 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |  max-concurrent = 12
        |  max-concurrent = $${?ARGON2_MAX_CONCURRENCY}
        |}
+       |# The bound on opening the envelopes the cells seal for each other when a user moves (the user's data, the tombstones), whose first step is an
+       |# RSA private-key decryption. Over the bound the answer is `503` at once, nothing queues. The default needs no block. (The sign-in a cell hands to
+       |# another through the edge is not an envelope: its seal is a signed token, opened with no RSA operation, and this bound does not apply to it.)
+       |# cell-envelope {
+       |#   max-concurrent-openings = 8
+       |# }
        |
        |jwt {
        |  issuer = "$authUrl"
@@ -2074,7 +2300,13 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |
        |central {
        |  url = "$centralUrl"
-       |  secret-key = ${secretField(useOpenBao, centralSecretKey, "CENTRAL_SECRET_KEY")}
+       |  # This auth's own key pair (versolauth/versola#1050): it signs the calls to central and opens what central
+       |  # encrypts to it. Placeholdered together, like edge's key-id and private-key: a kid derived from today's date
+       |  # must not drift from the private key an earlier run stored.
+       |  key-id = ${secretField(useOpenBao, authServiceKey.kid, "AUTH_SERVICE_KEY_ID")}
+       |  private-key = ${secretKeyField(useOpenBao, authServiceKey.privateB64, "AUTH_SERVICE_PRIVATE_KEY")}
+       |  # The public half of central's service key: central signs its calls to this auth with it.
+       |  public-key-jwk = ${secretKeyField(useOpenBao, centralServicePublicJwk, "CENTRAL_SERVICE_PUBLIC_JWK")}
        |}
        |$otpBlock$smtpBlock
        |postgres {
@@ -2241,10 +2473,15 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
          |""".stripMargin
     else ""
 
+  // The cell id that auth is configured with, when it has one: central addresses its calls to it by that audience.
+  val centralAuthCellIdLine = cellId.fold("")(id => s"  cell-id = \"$id\"\n")
   val centralConf =
     s"""env = $env
        |
        |configuration-cache-refresh-interval = "$configurationCacheRefreshInterval"
+       |
+       |# The partition this central serves. Written at the first start; central does not start with another id afterwards.
+       |partition-id = "$partitionId"
        |
        |# otel-exporter = "http://localhost:4317"
        |$clientCertificatesBlock$edgeCertificateAuthorityBlock$centralPublicUrlsBlock
@@ -2287,12 +2524,19 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
        |  auth-resource-secret = ${secretField(useOpenBao, accountResourceSecret, "ACCOUNT_RESOURCE_SECRET")}
        |${centralAdminMtlsLines}${bootstrapUtilityClientLines}${bootstrapResourceSecretLine}|}
        |
-       |secret-key = ${secretField(useOpenBao, centralSecretKey, "CENTRAL_SECRET_KEY")}
+       |# central's own key pair, its service key (versolauth/versola#1050): it signs the calls to auth.
+       |service-key {
+       |  key-id = ${secretField(useOpenBao, centralServiceKey.kid, "CENTRAL_SERVICE_KEY_ID")}
+       |  private-key = ${secretKeyField(useOpenBao, centralServiceKey.privateB64, "CENTRAL_SERVICE_PRIVATE_KEY")}
+       |}
        |client-secrets-secret = ${secretField(useOpenBao, clientSecretsSecret, "CLIENT_SECRETS_SECRET")}
+       |directory-secret = ${secretField(useOpenBao, directorySecret, "DIRECTORY_SECRET")}
        |
        |auth {
        |  url = "$authInternalUrl"
-       |}
+       |  # The public half of the service key of the auth at `url` (the one it calls before any cell is registered).
+       |  public-keys = [${secretKeyField(useOpenBao, authServiceKey.jwk, "AUTH_SERVICE_PUBLIC_JWK")}]
+       |${centralAuthCellIdLine}}
        |$centralClientCertificateAuthorityBlock$centralClientIdentityBlock$centralMutualTlsBlock
        |user-outbox {
        |  poll-interval = 1 second
@@ -2507,7 +2751,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
     // They are not written.
     if !remoteEdge then
       writeFile(dir, "auth.conf", authConf)
-      writeFile(dir, "central.conf", centralConf)
+      if !extraCell then writeFile(dir, "central.conf", centralConf)
     // A remote edge's `central` block (url, pins, identity, group) comes from the chart's `central.conf`; including it last lets it
     // win, and means the operator adds nothing by hand.
     val remoteInclude = if remoteEdge then
@@ -2518,8 +2762,8 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
     // versola-cli resolves each of these against OpenBao (existing value
     // wins; a first-time value gets stored there) before starting any
     // container -- see the comment on secretField above. auth.conf and
-    // central.conf both reference CENTRAL_SECRET_KEY/CLIENT_SECRETS_SECRET,
-    // so both files carry them; versola-cli only needs to resolve each
+    // central.conf both reference CLIENT_SECRETS_SECRET,
+    // so both files carry it; versola-cli only needs to resolve each
     // shared value once; writing it into both is harmless.
     if useOpenBao then
       // vps and k8s additionally placeholder out Postgres's password and
@@ -2529,11 +2773,9 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       // here: "versola_app" (or whatever a k8s deployment typed at its own
       // prompt) isn't secret, so it stays a literal value in the .conf
       // files instead (see pgUserDefault).
+      // A further cell has no bootstrap block (bootstrapBlock), so no placeholder for its password either.
       val authExtras = if isVps || isKubernetes then
-        Seq(
-          "POSTGRES_PASSWORD" -> authPgPass,
-          "ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword,
-        )
+        Seq("POSTGRES_PASSWORD" -> authPgPass) ++ Option.when(!extraCell)("ADMIN_BOOTSTRAP_PASSWORD" -> bootstrapPassword)
       else Seq.empty
       val secretTarget = SecretSchema.parseTarget(target).getOrElse(
         throw RuntimeException(s"no secret schema for target '$target' (placeholders are only written for docker-local, vps and k8s)"),
@@ -2561,19 +2803,27 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
             "DPOP_NONCES_SECRET" -> dpopNoncesSecret,
             "ANTIFRAUD_SUBJECT_SECRET" -> antifraudSubjectSecret,
             "JWT_PRIVATE_KEY" -> jwtKey.privateB64,
-            "CENTRAL_SECRET_KEY" -> centralSecretKey,
+            "AUTH_SERVICE_PRIVATE_KEY" -> authServiceKey.privateB64,
+            // Travels with AUTH_SERVICE_PRIVATE_KEY, like EDGE_KEY_ID with EDGE_PRIVATE_KEY: see the comment on auth.conf's key-id.
+            "AUTH_SERVICE_KEY_ID" -> authServiceKey.kid,
+            "CENTRAL_SERVICE_PUBLIC_JWK" -> centralServicePublicJwk,
           ) ++ authExtras,
+          omitted = if extraCell then Set("ADMIN_BOOTSTRAP_PASSWORD") else Set.empty,
         )
 
       val centralExtras = if isVps || isKubernetes then Seq("POSTGRES_PASSWORD" -> centralPgPass) else Seq.empty
-      if !remoteEdge then
+      if !remoteEdge && !extraCell then
         writeGeneratedSecrets(
           dir,
           secretTarget,
           "central",
           Seq(
-            "CENTRAL_SECRET_KEY" -> centralSecretKey,
+            "CENTRAL_SERVICE_PRIVATE_KEY" -> centralServiceKey.privateB64,
+            "CENTRAL_SERVICE_KEY_ID" -> centralServiceKey.kid,
+            // The public half of auth's service key: central trusts it for the auth at auth.url.
+            "AUTH_SERVICE_PUBLIC_JWK" -> authServiceKey.jwk,
             "CLIENT_SECRETS_SECRET" -> clientSecretsSecret,
+            "DIRECTORY_SECRET" -> directorySecret,
             "ACCOUNT_RESOURCE_SECRET" -> accountResourceSecret,
             // Reached only when useOpenBao is true (isLocal, the only other target that ever
             // sets these, has its own pinned literals and never runs this far -- see
@@ -2620,6 +2870,18 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       if !remoteEdge then writeFile(dir, "secrets.schema.json", SecretSchema.toJson(secretTarget))
 
     if !remoteEdge then
+      // The public halves of the service keys (versolauth/versola#1050), for whoever must hand one to the other side. Public keys, so
+      // plain files outside the secret schema. auth.service-public-key.jwk is what a cell is registered with (`publicKeys` of
+      // POST /configuration/cells, the Cells screen of the console); central.service-public-key.jwk is what a further cell's run takes
+      // as --central-public-jwk-file. They are the keys of THIS run: a deployment whose store already held a key (versola-cli resolves
+      // it over the generated one) registers the public half of the stored key instead.
+      writeFile(dir, "auth.service-public-key.jwk", authServiceKey.jwk + "\n")
+      if !extraCell then writeFile(dir, "central.service-public-key.jwk", centralServiceKey.jwk + "\n")
+      println(
+        s"  Register this auth as a cell with its public key, the content of auth.service-public-key.jwk (`publicKeys` of POST /configuration/cells)." +
+          (if extraCell then ""
+           else " A further cell: run gen-env again with --cell-id=<its id> --central-public-jwk-file=<central.service-public-key.jwk of this run>."),
+      )
       // The private half of the `utils` pair, for whoever authenticates as that client (loadgen provision today) -- see bootstrapUtilityClientLines. A bare JWK file,
       // owner-readable only, written outside every *.generated-secrets.env on purpose. Written
       // whether or not secrets are placeholdered: an interactive prod run registers the public half
@@ -2643,6 +2905,8 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
          |${
           if remoteEdge then
             "  - edge.conf, edge.generated-secrets.env (this remote edge only: no auth or central file is written, since a key\n    generated here is not the edge's and central's public half of it is unknown)"
+          else if extraCell then
+            "  - auth.conf     (auth service of this cell)\n  - edge.conf     (edge service; not needed for a further cell)\n  (no central.conf: central already exists and keeps its own service key)"
           else "  - auth.conf     (auth service)\n  - central.conf  (central service)\n  - edge.conf     (edge service)"
         }
          |""".stripMargin,

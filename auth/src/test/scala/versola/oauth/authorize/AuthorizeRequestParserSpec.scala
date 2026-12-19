@@ -5,6 +5,7 @@ import versola.oauth.authorize.model.*
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.*
 import versola.oauth.client.model.SecurityProfile
+import versola.oauth.handoff.CellHandoff
 import versola.oauth.model.{
   CodeChallenge,
   CodeChallengeMethod,
@@ -152,7 +153,7 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
     """.fromJson[Json.Obj].toOption.get,
   )
 
-  class Env:
+  class Env(config: CoreConfig = TestEnvConfig.coreConfig):
     val configuration = stub[OAuthConfigurationService]
     configuration.getResourcesForClient.returnsWith(ZIO.succeed(Nil))
     configuration.getIpHeader.returnsWith(ZIO.succeed("X-Real-IP"))
@@ -163,12 +164,12 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
     // Real rather than stubbed: what a request object resolves to is the parser's input, so
     // a stub would leave every assertion about it asserting on the stub's own answer.
     val requestObjectService = RequestObjectService.Impl(
-      TestEnvConfig.coreConfig,
+      config,
       configuration,
       versola.oauth.clientauth.InMemoryClientAssertionRepository.make,
     )
     val parser = AuthorizeRequestParser.Impl(
-      TestEnvConfig.coreConfig,
+      config,
       configuration,
       pushedAuthorizationRepository,
       requestObjectService,
@@ -190,6 +191,118 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
   private val requestUri = RequestUri(requestUriReference)
   private val requestUriMac = MAC(Array.fill(32)(7.toByte))
   private val pushedRecord = PushedAuthorizationRecord(clientId, validParams.view.mapValues(List(_)).toMap)
+
+  /** The request as parsed from `extra`, and the request parsed from the parameters it says it is made of: the transport of an sso handoff. */
+  def roundTrip(
+      extra: Map[String, Chunk[String]],
+      client: OAuthClientRecord = clientRecord,
+      setup: Env => UIO[Unit] = _ => ZIO.unit,
+  ) =
+    val env = Env()
+    val request = Request.get(URL.root)
+    val params = validParams.view.mapValues(Chunk(_)).toMap ++ extra
+    for
+      _ <- env.configuration.find.succeedsWith(Some(client))
+      _ <- setup(env)
+      first <- env.parser.validate(params, request).mapError(error => RuntimeException(s"the request as made: $error"))
+      carried = CellHandoff.withRegisteredRedirect(first.parameters, client.redirectUris).view.mapValues(Chunk.fromIterable).toMap
+      second <-
+        env.parser.validate(carried, request).mapError(error => RuntimeException(s"the request as carried ${carried.get("redirect_uri")}: $error"))
+    yield (first, second, carried)
+
+  def same(description: String, extra: Map[String, Chunk[String]], client: OAuthClientRecord = clientRecord, setup: Env => UIO[Unit] = _ => ZIO.unit)(
+      also: AuthorizeRequest => Boolean = _ => true,
+  ) =
+    test(description) {
+      roundTrip(extra, client, setup).map: (first, second, carried) =>
+        assertTrue(first == second, also(second))
+    }
+
+  def one(pairs: (String, String)*): Map[String, Chunk[String]] = pairs.map((name, value) => name -> Chunk(value)).toMap
+
+  val encoded = "https://example.com/callback?a=b&c=d%20e&f=%C3%A9#"
+  val withEncoded = clientRecord.copy(redirectUris = Set("https://example.com/callback?a=b&c=d%20e"))
+
+  private def roundTripCases: List[Spec[Any, Any]] =
+    List(
+      same("a redirect URI that needs encoding", one("redirect_uri" -> "https://example.com/callback?a=b&c=d%20e"), withEncoded)(
+        // the parsed URL writes itself back normalized, which is why the carried parameter is the registered string (`CellHandoff.withRegisteredRedirect`)
+        _.redirectUri.encode == "https://example.com/callback?a=b&c=d+e",
+      ),
+      same("a state of every character a form can carry", one("state" -> "a b&c=d/é+%?#"))(_.state.exists(_.toString.startsWith("a b&c=d/"))),
+      same("a response_mode of query", one("response_mode" -> "query"))(_.responseMode.parameterValue == "query"),
+      same("a response_mode of fragment", one("response_mode" -> "fragment"))(_.responseMode.parameterValue == "fragment"),
+      same("a code challenge and its method", one("code_challenge" -> ("b" * 43), "code_challenge_method" -> "S256"))(_.codeChallenge.isDefined),
+      same("a nonce", one("nonce" -> "n-0S6_WzA2Mj.~"))(_.nonce.isDefined),
+      same(
+        "claims of a userinfo and an ID token",
+        one("claims" -> """{"userinfo":{"name":{"essential":true},"email":null},"id_token":{"acr":{"values":["urn:mfa"]}}}"""),
+      )(
+        _.requestedClaims.isDefined,
+      ),
+      same("a DPoP key thumbprint", one("dpop_jkt" -> "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"))(_.dpopJkt.isDefined),
+      same(
+        "several resources",
+        Map("resource" -> Chunk("https://api.example.com", "https://api2.example.com")),
+        setup = env =>
+          env.configuration.findResource.succeedsWith(Some(ResourceRecord(
+            ResourceId("api"),
+            tenantId,
+            ResourceUri("https://api.example.com"),
+            List(clientId),
+            internal = false,
+          ))),
+      )(_.resources.nonEmpty),
+      same(
+        "authorization details",
+        one(
+          "authorization_details" -> """[{"type":"payment_initiation","instructedAmount":{"currency":"EUR","amount":"1.00"},"locations":["https://a.example","https://b.example"]}]""",
+        ),
+        setup = env =>
+          env.configuration.findAuthorizationDetailType.succeedsWith(Some(paymentType)) *>
+            env.configuration.findResource.succeedsWith(Some(ResourceRecord(
+              ResourceId("a"),
+              tenantId,
+              ResourceUri("https://a.example"),
+              List(clientId),
+              internal = false,
+            ))),
+      )(_.authorizationDetails.exists(_.size == 1)),
+      same(
+        "acr_values of two values",
+        one("acr_values" -> "urn:mfa urn:pwd"),
+        setup = _.configuration.getAcrVocabulary.succeedsWith(acrVocabulary("urn:mfa", "urn:pwd")),
+      )(
+        _.acrValues.exists(_.size == 2),
+      ),
+      same("ui_locales of three tags in order", one("ui_locales" -> "ru kk en"))(_.uiLocales.contains(List("ru", "kk", "en"))),
+      same("a login_hint that is an email", one("login_hint" -> "user@example.com"))(_.loginHint.contains(Left(Email("user@example.com")))),
+      same(
+        "a login_hint in phone form",
+        one("login_hint" -> "+12025551234"),
+        setup = _.configuration.getPhoneRegions.succeedsWith(Nil),
+      )(_.loginHint.exists(_.isRight)),
+      same("an id_token_hint", one("id_token_hint" -> "raw-jwt-value"))(_.idTokenHint.contains("raw-jwt-value")),
+      same("a max_age", one("max_age" -> "300"))(_.maxAge.contains(300L)),
+      same("a scope of three tokens", one("scope" -> "openid profile email"))(_.scope.size == 3),
+      same("prompt of login", one("prompt" -> "login"))(_.prompt == Set(Prompt.login)),
+      same("prompt of consent", one("prompt" -> "consent"))(_.prompt == Set(Prompt.consent)),
+      same("prompt of login and consent", one("prompt" -> "login consent"))(_.prompt == Set(Prompt.login, Prompt.consent)),
+      same("prompt of none", one("prompt" -> "none"))(_.prompt == Set(Prompt.none)),
+      same(
+        "everything at once",
+        one(
+          "response_mode" -> "fragment",
+          "nonce" -> "n-1",
+          "max_age" -> "60",
+          "prompt" -> "login consent",
+          "ui_locales" -> "kk ru",
+          "login_hint" -> "user@example.com",
+          "dpop_jkt" -> "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I",
+          "claims" -> """{"id_token":{"auth_time":{"essential":true}}}""",
+        ),
+      )(_.prompt.size == 2),
+    )
 
   def spec = suite("AuthorizeRequestParser")(
     suite("parse GET")(
@@ -1285,6 +1398,58 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
           result <- env.parser.parse(request).either
         yield assertTrue(result == Left(Error.BadRequest))
       },
+      // versolauth/versola#547 §6.2: a reference issued under a cell is looked up by the MAC of
+      // the whole routed reference, and one issued before the deployment became a cell by the
+      // MAC of its bare bytes -- both redeem, each the way it was stored.
+      test("resolves a request_uri whose reference carries a routing key") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val routedReference = RequestUriReference.issue(Some(TestEnvConfig.cellId), Array.fill(32)(6.toByte))
+        val routedRequestUri = RequestUri(routedReference)
+        val request = Request.get(URL.root.addQueryParams(Map(
+          "client_id" -> clientId.toString,
+          "request_uri" -> routedRequestUri,
+        )))
+        for
+          _ <- env.securityService.mac.succeedsWith(requestUriMac)
+          _ <- env.pushedAuthorizationRepository.consume.succeedsWith(Some(pushedRecord))
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
+          result <- env.parser.parse(request)
+        yield assertTrue(
+          routedRequestUri.startsWith(s"${RequestUri.Prefix}v1.${TestEnvConfig.cellId}."),
+          result.clientId == clientId,
+          env.securityService.mac.calls.map(_._1.toSeq) == List(routedReference.toSeq),
+          env.pushedAuthorizationRepository.consume.calls.map(_.toSeq) == List(requestUriMac.toSeq),
+        )
+      },
+      test("still resolves a request_uri issued without a routing key once the deployment is a cell") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val request = Request.get(URL.root.addQueryParams(Map(
+          "client_id" -> clientId.toString,
+          "request_uri" -> requestUri,
+        )))
+        for
+          _ <- env.securityService.mac.succeedsWith(requestUriMac)
+          _ <- env.pushedAuthorizationRepository.consume.succeedsWith(Some(pushedRecord))
+          _ <- env.configuration.find.succeedsWith(Some(clientRecord))
+          result <- env.parser.parse(request)
+        yield assertTrue(
+          result.clientId == clientId,
+          env.securityService.mac.calls.map(_._1.toSeq) == List(requestUriReference.toSeq),
+        )
+      },
+      test("fails when the request_uri announces a routing key it does not spell") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val request = Request.get(URL.root.addQueryParams(Map(
+          "client_id" -> clientId.toString,
+          "request_uri" -> s"${RequestUri.Prefix}v1.KZ-1.${versola.util.Base64.urlEncode(requestUriReference)}",
+        )))
+        for
+          result <- env.parser.parse(request).either
+        yield assertTrue(
+          result == Left(Error.BadRequest),
+          env.pushedAuthorizationRepository.consume.calls.isEmpty,
+        )
+      },
       test("fails when the request_uri is not a pushed request reference") {
         val env = Env()
         val request = Request.get(URL.root.addQueryParams(Map(
@@ -1605,6 +1770,9 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         yield assertTrue(result.nonce == Some(Nonce("n1")))
       },
     ),
+    suite("what is carried to the cell that holds the session (AuthorizeRequest.parameters) is the same request when it is read again")(
+      roundTripCases*,
+    ),
     suite("dpop_jkt")(
       test("captures a thumbprint the request commits its code to") {
         val env = Env()
@@ -1832,7 +2000,7 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
       test("parses a signed session cookie") {
         val env = Env()
         val sessionId = SessionId(Array.fill(32)(1.toByte))
-        val cookie = SessionCookie(sessionId, 1.hour, TestEnvConfig.coreConfig.security.sessionCookieSecret)
+        val cookie = SessionCookie(sessionId, 1.hour, TestEnvConfig.coreConfig.security.sessionCookieSecret, cell = None)
         val request = Request.get(URL.root.addQueryParams(validParams))
           .addCookie(Cookie.Request(SessionCookie.name, cookie.content))
         for

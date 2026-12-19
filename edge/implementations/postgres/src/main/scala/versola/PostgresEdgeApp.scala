@@ -12,6 +12,7 @@ import versola.edge.session.EdgeSessionRepository
 import versola.edge.{
   AccessLogPolicyService,
   AddressLimit,
+  CellTable,
   ClientCertificateFiles,
   ConfigurationSource,
   DeclaredRateLimitService,
@@ -24,6 +25,8 @@ import versola.edge.{
   EdgeReplicas,
   EdgeService,
   InternalSurface,
+  IssuerEndpoints,
+  IssuerFront,
   JwksService,
   OAuthClientService,
   OverloadPolicyService,
@@ -51,7 +54,6 @@ import zio.config.magnolia.{DeriveConfig, deriveConfig}
 import zio.config.typesafe.*
 import zio.http.*
 import zio.http.Client
-import zio.http.Server.RequestStreaming
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 object PostgresEdgeApp extends VersolaApp("edge"):
@@ -71,6 +73,7 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       AccessLogPolicyService &
       DeclaredRateLimitService &
       RateLimitPolicyService &
+      CellTable &
       RateLimiter &
       OAuthClientService &
       ResourceService &
@@ -93,6 +96,7 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       EdgeService &
       NativeAuthClient &
       NativeService &
+      IssuerFront.Upstream &
       PartnerSurface
 
   override protected def admissionTiers = Some(versola.edge.EdgeAdmission.tierOf)
@@ -123,6 +127,8 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       List(
         EdgeController.routes,
         NativeController.routes,
+        IssuerFront.routes,
+        IssuerEndpoints.routes,
       ).reduce(_ ++ _),
       AddressLimit.Listener.Plain,
     )
@@ -201,13 +207,16 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       RevocationCache.live >++>
       TokenRevocationService.live >++>
       ClientCertificateFiles.live >++>
+      CellTable.live >++>
       SSOClient.live >++>
       RevocationFeedClient.live >++>
+      RevocationFeedClient.Factory.live >++>
       RevocationFeedPuller.live >++>
       DpopReplayGuard.shared >++>
       DpopVerifier.live >++>
       EdgeService.live >++>
       NativeAuthClient.live >++>
+      IssuerFront.upstream >++>
       NativeStartLimit.live >++>
       NativeService.live >++>
       PartnerSurface.live >++>

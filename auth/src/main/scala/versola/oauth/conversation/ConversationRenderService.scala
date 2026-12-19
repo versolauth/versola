@@ -9,7 +9,7 @@ import versola.oauth.client.model.{ClientId, FormRecord, Locales, OAuthClientRec
 import versola.oauth.consent.ConsentService
 import versola.oauth.conversation.model.{CodeAlternative, ConversationRecord, ConversationStep}
 import versola.oauth.jwks.JwksService
-import versola.oauth.model.State
+import versola.oauth.model.{AuthorizationCode, State}
 import versola.oauth.model.{ConversationCookie, SessionCookie, UserAgentCookie}
 import versola.oauth.session.model.SessionInfo
 import versola.util.http.Observability
@@ -35,6 +35,10 @@ trait ConversationRenderService:
       responseMode: ResponseMode,
       uiLocales: Option[List[String]],
   ): Task[Response]
+
+  /** The same page for a sign-in of which nothing is known (a handoff that could not be opened, with no conversation of this browser's
+    * to tell the client): no client's theme and no way back to a client, which would be made up. */
+  def renderExpiredUnknown(uiLocales: Option[List[String]]): Task[Response]
 
   def renderServiceUnavailable(
       clientId: ClientId,
@@ -325,11 +329,14 @@ object ConversationRenderService:
     ): Task[Response] =
       returnUri(clientId, redirectUri, state, "login_required", responseMode).flatMap: uri =>
         renderTerminal(
-          clientId,
+          Some(clientId),
           "conversation-expired",
           StepView.ConversationExpired(uri),
           uiLocales,
         )
+
+    override def renderExpiredUnknown(uiLocales: Option[List[String]]): Task[Response] =
+      renderTerminal(None, "conversation-expired", StepView.ConversationExpired(None), uiLocales)
 
     override def renderServiceUnavailable(
         clientId: ClientId,
@@ -340,7 +347,7 @@ object ConversationRenderService:
     ): Task[Response] =
       returnUri(clientId, redirectUri, state, "temporarily_unavailable", responseMode).flatMap: uri =>
         renderTerminal(
-          clientId,
+          Some(clientId),
           "service-unavailable",
           StepView.ServiceUnavailable(uri),
           uiLocales,
@@ -363,9 +370,9 @@ object ConversationRenderService:
           val params = List("error" -> error, "iss" -> config.jwt.issuer) ++ state.map("state" -> _)
           responseService.redirect(clientId, url, responseMode, params).map(uri => Some(uri.encode))
 
-    private def renderTerminal(clientId: ClientId, formId: String, step: StepView, uiLocales: Option[List[String]]): Task[Response] =
+    private def renderTerminal(clientId: Option[ClientId], formId: String, step: StepView, uiLocales: Option[List[String]]): Task[Response] =
       for
-        client <- configuration.find(clientId)
+        client <- ZIO.foreach(clientId)(configuration.find).map(_.flatten)
         themeId = client.map(_.theme).getOrElse(ThemeDefault)
         css <- themeCss(themeId, client.flatMap(_.themeOverrides))
         logo <- tenantLogo(client)
@@ -456,8 +463,19 @@ object ConversationRenderService:
         case ConversationResult.BadRequest | ConversationResult.WriteConflict =>
           ZIO.succeed(challenge)
 
+        // Sealed and answered by the controller that took the submission, which has the cookie the seal is bound to
+        // (`ConversationController.handOver`); a result that reaches this is one a caller forgot to seal.
+        case _: ConversationResult.Handoff =>
+          Observability.setError("illegal_state", Some("a sign-in for another cell was not sealed")).as(Response.internalServerError)
+
+        case ConversationResult.Elsewhere(_, _) =>
+          Observability.setError("illegal_state", Some("a submission for another cell was not sealed")).as(Response.internalServerError)
+
+        case _: ConversationResult.RegistrationElsewhere =>
+          Observability.setError("illegal_state", Some("a registration for another cell was not sealed")).as(Response.internalServerError)
+
         case ConversationResult.Complete(redirectUri, state, code, sessionId, idTokenData, userAgentId, userAgentData) =>
-          val encodedCode = Base64Url.encode(code)
+          val encodedCode = AuthorizationCode.present(code)
           for
             sessionTtl <- configuration.getSessionTtl(record.clientId)
             userAgentTtl <- configuration.getUserAgentTtl(record.clientId)
@@ -487,6 +505,7 @@ object ConversationRenderService:
                 value = sessionId,
                 ttl = sessionTtl,
                 secret = config.security.sessionCookieSecret,
+                cell = config.cellId,
               ),
             )
             .addCookie(
@@ -627,7 +646,11 @@ object ConversationRenderService:
         locales <- configuration.getLocales
         errorMessage = errorOverride.orElse(stepErrorKey(step))
         _ <- Observability.setStep(formId)
-        _ <- ZIO.foreachDiscard(errorMessage)(Observability.setError(_))
+        // An override is what the page shows for an outcome decided elsewhere, and the code of that decision stays in the log; the error of a step
+        // is the outcome itself.
+        _ <- errorOverride match
+          case Some(shown) => Observability.setErrorUnlessSet(shown)
+          case None => ZIO.foreachDiscard(errorMessage)(Observability.setError(_))
       yield formOpt.map { form =>
         val activeCodes = locales.locales.map(_.code).toSet + locales.default
         val (chosenLocale, translations) = pickTranslations(form, locale, locales.default, activeCodes)

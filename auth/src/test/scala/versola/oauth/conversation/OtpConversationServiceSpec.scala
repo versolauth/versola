@@ -42,6 +42,7 @@ import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.oauth.userinfo.model.UserInfoResponse
 import versola.user.model.{UserId, UserRecord}
+import versola.user.move.DepartureRefusal
 import versola.user.{UserRepository, UserService}
 import versola.util.audit.AuditOutcome
 import versola.util.{AuthPropertyGenerator, CoreConfig, Email, EnvName, MAC, Phone, Secret, SecureRandom, SecurityService, UnitSpecBase}
@@ -1365,6 +1366,22 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           _ <- env.userRepository.markVerified.succeedsWith(Option.empty[ast.Json.Obj])
           result <- env.service.checkOtp(record, otp, otpCode, authId)
         yield assertTrue(result.isInstanceOf[ConversationResult.StepPassed])
+      },
+      test("answers service unavailable, and stores nothing, when the user's move began after the router's check and the verified flag is refused") {
+        val env = Env()
+        for
+          _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, charges))
+          _ <- env.submissionLimiter.refund.succeedsWith(())
+          _ <- env.otpService.checkOtp.succeedsWith(SubmitOtpResult.Success)
+          _ <- env.userRepository.markVerified.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.checkOtp(otpRecord, submittedOtp, otpCode, authId)
+          moved <- env.userRepository.markVerified.failsWith(DepartureRefusal.Moved("kz-2")) *>
+            env.service.checkOtp(otpRecord, submittedOtp, otpCode, authId)
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          moved == ConversationResult.ServiceUnavailable,
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
       },
       test("reports a write conflict when the conversation moved on") {
         val env = Env()

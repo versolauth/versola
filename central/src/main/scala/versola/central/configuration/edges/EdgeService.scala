@@ -5,6 +5,11 @@ import versola.util.{ReloadingCache, RsaKeyPair, SecurityService}
 import zio.json.ast.Json
 import zio.{Clock, Schedule, Scope, Task, UIO, ZIO, ZLayer}
 
+/** Every write of this service brings the cache up to date at once, so that [[find]] (which `authorizeInternal` uses) knows a new
+  * edge, and stops knowing a deleted edge or a key that was replaced or removed, as soon as the call returns. That holds for this
+  * instance only: with several central instances each of the others learns of it at its next refresh
+  * (`configurationCacheRefreshInterval`), which is the bound.
+  */
 trait EdgeService:
   def getAllEdges: UIO[Vector[EdgeRecord]]
 
@@ -73,6 +78,7 @@ object EdgeService:
           groupId = groupId,
           publicUrl = publicUrl,
         )
+        _ <- sync()
       yield keyPair
 
     override def registerEdgeWithoutKey(id: EdgeId, groupId: EdgeGroupId, publicUrl: Option[String]): Task[Unit] =
@@ -82,7 +88,7 @@ object EdgeService:
         requireDpopNonce = EdgeRecord.DefaultRequireDpopNonce,
         groupId = groupId,
         publicUrl = publicUrl,
-      )
+      ).zipRight(sync())
 
     override def setSigningKey(id: EdgeId, publicKeyJwk: Json.Obj): Task[Boolean] =
       edgeRepository.setPublicKey(id, publicKeyJwk).tap(set => sync().when(set))
@@ -94,13 +100,14 @@ object EdgeService:
       for
         keyPair <- securityService.generateRsaKeyPair
         _ <- edgeRepository.rotateEdgeKey(id, keyPair.toPublicJwk)
+        _ <- sync()
       yield keyPair
 
     override def deleteOldEdgeKey(id: EdgeId): Task[Unit] =
-      edgeRepository.deleteOldEdgeKey(id)
+      edgeRepository.deleteOldEdgeKey(id).zipRight(sync())
 
     override def setRequireDpopNonce(id: EdgeId, requireDpopNonce: Boolean): Task[Unit] =
-      edgeRepository.setRequireDpopNonce(id, requireDpopNonce)
+      edgeRepository.setRequireDpopNonce(id, requireDpopNonce).zipRight(sync())
 
     override def findFresh(id: EdgeId): Task[Option[EdgeRecord]] =
       edgeRepository.find(id)
@@ -114,7 +121,7 @@ object EdgeService:
             .tap(result => sync().when(result.exists(_.isRight)))
 
     override def deleteEdge(id: EdgeId): Task[Unit] =
-      edgeRepository.deleteEdge(id)
+      edgeRepository.deleteEdge(id).zipRight(sync())
 
     override def sync(): Task[Unit] =
       for

@@ -105,7 +105,7 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
         val resourceB = ResourceId("res-b")
         val resourceC = ResourceId("res-c")
         def create(id: ResourceId, audience: List[ClientId]) =
-          env.resources.createResource(tenantId, id, ResourceUri(s"https://$id.example.com"), audience, Vector.empty, None, None)
+          env.resources.createResource(tenantId, id, ResourceUri(s"https://$id.example.com"), audience, Vector.empty, None, None, Nil)
         for
           _ <- env.repository.createClient(client)
           _ <- create(resourceA, List(deleted, kept))

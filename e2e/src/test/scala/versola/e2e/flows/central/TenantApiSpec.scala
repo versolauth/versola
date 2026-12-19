@@ -47,11 +47,11 @@ object TenantApiSpec extends CentralApiSpec:
         id <- CentralApi.id("e2e-tenant")
         _ <- central.post(path, Fixtures.tenant(id))
         // The listings are served from caches that refresh after the commit, so the built-ins show up a moment later
-        roles <- eventually(central.get("/configuration/roles", "tenantId" -> id).flatMap(_.items("roles")))(
-          rows => expectedRoles.subsetOf(rows.flatMap(_.str("id")).toSet),
+        roles <- eventually(central.get("/configuration/roles", "tenantId" -> id).flatMap(_.items("roles")))(rows =>
+          expectedRoles.subsetOf(rows.flatMap(_.str("id")).toSet),
         )
-        permissions <- eventually(central.get("/configuration/permissions", "tenantId" -> id).flatMap(_.items("permissions")))(
-          rows => expectedPermissions.subsetOf(rows.flatMap(_.str("permission")).toSet),
+        permissions <- eventually(central.get("/configuration/permissions", "tenantId" -> id).flatMap(_.items("permissions")))(rows =>
+          expectedPermissions.subsetOf(rows.flatMap(_.str("permission")).toSet),
         )
         _ <- central.delete(path, "tenantId" -> id)
         roleIds = roles.flatMap(_.str("id")).toSet
@@ -68,7 +68,8 @@ object TenantApiSpec extends CentralApiSpec:
         admin <- central.tenantAdminId
         created <- central.post(path, Fixtures.tenant(id).add("adminUserId", Json.Str(admin)))
         _ <- central.flushUserOutbox
-        roles <- eventually(central.get("/users/roles", "id" -> admin, "tenantId" -> id).flatMap(_.obj).map(_.strings("roles")))(_.contains("oauth-admin"))
+        roles <-
+          eventually(central.get("/users/roles", "id" -> admin, "tenantId" -> id).flatMap(_.obj).map(_.strings("roles")))(_.contains("oauth-admin"))
         unknown <- central.post(path, Fixtures.tenant(s"$id-x").add("adminUserId", Json.Str("018f0f2a-1c7b-7000-8000-00000000dead")))
         _ <- central.delete(path, "tenantId" -> id)
       yield assertTrue(created.status == Status.Created, roles.contains("oauth-admin"), unknown.status == Status.BadRequest)
@@ -117,30 +118,57 @@ object TenantApiSpec extends CentralApiSpec:
         assertTrue(listed.exists(t => t.str("id").contains(id) && t.str("description").contains("after")))
           .label("the listing must show the new description, not the old one")
     },
-    test("an update binds the tenant to an edge") {
+    // What every other spec stands on: bootstrap creates the staged edge in the `default` group and links the `default`
+    // tenant to that group, which is what has the edge sync the console's own client.
+    test("bootstrap links the default tenant to the group of the edge it seeds") {
+      for
+        central <- api
+        tenants <- central.get(path).flatMap(_.items("tenants"))
+        edges <- central.get("/configuration/edges").flatMap(_.items("edges"))
+        group = tenants.find(_.str("id").contains(Fixtures.defaultTenant)).flatMap(_.str("edgeGroupId"))
+      yield assertTrue(group.contains("default")).label("the default tenant names the default group") &&
+        assertTrue(edges.exists(edge => edge.str("id").contains("edge-default") && edge.str("groupId") == group))
+          .label("and the seeded edge is in that group")
+    },
+    // #557: a tenant is served by a group of edges, so that it can have several edge sites.
+    test("an update binds the tenant to a group of edges") {
       for
         central <- api
         tenantId <- CentralApi.id("e2e-tenant")
-        edgeId <- CentralApi.id("e2e-edge")
-        _ <- central.post("/configuration/edges", Json.Obj("id" -> Json.Str(edgeId)))
+        groupId <- CentralApi.id("e2e-group")
+        _ <- central.post("/configuration/edge-groups", Json.Obj("id" -> Json.Str(groupId), "kind" -> Json.Str("first_party")))
         _ <- central.post(path, Fixtures.tenant(tenantId))
-        updated <- central.put(path, Fixtures.tenant(tenantId, edgeId = Some(edgeId)))
-        listed <- listed(central)(_.exists(t => t.str("id").contains(tenantId) && t.str("edgeId").contains(edgeId)))
+        updated <- central.put(path, Fixtures.tenant(tenantId, edgeGroupId = Some(groupId)))
+        listed <- listed(central)(_.exists(t => t.str("id").contains(tenantId) && t.str("edgeGroupId").contains(groupId)))
         _ <- central.delete(path, "tenantId" -> tenantId)
-        _ <- central.delete("/configuration/edges", "edgeId" -> edgeId)
       yield assertTrue(updated.status == Status.NoContent) &&
-        assertTrue(listed.exists(t => t.str("id").contains(tenantId) && t.str("edgeId").contains(edgeId)))
-          .label("sync is edge-scoped, so the binding must be readable back")
+        assertTrue(listed.exists(t => t.str("id").contains(tenantId) && t.str("edgeGroupId").contains(groupId)))
+          .label("sync is scoped by the group, so the binding must be readable back")
     },
-    test("an unbound tenant reports a null edge") {
+    test("a tenant is refused a partner's group and a group that does not exist") {
+      for
+        central <- api
+        tenantId <- CentralApi.id("e2e-tenant")
+        partnerGroup <- CentralApi.id("e2e-group")
+        missingGroup <- CentralApi.id("e2e-group")
+        _ <- central.post("/configuration/edge-groups", Json.Obj("id" -> Json.Str(partnerGroup), "kind" -> Json.Str("partner")))
+        ofPartner <- central.post(path, Fixtures.tenant(tenantId, edgeGroupId = Some(partnerGroup)))
+        missing <- central.post(path, Fixtures.tenant(tenantId, edgeGroupId = Some(missingGroup)))
+        tenants <- central.get(path).flatMap(_.items("tenants"))
+      yield assertTrue(ofPartner.status == Status.BadRequest)
+        .label("a partner's edges read nothing of a tenant from central: the tenant would be served by no edge") &&
+        assertTrue(missing.status == Status.BadRequest).label("a group nobody created") &&
+        assertTrue(!tenants.exists(_.str("id").contains(tenantId))).label("a refused tenant is not created")
+    },
+    test("an unbound tenant reports no group") {
       for
         central <- api
         id <- CentralApi.id("e2e-tenant")
         _ <- central.post(path, Fixtures.tenant(id))
         listed <- listed(central)(_.exists(_.str("id").contains(id)))
         _ <- central.delete(path, "tenantId" -> id)
-      yield assertTrue(listed.find(_.str("id").contains(id)).exists(t => t.str("edgeId").isEmpty))
-        .label("a tenant no edge serves must not name one")
+      yield assertTrue(listed.find(_.str("id").contains(id)).exists(t => t.str("edgeGroupId").isEmpty))
+        .label("a tenant no edge serves must not name a group")
     },
     test("a deleted tenant stops being listed") {
       for

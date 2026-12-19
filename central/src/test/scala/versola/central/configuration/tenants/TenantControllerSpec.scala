@@ -5,19 +5,19 @@ import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.TestClients
 import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
+import versola.central.configuration.challenges.SecurityProfile
 import versola.central.configuration.clients.{OAuthClientRecord, OAuthClientService}
 import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.roles.BuiltInAccess
 import versola.central.configuration.roles.RoleService
 import versola.central.users.{UpdateUserRolesRequest, UserId, UserSearchRecord, UserService}
-import versola.central.configuration.roles.BuiltInAccess
-import zio.json.ast.Json
-import versola.central.configuration.challenges.SecurityProfile
-import versola.central.configuration.resources.ResourceService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
 import zio.*
 import zio.http.*
 import zio.json.*
+import zio.json.ast.Json
 import zio.telemetry.opentelemetry.OpenTelemetry
 import zio.telemetry.opentelemetry.tracing.Tracing
 import zio.test.*
@@ -37,7 +37,7 @@ object TenantControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val createRequest = CreateTenantRequest(
     id = tenantId1,
     description = "Tenant A",
-    edgeId = None,
+    edgeGroupId = None,
     securityProfile = None,
     adminUserId = administrator,
   )
@@ -45,7 +45,7 @@ object TenantControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val updateRequest = UpdateTenantRequest(
     id = tenantId1,
     description = "Updated Tenant A",
-    edgeId = None,
+    edgeGroupId = None,
   )
 
   private val tracingLayer: ULayer[Tracing] =
@@ -64,7 +64,8 @@ object TenantControllerSpec extends ZIOSpecDefault, ZIOStubs:
       /** The client that calls: one that may escalate, unless the case says otherwise. */
       caller: OAuthClientRecord = TestClients.escalating("svc"),
       /** What the user service knows: the administrator the create request names, unless the case says otherwise. */
-      knownUser: Option[UserSearchRecord] = Some(UserSearchRecord(administrator, None, None, None, Json.Obj())),
+      knownUser: Option[UserSearchRecord] =
+        Some(UserSearchRecord(id = administrator, email = None, phone = None, login = None, claims = Json.Obj(), cell = None, move = None)),
       verifyUsers: Stub[UserService] => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
   ) =
     test(description) {

@@ -1,6 +1,7 @@
 package versola.util.http
 
 import io.opentelemetry.api.trace.{SpanKind, StatusCode}
+import versola.util.RoutingKey
 import versola.util.audit.AuditContext
 import versola.util.audit.AuditContext.withAuditContext
 import versola.util.audit.AuditUnavailableException
@@ -82,20 +83,32 @@ object Observability:
   /** Refresh tokens are bearer credentials, so only a prefix long enough to correlate log
     * lines is kept. */
   def setRefreshToken(refreshToken: String): UIO[Unit] =
-    updateAuth(_.copy(refreshToken = Some(refreshToken.take(RefreshTokenPrefixLength))))
+    updateAuth(_.copy(refreshToken = Some(refreshTokenPrefix(refreshToken))))
 
   private val RefreshTokenPrefixLength = 9
+
+  /** The part of a presented refresh token that may be written down (a log line, an audit event): the first
+    * characters of the value behind its routing key. Taken from the whole string, every token a cell issues
+    * would yield the same `v1.<cell>` and correlate nothing. */
+  def refreshTokenPrefix(presented: String): String =
+    RoutingKey.strip(presented).take(RefreshTokenPrefixLength)
 
   /** Refresh token consumed by a `refresh_token` grant, i.e. the raw value exchanged for a
     * new one. A bearer credential like [[setRefreshToken]], so only a prefix is kept. */
   def setPreviousRefreshToken(refreshToken: String): UIO[Unit] =
-    updateAuth(_.copy(previousRefreshToken = Some(refreshToken.take(RefreshTokenPrefixLength))))
+    updateAuth(_.copy(previousRefreshToken = Some(refreshTokenPrefix(refreshToken))))
 
   /** Records the outcome of a request that ended in an error, under the `error` key. `code`
     * should come from a stable, closed vocabulary (e.g. `stepErrorKey`, `ErrorCode`) so it can
     * be used for alerting/metrics without risking unbounded cardinality. */
   def setError(code: String, description: Option[String] = None): UIO[Unit] =
     logContext.update(_.annotate(error, ErrorDetails(code, description)))
+
+  /** [[setError]] for a place that only draws an outcome another place decided: the code set where the decision was made says more than the one
+    * the person is shown (`handoff_unforwarded`, `user_leaving` behind the page's `service_unavailable`), so it is kept; `code` is recorded only
+    * when nothing was. */
+  def setErrorUnlessSet(code: String): UIO[Unit] =
+    logContext.update(context => if context.get(error).isDefined then context else context.annotate(error, ErrorDetails(code, None)))
 
   /** Fills in the antifraud context of the request currently being handled; like [[updateAuth]], called mid-flow as
     * the check and the outcome become known. */
@@ -794,7 +807,7 @@ object Observability:
       /** Conversation step (`credential`, `otp`, `password`, ...) the request is currently on. */
       step: Option[String],
       userId: Option[String],
-      /** Id of the device/browser (`SSO_USER_AGENT_ID` cookie), stable across sessions. */
+      /** Id of the device/browser (`__Host-SSO_USER_AGENT_ID` cookie), stable across sessions. */
       userAgentId: Option[String],
       ip: Option[String],
       /** `jti` of the access token issued by the request. */

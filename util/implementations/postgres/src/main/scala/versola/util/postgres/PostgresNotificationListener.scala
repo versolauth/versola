@@ -57,13 +57,23 @@ class PostgresNotificationListener(
     * A connection that stops delivering without ever failing is treated as the same event,
     * because that is what it is to a subscriber. [[heartbeat]] is what tells one apart from a
     * database that simply has nothing to say.
+    *
+    * A notification this listener itself dropped because a queue was full is the same kind of
+    * gap, and is told the same way: [[NotificationEvent.Dropped]] comes ahead of the next event
+    * the subscriber pulls. It is a flag, not an element of a queue, because the queue it would
+    * have to be put in is the one that is full. A rejection means the queue still holds
+    * elements, so the next pull that carries the flag is always coming.
     */
   def notifications: Stream[Throwable, NotificationEvent] =
     ZStream.unwrapScoped:
       for
         delivery <- Queue.dropping[NotificationEvent](deliveryCapacity)
-        _ <- daemon(delivery).forkScoped
-      yield ZStream.fromQueue(delivery)
+        lost <- Ref.make(false)
+        _ <- daemon(delivery, lost).forkScoped
+      yield ZStream
+        .fromQueue(delivery)
+        .mapConcatZIO: event =>
+          lost.getAndSet(false).map(dropped => if dropped then Chunk(NotificationEvent.Dropped, event) else Chunk(event))
 
   /** Connects, polls, reconnects, and hands every event to `delivery` — forever, and
     * regardless of whether, or how quickly, anything is pulling from it.
@@ -76,12 +86,14 @@ class PostgresNotificationListener(
     * `delivery` is still holding is exactly the stale view a resubscribe exists to replace,
     * so it goes with the connection rather than sitting in front of the event that says so.
     */
-  private def daemon(delivery: Queue[NotificationEvent]): UIO[Unit] =
+  private def daemon(delivery: Queue[NotificationEvent], lost: Ref[Boolean]): UIO[Unit] =
     ZIO
       .scoped:
-        connect.tapErrorCause(lost).flatMap: (session, queue) =>
-          (ZStream.succeed(NotificationEvent.Resubscribed) ++ read(session, queue))
-            .runForeach(deliver(delivery, _))
+        connect(lost).tapErrorCause(lostConnection).flatMap: (session, queue) =>
+          // What was dropped before this connection's opening event is covered by it: the reload it asks for is made after.
+          lost.set(false) *>
+            (ZStream.succeed(NotificationEvent.Resubscribed) ++ read(session, queue))
+              .runForeach(deliver(delivery, lost, _))
       .tapErrorCause(_ => delivery.takeAll.unit)
       .retry(reconnectSchedule)
       .catchAllCause: cause =>
@@ -98,10 +110,11 @@ class PostgresNotificationListener(
     * regardless of how it fell behind, and blocking here would be [[daemon]] inheriting the
     * exact stall this queue exists to keep it out of.
     */
-  private def deliver(delivery: Queue[NotificationEvent], event: NotificationEvent): UIO[Unit] =
+  private def deliver(delivery: Queue[NotificationEvent], lost: Ref[Boolean], event: NotificationEvent): UIO[Unit] =
     delivery.offer(event).flatMap: accepted =>
       ZIO.unless(accepted):
-        ZIO.logWarning("Notification delivery queue full; dropping a notification") *>
+        lost.set(true) *>
+          ZIO.logWarning("Notification delivery queue full; dropping a notification") *>
           DbMetrics.notificationListenerQueueOverflow(1)
     .unit
 
@@ -113,7 +126,7 @@ class PostgresNotificationListener(
     * exact from the moment the connection exists, free of however this fiber happens to get
     * scheduled once it does.
     */
-  private def connect: ZIO[Scope, Throwable, (Session, Queue[Take[Throwable, PGNotification]])] =
+  private def connect(lost: Ref[Boolean]): ZIO[Scope, Throwable, (Session, Queue[Take[Throwable, PGNotification]])] =
     for
       connection <- open
       // Unique per connection: what comes back on this channel proves that this session is
@@ -140,7 +153,7 @@ class PostgresNotificationListener(
       // of them treats a missed notification as covered by its own periodic reload against
       // the same table, the same tolerance a lost connection relies on.
       queue <- Queue.dropping[Take[Throwable, PGNotification]](queueCapacity)
-      _ <- pollLoop(session, queue).forkScoped
+      _ <- pollLoop(session, queue, lost).forkScoped
     yield (session, queue)
 
   private def open: ZIO[Scope, Throwable, Connection] =
@@ -169,10 +182,10 @@ class PostgresNotificationListener(
       .tap(_ => DbMetrics.notificationReceived)
       .map(NotificationEvent.Received(_))
 
-  private def pollLoop(session: Session, queue: Queue[Take[Throwable, PGNotification]]): UIO[Unit] =
+  private def pollLoop(session: Session, queue: Queue[Take[Throwable, PGNotification]], lost: Ref[Boolean]): UIO[Unit] =
     poll(session).foldCauseZIO(
-      cause => lost(cause) *> supersede(queue, cause),
-      notifications => offer(queue, notifications) *> pollLoop(session, queue),
+      cause => lostConnection(cause) *> supersede(queue, cause),
+      notifications => offer(queue, notifications, lost) *> pollLoop(session, queue, lost),
     )
 
   /** Records that this connection is gone, when the polling fiber finds out rather than when
@@ -183,7 +196,7 @@ class PostgresNotificationListener(
     * same database would hold `db_notification_listener_connected` at 1 for as long as it
     * stayed blocked, reporting a working push path that is already dead.
     */
-  private def lost(cause: Cause[Throwable]): UIO[Unit] =
+  private def lostConnection(cause: Cause[Throwable]): UIO[Unit] =
     val silent = cause.failures.exists(_.isInstanceOf[SilentConnection])
     ZIO.logWarningCause(
       if silent then "Notification connection went silent; reconnecting"
@@ -226,13 +239,14 @@ class PostgresNotificationListener(
     * [[queueCapacity]] elements of one notification each does. Offering individually is what
     * makes the queue's element count actually mean a notification count.
     */
-  private def offer(queue: Queue[Take[Throwable, PGNotification]], notifications: List[PGNotification]): UIO[Unit] =
+  private def offer(queue: Queue[Take[Throwable, PGNotification]], notifications: List[PGNotification], lost: Ref[Boolean]): UIO[Unit] =
     ZIO
       .foldLeft(notifications)(0): (dropped, notification) =>
         queue.offer(Take.single(notification)).map(accepted => if accepted then dropped else dropped + 1)
       .flatMap: dropped =>
         ZIO.when(dropped > 0):
-          ZIO.logWarning(s"Notification queue full; dropping $dropped notification(s)") *>
+          lost.set(true) *>
+            ZIO.logWarning(s"Notification queue full; dropping $dropped notification(s)") *>
             DbMetrics.notificationListenerQueueOverflow(dropped)
         .unit
 
@@ -311,6 +325,11 @@ enum NotificationEvent:
 
   /** A notification delivered by Postgres. */
   case Received(notification: PGNotification)
+
+  /** One or more notifications were received and then dropped by this listener because a queue was full, so a subscriber's view built from
+    * notifications has a gap, as after [[Resubscribed]] but with the connection intact: it should reload from the table. Told once per
+    * pull after the drop, ahead of the next event; counted in `db_notification_listener_queue_overflow_total`. */
+  case Dropped
 
 object PostgresNotificationListener:
   // pgjdbc's own getNotifications(timeout) example uses 10s; see

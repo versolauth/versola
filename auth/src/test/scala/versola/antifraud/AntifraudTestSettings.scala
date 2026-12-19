@@ -38,7 +38,6 @@ object AntifraudTestSettings:
 
   /** The sizes and limits the components have in the service. */
   val sizing: AntifraudEvents.Sizing = AntifraudEvents.Sizing.standard
-  val smsSizing: SmsBudget.Sizing = SmsBudget.Sizing.standard
   val velocityLimits: VelocityCounters.Limits = VelocityCounters.Limits.standard
   val listsPolicy: AntifraudLists.Policy = AntifraudLists.Policy.standard
   val analytics: AntifraudDetectors.Analytics = AntifraudDetectors.Analytics.standard

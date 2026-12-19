@@ -47,7 +47,7 @@ final class RecordingAntifraudEvents(
 
   def smsReleased: Int = released.get
 
-  override def allowSms(clientId: ClientId, phone: Phone, at: java.time.Instant, charge: Boolean): UIO[SmsBudget.Decision] =
+  override def allowSms(clientId: ClientId, phone: Phone, at: java.time.Instant, charge: Boolean): zio.Task[SmsBudget.Decision] =
     zio.ZIO.succeed(synchronized(asked += charge)) *> zio.ZIO.succeed:
       if !smsAllowed then SmsBudget.Decision.Refused
       else if smsWouldRefuse then SmsBudget.Decision.WouldRefuse
@@ -69,7 +69,7 @@ final class RecordingAntifraudEvents(
   /** The prefix of each [[resetBudget]] call, in order. */
   def budgetResetCalls: List[Option[String]] = synchronized(budgetResets.toList)
 
-  override def resetBudget(prefix: Option[String]): UIO[Unit] = zio.ZIO.succeed(synchronized(budgetResets += prefix)).unit
+  override def resetBudget(prefix: Option[String]): zio.Task[Unit] = zio.ZIO.succeed(synchronized(budgetResets += prefix)).unit
 
   private val decided = scala.collection.mutable.ListBuffer.empty[Boolean]
 

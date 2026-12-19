@@ -260,6 +260,11 @@ export const bannerStyles = css`
     font-weight: 600;
   }
 
+  /* The icon keeps its size when the title wraps. */
+  .banner-title .status-icon {
+    flex: none;
+  }
+
   .banner-title + div,
   .banner p {
     margin: 0.25rem 0 0;

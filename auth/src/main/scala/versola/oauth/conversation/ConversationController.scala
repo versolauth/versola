@@ -1,13 +1,15 @@
 package versola.oauth.conversation
 
 import versola.auth.model.{OtpCode, PasskeyName, Password}
+import versola.oauth.AuthMetrics
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PhoneRegion, ScopeToken}
-import versola.oauth.conversation.model.{ConversationStep, Error}
+import versola.oauth.conversation.model.{AuthId, ConversationRecord, ConversationStep, Error}
+import versola.oauth.handoff.{CellHandoff, HandoffDirective}
 import versola.oauth.model.ConversationCookie
 import versola.user.model.Login
 import versola.util.http.{Controller, Observability}
-import versola.util.{ClientIp, CoreConfig, Email, FormDecoder, Phone}
+import versola.util.{ClientIp, CoreConfig, Email, FormDecoder, Phone, RoutingKey}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -15,7 +17,7 @@ import zio.schema.*
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 object ConversationController extends Controller:
-  type Env = Tracing & ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService
+  type Env = Tracing & ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService & CellHandoff
 
   def routes: Routes[Env, Throwable] = Routes(
     getFormRoute,
@@ -37,38 +39,47 @@ object ConversationController extends Controller:
 
   val getFormRoute =
     Method.GET / "challenge" -> handler { (request: Request) =>
-      (
-        for
-          router <- ZIO.service[ConversationRouter]
-          formService <- ZIO.service[ConversationRenderService]
-          cookie <- extractCookie(request)
-          _ <- Observability.setAuth(cookie.authId.toString, cookie.clientId)
-          // A client that is gone from the sync (a suspended partner's) ends the conversations of its users cleanly, as an expired one,
-          // instead of reaching the steps that assume the client is there.
-          _ <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(cookie.clientId)).someOrFail(Error.ConversationExpired)
-          record <- router.getConversation(cookie.authId)
-          response <- record match
-            case None =>
-              formService.renderExpired(
-                cookie.clientId,
-                cookie.redirectUri,
-                cookie.state,
-                cookie.effectiveResponseMode,
-                UiLocales.resolve(request),
-              )
-            case Some(record) =>
-              val ifNoneMatch = request.headers.get(Header.IfNoneMatch)
-              formService.renderStep(
-                record.copy(uiLocales = UiLocales.resolve(request, hints = record.uiLocales.getOrElse(Nil))),
-                ifNoneMatch.map(_.renderedValue),
-              )
-        yield response
-      ).catchAll {
-        case Error.ConversationExpired => expiredResponse(request)
-        case Error.ServiceUnavailable => serviceUnavailableResponse(request)
-        case _: Error => ZIO.succeed(Response.badRequest)
-        case ex: Throwable => ZIO.fail(ex)
-      }
+      // A browser with no conversation cookie at all (it was never here, or the cookie is gone) is shown the page of a conversation that has
+      // ended, with no client's theme or link: nothing is known of the sign-in. A cookie that is there and does not verify stays a `400`.
+      if request.cookie(ConversationCookie.name).isEmpty then
+        ZIO.serviceWithZIO[ConversationRenderService](_.renderExpiredUnknown(UiLocales.resolve(request)))
+      else step(request)
+    }
+
+  private def step(
+      request: Request,
+  ): ZIO[ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService, Throwable, Response] =
+    (
+      for
+        router <- ZIO.service[ConversationRouter]
+        formService <- ZIO.service[ConversationRenderService]
+        cookie <- extractCookie(request)
+        _ <- Observability.setAuth(cookie.authId.toString, cookie.clientId)
+        // A client that is gone from the sync (a suspended partner's) ends the conversations of its users cleanly, as an expired one,
+        // instead of reaching the steps that assume the client is there.
+        _ <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(cookie.clientId)).someOrFail(Error.ConversationExpired)
+        record <- router.getConversation(cookie.authId)
+        response <- record match
+          case None =>
+            formService.renderExpired(
+              cookie.clientId,
+              cookie.redirectUri,
+              cookie.state,
+              cookie.effectiveResponseMode,
+              UiLocales.resolve(request),
+            )
+          case Some(record) =>
+            val ifNoneMatch = request.headers.get(Header.IfNoneMatch)
+            formService.renderStep(
+              record.copy(uiLocales = UiLocales.resolve(request, hints = record.uiLocales.getOrElse(Nil))),
+              ifNoneMatch.map(_.renderedValue),
+            )
+      yield response
+    ).catchAll {
+      case Error.ConversationExpired => expiredResponse(request)
+      case Error.ServiceUnavailable => serviceUnavailableResponse(request)
+      case _: Error => ZIO.succeed(Response.badRequest)
+      case ex: Throwable => ZIO.fail(ex)
     }
 
   val submitEmailRoute =
@@ -139,7 +150,7 @@ object ConversationController extends Controller:
 
   private def submit[Body <: Submission: FormDecoder](
       pattern: RoutePattern[Unit],
-  ): Route[ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService, Throwable] =
+  ): Route[ConversationRouter & ConversationRenderService & CoreConfig & OAuthConfigurationService & CellHandoff, Throwable] =
     pattern -> handler { (request: Request) =>
       (for
         router <- ZIO.service[ConversationRouter]
@@ -152,7 +163,9 @@ object ConversationController extends Controller:
         ip = ClientIp.fromRequest(request, ipHeader)
         _ <- ZIO.foreachDiscard(ip)(Observability.setIp)
 
-        body <- request.formAs[Body]
+        // Read once, as it may be sealed for another cell (`handOver`), and the form read from the same bytes.
+        raw <- request.body.asChunk.orElseFail(Error.BadRequest)
+        body <- request.copy(body = Body.fromChunk(raw)).formAs[Body]
           .tapError(msg => ZIO.logWarning(s"Couldn't parse request body: $msg"))
           .orElseFail(Error.BadRequest)
 
@@ -162,10 +175,63 @@ object ConversationController extends Controller:
 
         uiLocale = UiLocales.submitted(request)
         (result, record) <- router.submit(cookie.authId, body, uiLocale, ip)
-        response <- conversationRenderService.renderSubmit(result, record, uiLocale)
-      yield body match
-        case request: CodeRequest if request.proof != ProofInput.NoScript => forScript(result, response)
-        case _ => response
+        inline = body match
+          case request: CodeRequest => request.proof != ProofInput.NoScript
+          case _ => false
+        response <- result match
+          // Handed to the edge that forwards the request, which makes the second hop; the answer is not the browser's and is not shaped for a script.
+          case ConversationResult.Handoff(home, credential, conversation) =>
+            handOver(
+              request = request,
+              authId = cookie.authId,
+              record = conversation,
+              home = home,
+              purpose = CellHandoff.Purpose.Address,
+              credential = Some(credential),
+              registered = None,
+              passkeyRequest = None,
+              inline = inline,
+              raw = raw,
+              uiLocale = uiLocale,
+              ip = ip,
+            )
+          case ConversationResult.Elsewhere(home, passkeyRequest) =>
+            handOver(
+              request = request,
+              authId = cookie.authId,
+              record = record,
+              home = home,
+              purpose = CellHandoff.Purpose.Submission,
+              credential = None,
+              registered = None,
+              passkeyRequest = passkeyRequest,
+              inline = inline,
+              raw = raw,
+              uiLocale = uiLocale,
+              ip = ip,
+            )
+          case ConversationResult.RegistrationElsewhere(home, registered, conversation) =>
+            handOver(
+              request = request,
+              authId = cookie.authId,
+              record = conversation,
+              home = home,
+              purpose = CellHandoff.Purpose.Registration,
+              credential = Some(registered.credential),
+              registered = Some(registered),
+              passkeyRequest = None,
+              inline = inline,
+              raw = raw,
+              uiLocale = uiLocale,
+              ip = ip,
+            )
+          case rendered => conversationRenderService.renderSubmit(rendered, record, uiLocale)
+      yield result match
+        case _: (ConversationResult.Handoff | ConversationResult.Elsewhere | ConversationResult.RegistrationElsewhere) => response
+        case _ =>
+          body match
+            case request: CodeRequest if request.proof != ProofInput.NoScript => forScript(result, response)
+            case _ => response
       )
         .catchAll {
           case Error.ConversationExpired => expiredResponse(request)
@@ -175,20 +241,161 @@ object ConversationController extends Controller:
         }
     }
 
+  /** The answer to a request whose sign-in another cell holds: the directive `421` for the edge that forwarded it, which makes the second hop with the
+    * seal (`HandoffDirective`); the browser never sees it. The seal is bound to the conversation cookie this request came with, which the other
+    * cell checks against the browser's own.
+    *
+    * The conversation stays (`ConversationRouter.keep`): where the other cell cannot take the sign-in, the person has the step they were on, and
+    * what is typed again is answered as it was. Of two requests that hand over the same thing at once only the one that writes the new version is
+    * sent on.
+    *
+    * A request that did not come through an edge that forwards gets no directive: there is nobody to follow it, and a `421` shown to a browser is a
+    * dead end. It is the step's "service unavailable", counted as `auth_handoff_unforwarded_total`, and the conversation stays as it was. */
+  private def handOver(
+      request: Request,
+      authId: AuthId,
+      record: ConversationRecord,
+      home: RoutingKey.CellId,
+      purpose: CellHandoff.Purpose,
+      credential: Option[Either[Email, Phone]],
+      registered: Option[CellHandoff.Registered],
+      passkeyRequest: Option[String],
+      inline: Boolean,
+      raw: Chunk[Byte],
+      uiLocale: Option[String],
+      ip: Option[String],
+  ): ZIO[CellHandoff & ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable | Error, Response] =
+    for
+      render <- ZIO.service[ConversationRenderService]
+      // The redirect URI as the client registered it, which is what the cell that takes the request accepts (`CellHandoff.withRegisteredRedirect`).
+      client <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(record.clientId))
+      registeredRedirects = client.fold(Set.empty[String])(_.redirectUris)
+      cookie <- ZIO.fromOption(request.cookie(ConversationCookie.name)).orElseFail(Error.BadRequest)
+      response <-
+        if !HandoffDirective.forwarded(request) then
+          AuthMetrics.handoffUnforwarded(purpose.wire) *>
+            Observability.setError("handoff_unforwarded") *>
+            render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+        else
+          for
+            made <- ZIO.serviceWithZIO[CellHandoff](
+              _.seal(
+                CellHandoff.Sealing(
+                  to = home,
+                  purpose = purpose,
+                  // The address is the login hint of an `address` seal only: the conversation that starts for it knows its user. A registration carries the credential it verified
+                  // in `registered`, and a conversation that began knowing the user would skip the check that the address is not held (a held address is refused).
+                  params = CellHandoff.withRegisteredRedirect(
+                    CellHandoff.paramsOf(record, credential.filter(_ => purpose == CellHandoff.Purpose.Address)),
+                    registeredRedirects,
+                  ),
+                  pushed = false,
+                  uiLocale = uiLocale,
+                  inline = inline,
+                  cookie = Some(cookie.content),
+                  // What a submission is sealed with is its body, which the other cell is sent with the seal and checks against the digest.
+                  body = Option.when(purpose.replaysBody)(raw),
+                  passkeyRequest = passkeyRequest,
+                  registered = registered,
+                  conversation = Some(record),
+                  ip = ip,
+                ),
+              ),
+            ).either
+            answer <- made match
+              // This cell has no key it may sign a handoff with: nothing is sent and the conversation stays, as for a directory that does not answer.
+              case Left(noKey: CellHandoff.NoKey) =>
+                Observability.setError("handoff_key_missing", Some(noKey.getMessage)) *>
+                  render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+              // The conversation has been handed over as often as one may be, or a passkey assertion that was handed once is presented again: nothing is sent.
+              case Left(CellHandoff.BudgetExhausted) =>
+                AuthMetrics.handoffBudget(purpose.wire) *> Observability.setError("handoff_budget") *>
+                  render.renderSubmit(ConversationResult.ServiceUnavailable, record, uiLocale)
+              case Left(CellHandoff.AssertionUsed) =>
+                Observability.setError("handoff_assertion_used") *> ZIO.fail(Error.ConversationExpired)
+              case Left(failure) => ZIO.fail(failure)
+              case Right(seal) =>
+                ZIO.serviceWithZIO[ConversationRouter](_.keep(authId, record)).flatMap:
+                  case true =>
+                    ZIO.succeed(HandoffDirective.response(cell = home, seal = seal, replay = purpose.replaysBody, fallback = None))
+                  case false =>
+                    Observability.setError("write_conflict") *> render.renderSubmit(ConversationResult.WriteConflict, record, uiLocale)
+          yield answer
+    yield response
+
+  /** A registration another cell verified and handed to this one, for the conversation `authId` this cell has just started for it
+    * (`AuthorizeEndpointController.registeredRoute`). `ip` is the sealed address of the client. */
+  def registered(
+      request: Request,
+      authId: AuthId,
+      clientId: ClientId,
+      registered: CellHandoff.Registered,
+      inline: Boolean,
+      ip: Option[String],
+  ): ZIO[ConversationRouter & ConversationRenderService, Throwable, Response] =
+    (for
+      router <- ZIO.service[ConversationRouter]
+      conversationRenderService <- ZIO.service[ConversationRenderService]
+      _ <- Observability.setAuth(authId.toString, clientId)
+      // The address the first cell read from the client's request, which is sealed: the request of this one is the edge's own.
+      _ <- ZIO.foreachDiscard(ip)(Observability.setIp)
+      uiLocale = UiLocales.submitted(request)
+      (result, record) <- router.submitRegistered(authId, registered, uiLocale, ip)
+      response <- conversationRenderService.renderSubmit(result, record, uiLocale)
+    yield if inline then forScript(result, response) else response).catchAll:
+      case _: Error => Observability.setError("invalid_request", Some("a handed registration could not be taken")).as(Response.badRequest)
+      case failure: Throwable => ZIO.fail(failure)
+
+  /** A submission another cell handed to this one, for the conversation `authId` this cell has just started for it
+    * (`AuthorizeEndpointController.handedSubmissionRoute`). The form is the one the first cell's page posted: a login
+    * and password, or, when the seal carried an assertion request, a passkey. */
+  def handed(
+      request: Request,
+      authId: AuthId,
+      clientId: ClientId,
+      passkeyRequest: Option[String],
+      ip: Option[String],
+  ): ZIO[ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable, Response] =
+    (for
+      router <- ZIO.service[ConversationRouter]
+      conversationRenderService <- ZIO.service[ConversationRenderService]
+      _ <- Observability.setAuth(authId.toString, clientId)
+      // The address the first cell read from the client's request, which is sealed: the request of this one is the edge's own.
+      _ <- ZIO.foreachDiscard(ip)(Observability.setIp)
+      body <- (passkeyRequest match
+        case None => request.formAs[LoginPasswordSubmission]
+        case Some(_) => request.formAs[PasskeyAssertionSubmission]
+      )
+        .tapError(msg => ZIO.logWarning(s"Couldn't parse the body of a handed submission: $msg"))
+        .orElseFail(Error.BadRequest)
+      _ <- ZIO.fail(Error.BadRequest).unlessZIO(validate(clientId, body))
+      uiLocale = UiLocales.submitted(request)
+      (result, record) <- router.submitHanded(authId, body, passkeyRequest, uiLocale, ip)
+      response <- conversationRenderService.renderSubmit(result, record, uiLocale)
+    yield response).catchAll:
+      // The conversation is seconds old and its cookie is not in this request: there is no page of it to show for a form
+      // that cannot be read or a request that is gone.
+      case _: Error => Observability.setError("invalid_request", Some("a handed submission could not be taken")).as(Response.badRequest)
+      case failure: Throwable => ZIO.fail(failure)
+
   /** The answer to a script's submit: a challenge to answer, or the redirect the browser would have followed as data (a
     * cross-origin one, to the client's own redirect URI, could not be followed by `fetch`), with the cookies it sets. */
   private def forScript(result: ConversationResult.Render, response: Response): Response =
     result match
       case ConversationResult.Challenged(challenge) =>
         json(InlineStep(next = None, challenge = Some(InlineChallenge(challenge.kind, challenge.token, challenge.params)), otp = false))
-      case _ =>
-        response.header(Header.Location) match
-          case Some(location) if response.status == Status.SeeOther =>
-            val sent = result match
-              case ConversationResult.RenderStep(otp: ConversationStep.Otp) => !otp.pending
-              case _ => false
-            json(InlineStep(next = Some(location.renderedValue), challenge = None, otp = sent), response.removeHeader(Header.Location))
-          case _ => response
+      case _ => inlineAnswer(Some(result), response)
+
+  /** The answer to a script's submit as data, for a request that was handed to this cell and has no result of its own to look at (a sign-in
+    * started here from the address the script submitted): the redirect the browser would have followed, with the cookies it sets. */
+  def inlineAnswer(result: Option[ConversationResult.Render], response: Response): Response =
+    response.header(Header.Location) match
+      case Some(location) if response.status == Status.SeeOther =>
+        val sent = result match
+          case Some(ConversationResult.RenderStep(otp: ConversationStep.Otp)) => !otp.pending
+          case _ => false
+        json(InlineStep(next = Some(location.renderedValue), challenge = None, otp = sent), response.removeHeader(Header.Location))
+      case _ => response
 
   private def json(step: InlineStep, base: Response = Response.ok): Response =
     base

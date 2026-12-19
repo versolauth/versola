@@ -1,0 +1,155 @@
+package versola.user.move
+
+import com.augustnagro.magnum.*
+import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.oauth.AuthMetrics
+import versola.util.postgres.{BasicCodecs, Pipeline, Results, Step}
+import zio.{IO, Task, Trace, ZIO}
+
+import java.sql.SQLException
+import java.util.UUID
+
+/** The fence between the writes of a user's rows and the start of that user's move (versolauth/versola#1051).
+  *
+  * A move is only sound if no write of the user's rows lands after the rows were read for it. The check an endpoint makes before it writes
+  * (`UserDepartures.refuse`) is a read in its own connection, and the write runs later in a transaction that does not look again, so a move
+  * that begins in between is not seen. Here the check is the first thing the writing transaction does, under a lock the start of a move
+  * takes exclusively:
+  *
+  *  - a transaction that writes the rows of a user takes the SHARED advisory lock of the user (`pg_advisory_xact_lock_shared`), then reads
+  *    the user's row of `user_departures`; when the user is `leaving` or `moved` it writes nothing and the caller is told which
+  *    ([[DepartureRefusal]]); otherwise it writes, and holds the lock until it commits;
+  *  - [[PostgresUserDepartureRepository.begin]] takes the same lock EXCLUSIVELY (`pg_advisory_xact_lock`) before it inserts the row, so it
+  *    returns only when every writer that held the shared lock has committed, and every writer after it reads the row.
+  *
+  * The lock and the read are two statements, not one: at READ COMMITTED a statement takes its snapshot before it waits for a lock, so one
+  * statement that took the lock and read the departure in a subquery would wait for `begin` and then read the table as it was before
+  * `begin` committed, and would not see the row it had waited for (proved with two sessions in `PostgresUserWriteFenceSpec`). They are
+  * sent in ONE round trip all the same, as one message of two statements ([[Pipeline]]), and each statement of a message takes its own
+  * snapshot when it starts, which is after the lock of the one before it.
+  *
+  * Advisory lock keys, all `(namespace, key)` pairs of the two-argument form, which is a key space of its own apart from the
+  * one-argument form (`pg_advisory_xact_lock(bigint)`, which the arrival of a user takes as `hashtext(user id)` in
+  * `PostgresUserMoveRepository`): so the arrival, which is not behind the fence, can never be waited for by one of these or wait for it.
+  *
+  *  - `1051` (this object): `hashtext(<user id>)`, shared by a write of the user's rows, exclusive by the start of the user's move;
+  *  - `237`: `hashtext(<refresh token family>)` (`PostgresSessionRepository`);
+  *  - `92`: `hashtext(<user id>)`, the password history (`PostgresPasswordRepository`).
+  *
+  * A transaction takes the fence of its user FIRST, before the family or the password lock: an exclusive request that is waiting makes
+  * a later shared one wait behind it, so a writer that held the family lock and asked for the fence then would wait for `begin`, which
+  * waits for the writers that hold the fence, which may be waiting for that family.
+  *
+  * What must go through the fence, and what must not, is in the repository of each table. The type makes the first part checkable: a
+  * statement that writes a row that travels with the user is in a private function that takes a [[Held]], and the only way to have
+  * one is to be inside [[transactMeasured]]. One transaction writes the rows of one user, with one exception: a sign-in that replaces the session of
+  * another user's (the account switch of a device) ends that user's refresh tokens too, and takes both fences, sorted by id.
+  */
+object UserWriteFence extends BasicCodecs:
+
+  /** The namespace of the fence's advisory lock (see above for the keys in use). */
+  val LockNamespace: Int = 1051
+
+  /** How long [[PostgresUserDepartureRepository.begin]] waits for the writers that hold the fence before it gives up (`depart_busy`):
+    * a write is a matter of milliseconds, and a move that cannot start is tried again by central. */
+  val BeginLockTimeout: String = "2s"
+
+  /** What the lock of a user is taken by the exclusive form of, for [[begin]]. */
+  private val LockNotAvailable = "55P03"
+  private val MaxCauseDepth = 10
+
+  /** Proof that the transaction holds the shared fence of the user whose id it carries and found no departure. Only [[transactMeasured]] makes one. */
+  opaque type Held = Set[UUID]
+
+  /** The writer's own check that the fence it was handed is the one of the user it writes: a fence of another user is a defect, and the
+    * write is not made. */
+  def requireFor(userId: UUID)(using held: Held): Unit =
+    if !held.contains(userId) then throw IllegalStateException("a write of a user's rows under the fence of another user")
+
+  /** What the fence of the users asks of the database, in the order of their ids as text (the same in every transaction, so that two of them
+    * that share users never wait for each other in turn): every lock first, then every user's row of `user_departures`. All of it is one
+    * message ([[Pipeline]]), and so one round trip; the departures are read by statements that start after the locks were taken, which is what
+    * makes the read see the row a waited-for `begin` committed. */
+  private final class Acquisition(userIds: Seq[UUID]):
+    val ordered: List[UUID] = userIds.distinct.sortBy(_.toString).toList
+    private val locks: List[Step[Unit]] =
+      ordered.map(user => Step.run(sql"SELECT pg_advisory_xact_lock_shared($LockNamespace, hashtext(${user.toString}))"))
+    private val departures: List[Step[Vector[(String, String)]]] =
+      ordered.map(user => Step.query[(String, String)](sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user"))
+    val steps: List[Step[?]] = locks ++ departures
+
+    /** The first refusal among the users, in the order of their ids. */
+    def refusal(results: Results): Option[DepartureRefusal] =
+      departures.iterator.map(step => refusalOf(results(step).headOption)).collectFirst { case Some(refusal) => refusal }
+
+  private def refusalOf(row: Option[(String, String)]): Option[DepartureRefusal] =
+    row.flatMap: (toCell, state) =>
+      DepartureState.parse(state) match
+        case Some(DepartureState.Leaving) => Some(DepartureRefusal.Leaving)
+        case Some(DepartureState.Moved) => Some(DepartureRefusal.Moved(toCell))
+        // A state this build does not know is not read as "not leaving".
+        case None => throw IllegalStateException("unknown departure state")
+
+  /** The transaction holds the fence of the users and found a departure: it is rolled back, and the failure is the refusal. */
+  private final case class Refused(refusal: DepartureRefusal) extends Exception(null, null, false, false)
+
+  /** A statement that was sent together with the fence failed, so what the fence found is not known: the departure is read again. */
+  private final case class Unconfirmed(failure: Throwable) extends Exception(failure)
+
+  /** Runs `body` in a transaction that holds the shared fence of `userIds`, with the fence first. When one of the users is leaving or has
+    * moved the body is not run, the transaction is rolled back, and the failure is the refusal; it is counted in
+    * `auth_user_write_refused_total`, since a refusal here is a write that the check of its endpoint let through.
+    *
+    * The fence is one round trip. */
+  def transactMeasured[A](xa: TransactorZIO, operation: String)(userIds: UUID*)(body: (DbTx, Held) ?=> A)(using
+      Trace,
+  ): IO[Throwable | DepartureRefusal, A] =
+    transactWith(xa, operation)(userIds*)()(_ => body)
+
+  /** [[transactMeasured]] with `steps` sent in the same round trip as the fence, after it, and their results handed to the body.
+    *
+    * The steps are run before what the fence found is looked at, so that a transaction that the fence refuses has run them: they are
+    * undone with it (the transaction is rolled back), and a write is never made visible. Use it for the statements whose text does not
+    * depend on anything the transaction reads first: a lock of another key, the one write the transaction exists for, a read the body needs.
+    * Each step is a statement as it would be run alone, after the fence, in the same snapshot rules. A step that fails is reported as the
+    * refusal when the user turns out to be leaving or moved, and as its own failure otherwise.
+    */
+  def transactWith[A](xa: TransactorZIO, operation: String)(userIds: UUID*)(steps: Step[?]*)(body: (DbTx, Held) ?=> Results => A)(using
+      Trace,
+  ): IO[Throwable | DepartureRefusal, A] =
+    val acquisition = Acquisition(userIds)
+    xa.transactMeasured(operation):
+      val results =
+        try Pipeline.run(acquisition.steps ++ steps)
+        catch case failure: SQLException if steps.nonEmpty => throw Unconfirmed(failure)
+      acquisition.refusal(results) match
+        case Some(refusal) => throw Refused(refusal)
+        case None => body(using summon[DbTx], acquisition.ordered.toSet)(results)
+    .catchSome:
+      case Refused(refusal) => AuthMetrics.userWriteRefused(refusal) *> ZIO.fail(refusal)
+      case Unconfirmed(failure) =>
+        // The message failed as a whole and was rolled back: read the users again, outside it, so that a failure caused by a statement that
+        // a departing user's request should not have reached is not reported as the failure of that statement.
+        recheck(xa, acquisition).flatMap:
+          case Some(refusal) => AuthMetrics.userWriteRefused(refusal) *> ZIO.fail(refusal)
+          case None => ZIO.fail(failure)
+
+  private def recheck(xa: TransactorZIO, acquisition: Acquisition)(using Trace): Task[Option[DepartureRefusal]] =
+    xa.connectMeasured("recheck-user-departure"):
+      acquisition.ordered.iterator
+        .map: user =>
+          refusalOf(sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user".query[(String, String)].run().headOption)
+        .collectFirst { case Some(refusal) => refusal }
+
+  /** The exclusive side, for the start of a move: in the caller's transaction, the lock of the user, taken after a `lock_timeout` so that
+    * a writer that does not finish does not hold a move up for ever. `set_config(..., true)` is `SET LOCAL`, with the value as a parameter. */
+  def lockExclusively(userId: UUID)(using DbTx): Unit =
+    sql"SELECT set_config('lock_timeout', $BeginLockTimeout, true)".query[String].run()
+    sql"SELECT 1 FROM pg_advisory_xact_lock($LockNamespace, hashtext(${userId.toString}))".query[Int].run()
+    ()
+
+  /** Whether `t`, or what caused it, is the database giving up waiting for a lock. */
+  def isLockTimeout(t: Throwable, depth: Int = 0): Boolean =
+    depth < MaxCauseDepth && (t match
+      case sql: SQLException => sql.getSQLState == LockNotAvailable
+      case _ => Option(t.getCause).exists(isLockTimeout(_, depth + 1)))

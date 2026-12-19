@@ -6,8 +6,9 @@ import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.role.model.RoleId
 import versola.user.UserRepository
 import versola.user.model.*
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.revocation.{RevocationCursor, RevocationKey, RevocationRepository}
-import versola.util.{DatabaseSpecBase, Email, Phone}
+import versola.util.{DatabaseSpecBase, Email, Patch, Phone}
 import zio.*
 import zio.json.ast.Json
 import zio.test.*
@@ -61,6 +62,7 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
       claimsTests(env),
       deleteTests(env),
       markVerifiedTests(env),
+      fenceTests(env),
     )
 
   private def seed(
@@ -187,6 +189,35 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           first <- env.userRepository.register(userId1, Left(email1), TenantId("tenant-1"), Set.empty)
           second <- env.userRepository.register(userId2, Left(email1), TenantId("tenant-1"), Set.empty)
         yield assertTrue(first.id == second.id, second.id == userId1)
+      },
+      test("registerNew creates the account, with its roles and the contact verified") {
+        for
+          user <- env.userRepository.registerNew(userId1, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          found <- env.userRepository.find(userId1)
+          roles <- env.userRepository.findRolesByUserAndTenant(userId1, TenantId("tenant-1"))
+        yield assertTrue(
+          user.map(_.id) == Some(userId1),
+          found.flatMap(_.email) == Some(email1),
+          isVerified(found, "email_verified"),
+          roles == List(RoleId("role-a")),
+        )
+      },
+      test("registerNew finds the credential held: it answers None and writes nothing, for the roles, the claims and the verification") {
+        for
+          _ <- seed(env, userId1, email = Some(email1))
+          before <- env.userRepository.find(userId1)
+          user <- env.userRepository.registerNew(userId2, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          after <- env.userRepository.find(userId1)
+          other <- env.userRepository.find(userId2)
+          roles <- env.userRepository.findRolesByUser(userId1)
+        yield assertTrue(user.isEmpty, other.isEmpty, before == after, roles.isEmpty, !isVerified(after, "email_verified"))
+      },
+      test("registerNew finds the same user id held: it answers None and adds no roles") {
+        for
+          _ <- env.userRepository.register(userId1, Left(email1), TenantId("tenant-1"), Set.empty)
+          user <- env.userRepository.registerNew(userId1, Left(email1), TenantId("tenant-1"), Set(RoleId("role-a")))
+          roles <- env.userRepository.findRolesByUser(userId1)
+        yield assertTrue(user.isEmpty, roles.isEmpty)
       },
       test("an email registration comes back with email_verified already set, and stores it") {
         for
@@ -438,9 +469,94 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
           isVerified(after, "email_verified"),
         )
       },
+      // versolauth/versola#1041: central keeps only the MACs of the identifiers, so a change names what changed.
+      test("patch changes the identifiers it names, removes the one deleted and keeps the rest") {
+        val older = UUID(0L, 1L)
+        val newer = UUID(0L, 2L)
+        for
+          _ <- env.userRepository.upsert(userId1, older, Some(email1), Some(phone1), Some(Login("someone")))
+          _ <-
+            env.userRepository.patch(id = userId1, version = newer, email = Some(Patch.Deleted), phone = Some(Patch.Modified(phone2)), login = None)
+          after <- env.userRepository.find(userId1)
+        yield assertTrue(
+          after.exists(_.email.isEmpty),
+          after.exists(_.phone.contains(phone2)),
+          after.exists(_.login.contains(Login("someone"))),
+        )
+      },
+      test("patch resets the verified flag of the contact it changes and leaves the other") {
+        val older = UUID(0L, 1L)
+        val newer = UUID(0L, 2L)
+        for
+          _ <- env.userRepository.upsert(userId1, older, Some(email1), Some(phone1), None)
+          _ <- env.userRepository.markVerified(userId1, Left(email1))
+          _ <- env.userRepository.markVerified(userId1, Right(phone1))
+          _ <- env.userRepository.patch(id = userId1, version = newer, email = None, phone = Some(Patch.Modified(phone2)), login = None)
+          after <- env.userRepository.find(userId1)
+        yield assertTrue(
+          !isVerified(after, "phone_number_verified"),
+          isVerified(after, "email_verified"),
+        )
+      },
+      test("patch that names the contact the user already has keeps its verified flag") {
+        val older = UUID(0L, 1L)
+        val newer = UUID(0L, 2L)
+        for
+          _ <- env.userRepository.upsert(userId1, older, Some(email1), None, None)
+          _ <- env.userRepository.markVerified(userId1, Left(email1))
+          _ <- env.userRepository.patch(id = userId1, version = newer, email = Some(Patch.Modified(email1)), phone = None, login = None)
+          after <- env.userRepository.find(userId1)
+        yield assertTrue(isVerified(after, "email_verified"))
+      },
+      test("patch that arrives behind a newer write is ignored, and one for an unknown user creates nothing") {
+        val older = UUID(0L, 1L)
+        val newer = UUID(0L, 2L)
+        for
+          _ <- env.userRepository.upsert(userId1, newer, Some(email1), None, None)
+          _ <- env.userRepository.patch(id = userId1, version = older, email = Some(Patch.Modified(email2)), phone = None, login = None)
+          stale <- env.userRepository.find(userId1)
+          _ <- env.userRepository.patch(id = userId2, version = newer, email = Some(Patch.Modified(email2)), phone = None, login = None)
+          unknown <- env.userRepository.find(userId2)
+        yield assertTrue(stale.exists(_.email.contains(email1)), unknown.isEmpty)
+      },
+    )
+
+  /** Every write of the user's rows is behind the departure of the user (versolauth/versola#1051); the creation of an account for a credential nobody holds is not. */
+  private def fenceTests(env: UserRepositorySpec.Env) =
+    val repo = env.userRepository
+    val first = UUID.fromString("00000000-0000-7000-8000-000000000001")
+    val later = UUID.fromString("ffffffff-ffff-7fff-bfff-ffffffffffff")
+    val seeded = repo.upsert(userId1, first, Some(email1), None, None)
+    def cases(label: String)(
+        write: IO[Throwable | DepartureRefusal, Any],
+        snapshot: Task[Any] = repo.find(userId1),
+        arrange: IO[Throwable | DepartureRefusal, Any] = seeded,
+    ) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
+    suite("a user's departure")(
+      cases("upsert")(repo.upsert(userId1, later, Some(email2), None, None)),
+      cases("patch")(repo.patch(userId1, later, Some(Patch.Modified(email2)), None, None)),
+      cases("patchClaims")(repo.patchClaims(userId1, Json.Obj("note" -> Json.Str("x")))),
+      cases("delete")(repo.delete(userId1)),
+      // A credential a replica did not see held: the account central named is not created, the one that holds it gets the verified claim and
+      // the roles, which is a write of its rows.
+      cases("register of a credential the user already holds")(
+        repo.register(userId2, Left(email1), TenantId("t"), Set(RoleId("admin"))),
+        snapshot = repo.find(userId1).zip(repo.findRolesByUser(userId1)),
+      ),
+      cases("markVerified")(repo.markVerified(userId1, Left(email1))),
+      cases("updateRoles")(
+        repo.updateRoles(userId1, TenantId("t"), Set(RoleId("admin")), Set.empty, terms),
+        snapshot = repo.findRolesByUser(userId1),
+      ),
+      cases("updateRoles that takes a role away, which records a revocation")(
+        repo.updateRoles(userId1, TenantId("t"), Set.empty, Set(RoleId("admin")), terms),
+        snapshot = recorded(env).zip(repo.findRolesByUser(userId1)),
+        arrange = seeded *> repo.updateRoles(userId1, TenantId("t"), Set(RoleId("admin")), Set.empty, terms),
+      ),
     )
 
 end UserRepositorySpec
 
 object UserRepositorySpec:
-  case class Env(userRepository: UserRepository, revocations: RevocationRepository)
+  case class Env(userRepository: UserRepository, revocations: RevocationRepository, departures: DepartureFixtures)

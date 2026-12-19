@@ -4,9 +4,10 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.authorizeBasic
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard}
-import versola.central.users.{UpdateUserRolesRequest, UserService}
-import versola.util.http.BadRequest
 import versola.central.configuration.{CreateTenantRequest, GetAllTenantsResponse, TenantResponse, UpdateTenantRequest}
+import versola.central.users.{UpdateUserRolesRequest, UserMoving, UserService}
+import versola.util.http.BadRequest
+import versola.util.http.Observability
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.{EncoderOps, JsonCodec}
 import zio.schema.*
@@ -32,7 +33,7 @@ object TenantController extends AuditedController:
           TenantResponse(
             summary.tenant.id,
             summary.tenant.description,
-            summary.tenant.edgeId,
+            summary.tenant.edgeGroupId,
             summary.securityProfile,
             summary.signingKeyId,
           ))
@@ -53,7 +54,12 @@ object TenantController extends AuditedController:
         _ <- service.createTenant(body)
         // Given the role the tenant was just created with; it reaches `auth` through the user outbox, like any assignment of a role
         _ <- users.updateRoles(UpdateUserRolesRequest(body.adminUserId, body.id, add = Set(BuiltInAccess.AdministratorRole), remove = Set.empty))
-      yield Response.status(Status.Created)).catchSome(RoleGrantGuard.refused)
+      yield Response.status(Status.Created)).catchAll:
+        case denied: RoleGrantGuard.Denied => RoleGrantGuard.refused(denied)
+        // The tenant is created and its administrator is being moved between cells: the same call again, once the move is over,
+        // gives the role and changes nothing else
+        case UserMoving => Observability.setError("user_moving").as(Response.status(Status.Conflict))
+        case error: Throwable => ZIO.fail(error)
     }
 
   val updateTenantEndpoint =

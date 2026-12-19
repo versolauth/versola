@@ -87,6 +87,15 @@ private[authorize] object Error:
     ):
     val state: Option[State] = None
 
+  /** In a deployment with cells the request is handed to another cell as a seal that an edge sends, and the parameters it asks for are held to
+    * `CellHandoff.MaxParametersBytes` so that none can be too large to be sent. A request over it is refused here, where the client is told, and not
+    * later, where the person would be. */
+  case class ParametersTooLarge(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
+      error = ErrorCode.InvalidRequest,
+      errorDescription = "The parameters of the request weigh more than 128 KiB",
+      errorUri = Some("https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1"),
+    )
+
   case class ResponseTypeMissing(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
       error = ErrorCode.InvalidRequest,
       errorDescription = "Missing required parameter - response_type",
@@ -256,6 +265,14 @@ private[authorize] object Error:
       error = ErrorCode.InvalidRequest,
       errorDescription = "This client must state its authorization request in a signed request object",
       errorUri = Some("https://datatracker.ietf.org/doc/html/rfc9101#section-10.5"),
+    )
+
+  /** RFC 6749 §4.1.2.1: the user whose session answers this request is on their way to another cell (versolauth/versola#1051), and what the
+    * request would write on the session is refused for the few seconds the move takes. The client is told to try again. */
+  case class TemporarilyUnavailable(clientId: ClientId, uri: URL, state: Option[State], responseMode: ResponseMode) extends RedirectError(
+      error = ErrorCode.TemporarilyUnavailable,
+      errorDescription = "The server is temporarily unable to handle the request",
+      errorUri = Some("https://datatracker.ietf.org/doc/html/rfc6749#section-4.1.2.1"),
     )
 
   /** RFC 9126 §6.2: the client registered that it pushes its requests, and this one arrived

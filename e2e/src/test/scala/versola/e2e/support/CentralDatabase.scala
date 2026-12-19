@@ -62,6 +62,67 @@ object CentralDatabase:
         .unless(updated == 1)
     yield ()
 
+  /** Forgets that the cells `ids` were deleted (`retired_cells`). Central never registers the id of a deleted cell again, and a deletion
+    * of a cell that is gone (`lost=true`) records the cell that answers for it; the stand registers its cells before every spec and
+    * removes them after it, as the same cells, which is what that rule exists to prevent in a deployment. So what the stand's own removal
+    * recorded is taken out here, after it, and the rule is left as it is for everything else. */
+  def forgetRetiredCells(ids: List[String]): Task[Unit] =
+    for
+      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
+      user <- env("E2E_CENTRAL_DB_USER", "dev")
+      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
+      _ <- ZIO.attemptBlocking:
+        val connection = DriverManager.getConnection(url, user, password).nn
+        try
+          val statement = connection.prepareStatement("DELETE FROM retired_cells WHERE cell_id = ANY (?) OR heir = ANY (?)").nn
+          try
+            val array = connection.createArrayOf("text", ids.toArray[AnyRef]).nn
+            statement.setArray(1, array)
+            statement.setArray(2, array)
+            statement.executeUpdate()
+          finally statement.close()
+        finally connection.close()
+    yield ()
+
+  /** The `cell_id` stored in the directory for `userId` (`user_directory`): `None` for a user the directory has no row for, `Some(None)` for a row that
+    * names no cell (a user an `auth` with no `cell-id` claimed), which the API cannot tell from a user of the configured `auth`'s cell, because
+    * it answers with the placement (`UserPlacement.cellOf`) and not with the stored column. Read only. */
+  def storedCell(userId: java.util.UUID): Task[Option[Option[String]]] =
+    for
+      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
+      user <- env("E2E_CENTRAL_DB_USER", "dev")
+      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
+      row <- ZIO.attemptBlocking:
+        val connection = DriverManager.getConnection(url, user, password).nn
+        try
+          val statement = connection.prepareStatement("SELECT cell_id FROM user_directory WHERE user_id = ?").nn
+          try
+            statement.setObject(1, userId)
+            val result = statement.executeQuery().nn
+            if result.next() then Some(Option(result.getString(1))) else None
+          finally statement.close()
+        finally connection.close()
+    yield row
+
+  /** How many users the directory holds for each stored cell (`None`: rows that name no cell). Read only. */
+  def storedCellCounts: Task[Map[Option[String], Long]] =
+    for
+      url <- env("E2E_CENTRAL_DB_URL", "jdbc:postgresql://localhost:5432/auth")
+      user <- env("E2E_CENTRAL_DB_USER", "dev")
+      password <- env("E2E_CENTRAL_DB_PASSWORD", "1234")
+      counts <- ZIO.attemptBlocking:
+        val connection = DriverManager.getConnection(url, user, password).nn
+        try
+          val statement = connection.createStatement().nn
+          try
+            val result = statement.executeQuery("SELECT cell_id, COUNT(*) FROM user_directory GROUP BY cell_id").nn
+            val rows = Map.newBuilder[Option[String], Long]
+            while result.next() do rows += Option(result.getString(1)) -> result.getLong(2)
+            rows.result()
+          finally statement.close()
+        finally connection.close()
+    yield counts
+
   /** A row of central's audit log (`central_audit_event`), as stored. */
   case class AuditRow(
       kind: String,

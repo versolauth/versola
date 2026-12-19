@@ -121,3 +121,26 @@ export const emptyActivityAudit = (): UserAuditMock => ({
   summary: { byKind: [], byClient: [], ips: [], userAgents: [], sessions: { created: 0, ended: 0 }, countries: [], factors: [], high: [], adminActions: [] },
   now: ACTIVITY_NOW,
 });
+
+/** The user left cell kz-1 on 3 November at 18:30 UTC (23:30 in Almaty), after which cell kz-2 holds them. */
+export const MOVED_AT = '2026-11-03T18:30:00Z';
+
+/** The cells of a user that moved once: `former` is the cell they left, with what it answered. */
+export function movedCells(former: Record<string, unknown> = {}, current: Record<string, unknown> = {}): Record<string, unknown>[] {
+  return [
+    { cell: 'kz-2', current: true, from: MOVED_AT, until: ACTIVITY_NOW, summaryMissing: false, ...current },
+    { cell: 'kz-1', current: false, leftAt: MOVED_AT, from: '2026-10-28T09:50:00Z', until: MOVED_AT, summaryMissing: false, ...former },
+  ];
+}
+
+/** The activity of a user that moved between cells, every cell answered. */
+export function movedActivityAudit(overrides: Partial<UserAuditMock> = {}): UserAuditMock {
+  return activityAudit({ cells: movedCells(), olderCellsOmitted: false, ...overrides });
+}
+
+/** The same user when the cell they left did not answer (or is gone): what that cell held is not in the report. */
+export function movedActivityAuditWithout(reason: 'unavailable' | 'endpoint_missing' | 'unreadable' | 'cell_deleted', overrides: Partial<UserAuditMock> = {}): UserAuditMock {
+  const base = activityAudit();
+  const sinceMove = base.events.filter(event => Date.parse(String(event.at)) >= Date.parse(MOVED_AT));
+  return { ...base, events: sinceMove, cells: movedCells({ missing: reason }), olderCellsOmitted: false, ...overrides };
+}

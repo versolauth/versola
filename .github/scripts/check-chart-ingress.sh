@@ -99,6 +99,66 @@ native_routes_reach_edge() {
   return 0
 }
 
+# Where the issuer's address is an edge's (cells): the pages of a sign-in lead to edge, the endpoints a client calls to
+# auth, and the host that lists `pages` and `endpoints` exposes exactly what `oidc` does, split between the two.
+issuer_pages_reach_edge() {
+  local out
+  out="$(render --set ingress.enabled=true --set ingress.className=nginx \
+                --set ingress.hosts[0].host=id.example.com --set 'ingress.hosts[0].routes={pages,endpoints}')" || {
+    fail "the pages and endpoints route groups failed to render: $(cat /tmp/chart-ingress-err.txt)"
+    return
+  }
+  local path
+  for path in /authorize /logout /challenge; do
+    awk -v p="path: $path\$" '$0 ~ p{f=1} f && /name:/{print; exit}' <<<"$out" | grep -q 'versola-edge' \
+      || fail "$path is not routed to edge by the pages group"
+  done
+  for path in /token /par /introspect /revoke /userinfo /.well-known/; do
+    awk -v p="path: $path\$" '$0 ~ p{f=1} f && /name:/{print; exit}' <<<"$out" | grep -q 'versola-auth' \
+      || fail "$path is not routed to auth by the endpoints group"
+  done
+  return 0
+}
+
+# With cells the issuer's host leads to edge. A host cannot send the same paths to auth and to edge, and a further
+# cell (a release with neither central nor edge) publishes nothing of auth's OIDC surface: a request that reached it
+# past edge would be placed at that cell whoever its user is.
+ING=(--set ingress.enabled=true --set ingress.className=nginx --set ingress.hosts[0].host=id.example.com)
+FURTHER_CELL=(--set services.central.enabled=false --set services.edge.enabled=false)
+
+refused_with() {
+  local message="$1"; shift
+  if render "$@" >/dev/null; then
+    fail "rendered, it must fail: $*"
+    return 0
+  fi
+  grep -q "$message" /tmp/chart-ingress-err.txt || fail "failed, but not with '$message': $(cat /tmp/chart-ingress-err.txt)"
+  return 0
+}
+
+cell_route_groups_do_not_mix() {
+  refused_with 'cannot be listed beside `issuer` or `pages`' "${ING[@]}" --set 'ingress.hosts[0].routes={oidc,issuer}'
+  refused_with 'cannot be listed beside `issuer` or `pages`' "${ING[@]}" --set 'ingress.hosts[0].routes={oidc,pages}'
+  refused_with '`endpoints` cannot be listed beside `issuer`' "${ING[@]}" --set 'ingress.hosts[0].routes={issuer,endpoints}'
+  render "${ING[@]}" --set 'ingress.hosts[0].routes={issuer,login}' >/dev/null \
+    || fail "issuer beside login failed: $(cat /tmp/chart-ingress-err.txt)"
+  return 0
+}
+
+further_cell_publishes_no_oidc_surface() {
+  refused_with 'is a further cell' "${FURTHER_CELL[@]}" "${ING[@]}" --set 'ingress.hosts[0].routes={oidc}'
+  refused_with 'is a further cell' "${FURTHER_CELL[@]}" "${ING[@]}" --set 'ingress.hosts[0].routes={endpoints}'
+  render "${FURTHER_CELL[@]}" >/dev/null || fail "a further cell with no ingress failed: $(cat /tmp/chart-ingress-err.txt)"
+  # The cell's intake of a sign-in that edge carries to it is in no route group at all.
+  local out
+  out="$(render "${ING[@]}" --set 'ingress.hosts[0].routes={oidc,login,api,native,users,service,settings,console}')" || {
+    fail "every auth-side group on one host failed: $(cat /tmp/chart-ingress-err.txt)"
+    return 0
+  }
+  if grep -q 'path: /cell' <<<"$out"; then fail "a route group publishes a path under /cell"; fi
+  return 0
+}
+
 # Everything under `exposure` (design-edge-network.md, H2-H4, H10). The contract:
 #   - nothing is published by default, and the enrollment listener is not even bound;
 #   - a mutual-TLS host is carried by passthrough, never terminated: no `tls:` block on its Ingress;
@@ -299,6 +359,9 @@ check "a named className reaches the rendered Ingress" named_class_reaches_the_i
 check "a disabled ingress needs no className" disabled_ingress_needs_no_class
 check "the Gateway API path renders without a className" gateway_api_needs_no_class
 check "the native route group routes /native/ to edge" native_routes_reach_edge
+check "the pages route group routes the pages of a sign-in to edge and endpoints to auth" issuer_pages_reach_edge
+check "a host does not send the same paths to auth and to edge" cell_route_groups_do_not_mix
+check "a further cell publishes nothing of auth's OIDC surface, and no group publishes /cell" further_cell_publishes_no_oidc_surface
 check "nothing is published by default" exposure_is_off_by_default
 check "mutual-TLS hosts are passed through, never terminated, with no limit annotation" mtls_passthrough_never_terminates
 check "central signs edges with the edge issuer" central_signs_edges_with_the_edge_issuer

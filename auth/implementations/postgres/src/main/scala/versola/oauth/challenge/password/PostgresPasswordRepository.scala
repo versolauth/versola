@@ -8,6 +8,8 @@ import versola.oauth.revocation.{PostgresAuthRevocationRepository, RevocationTer
 import versola.oauth.session.PostgresSessionRepository
 import versola.oauth.session.model.SessionRecord
 import versola.user.model.UserId
+import versola.user.move.UserWriteFence.Held
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
 import versola.util.{Salt, Secret}
 import zio.prelude.EqualOps
@@ -49,10 +51,10 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       numDifferent: Int,
       expectedHead: Option[Long],
       change: PasswordChangeEffect,
-  ): IO[Throwable | PasswordReuseError | PasswordHistoryChanged.type, List[SessionRecord]] =
+  ): IO[Throwable | DepartureRefusal | PasswordReuseError | PasswordHistoryChanged.type, List[SessionRecord]] =
     for
       now <- Clock.instant
-      result <- xa.transactMeasured("create-password") {
+      result <- UserWriteFence.transactMeasured(xa, "create-password")(userId) {
         // Serialise concurrent password changes for the same user. The transaction runs at
         // READ COMMITTED, so FOR UPDATE alone cannot stop a second, concurrent change from
         // missing the not-yet-visible insert of the first (phantom read); it also would not
@@ -110,9 +112,9 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       salt: Salt,
       expiresAt: Instant,
       change: PasswordChangeEffect,
-  ): Task[List[SessionRecord]] =
+  ): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      xa.transactMeasured("create-temporary-password") {
+      UserWriteFence.transactMeasured(xa, "create-temporary-password")(userId) {
         // Remove any existing temporary for this user (at most one temp at a time)
         sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
            """.update.run()
@@ -125,7 +127,7 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       }
 
   /** What the password being stored does to the user's tokens and sessions, in the password's transaction. */
-  private def apply(userId: UserId, now: Instant, change: PasswordChangeEffect)(using DbCon): List[SessionRecord] =
+  private def apply(userId: UserId, now: Instant, change: PasswordChangeEffect)(using DbCon, Held): List[SessionRecord] =
     change match
       case PasswordChangeEffect.Untouched => Nil
       case PasswordChangeEffect.RefuseEarlierTokens(terms) =>
@@ -134,8 +136,8 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       case PasswordChangeEffect.EndAllSessions(terms) => sessions.endAllSessions(userId, now, terms)
       case PasswordChangeEffect.EndOtherSessions(keep, terms) => sessions.endOtherSessions(userId, keep, now, terms)
 
-  override def deleteTemporary(userId: UserId): Task[Unit] =
-    xa.connectMeasured("delete-temporary-password"):
+  override def deleteTemporary(userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "delete-temporary-password")(userId):
       sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
          """.update.run()
     .unit

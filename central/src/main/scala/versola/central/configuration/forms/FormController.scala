@@ -3,14 +3,15 @@ package versola.central.configuration.forms
 import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.configuration.topology.CellRegistry
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.ast.Json
 import zio.json.{EncoderOps, JsonCodec}
 
 object FormController extends AuditedController:
-  type Env = Tracing & FormService & ResourceService & CentralConfig & EdgeService
+  type Env = Tracing & FormService & ResourceService & CentralConfig & EdgeService & CellRegistry
 
   def endpoints = List(
     getAllFormsEndpoint,
@@ -39,7 +40,7 @@ object FormController extends AuditedController:
   val syncFormsEndpoint =
     (Method.GET / "configuration" / "forms" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         service <- ZIO.service[FormService]
         forms <- service.getSyncForms
       yield Response.json(GetAllFormsResponse(forms).toJson)

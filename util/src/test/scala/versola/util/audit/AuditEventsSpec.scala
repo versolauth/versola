@@ -539,6 +539,43 @@ object AuditEventsSpec extends UnitSpecBase:
             droppedAfter <- counter("audit_events_dropped_total", central)
           yield assertTrue(droppedAfter - droppedBefore == 1.0)
       },
+      test("recordDurably stores the event under the id and the time it is given before it answers") {
+        ZIO.scoped:
+          for
+            f <- fixture(gated = false)
+            events <- build(f, block)
+            id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000e1")
+            at = Instant.parse("2026-11-03T10:00:00Z")
+            _ <- events.recordDurably(draft(), id, at)
+            batches <- f.written.get
+          yield
+            val stored = batches.flatten
+            assertTrue(stored.map(_.id) == List(id), stored.map(_.at) == List(at), stored.head.kind == Issued, stored.head.source == svcA)
+      },
+      test("recordDurably fails when the storage fails, and a repeat of the same id and time is the same row") {
+        ZIO.scoped:
+          for
+            f <- fixture(gated = false, failures = 1)
+            events <- build(f, block)
+            id = UUID.fromString("0198e5a0-0000-7000-8000-0000000000e2")
+            at = Instant.parse("2026-11-03T10:00:00Z")
+            first <- events.recordDurably(draft(), id, at).either
+            second <- events.recordDurably(draft(), id, at).either
+            batches <- f.written.get
+          yield
+            val stored = batches.flatten
+            assertTrue(first.isLeft, second.isRight, stored.map(e => (e.id, e.at)) == List((id, at)))
+      },
+      test("recordDurably stores nothing for a tenant that switched its log off, and does not fail") {
+        ZIO.scoped:
+          for
+            f <- fixture(gated = false)
+            events <- build(f, block, tenants = tenants(Set("quiet")))
+            _ <- Observability.setClientId("client-of-quiet")
+            result <- events.recordDurably(draft(), UUID.randomUUID(), Instant.parse("2026-11-03T10:00:00Z")).either
+            batches <- f.written.get
+          yield assertTrue(result.isRight, batches.isEmpty)
+      },
       test("a write that fails is kept and tried again every interval, until it is written, with the same events") {
         ZIO.scoped:
           for

@@ -1,13 +1,14 @@
 package versola.central.users
 
-import versola.central.configuration.permissions.PermissionService
-import versola.central.configuration.clients.OAuthClientService
 import io.opentelemetry.api
 import org.scalamock.stubs.ZIOStubs
 import versola.central.audit.{AuditCursor, AuditReportError, AuditReportService, ReportWindow, UserAuditReport}
+import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeService
+import versola.central.configuration.permissions.PermissionService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.roles.RoleService
+import versola.central.configuration.topology.CellRegistry
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.Base64Url
 import versola.util.http.Observability
@@ -39,6 +40,8 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     nextCursor = Some("next"),
     partial = List("auth"),
     truncated = false,
+    cells = Nil,
+    olderCellsOmitted = false,
   )
 
   private def run(request: Request, service: AuditReportService, authorized: Boolean = true) =
@@ -52,7 +55,9 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
         Observability.handleErrors(
           UserController.routes.provideEnvironment(
             ZEnvironment[AuditReportService](service) ++ ZEnvironment[ResourceService](resources) ++ ZEnvironment[UserService](users) ++
-              ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[EdgeService](edge) ++ ZEnvironment[CentralConfig](
+              ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[EdgeService](
+                edge,
+              ) ++ ZEnvironment[CentralConfig](
                 TestCentralConfig.config,
               ) ++ ZEnvironment[EnvName](
                 EnvName.Test("test"),
@@ -67,7 +72,7 @@ object UserAuditEndpointSpec extends ZIOSpecDefault, ZIOStubs:
     yield response
 
   private val base = URL.empty / "users" / "audit"
-  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, centralOnly = false)
+  private val cursor = AuditCursor(at = Instant.parse("2026-11-02T00:00:00Z"), id = userId, current = None, former = Nil)
   private val cursorParam = AuditCursor.encode(cursor)
 
   def spec = suite("UserController: the audit report")(

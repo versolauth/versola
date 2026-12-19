@@ -12,8 +12,11 @@
 #      optional `${?NAME}` form is a tuning knob with a default, not a secret, and is ignored.)
 #      This is the check that catches a secret written into a .conf as a literal, or one
 #      placeholdered but never generated;
-#   3. a value one entry shares between services (CENTRAL_SECRET_KEY, CLIENT_SECRETS_SECRET,
-#      and vps's POSTGRES_PASSWORD) is the identical value in each service's file. (k8s's
+#   3. a value one entry shares between services (CLIENT_SECRETS_SECRET, and vps's
+#      POSTGRES_PASSWORD) is the identical value in each service's file; and the halves of a
+#      service key (auth's and central's, versolauth/versola#1050), which sit in different
+#      services under different names, say the same thing: the public JWK one side holds
+#      carries the `kid` the other side's *_KEY_ID has, and no private member. (k8s's
 #      POSTGRES_PASSWORD is an entry per service: separate values, nothing to compare.);
 #   4. a `base64url` value decodes to the byte count the schema declares (only that type is
 #      measured: other types, e.g. opaque, have no size to check);
@@ -179,6 +182,20 @@ for target in "${TARGETS[@]}"; do
       fi
     done < "$dir/$svc.generated-secrets.env"
   done
+  # 3b: the halves of a service key agree. The private half and its key id are in the signer's
+  # file, the public JWK in the verifier's: the JWK must carry that key id and no private member,
+  # or the verifier looks the key up under a name the signer never uses.
+  for pair in "auth:AUTH_SERVICE_KEY_ID:central:AUTH_SERVICE_PUBLIC_JWK" "central:CENTRAL_SERVICE_KEY_ID:auth:CENTRAL_SERVICE_PUBLIC_JWK"; do
+    IFS=: read -r signer kid_name verifier jwk_name <<< "$pair"
+    kid="$(env_value "$dir/$signer.generated-secrets.env" "$kid_name")"
+    jwk="$(env_value "$dir/$verifier.generated-secrets.env" "$jwk_name")"
+    if [ -z "$kid" ] || [ -z "$jwk" ]; then
+      fail "$target: $kid_name (in $signer) or $jwk_name (in $verifier) has no value"
+    else
+      grep -qF "\"kid\":\"$kid\"" <<< "$jwk" || fail "$target: $jwk_name does not carry the kid $kid_name holds"
+      grep -q '"d":' <<< "$jwk" && fail "$target: $jwk_name has a private member"
+    fi
+  done
   echo "    checked $target"
 done
 
@@ -209,6 +226,39 @@ for svc in "${SERVICES[@]}"; do
   grep -q '^  password = \${POSTGRES_PASSWORD}$' "$conf" || fail "bundled/$svc: postgres.password is not the POSTGRES_PASSWORD placeholder"
 done
 echo "    checked vps, bundled Postgres"
+
+# A further cell of a deployment (--cell-id with --central-public-jwk-file) must not bootstrap the administrator: the
+# administrator lives in the one cell central's directory names, and a bootstrap block in another cell creates a user with
+# the same login there, which refuses the administrator's sign-in instead of handing it over. So that cell's auth.conf has
+# no bootstrap block and asks for no ADMIN_BOOTSTRAP_PASSWORD, while the first cell's keeps both.
+echo "==> a further cell has no bootstrap block"
+central_jwk="$work/k8s/.local/env/k8s/central.service-public-key.jwk"
+[ -s "$central_jwk" ] || fail "further cell: the k8s run above wrote no central.service-public-key.jwk to take as the further cell's"
+for target in vps k8s; do
+  mkdir -p "$work/cell-$target"
+  (
+    cd "$work/cell-$target"
+    if [ "$target" = "k8s" ]; then
+      scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --target=k8s --cell-id=kz-2 \
+        --central-public-jwk-file="$central_jwk" \
+        --shared-secrets-from="$work/k8s/.local/env/k8s/auth.generated-secrets.env" </dev/null >/dev/null
+    else
+      ENV_NAME=ci-check AUTH_URL=https://ci.invalid POSTGRES_HOST=ci.invalid:5432 \
+        scala-cli run --server=false "$repo_root/scripts/gen-env.scala" -- --cell-id=kz-2 \
+        --central-public-jwk-file="$central_jwk" \
+        --shared-secrets-from="$work/vps/.local/env/vps/auth.generated-secrets.env" <<< "vps" >/dev/null
+    fi
+  )
+  further="$work/cell-$target/.local/env/$target"
+  first="$work/$target/.local/env/$target"
+  grep -q '^cell-id = "kz-2"$' "$further/auth.conf" || fail "further cell/$target: auth.conf does not name the cell kz-2"
+  grep -q '^bootstrap {' "$further/auth.conf" && fail "further cell/$target: auth.conf has a bootstrap block"
+  grep -q 'ADMIN_BOOTSTRAP_PASSWORD' "$further/auth.conf" && fail "further cell/$target: auth.conf asks for ADMIN_BOOTSTRAP_PASSWORD"
+  grep -q '^ADMIN_BOOTSTRAP_PASSWORD=' "$further/auth.generated-secrets.env" \
+    && fail "further cell/$target: auth.generated-secrets.env holds ADMIN_BOOTSTRAP_PASSWORD"
+  grep -q '^bootstrap {' "$first/auth.conf" || fail "$target: the first cell's auth.conf has no bootstrap block"
+done
+echo "    checked a further cell, vps and k8s"
 
 echo
 if [ "$failed" -ne 0 ]; then

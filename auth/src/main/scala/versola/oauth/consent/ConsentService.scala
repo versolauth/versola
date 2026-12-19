@@ -7,8 +7,9 @@ import versola.oauth.authorize.model.Prompt
 import versola.oauth.client.model.{ConsentFlow, OAuthClientRecord, ScopeToken}
 import versola.oauth.consent.model.ConsentRecord
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
-import zio.{Clock, Task, ZIO, ZLayer}
+import zio.{Clock, IO, Task, ZIO, ZLayer}
 
 /** Whether the user still has to be asked before a code may be issued. */
 sealed trait ConsentDecision
@@ -45,9 +46,9 @@ trait ConsentService:
   ): Either[String, Set[ScopeToken]]
 
   /** Persists the grant, expiring it after the client's `rememberDuration` when one is set. */
-  def grant(userId: UserId, client: OAuthClientRecord, scope: Set[ScopeToken]): Task[Unit]
+  def grant(userId: UserId, client: OAuthClientRecord, scope: Set[ScopeToken]): IO[Throwable | DepartureRefusal, Unit]
 
-  def revoke(userId: UserId, client: OAuthClientRecord): Task[Unit]
+  def revoke(userId: UserId, client: OAuthClientRecord): IO[Throwable | DepartureRefusal, Unit]
 
 object ConsentService:
   /** Scopes the user may not deselect unless the client says otherwise: dropping `openid` would
@@ -109,7 +110,7 @@ object ConsentService:
       else
         Right(submittedScope)
 
-    override def grant(userId: UserId, client: OAuthClientRecord, scope: Set[ScopeToken]): Task[Unit] =
+    override def grant(userId: UserId, client: OAuthClientRecord, scope: Set[ScopeToken]): IO[Throwable | DepartureRefusal, Unit] =
       Clock.instant.flatMap: now =>
         val expiresAt = client.consentFlow.flatMap(_.rememberDuration).map(d => now.plusSeconds(d.toSeconds))
         consentRepository.upsert(
@@ -136,7 +137,7 @@ object ConsentService:
           ),
         )
 
-    override def revoke(userId: UserId, client: OAuthClientRecord): Task[Unit] =
+    override def revoke(userId: UserId, client: OAuthClientRecord): IO[Throwable | DepartureRefusal, Unit] =
       consentRepository.delete(userId, client.id) *> audit.log(
         AuditDraft(
           kind = AuthAuditKinds.ConsentRevoked,

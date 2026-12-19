@@ -1,0 +1,198 @@
+# Alert rules for the cells of a deployment (#547, #557): the moves of users between cells, the retirement of a cell, what edge does when it cannot send a request
+# to a cell, and the copy of the antifraud policy a cell keeps. Prometheus rule-group format: loaded as it is by Prometheus (`rule_files`) and by
+# VictoriaMetrics' vmalert (`-rule`). See dashboards/alerts/README.md. The board `versola` draws the same signals in "Cells — moves, retirement and routing".
+#
+# Every rule sums or takes the maximum by namespace. Central's gauges are set by every replica, hence `max`; edge's per pod, hence `max` by cell. The counters
+# are created by the first increment, so a single occurrence on a fresh pod is not seen by increase(); an occurrence that repeats is.
+#
+# Already alerted elsewhere, and not repeated here: events the audit log lost (AuditEventsDropped, versola-audit.rules.yaml), a seal that is not made
+# by a cell (HandoffSealsForged) and the keys that sign a handoff (versola-handoff-keys.rules.yaml). The second group of this file is the hop edge makes
+# when a sign-in belongs to another cell.
+# Not alerted, because nothing measures it yet: a user directory that cannot be read (the error code `directory_unavailable` is in the log line of the
+# request, not in a metric). A cell that is `draining` and does not empty is CellDrainStalled, from central_cell_users_remaining and the moves that finished out of it.
+groups:
+  - name: versola-cells
+    rules:
+      - alert: CellDrainStalled
+        expr: |
+          max by (namespace, cell) (central_cell_users_remaining) > 0
+          and
+          max by (namespace, cell) (central_cell_users_remaining offset 30m) > 0
+          unless on (namespace, cell)
+          sum by (namespace, cell) (increase(central_user_moves_finished_total{outcome="done"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Cell {{ $labels.cell }} has not emptied by a single user for 30 minutes in {{ $labels.namespace }}"
+          description: "For 30 minutes cell {{ $labels.cell }} has had users to move out (central_cell_users_remaining above 0: the users the directory still places in a draining cell, counted up to 10000, or what a rebalance of it has not moved) and no move out of it finished well (central_user_moves_finished_total with outcome=\"done\" and this cell did not grow on any instance of central). The number of users left is not what is compared: it stays at 10000 while a large cell is emptied. Open GET /configuration/topology for the cell: `drainBlocked` says no_open_cell (no open cell of the partition with a weight above 0), settings_differ (the open cells are configured differently, `drainBlockedSettings` names how) or cell_unavailable (they did not answer); `moveBlockers` names the users whose move failed for a reason repeating does not change (arrive_too_large, export_too_large, target_has_user, invalid_document) and no drain gets past; `movedPerMinute` is absent when nobody left the cell in the last two minutes. Then GET /users/moves with the cell: the phase and `error` of the oldest moves say which cell is slow or down. Also look at UserMovesStalled and UserMovesFailing of this group. A rebalance that is not wanted any more is stopped with DELETE /configuration/cells/rebalances; a drain that cannot finish is set back to open or closed."
+
+      - alert: UserMoveParked
+        expr: max by (namespace) (central_user_moves{phase="flipped"}) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A user's move has been flipped but not completed for 30 minutes in {{ $labels.namespace }}"
+          description: "For 30 minutes central has had a move at the phase flipped (central_user_moves{phase=\"flipped\"} above 0): the directory already names the target cell, which holds the user, and what is left is dropping the rows the source cell kept. A move is never rolled back from here. The user's own writes (a changed address or password, a new session) are refused while a move of theirs is unfinished (the admin API answers 409 for them). Open GET /users/moves: the move at phase flipped says in `error` what the last attempt failed with (complete_failed: the source cell did not answer or refused to drop its rows; cell_unavailable: central cannot reach it). Bring the source cell back; central tries again by itself and needs no other action. If the source cell is gone for good, delete it with lost=true."
+
+      - alert: UserMovesStalled
+        expr: |
+          sum by (namespace) (central_user_moves) > 0
+          unless on (namespace)
+          sum by (namespace) (increase(central_user_moves_finished_total[1h])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Users have been moving for an hour and none of the moves finished in {{ $labels.namespace }}"
+          description: "For an hour central has had moves in progress (central_user_moves above 0 at some phase) and none has finished, done or abandoned (central_user_moves_finished_total did not grow). A move takes seconds, so a drain or a rebalance that is running is stuck. Open GET /users/moves: the phase and `error` of the oldest moves say where (depart_failed or depart_busy: the source cell; arrive_failed or arrive_rejected: the target; envelope_busy or cell_timeout: a cell is slow). Look at the other alerts of this group: EdgeCellSetAside or UserMovesFailing usually names the cell. Also the sign of a drain that does not empty: a draining cell with users left whose moves never start is not measured, check GET /configuration/topology for `drainBlocked` of the cell."
+
+      - alert: UserMovesFailing
+        expr: sum by (namespace) (increase(central_user_moves_finished_total{outcome="failed"}[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Moves of users between cells were abandoned in {{ $labels.namespace }}"
+          description: "In the last 30 minutes central abandoned a move after its attempts were used up (central_user_moves_finished_total with outcome=\"failed\" grew); the user stays in the source cell and is served there. Open GET /users/moves with the failed moves: `error` is the closed code of the step that failed (depart_failed, export_failed, arrive_failed, arrive_too_large, export_too_large, target_has_user, invalid_document, source_changed, cell_unavailable, cell_timeout, and the others in the API description). Where it is one cell (cell_unavailable, cell_timeout) restore it; where it is the user's own data (arrive_too_large, export_too_large, invalid_document) that user cannot be moved until it is made smaller. A drain does not start the same user again before user-moves.retry-after."
+
+      - alert: UserMoveRedelivered
+        expr: sum by (namespace) (increase(central_user_move_redelivered_total[1h])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The rows of a moving user changed after they were taken in {{ $labels.namespace }}"
+          description: "In the last hour a source cell's rows of a user were not what the target cell had been given, although the source holds the user's lock from the departure on (central_user_move_redelivered_total grew). That is an invariant broken, not a load: some write reached the user's rows after the departure. Central delivered the new rows to the target and went on, so the user is not lost, but a path writes to a user it was told is leaving. Read the error lines of central that say the source's rows changed after the departure (they name the user, both cells and the redelivery) and auth_user_write_refused_total, which counts the writes the guard inside the transaction did stop. Find the write path that does not check the departure and report it; do not retry or restart anything."
+
+      - alert: UserMovedWithChangedRows
+        expr: sum by (namespace) (increase(auth_moved_out_changed_total[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A user's move was completed with rows that changed after the export in {{ $labels.namespace }}"
+          description: "In the last hour a cell completed the move of a user although the user's rows had changed since the export that travelled (auth_moved_out_changed_total grew): what was written in between did not move with the user. It is rare. Compare with UserMoveRedelivered, which counts the same breach on the side of central: when both fire it is one user. The user's audit events in the source cell say which write it was; ask the user to repeat it if it matters."
+
+      - alert: CellRetirementStalled
+        expr: max by (namespace) (central_cell_retirements{state="failed"}) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The retirement of a cell has been failing for 15 minutes in {{ $labels.namespace }}"
+          description: "For 15 minutes a cell retirement has been in the state failed (central_cell_retirements{state=\"failed\"} above 0): the tombstones of the cell are not reaching the heir, or the cell cannot be deleted at the end. GET /configuration/topology gives the cell's `retirement` with the closed error code of the last attempt (export_failed, import_failed or delete_failed: a cell did not answer or refused; cell_unavailable or heir_unavailable: the cell, or the heir, is not registered or not reached). Central tries again by itself. If the heir is the problem, cancel the retirement with DELETE /configuration/cells/retirements and start it with another heir; the cell stays registered and closed."
+
+      - alert: CellRetirementNotProgressing
+        expr: |
+          max by (namespace) (central_cell_retirements{state="running"}) > 0
+          unless on (namespace)
+          sum by (namespace) (increase(central_cell_retirement_tombstones_total[1h])) > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "A cell retirement has been running for 2 hours and has copied nothing in the last hour in {{ $labels.namespace }}"
+          description: "A cell retirement is running (central_cell_retirements{state=\"running\"} above 0) and central_cell_retirement_tombstones_total did not grow for an hour: no tombstones were copied to the heir. A cell with little left finishes in minutes, so this is a retirement that makes no progress without failing, usually because every batch is refused slowly or the deployment's central instances are not running. GET /configuration/topology shows the cell's `retirement` with how much was copied of the total; look at the warnings of central that name the cell. A retirement that is not needed is cancelled with DELETE /configuration/cells/retirements."
+
+      - alert: EdgeCellSetAside
+        expr: max by (namespace, cell) (edge_cell_set_aside) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge has left cell {{ $labels.cell }} out of placement for 5 minutes in {{ $labels.namespace }}"
+          description: "For 5 minutes an edge could not reach cell {{ $labels.cell }} (edge_cell_set_aside is 1: a refused or timed-out connection, or a 502, 503 or 504 from what stands in front of the cell, with no Retry-After). New sign-ins are placed in other cells; the users the cell holds get a page that says the service is unavailable, with Retry-After. Every edge decides for itself, so one edge that sees it and the others do not is a network path between that edge and the cell. Check that the cell's auth is up and ready, then the ingress or mesh in front of it, then the network policy between edge and the cell (a further cell is a second release: networkPolicy.extraIngress on both sides, see k8s/README.md). The gauge returns to 0 at the first request edge handles 30 seconds after the cell answers again."
+
+      - alert: EdgeCellsUnusable
+        expr: max by (namespace) (edge_cells_unusable) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge does not use a registered cell because of its pinned certificate in {{ $labels.namespace }}"
+          description: "For 5 minutes an edge has left out registered cells because a pinned certificate of the cell is a certificate authority or cannot be read (edge_cells_unusable above 0). Nothing is sent to such a cell, and what names it is refused with 503 (code cell_unusable), never sent elsewhere. When every registered cell is left out, every sign-in is refused. Open Cells in the console and replace the pin with the leaf certificate the cell's auth presents (not its CA); the edge warns once, in its log, with the cells' ids when the set changes."
+
+      - alert: EdgeIssuerRefusing
+        expr: sum by (namespace, code) (increase(edge_issuer_refused_total{code=~"cell_none_open|cell_unusable"}[10m])) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Edge refuses sign-ins because no cell can take them ({{ $labels.code }}) in {{ $labels.namespace }}"
+          description: "For 5 minutes edge answered pages of the sign-in with 503 and Retry-After because it has no cell to send them to (edge_issuer_refused_total with code {{ $labels.code }}). cell_none_open: cells are registered and every one is closed, draining or has no weight, so no new sign-in can start; open a cell or give one a weight in the console. cell_unusable: every registered cell is left out for its pinned certificate, see EdgeCellsUnusable. People see a page that says the service is temporarily unavailable. With cell_none_open only, a request that names a cell that is up (a person who is already signed in there) is not refused by this; with cell_unusable it is."
+
+      - alert: AntifraudPolicyNeverSynced
+        expr: count by (namespace) (antifraud_policy_synced_timestamp_seconds == 0) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "An auth instance of a cell has never copied the antifraud policy from central in {{ $labels.namespace }}"
+          description: "For 15 minutes at least one auth instance has published antifraud_policy_synced_timestamp_seconds 0: it started and has not yet copied central's antifraud settings and lists. It enforces what it has, which is not central's current policy, so a deny entry or a switch to enforce set in central does not reach it. A cell in a region that cannot reach central is the usual cause, or the cell's credentials for central's sync. Find the instance (the series carries its pod) and read its warnings: 'could not copy the antifraud policy from central'. AntifraudPolicyCopyStale takes over once the first copy is made."
+
+  # A sign-in that belongs to another cell is handed over by edge, server-side: the first cell answers edge with a directive (a seal and the original
+  # request), edge posts it to the cell of the user and relays the answer. Nothing a browser carries is involved, so there is no size to outgrow and no
+  # cookie to lose; what can fail is the hop (edge, the target cell, the network between) and the seal. These rules read what the hop counts:
+  # auth_handoff_unforwarded_total and auth_handoff_refused_total (auth, a cell) and edge_issuer_handoff_total by outcome (edge).
+  #
+  # Thresholds. No rule here is a rate against an assumed traffic: every counter below counts a person who was shown a failure or a refusal, and the
+  # outcomes in the first three rules cannot happen in a healthy deployment, or happen once for a person who then tries again. So they are "grew in the
+  # window", like UserMovesFailing, at severity warning: the action is to find the cause, not to wake someone for one person. The one rule that is a
+  # comparison, HandoffRefusedOutnumberTaken, compares the refusals with the handoffs that were taken in the same window, so that a person who submits
+  # twice (a refusal as `replayed`) does not fire it and a hop that fails for everyone does. The counters are created by the first increment, so a single
+  # occurrence on a fresh pod is not seen by increase(); an occurrence that repeats is.
+  - name: versola-handoff
+    rules:
+      - alert: HandoffUnforwarded
+        expr: sum by (namespace, purpose) (increase(auth_handoff_unforwarded_total[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A cell had to hand a sign-in over and the request did not come through edge ({{ $labels.purpose }}) in {{ $labels.namespace }}"
+          description: "In the last 15 minutes an auth had to hand a sign-in of purpose {{ $labels.purpose }} to another cell and the request did not carry edge's mark (auth_handoff_unforwarded_total grew): nothing was sent, the person was shown the step as unavailable and their conversation is kept. A request through edge always carries the mark, so one of two things is true: a route leads to an auth past edge (an ingress, a load balancer or a client that talks to the cell's auth directly), or the edge in front of the cell is older than the cell and does not forward a handoff. Compare the versions of edge and auth in the namespace first (edge must be upgraded with or before the cells), then list the routes that reach auth's public port and keep only edge's. The log line of the request that failed has the error handoff_unforwarded and names the caller."
+
+      - alert: EdgeHandoffTargetUnavailable
+        expr: sum by (namespace, outcome) (increase(edge_issuer_handoff_total{outcome=~"unreachable|failed"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge could not complete a handoff to another cell ({{ $labels.outcome }}) in {{ $labels.namespace }}"
+          description: "In the last 10 minutes an edge could not get an answer from the cell a sign-in was handed to (edge_issuer_handoff_total with outcome {{ $labels.outcome }}). unreachable: the connection to the cell could not be made, also on the one repeat after 200 ms. failed: the cell did not answer within the deadline, the connection broke after it was made, or an ingress in front of it had nothing to serve with. Nothing is sent again after a connection was made, so the seal may or may not have been taken: the person is shown the step as unavailable (or returned to the client with temporarily_unavailable) and the cell that sealed it kept the conversation, so they can try again. Look at EdgeCellSetAside for the same cell, check that its auth is up and ready, then what stands in front of it and the network policy between edge and the cell; for failed also look at the cell's response time. edge_issuer_handoff_seconds shows how long the hops took."
+
+      - alert: EdgeHandoffTargetNotUsable
+        expr: sum by (namespace, outcome) (increase(edge_issuer_handoff_total{outcome=~"target_unknown|target_unusable"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge cannot use the cell a sign-in was handed to ({{ $labels.outcome }}) in {{ $labels.namespace }}"
+          description: "In the last 15 minutes a cell named a target for a handoff that this edge cannot use (edge_issuer_handoff_total with outcome {{ $labels.outcome }}), and the person was shown the step as unavailable. target_unknown: the cell is not in the topology this edge holds, which is a cell registered a moment ago that this edge has not read yet (it passes by itself) or an edge that no longer reads the topology from central. target_unusable: this edge leaves the cell out because its pinned certificate is a certificate authority or cannot be read: see EdgeCellsUnusable and replace the pin with the leaf certificate in Cells in the console. If target_unknown does not stop within a few minutes of a change of cells, check that the edge reads the topology (its refresh from central) and that the cell id the auth reports is the one registered."
+
+      - alert: EdgeHandoffRefusedByProtocol
+        expr: sum by (namespace, outcome) (increase(edge_issuer_handoff_total{outcome=~"not_forwarded|directive_invalid|target_same|second_directive|too_large"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Edge refused to follow a handoff directive ({{ $labels.outcome }}) in {{ $labels.namespace }}"
+          description: "In the last 15 minutes edge received a handoff directive it would not follow (edge_issuer_handoff_total with outcome {{ $labels.outcome }}). None of these happens in a healthy deployment: not_forwarded: a cell answered a request edge did not mark with a directive; directive_invalid: the directive names no cell or cannot be read, which is an auth and an edge of different versions; target_same: the cell named itself, a cell whose id and registration disagree; second_directive: the cell the sign-in was handed to answered with a directive as well, which edge never follows (a sign-in is handed once), so two cells each think the user belongs to the other, check the directory and any move of the user in GET /users/moves; too_large: the seal or the request is over its bound, find the client whose authorization request is that large (claims, authorization_details, resource) in the log lines of auth with the same request. The people affected were shown the step as unavailable. Compare the versions of edge and auth first, then read the error handoff_failed with the outcome in its description in edge's log."
+
+      - alert: HandoffRefusedOutnumberTaken
+        expr: |
+          sum by (namespace) (increase(auth_handoff_refused_total{reason!="forged"}[30m]))
+          > on (namespace)
+          (
+            sum by (namespace) (increase(auth_handoff_taken_total[30m]))
+            or
+            sum by (namespace) (increase(auth_handoff_refused_total{reason!="forged"}[30m])) * 0
+          )
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More handoffs were refused than taken for 10 minutes in {{ $labels.namespace }}"
+          description: "For 10 minutes the seals a cell refused (auth_handoff_refused_total, every reason but forged, which HandoffSealsForged counts) outnumbered the seals it took (auth_handoff_taken_total) over the last 30 minutes: most sign-ins handed over do not arrive. A few refusals are normal (a person who submits twice is refused as replayed), most is not. Read the reasons in the handoff row of the Versola board and act on the biggest: expired is clocks that differ between the cells or an edge that holds a seal too long (check NTP), another_browser is the conversation cookie that did not reach the target (a proxy that drops cookies between edge and the cell, or a person who changed browser), body is a replayed body that is not the one sealed, elsewhere or not_a_cell is a hop to the wrong cell (compare the topology of edge with the cells' own ids), purpose or malformed is auth of different versions, too_large is a request over the bound. A seal that is refused is not taken, so the person is shown the step as unavailable and the first cell keeps the conversation."
+
+      - alert: HandoffBudgetExhausted
+        expr: sum by (namespace) (increase(auth_handoff_budget_total[15m])) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sign-ins keep reaching the bound on handoffs of one conversation in {{ $labels.namespace }}"
+          description: "In the last 15 minutes more than 5 sign-ins were refused a handoff because their conversation had been handed over 5 times already (auth_handoff_budget_total, the error handoff_budget in auth's log): each time the person was shown the step as unavailable and the conversation stayed in its cell. A person reaches the bound only by typing addresses or logins of other cells six times in one conversation, so several in 15 minutes is a script that walks addresses through one sign-in, or a client whose page submits in a loop. Read auth's log lines with the error handoff_budget: one client id with one or a few addresses of callers is a script, to be handled as any probing of addresses (the antifraud limits by address and by range of numbers still count every attempt in the cell that took it); many callers of one client is that client's page, tell its owner. Nothing is lost for other people: the bound is per conversation, and a new sign-in starts with a full budget."

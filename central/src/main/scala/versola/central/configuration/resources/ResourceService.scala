@@ -117,8 +117,7 @@ object ResourceService:
         case Some(id) =>
           for
             resources <- cache.get
-            tenants <- tenantRepository.getAll
-            allowedTenantIds = tenants.filter(_.edgeId.contains(id)).map(_.id).toSet
+            allowedTenantIds <- tenantRepository.getServedBy(id).map(_.toSet)
           // A partner's resource is served to the partner's own edge (`/edge/partner/sync/resources`) and to auth, never to the
           // operator's edges: it carries the upstream secret and endpoint rules of another organisation.
           yield resources.filter(r => r.partnerId.isEmpty && allowedTenantIds.contains(r.tenantId))
@@ -150,7 +149,7 @@ object ResourceService:
                 for
                   secret <- if request.internal then generateSecret.map(Some(_)) else ZIO.none
                   encryptedSecret <- ZIO.foreach(secret)(encryptRawSecret)
-                  _ <- resourceRepository.createResource(
+                  stored <- resourceRepository.createResource(
                     tenantId = request.tenantId,
                     resourceId = request.resourceId,
                     resource = request.resource,
@@ -158,11 +157,13 @@ object ResourceService:
                     endpoints = request.endpoints.map(asRecord),
                     secret = encryptedSecret,
                     partnerId = request.partnerId,
-                  )
-                  _ <- ZIO.when(request.audienceRateLimits.nonEmpty)(
-                    resourceRepository.updateAudienceRateLimits(request.resourceId, request.audienceRateLimits),
-                  )
-                yield Right((request.resourceId, secret))
+                    audienceRateLimits = request.audienceRateLimits,
+                  ).either
+                  result <- stored match
+                    case Right(_) => ZIO.right((request.resourceId, secret))
+                    case Left(_: ResourceConflict) => ZIO.left(ResourceValidationError.ResourceConflict)
+                    case Left(error: Throwable) => ZIO.fail(error)
+                yield result
 
     override def updateResource(request: UpdateResourceRequest): Task[Either[ResourceValidationError, Unit]] =
       validateEndpoints(request.createEndpoints).flatMap:
@@ -183,9 +184,13 @@ object ResourceService:
                   audiencePatch = request.audience,
                   deleteEndpoints = request.deleteEndpoints,
                   addEndpoints = request.createEndpoints.map(asRecord),
-                ) *> ZIO.when(existing.nonEmpty && finalLimits != storedLimits)(
-                  resourceRepository.updateAudienceRateLimits(request.resourceId, finalLimits),
-                ).as(Right(()))
+                ).either.flatMap:
+                  case Right(_) =>
+                    ZIO.when(existing.nonEmpty && finalLimits != storedLimits)(
+                      resourceRepository.updateAudienceRateLimits(request.resourceId, finalLimits),
+                    ).as(Right(()))
+                  case Left(_: ResourceConflict) => ZIO.left(ResourceValidationError.ResourceConflict)
+                  case Left(error: Throwable) => ZIO.fail(error)
 
     /** The endpoint set the resource will have once `request` is applied: retained
       * existing endpoints (neither deleted nor replaced) plus the submitted ones,

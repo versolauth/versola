@@ -14,5 +14,5 @@
 # not chosen here: a seeded table in a service not listed below fails the guard until its
 # directory is added. That is why edge is absent -- the seeder writes no edge table yet.
 
-auth/implementations/postgres/migrations 89c7a62793b36570ac63655d3f48f4e89dac0536ccd33336d4f73f73435874d3
-central/implementations/postgres/migrations 71a45d788b89c33bde3fb2ff604a709ad0c8e8e08526ab113026c9b1449cf329
+auth/implementations/postgres/migrations 5c114a2442ffec4a32e02eeb36fe58f2e7b8c2ceedb2a9e528a280bbe4106118
+central/implementations/postgres/migrations 9fd098b6705dc930035b5e0537894d58ead56407e180ce12c975c5d39158ad43

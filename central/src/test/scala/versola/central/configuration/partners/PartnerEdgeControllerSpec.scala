@@ -34,9 +34,10 @@ import versola.central.configuration.edges.{
 }
 import versola.central.configuration.jwks.JwksService
 import versola.central.configuration.metadata.ServerMetadataService
-import versola.central.configuration.resources.{ResourceId, ResourceRecord, ResourceService}
+import versola.central.configuration.resources.{ResourceId, ResourceRecord, ResourceService, ResourceValidationError}
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.tenants.{TenantId, TenantRecord, TenantRepository}
+import versola.central.configuration.topology.CellRegistry
 import versola.central.configuration.{GetAuthorizationPresetsSyncResponse, GetOAuthClientsSyncResponse, GetResourcesSyncResponse, ResourceUri}
 import versola.central.{CentralConfig, TestCentralConfig}
 import versola.util.audit.{ActorType, AuditEvent, AuditEvents, AuditKind, AuditOutcome, AuditSeverity}
@@ -203,7 +204,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims("edge", "edge", List("central"), Json.Obj()),
       1.minute,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, keyPair.keyId, keyPair.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, keyPair.keyId, keyPair.privateKey),
       headers = Map("edge_id" -> edgeId.toString),
     )
 
@@ -212,7 +213,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
     JWT.serialize(
       JWT.Claims(iss, "staff-1", List("partner-api"), Json.Obj("client_id" -> Json.Str(clientId))),
       5.minutes,
-      JWT.Signature.Asymmetric(JWT.Algorithm.RS256, key.keyId, key.privateKey),
+      JWT.Signature.Asymmetric(JWT.Algorithm.PS256, key.keyId, key.privateKey),
       typ = JWT.Type.AccessToken,
     )
 
@@ -291,7 +292,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         tracing <- tracingLayer.build
         routes = Observability.handleErrors(
           PartnerEdgeController.routes.provideEnvironment(
-            ZEnvironment[EdgeService](services.edges) ++
+            ZEnvironment[EdgeService](services.edges) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++
               ZEnvironment[PartnerRegistry](services.registry) ++
               ZEnvironment[PartnerService](services.partners) ++
               ZEnvironment[PartnerClientService](services.partnerClients) ++
@@ -820,7 +821,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         ).addHeader(Header.ContentType(MediaType.application.json)),
         principal = Some(staffToken()),
         expectedStatus = Status.Conflict,
-        setup = services => services.resources.updateResource.failsWith(java.sql.SQLException("duplicate key", "23505")),
+        setup = services => services.resources.updateResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
       ),
       testCase(
         description = "an edge whose certificate names only the edge, not its group, is 401",

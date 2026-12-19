@@ -138,7 +138,7 @@ object CodeAlternativeSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client
     for
       central <- ZIO.service[CentralApi]
       until <- Clock.instant.map(_.plusSeconds(3600))
-      _ <- AntifraudFixture.seedThroughApi(
+      _ <- AntifraudFixture.seed(
         central,
         // An hour is as long as these cases need, and an entry that expires is not left on the lists of the stack.
         entries.toList.map(_.copy(expiresAt = Some(until))) :+ ListEntry(
@@ -364,8 +364,14 @@ object CodeAlternativeSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client
         auth = f.a.auth
         on <- enterNumber(f.a, user.setup, randomIp())
         refused <- assertWith(f.a, user, on, csrf = Some("not-the-token"))
+        page <- refused.response.body.asString
         after <- auth.getChallenge(on.cookie)
-      yield assertTrue(refused.response.status == Status.BadRequest, after.step.contains(ConversationStep.Otp))
+      // a token of another conversation is answered as any submission whose conversation is gone: the expired page, not a bare refusal
+      yield assertTrue(
+        refused.response.status == Status.Ok,
+        page.contains("conversation-expired"),
+        after.step.contains(ConversationStep.Otp),
+      )
     },
     test("an assertion posted with no ceremony asked for is refused, and the page does not change") {
       for

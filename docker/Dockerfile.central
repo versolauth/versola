@@ -64,15 +64,22 @@ EXPOSE 8080 9345
 # auth -- central carries the same stack and the admin API's traffic is a
 # fraction of auth's:
 #
-#   heap 512m + direct 64m + metaspace 128m + code 64m + stacks/JVM ~80m
-#     = ~848m, under a 1Gi limit with ~176Mi to spare
+#   heap 512m + direct 64m + metaspace 256m + code 64m + stacks/JVM ~80m
+#     = ~976m, under a 1280Mi limit with ~304Mi to spare
+#
+# MaxMetaspaceSize was 128m, and a process that reaches it dies with
+# `OutOfMemoryError: Metaspace`: with 20-23k classes loaded metaspace sits at
+# 110-131 MB, so 128m was a limit the working set touches, not a ceiling above it.
+# 256m is above it. It is a ceiling, not a reservation: the cgroup is charged for
+# what is loaded, but the budget below counts the whole ceiling, so a metaspace that
+# grows to it still fits the limit.
 # HeapDumpPath names the file itself, not just the directory -- see
 # Dockerfile.auth's comment: pointed at a directory the JVM names each dump
 # java_pid<pid>.hprof, and ExitOnOutOfMemoryError guarantees each OOM gets a
 # new pid, so an OOM loop would accumulate one dump per crash forever. Naming
 # the file makes every OOM overwrite the same one.
 # ErrorFile (Dockerfile.auth): the JVM's crash log goes to a volume, one fixed file that a crash loop overwrites.
-ENV JAVA_OPTS="-XX:+UseG1GC -Xms512m -Xmx512m -XX:MaxDirectMemorySize=64m -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -Xss512k -XX:NativeMemoryTracking=summary -XX:+UseCompactObjectHeaders -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/diagnostics/heap.hprof -XX:ErrorFile=/diagnostics/hs_err.log -XX:+ExitOnOutOfMemoryError -Xlog:gc*:file=/diagnostics/gc.log:time,uptime,level,tags:filecount=5,filesize=20M --enable-native-access=ALL-UNNAMED"
+ENV JAVA_OPTS="-XX:+UseG1GC -Xms512m -Xmx512m -XX:MaxDirectMemorySize=64m -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=64m -Xss512k -XX:NativeMemoryTracking=summary -XX:+UseCompactObjectHeaders -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/diagnostics/heap.hprof -XX:ErrorFile=/diagnostics/hs_err.log -XX:+ExitOnOutOfMemoryError -Xlog:gc*:file=/diagnostics/gc.log:time,uptime,level,tags:filecount=5,filesize=20M --enable-native-access=ALL-UNNAMED"
 
 # See Dockerfile.auth, including why the user is 10001 and what stays root-owned.
 RUN groupadd --system --gid 10001 versola \

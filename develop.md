@@ -130,6 +130,16 @@ The script first asks for the environment **Name** (default `local`):
     - `auth/dev/env.conf`
     - `central/dev/env.conf`
     - `edge/dev/env.conf`
+
+  central's required `partition-id` is `local` here. Every target takes `--partition-id=<id>`; `vps` also reads `PARTITION_ID`, and
+  an interactive target asks. Without an answer it is `default`, and it cannot be changed after central's first start.
+
+  This is the only target that sets auth's optional `cell-id` (`local-1`), so the stack
+  `sbt e2e/test` drives issues its authorization codes, refresh tokens and PAR `request_uri`s
+  (and the public session id, the `sid` claim, and the `__Host-SSO_CONVERSATION` cookie) with the `v1.<cell>.` routing prefix and names the cell in the `cell` JOSE header parameter of
+  access tokens (#547, #558, #606).
+  Every other target leaves the key commented out, which keeps those values exactly as they
+  were; an unprefixed value is accepted either way.
 - **`docker-local`** — also runs non-interactively, for the case where auth/central/edge
   each run in their own container on one Docker Compose bridge network, sitting behind
   nginx as the single published port (used by `versola bootstrap local`). Files are
@@ -188,6 +198,16 @@ The script first asks for the environment **Name** (default `local`):
 - **any other name** — runs interactively, prompting for service URLs and Postgres
   credentials. Files are written to `.local/env/<name>/` (`auth.conf`, `central.conf`,
   `edge.conf`).
+
+**A further cell** (`--cell-id=<id> --central-public-jwk-file=<central.service-public-key.jwk of the first run>`) writes `auth.conf`
+and `auth.generated-secrets.env` for one more `auth` of an installation that already runs, and no `central.conf`. Every secret is generated fresh in every run, on
+every target, and central refuses to move a user between cells whose `passwords-secret`, `refresh-tokens-secret`, `sessions-secret`,
+`session-cookie-secret`, `user-agent-cookie-secret`, `antifraud-subject-secret`, issuer or mutual-TLS external URL differ (`cell_settings_differ`). So a
+further cell for `vps` and `k8s` also takes `--shared-secrets-from=<auth.generated-secrets.env of the first cell>`, which copies those six secrets,
+`JWT_PRIVATE_KEY` (the key central publishes the tenant's tokens under) and `CLIENT_SECRETS_SECRET`; the service key pair, the cell id, the database
+password and the secrets only that cell uses are still generated for it. `docker-local` takes the flag but does not need it (its
+placeholders resolve against the stand's one OpenBao, where an existing value wins), and the run fails without it for `vps` and `k8s`. The issuer and the mutual-TLS external URL are
+the same by `--auth-url` and `--mtls-domain`. The table of what is shared and what is the cell's own is in `k8s/README.md`.
 
 ---
 
@@ -257,6 +277,21 @@ see `MutualTlsListenerSpec`. The `docker-local`/`vps`/`k8s` configs do carry the
 issue the certificate it names -- see [Certificate storage and rotation](#certificate-storage-and-rotation-440).
 
 The ports are configured via `PORT`, `DPORT`, `APORT`, and `MPORT` environment variables.
+
+### Request body limits
+
+A request body is bounded by the server before a route runs; a larger one is answered `413` and no route sees it. Every listener of every service
+is zio-http's `Server.Config.default`, which reads a body whole and refuses one over 100 KiB, except where a service says otherwise:
+
+| Service and listener | Largest body |
+| --- | --- |
+| `edge`, every listener (the pages of a sign-in and the issuer's endpoints, `/native/*`, the resource proxy, the mutual-TLS listener) | 100 KiB. `IssuerFront.BodyLimit` is the same figure; the server answers first, with a bare `413`, and edge's own check (the page "The request is too large", or `{"error":"request_too_large"}` on the issuer's endpoints, `issuer_body_too_large`) is reached only if the server were configured for larger bodies |
+| `central`, every listener | 100 KiB |
+| `auth`, every route but the two below | 100 KiB (`RequestBodyLimits.DefaultMax`, kept by a middleware because auth's server hands bodies over as a stream) |
+| `auth`, `POST /users/arrivals` (central moving a user in) | 3 MiB (`UserMoveController.MaxArrivalBody`) |
+| `auth`, `POST /cell/tombstones/import` (central retiring a cell) | 2 MiB (`TombstoneController.MaxImportBody`) |
+
+Whatever stands in front of a service (an ingress, a gateway, a mesh) needs a limit of its own at least as large; between cells, `k8s/README.md` ("The network between the releases") says which.
 
 ### Client certificates through EST (RFC 7030)
 
@@ -579,12 +614,14 @@ real, in-use counterparts, and each mismatch fails differently.
 |---|---|
 | `POSTGRES_PASSWORD` | the existing Postgres role's real password; wrong → connection refused at startup |
 | `JWT_PRIVATE_KEY` | `central` is the source of truth for signing keys (`JwksRepository`; auth caches a synced copy). Bootstrap seeding adds a key by `kid` instead of replacing, so a fresh one sits *beside* the real one, publishing a key nobody holds; auth matches its private key to a JWKS entry (an RSA key by modulus, an EC key by proof of possession: a challenge signed with the key must verify under the entry's public key) and the entry needs a usable `alg`, which is also the algorithm tokens are signed under. `gen-env` generates an EC P-256 key (`jwt-es256-<date>`, ES256) and publishes only its public half; a pre-existing RSA key is still accepted. Seed the real key so only one `kid` is in play |
-| `CLIENT_SECRETS_SECRET` | encrypts existing OAuth client secrets in `central`; a fresh one cannot decrypt them |
+| `CLIENT_SECRETS_SECRET` | encrypts existing OAuth client secrets in `central`; a fresh one cannot decrypt them. |
+| `DIRECTORY_SECRET` | the key of the identifier MACs in `central`'s directory of users is derived from it (only `central` holds it); with a fresh one no phone, email or login is found and each registers a second account |
 | `PASSWORDS_SECRET` | the key of every stored password hash (`PasswordService`); a fresh one fails every user's login |
 | `REFRESH_TOKENS_SECRET` | the MAC key of every stored refresh token; a fresh one turns each, including on-device `offline_access` tokens, into `invalid_grant` |
 | `EDGE_TOKEN_ENC_KEY` | the AES key (exactly 32 bytes, base64url) of the refresh tokens in edge's session table; with a fresh one every session fails to decrypt in `refreshSession`, a server error rather than a re-login |
 | `CENTRAL_RESOURCE_SECRET` | `central` keeps its copy from first boot (create-only, AES-encrypted); `cert-sync` and operator tools present the store's value, so a fresh one is a 401 for them. Edge gets it by sync. A rotation through the admin API changes central's copy, not the store's |
 | `EDGE_PRIVATE_KEY`, `EDGE_KEY_ID`, `EDGE_PUBLIC_JWK`, `JWKS_JSON` | `central` already trusts the real edge's public key (its `kid` must equal `EDGE_KEY_ID`, and it must be RSA); a fresh pair makes every edge → central sync 401. `JWKS_JSON` is `{"keys":[<jwk>,…]}` with the public key of `JWT_PRIVATE_KEY` (the same pair: same modulus for RSA, same point for EC) and an `alg`; the edge key is the one that must stay RSA, `JWT_PRIVATE_KEY` need not be |
+| `AUTH_SERVICE_PRIVATE_KEY`, `AUTH_SERVICE_KEY_ID`, `AUTH_SERVICE_PUBLIC_JWK`, `CENTRAL_SERVICE_PRIVATE_KEY`, `CENTRAL_SERVICE_KEY_ID`, `CENTRAL_SERVICE_PUBLIC_JWK` | the two service keys (RSA 2048): `central` trusts the public half of auth's key (`AUTH_SERVICE_PUBLIC_JWK`, and the `publicKeys` of a registered cell, whose `kid` must equal `AUTH_SERVICE_KEY_ID`) and `auth` trusts the public half of central's. A fresh pair makes every call in that direction 401, and a cell registered with the old public key stops being recognised. Keep each pair together with its public half on the other side |
 | `UTILITY_CLIENT_PUBLIC_JWK`, `UTILS_PRIVATE_KEY_JWK` | `central` re-applies the utility client's public key on every boot, so a fresh pair silently replaces the key loadgen and `versola-cli` authenticate with. Reuse the existing pair: the public half goes into central's path below; the private half is not under any service's path (`secret/versola/<target>/{auth,central,edge}`): `versola-cli` keeps it apart, at `secret/versola/<target>/utils`, and the first `configure` against an empty store generates a pair there (a stored key wins afterwards). Keep the existing private half wherever loadgen or the operator holds it (the `utils.private-key.jwk` a fresh `configure` writes is that new, unrelated key — ignore it). `gen-env`'s reuse path takes an EC P-256 private JWK; `k8s/README.md` covers a client seeded with a `client_secret` |
 
 `ADMIN_BOOTSTRAP_PASSWORD` is deliberately absent: nothing outside `gen-env` owns it, so the generated

@@ -137,7 +137,7 @@ tmpSizeLimit: 64Mi
 #
 # One Secret for every service, not one per service: the required values
 # were already generated as a single coherent set by gen-env.scala (its
-# own comment on CENTRAL_SECRET_KEY/CLIENT_SECRETS_SECRET: "a first-time
+# own comment on CLIENT_SECRETS_SECRET: "a first-time
 # value gets stored [in OpenBao]... writing it into both [auth.conf and
 # central.conf] is harmless") -- splitting it into per-service Secrets
 # here would invent a boundary the source of truth doesn't have. Each
@@ -145,8 +145,9 @@ tmpSizeLimit: 64Mi
 # nothing gains broader access than the per-service split would've given
 # it; see templates/_helpers.tpl's versola.secretKeyFor for the exact
 # per-service required-key lists and key-naming (kebab-case of the VAR
-# name, service-prefixed except for the two values genuinely shared
-# between auth and central).
+# name, service-prefixed except for the one value genuinely shared
+# between auth and central, CLIENT_SECRETS_SECRET; the service keys are
+# not shared by name: each half of a pair is held by one service).
 secrets:
   existingSecret: ""
   # How replicas notice a rotated value in existingSecret:
@@ -248,9 +249,10 @@ services:
     # { auth-mutual-tls-url }` reaches it through this Service port.
     mutualTlsPort: 8083
     # Memory is request == limit and is derived from the image's JAVA_OPTS
-    # rather than guessed: heap 512m + direct 64m + metaspace 128m + code
-    # cache 64m + thread stacks and JVM internals ~80m is ~848m, so 1Gi leaves
-    # ~176Mi of headroom. All five are capped in docker/Dockerfile.auth --
+    # rather than guessed: heap 512m + direct 64m + metaspace 256m + code
+    # cache 64m + thread stacks and JVM internals ~80m is ~976m, so 1280Mi leaves
+    # ~304Mi of headroom (metaspace was 128m and ran out under 20-23k loaded classes;
+    # at 256m a full metaspace no longer fits 1Gi). All five are capped in docker/Dockerfile.auth --
     # changing a cap without changing this (or the reverse) is how a container
     # gets cgroup-OOM-killed instead of producing the heap dump that would
     # explain it. Provisional until the 5M sizing campaign measures the real
@@ -258,9 +260,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # auth and edge are the customer-facing login path.
@@ -342,9 +344,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # central is the admin/configuration plane: it scales on admin traffic, not login traffic, so
@@ -395,10 +397,10 @@ services:
     replicaCount: 1
     port: 8095
     diagnosticsPort: 8096
-    # heap 512m + direct 96m + metaspace 128m + code cache 64m + stacks and JVM
-    # internals ~80m is ~880m (docker/Dockerfile.edge; the direct-buffer ceiling
+    # heap 512m + direct 96m + metaspace 256m + code cache 64m + stacks and JVM
+    # internals ~80m is ~1008m (docker/Dockerfile.edge; the direct-buffer ceiling
     # is higher than auth's because edge proxies response bodies through
-    # Netty's pooled arenas on every request), so 1Gi leaves ~144Mi.
+    # Netty's pooled arenas on every request), so 1280Mi leaves ~272Mi.
     #
     # This was 384Mi, which no JVM with those ceilings fits in -- the heap alone
     # would have to be about 16m. It was never exercised: production runs on
@@ -407,9 +409,9 @@ services:
     resources:
       requests:
         cpu: 250m
-        memory: 1Gi
+        memory: 1280Mi
       limits:
-        memory: 1Gi
+        memory: 1280Mi
     # Availability (versolauth/versola#211). Every value here is a starting point, not a guarantee:
     # the right numbers depend on the customer's traffic profile.
     # auth and edge are the customer-facing login path.
@@ -769,6 +771,18 @@ ingress:
   # host only ever exposes what you actually list:
   #   oidc     -> auth:    /authorize /token /par /introspect /revoke
   #                        /userinfo /logout /.well-known/ /challenge
+  #   pages    -> edge:    /authorize /logout /challenge -- the pages of a sign-in, on a
+  #                        host whose issuer address is an edge's (several cells). In
+  #                        place of `oidc` on that host, never beside it
+  #   issuer   -> edge:    everything `oidc` is (the pages above and /token /par /introspect
+  #                        /revoke /userinfo /.well-known/): the issuer's host of a deployment
+  #                        of several cells. In place of `oidc`, `pages` and `endpoints`
+  #   endpoints-> auth:    /token /par /introspect /revoke /userinfo /.well-known/ --
+  #                        `oidc` without the pages, for a client that calls auth itself
+  #                        The chart refuses `oidc` beside `issuer` or `pages`, `endpoints`
+  #                        beside `issuer`, and `oidc` or `endpoints` in a release with
+  #                        neither central nor edge (a further cell is reached by edge and
+  #                        central inside the cluster, never from outside)
   #   login    -> edge:    /login/ /complete /logout/
   #   api      -> edge:    /resources/ /permissions/
   #   native   -> edge:    /native/ -- the endpoints a mobile app calls under FAPI 2.0
@@ -917,4 +931,18 @@ networkPolicy:
   # Same peer syntax as above.
   metricsFrom: []
   # More allowed peers for every port of auth and central, e.g. the load emulator's namespace.
+  # A further cell is a second release, and with the policy on neither release's auth/central accepts the other's
+  # unless both name it here (k8s/README.md, "The network between the releases"). In release 1 (central takes the
+  # further cell's auth):
+  #   extraIngress:
+  #     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola-kz2}}
+  #       podSelector: {matchLabels: {app.kubernetes.io/instance: versola-kz2, app.kubernetes.io/component: auth}}
+  # and in release 2 (auth takes release 1's central and edge):
+  #   extraIngress:
+  #     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: versola}}
+  #       podSelector:
+  #         matchLabels: {app.kubernetes.io/instance: versola}
+  #         matchExpressions: [{key: app.kubernetes.io/component, operator: In, values: [central, edge]}]
+  # Whatever stands between the releases must pass bodies up to 3 MiB (central -> cell arrivals), 2 MiB (tombstone
+  # import) and, from a cell to central, 100 KiB.
   extraIngress: []

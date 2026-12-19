@@ -27,8 +27,9 @@ import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, Credent
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PasskeySettings}
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.http.Observability
-import zio.{IO, Runtime, Task, Unsafe, ZIO, ZLayer}
+import zio.{IO, Runtime, Task, UIO, Unsafe, ZIO, ZLayer}
 
 import java.nio.ByteBuffer
 import java.util.UUID
@@ -54,6 +55,10 @@ object WebAuthnError:
   case object CredentialNotFound extends WebAuthnError("credential not found on server")
   case object PasskeysNotEnabled extends WebAuthnError("passkeys are not enabled")
 
+  /** The user is leaving this cell or has left it, and the passkey was not written (versolauth/versola#1051): the caller answers as it answers
+    * any request about a user who is not served here. */
+  case class UserAway(refusal: DepartureRefusal) extends WebAuthnError("the user is not served by this cell")
+
 trait WebAuthnService:
   /** Begin an enrollment ceremony for the given user.
     *
@@ -68,7 +73,8 @@ trait WebAuthnService:
       displayName: String,
   ): IO[WebAuthnError, PasskeyCeremony]
 
-  /** Verify an enrollment response and persist the resulting passkey.
+  /** Verify an enrollment response and persist the resulting passkey. Fails with [[WebAuthnError.UserAway]], writing nothing, when the
+    * user is leaving this cell or has left it.
     * Looks up the client's passkey settings internally; fails with
     * [[WebAuthnError.PasskeysNotEnabled]] when they are gone, which an administrator can do
     * at any point during a ceremony the user has already started.
@@ -95,7 +101,13 @@ trait WebAuthnService:
     */
   def credentialIdFromResponse(response: String): Task[Option[String]]
 
-  /** Verify an assertion response, update usage, and resolve the authenticated user. */
+  /** The user an assertion response names (its `userHandle`), before anything is verified: enough to ask which cell
+    * holds the user, never to accept anything (versolauth/versola#1048). `None` when the response has none or cannot be
+    * read. */
+  def userFromResponse(response: String): UIO[Option[UserId]]
+
+  /** Verify an assertion response, update usage, and resolve the authenticated user. Fails with [[WebAuthnError.UserAway]] when the
+    * usage cannot be written because the user is leaving this cell or has left it. */
   def finishAssertion(settings: PasskeySettings, request: String, response: String): IO[WebAuthnError, AssertionOutcome]
 
 object WebAuthnService:
@@ -139,6 +151,10 @@ object WebAuthnService:
       case "nfc" => AuthenticatorTransport.Nfc
       case "usb" => AuthenticatorTransport.Usb
       case _ => AuthenticatorTransport.Internal
+
+    private def failed(error: Throwable | DepartureRefusal): WebAuthnError = error match
+      case refusal: DepartureRefusal => WebAuthnError.UserAway(refusal)
+      case failure: Throwable => WebAuthnError.CeremonyFailed(failure.getMessage)
 
     private def runSync[A](effect: zio.Task[A]): A =
       Unsafe.unsafe { unsafe ?=>
@@ -284,7 +300,7 @@ object WebAuthnService:
             updatedAt = now,
           )
         .mapError(e => WebAuthnError.CeremonyFailed(e.getMessage))
-        _ <- repository.insert(record).mapError(e => WebAuthnError.CeremonyFailed(e.getMessage))
+        _ <- repository.insert(record).mapError(failed)
       yield record
 
     override def startAssertion(settings: PasskeySettings): IO[WebAuthnError, PasskeyCeremony] =
@@ -325,6 +341,11 @@ object WebAuthnService:
         .map(c => Some(c.getId.getBase64Url()).filter(_.nonEmpty))
         .orElse(ZIO.succeed(None))
 
+    override def userFromResponse(response: String): UIO[Option[UserId]] =
+      ZIO.attempt(PublicKeyCredential.parseAssertionResponseJson(response))
+        .map(_.getResponse.getUserHandle.toScala.flatMap(handleToUserId(_).toOption))
+        .orElseSucceed(None)
+
     override def finishAssertion(
         settings: PasskeySettings,
         request: String,
@@ -351,8 +372,8 @@ object WebAuthnService:
           case e: WebAuthnError => e
           case e => WebAuthnError.CeremonyFailed(e.getMessage)
         updated <- repository
-          .updateUsage(outcome.credentialId, outcome.signatureCount, now)
-          .mapError(e => WebAuthnError.CeremonyFailed(e.getMessage))
+          .updateUsage(outcome.credentialId, outcome.userId, outcome.signatureCount, now)
+          .mapError(failed)
         _ <- ZIO.unless(updated):
           repository
             .findByCredentialIdAndUser(outcome.credentialId, outcome.userId)

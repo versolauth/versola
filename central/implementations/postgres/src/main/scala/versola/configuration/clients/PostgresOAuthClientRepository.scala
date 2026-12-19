@@ -3,6 +3,7 @@ package versola.configuration.clients
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.SqlArrayCodec
+import versola.PostgresErrors
 import versola.central.configuration.clients.{
   ApplicationType,
   AuthFlow,
@@ -30,7 +31,6 @@ import zio.json.EncoderOps
 import zio.json.ast.Json
 import zio.{Duration, IO, Task, ZIO, ZLayer}
 
-import java.sql.SQLException
 import java.time.Instant
 
 class PostgresOAuthClientRepository(
@@ -125,7 +125,7 @@ class PostgresOAuthClientRepository(
     .unit
       .mapError {
         case e: PartnerClientLimitReached => e
-        case e if PostgresOAuthClientRepository.isUniqueViolation(e) => ClientAlreadyExists(client.id)
+        case e if PostgresErrors.isUniqueViolation(e) => ClientAlreadyExists(client.id)
         case e: Throwable => e
       }
 
@@ -244,9 +244,3 @@ class PostgresOAuthClientRepository(
 object PostgresOAuthClientRepository:
   def live: ZLayer[TransactorZIO, Throwable, OAuthClientRepository] =
     ZLayer.fromFunction(PostgresOAuthClientRepository(_))
-
-  private val UniqueViolationSqlState = "23505"
-
-  private def isUniqueViolation(t: Throwable): Boolean = t match
-    case sql: SQLException => sql.getSQLState == UniqueViolationSqlState
-    case _ => Option(t.getCause).exists(isUniqueViolation)

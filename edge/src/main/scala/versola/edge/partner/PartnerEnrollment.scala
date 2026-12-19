@@ -221,7 +221,7 @@ object PartnerEnrollment:
       token <- JWT.serialize(
         claims = JWT.Claims(issuer = "edge", subject = "edge", audience = List("central"), custom = Json.Obj()),
         ttl = 1.minute,
-        signature = JWT.Signature.Asymmetric(algorithm = JWT.Algorithm.RS256, keyId = key.keyId, privateKey = privateKey),
+        signature = JWT.Signature.Asymmetric(algorithm = JWT.Algorithm.PS256, keyId = key.keyId, privateKey = privateKey),
         headers = Map("edge_id" -> edgeId),
       )
       response <- ZIO.scoped(over.request(Request.get(central / "edge" / "partner" / "me").addHeader(Header.Authorization.Bearer(token))))

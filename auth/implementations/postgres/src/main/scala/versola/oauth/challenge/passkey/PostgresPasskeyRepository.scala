@@ -5,8 +5,9 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.SqlArrayCodec
 import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, CredentialId, PasskeyName, PasskeyRecord}
 import versola.user.model.UserId
+import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
-import zio.{Task, ZLayer}
+import zio.{IO, Task, ZLayer}
 
 import java.time.Instant
 import java.util.UUID
@@ -28,8 +29,8 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
 
   given DbCodec[PasskeyRecord] = DbCodec.derived[PasskeyRecord]
 
-  override def insert(record: PasskeyRecord): Task[Unit] =
-    xa.connectMeasured("insert-passkey"):
+  override def insert(record: PasskeyRecord): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "insert-passkey")(record.userId):
       sql"""
         INSERT INTO passkeys (
           id, user_id, public_key, signature_counter, device_type,
@@ -72,16 +73,16 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
         .query[PasskeyRecord]
         .run()
 
-  override def updateUsage(id: CredentialId, signatureCounter: Long, lastUsedAt: Instant): Task[Boolean] =
-    xa.connectMeasured("update-passkey-usage"):
+  override def updateUsage(id: CredentialId, userId: UserId, signatureCounter: Long, lastUsedAt: Instant): IO[Throwable | DepartureRefusal, Boolean] =
+    UserWriteFence.transactMeasured(xa, "update-passkey-usage")(userId):
       sql"""
       UPDATE passkeys
       SET signature_counter = $signatureCounter, last_used_at = $lastUsedAt, updated_at = $lastUsedAt
-      WHERE id = $id AND (signature_counter < $signatureCounter OR ($signatureCounter = 0 AND signature_counter = 0))
+      WHERE id = $id AND user_id = $userId AND (signature_counter < $signatureCounter OR ($signatureCounter = 0 AND signature_counter = 0))
     """.update.run() > 0
 
-  override def rename(id: CredentialId, userId: UserId, name: Option[PasskeyName]): Task[Unit] =
-    xa.connectMeasured("rename-passkey"):
+  override def rename(id: CredentialId, userId: UserId, name: Option[PasskeyName]): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "rename-passkey")(userId):
       sql"""
         UPDATE passkeys
         SET name = $name
@@ -89,14 +90,9 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
       """.update.run()
     .unit
 
-  override def deleteByUser(id: CredentialId, userId: UserId): Task[Unit] =
-    xa.connectMeasured("delete-passkey-by-user"):
+  override def deleteByUser(id: CredentialId, userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
+    UserWriteFence.transactMeasured(xa, "delete-passkey-by-user")(userId):
       sql"DELETE FROM passkeys WHERE id = $id AND user_id = $userId".update.run()
-    .unit
-
-  override def delete(id: CredentialId): Task[Unit] =
-    xa.connectMeasured("delete-passkey"):
-      sql"DELETE FROM passkeys WHERE id = $id".update.run()
     .unit
 
 object PostgresPasskeyRepository:

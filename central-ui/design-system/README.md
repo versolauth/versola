@@ -239,7 +239,7 @@ stack of cards. Reference: `clients-list.ts`.
 
 **Table + panel (small entities).** The list above, and the record in `versola-side-panel`
 next to it: an entity with at most two editable groups and no wizard (Scopes, Permissions,
-Roles, Tenants, Edges; later JWKS keys, OTP templates, authorization detail types) never gets a
+Roles, Tenants, Edges, Cells; later JWKS keys, OTP templates, authorization detail types) never gets a
 page of its own. A row click, Enter on the row's `.row-link` or the row menu's Open selects the
 row (`selectedKey`) and opens the panel in view mode: kind label, title, ID with copy, chips,
 `Open page`, Close; then the same `versola-record-card` groups a page would show, each with its
@@ -354,6 +354,7 @@ Reference: `user-activity.ts`; tests `tests/user-activity.spec.ts`.
 The other times of the user page (devices, sessions, passkeys; `when()` in `user-record.ts`) are read in the browser's own zone through the same
 `utils/date-format.ts`, in the same English text in every browser, each with the offset in force at that time (`Nov 4, 14:50 (UTC+5)`,
 `Nov 4, 09:50 UTC`); a date alone has none. Tests `tests/local-times.spec.ts`.
+The *Sign-in handoff* card of a cell (`cells-list.ts`) follows the same rule, because its times (since when the key is in use, when a replacement takes over) are compared with central's schedule and logs: `formatWithOffset`. The other dates of the Cells screen are plain `formatDateTime`, without an offset.
 
 **Record that is its own editor (Forms, Themes).** A record whose whole content is an editor keeps the
 record header (ID as the title, kind, status chips) and skips the view-then-edit step: the page is the

@@ -67,9 +67,12 @@ Image reference for a service. Expects a dict: {global: .Values.global, svc: <se
 {{/*
 Required ${VAR} secret keys per service (see scripts/gen-env.scala's
 secretField/useOpenBao) -- fixed by the app's own config contract, not a
-values.yaml knob. CENTRAL_SECRET_KEY and CLIENT_SECRETS_SECRET are the
-only two genuinely shared between auth and central (same value, see
-gen-env.scala's own comment on why); everything else -- including
+values.yaml knob. CLIENT_SECRETS_SECRET is the only one genuinely shared
+between auth and central (same value, see gen-env.scala's own comment on
+why). The service keys (versolauth/versola#1050) are two key pairs whose
+halves live in different services under different names -- the private
+half and its kid with the signer, the public JWK with the verifier --
+so none of them is shared by name; everything else -- including
 POSTGRES_PASSWORD, which every service needs but with a DIFFERENT value
 each -- is per-service only. See versola.secretKeyFor below for how that
 distinction avoids the three POSTGRES_PASSWORDs colliding under one key
@@ -77,8 +80,8 @@ in the single shared Secret (values.yaml's `secrets.existingSecret`).
 */}}
 {{- define "versola.requiredSecretVars" -}}
 {{- $vars := dict
-  "auth" (list "ACCESS_TOKENS_SECRET" "CLIENT_SECRETS_SECRET" "REFRESH_TOKENS_SECRET" "AUTH_CODES_SECRET" "SESSIONS_SECRET" "PASSWORDS_SECRET" "CONVERSATION_COOKIE_SECRET" "SESSION_COOKIE_SECRET" "USER_AGENT_COOKIE_SECRET" "PAR_REQUESTS_SECRET" "DPOP_NONCES_SECRET" "ANTIFRAUD_SUBJECT_SECRET" "JWT_PRIVATE_KEY" "CENTRAL_SECRET_KEY" "POSTGRES_PASSWORD" "ADMIN_BOOTSTRAP_PASSWORD")
-  "central" (list "CENTRAL_SECRET_KEY" "CLIENT_SECRETS_SECRET" "ACCOUNT_RESOURCE_SECRET" "JWKS_JSON" "EDGE_PUBLIC_JWK" "POSTGRES_PASSWORD" "CENTRAL_RESOURCE_SECRET" "UTILITY_CLIENT_PUBLIC_JWK")
+  "auth" (list "ACCESS_TOKENS_SECRET" "CLIENT_SECRETS_SECRET" "REFRESH_TOKENS_SECRET" "AUTH_CODES_SECRET" "SESSIONS_SECRET" "PASSWORDS_SECRET" "CONVERSATION_COOKIE_SECRET" "SESSION_COOKIE_SECRET" "USER_AGENT_COOKIE_SECRET" "PAR_REQUESTS_SECRET" "DPOP_NONCES_SECRET" "ANTIFRAUD_SUBJECT_SECRET" "JWT_PRIVATE_KEY" "AUTH_SERVICE_PRIVATE_KEY" "AUTH_SERVICE_KEY_ID" "CENTRAL_SERVICE_PUBLIC_JWK" "POSTGRES_PASSWORD" "ADMIN_BOOTSTRAP_PASSWORD")
+  "central" (list "CENTRAL_SERVICE_PRIVATE_KEY" "CENTRAL_SERVICE_KEY_ID" "AUTH_SERVICE_PUBLIC_JWK" "CLIENT_SECRETS_SECRET" "DIRECTORY_SECRET" "ACCOUNT_RESOURCE_SECRET" "JWKS_JSON" "EDGE_PUBLIC_JWK" "POSTGRES_PASSWORD" "CENTRAL_RESOURCE_SECRET" "UTILITY_CLIENT_PUBLIC_JWK")
   "edge" (list "EDGE_PRIVATE_KEY" "EDGE_KEY_ID" "EDGE_TOKEN_ENC_KEY" "EDGE_SESSIONS_SECRET" "EDGE_INTERNAL_SECRET" "EDGE_DPOP_NONCE_SALT" "EDGE_NATIVE_BLOB_KEY" "POSTGRES_PASSWORD")
  -}}
 {{- toYaml (index $vars .) -}}
@@ -88,8 +91,8 @@ in the single shared Secret (values.yaml's `secrets.existingSecret`).
 Secret data key for one (service, VAR) pair in the shared
 secrets.existingSecret Secret. Expects a dict: {service: "auth", var:
 "ACCESS_TOKENS_SECRET"}. kebab-cases the VAR name, then:
-  - the 2 vars genuinely shared across services (see
-    versola.requiredSecretVars above) stay bare, e.g. "central-secret-key",
+  - the var genuinely shared across services (see
+    versola.requiredSecretVars above) stays bare, "client-secrets-secret",
     since both auth and central must read the identical key.
   - everything else is namespaced by service, e.g. "auth-postgres-password"
     vs "central-postgres-password" vs "edge-postgres-password", since
@@ -98,7 +101,7 @@ secrets.existingSecret Secret. Expects a dict: {service: "auth", var:
     -> "edge-private-key", not "edge-edge-private-key").
 */}}
 {{- define "versola.secretKeyFor" -}}
-{{- $shared := list "CENTRAL_SECRET_KEY" "CLIENT_SECRETS_SECRET" -}}
+{{- $shared := list "CLIENT_SECRETS_SECRET" -}}
 {{- $kebab := kebabcase .var -}}
 {{- if has .var $shared -}}
 {{- $kebab -}}
@@ -116,10 +119,12 @@ dict: {root: $, service: "auth"|"central"|"edge"}. Fails at template time
 (not a confusing "secret \"\" not found" at Pod-start) if
 secrets.existingSecret is unset. A variable listed in $optional is rendered
 with `optional: true`: a release whose own Secret predates the key keeps
-starting (its config does not reference the variable either).
+starting (its config does not reference the variable either). That is also why
+ADMIN_BOOTSTRAP_PASSWORD is one: the auth.conf of a further cell has no bootstrap
+block (gen-env's bootstrapBlock), so its Secret holds no such key.
 */}}
 {{- define "versola.secretEnv" -}}
-{{- $optional := list "ANTIFRAUD_SUBJECT_SECRET" -}}
+{{- $optional := list "ANTIFRAUD_SUBJECT_SECRET" "ADMIN_BOOTSTRAP_PASSWORD" -}}
 {{- $svc := .service -}}
 {{- $root := .root -}}
 {{- $secretName := $root.Values.secrets.existingSecret -}}
@@ -310,6 +315,36 @@ oidc:
   - {path: /logout, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
   - {path: /.well-known/, pathType: Prefix, service: {{ $auth }}, port: {{ $authPort }}}
   - {path: /challenge, pathType: Prefix, service: {{ $auth }}, port: {{ $authPort }}}
+# The issuer's address is an edge's (a deployment of several cells, versolauth/versola#547): the pages of a sign-in
+# go to edge, which sends each request to the cell its cookie or its `request_uri` names and places a new one
+# (IssuerFront). Listed INSTEAD of `oidc` on that host, never beside it: both name /authorize, /logout and /challenge.
+# It serves the pages only: a client that calls /token, /par, /userinfo, /introspect, /revoke and discovery itself
+# is given either an address of an auth (the `endpoints` group on a host of that auth) or the `issuer` group below.
+pages:
+  - {path: /authorize, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /logout, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /challenge, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
+# Everything `oidc` is, served by edge (IssuerFront and IssuerEndpoints), which sends each request to the cell it
+# belongs to: the issuer's host of a deployment of several cells, where a relying party or a resource server needs no
+# address but the issuer's. Listed INSTEAD of `oidc`, `pages` and `endpoints` on that host, never beside them.
+issuer:
+  - {path: /authorize, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /logout, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /challenge, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /token, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /par, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /introspect, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /revoke, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /userinfo, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
+  - {path: /.well-known/, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
+# What `oidc` is without the pages: the endpoints of auth a client calls itself.
+endpoints:
+  - {path: /token, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
+  - {path: /par, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
+  - {path: /introspect, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
+  - {path: /revoke, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
+  - {path: /userinfo, pathType: Exact, service: {{ $auth }}, port: {{ $authPort }}}
+  - {path: /.well-known/, pathType: Prefix, service: {{ $auth }}, port: {{ $authPort }}}
 login:
   - {path: /login/, pathType: Prefix, service: {{ $edge }}, port: {{ $edgePort }}}
   - {path: /complete, pathType: Exact, service: {{ $edge }}, port: {{ $edgePort }}}
@@ -368,6 +403,34 @@ is `kubectl get pods -o wide`.
 {{- range $field := list "nodeSelector" "tolerations" "affinity" -}}
 {{- if hasKey $.Values $field -}}
 {{- fail (printf "top-level `%s` is not read by this chart -- pod placement is `global.%s` chart-wide, or `services.<name>.%s` / `console.%s` for one component; see values.yaml's `global` block" $field $field $field $field) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Which route groups may share a host, and what a further cell may publish (versolauth/versola#547).
+
+With cells, the issuer's host leads to edge, which sends each request to the cell it belongs to and carries a
+sign-in from one cell to another over the internal network. A host that lists `oidc` beside `issuer` or `pages`,
+or `endpoints` beside `issuer`, would send the same paths to auth and to edge at once. A release with neither
+central nor edge is a further cell: only edge and central call it, in the cluster, so it publishes nothing of
+auth's OIDC surface -- a request that reached it past edge would be placed at that cell whoever its user is.
+The chart cannot see which cells are registered (that is central's state), so the rule is stated on what it does see.
+*/}}
+{{- define "versola.checkCellExposure" -}}
+{{- if .Values.ingress.enabled -}}
+{{- $furtherCell := and (not .Values.services.edge.enabled) (not .Values.services.central.enabled) -}}
+{{- range $host := .Values.ingress.hosts -}}
+{{- $routes := $host.routes | default list -}}
+{{- if and (has "oidc" $routes) (or (has "issuer" $routes) (has "pages" $routes)) -}}
+{{- fail (printf "ingress.hosts[%s]: `oidc` cannot be listed beside `issuer` or `pages` -- the same paths would lead to auth and to edge. With cells list `issuer` (or `pages` and `endpoints`) in place of `oidc`" $host.host) -}}
+{{- end -}}
+{{- if and (has "issuer" $routes) (has "endpoints" $routes) -}}
+{{- fail (printf "ingress.hosts[%s]: `endpoints` cannot be listed beside `issuer` -- `issuer` already serves those paths through edge" $host.host) -}}
+{{- end -}}
+{{- if and $furtherCell (or (has "oidc" $routes) (has "endpoints" $routes)) -}}
+{{- fail (printf "ingress.hosts[%s]: a release with neither central nor edge is a further cell and publishes neither `oidc` nor `endpoints` -- its auth is reached by edge and central inside the cluster, and the issuer's host belongs to the release that runs edge" $host.host) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

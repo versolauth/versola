@@ -16,6 +16,7 @@ import versola.central.configuration.scopes.OAuthScopeService
 import versola.central.configuration.system.SystemSettingsService
 import versola.central.configuration.tenants.TenantService
 import versola.central.configuration.themes.ThemeService
+import versola.central.configuration.topology.CellRegistry
 import zio.stream.ZSink
 import zio.{Schedule, Scope, Task, UIO, ZIO, ZLayer, durationInt}
 
@@ -24,11 +25,11 @@ trait CacheSyncService:
 
 object CacheSyncService:
   def live: ZLayer[
-    CacheSyncRepository & TenantService & PermissionService & ResourceService & OAuthClientService & OAuthScopeService & AuthorizationDetailTypeService & RoleService & AuthorizationPresetService & EdgeService & FormService & OtpChallengeService & ChallengeSettingsService & SystemSettingsService & DeliverySettingsService & JwksService & ThemeService & ServerMetadataService & PartnerRegistry & Scope,
+    CacheSyncRepository & TenantService & PermissionService & ResourceService & OAuthClientService & OAuthScopeService & AuthorizationDetailTypeService & RoleService & AuthorizationPresetService & EdgeService & FormService & OtpChallengeService & ChallengeSettingsService & SystemSettingsService & DeliverySettingsService & JwksService & ThemeService & ServerMetadataService & PartnerRegistry & CellRegistry & Scope,
     Nothing,
     CacheSyncService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)) >>>
+    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)) >>>
       ZLayer(ZIO.serviceWithZIO[CacheSyncService.Impl](service => service.sync().forkScoped.as(service)))
 
   class Impl(
@@ -51,6 +52,7 @@ object CacheSyncService:
       themeService: ThemeService,
       serverMetadataService: ServerMetadataService,
       partnerRegistry: PartnerRegistry,
+      cellRegistry: CellRegistry,
   ) extends CacheSyncService:
 
     override def sync(): Task[Unit] =
@@ -61,6 +63,9 @@ object CacheSyncService:
 
           case SyncEvent.EdgesUpdated =>
             edgeService.sync().either
+
+          case SyncEvent.CellsUpdated =>
+            cellRegistry.sync().either
 
           case SyncEvent.JwksUpdated =>
             jwksService.sync().either

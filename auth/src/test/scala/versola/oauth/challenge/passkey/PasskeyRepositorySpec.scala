@@ -3,6 +3,7 @@ package versola.oauth.challenge.passkey
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, CredentialId, PasskeyName, PasskeyRecord}
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.DatabaseSpecBase
 import zio.*
 import zio.test.*
@@ -85,7 +86,7 @@ trait PasskeyRepositorySpec extends DatabaseSpecBase[PasskeyRepositorySpec.Env]:
         val usedAt = baseInstant.plusSeconds(120)
         for
           _ <- env.repository.insert(record(credId1, userId1))
-          result <- env.repository.updateUsage(credId1, signatureCounter = 5L, lastUsedAt = usedAt)
+          result <- env.repository.updateUsage(credId1, userId1, signatureCounter = 5L, lastUsedAt = usedAt)
           found <- env.repository.findByCredentialIdAndUser(credId1, userId1)
         yield assertTrue(
           result,
@@ -96,30 +97,30 @@ trait PasskeyRepositorySpec extends DatabaseSpecBase[PasskeyRepositorySpec.Env]:
       test("updateUsage returns false when new counter is not greater than stored") {
         for
           _ <- env.repository.insert(record(credId1, userId1))
-          _ <- env.repository.updateUsage(credId1, signatureCounter = 5L, lastUsedAt = baseInstant)
-          result <- env.repository.updateUsage(credId1, signatureCounter = 5L, lastUsedAt = baseInstant)
+          _ <- env.repository.updateUsage(credId1, userId1, signatureCounter = 5L, lastUsedAt = baseInstant)
+          result <- env.repository.updateUsage(credId1, userId1, signatureCounter = 5L, lastUsedAt = baseInstant)
         yield assertTrue(!result)
       },
       test("updateUsage allows only one concurrent update with the same counter") {
         for
           _ <- env.repository.insert(record(credId1, userId1))
           results <- ZIO.collectAllPar(List(
-            env.repository.updateUsage(credId1, signatureCounter = 6L, lastUsedAt = baseInstant),
-            env.repository.updateUsage(credId1, signatureCounter = 6L, lastUsedAt = baseInstant),
+            env.repository.updateUsage(credId1, userId1, signatureCounter = 6L, lastUsedAt = baseInstant),
+            env.repository.updateUsage(credId1, userId1, signatureCounter = 6L, lastUsedAt = baseInstant),
           ))
         yield assertTrue(results.count(_ == true) == 1)
       },
       test("updateUsage returns true when new counter is zero (counter not supported)") {
         for
           _ <- env.repository.insert(record(credId1, userId1))
-          result <- env.repository.updateUsage(credId1, signatureCounter = 0L, lastUsedAt = baseInstant)
+          result <- env.repository.updateUsage(credId1, userId1, signatureCounter = 0L, lastUsedAt = baseInstant)
         yield assertTrue(result)
       },
       test("updateUsage returns false when new counter is zero but stored counter is non-zero") {
         for
           _ <- env.repository.insert(record(credId1, userId1))
-          _ <- env.repository.updateUsage(credId1, signatureCounter = 5L, lastUsedAt = baseInstant)
-          result <- env.repository.updateUsage(credId1, signatureCounter = 0L, lastUsedAt = baseInstant)
+          _ <- env.repository.updateUsage(credId1, userId1, signatureCounter = 5L, lastUsedAt = baseInstant)
+          result <- env.repository.updateUsage(credId1, userId1, signatureCounter = 0L, lastUsedAt = baseInstant)
         yield assertTrue(!result)
       },
       test("rename updates the name when the user matches") {
@@ -150,14 +151,18 @@ trait PasskeyRepositorySpec extends DatabaseSpecBase[PasskeyRepositorySpec.Env]:
           found <- env.repository.findByCredentialIdAndUser(credId1, userId1)
         yield assertTrue(found.isDefined)
       },
-      test("delete removes the record by credential id") {
-        for
-          _ <- env.repository.insert(record(credId1, userId1))
-          _ <- env.repository.delete(credId1)
-          found <- env.repository.findByCredentialId(credId1)
-        yield assertTrue(found.isEmpty)
-      },
-    )
+    ) ++ fenceTests(env)
+
+  /** A passkey is a row of the user that travels with them: adding, using, renaming and removing one are behind the departure of the user (versolauth/versola#1051). */
+  private def fenceTests(env: PasskeyRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    def cases(label: String)(write: IO[Throwable | DepartureRefusal, Any], arrange: IO[Throwable | DepartureRefusal, Any] = ZIO.unit) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, repo.listByUser(userId1))
+    val inserted = repo.insert(record(credId1, userId1))
+    cases("insert")(repo.insert(record(credId1, userId1))) ++
+      cases("updateUsage")(repo.updateUsage(credId1, userId1, 5L, baseInstant), arrange = inserted) ++
+      cases("rename")(repo.rename(credId1, userId1, Some(PasskeyName("Renamed"))), arrange = inserted) ++
+      cases("deleteByUser")(repo.deleteByUser(credId1, userId1), arrange = inserted)
 
 object PasskeyRepositorySpec:
-  case class Env(repository: PasskeyRepository)
+  case class Env(repository: PasskeyRepository, departures: DepartureFixtures)

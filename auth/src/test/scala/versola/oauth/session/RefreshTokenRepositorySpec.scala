@@ -6,6 +6,7 @@ import versola.oauth.model.{AccessToken, Cnf, RefreshToken}
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{PublicSessionId, RefreshTokenFamilyId, RefreshTokenRecord, SessionId}
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.revocation.{Revocation, RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, MAC}
 import zio.*
@@ -242,7 +243,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           versionBefore <- env.rowVersion(refreshToken1)
 
-          renewed <- env.repository.renewBoundToken(refreshToken1, None, None)
+          renewed <- env.repository.renewBoundToken(refreshToken1, userId1, None, None)
           found <- env.repository.findToken(refreshToken1)
           versionAfter <- env.rowVersion(refreshToken1)
         yield assertTrue(
@@ -262,12 +263,12 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           record1 = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
 
           // The no-write path still has to refuse: revocation is an `expires_at` write, and the
           // caller's own read can be older than it.
-          renewedWithoutScope <- env.repository.renewBoundToken(refreshToken1, None, None)
-          renewedNarrowing <- env.repository.renewBoundToken(refreshToken1, Some(record1.scope.take(1)), None)
+          renewedWithoutScope <- env.repository.renewBoundToken(refreshToken1, userId1, None, None)
+          renewedNarrowing <- env.repository.renewBoundToken(refreshToken1, userId1, Some(record1.scope.take(1)), None)
         yield assertTrue(!renewedWithoutScope, !renewedNarrowing)
       },
       test("renewing reports failure once the token has passed its fixed expiry") {
@@ -278,8 +279,8 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- TestClock.adjust(refreshTtl + 1.second)
 
           foundAfterExpiry <- env.repository.findToken(refreshToken1)
-          renewedWithoutScope <- env.repository.renewBoundToken(refreshToken1, None, None)
-          renewedNarrowing <- env.repository.renewBoundToken(refreshToken1, Some(record1.scope.take(1)), None)
+          renewedWithoutScope <- env.repository.renewBoundToken(refreshToken1, userId1, None, None)
+          renewedNarrowing <- env.repository.renewBoundToken(refreshToken1, userId1, Some(record1.scope.take(1)), None)
         yield assertTrue(foundAfterExpiry.isEmpty, !renewedWithoutScope, !renewedNarrowing)
       },
       test("renewing a bound token in place persists a narrowed scope and nothing else") {
@@ -292,7 +293,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // rotates: the next refresh names no scope, so an unpersisted narrowing would be
           // silently undone and hand back what the client dropped.
           narrowed = record1.scope.take(1)
-          renewed <- env.repository.renewBoundToken(refreshToken1, Some(narrowed), None)
+          renewed <- env.repository.renewBoundToken(refreshToken1, userId1, Some(narrowed), None)
           found <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           renewed,
@@ -309,7 +310,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
 
           // RFC 6749 §6: a refresh naming no scope means "unchanged", so the row is already right.
-          renewed <- env.repository.renewBoundToken(refreshToken1, None, None)
+          renewed <- env.repository.renewBoundToken(refreshToken1, userId1, None, None)
           found <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           renewed,
@@ -325,7 +326,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // RFC 8705 §7.1: the grant of a client registered by an edge-group name follows the certificate
           // it was refreshed with. The whole confirmation is written, so the key half is what the caller says.
           rebound = Cnf(jkt = Some("key-1"), x5tS256 = Some("certificate-2"))
-          renewed <- env.repository.renewBoundToken(refreshToken1, None, Some(rebound))
+          renewed <- env.repository.renewBoundToken(refreshToken1, userId1, None, Some(rebound))
           found <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           renewed,
@@ -343,7 +344,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
 
           narrowed = record1.scope.take(1)
-          renewed <- env.repository.renewBoundToken(refreshToken1, Some(narrowed), Some(Cnf.certificate("certificate-2")))
+          renewed <- env.repository.renewBoundToken(refreshToken1, userId1, Some(narrowed), Some(Cnf.certificate("certificate-2")))
           found <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           renewed,
@@ -358,9 +359,9 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           record1 = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.certificate("certificate-1")))
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
 
-          _ <- env.repository.renewBoundToken(refreshToken1, None, None)
+          _ <- env.repository.renewBoundToken(refreshToken1, userId1, None, None)
           afterPlain <- env.repository.findToken(refreshToken1)
-          _ <- env.repository.renewBoundToken(refreshToken1, Some(record1.scope.take(1)), None)
+          _ <- env.repository.renewBoundToken(refreshToken1, userId1, Some(record1.scope.take(1)), None)
           afterNarrowing <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           afterPlain.flatMap(_.cnf) == Some(Cnf.certificate("certificate-1")),
@@ -374,12 +375,13 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           record2 = tokenRecord2(now, refreshTtl).copy(cnf = Some(Cnf.certificate("certificate-1")))
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, None, record2, None)
-          _ <- env.repository.deleteByFamily(record1.familyId, terms)
+          _ <- env.repository.deleteByFamily(record1.familyId, userId1, terms)
 
-          revoked <- env.repository.renewBoundToken(refreshToken1, None, Some(Cnf.certificate("certificate-2")))
-          revokedNarrowing <- env.repository.renewBoundToken(refreshToken1, Some(record1.scope.take(1)), Some(Cnf.certificate("certificate-2")))
+          revoked <- env.repository.renewBoundToken(refreshToken1, userId1, None, Some(Cnf.certificate("certificate-2")))
+          revokedNarrowing <-
+            env.repository.renewBoundToken(refreshToken1, userId1, Some(record1.scope.take(1)), Some(Cnf.certificate("certificate-2")))
           _ <- TestClock.adjust(refreshTtl + 1.second)
-          expired <- env.repository.renewBoundToken(refreshToken2, None, Some(Cnf.certificate("certificate-2")))
+          expired <- env.repository.renewBoundToken(refreshToken2, userId1, None, Some(Cnf.certificate("certificate-2")))
         yield assertTrue(!revoked, !revokedNarrowing, !expired)
       },
       test("re-binding one grant leaves every other grant's confirmation alone") {
@@ -390,7 +392,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, None, record2, None)
 
-          _ <- env.repository.renewBoundToken(refreshToken1, None, Some(Cnf.certificate("certificate-2")))
+          _ <- env.repository.renewBoundToken(refreshToken1, userId1, None, Some(Cnf.certificate("certificate-2")))
           other <- env.repository.findToken(refreshToken2)
         yield assertTrue(other.flatMap(_.cnf) == Some(Cnf.certificate("certificate-1")))
       },
@@ -451,7 +453,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           // The replayed token was retired two rotations ago, so a lookup that only knew the
           // immediately following generation would have missed it and left the tip live.
-          revoked <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          revoked <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
           tipAfter <- env.repository.findToken(refreshToken3)
         yield assertTrue(
           revoked.exists(_.userId == userId1),
@@ -463,12 +465,106 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           tipAfter.isEmpty,
         )
       },
+      test("findRetiredTokenOwner names the user of a token rotated away, for its client only, and of no token that is live or unknown") {
+        for
+          now <- Clock.instant
+          record1 = tokenRecord1(now, refreshTtl)
+          _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
+          _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
+
+          retired <- env.repository.findRetiredTokenOwner(refreshToken1, clientId1)
+          otherClient <- env.repository.findRetiredTokenOwner(refreshToken1, clientId2)
+          live <- env.repository.findRetiredTokenOwner(refreshToken2, clientId1)
+          unknown <- env.repository.findRetiredTokenOwner(refreshToken3, clientId1)
+        yield assertTrue(retired.contains(userId1), otherClient.isEmpty, live.isEmpty, unknown.isEmpty)
+      },
+      test("revokeFamily finds nothing for the token of another user than the owner it is told") {
+        for
+          now <- Clock.instant
+          record1 = tokenRecord1(now, refreshTtl)
+          _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
+          _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
+
+          revoked <- env.repository.revokeFamily(userId2, refreshToken1, clientId1, terms)
+          tipAfter <- env.repository.findToken(refreshToken2)
+        yield assertTrue(revoked.isEmpty, tipAfter.isDefined)
+      },
+      test(
+        "findCarriedRetirementTip gives the live tip of a bound token retired by carry-over, for its client, and the tip is the one the rotation inserted",
+      ) {
+        for
+          now <- Clock.instant
+          bound = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
+          _ <- env.repository.createRefreshToken(refreshToken1, None, bound, None)
+          _ <- env.repository.createRefreshTokenInPlaceOfCarried(refreshToken2, refreshToken1, bound, None)
+
+          found <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+          otherClient <- env.repository.findCarriedRetirementTip(refreshToken1, clientId2)
+          tipItself <- env.repository.findCarriedRetirementTip(refreshToken2, clientId1)
+          unknown <- env.repository.findCarriedRetirementTip(refreshToken3, clientId1)
+          retiredIsGone <- env.repository.findToken(refreshToken1)
+        yield assertTrue(
+          found.exists((tip, record) =>
+            tip.sameElements(refreshToken2) && record.cnf.contains(Cnf.dpop("thumbprint-1")) && record.familyId == familyId1,
+          ),
+          otherClient.isEmpty,
+          // a live token is not a retired one, and nothing about an unknown token is told
+          tipItself.isEmpty,
+          unknown.isEmpty,
+          retiredIsGone.isEmpty,
+        )
+      },
+      test(
+        "findCarriedRetirementTip follows a repeat: the tip is the same however often it is asked, and a second carry-over rotation of the tip is not needed",
+      ) {
+        for
+          now <- Clock.instant
+          bound = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
+          _ <- env.repository.createRefreshToken(refreshToken1, None, bound, None)
+          _ <- env.repository.createRefreshTokenInPlaceOfCarried(refreshToken2, refreshToken1, bound, None)
+          first <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+          second <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+          lost <- env.repository.createRefreshTokenInPlaceOfCarried(refreshToken3, refreshToken1, bound, None).either
+        yield assertTrue(first.map(_._1.toList) == second.map(_._1.toList), first.isDefined, lost.isLeft)
+      },
+      test("findCarriedRetirementTip gives nothing for a bearer token that carry-over retired") {
+        for
+          now <- Clock.instant
+          bearer = tokenRecord1(now, refreshTtl)
+          _ <- env.repository.createRefreshToken(refreshToken1, None, bearer, None)
+          _ <- env.repository.createRefreshTokenInPlaceOfCarried(refreshToken2, refreshToken1, bearer, None)
+
+          found <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+          owner <- env.repository.findRetiredTokenOwner(refreshToken1, clientId1)
+        yield assertTrue(found.isEmpty, owner.contains(userId1))
+      },
+      test("findCarriedRetirementTip gives nothing for a bound token an ordinary rotation retired") {
+        for
+          now <- Clock.instant
+          bound = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
+          _ <- env.repository.createRefreshToken(refreshToken1, None, bound, None)
+          _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), bound, None)
+
+          found <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+        yield assertTrue(found.isEmpty)
+      },
+      test("findCarriedRetirementTip gives nothing once the family was revoked, for the retired token or for a tip that has expired") {
+        for
+          now <- Clock.instant
+          bound = tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.dpop("thumbprint-1")))
+          _ <- env.repository.createRefreshToken(refreshToken1, None, bound, None)
+          _ <- env.repository.createRefreshTokenInPlaceOfCarried(refreshToken2, refreshToken1, bound, None)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
+
+          found <- env.repository.findCarriedRetirementTip(refreshToken1, clientId1)
+        yield assertTrue(found.isEmpty)
+      },
       test("revokeFamily ignores a token that was never issued") {
         for
           now <- Clock.instant
           _ <- env.repository.createRefreshToken(refreshToken1, None, tokenRecord1(now, refreshTtl), None)
 
-          revoked <- env.repository.revokeFamily(refreshToken2, clientId1, terms)
+          revoked <- env.repository.revokeFamily(userId1, refreshToken2, clientId1, terms)
         yield assertTrue(revoked.isEmpty)
       },
       test("revokeFamily ignores a token that is still live") {
@@ -478,7 +574,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           // Presenting a token that was never rotated away is not a replay, whatever else is
           // wrong with the request.
-          revoked <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          revoked <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
           stillLive <- env.repository.findToken(refreshToken1)
         yield assertTrue(
           revoked.isEmpty,
@@ -492,7 +588,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
 
-          revoked <- env.repository.revokeFamily(refreshToken1, clientId2, terms)
+          revoked <- env.repository.revokeFamily(userId1, refreshToken1, clientId2, terms)
           tipAfter <- env.repository.findToken(refreshToken2)
         yield assertTrue(
           revoked.isEmpty,
@@ -505,7 +601,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           record1 = tokenRecord1(now, refreshTtl)
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
-          _ <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
 
           rotated <- env.repository.createRefreshToken(refreshToken3, Some(refreshToken2), record1, None).either
         yield assertTrue(rotated.isLeft)
@@ -521,7 +617,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // first and its successor is expired by the revocation, or it finds the token it
           // meant to rotate already dead.
           _ <- env.repository.createRefreshToken(refreshToken3, Some(refreshToken2), record1, None).either
-            .zipPar(env.repository.revokeFamily(refreshToken1, clientId1, terms))
+            .zipPar(env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms))
 
           live <- ZIO.foreach(List(refreshToken1, refreshToken2, refreshToken3))(env.repository.findToken)
         yield assertTrue(live.forall(_.isEmpty))
@@ -535,7 +631,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           // The path a replayed authorization code takes: nothing of the chain is presented,
           // only the family the code committed to.
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
           tipAfter <- env.repository.findToken(refreshToken2)
         yield assertTrue(tipAfter.isEmpty)
       },
@@ -546,13 +642,16 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
 
-          _ <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Fam(familyId1))
         yield assertTrue(
           // `fam`, with no issuance bound: nothing can issue a token under a revoked family.
           entries.get(RevocationKey.Fam(familyId1)).exists(_.issuedBefore.isEmpty),
           entries.get(RevocationKey.Fam(familyId1)).exists(_.expiresAt == now.plus(terms.ttl)),
           entries.size == 1,
+          // the record names the user of the family, so that it travels with them
+          user.contains(record1.userId),
         )
       },
       test("revokeFamily records nothing for a token that is not a retired member of the client's family") {
@@ -564,9 +663,9 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
 
           // Never issued, still live, and another client's family: each is refused, and none of
           // them may leave a revocation behind that would reject the real owner's tokens.
-          _ <- env.repository.revokeFamily(refreshToken3, clientId1, terms)
-          _ <- env.repository.revokeFamily(refreshToken2, clientId1, terms)
-          _ <- env.repository.revokeFamily(refreshToken1, clientId2, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken3, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken2, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId2, terms)
           entries <- recorded(env)
         yield assertTrue(entries.isEmpty)
       },
@@ -575,11 +674,14 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           // The path of a replayed authorization code after the sweep took the chain's rows:
           // the tokens the first exchange issued are still valid for their lifetime.
-          _ <- env.repository.deleteByFamily(familyId2, terms)
+          _ <- env.repository.deleteByFamily(familyId2, userId2, terms)
           entries <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Fam(familyId2))
         yield assertTrue(
           entries.keySet == Set(RevocationKey.Fam(familyId2)),
           entries.get(RevocationKey.Fam(familyId2)).exists(_.expiresAt == now.plus(terms.ttl)),
+          // the record names the user the family belongs to, so that it goes with them when they move to another cell
+          user.contains(userId2),
         )
       },
       test("deleteByFamily expires the retired generations of the family as well as its tip") {
@@ -593,7 +695,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // What a client's `/revoke` of its refresh token does: the whole family, not the one row
           // the client presented. The retired row names the family a later replay of it would
           // resolve to, so it must not outlive the revocation.
-          _ <- env.repository.deleteByFamily(familyId1, terms)
+          _ <- env.repository.deleteByFamily(familyId1, userId1, terms)
           retiredAfter <- env.rowVersion(refreshToken1)
           tip <- env.repository.findToken(refreshToken2)
         yield assertTrue(
@@ -608,7 +710,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           now <- Clock.instant
           _ <- env.repository.createRefreshToken(refreshToken1, None, tokenRecord1(now, refreshTtl), None)
 
-          _ <- env.repository.deleteByFamily(familyId2, terms)
+          _ <- env.repository.deleteByFamily(familyId2, userId2, terms)
           stillLive <- env.repository.findToken(refreshToken1)
         yield assertTrue(stillLive.isDefined)
       },
@@ -629,7 +731,7 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           // `zipPar` does not force that interleaving, so this pins the invariant rather than
           // reproducing the race: it passes against an unlocked implementation too.
           _ <- env.repository.createRefreshToken(refreshToken3, Some(refreshToken2), record1, None).either
-            .zipPar(env.repository.deleteByFamily(familyId1, terms))
+            .zipPar(env.repository.deleteByFamily(familyId1, userId1, terms))
 
           live <- ZIO.foreach(List(refreshToken1, refreshToken2, refreshToken3))(env.repository.findToken)
         yield assertTrue(live.forall(_.isEmpty))
@@ -641,8 +743,8 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
           _ <- env.repository.createRefreshToken(refreshToken1, None, record1, None)
           _ <- env.repository.createRefreshToken(refreshToken2, Some(refreshToken1), record1, None)
 
-          _ <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
-          second <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
+          second <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
         // Still resolvable, and still the same family: the retired row the replay names
         // survives the revocation, so a second replay of it is answered rather than read as an
         // unknown token.
@@ -782,17 +884,62 @@ trait RefreshTokenRepositorySpec extends DatabaseSpecBase[RefreshTokenRepository
             record1,
             Some(idempotencyKey1),
           )
-          _ <- env.repository.revokeFamily(refreshToken1, clientId1, terms)
+          _ <- env.repository.revokeFamily(userId1, refreshToken1, clientId1, terms)
 
           // No live tip left to continue from, so there is nothing to hand back.
           retry <- env.repository.findIdempotentRetry(refreshToken1, clientId1, idempotencyKey1)
         yield assertTrue(retry.isEmpty)
       },
+    ) ++ fenceTests(env)
+
+  /** Issuing, rotating, renewing and revoking a refresh token write rows that travel with the user: each is behind the departure of the user,
+    * under the lock the start of a move takes (versolauth/versola#1051). */
+  private def fenceTests(env: RefreshTokenRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    val issued = Clock.instant.flatMap(now => repo.createRefreshToken(refreshToken1, None, tokenRecord1(now, refreshTtl), None))
+    val bound = Clock.instant.flatMap(now =>
+      repo.createRefreshToken(refreshToken1, None, tokenRecord1(now, refreshTtl).copy(cnf = Some(Cnf.certificate("certificate-1"))), None),
     )
+    val rotated =
+      issued *> Clock.instant.flatMap(now => repo.createRefreshToken(refreshToken2, Some(refreshToken1), tokenRecord1(now, refreshTtl), None))
+    def tokens = repo.findToken(refreshToken1).zip(repo.findToken(refreshToken2)).zip(recorded(env))
+    def cases(label: String)(write: IO[Any, Any], arrange: IO[Any, Any] = ZIO.unit) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, tokens)
+    val refusedRotation =
+      test("a rotation refused because the user is leaving leaves the presented token unused: still live, not read as retired, no successor") {
+        for
+          _ <- issued
+          _ <- env.departures.leaving(userId1)
+          now <- Clock.instant
+          refused <- repo.createRefreshToken(refreshToken2, Some(refreshToken1), tokenRecord1(now, refreshTtl), None).either
+          presented <- repo.findToken(refreshToken1)
+          successor <- repo.findToken(refreshToken2)
+          retiredOwner <- repo.findRetiredTokenOwner(refreshToken1, clientId1)
+        yield assertTrue(refused == Left(DepartureRefusal.Leaving), presented.isDefined, successor.isEmpty, retiredOwner.isEmpty)
+      }
+    refusedRotation :: cases("createRefreshToken")(issued) ++
+      cases("createRefreshToken that rotates a token")(
+        Clock.instant.flatMap(now => repo.createRefreshToken(refreshToken2, Some(refreshToken1), tokenRecord1(now, refreshTtl), None)),
+        arrange = issued,
+      ) ++
+      cases("renewBoundToken that narrows the scope")(
+        repo.renewBoundToken(refreshToken1, userId1, Some(Set(ScopeToken("read"))), None),
+        arrange = bound,
+      ) ++
+      cases("revokeFamily")(repo.revokeFamily(userId1, refreshToken1, clientId1, terms), arrange = rotated) ++
+      cases("deleteByFamily")(repo.deleteByFamily(familyId1, userId1, terms), arrange = issued) ++
+      cases("revokeRefreshTokensByUserAndClient")(repo.revokeRefreshTokensByUserAndClient(userId1, clientId1, offlineTerms), arrange = issued)
 
 object RefreshTokenRepositorySpec:
   /** @param rowVersion
     *   the row's physical tuple version (`xmin`): it changes on any UPDATE, so equal values
     *   before and after a call prove the call wrote nothing.
     */
-  case class Env(repository: SessionRepository, rowVersion: MAC => Task[Option[String]], revocations: RevocationRepository)
+  case class Env(
+      repository: SessionRepository,
+      rowVersion: MAC => Task[Option[String]],
+      revocations: RevocationRepository,
+      // The user a stored revocation names, which no method of the trait returns: the storage's runner reads it.
+      revocationUser: RevocationKey => Task[Option[UserId]],
+      departures: DepartureFixtures,
+  )

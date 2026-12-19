@@ -108,8 +108,15 @@ EXPOSE 8080 8082 9345
 # per-thread stack. Budget, which k8s/versola/values.yaml's memory limit is
 # then set from:
 #
-#   heap 512m + direct 64m + metaspace 128m + code 64m + stacks/JVM ~80m
-#     = ~848m, under a 1Gi limit with ~176Mi to spare
+#   heap 512m + direct 64m + metaspace 256m + code 64m + stacks/JVM ~80m
+#     = ~976m, under a 1280Mi limit with ~304Mi to spare
+#
+# MaxMetaspaceSize was 128m, and a process that reaches it dies with
+# `OutOfMemoryError: Metaspace`: with 20-23k classes loaded metaspace sits at
+# 110-131 MB, so 128m was a limit the working set touches, not a ceiling above it.
+# 256m is above it. It is a ceiling, not a reservation: the cgroup is charged for
+# what is loaded, but the budget below counts the whole ceiling, so a metaspace that
+# grows to it still fits the limit.
 #
 # NativeMemoryTracking lets `jcmd VM.native_memory summary` attribute RSS to
 # those five when the campaign replaces this arithmetic with measurements --
@@ -137,7 +144,7 @@ EXPOSE 8080 8082 9345
 # working directory (/app, read-only now), then to /tmp (a tmpfs or emptyDir in both deployments that does
 # not outlive a restart of the container in compose). Fixed name for the same reason as the heap dump: a
 # crash loop overwrites one file instead of filling the volume.
-ENV JAVA_OPTS="-XX:+UseG1GC -Xms512m -Xmx512m -XX:MaxDirectMemorySize=64m -XX:MaxMetaspaceSize=128m -XX:ReservedCodeCacheSize=64m -Xss512k -XX:NativeMemoryTracking=summary -XX:+UseCompactObjectHeaders -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/diagnostics/heap.hprof -XX:ErrorFile=/diagnostics/hs_err.log -XX:+ExitOnOutOfMemoryError -Xlog:gc*:file=/diagnostics/gc.log:time,uptime,level,tags:filecount=5,filesize=20M --enable-native-access=ALL-UNNAMED"
+ENV JAVA_OPTS="-XX:+UseG1GC -Xms512m -Xmx512m -XX:MaxDirectMemorySize=64m -XX:MaxMetaspaceSize=256m -XX:ReservedCodeCacheSize=64m -Xss512k -XX:NativeMemoryTracking=summary -XX:+UseCompactObjectHeaders -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/diagnostics/heap.hprof -XX:ErrorFile=/diagnostics/hs_err.log -XX:+ExitOnOutOfMemoryError -Xlog:gc*:file=/diagnostics/gc.log:time,uptime,level,tags:filecount=5,filesize=20M --enable-native-access=ALL-UNNAMED"
 
 # Present so the JVM can always write its dump and GC log even when nothing is
 # mounted here (a bare `docker run`); both deployments mount a volume over it.
