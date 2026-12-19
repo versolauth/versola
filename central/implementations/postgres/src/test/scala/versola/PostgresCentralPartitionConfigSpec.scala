@@ -10,7 +10,7 @@ import zio.test.*
 import java.security.KeyPairGenerator
 import java.util.Base64
 
-/** The partition a central serves is an optional key of its configuration, and an id that is not a well-formed one is refused at start. */
+/** The partition a central serves is a required key of its configuration, and an id that is not a well-formed one is refused at start. */
 object PostgresCentralPartitionConfigSpec extends ZIOSpecDefault:
 
   import PostgresCentralApp.given
@@ -39,13 +39,13 @@ object PostgresCentralPartitionConfigSpec extends ZIOSpecDefault:
     load(extra).flatMap(config => ZIO.service[CentralConfig].provide(ZLayer.succeed(config) >>> CentralConfig.validated))
 
   def spec = suite("central partition-id config")(
-    test("a config with no partition-id names none: the partition is `default`, or the one the database has") {
-      for config <- started("")
-      yield assertTrue(config.partitionId.isEmpty)
+    test("a config with no partition-id is refused: the id is the operator's to choose, and central names none itself") {
+      for result <- started("").either
+      yield assertTrue(result.left.exists(_.toString.contains("partition-id")))
     },
     test("the id that is given is the one central serves") {
       for config <- started("""partition-id = "kz"""")
-      yield assertTrue(config.partitionId.contains("kz"))
+      yield assertTrue(config.partitionId == "kz")
     },
     test("an id that is not lowercase letters, digits and hyphens is a configuration error at start") {
       def refused(id: String) = started(s"""partition-id = "$id"""").either.map(_.isLeft)

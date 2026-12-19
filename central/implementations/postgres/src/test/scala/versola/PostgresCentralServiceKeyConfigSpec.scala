@@ -52,6 +52,7 @@ object PostgresCentralServiceKeyConfigSpec extends ZIOSpecDefault:
       "user-outbox.max-backoff" -> "1 minute",
       "user-outbox.max-attempts" -> Integer.valueOf(3),
       "configuration-cache-refresh-interval" -> "5 minutes",
+      "partition-id" -> "kz",
     )
     val base = directorySecret.fold(settings)(secret => settings + ("directory-secret" -> secret))
     val withKeys = publicKeys.fold(base)(keys => base + ("auth.public-keys" -> keys.asJava))

@@ -128,13 +128,13 @@ trait TopologyService:
     * its version, which two reads of two instants would not make. */
   def snapshot: Task[Topology]
 
-  /** Writes the partition of this central when it has none: `partition-id` of the configuration, or [[TopologyService.DefaultPartition]]. A central serves
-    * one partition (a user is placed among all its open cells and moved only inside a partition; another jurisdiction is a deployment of its own), so
-    * nobody creates one: it is there from the first start, and there is no call that makes a second. Run at start, by every replica; the write is one
-    * `INSERT` that a row of the same id turns into nothing.
+  /** Writes the partition of this central when it has none: `partition-id` of the configuration. A central serves one partition (a user is placed
+    * among all its open cells and moved only inside a partition; another jurisdiction is a deployment of its own), so nobody creates one: it is there
+    * from the first start, and there is no call that makes a second. Run at start, by every replica; the write is one `INSERT` that a row of the same
+    * id turns into nothing.
     *
-    * Fails, and so stops the start, when `partition-id` is set and is not the id of the partition this central has: the id of a partition does not change,
-    * and a central started against the database of another partition is a mistake to stop. With `partition-id` absent the stored partition is kept. */
+    * Fails, and so stops the start, when `partition-id` is not the id of a partition this central has: the id of a partition does not change, and a
+    * central started against the database of another partition is a mistake to stop. */
   def ensurePartition: Task[Unit]
 
   /** In a partition that exists. */
@@ -215,9 +215,6 @@ trait TopologyService:
 object TopologyService:
   /** The most users of a cell that a refusal to delete it counts; past it the refusal says "at least". */
   val ShownUsers = 1000L
-
-  /** The id of the partition written at the first start of a central whose configuration names none (`partition-id`). */
-  val DefaultPartition: PartitionId = PartitionId("default")
 
   val live: URLayer[
     TopologyRepository & EdgeService & UserRepository & CentralConfig & UserMoveRepository & AuthClient & CellFingerprints &
@@ -372,19 +369,17 @@ object TopologyService:
     override def snapshot: Task[Topology] = repository.getTopology
 
     override def ensurePartition: Task[Unit] =
+      val wanted = PartitionId(config.partitionId)
       repository.getPartitions.flatMap: stored =>
-        (stored.isEmpty, config.partitionId.map(PartitionId(_))) match
-          case (true, wanted) =>
-            val record = PartitionRecord(wanted.getOrElse(TopologyService.DefaultPartition))
-            repository.createPartition(record).flatMap(created => ZIO.when(created)(ZIO.logInfo(s"partition '${record.id}' created"))).unit
-          case (false, None) => ZIO.unit
-          case (false, Some(wanted)) if stored.exists(_.id == wanted) => ZIO.unit
-          case (false, Some(wanted)) =>
-            ZIO.fail(
-              IllegalStateException(
-                s"partition-id is '$wanted', and the partition of this central is '${stored.map(_.id).mkString("', '")}': a central serves one partition and its id does not change",
-              ),
-            )
+        if stored.isEmpty then
+          repository.createPartition(PartitionRecord(wanted)).flatMap(created => ZIO.when(created)(ZIO.logInfo(s"partition '$wanted' created"))).unit
+        else if stored.exists(_.id == wanted) then ZIO.unit
+        else
+          ZIO.fail(
+            IllegalStateException(
+              s"partition-id is '$wanted', and the partition of this central is '${stored.map(_.id).mkString("', '")}': a central serves one partition and its id does not change",
+            ),
+          )
 
     override def createRegion(record: RegionRecord): IO[Throwable | TopologyError, Unit] =
       for

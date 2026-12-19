@@ -24,6 +24,10 @@ case class CentralConfig(
     auth: CentralConfig.AuthConfig,
     userOutbox: CentralConfig.UserOutboxConfig,
     configurationCacheRefreshInterval: Duration,
+    /** The id of the partition this central serves (`partition-id`): one jurisdiction, with its own issuer, keys and directory. Required: central writes
+      * it at its first start ([[versola.central.configuration.topology.TopologyService.ensurePartition]]) and the id does not change afterwards, so it is
+      * the operator's to choose. With an id other than the stored one central does not start. */
+    partitionId: String,
     /** The CA central issues edge client certificates from, for a registration that asks for one
       * (`CreateClientRequest.issueEdgeClientCertificate`) rather than supplying it. Absent, such a
       * registration is refused, and edge-fronted mTLS clients need an operator-supplied
@@ -60,10 +64,6 @@ case class CentralConfig(
     /** How the handoff keys of the cells are rotated (`handoff-keys { rotate-every, publish-for, keep-for, check-every }`); absent, or any key
       * absent, is the default of [[HandoffKeySettings]]. A value outside its limits is refused at start ([[CentralConfig.validated]]). */
     handoffKeys: HandoffKeySettings = HandoffKeySettings(),
-    /** The id of the partition this central serves (`partition-id`): one jurisdiction, with its own issuer, keys and directory. Written at the first
-      * start ([[versola.central.configuration.topology.TopologyService.ensurePartition]]); absent, the partition is `default`, or the one the database
-      * already has. Set and different from the stored one, central does not start. */
-    partitionId: Option[String] = None,
 ):
   /** `client-certificates` only where it names a CA. A config with no such block still decodes to
     * `Some(defaults)` -- every field has a default, so an absent block parses -- and must read as
@@ -90,7 +90,7 @@ object CentralConfig:
         val problem = invalid
           .orElse(HandoffKeySettings.problem(config.handoffKeys))
           .orElse(UserMoveSettings.problem(config.userMoves))
-          .orElse(config.partitionId.flatMap(id => PartitionId.from(id).left.toOption).map(reason => s"partition-id: $reason"))
+          .orElse(PartitionId.from(config.partitionId).left.toOption.map(reason => s"partition-id: $reason"))
           .orElse(Option.when(kids.distinct.size != kids.size)("auth.public-keys names a kid twice"))
           .orElse(Option.when(prints.distinct.size != prints.size)("auth.public-keys names a key twice"))
         ZIO.foreachDiscard(problem)(reason => ZIO.fail(IllegalArgumentException(reason))).as(config)

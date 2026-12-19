@@ -99,6 +99,7 @@ typing it by hand) needs:
 scala-cli run scripts/gen-env.scala -- \
   --target=k8s \
   --env=prod \
+  --partition-id=kz \
   --auth-url=https://auth.example.com \
   --auth-internal-url=http://versola-auth:8080 \
   --auth-additional-url=http://versola-auth:8082 \

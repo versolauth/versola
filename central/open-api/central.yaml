@@ -3158,7 +3158,7 @@ paths:
       description: |
         The partitions, regions and cells central knows, in one piece. A partition is one
         jurisdiction (its own issuer, keys and directory). A central serves one: it writes it at its
-        first start (`partition-id` of its configuration, else `default`), and no call creates one.
+        first start (`partition-id` of its configuration), and no call creates one.
         Another jurisdiction is a deployment of its own. A region is one
         metro inside it, and a cell is the capacity unit: one `auth` deployment with its own
         database, holding a fixed set of users. An edge site and a cell are each in one region.

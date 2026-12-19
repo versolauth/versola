@@ -56,6 +56,7 @@ object TestCentralConfig:
     auth = authConfig,
     userOutbox = userOutboxConfig,
     configurationCacheRefreshInterval = 5.minutes,
+    partitionId = "kz",
   )
 
   /** What the `auth` the test configuration names signs its tokens with. */

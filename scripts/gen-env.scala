@@ -1441,6 +1441,14 @@ object CellSecrets:
   // The cell this auth is (see cellIdLine below). Named in its key's kid: central refuses two cells with the same kid, and two
   // runs on one day would otherwise both say `auth-<date>`.
   val cellId: Option[String] = cliArgs.get("cell-id").filter(_.nonEmpty).orElse(if isLocal then Some("local-1") else None)
+  // The partition central serves (`partition-id`, required): central writes it at its first start and the id does not change afterwards, so it is
+  // asked for. `--partition-id` for any target, PARTITION_ID for vps (set by its caller, like ENV_NAME); the local targets have one of their own.
+  val partitionId: String =
+    cliArgs.get("partition-id").filter(_.nonEmpty).getOrElse:
+      if isLocal || isDockerLocal then "local"
+      else if isVps then sys.env.get("PARTITION_ID").map(_.trim).filter(_.nonEmpty).getOrElse("default")
+      else if extraCell then "default" // a further cell has no central of its own
+      else prompt("  Partition ID (one jurisdiction; it cannot be changed after central's first start) [default]: ", "default")
   val authServiceKey = genRsaKey(rng, cellId.fold(s"auth-$today")(id => s"auth-$id-$today"), alg = "PS256")
   val centralServicePublicJwk: String =
     if !extraCell then centralServiceKey.jwk
@@ -2471,6 +2479,9 @@ object CellSecrets:
     s"""env = $env
        |
        |configuration-cache-refresh-interval = "$configurationCacheRefreshInterval"
+       |
+       |# The partition this central serves. Written at the first start; central does not start with another id afterwards.
+       |partition-id = "$partitionId"
        |
        |# otel-exporter = "http://localhost:4317"
        |$clientCertificatesBlock$edgeCertificateAuthorityBlock$centralPublicUrlsBlock

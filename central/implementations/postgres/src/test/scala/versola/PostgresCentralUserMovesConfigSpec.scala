@@ -29,6 +29,7 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
        |auth { url = "http://localhost:9003" }
        |user-outbox { poll-interval = "1 second", batch-size = 1, lease = "1 minute", max-backoff = "1 minute", max-attempts = 3 }
        |configuration-cache-refresh-interval = "5 minutes"
+       |partition-id = "kz"
        |""".stripMargin
 
   private def load(extra: String) =

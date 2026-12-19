@@ -175,38 +175,30 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
   def spec = suite("TopologyService")(
     suite("partitions and regions")(
       test("a central with no partition writes the one its configuration names at start") {
-        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("kz")))
+        val env = new Env
         for
           _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
           _ <- env.repository.createPartition.succeedsWith(true)
           _ <- env.service.ensurePartition
         yield assertTrue(env.repository.createPartition.calls == List(kz))
       },
-      test("a central with no partition and none configured writes `default`") {
-        val env = new Env
-        for
-          _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
-          _ <- env.repository.createPartition.succeedsWith(true)
-          _ <- env.service.ensurePartition
-        yield assertTrue(env.repository.createPartition.calls == List(PartitionRecord(TopologyService.DefaultPartition)))
-      },
       test("another replica that wrote the same partition first is not an error") {
-        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("kz")))
+        val env = new Env
         for
           _ <- env.repository.getPartitions.succeedsWith(Vector.empty)
           _ <- env.repository.createPartition.succeedsWith(false)
           result <- env.service.ensurePartition.either
         yield assertTrue(result.isRight)
       },
-      test("a central that has its partition writes nothing at start, whether the configuration names it or names none") {
-        ZIO
-          .foreach(List(Some("kz"), None)): configured =>
-            val env = new Env(TestCentralConfig.config.copy(partitionId = configured))
-            env.repository.getPartitions.succeedsWith(Vector(kz)) *> env.service.ensurePartition.either.map(_ -> env.repository.createPartition.calls)
-          .map(results => assertTrue(results.forall((result, written) => result.isRight && written.isEmpty)))
+      test("a central that has its partition writes nothing at start") {
+        val env = new Env
+        for
+          _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
+          result <- env.service.ensurePartition.either
+        yield assertTrue(result.isRight, env.repository.createPartition.calls.isEmpty)
       },
       test("a central configured with another partition than the one it has does not start, and writes no second one") {
-        val env = new Env(TestCentralConfig.config.copy(partitionId = Some("uz")))
+        val env = new Env(TestCentralConfig.config.copy(partitionId = "uz"))
         for
           _ <- env.repository.getPartitions.succeedsWith(Vector(kz))
           result <- env.service.ensurePartition.either
