@@ -284,7 +284,7 @@ object NativeAuthClient:
         case HttpAuthClient.useDpopNonce => ProtocolError.Misconfigured(s"a DPoP nonce was demanded at $endpoint that had just been issued")
 
   /** Built once per driver, over the [[HttpAuthClient]] it delegates the conversation to. The
-    * issuer is `targets.auth-url`, the same assumption `HttpAuthClient` makes for DPoP's `htu`
+    * issuer is `targets.issuer-url` (`targets.auth-url` without one), the same assumption `HttpAuthClient` makes for DPoP's `htu`
     * and the one edge's RFC 9207 check (`iss` against `native.issuer`) holds it to.
     */
   def make(
@@ -298,7 +298,7 @@ object NativeAuthClient:
       ZIO.fromEither(URL.decode(raw)).mapError(error => ProtocolError.Misconfigured(raw + ": " + error.getMessage))
     for
       base <- decode(targets.edgeUrl + "/native")
-      discovery <- decode(targets.authUrl + discoveryEndpoint)
+      discovery <- decode(targets.oidcUrl.stripSuffix("/") + discoveryEndpoint)
       endpoints <- Ref.make(Option.empty[NativeEndpoints])
       edgeNonce <- Ref.make(Option.empty[String])
       authNonce <- Ref.make(Option.empty[String])
@@ -306,7 +306,7 @@ object NativeAuthClient:
       auth,
       HttpExchange(client, requestTimeout),
       targets.edgeUrl.stripSuffix("/"),
-      targets.authUrl.stripSuffix("/"),
+      targets.oidcUrl.stripSuffix("/"),
       discovery,
       clients,
       endpoints,

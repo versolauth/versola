@@ -154,7 +154,7 @@ object SutSchema:
     ),
   )
 
-  /** Central's directory (§10 step 5; versolauth/versola#1041): the user, in no cell. Written directly rather than
+  /** Central's directory (§10 step 5; versolauth/versola#1041): the user and the cell that holds it (null without cells). Written directly rather than
     * through the outbox: the outbox exists to carry a user central created to auth, and the seeder writes both sides
     * itself, so there is nothing left to dispatch.
     */
@@ -163,6 +163,7 @@ object SutSchema:
     name = "user_directory",
     columns = List(
       SeededColumn("user_id", "uuid"),
+      SeededColumn("cell_id", "text"),
     ),
   )
 

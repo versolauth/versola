@@ -18,7 +18,8 @@ import zio.{Duration, UIO, ZIO, durationInt}
   * point is to have warmed what could be warmed, not to gate the campaign on the SUT answering,
   * which is the coordinator's and the first real call's business.
   *
-  * Plain GETs that need no credential and change nothing: auth's discovery document and edge's
+  * Plain GETs that need no credential and change nothing: the discovery document, read where the
+  * run calls the issuer (`targets.issuer-url`, else `auth` itself), and edge's
   * resource root (an unauthenticated request there is refused, which exercises the same path as a
   * refused one costs nothing and writes nothing). A request is made `rounds` times so the JIT sees
   * the path more than once.
@@ -29,7 +30,7 @@ object Warmup:
 
   def urls(targets: TargetsConfig): List[String] =
     List(
-      targets.authUrl.stripSuffix("/") + "/.well-known/openid-configuration",
+      targets.oidcUrl.stripSuffix("/") + "/.well-known/openid-configuration",
       targets.edgeUrl.stripSuffix("/") + "/resources/",
     )
 

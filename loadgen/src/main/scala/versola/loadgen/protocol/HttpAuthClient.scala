@@ -114,8 +114,8 @@ final class HttpAuthClient(
     * forwarded host header cannot make a proof minted for another origin validate there
     * (`TokenEndpointController.tokenEndpointUri`).
     *
-    * So this is the endpoint the driver dialled, which is correct only while `targets.auth-url`
-    * is the issuer auth publishes. Pointing a driver at an internal service address whose issuer
+    * So this is the endpoint the driver dialled, which is correct only while that address
+    * (`targets.issuer-url`, or `targets.auth-url` without one) is the issuer auth publishes. Pointing a driver at an internal service address whose issuer
     * is the public one refuses every proof -- which is why that refusal is
     * [[ProtocolError.Misconfigured]] below and not an SUT error: it is a whole campaign
     * measuring nothing, and it should read that way on the first request rather than as a 100%
@@ -554,7 +554,7 @@ object HttpAuthClient:
 
   def make(client: Client, targets: TargetsConfig, clients: ClientRegistry, requestTimeout: Duration): IO[ProtocolError, HttpAuthClient] =
     for
-      endpoints <- ZIO.fromEither(AuthEndpoints.from(targets.authUrl))
+      endpoints <- ZIO.fromEither(AuthEndpoints.from(targets.oidcUrl.stripSuffix("/")))
       nonce <- Ref.make(Option.empty[String])
     yield HttpAuthClient(HttpExchange(client, requestTimeout), endpoints, clients, nonce)
 

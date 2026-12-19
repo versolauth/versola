@@ -56,4 +56,11 @@ object WarmupSpec extends ZIOSpecDefault:
     test("asks only for things that need no credential and change nothing") {
       assertTrue(Warmup.urls(targets) == List("http://auth.test/.well-known/openid-configuration", "http://edge.test/resources/"))
     },
+    // What is warmed is the connection the run will use: with an issuer address no call of a driver goes to auth itself.
+    test("reads the discovery document at the issuer address when the run names one") {
+      assertTrue(
+        Warmup.urls(targets.copy(issuerUrl = Some("http://issuer.test/"))) ==
+          List("http://issuer.test/.well-known/openid-configuration", "http://edge.test/resources/"),
+      )
+    },
   ).provide(TestClient.layer) @@ TestAspect.sequential

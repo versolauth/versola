@@ -1,6 +1,7 @@
 package versola.loadgen.seed
 
 import versola.loadgen.seed.SutSchema.{SchemaOwner, SeededTable}
+import versola.util.RoutingKey
 import zio.{Chunk, Task, ZIO}
 
 import java.sql.Connection
@@ -49,6 +50,9 @@ object SutSchemaGuard:
       )
 
   /** One column as `information_schema` describes it. */
+  /** One database the pre-flight reads: whose schema it is and, for an `auth` of a deployment with cells, which cell's. */
+  final case class Target(owner: SchemaOwner, cell: Option[RoutingKey.CellId], connection: Connection)
+
   private case class ActualColumn(name: String, udtName: String, nullable: Boolean, hasDefault: Boolean)
 
   /** Checks every table [[SutSchema]] declares for this owner. The connection must be open
@@ -114,8 +118,13 @@ object SutSchemaGuard:
     * in front of it. Named rather than inlined so the wording is identical in the pre-flight
     * check and in the test that proves the check fires.
     */
-  def report(owner: SchemaOwner, findings: Chunk[Finding]): String =
-    s"The seeder is coupled to ${owner.service}'s schema (dev spec §3.4) and that schema has " +
+  def report(owner: SchemaOwner, findings: Chunk[Finding]): String = report(owner, None, findings)
+
+  /** [[report]] for one database of several: with cells there is an `auth` schema for each, and a finding has to say
+    * in which. */
+  def report(owner: SchemaOwner, cell: Option[RoutingKey.CellId], findings: Chunk[Finding]): String =
+    s"The seeder is coupled to ${owner.service}'s schema (dev spec §3.4) and that schema" +
+      cell.fold("")(id => s", in the database of cell $id,") + " has " +
       s"moved:\n" + findings.map(finding => "  - " + finding.message).mkString("\n") +
       "\nUpdate versola.loadgen.seed.SutSchema and SeedRows to match, then re-record " +
       s"${MigrationFingerprint.expectationResource}."

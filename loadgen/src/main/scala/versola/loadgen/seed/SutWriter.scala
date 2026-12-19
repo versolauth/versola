@@ -1,7 +1,7 @@
 package versola.loadgen.seed
 
 import versola.loadgen.seed.SutSchema.SchemaOwner
-import versola.util.IdentifierDirectory
+import versola.util.{IdentifierDirectory, RoutingKey}
 import zio.{Chunk, Task, ZIO}
 
 import java.time.Instant
@@ -16,8 +16,14 @@ import java.util.HexFormat
   * a trade anyone would take. The consequence is bounded and stated: a crash between the two
   * commits leaves one batch of users in auth that central's directory does not know about,
   * and the resume path's [[deleteRange]] removes them before rewriting the range.
+  *
+  * With cells (versolauth/versola#1080) there is one `auth` database for each cell, and a user's rows go to the one
+  * of its cell ([[SeededUser.cell]]). The same bound holds, one database more at a time: a crash leaves a batch in
+  * some of the cells and not in central, and the retry clears the range in every one of them.
+  *
+  * @param auth the `auth` database of each cell; one entry under `None` for a deployment without cells
   */
-final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, directoryKey: IdentifierDirectory.Key):
+final class SutWriter(auth: List[SutWriter.CellSink], central: CopySink, phonePrefix: String, directoryKey: IdentifierDirectory.Key):
 
   def write(
       seeded: Chunk[SeededUser],
@@ -28,15 +34,19 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
       warmSessions: Option[WarmSessionConfig],
   ): Task[Unit] =
     for
-      _ <- auth.atomically:
-        for
-          _ <- deleteRange(auth, SchemaOwner.Auth, from, until)
-          _ <- copy(auth, SutSchema.users, seeded.map(SeedRows.users))
-          _ <- copy(auth, SutSchema.userPasswords, withPasswords(seeded, now))
-          _ <- copy(auth, SutSchema.userRoles, seeded.map(SeedRows.userRoles(_, tenantId)))
-          _ <- copy(auth, SutSchema.passkeys, withPasskeys(seeded, now))
-          _ <- copy(auth, SutSchema.refreshTokens, withRefreshTokens(seeded, now, warmSessions))
-        yield ()
+      // The range is cleared in every cell before any of it is written, not cell by cell: under shares that changed
+      // since an earlier run an id may have been another cell's, and it must not be a user of two.
+      _ <- ZIO.foreachDiscard(auth)(target => target.sink.atomically(deleteRange(target.sink, SchemaOwner.Auth, from, until)))
+      _ <- ZIO.foreachDiscard(auth): target =>
+        val own = seeded.filter(_.cell == target.cell)
+        target.sink.atomically:
+          for
+            _ <- copy(target.sink, SutSchema.users, own.map(SeedRows.users))
+            _ <- copy(target.sink, SutSchema.userPasswords, withPasswords(own, now))
+            _ <- copy(target.sink, SutSchema.userRoles, own.map(SeedRows.userRoles(_, tenantId)))
+            _ <- copy(target.sink, SutSchema.passkeys, withPasskeys(own, now))
+            _ <- copy(target.sink, SutSchema.refreshTokens, withRefreshTokens(own, now, warmSessions))
+          yield ()
       _ <- central.atomically:
         for
           _ <- deleteRange(central, SchemaOwner.Central, from, until)
@@ -65,11 +75,12 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
       until: Long,
       warmSessions: WarmSessionConfig,
   ): Task[Unit] =
-    auth.atomically:
-      for
-        _ <- deleteRefreshTokens(auth, from, until)
-        _ <- copy(auth, SutSchema.refreshTokens, withRefreshTokens(seeded, now, Some(warmSessions)))
-      yield ()
+    ZIO.foreachDiscard(auth): target =>
+      target.sink.atomically:
+        for
+          _ <- deleteRefreshTokens(target.sink, from, until)
+          _ <- copy(target.sink, SutSchema.refreshTokens, withRefreshTokens(seeded.filter(_.cell == target.cell), now, Some(warmSessions)))
+        yield ()
 
   private def deleteRefreshTokens(sink: CopySink, from: Long, until: Long): Task[Unit] =
     val low = PopulationPlan.phoneOf(phonePrefix, from)
@@ -80,11 +91,11 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
 
   def analyze: Task[Unit] =
     ZIO.foreachDiscard(SutSchema.all): table =>
-      sinkFor(table.owner).execute(SutSchema.analyzeStatement(table))
+      ZIO.foreachDiscard(sinksFor(table.owner))(_.execute(SutSchema.analyzeStatement(table)))
 
-  private def sinkFor(owner: SchemaOwner): CopySink = owner match
-    case SchemaOwner.Auth => auth
-    case SchemaOwner.Central => central
+  private def sinksFor(owner: SchemaOwner): List[CopySink] = owner match
+    case SchemaOwner.Auth => auth.map(_.sink)
+    case SchemaOwner.Central => List(central)
 
   private def copy(sink: CopySink, table: SutSchema.SeededTable, rows: Chunk[String]): Task[Unit] =
     sink.copyIn(SutSchema.copyStatement(table), rows).flatMap: accepted =>
@@ -162,3 +173,7 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
           s"DELETE FROM user_directory WHERE user_id IN (SELECT user_id FROM identifier_directory " +
             s"WHERE kind = '${IdentifierDirectory.Phone}' AND mac IN (${macs.mkString(", ")}))",
         ).when(macs.nonEmpty).unit
+
+object SutWriter:
+  /** One `auth` database and the cell whose users it holds; `None` is the one `auth` of a deployment without cells. */
+  final case class CellSink(cell: Option[RoutingKey.CellId], sink: CopySink)

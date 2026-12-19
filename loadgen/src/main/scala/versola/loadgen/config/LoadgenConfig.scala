@@ -3,7 +3,7 @@ package versola.loadgen.config
 import versola.loadgen.antifraud.AntifraudConfig
 import versola.util.postgres.PostgresConfig
 import versola.util.postgres.given
-import versola.util.{Dpop, Secret, SecretConfig}
+import versola.util.{Dpop, RoutingKey, Secret, SecretConfig}
 import zio.Config
 import zio.Duration
 import zio.config.magnolia.DeriveConfig
@@ -154,9 +154,19 @@ case class TargetsConfig(
     /** The `auth` instances, when there is more than one (`role = antifraud` only: a session is given one of them in
       * turn and stays on it). Empty: just [[authUrl]], which every role still needs. */
     authUrls: List[String] = Nil,
+    /** The issuer address, where it is not [[authUrl]]: an `edge` that serves the issuer's pages and endpoints and
+      * sends each request to the cell it belongs to (versolauth/versola#1080). Set, it is where a driver and
+      * `role = provision` send everything a client finds through discovery (`/authorize`, `/challenge`, `/token`,
+      * `/logout`, the discovery document itself) and what a DPoP proof names as `htu`; a deployment with several cells
+      * has no other address that reaches every user. Absent: [[authUrl]], as a run always did. `role = antifraud`
+      * does not read it: it addresses each `auth` itself. */
+    issuerUrl: Option[String] = None,
 ):
   /** Every `auth` instance addressed: `auth-urls` when it is set, else `auth-url` alone. */
   def allAuthUrls: List[String] = if authUrls.nonEmpty then authUrls else List(authUrl)
+
+  /** Where the OpenID Connect endpoints are called: the issuer address when one is named, else `auth` itself. */
+  def oidcUrl: String = issuerUrl.getOrElse(authUrl)
 
 case class CoordinatorClientConfig(url: String, pollInterval: Duration)
 
@@ -260,7 +270,23 @@ case class PopulationConfig(
       * the ids of a population seeded before this existed.
       */
     idNamespace: String = "",
+    /** The cells of the deployment and the share of the population each holds (versolauth/versola#1080). Part of
+      * the plan and not of `seed`, because it is what makes the cell of a user a function of its id
+      * (`PopulationPlan.cellOf`): the seeder writes by it, and any other role can compute it without holding a
+      * database credential. Empty (the default): the deployment has one `auth` that names no cell, as before.
+      */
+    cells: List[PopulationCellConfig] = Nil,
 )
+
+/** One cell of the plan.
+  *
+  * @param id
+  *   the cell as its `auth` names itself (`cell-id`) and as it is registered in central
+  * @param share
+  *   the part of the population that lives in it; the shares sum to 1. The weights the cells are registered with
+  *   decide where a *new* user goes, so a plan that is meant to look like the deployment uses the same proportions
+  */
+case class PopulationCellConfig(id: RoutingKey.CellId, share: Double)
 
 object PopulationConfig:
   val DefaultPhonePrefix: String = "+49151"
@@ -647,7 +673,12 @@ case class SutDatabaseConfig(url: String, user: String, password: Config.Secret)
   *   users per `COPY` and per transaction. Also the granularity a crashed run resumes at.
   */
 case class SeedConfig(
-    auth: SutDatabaseConfig,
+    /** The database of the one `auth` of a deployment without cells. Absent exactly when [[cells]] is set. */
+    auth: Option[SutDatabaseConfig],
+    /** The database of each cell of `population.cells` (versolauth/versola#1080): a user's rows go to the database
+      * of its cell. Empty (the default) exactly when [[auth]] is set. The secrets below are not per cell: cells of one
+      * deployment share them, or central refuses to move a user between them. */
+    cells: List[SeedCellConfig] = Nil,
     central: SutDatabaseConfig,
     tenantId: String,
     passwordsSecret: Secret.Bytes16,
@@ -697,6 +728,13 @@ case class WarmSessionSeedConfig(
     audience: List[String],
 )
 
+/** Where one cell of the plan is written. `id` is a `population.cells[].id`. */
+case class SeedCellConfig(id: RoutingKey.CellId, auth: SutDatabaseConfig)
+
+/** One `auth` database the seeder writes, with the cell whose users go there; `None` is the one `auth` of a
+  * deployment without cells. */
+case class SeedTarget(cell: Option[RoutingKey.CellId], database: SutDatabaseConfig)
+
 object SeedConfig:
   /** Same idiom as [[CampaignPhaseConfig.validate]]'s: reject at decode time rather than hand the
     * seeder a number it cannot act on.
@@ -716,10 +754,27 @@ object SeedConfig:
     def positive(field: String, value: Int): Either[String, Unit] =
       Either.cond(value > 0, (), s"seed.$field must be positive, got $value")
 
+    val cellIds = config.cells.map(_.id)
     for
       _ <- positive("hash-parallelism", config.hashParallelism)
       _ <- positive("batch-size", config.batchSize)
+      _ <- Either.cond(
+        config.auth.isDefined != config.cells.nonEmpty,
+        (),
+        "seed names either 'auth' (a deployment without cells) or 'cells' (one database for each cell), not both and not neither",
+      )
+      _ <- Either.cond(
+        cellIds.distinct.size == cellIds.size,
+        (),
+        s"seed.cells[].id must be unique, got ${cellIds.mkString(", ")}",
+      )
     yield config
+
+  /** The `auth` databases a seed writes, in the order of the configuration. Never empty for a config that passed
+    * [[validate]]. */
+  def targets(config: SeedConfig): List[SeedTarget] =
+    config.auth.map(database => SeedTarget(cell = None, database = database)).toList ++
+      config.cells.map(cell => SeedTarget(cell = Some(cell.id), database = cell.auth))
 
   /** Anchored in the companion for the same reason [[StoreConfig]]'s is: deriving this needs a
     * `DeriveConfig` for `Secret.Bytes16` and one for `Config.Secret`, neither of which is in
