@@ -39,7 +39,7 @@ type CellGroup = 'placement' | 'addresses' | 'keys';
 
 /** What each state means for new users; a cell in any state still serves the users it holds. */
 const STATES: Array<{ id: CellState; label: string; text: string }> = [
-  { id: 'open', label: 'Open', text: 'New users are placed here, by the weight among the open cells of the region.' },
+  { id: 'open', label: 'Open', text: 'New users are placed here, by the weight among the open cells of the deployment.' },
   { id: 'closed', label: 'Closed', text: 'No new users. The users the cell holds are served as before.' },
   { id: 'draining', label: 'Draining', text: 'No new users, and the users it holds are being moved to other cells.' },
 ];
@@ -1265,7 +1265,7 @@ export class VersolaCellsList extends LitElement {
       ${this.renderSettingsBanner(cell)}
       <versola-record-card heading="Placement" subheading="Whether new users are placed in this cell, and its share of them." ?editable=${this.canManage} .body=${html`
         ${this.row('State', html`<div class="chips">${this.stateChip(cell)}</div><div class="hint">${state.text}</div>`)}
-        ${this.row('Weight', html`${cell.weight}<div class="hint">Its share of new users among the open cells of ${cell.regionId}.</div>`)}
+        ${this.row('Weight', html`${cell.weight}<div class="hint">Its share of new users among the open cells of the deployment.</div>`)}
       `} @edit=${() => dispatchRecordRoute(this, { edit: 'placement', create: false })}></versola-record-card>
 
       ${this.renderUsersCard(cell)}
@@ -1345,7 +1345,7 @@ export class VersolaCellsList extends LitElement {
         <div class="hint" id="cell-state-hint">${this.editorMode === 'edit' && this.openCell?.retirement ? 'The cell is being retired and stays closed. Cancel the retirement to open it.' : text}</div>
       </div>
       ${this.field('cell-weight', 'Weight *', this.draftWeight, this.weightError, value => this.draftWeight = value,
-        { hint: 'The share of new users among the open cells of the region. 0 takes none.' })}
+        { hint: 'The share of new users among the open cells of the deployment. 0 takes none.' })}
     `;
   }
 

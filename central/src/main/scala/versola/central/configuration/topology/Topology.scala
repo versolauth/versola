@@ -65,7 +65,7 @@ private[topology] object TopologyId:
 
 /** Whether new users are placed in a cell. A cell in any state still serves the users it holds. */
 enum CellState(val code: String):
-  /** Takes new users, by its weight among the open cells of its region. */
+  /** Takes new users, by its weight among the open cells of the deployment. */
   case Open extends CellState("open")
 
   /** Takes no new users. The state a cell has to be in before it is deleted. */
@@ -98,7 +98,7 @@ case class RegionRecord(
   *                cell without one
   * @param trustedCertificates the leaf certificates (PEM) the cell's endpoints are pinned by; several, so that a
   *                            certificate can be replaced without a gap
-  * @param weight the cell's share of new users among the open cells of its region; `0` takes none
+  * @param weight the cell's share of new users among the open cells of the deployment; `0` takes none
   * @param publicKeys the public RSA JWKs the cell's `auth` signs its calls to central with (#1050): one, or two while a
   *                   key is being replaced. Central takes a call to be the cell's when the key that verifies its token is
   *                   here, so a key is in no other cell, no edge and not the configured `auth`
@@ -115,9 +115,10 @@ case class CellRecord(
 ) derives Schema, JsonCodec
 
 /** Where a user nobody placed yet is created (versolauth/versola#547, D8): a weighted choice over the open cells, so
-  * that adding a cell is a change of weights and no user moves. An edge makes the same choice for a registration it
-  * takes, among the cells of its own region; this is the one central makes for a user an administrator creates, which
-  * comes from no region.
+  * that adding a cell is a change of weights and no user moves. An edge makes the same choice for the cell that
+  * serves the first page of a sign-in, among the cells of its own region; this is the one central makes for a user an
+  * administrator creates. The home cell of a person who registers is named by [[versola.central.users.UserService]]'s
+  * keyed hash of the address, over the cells of the deployment.
   */
 object CellPlacement:
 

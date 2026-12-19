@@ -8575,7 +8575,7 @@ components:
         weight:
           type: integer
           minimum: 0
-          description: The cell's share of new users among the open cells of its region.
+          description: The cell's share of new users among the open cells of the deployment, whatever their region.
         publicKeys:
           type: array
           minItems: 1

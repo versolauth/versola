@@ -488,7 +488,7 @@ export interface Cell {
   /** The leaf certificates (PEM) the cell's endpoints are pinned by. */
   trustedCertificates: string[];
   state: CellState;
-  /** The cell's share of new users among the open cells of its region. */
+  /** The cell's share of new users among the open cells of the deployment. */
   weight: number;
   /** One public RSA JWK, or two while a key is being replaced: what the cell signs its calls to central with. The first is the one
    *  other cells encrypt to. Required by central on create and edit. */
