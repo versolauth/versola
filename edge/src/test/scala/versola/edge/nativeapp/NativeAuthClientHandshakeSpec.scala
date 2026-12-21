@@ -244,15 +244,12 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           response.rawHeader("Location").isEmpty,
         )
     },
-    test("an answer over one mebibyte fails the call and is never handed over as content") {
+    test("an answer over one mebibyte is buffered whole and relayed") {
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString), OversizePrefix)
-          outcome <- client.token(MobileApp, material(clientCertificate), form("grant_type" -> "refresh_token"), Headers.empty).exit
-        yield assertTrue(
-          outcome.isFailure,
-          outcome.causeOption.flatMap(_.failureOption).exists(_.getMessage.contains("more than")),
-        )
+          relayed <- client.token(MobileApp, material(clientCertificate), form("grant_type" -> "refresh_token"), Headers.empty)
+        yield assertTrue(relayed.body.size == OversizeBytes)
     },
     test("without a native block there is nothing to call") {
       secured: listening =>
