@@ -123,6 +123,9 @@ object CellRebalanceSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2
           .label(s"it moved two users and has none left: ${done.map(_.toJson)}") &&
         assertTrue(leftCount == held - 2, number(left, "moving").contains(0L))
           .label(s"cell 2 holds two users fewer than the $held it held: $leftCount, ${left.toJson}") &&
+        // a cell of a few users is counted, not estimated: the estimate is for a cell past the cap of the count
+        assertTrue(left.get("usersMore").contains(Json.Bool(false)), number(left, "usersEstimate").isEmpty)
+          .label(s"the count of cell 2 is exact, and it carries no estimate: ${left.toJson}") &&
         // The users are taken from the whole cell, which holds users of other cases too, so which of the three moved is not said: at most two did.
         assertTrue(placed.count(_.contains(s.first.id)) <= 2, placed.forall(cell => cell.contains(s.first.id) || cell.contains(s.second.id)))
           .label(s"of the three users at most two are in cell 1, the others in cell 2: $placed") &&

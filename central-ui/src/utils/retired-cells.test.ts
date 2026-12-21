@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RetiredCell } from '../types';
-import { heldUsersSentence, heldUsersText } from './capped-users';
+import { heldUsersSentence, heldUsersText, roundedEstimate, usersEstimated, usersLeft } from './capped-users';
 import { heldRetiredCells, releaseBlock, releaseDialogText, releaseFailureText, releasing } from './retired-cells';
 
 const retired = (cellId: string, users: number, extra: Partial<RetiredCell> = {}): RetiredCell =>
@@ -24,6 +24,29 @@ describe('retired cells', () => {
     expect(heldUsersSentence(retired('a', 1))).toBe('1 user');
     expect(heldUsersSentence(retired('a', 7))).toBe('7 users');
     expect(heldUsersSentence(retired('a', 10000, { usersMore: true }))).toBe('more than 10,000 users');
+  });
+
+  it('writes the estimate central has of a capped count as "about", rounded to three digits', () => {
+    const estimated = { users: 10000, usersMore: true, usersEstimate: 2483117 };
+    expect(roundedEstimate(2483117)).toBe(2480000);
+    expect(roundedEstimate(83499)).toBe(83500);
+    expect(roundedEstimate(10450)).toBe(10500);
+    expect(heldUsersText(estimated)).toBe('about 2,480,000');
+    expect(heldUsersSentence(estimated)).toBe('about 2,480,000 users');
+    expect(usersEstimated(estimated)).toBe(true);
+    expect(usersLeft(estimated)).toBe(2480000);
+  });
+
+  it('shows no estimate for an exact count, for a missing one, and for one that is not above the count', () => {
+    expect(heldUsersText({ users: 340, usersMore: false, usersEstimate: 90000 })).toBe('340');
+    expect(usersLeft({ users: 340, usersMore: false, usersEstimate: 90000 })).toBe(340);
+    for (const usersEstimate of [undefined, null, 10000, 700]) {
+      const capped = { users: 10000, usersMore: true, usersEstimate };
+      expect(heldUsersText(capped)).toBe('10,000+');
+      expect(heldUsersSentence(capped)).toBe('more than 10,000 users');
+      expect(usersEstimated(capped)).toBe(false);
+      expect(usersLeft(capped)).toBeUndefined();
+    }
   });
 
   it('blocks a second order while releasing, and says why', () => {

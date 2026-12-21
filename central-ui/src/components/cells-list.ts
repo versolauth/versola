@@ -30,7 +30,7 @@ import type { ApiError } from '../utils/central-api';
 import { heirCandidates, retirementFailureText, retirementPercent, retirementProgressText, retirementRefusalText } from '../utils/retirement';
 import { moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftCappedText, timeLeftText } from '../utils/rebalance';
 import { moveBlockersText } from '../utils/user-moves';
-import { heldUsersSentence, heldUsersText } from '../utils/capped-users';
+import { heldUsersSentence, heldUsersText, usersEstimated, usersLeft } from '../utils/capped-users';
 import { heldRetiredCells, releaseBlock, releaseDialogText, releaseFailureText, releasing } from '../utils/retired-cells';
 import './user-moves-list';
 
@@ -807,7 +807,7 @@ export class VersolaCellsList extends LitElement {
       title: 'Delete a lost cell',
       messagePrefix: 'Delete cell ',
       messageSubject: cell.id,
-      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. ${cell.usersMore ? `More than ${cell.users.toLocaleString('en-US')} users` : `The ${cell.users} user(s)`} the directory still places in it stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
+      messageSuffix: ` as lost? Use this only when the cell is gone for good, with its database. ${cell.usersMore ? `${heldUsersSentence(cell).replace(/^./, first => first.toUpperCase())}` : `The ${cell.users} user(s)`} the directory still places in it stay in the directory and cannot sign in, and their emails, phones and logins stay taken until they are released under Deleted cells. A working cell is retired by moving its users out instead.${audit ? ` ${audit.text}` : ''}`,
       confirmLabel: 'Delete as lost',
       acknowledgement: audit?.acknowledgement,
     });
@@ -1104,9 +1104,9 @@ export class VersolaCellsList extends LitElement {
         subheading=${draining ? 'The users of this cell are being moved to the other cells of its partition.' : 'The users the directory places in this cell, and the moves that leave it.'} .body=${html`
         ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
         ${this.moveBlockers(cell)}
-        ${this.row(draining ? 'Users left' : 'Users', html`${heldUsersText(cell)}`)}
+        ${this.row(draining ? 'Users left' : 'Users', html`${heldUsersText(cell)}${usersEstimated(cell) ? html`<div class="hint">An estimate from the statistics of the directory's database: it can lag behind after many users moved. The count is exact once 10,000 or fewer are left.</div>` : ''}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
-        ${draining ? this.timeLeftRows(cell.users, cell, cell.usersMore) : ''}
+        ${draining ? this.timeLeftRows(usersLeft(cell) ?? cell.users, cell, usersLeft(cell) === undefined) : ''}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
         ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}
         ${cell.auditHistory && holdsAuditHistory(cell)
@@ -1125,7 +1125,7 @@ export class VersolaCellsList extends LitElement {
    *  while it is unknown (nobody left lately). */
   private timeLeftRows(remaining: number, cell: CellStatus, remainingCapped = false) {
     const rate = moveRateText(cell.movedPerMinute);
-    // more users than were counted: how many are left is not known, so no time is promised from the rate
+    // more users than were counted, and no estimate of them: how many are left is not known, so no time is promised from the rate
     const left = remainingCapped ? (rate ? timeLeftCappedText(remaining) : '') : timeLeftText(remaining, cell.movedPerMinute);
     if (!left) return '';
     return html`${this.row('Rate', html`${rate}<div class="hint">Over the last few minutes; the same on every instance of central.</div>`)}

@@ -197,6 +197,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
           stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
             users = 0,
             usersMore = false,
+            usersEstimate = None,
             moving = 0,
             departures = None,
             drainBlocked = None,
@@ -267,8 +268,9 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
           stubs.topology.cellStatuses.succeedsWith(
             Map(
               cell.id -> CellStatus(
-                users = 12,
-                usersMore = false,
+                users = 10000,
+                usersMore = true,
+                usersEstimate = Some(83000L),
                 moving = 3,
                 departures =
                   Some(AuthClient.DeparturesSummary(
@@ -294,8 +296,9 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
           val kz1 = body.fields.collectFirst { case ("cells", Json.Arr(cells)) => cells.head.asInstanceOf[Json.Obj] }.get
           def field(name: String) = kz1.fields.collectFirst { case (`name`, value) => value }
           assertTrue(
-            field("users").contains(Json.Num(12)),
-            field("usersMore").contains(Json.Bool(false)),
+            field("users").contains(Json.Num(10000)),
+            field("usersMore").contains(Json.Bool(true)),
+            field("usersEstimate").contains(Json.Num(83000)),
             field("moving").contains(Json.Num(3)),
             field("tokens").contains(Json.Num(4)),
             field("sessions").contains(Json.Num(6)),
@@ -317,6 +320,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
           stubs.topology.cellStatuses.succeedsWith(Map(cell.id -> CellStatus(
             users = 5,
             usersMore = false,
+            usersEstimate = None,
             moving = 0,
             departures = None,
             drainBlocked = None,
@@ -393,6 +397,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
               cell.id -> CellStatus(
                 users = 1,
                 usersMore = false,
+                usersEstimate = None,
                 moving = 0,
                 departures = None,
                 drainBlocked = Some("settings_differ"),
@@ -514,6 +519,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
               cell.id -> CellStatus(
                 users = 0,
                 usersMore = false,
+                usersEstimate = None,
                 moving = 0,
                 departures = None,
                 drainBlocked = None,
@@ -629,6 +635,7 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
               cell.id -> CellStatus(
                 users = 0,
                 usersMore = false,
+                usersEstimate = None,
                 moving = 0,
                 departures = None,
                 drainBlocked = None,

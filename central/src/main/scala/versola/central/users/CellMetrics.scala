@@ -10,7 +10,8 @@ import zio.{Ref, Schedule, UIO, URLayer, ZIO, ZLayer}
   *
   *  - `central_cells{state}`: how many cells are `open`, `closed` and `draining`;
   *  - `central_cell_users_remaining{cell}`: for a cell that is being drained, the users the directory still places in it, counted up to [[RetiredCell.HeldCap]] (a
-  *    larger cell stays at the cap until fewer are left: whether it empties is read from the moves that finish out of it); for a cell that a rebalance is
+  *    larger cell reports the store's estimate, [[UserRepository.estimateInCell]], which moves only when the store gathers its statistics again, and
+  *    the cap when there is no estimate: whether such a cell empties is read from the moves that finish out of it); for a cell that a rebalance is
   *    moving users out of, what the rebalance has not moved yet ([[CellRebalanceStatus.remaining]]). Only those cells have a series, so the number of series
   *    is bounded by the number of cells; a cell that stops being drained or rebalanced is set to 0 once and is not read again.
   */
@@ -45,7 +46,14 @@ object CellMetrics:
         _ <- ZIO.foreachDiscard(CellState.values)(state => cells.tagged(MetricLabel("state", state.code)).set(all.count(_.state == state).toDouble))
         moving <- rebalances.listRunning
         draining <- ZIO.foreach(all.filter(_.state == CellState.Draining)): cell =>
-          users.countInCellUpTo(cell.id, withUnplaced = config.auth.cellId.contains(cell.id), cap = RetiredCell.HeldCap.toLong).map(cell.id -> _)
+          val withUnplaced = config.auth.cellId.contains(cell.id)
+          users.countInCellUpTo(cell.id, withUnplaced = withUnplaced, cap = RetiredCell.HeldCap + 1L).flatMap: counted =>
+            if HeldUsers.of(counted).more then
+              // past the cap the store's estimate, and the cap when it has none or it cannot be read: the gauge is published either way
+              users.estimateInCell(cell.id, withUnplaced = withUnplaced).map(HeldUsers.shownEstimate)
+                .catchAllCause(cause => ZIO.logWarningCause(s"the estimate of the users of cell '${cell.id}' could not be read", cause).as(None))
+                .map(estimate => cell.id -> estimate.getOrElse(RetiredCell.HeldCap.toLong))
+            else ZIO.succeed(cell.id -> counted)
         // a cell that is draining is moving everybody, which a rebalance of it is refused for, so a cell is named once
         counts = draining.toMap ++ moving.filter(status => all.exists(_.id == status.rebalance.fromCell)).map(status =>
           status.rebalance.fromCell -> status.remaining,

@@ -465,7 +465,7 @@ const cellsState: MockState = {
   partitions: [{ id: 'kz' }],
   regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
   cells: [
-    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240, handoffKey: { keyId: '4f9c1e07a3b25d86c0e1f7a9d2b43856', since: '2026-11-20T10:00:00Z', next: '2026-12-20T09:45:00Z' } },
+    { id: 'kz-1', regionId: 'almaty', internalUrl: 'http://auth-kz-1.internal.example.com:9003', mtlsUrl: 'https://auth-kz-1.internal.example.com:9008', trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-1-2026')], users: 18240, usersEstimate: 18240, handoffKey: { keyId: '4f9c1e07a3b25d86c0e1f7a9d2b43856', since: '2026-11-20T10:00:00Z', next: '2026-12-20T09:45:00Z' } },
     { id: 'kz-2', regionId: 'almaty', internalUrl: 'http://auth-kz-2.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'draining', weight: 0, publicKeys: [exampleKey('kz-2-2026')], users: 340, handoffKey: { keyId: '9a2d7b41c6e083f5a1d94c2e7b60f318', since: '2026-11-12T08:30:00Z' }, tokens: 12, sessions: 7, tokensUntil: '2026-12-01T10:00:00Z' },
     { id: 'kz-3', regionId: 'astana', internalUrl: 'http://auth-kz-3.internal.example.com:9003', mtlsUrl: null, trustedCertificates: [], state: 'open', weight: 100, publicKeys: [exampleKey('kz-3-2026')], users: 9120, handoffKey: { keyId: 'c7e5a09d3f1b4268e0a7d513c9f2b684', since: '2026-11-25T14:10:00Z' } },
   ],
@@ -1028,7 +1028,7 @@ const consoleShots: DocsShot[] = [
       await page.getByRole('button', { name: 'Actions for kz-1' }).click();
       await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
       const dialog = page.getByRole('dialog', { name: 'Move users out of kz-1' });
-      await expect(dialog).toContainText('The cell holds more than 10,000 users.');
+      await expect(dialog).toContainText('The cell holds about 18,200 users.');
       await dialog.getByLabel('Number of users').fill('500');
       await dialog.getByLabel('Target cell (Optional)').selectOption('kz-3');
     },

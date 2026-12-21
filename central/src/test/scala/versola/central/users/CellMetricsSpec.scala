@@ -32,7 +32,12 @@ object CellMetricsSpec extends ZIOSpecDefault, ZIOStubs:
   private def remaining(cell: String) = Metric.gauge("central_cell_users_remaining").tagged(MetricLabel("cell", cell)).value.map(_.value)
   private def cells(state: CellState) = Metric.gauge("central_cells").tagged(MetricLabel("state", state.code)).value.map(_.value)
 
-  private class Fixture(all: Vector[CellRecord], held: Map[String, Long], rebalances: Vector[CellRebalanceStatus]):
+  private class Fixture(
+      all: Vector[CellRecord],
+      held: Map[String, Long],
+      rebalances: Vector[CellRebalanceStatus],
+      estimates: Map[String, Long] = Map.empty,
+  ):
     val topology = stub[TopologyRepository]
     val users = stub[UserRepository]
     val store = stub[CellRebalanceRepository]
@@ -40,6 +45,7 @@ object CellMetricsSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- topology.getCells.succeedsWith(all)
         _ <- users.countInCellUpTo.returnsZIO((cell, _, cap) => ZIO.succeed(held.getOrElse(cell, 0L).min(cap)))
+        _ <- users.estimateInCell.returnsZIO((cell, _) => ZIO.succeed(estimates.get(cell)))
         // the store answers for the running ones only: a finished rebalance is not read
         _ <- store.listRunning.succeedsWith(rebalances.filter(_.rebalance.state == RebalanceState.Running))
         live <- ZIO.service[CellMetrics].provide(
@@ -80,7 +86,34 @@ object CellMetricsSpec extends ZIOSpecDefault, ZIOStubs:
         counted = f.users.countInCellUpTo.calls.map(_._1)
       yield assertTrue(draining == 1234.0, counted == List(CellId("dr-a")))
     },
-    test("a draining cell of more users than are counted reports the cap: the gauge never costs a count of the whole cell") {
+    test("a draining cell of more users than are counted reports the store's estimate of them, and a smaller cell is not estimated") {
+      val f = Fixture(
+        Vector(cell("dr-est", CellState.Draining), cell("dr-small", CellState.Draining)),
+        held = Map("dr-est" -> 2500000L, "dr-small" -> 40L),
+        rebalances = Vector.empty,
+        estimates = Map("dr-est" -> 2480000L, "dr-small" -> 900000L),
+      )
+      for
+        metrics <- f.metrics
+        _ <- metrics.report
+        large <- remaining("dr-est")
+        small <- remaining("dr-small")
+      yield assertTrue(large == 2480000.0, small == 40.0, f.users.estimateInCell.calls.map(_._1) == List(CellId("dr-est")))
+    },
+    test("a draining cell past the cap whose estimate is not above the cap reports the cap: the count says there are more than that") {
+      val f = Fixture(
+        Vector(cell("dr-stale", CellState.Draining)),
+        held = Map("dr-stale" -> 2500000L),
+        rebalances = Vector.empty,
+        estimates = Map("dr-stale" -> 700L),
+      )
+      for
+        metrics <- f.metrics
+        _ <- metrics.report
+        draining <- remaining("dr-stale")
+      yield assertTrue(draining == RetiredCell.HeldCap.toDouble)
+    },
+    test("a draining cell of more users than are counted, with no estimate, reports the cap: the gauge never costs a count of the whole cell") {
       val f = Fixture(
         Vector(cell("dr-big", CellState.Draining)),
         held = Map("dr-big" -> 2500000L),
@@ -92,7 +125,7 @@ object CellMetricsSpec extends ZIOSpecDefault, ZIOStubs:
         draining <- remaining("dr-big")
       yield assertTrue(
         draining == RetiredCell.HeldCap.toDouble,
-        f.users.countInCellUpTo.calls.map(_._3) == List(RetiredCell.HeldCap.toLong),
+        f.users.countInCellUpTo.calls.map(_._3) == List(RetiredCell.HeldCap + 1L),
       )
     },
     test("a cell under a rebalance reports what the rebalance has not moved, and a finished or stopped rebalance reports nothing") {

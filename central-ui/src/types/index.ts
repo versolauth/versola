@@ -509,6 +509,8 @@ export interface CellStatus extends Cell {
   /** How many users the directory places in the cell, counted up to a cap (10,000); `usersMore` says there are more. */
   users: number;
   usersMore: boolean;
+  /** About how many there are when `usersMore`: central's estimate from the statistics of the directory's database, which may lag. Absent when it has none. */
+  usersEstimate?: number | null;
   /** How many moves that leave the cell are not finished. */
   moving: number;
   /** The refresh tokens of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */

@@ -1534,7 +1534,7 @@ export async function fetchTopology(): Promise<Topology> {
   return {
     partitions: sortById(response.partitions),
     regions: sortById(response.regions),
-    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, usersMore: cell.usersMore ?? false, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null, handoffKey: cell.handoffKey ?? null }))),
+    cells: sortById(response.cells.map(cell => ({ ...cell, mtlsUrl: cell.mtlsUrl ?? null, publicKeys: cell.publicKeys ?? [], users: cell.users ?? 0, usersMore: cell.usersMore ?? false, usersEstimate: cell.usersEstimate ?? null, moving: cell.moving ?? 0, auditHistory: cell.auditHistory ?? null, handoffKey: cell.handoffKey ?? null }))),
     retiredCells: (response.retiredCells ?? []).map(retired => ({ ...retired, users: retired.users ?? 0, usersMore: retired.usersMore ?? false })),
   };
 }

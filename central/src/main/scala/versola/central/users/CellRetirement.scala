@@ -94,6 +94,10 @@ object HeldUsers:
   /** @param counted the count as it was read with a limit of `HeldCap + 1` */
   def of(counted: Long): HeldUsers = HeldUsers(users = counted.min(RetiredCell.HeldCap.toLong), more = counted > RetiredCell.HeldCap)
 
+  /** The estimate of a cell that was counted past the cap, as it is shown ([[UserRepository.estimateInCell]]): an estimate that is not above the cap
+    * contradicts the count, which is exact (the statistics are older than the count), so it is not shown. */
+  def shownEstimate(estimate: Option[Long]): Option[Long] = estimate.filter(_ > RetiredCell.HeldCap)
+
 object RetiredCell:
   /** The users of a deleted cell are counted up to this many: the number is for an operator to read, and a count of every row of a cell of millions
     * is not worth a poll of the console. */

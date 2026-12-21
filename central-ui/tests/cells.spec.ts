@@ -1940,6 +1940,34 @@ test('a draining cell with more users than counted shows the rate and no time es
   await expect(exact).not.toContainText('fewer than 10,000');
 });
 
+test('a cell past the cap with an estimate shows "about" in the table and the record, says it is an estimate, and gives a time left from it', async ({ page }) => {
+  const estimated = { ...capped(), usersEstimate: 83217 };
+  const state = { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, ...estimated } : item.id === 'kz-2' ? { ...item, ...estimated, movedPerMinute: 10 } : item) };
+  await loadAdminApp(page, { path: cellsPath, state });
+
+  const table = page.locator('versola-data-table').first();
+  await expect(table.getByRole('row').filter({ hasText: 'kz-1' })).toContainText('about 83,200');
+  await expect(table.getByRole('row').filter({ hasText: 'kz-1' })).not.toContainText('10,000+');
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  const users = panel(page, 'kz-1').getByRole('region', { name: 'Users and moves' });
+  await expect(users).toContainText('about 83,200');
+  await expect(users).toContainText('An estimate from the statistics of the directory\'s database');
+  expect(await axe(page)).toEqual([]);
+
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+  const progress = panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' });
+  await expect(progress).toContainText('about 83,200');
+  // 83,200 users at 10 a minute
+  await expect(progress).toContainText('about 6 days left at the current rate');
+  await expect(progress).not.toContainText('fewer than 10,000 users are left');
+});
+
+test('an estimate that is not above the count is not shown: the cell stays 10,000+', async ({ page }) => {
+  const state = { ...busy, cells: busy.cells.map(item => item.id === 'kz-1' ? { ...item, ...capped(), usersEstimate: 700 } : item) };
+  await loadAdminApp(page, { path: cellsPath, state });
+  await expect(page.locator('versola-data-table').first().getByRole('row').filter({ hasText: 'kz-1' })).toContainText('10,000+');
+});
+
 test('a capped cell without a known rate shows neither rate nor estimate', async ({ page }) => {
   await loadAdminApp(page, { path: cellsPath, state: { ...busy, cells: busy.cells.map(item => item.id === 'kz-2' ? { ...item, ...capped() } : item) } });
   await page.getByRole('button', { name: 'Open cell kz-2' }).click();

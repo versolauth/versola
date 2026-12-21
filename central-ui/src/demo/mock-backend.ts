@@ -51,7 +51,7 @@ type CellDto = {
   id: string; regionId: string; internalUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
   publicKeys?: Array<Record<string, unknown>>;
   /** What the topology adds to a cell: the users the directory places in it, the carried refresh tokens it reports (0 when absent; `null`: it did not answer), a blocked drain. */
-  users?: number; usersMore?: boolean; tokens?: number | null; tokensUntil?: string;
+  users?: number; usersMore?: boolean; usersEstimate?: number; tokens?: number | null; tokensUntil?: string;
   /** The carried browser sessions it reports (0 when absent; `null`: it did not answer), and a retirement in progress or failed. */
   sessions?: number | null; retirement?: { id: string; heir: string; state: 'running' | 'failed'; copied: number; total: number | null; failure: string | null; startedAt: string; updatedAt: string } | null; drainBlocked?: 'no_open_cell' | 'settings_differ' | 'cell_unavailable';
   /** With `settings_differ`: the names the draining cell differs in. */
@@ -1654,6 +1654,8 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         // central counts the users of a cell up to 10,000 only
         users: Math.min(cell.users ?? 0, 10000),
         usersMore: (cell.usersMore ?? false) || (cell.users ?? 0) > 10000,
+        // an estimate only when the state names one: central has none for a table whose statistics were never gathered
+        ...(cell.usersEstimate === undefined ? {} : { usersEstimate: cell.usersEstimate }),
         moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
         settingsDiffer: cell.settingsDiffer ?? [],
         drainBlockedSettings: cell.drainBlockedSettings ?? [],

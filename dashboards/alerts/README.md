@@ -173,7 +173,7 @@ after its `for` and stayed silent in the healthy one. That evaluator is not Prom
 
 | Alert | Fires when | For | Severity |
 | --- | --- | --- | --- |
-| `CellDrainStalled` | `central_cell_users_remaining` of a draining (or rebalancing) cell is above 0, was above 0 30 minutes ago, and no move out of the cell finished well in those 30 minutes (`central_user_moves_finished_total{outcome="done", cell}`); the number left is not compared, it is counted up to 10000 | none | warning |
+| `CellDrainStalled` | `central_cell_users_remaining` of a draining (or rebalancing) cell is above 0, was above 0 30 minutes ago, and no move out of the cell finished well in those 30 minutes (`central_user_moves_finished_total{outcome="done", cell}`); the number left is not compared: past 10000 it is an estimate from the statistics of the directory's database, which moves only when PostgreSQL gathers them again (10000 when there is no estimate) | none | warning |
 | `UserMoveParked` | `central_user_moves{phase="flipped"}` above 0: the directory names the target, and dropping the source's rows does not finish | 30m | warning |
 | `UserMovesStalled` | moves are in progress (`central_user_moves` above 0) and `central_user_moves_finished_total` did not grow in an hour | 30m | warning |
 | `UserMovesFailing` | `central_user_moves_finished_total{outcome="failed"}` grew in 30 minutes: a move was abandoned, the user stays in the source cell | none | warning |

@@ -25,6 +25,12 @@ trait UserRepository:
     * one costs seconds. */
   def countInCellUpTo(cell: CellId, withUnplaced: Boolean, cap: Long): Task[Long]
 
+  /** About how many users the directory places in `cell` (and in no cell, when `withUnplaced`), from the statistics the store keeps of the directory: no
+    * row of the cell is read, so the cost does not grow with the cell. None when the store has no such number for the cell. The number is as old as
+    * those statistics: after many users changed cell it stays what it was until the store gathers them again, and may be wrong by any amount until then.
+    * It is for an operator to read where the exact count stops ([[countInCellUpTo]]); nothing is decided on it. */
+  def estimateInCell(cell: CellId, withUnplaced: Boolean): Task[Option[Long]]
+
   /** How many users the directory places in each cell that was deleted (`retired_cells`), counted up to `cap` each; a deleted cell that holds none is
     * not in the answer. Those are the users of cells deleted as lost. */
   def countInRetiredCells(cap: Int): Task[Map[CellId, Long]]

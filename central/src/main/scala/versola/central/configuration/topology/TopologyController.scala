@@ -336,7 +336,10 @@ case class TopologyResponse(
 
 /** A cell as the console reads it: the record, and what the cell's users and moves add to it (versolauth/versola#1051).
   *
-  * @param users how many users the directory places in the cell
+  * @param users how many users the directory places in the cell, counted up to a cap (10 000)
+  * @param usersMore there are more than `users`
+  * @param usersEstimate about how many there are when `usersMore`: an estimate from the statistics of the directory's database, which may be stale;
+  *   absent when there is none
   * @param moving how many moves that leave the cell are unfinished
   * @param tokens refresh tokens of moved users the cell still answers `moved` for, from the cell's own report; absent when the
   *   cell did not answer
@@ -367,6 +370,7 @@ case class CellResponse(
     publicKeys: List[Json.Obj],
     users: Long,
     usersMore: Boolean,
+    usersEstimate: Option[Long],
     moving: Long,
     tokens: Option[Long],
     sessions: Option[Long],
@@ -419,6 +423,7 @@ object CellResponse:
       publicKeys = cell.publicKeys,
       users = status.fold(0L)(_.users),
       usersMore = status.exists(_.usersMore),
+      usersEstimate = status.flatMap(_.usersEstimate),
       moving = status.fold(0L)(_.moving),
       tokens = status.flatMap(_.departures).map(_.tokens),
       sessions = status.flatMap(_.departures).map(_.sessions),

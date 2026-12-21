@@ -60,8 +60,64 @@ object PostgresUserRepositorySpec extends PostgresSpec, UserRepositorySpec:
       )
     }.unit
 
+  private def placedUser(env: UserRepositorySpec.Env, n: Int, cell: Option[CellId]) =
+    val id = UserId(UUID.fromString(f"00000000-0000-0000-0001-$n%012d"))
+    env.repository.create(
+      user = UserDirectoryRecord(id, cell),
+      identifiers = Nil,
+      event = OutboxEvent.UpsertUser(userId = id, version = UUID.randomUUID(), email = None, phone = None, login = None),
+      eventId = UUID.randomUUID(),
+    ).as(id)
+
+  private val estimatedCell = CellId("kz-est-1")
+  private val otherEstimatedCell = CellId("kz-est-2")
+
   override def implementationCases(env: UserRepositorySpec.Env) =
     List(
+      test(
+        "estimateInCell is what the statistics of the last ANALYZE say of the cell, with the users of no cell when asked to, and none for a cell they do not name",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- ZIO.foreachDiscard(1 to 3)(n => placedUser(env, n, Some(estimatedCell)))
+          _ <- ZIO.foreachDiscard(4 to 5)(n => placedUser(env, n, Some(otherEstimatedCell)))
+          _ <- ZIO.foreachDiscard(6 to 7)(n => placedUser(env, n, None))
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          cell <- env.repository.estimateInCell(estimatedCell, withUnplaced = false)
+          withUnplaced <- env.repository.estimateInCell(estimatedCell, withUnplaced = true)
+          other <- env.repository.estimateInCell(otherEstimatedCell, withUnplaced = false)
+          unknown <- env.repository.estimateInCell(CellId("kz-est-none"), withUnplaced = false)
+          unknownWithUnplaced <- env.repository.estimateInCell(CellId("kz-est-none"), withUnplaced = true)
+        yield assertTrue(
+          cell.contains(3L),
+          withUnplaced.contains(5L),
+          other.contains(2L),
+          unknown.isEmpty,
+          unknownWithUnplaced.contains(2L),
+        )
+      },
+      test(
+        "estimateInCell is as old as the statistics: users that left the cell after the last ANALYZE are still in it, which is why nothing decides on it",
+      ) {
+        for
+          xa <- ZIO.service[TransactorZIO]
+          ids <- ZIO.foreach((1 to 4).toList)(n => placedUser(env, n, Some(estimatedCell)))
+          _ <- ZIO.foreachDiscard(5 to 6)(n => placedUser(env, n, Some(otherEstimatedCell)))
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          _ <- xa.connect(sql"UPDATE user_directory SET cell_id = ${otherEstimatedCell: String} WHERE user_id = ${ids.head}".update.run())
+          stale <- env.repository.estimateInCell(estimatedCell, withUnplaced = false)
+          exact <- env.repository.countInCellUpTo(estimatedCell, withUnplaced = false, cap = 100L)
+          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
+          fresh <- env.repository.estimateInCell(estimatedCell, withUnplaced = false)
+        yield assertTrue(stale.contains(4L), exact == 3L, fresh.contains(3L))
+      },
+      test("estimateInCell has no number for a table whose statistics were never gathered") {
+        for
+          // `beforeEach` truncated the table, which leaves it as one that was never analysed
+          _ <- ZIO.foreachDiscard(1 to 3)(n => placedUser(env, n, Some(estimatedCell)))
+          estimate <- env.repository.estimateInCell(estimatedCell, withUnplaced = true)
+        yield assertTrue(estimate.isEmpty)
+      },
       test(
         "the events queued behind an event are due no earlier than it is: at the time of the one ahead when queued, and when it backs off or is deferred",
       ) {

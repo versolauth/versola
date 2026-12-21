@@ -69,6 +69,23 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
               SELECT COUNT(*) FROM (SELECT 1 FROM user_directory WHERE cell_id IS NULL AND $withUnplaced LIMIT $cap) unplaced
             ) counted""".query[Long].run().head
 
+  override def estimateInCell(cell: CellId, withUnplaced: Boolean): Task[Option[Long]] =
+    xa.connectMeasured("estimate-users-in-cell"):
+      // what the planner knows of `cell_id` since the last ANALYZE of the table (autovacuum runs one after 5% of the rows changed, V1053): the share
+      // of the rows that name the cell (it is among the most common values while there are no more cells than the statistics target, 100 by default),
+      // the share that names none, and the number of rows. A catalogue read of a few rows, whatever the size of the table. A table that was never
+      // analysed has `reltuples` below 0 and no row here.
+      sql"""SELECT ROUND((
+              COALESCE((SELECT SUM(common.share) FROM unnest(s.most_common_vals::text::text[], s.most_common_freqs) AS common(cell, share)
+                        WHERE common.cell = ${cell: String}), 0)
+              + CASE WHEN $withUnplaced THEN s.null_frac ELSE 0 END
+            ) * c.reltuples)::BIGINT
+            FROM pg_stats s
+            JOIN pg_namespace n ON n.nspname = s.schemaname
+            JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.tablename
+            WHERE s.schemaname = current_schema() AND s.tablename = 'user_directory' AND s.attname = 'cell_id' AND c.reltuples > 0"""
+        .query[Long].run().headOption.filter(_ > 0)
+
   override def placeUnplaced(cell: CellId, limit: Int): Task[Int] =
     xa.connectMeasured("place-unplaced-users"):
       // the partial index `user_directory_unplaced_idx` holds exactly these rows; a row another transaction has locked (a change of that user is

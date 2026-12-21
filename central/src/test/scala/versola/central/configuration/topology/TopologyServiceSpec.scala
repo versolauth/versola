@@ -815,15 +815,64 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
         for
           _ <- env.stored(cells = Vector(large, small))
           _ <- env.users.countInCellUpTo.returnsZIO((id, _, cap) => ZIO.succeed(if id == large.id then cap else 9999L))
+          _ <- env.users.estimateInCell.succeedsWith(None)
           _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
           _ <- env.auth.departuresSummary.succeedsWith(summary(0))
           statuses <- env.service.cellStatuses
         yield assertTrue(
           statuses(large.id).users == RetiredCell.HeldCap.toLong,
           statuses(large.id).usersMore,
+          statuses(large.id).usersEstimate.isEmpty,
           statuses(small.id).users == 9999L,
           !statuses(small.id).usersMore,
           env.users.countInCellUpTo.calls.map(_._3).distinct == List(RetiredCell.HeldCap + 1L),
+        )
+      },
+      test("a cell counted past the cap carries the store's estimate of its users, and a cell under the cap is not estimated: its count is exact") {
+        val env = new Env
+        val large = cell.copy(id = CellId("kz-3"))
+        val small = cell.copy(id = CellId("kz-4"), regionId = astana.id)
+        for
+          _ <- env.stored(cells = Vector(large, small))
+          _ <- env.users.countInCellUpTo.returnsZIO((id, _, cap) => ZIO.succeed(if id == large.id then cap else 9999L))
+          _ <- env.users.estimateInCell.succeedsWith(Some(83000L))
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(large.id).users == RetiredCell.HeldCap.toLong,
+          statuses(large.id).usersMore,
+          statuses(large.id).usersEstimate.contains(83000L),
+          statuses(small.id).usersEstimate.isEmpty,
+          env.users.estimateInCell.calls.map(_._1) == List(large.id),
+        )
+      },
+      test("an estimate that is not above the cap is not shown: the count, which is exact, says there are more") {
+        val env = new Env
+        val large = cell.copy(id = CellId("kz-3"))
+        for
+          _ <- env.stored(cells = Vector(large))
+          _ <- env.users.countInCellUpTo.returnsZIO((_, _, cap) => ZIO.succeed(cap))
+          _ <- env.users.estimateInCell.succeedsWith(Some(RetiredCell.HeldCap.toLong))
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(statuses(large.id).usersMore, statuses(large.id).usersEstimate.isEmpty)
+      },
+      test("a status whose estimate could not be read goes without it: the count and the rest of the status are answered") {
+        val env = new Env
+        val large = cell.copy(id = CellId("kz-3"))
+        for
+          _ <- env.stored(cells = Vector(large))
+          _ <- env.users.countInCellUpTo.returnsZIO((_, _, cap) => ZIO.succeed(cap))
+          _ <- env.users.estimateInCell.failsWith(RuntimeException("statistics unavailable"))
+          _ <- env.moves.unfinishedFromCounts.succeedsWith(Map.empty)
+          _ <- env.auth.departuresSummary.succeedsWith(summary(0))
+          statuses <- env.service.cellStatuses
+        yield assertTrue(
+          statuses(large.id).users == RetiredCell.HeldCap.toLong,
+          statuses(large.id).usersMore,
+          statuses(large.id).usersEstimate.isEmpty,
         )
       },
       test(
@@ -873,6 +922,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           statuses(draining.id) == CellStatus(
             users = 7,
             usersMore = false,
+            usersEstimate = None,
             moving = 3,
             departures = Some(summary(5)),
             drainBlocked = None,
@@ -886,6 +936,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           statuses(silent.id) == CellStatus(
             users = 2,
             usersMore = false,
+            usersEstimate = None,
             moving = 0,
             departures = None,
             drainBlocked = None,

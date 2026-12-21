@@ -88,7 +88,10 @@ enum CellDeletion:
 
 /** What the cells' own state adds to their records in the topology answer (versolauth/versola#1051).
   *
-  * @param users how many users the directory places in the cell
+  * @param users how many users the directory places in the cell, counted up to [[RetiredCell.HeldCap]]
+  * @param usersMore there are more than `users`
+  * @param usersEstimate about how many there are, for a cell counted past the cap: the store's estimate ([[UserRepository.estimateInCell]]), which may
+  *   be stale; none for a cell under the cap, and when the store has no estimate above the cap. Shown to an operator, and nothing is decided on it
   * @param moving the moves leaving the cell that are not finished
   * @param departures what the cell says of its departures and of the refresh tokens and sessions it still answers `moved` for; `None` when it
   *   did not answer in time, which is not an error of the request
@@ -107,6 +110,7 @@ enum CellDeletion:
 case class CellStatus(
     users: Long,
     usersMore: Boolean,
+    usersEstimate: Option[Long],
     moving: Long,
     departures: Option[AuthClient.DeparturesSummary],
     drainBlocked: Option[String],
@@ -246,6 +250,7 @@ object TopologyService:
   /** The users a cell holds, what it says of its departures, and the audit history of the users that left it. */
   final case class Held(
       users: Long,
+      estimate: Option[Long],
       departures: Option[AuthClient.DeparturesSummary],
       history: Option[CellAuditHistory],
       blockers: MoveBlockers = MoveBlockers.none,
@@ -717,6 +722,7 @@ object TopologyService:
           yield cell.id -> CellStatus(
             users = HeldUsers.of(held.users).users,
             usersMore = HeldUsers.of(held.users).more,
+            usersEstimate = held.estimate,
             moving = moving.getOrElse(cell.id, 0L),
             departures = held.departures,
             drainBlocked = noOpen.orElse(bySettings.map(_._1)),
@@ -742,6 +748,12 @@ object TopologyService:
           for
             // up to the cap and one more, which is how "more" is known: a count of every row of a large cell is not worth a poll of the console
             count <- users.countInCellUpTo(cell, withUnplaced = config.auth.cellId.contains(cell), cap = RetiredCell.HeldCap + 1L)
+            // past the cap the number shown is the store's estimate, when it has one. It is only shown: a status that could not read it goes without
+            estimate <-
+              if HeldUsers.of(count).more then
+                users.estimateInCell(cell, withUnplaced = config.auth.cellId.contains(cell)).map(HeldUsers.shownEstimate)
+                  .catchAllCause(cause => ZIO.logWarningCause(s"the estimate of the users of cell '$cell' could not be read", cause).as(None))
+              else ZIO.none
             departures <- summaryOf(cell)
             history <- auditHistoryOf(cell)
             blockers <- moves.blockedIn(cell, MoveBlockers.Shown)
@@ -754,7 +766,7 @@ object TopologyService:
                   UserMoveSettings.RateCap,
                 ).map(UserMoveSettings.movedPerMinute(_, now))
               else ZIO.none
-            held = Held(users = count, departures = departures, history = history, blockers = blockers, movedPerMinute = rate)
+            held = Held(users = count, estimate = estimate, departures = departures, history = history, blockers = blockers, movedPerMinute = rate)
             _ <- memo.update(_ + (cell -> HeldMemo(at = now, held = held)))
           yield held,
         )(entry => ZIO.succeed(entry.held))
