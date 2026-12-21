@@ -787,13 +787,17 @@ object ClientApiSpec extends CentralApiSpec:
         central <- api
         id <- CentralApi.id("e2e-client")
         outcome <- withClient(central, Fixtures.client(id)) { clientId =>
-          central.put(path, Fixtures.clientUpdate(clientId, "redirectUris" -> Fixtures.patch(add = Set("versola://callback"))))
-            .zip(read(central, clientId))
+          for
+            before <- read(central, clientId)
+            refused <- central.put(path, Fixtures.clientUpdate(clientId, "redirectUris" -> Fixtures.patch(add = Set("versola://callback"))))
+            after <- read(central, clientId)
+          yield (before, refused, after)
         }
-        (rejected, record) = outcome
+        (before, rejected, after) = outcome
       yield assertTrue(rejected.status == Status.BadRequest) &&
-        assertTrue(!record.exists(_.strings("redirectUris").contains("versola://callback")))
-          .label("validation that only runs on the create path is validation an update can bypass")
+        assertTrue(before.isDefined, after.isDefined) &&
+        assertTrue(before.map(_.strings("redirectUris")) == after.map(_.strings("redirectUris")))
+          .label("the refused update left the redirect URIs exactly as they were")
     },
     test("an update that states only empty patches changes nothing, and is accepted") {
       for
