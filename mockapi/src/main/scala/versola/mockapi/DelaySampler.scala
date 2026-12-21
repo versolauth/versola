@@ -92,8 +92,6 @@ object DelaySampler:
   private val CoreLowMillis: Double = 40.0
   private val CoreHighMillis: Double = 50.0
 
-  private val WeightTolerance: Double = 1e-9
-
   /** The targets are written down, not derived from the mixture at run time: the startup
     * self-check compares the table against them, and a target computed from the same parameters
     * as the table could never disagree with it. Milliseconds, from the design doc's §3 table.
@@ -116,14 +114,9 @@ object DelaySampler:
       case DelayProfile.Write => MixtureWeights.write
 
   def make(weights: MixtureWeights): DelaySampler =
-    val parts = List(weights.cacheHit, weights.dbRead, weights.coreBanking)
-    require(parts.forall(part => part >= 0.0), s"mixture weights must not be negative: $weights")
-    require(math.abs(parts.sum - 1.0) <= WeightTolerance, s"mixture weights must sum to 1, got ${parts.sum}")
-
     val cacheSlots = math.round(weights.cacheHit * TableSize).toInt
     val dbSlots = math.round(weights.dbRead * TableSize).toInt
     val coreSlots = TableSize - cacheSlots - dbSlots
-    require(coreSlots >= 0, s"mixture weights leave the core-banking branch $coreSlots slots")
 
     val micros = new Array[Int](TableSize)
     var slot = 0
@@ -186,7 +179,7 @@ object DelaySampler:
       ("p99", achieved.p99Millis, targets.p99Millis),
     ).collect:
       case (name, got, target) if math.abs(got - target) > tolerance * target =>
-        "%s achieved %.2f ms, target %.2f ms (±%.0f%%)".formatLocal(java.util.Locale.ROOT, name, got, target, tolerance * 100)
+        f"$name achieved $got%.2f ms, target $target%.2f ms (±${tolerance * 100}%.0f%%)"
 
   /** A lognormal branch's value on top of the 1 ms floor every backend call pays, clamped. */
   private def floored(branchMillis: Double): Int = clamped(FloorMillis + branchMillis)

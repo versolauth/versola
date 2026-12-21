@@ -32,7 +32,6 @@ import zio.{Duration, IO, Task, ZIO, ZLayer}
 
 import java.sql.SQLException
 import java.time.Instant
-import scala.util.Try
 
 class PostgresOAuthClientRepository(
     xa: TransactorZIO,
@@ -81,7 +80,7 @@ class PostgresOAuthClientRepository(
 
   /** A corrupt row, as for [[decodeAuthMethod]]: guessing `web` would serve a native app's client as one it is not. */
   private def decodeApplicationType(name: String): ApplicationType =
-    Try(ApplicationType.valueOf(name))
+    ApplicationType.values.find(_.toString == name)
       .getOrElse(throw IllegalStateException(s"unknown client application type: $name"))
 
   private def decodeApproval(code: String): ClientApproval =

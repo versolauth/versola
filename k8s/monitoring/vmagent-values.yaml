@@ -41,7 +41,7 @@ extraScrapeConfigs:
       # Init containers never serve metrics.
       - action: drop
         source_labels: [__meta_kubernetes_pod_container_init]
-        regex: "true"
+        regex: true
       # k8s/versola annotates each pod with its diagnostics port, and the pod also lists the
       # container's other ports as separate targets. Keeping the one whose number equals the
       # annotation scrapes exactly one endpoint per pod.
@@ -52,7 +52,7 @@ extraScrapeConfigs:
       # Only pods that opted in (`metrics.prometheusAnnotations`).
       - action: keep
         source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
-        regex: "true"
+        regex: true
       # The path comes from the annotation when it is set; otherwise the default /metrics stays.
       - action: replace
         source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
@@ -68,14 +68,11 @@ extraScrapeConfigs:
       # the dashboards select on, comes from.
       - action: labelmap
         regex: __meta_kubernetes_pod_label_(.+)
-      - action: replace
-        source_labels: [__meta_kubernetes_pod_name]
+      - source_labels: [__meta_kubernetes_pod_name]
         target_label: pod
-      - action: replace
-        source_labels: [__meta_kubernetes_pod_container_name]
+      - source_labels: [__meta_kubernetes_pod_container_name]
         target_label: container
-      - action: replace
-        source_labels: [__meta_kubernetes_namespace]
+      - source_labels: [__meta_kubernetes_namespace]
         target_label: namespace
       - action: replace
         source_labels: [__meta_kubernetes_pod_node_name]

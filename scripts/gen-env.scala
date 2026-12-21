@@ -417,7 +417,9 @@ def genCentralAdminCertificate(dir: File): String =
   val csr = File(dir, "central-admin.csr").getPath
   val cert = File(dir, "central-admin.crt").getPath
   try
-    run("req", "-newkey", "rsa:2048", "-nodes", "-keyout", rawKey, "-out", csr, "-subj", "/O=Versola/CN=central-admin")
+    // Key and request in two steps: `req -newkey` prints a "-----" separator on stdout, which the summary of this script never had.
+    run("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", rawKey)
+    run("req", "-new", "-key", rawKey, "-out", csr, "-subj", "/O=Versola/CN=central-admin")
     // The key has to be PKCS#8 (`BEGIN PRIVATE KEY`): zio-http's Netty reads no other form, and nginx and
     // central's own validation reject the rest. OpenSSL 3 and macOS's LibreSSL already write PKCS#8 from `req`, but
     // OpenSSL 1.x writes a PKCS#1 `RSA PRIVATE KEY`, so convert unconditionally: for a PKCS#8 input it only rewrites the same key.
@@ -1290,6 +1292,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
       """{"kty":"EC","crv":"P-256","x":"Rst-brXjn7AQChQkaCwR6Vf5-nlVw4SDw-swh8g3GdU","y":"gD6MZlaRGOf1MColB6GhG5N3TdvJGsiF1J7_jYNAgfo","d":"jWGh5lV46NJ3RwT8kJ5lfBeBTGBtXnM5V3gwgAEYpXM","use":"sig","kid":"utils-local","alg":"ES256"}"""
     else reusedUtilityKey.fold(utilityKey.privateJwk)(_._2)
   // Several lines rather than one, so unlike the resource-secret line above it supplies its
+  // own newlines (every line ends in one, the last included), and nothing follows it on a line.
   val bootstrapUtilityClientLines =
     "  utility-client {\n" +
       "    client-id = \"utils\"\n" +
@@ -1539,7 +1542,6 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
   val edgeNativeBlock =
     if isLocal then
       s"""
-         |# #420: edge's native-app back channel, straight to auth's mutual-TLS listener, which it pins.
          |native {
          |  auth-mutual-tls-url   = "$authMutualTlsUrl"
          |  trusted-certificates  = ["${File(authMutualTlsDir, "server.crt").getAbsolutePath}"]
@@ -2435,6 +2437,7 @@ def jwtJwks(jwtKey: EcKey): String = s"""{"keys":[${jwtKey.jwk}]}"""
          |  - auth/dev/env.conf
          |  - central/dev/env.conf
          |  - edge/dev/env.conf
+         |  - edge/dev/internal-tls/{ca.*,server.*,central-admin.*,nginx.conf} (the TLS terminator
          |    edge's RFC 8705 mutual-TLS calls go through -- start with
          |    `nginx -c $$(pwd)/edge/dev/internal-tls/nginx.conf` before edge)
          |  - auth/dev/mtls/{ca.*,server.*,client.*,trusted-clients.crt} (auth's own RFC 8705 §5 listener --

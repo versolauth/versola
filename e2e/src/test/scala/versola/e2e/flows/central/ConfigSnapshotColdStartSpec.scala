@@ -6,7 +6,6 @@ import zio.http.{Client, URL}
 import zio.test.*
 
 import java.nio.file.{Files, Path}
-import java.sql.DriverManager
 import java.util.concurrent.TimeUnit
 
 /** #566: auth and edge start from the configuration snapshot when central is unreachable.
@@ -139,10 +138,10 @@ object ConfigSnapshotColdStartSpec extends ZIOSpec[OAuthClient & EdgeApi & EdgeF
     def connect[A](f: java.sql.Connection => A): Task[A] =
       for
         url <- CentralDatabase.requiredEnv("E2E_DB_URL")
-        user <- System.env("E2E_DB_USER").map(_.getOrElse("dev"))
-        password <- System.env("E2E_DB_PASSWORD").map(_.getOrElse("1234"))
+        user <- CentralDatabase.optionalEnv("E2E_DB_USER").map(_.getOrElse("dev"))
+        password <- CentralDatabase.optionalEnv("E2E_DB_PASSWORD").map(_.getOrElse("1234"))
         result <- ZIO.attemptBlocking:
-          val connection = DriverManager.getConnection(url, user, password).nn
+          val connection = CentralDatabase.connect(url, user, password)
           try f(connection)
           finally connection.close()
       yield result

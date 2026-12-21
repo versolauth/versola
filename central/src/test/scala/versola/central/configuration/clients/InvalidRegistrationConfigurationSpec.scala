@@ -294,8 +294,14 @@ object InvalidRegistrationConfigurationSpec extends UnitSpecBase:
     test("admits a native client authenticated by certificate, redirecting over https with DPoP-bound tokens") {
       assertTrue(fapi2(conformant.copy(native = true)).isEmpty)
     },
-    test("reads the scheme without regard to case") {
-      assertTrue(fapi2(conformant.copy(redirectUris = redirects("HTTPS://app.example/cb"))).isEmpty)
+    test("compares the scheme exactly: upper-case spellings are refused, lowercase admitted") {
+      assertTrue(
+        fapi2(conformant.copy(redirectUris = redirects("HTTPS://a.example/cb"))).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("Https://a.example/cb"))).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("HTTP://localhost/cb")), allowHttpLoopback = true).exists(_.contains("https")),
+        fapi2(conformant.copy(redirectUris = redirects("https://a.example/cb"))).isEmpty,
+        fapi2(conformant.copy(redirectUris = redirects("http://localhost/cb")), allowHttpLoopback = true).isEmpty,
+      )
     },
     test("refuses an https redirect URI that names no host") {
       assertTrue(

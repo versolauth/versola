@@ -83,6 +83,12 @@ sbt tools/test                   # scripts/gen-env.scala
 cd central-ui && npm run test:unit && npm run test:ui   # Vitest, Playwright
 ```
 
+**Database-reading e2e specs:** the e2e specs that read or write the services' own database need `E2E_DB_URL` (auth's)
+and `E2E_CENTRAL_DB_URL` (central's), the JDBC URLs of the database the staged services use. They have no default, so a
+spec never aims at a developer's unrelated local Postgres; without them those specs fail with a message naming the
+variable. `E2E_DB_USER`/`E2E_DB_PASSWORD` and `E2E_CENTRAL_DB_USER`/`E2E_CENTRAL_DB_PASSWORD` default to `dev`/`1234`,
+what the `local` target of `scripts/gen-env.scala` writes.
+
 **Antifraud load scenarios:** `loadgen` with `role = antifraud` drives the phone-OTP flow with and without antifraud against a local
 stack, counting the SMS sent and the latency antifraud adds; commands and profiles are in
 [`loadgen/antifraud/README.md`](loadgen/antifraud/README.md).

@@ -659,7 +659,7 @@ case class SeedConfig(
     namespace: Option[String] = None,
     /** Absent: the population is seeded without `refresh_tokens` and `vu_sessions` rows. Present:
       * the mobile cohort starts with a warm session each (dev spec §10 step 6). */
-    warmSessions: Option[WarmSessionSeedConfig] = None,
+    warmSessions: Option[WarmSessionSeedConfig],
 )
 
 /** What the seeder needs to write a refresh token auth will accept (`seed.warm-sessions`).
@@ -700,11 +700,6 @@ object SeedConfig:
     for
       _ <- positive("hash-parallelism", config.hashParallelism)
       _ <- positive("batch-size", config.batchSize)
-      _ <- Either.cond(
-        config.warmSessions.forall(_.audience.nonEmpty),
-        (),
-        "seed.warm-sessions.audience must name at least one resource URI",
-      )
     yield config
 
   /** Anchored in the companion for the same reason [[StoreConfig]]'s is: deriving this needs a

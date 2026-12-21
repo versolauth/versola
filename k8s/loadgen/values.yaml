@@ -253,13 +253,61 @@ driver:
   config:
     # REQUIRED (when driver.enabled is true): name of a Secret that already
     # contains an env.conf key (HOCON, dev spec §5), mounted at CONFIG_PATH.
+    # A driver's file decodes as the whole LoadgenConfig, so every block below is required (the
+    # blocks left out -- plan, provision, seed, sut-stats, dpop, antifraud -- are optional or
+    # belong to the coordinator):
+    #
+    #   env = ${ENV_NAME}
     #   role = driver
     #   shard { index = ${SHARD_INDEX}, count = ${SHARD_COUNT} }
+    #   targets {
+    #     auth-url = "http://auth:8080", edge-url = "http://edge:8095"
+    #     mock-url = "http://mockapi:8100", origin = "https://bank.example.test"
+    #   }
+    #   coordinator { url = "http://RELEASE-coordinator:8100", poll-interval = 10s }
+    #   store {
+    #     postgres {
+    #       url = "jdbc:postgresql://loadgen-db:5432/loadgen", user = "loadgen", password = "..."
+    #       maximum-pool-size = 16, minimum-idle = 16
+    #       connection-timeout = 30s, max-lifetime = 30m, leak-detection-threshold = 0s
+    #     }
+    #     write-behind { flush-interval = 200ms, batch-size = 500 }
+    #   }
+    #   population {
+    #     target = 10000000
+    #     classes = [
+    #       { name = heavy, share = 0.15, active-probability = 0.90, sessions = 4 },
+    #       { name = regular, share = 0.45, active-probability = 0.40, sessions = 2 },
+    #       { name = light, share = 0.30, active-probability = 0.10, sessions = 1 },
+    #       { name = dormant, share = 0.10, active-probability = 0.01, sessions = 1 },
+    #     ]
+    #     platform { mobile = 0.88, web = 0.12 }
+    #     credentials { otp = 0.35, otp-password = 0.40, passkey = 0.25 }
+    #     roles { retail-user = 0.90, retail-basic = 0.10 }
+    #   }
     #   clients {
     #     mobile-otp = mobile-otp, mobile-otp-password = mobile-otp-password
+    #     mobile-passkey = mobile-passkey
+    #     mobile-redirect-uri = "https://app.versola.test/callback"
     #     web-preset = web-otp, scope = "openid profile phone offline_access"
     #     otp-length = 6
     #   }
+    #   session {
+    #     full-login-probability { mobile = 0.033, web = 0.85 }
+    #     action-count { mobile-mean = 5, web-mean = 9, dispersion = 0.6 }
+    #     think-time { median = 4s, sigma = 0.8 }
+    #     payment-probability = 0.25, extra-refresh-probability = 0.25
+    #     logout-probability { mobile = 0.05, web = 0.35 }
+    #     access-token-ttl = 15m, refresh-token-ttl = 30d
+    #     refresh-count { mobile-mean = 1.1 }
+    #   }
+    #   campaign {
+    #     name = "c3-10m-steady", tenant-id = loadgen-standard, security-profile = standard
+    #     phases = [{ name = steady, duration = 10h, scale = 1.0 }]
+    #     diurnal { enabled = true, peak-factor = 3.0, peak-hour = 20, timezone = "Asia/Almaty" }
+    #     registration { enabled = false, target = 1000000, duration = 72h }
+    #   }
+    #   actions = [{ name = balance, weight = 0.4, method = GET, path = "/accounts/balance" }]
     # Separate from the coordinator's Secret below because `role` lives in
     # the file, not in the environment -- one Secret cannot say both.
     #

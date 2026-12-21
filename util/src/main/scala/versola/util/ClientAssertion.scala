@@ -223,15 +223,15 @@ object ClientAssertion:
       sub <- requireClaim(claims.getSubject, "sub")
       aud <- readAudience(jwt)
 
-      // RFC 7523 §3: for client authentication both name the client, which is what makes the
-      // assertion an authentication of that client rather than a token about it.
-      _ <- ZIO.fail(Error.IssuerMismatch).unless(iss == clientId && sub == clientId)
-      _ <- ZIO.fail(Error.AudienceMismatch).unless(audience.accepts(aud))
-
       jti <- requireClaim(claims.getJWTID, "jti")
       expiresAt <- requireClaim(claims.getExpirationTime, "exp").map(_.toInstant)
       notBefore <- optionalInstant(claims.getNotBeforeTime, "nbf")
       issuedAt <- optionalInstant(claims.getIssueTime, "iat")
+
+      // RFC 7523 §3: for client authentication both name the client, which is what makes the
+      // assertion an authentication of that client rather than a token about it.
+      _ <- ZIO.fail(Error.IssuerMismatch).unless(iss == clientId && sub == clientId)
+      _ <- ZIO.fail(Error.AudienceMismatch).unless(audience.accepts(aud))
 
       _ <- ZIO.fail(Error.Expired).unless(expiresAt.isAfter(now))
       _ <- ZIO.fail(Error.LifetimeTooLong).when(expiresAt.isAfter(now.plus(maxLifetime)))
@@ -267,19 +267,19 @@ object ClientAssertion:
     * because it turns a string into a one-element list, and FAPI's issuer-only rule needs to
     * tell the two apart. A JSON null counts as absent. */
   private def readAudience(jwt: SignedJWT): IO[Error, Either[String, Set[String]]] =
-    ZIO.attempt(Option(jwt.getPayload.toJSONObject)).orElseFail(Error.MalformedClaim("aud"))
-      .someOrFail(Error.MalformedClaim("aud"))
-      .map(payload => Option(payload.get("aud")))
+    ZIO.attempt(Option(jwt.getPayload.toJSONObject).flatMap(payload => Option(payload.get("aud"))))
+      .orElseFail(Error.MalformedClaim("aud"))
+      .map(_.toRight(Error.MissingClaim("aud")))
+      .absolve
       .flatMap:
-        case None => ZIO.fail(Error.MissingClaim("aud"))
-        case Some(single: String) => ZIO.succeed(Left(single))
-        case Some(elements: java.util.List[?]) =>
+        case single: String => ZIO.succeed(Left(single))
+        case elements: java.util.List[?] =>
           val items = elements.asScala.toList
           val names = items.collect { case name: String => name }
           if items.isEmpty then ZIO.fail(Error.MissingClaim("aud"))
           else if names.size != items.size then ZIO.fail(Error.MalformedClaim("aud"))
           else ZIO.succeed(Right(names.toSet))
-        case Some(_) => ZIO.fail(Error.MalformedClaim("aud"))
+        case _ => ZIO.fail(Error.MalformedClaim("aud"))
 
   private def requireClaim[A](value: => A, name: String): IO[Error, A] =
     ZIO.attempt(Option(value)).orElseFail(Error.MalformedClaim(name)).someOrFail(Error.MissingClaim(name))

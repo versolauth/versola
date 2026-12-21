@@ -1374,8 +1374,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
     * is a `400` with no redirect, a known one always redirects (to the challenge, or to the
     * registered redirect URI with an error). What is awaited is that redirect, so no credentials
     * are needed and no token is issued. Each attempt asks auth to reload again, because a reload
-    * that ran too early is not repeated on its own. Bounded at ten seconds; on a timeout the
-    * registration still succeeds and the spec's own assertion reports the missing client. */
+    * that ran too early is not repeated on its own. Bounded at ten seconds; on a timeout this
+    * fails and names the client, since an assertion about a client auth never served proves nothing. */
   private def awaitKnownToAuth(clientId: String, redirectUri: String): Task[Unit] =
     val probe =
       for
@@ -1387,8 +1387,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
     probe.retry(Schedule.spaced(100.millis) && Schedule.recurs(100))
       .timeout(10.seconds)
       .withClock(Clock.ClockLive)
+      .someOrFail(RuntimeException(s"auth did not serve client $clientId (redirect URI $redirectUri) within 10 seconds of its registration"))
       .unit
-      .orElse(ZIO.unit)
 
   /** PUT /configuration/clients — patches a registered client through the Central API.
     *
