@@ -4,7 +4,7 @@
 {{- fail "coordinator.config.existingSecret is required when coordinator.enabled is true -- see values.yaml's `coordinator.config` block and driver-statefulset.yaml's identical guard" }}
 {{- end }}
 {{- if not $.Values.envName }}
-{{- fail "envName is required -- it becomes ENV_NAME, which the env.conf reads as `env = ${ENV_NAME}`; see values.yaml's `envName` and driver-statefulset.yaml's identical guard" }}
+{{- fail "envName must not be empty -- see values.yaml's `envName` and driver-statefulset.yaml's identical guard" }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment

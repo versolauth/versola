@@ -10,7 +10,7 @@
 {{- fail "driver.config.existingSecret is required when driver.enabled is true -- the image always runs with -Denv.path=/app/config/env.conf (docker/Dockerfile.loadgen's ENTRYPOINT), so with no Secret named here no config volume is rendered at all and `include required(file(...))` aborts startup on every pod" }}
 {{- end }}
 {{- if not $.Values.envName }}
-{{- fail "envName is required -- it becomes ENV_NAME, which the env.conf reads as `env = ${ENV_NAME}`; without a value both roles crash at boot with a missing-data error on `env` (see values.yaml's `envName`)" }}
+{{- fail "envName must not be empty -- it is the ENV_NAME a campaign's env.conf resolves `env = ${ENV_NAME}` against, and an empty one makes every pod's EnvName.Test(\"\") and every log line's `env` label blank. See values.yaml's `envName`" }}
 {{- end }}
 apiVersion: apps/v1
 kind: StatefulSet

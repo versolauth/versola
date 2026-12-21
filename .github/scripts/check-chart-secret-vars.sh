@@ -40,6 +40,7 @@ trap 'rm -rf "$scratch"' EXIT
 # gitignored in every checkout, so it runs from the scratch directory. `vps` is the one target that
 # is non-interactive and writes *.generated-secrets.env.
 # --server=false: the bloop path asks the Scala repository first, and a hung host once cost 25 minutes.
+echo "==> generating secrets with scripts/gen-env.scala (target vps)"
 (
   cd "$scratch"
   ENV_NAME=ci-check AUTH_URL=https://ci.invalid POSTGRES_HOST=ci.invalid:5432 \
@@ -91,9 +92,11 @@ failed=0
 
 # Compares the generated and injected sets for one subject and reports the difference.
 compare() {
-  local subject="$1" generated="$2" injected="$3" missing extra
+  local subject="$1" generated="$2" injected="$3" missing extra who="chart injected"
+  # Only the services' lines say "chart"; the remote edge chart's line has always read without it.
+  [ "$subject" != "$REMOTE_EDGE_CHART" ] || who="injected"
   if [ -z "$injected" ]; then
-    echo "    ${subject}: injected no secret env vars -- check the chart or this script's parsing" >&2
+    echo "    ${subject}: ${who} no secret env vars -- check the chart or this script's parsing" >&2
     failed=1
     return
   fi
@@ -108,29 +111,13 @@ compare() {
   [ -z "$extra" ] || echo "    ${subject}: injected by the chart but NOT generated: $(echo "$extra" | tr '\n' ' ')" >&2
 }
 
-echo "==> generator (vps) vs ${CHART}"
 for service in "${SERVICES[@]}"; do
   compare "$service" "$(generated_vars "$service")" "$(chart_vars "$service")"
 done
 
-echo "==> generator (edge) vs ${REMOTE_EDGE_CHART}"
 compare "$REMOTE_EDGE_CHART" "$(generated_vars edge)" "$(remote_edge_vars)"
 
-if [ "$failed" -ne 0 ]; then
-  cat >&2 <<'EOF'
-
-FAIL: k8s/versola, k8s/versola-edge and scripts/gen-env.scala disagree about a service's secrets.
-Update `versola.requiredSecretVars` in k8s/versola/templates/_helpers.tpl so it matches what the
-generator writes, and `versola-edge.secretVars` in the k8s/versola-edge chart's helpers, which must
-equal the `edge` list. Mind the key naming: `versola.secretKeyFor` prefixes a variable with its
-service unless the kebab-cased name already starts with it, and leaves CENTRAL_SECRET_KEY and
-CLIENT_SECRETS_SECRET bare, because auth and central must read the identical value.
-EOF
-  exit 1
-fi
-
-# The optional-secret rule runs only on a consistent pair, so its own failure is not hidden by the
-# listing above.
+# An upgrade whose Secret predates ANTIFRAUD_SUBJECT_SECRET must still start: it has to render optional.
 optional_rendered="$(helm template check "$repo_root/$CHART" \
     --set "secrets.existingSecret=$SECRET_NAME" --set console.enabled=false \
     --set services.central.enabled=false --set services.edge.enabled=false \
@@ -138,6 +125,21 @@ optional_rendered="$(helm template check "$repo_root/$CHART" \
   | grep -A5 'name: ANTIFRAUD_SUBJECT_SECRET' | grep -c 'optional: true' || true)"
 if [ "$optional_rendered" -ne 1 ]; then
   echo "FAIL: ANTIFRAUD_SUBJECT_SECRET must be rendered with 'optional: true' (an upgrade with an older Secret would break)." >&2
+  exit 1
+fi
+
+echo
+if [ "$failed" -ne 0 ]; then
+  cat >&2 <<'EOF'
+FAIL: k8s/versola, k8s/versola-edge and scripts/gen-env.scala disagree about a service's secrets.
+
+Update `versola.requiredSecretVars` in k8s/versola/templates/_helpers.tpl to
+match what the generator writes (and `versola-edge.secretVars` in k8s/versola-edge/templates/_helpers.tpl,
+which must equal the `edge` list). Check the key naming too: versola.secretKeyFor
+prefixes a var with its service unless the kebab-cased name already starts with
+it, and leaves CENTRAL_SECRET_KEY / CLIENT_SECRETS_SECRET bare because auth and
+central must read the identical value.
+EOF
   exit 1
 fi
 

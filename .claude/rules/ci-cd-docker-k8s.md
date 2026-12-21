@@ -9,7 +9,7 @@ paths: [".github/**", "docker/**", "k8s/**", "services.yml", "scripts/**", "migr
 - `.github/workflows/ci-cd.yml` on push and PR to `main`, on `release: published`, and on manual
   `workflow_dispatch` (requires a `test_tag`):
   - `unit-tests`: compile, tests against Postgres (including a TLS Postgres) and PgBouncer, coverage,
-    loadgen/mockapi/tools tests. Runs beside `build`; skipped on releases.
+    loadgen/mockapi/loadgenContract/tools tests. Runs beside `build`; skipped on releases.
   - `build`: the measured-DB-access check, dev config generation, forms build, staging, the migrate-tool
     dry run, e2e.
   - `docker-*`: build and push images. **Images are published only by a release** (or a manual
