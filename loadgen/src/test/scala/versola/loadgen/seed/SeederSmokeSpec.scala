@@ -72,6 +72,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
     // Four batches over 1,000 users, so the batch loop, the per-batch transaction and the
     // resume boundary are all exercised rather than degenerating into one pass.
     batchSize = 250,
+    warmSessions = None,
   )
 
   private case class Harness(
@@ -506,9 +507,9 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             sessions == mobileUsers.size.toLong,
           )
     },
-    // A campaign rotates refresh tokens, so a session that is already there may no longer be the
-    // one the seeder wrote; a second backfill that replaced it would strand a live session.
-    test("a second backfill leaves a hand-rotated warm user's rows as they are, and the counts at the mobile cohort") {
+    // A backfill rewrites the whole range: a session that is already there, including one a
+    // campaign rotated, is replaced by a fresh one, and the counts stay at the mobile cohort.
+    test("a second backfill replaces a hand-rotated warm user's rows, and the counts stay at the mobile cohort") {
       ZIO.scoped:
         harness.flatMap: harness =>
           val rotated = mobileUsers.head
@@ -524,42 +525,63 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             _ <- harness.store.connect:
               sql"""UPDATE vu_sessions SET refresh_token = 'rotated-by-hand', generation = 7, refresh_generation = 3
                       WHERE user_id = ${rotated.id}""".update.run()
-            authBefore <- authSessionRows(harness)
-            storeBefore <- storeSessionRows(harness)
             second <- Seeder.run(services, population, seedConfig, Some(warmConfig)).exit
             authAfter <- authSessionRows(harness)
             storeAfter <- storeSessionRows(harness)
           yield assertTrue(
             second.isSuccess,
-            authBefore.exists(_.startsWith("abababab")),
-            storeBefore.exists(_.contains("rotated-by-hand")),
-            authAfter == authBefore,
-            storeAfter == storeBefore,
+            !authAfter.exists(_.startsWith("abababab")),
+            !storeAfter.exists(_.contains("rotated-by-hand")),
             authAfter.size == mobileUsers.size,
             storeAfter.size == mobileUsers.size,
           )
     },
-    // Without a minter there is nothing to draw new tokens with, so the backfill has no business
-    // removing the ones that exist.
-    test("a backfill with no token minter deletes nothing") {
+    // Without a minter nothing is drawn, and the range is cleared all the same.
+    test("a backfill with no token minter clears the existing tokens and sessions and writes none") {
       ZIO.scoped:
         harness.flatMap: harness =>
           for
             _ <- seedOnce(harness)
             services <- withMinter(harness)
             _ <- Seeder.run(services, population, seedConfig, Some(warmConfig))
-            authBefore <- authSessionRows(harness)
-            storeBefore <- storeSessionRows(harness)
-            skipped <- Seeder.run(services.copy(minter = None), population, seedConfig, Some(warmConfig)).exit
+            cleared <- Seeder.run(services.copy(minter = None), population, seedConfig, Some(warmConfig)).exit
             authAfter <- authSessionRows(harness)
             storeAfter <- storeSessionRows(harness)
             users <- count(harness.auth, "SELECT count(*) FROM users")
           yield assertTrue(
-            skipped.isSuccess,
-            authBefore.size == mobileUsers.size,
-            authAfter == authBefore,
-            storeAfter == storeBefore,
+            cleared.isSuccess,
+            authAfter.isEmpty,
+            storeAfter.isEmpty,
             users == population.target,
+          )
+    },
+    // The SUT write and the vu_sessions copy are two databases and cannot share a transaction. A
+    // crash between them leaves tokens the store does not know about; the rerun rewrites the
+    // whole range and must replace those tokens, not add a second one beside them.
+    test("a backfill that crashes between the SUT write and the vu_sessions copy resumes with one token per mobile user") {
+      ZIO.scoped:
+        harness.flatMap: harness =>
+          for
+            _ <- seedOnce(harness)
+            services <- withMinter(harness)
+            calls <- Ref.make(0)
+            // The first batch is whole in both databases; the second has its tokens in the SUT only.
+            crashing = services.copy(store = Flaky(services.store, 2, calls))
+            crashed <- Seeder.run(crashing, population, seedConfig, Some(warmConfig)).exit
+            storedAtCrash <- storeSessionCount(harness)
+            resumed <- Seeder.run(services, population, seedConfig, Some(warmConfig)).exit
+            tokens <- count(harness.auth, "SELECT count(*) FROM refresh_tokens")
+            distinctUsers <- count(harness.auth, "SELECT count(DISTINCT user_id) FROM refresh_tokens")
+            sessions <- storeSessionCount(harness)
+            distinctSessions <- harness.store.connect(sql"SELECT count(DISTINCT user_id) FROM vu_sessions".query[Long].run().head)
+          yield assertTrue(
+            crashed.isFailure,
+            storedAtCrash > 0L && storedAtCrash < mobileUsers.size.toLong,
+            resumed.isSuccess,
+            tokens == mobileUsers.size.toLong,
+            distinctUsers == mobileUsers.size.toLong,
+            sessions == mobileUsers.size.toLong,
+            distinctSessions == mobileUsers.size.toLong,
           )
     },
   ) @@ TestAspect.timeout(10.minutes)

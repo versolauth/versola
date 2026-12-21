@@ -53,17 +53,6 @@ object PopulationPlan:
     * two campaigns seeded into one SUT from sharing a number. */
   def phoneOf(prefix: String, id: Long): String = f"$prefix$id%08d"
 
-  /** Digits [[phoneOf]] appends to the prefix; every phone of a population is exactly
-    * `prefix.length + PhoneDigits` characters, which is what lets a range delete tell it apart
-    * from a longer number of another population that merely starts the same way. */
-  val PhoneDigits: Int = 8
-
-  def phoneLength(prefix: String): Int = prefix.length + PhoneDigits
-
-  /** The prefix goes into SQL literals, so it is held to ASCII digits and `+`. */
-  def isSafePhonePrefix(prefix: String): Boolean =
-    prefix.forall(char => (char >= '0' && char <= '9') || char == '+')
-
   /** The SUT's `users.id`, derived from the virtual-user id so that every table the seeder wrote
     * can be found again from the id alone. That is what makes the pre-write delete of §10's
     * resume path exact: the seeder knows which UUIDs the interrupted batch would have used
@@ -146,11 +135,6 @@ object PopulationPlan:
           "PopulationPlan.phoneOf can produce; widen phoneOf before seeding a population this large",
       )
       _ <- Either.cond(shardCount > 0, (), s"seed.shard-count must be positive, got $shardCount")
-      _ <- Either.cond(
-        isSafePhonePrefix(config.phonePrefix),
-        (),
-        s"population.phone-prefix '${config.phonePrefix}' may contain only ASCII digits and '+'",
-      )
       _ <- Phone
         .parse(phoneOf(config.phonePrefix, 1L))
         .left

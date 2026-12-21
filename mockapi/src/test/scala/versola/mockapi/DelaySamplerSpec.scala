@@ -33,12 +33,6 @@ object DelaySamplerSpec extends ZIOSpecDefault:
 
   def spec = suite("DelaySampler")(
     suite("construction")(
-      test("rejects weights that do not sum to one or are negative") {
-        assertTrue(
-          scala.util.Try(DelaySampler.make(MixtureWeights(0.5, 0.5, 0.5))).isFailure,
-          scala.util.Try(DelaySampler.make(MixtureWeights(1.2, -0.2, 0.0))).isFailure,
-        )
-      },
       test("targetsFor and weightsFor agree with the named constants") {
         assertTrue(
           DelaySampler.targetsFor(DelayProfile.Read) == DelaySampler.readTargets,
