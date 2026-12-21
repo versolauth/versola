@@ -680,7 +680,7 @@ object HttpAdminClient:
     */
   def make(client: Client, targets: TargetsConfig, provision: ProvisionConfig): Task[AdminClient] =
     for
-      auth <- parseUrl("auth-url", targets.authUrl)
+      auth <- parseUrl(if targets.issuerUrl.isDefined then "issuer-url" else "auth-url", targets.oidcUrl)
       edge <- parseUrl("edge-url", targets.edgeUrl)
       credential <- credentialOf(provision)
       token <- Ref.Synchronized.make(Option.empty[AccessToken])

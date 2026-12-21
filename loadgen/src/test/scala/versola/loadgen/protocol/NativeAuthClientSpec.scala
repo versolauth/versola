@@ -150,6 +150,28 @@ object NativeAuthClientSpec extends ZIOSpecDefault:
           completeProofs.size == 2,
         ).label("auth's nonce, relayed as a 400, is answered once")
     },
+    // RFC 9207: the app sends on the issuer it pushed to, and edge holds it to `native.issuer`. With cells that is
+    // the address edge serves the issuer on, not any one auth's.
+    test("with an issuer address the callback is held to it, and it is what /native/complete is told") {
+      val issuer = "http://issuer.test"
+      for
+        sut <- stub(startChallenges = 0)
+        _ <- TestClient.addRoutes(sut.routes)
+        client <- ZIO.service[Client]
+        through = targets.copy(issuerUrl = Some(issuer))
+        http <- HttpAuthClient.make(client, through, StubSut.registry, StubSut.requestTimeout)
+        auth <- NativeAuthClient.make(client, through, StubSut.registry, http, StubSut.requestTimeout)
+        signing <- key
+        outcome <- auth.authorize("openid offline_access", None, None, None, Some(signing))
+        started <- outcome match
+          case AuthorizeOutcome.Started(started) => ZIO.succeed(started)
+          case other => ZIO.fail(RuntimeException(s"expected a conversation, got $other"))
+        _ <- auth.exchangeCode(AuthCode("code-1"), started.codeVerifier, StubSut.publicClient.creds, Some(signing))
+        calls <- sut.calls
+      yield assertTrue(
+        calls.find(_.path == "/native/complete/" + clientId).flatMap(_.form.get("iss")).contains(issuer),
+      )
+    },
     test("a refresh with nothing started reads auth's mTLS alias off its metadata and signs for that") {
       for
         sut <- stub(startChallenges = 0)

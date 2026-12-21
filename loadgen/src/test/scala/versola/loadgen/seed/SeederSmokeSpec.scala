@@ -67,7 +67,7 @@ object SeederSmokeSpec extends ZIOSpecDefault:
   private val shardCount = 8
 
   private val seedConfig = SeedConfig(
-    auth = SutDatabaseConfig("unused-in-this-spec", "unused", Config.Secret("unused")),
+    auth = Some(SutDatabaseConfig("unused-in-this-spec", "unused", Config.Secret("unused"))),
     central = SutDatabaseConfig("unused-in-this-spec", "unused", Config.Secret("unused")),
     tenantId = "default",
     passwordsSecret = pepper,
@@ -97,7 +97,12 @@ object SeederSmokeSpec extends ZIOSpecDefault:
         .map(_.get[SecurityService])
       random <- SecureRandom.live.build.map(_.get[SecureRandom])
       services = SeedServices(
-        sut = SutWriter(CopySink.OfConnection(sut.auth), CopySink.OfConnection(sut.central), PopulationConfig.DefaultPhonePrefix, directoryKey),
+        sut = SutWriter(
+          auth = List(SutWriter.CellSink(None, CopySink.OfConnection(sut.auth))),
+          central = CopySink.OfConnection(sut.central),
+          phonePrefix = PopulationConfig.DefaultPhonePrefix,
+          directoryKey = directoryKey,
+        ),
         store = CopySink.OfTransactor(store),
         hasher = BulkHasher(security, random, pepper, seedConfig.hashParallelism),
         minter = None,
@@ -400,10 +405,10 @@ object SeederSmokeSpec extends ZIOSpecDefault:
             // refresh_tokens), so this lands inside batch two with batch one committed.
             crashing = harness.services.copy(
               sut = SutWriter(
-                Flaky(CopySink.OfConnection(harness.auth), 7, calls),
-                CopySink.OfConnection(harness.central),
-                PopulationConfig.DefaultPhonePrefix,
-                directoryKey,
+                auth = List(SutWriter.CellSink(None, Flaky(CopySink.OfConnection(harness.auth), 7, calls))),
+                central = CopySink.OfConnection(harness.central),
+                phonePrefix = PopulationConfig.DefaultPhonePrefix,
+                directoryKey = directoryKey,
               ),
             )
             crashed <- Seeder.run(crashing, population, seedConfig, None).exit

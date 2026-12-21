@@ -3,7 +3,7 @@ package versola.loadgen.seed
 import versola.loadgen.config.*
 import versola.loadgen.model.*
 import versola.loadgen.scheduler.ShardAssignment
-import versola.util.Phone
+import versola.util.{Phone, RoutingKey}
 import zio.test.*
 
 /** The population plan's three load-bearing properties, in the order they would hurt if broken:
@@ -32,6 +32,13 @@ object PopulationPlanSpec extends ZIOSpecDefault:
 
   private def share[A](users: Vector[VirtualUser], of: VirtualUser => A, value: A): Double =
     users.count(user => of(user) == value).toDouble / users.size
+
+  private def cell(id: String): RoutingKey.CellId = RoutingKey.CellId.parse(id).fold(reason => throw AssertionError(reason), identity)
+
+  private val east = cell("eu-1")
+  private val west = cell("eu-2")
+
+  private val inCells = population.copy(cells = List(PopulationCellConfig(east, 0.7), PopulationCellConfig(west, 0.3)))
 
   def spec = suite("PopulationPlan")(
     // The failure this rules out is the expensive one: 1M users seeded, and every login rejected
@@ -162,6 +169,54 @@ object PopulationPlanSpec extends ZIOSpecDefault:
         math.abs(share(webUsers, _.credential, CredentialKind.Passkey) - 0.25) < 0.03,
       )
     },
+    suite("cells")(
+      test("a population without cells has no cell for anyone") {
+        assertTrue((1L to 1_000L).forall(PopulationPlan.cellOf(population, _).isEmpty))
+      },
+      test("a user's cell is the same every time it is asked, and one of the plan's") {
+        val first = (1L to 5_000L).map(PopulationPlan.cellOf(inCells, _))
+        val again = (1L to 5_000L).map(PopulationPlan.cellOf(inCells, _))
+        assertTrue(first == again, first.forall(_.exists(Set(east, west).contains)))
+      },
+      test("the cells hold the shares of the plan") {
+        val cells = (1L to 40_000L).flatMap(PopulationPlan.cellOf(inCells, _))
+        assertTrue(math.abs(cells.count(_ == east).toDouble / cells.size - 0.7) < 0.02)
+      },
+      // A cell drawn from the low bits of the id would put a cell's users on a subset of the drivers, and one drawn from
+      // another cohort's salt would make (say) every passkey user a user of one cell.
+      test("the cell is independent of the shard and of the other cohorts") {
+        val users = (1L to 40_000L).map(id => PopulationPlan.userOf(inCells, shardCount, id))
+        def eastShare(of: Seq[VirtualUser]) = of.count(user => PopulationPlan.cellOf(inCells, user.id).contains(east)).toDouble / of.size
+        assertTrue(
+          (0 until shardCount).forall(shard => math.abs(eastShare(users.filter(_.shard == shard)) - 0.7) < 0.03),
+          math.abs(eastShare(users.filter(_.credential == CredentialKind.Passkey)) - 0.7) < 0.03,
+          math.abs(eastShare(users.filter(_.platform == Platform.Web)) - 0.7) < 0.03,
+        )
+      },
+      test("the plan of a user does not depend on whether there are cells") {
+        assertTrue((1L to 1_000L).forall(id => PopulationPlan.userOf(inCells, shardCount, id) == PopulationPlan.userOf(population, shardCount, id)))
+      },
+      test("rejects shares that do not sum to one, and a cell named twice") {
+        assertTrue(
+          PopulationPlan.validate(inCells, shardCount, 1_000L).isRight,
+          PopulationPlan
+            .validate(population.copy(cells = List(PopulationCellConfig(east, 0.7), PopulationCellConfig(west, 0.2))), shardCount, 1_000L)
+            .isLeft,
+          PopulationPlan
+            .validate(population.copy(cells = List(PopulationCellConfig(east, 0.5), PopulationCellConfig(east, 0.5))), shardCount, 1_000L)
+            .isLeft,
+        )
+      },
+      test("the plan and the seeder's databases must name the same cells") {
+        assertTrue(
+          PopulationPlan.validateCells(inCells, List(west, east)).isRight,
+          PopulationPlan.validateCells(population, Nil).isRight,
+          PopulationPlan.validateCells(inCells, List(east)).isLeft,
+          PopulationPlan.validateCells(inCells, Nil).isLeft,
+          PopulationPlan.validateCells(population, List(east)).isLeft,
+        )
+      },
+    ),
     suite("validate")(
       test("accepts the design doc's mix") {
         assertTrue(PopulationPlan.validate(population, shardCount, 1_000_000L).isRight)

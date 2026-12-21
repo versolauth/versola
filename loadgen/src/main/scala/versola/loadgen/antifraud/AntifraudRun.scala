@@ -35,7 +35,9 @@ object AntifraudRun:
         .foreach(urls.toVector): url =>
           HttpAuthClient.make(
             client = client,
-            targets = config.targets.copy(authUrl = url),
+            // Each `auth` by its own address, whatever issuer address the file names: a session's source address is a
+            // header the issuer endpoints of edge do not pass on.
+            targets = config.targets.copy(authUrl = url, issuerUrl = None),
             clients = registry,
             requestTimeout = LoadgenHttpClient.requestTimeout,
           )
@@ -56,7 +58,9 @@ object AntifraudRun:
         InvalidAntifraudConfig(s"auth's metrics at ${settings.metricsUrls.mkString(", ")} are not all readable: $error"),
       )
       _ <- warnIfPlainOutgrowsSessions(settings)
-      _ <- ZIO.logInfo(s"antifraud loadgen: ${urls.size} auth instance(s) ${urls.mkString(", ")}, ${settings.metricsUrls.size} metrics url(s), client ${settings.otp.client.wire}")
+      _ <- ZIO.logInfo(
+        s"antifraud loadgen: ${urls.size} auth instance(s) ${urls.mkString(", ")}, ${settings.metricsUrls.size} metrics url(s), client ${settings.otp.client.wire}",
+      )
       _ <- ZIO.logInfo(s"antifraud loadgen '${settings.label}': warming up with ${settings.warmupSessions} logins (seed $seed)")
       _ <- scenarios.warmup
       started <- Clock.instant
@@ -130,9 +134,12 @@ object AntifraudRun:
       Option.when(settings.selected.contains(AntifraudScenario.FakeTiming)) {
         val timing = settings.fakeTiming
         val dial = settings.numbers.dialCode.filter(_.isDigit)
-        if settings.otp.source != OtpSource.Stub then "fake-timing needs otp.source = stub: a fake number is told from a real one by what reaches the SMS stub"
-        else if timing.fakePrefix.isEmpty && timing.fakeNumbers.isEmpty then "fake-timing needs fake-timing.fake-prefix or fake-timing.fake-numbers: the numbers of the fake list entry"
-        else if timing.fakePrefix.exists(p => !p.filter(_.isDigit).startsWith(dial)) then s"fake-timing.fake-prefix has to start with the country code $dial"
+        if settings.otp.source != OtpSource.Stub then
+          "fake-timing needs otp.source = stub: a fake number is told from a real one by what reaches the SMS stub"
+        else if timing.fakePrefix.isEmpty && timing.fakeNumbers.isEmpty then
+          "fake-timing needs fake-timing.fake-prefix or fake-timing.fake-numbers: the numbers of the fake list entry"
+        else if timing.fakePrefix.exists(p => !p.filter(_.isDigit).startsWith(dial)) then
+          s"fake-timing.fake-prefix has to start with the country code $dial"
         else if timing.requests <= 0 || !(timing.rate > 0.0) || timing.warmup < 0 then "fake-timing.requests and rate must be positive"
         else ""
       }.filter(_.nonEmpty),

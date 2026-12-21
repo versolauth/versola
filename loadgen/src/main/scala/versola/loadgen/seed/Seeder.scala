@@ -8,7 +8,7 @@ import versola.loadgen.seed.SutSchema.SchemaOwner
 import versola.loadgen.store.LoadgenMigrations
 import versola.util.EnvName
 import versola.util.postgres.PostgresHikariDataSource
-import versola.util.{Argon2Config, Dpop, IdentifierDirectory, SecureRandom, SecurityService}
+import versola.util.{Argon2Config, Dpop, IdentifierDirectory, RoutingKey, SecureRandom, SecurityService}
 import zio.*
 
 import java.sql.{Connection, DriverManager}
@@ -48,9 +48,14 @@ object Seeder:
       _ <- ZIO
         .fromEither(PopulationPlan.validate(config.population, seedConfig.shardCount, config.population.target))
         .mapError(InvalidPopulation(_))
-      auth <- connect(seedConfig.auth, SchemaOwner.Auth)
-      central <- connect(seedConfig.central, SchemaOwner.Central)
-      _ <- preflight(auth, central)
+      targets = SeedConfig.targets(seedConfig)
+      _ <- ZIO
+        .fromEither(PopulationPlan.validateCells(config.population, targets.flatMap(_.cell)))
+        .mapError(InvalidPopulation(_))
+      auth <- ZIO.foreach(targets): target =>
+        connect(target.database, SchemaOwner.Auth, target.cell).map(SutSchemaGuard.Target(SchemaOwner.Auth, target.cell, _))
+      central <- connect(seedConfig.central, SchemaOwner.Central, None)
+      _ <- preflight(auth :+ SutSchemaGuard.Target(SchemaOwner.Central, None, central))
       store <- storeTransactor
       security <- securityService(seedConfig)
       random <- secureRandom
@@ -62,10 +67,10 @@ object Seeder:
           .mapError(error => InvalidPopulation(error.toString))
       services = SeedServices(
         sut = SutWriter(
-          CopySink.OfConnection(auth),
-          CopySink.OfConnection(central),
-          config.population.phonePrefix,
-          IdentifierDirectory.deriveKey(seedConfig.directorySecret),
+          auth = auth.map(target => SutWriter.CellSink(target.cell, CopySink.OfConnection(target.connection))),
+          central = CopySink.OfConnection(central),
+          phonePrefix = config.population.phonePrefix,
+          directoryKey = IdentifierDirectory.deriveKey(seedConfig.directorySecret),
         ),
         store = CopySink.OfTransactor(store),
         hasher = BulkHasher(security, random, seedConfig.passwordsSecret, seedConfig.hashParallelism),
@@ -90,9 +95,13 @@ object Seeder:
     * Layer 1 is fatal where it applies, which is wherever the SUT's source migrations are on
     * disk -- a checkout and CI, not the staged image (see [[MigrationFingerprint.check]]).
     * Where they are absent it says so, loudly, rather than failing a pre-flight it has nothing
-    * to read; layer 2 reads the live database and is unconditional.
+    * to read; layer 2 reads the live database and is unconditional, and it reads every database the
+    * seeder is about to write: each cell's `auth` and central.
     */
   def preflight(auth: Connection, central: Connection): Task[Unit] =
+    preflight(List(SutSchemaGuard.Target(SchemaOwner.Auth, None, auth), SutSchemaGuard.Target(SchemaOwner.Central, None, central)))
+
+  def preflight(targets: List[SutSchemaGuard.Target]): Task[Unit] =
     for
       fingerprints <- MigrationFingerprint.check
       _ <- ZIO
@@ -101,9 +110,9 @@ object Seeder:
       _ <- ZIO
         .logWarning(MigrationFingerprint.absentReport(fingerprints.absent))
         .when(fingerprints.absent.nonEmpty)
-      _ <- ZIO.foreachDiscard(List(SchemaOwner.Auth -> auth, SchemaOwner.Central -> central)): (owner, connection) =>
-        SutSchemaGuard.check(connection, owner).flatMap: findings =>
-          ZIO.fail(SutSchemaDrifted(SutSchemaGuard.report(owner, findings))).when(findings.nonEmpty)
+      _ <- ZIO.foreachDiscard(targets): target =>
+        SutSchemaGuard.check(target.connection, target.owner).flatMap: findings =>
+          ZIO.fail(SutSchemaDrifted(SutSchemaGuard.report(target.owner, target.cell, findings))).when(findings.nonEmpty)
       _ <- ZIO.logInfo(
         if fingerprints.checked then "SUT schema pre-flight passed (dev spec §3.4, both layers)"
         else "SUT schema pre-flight passed (dev spec §3.4, live schema only)",
@@ -125,7 +134,8 @@ object Seeder:
       seeded <- services.storeQueries.maxVirtualUserId
       resume <- ZIO.fromEither(resumeFrom(seeded, target))
       _ <- ZIO.logInfo(
-        s"Seeding ${target - resume + 1} users (ids $resume..$target) across ${seedConfig.shardCount} shards, " +
+        s"Seeding ${target - resume + 1} users (ids $resume..$target) across ${seedConfig.shardCount} shards" +
+          (if population.cells.isEmpty then "" else s" and cells ${population.cells.map(_.id).mkString(", ")}") + ", " +
           s"batch ${seedConfig.batchSize}, Argon2 parallelism ${seedConfig.hashParallelism}",
       )
       _ <- ZIO.foreachDiscard(batches(resume, target, seedConfig.batchSize)): (from, until) =>
@@ -171,9 +181,16 @@ object Seeder:
       now <- Clock.instant
       planned = Chunk.fromIterable((from until until).map(PopulationPlan.userOf(population, seedConfig.shardCount, _)))
       minted <- services.minter match
-        case Some(minter) => minter.mintAll(planned.filter(SeedRows.needsWarmSession).map(_.id)).map(_.toMap)
+        case Some(minter) => minter.mintAll(warmSessionsOf(population, planned)).map(_.toMap)
         case None => ZIO.succeed(Map.empty[Long, RefreshTokenMaterial])
-      seeded = planned.map(user => SeededUser(user = user, password = None, passkey = None, refreshToken = minted.get(user.id)))
+      seeded = planned.map: user =>
+        SeededUser(
+          user = user,
+          password = None,
+          passkey = None,
+          refreshToken = minted.get(user.id),
+          cell = PopulationPlan.cellOf(population, user.id),
+        )
       _ <- services.sut.writeWarmSessionsOnly(seeded, now, from, until, warmSessions)
       _ <- services.store.execute(s"DELETE FROM vu_sessions WHERE user_id >= $from AND user_id < $until")
       vuSessionRows = withVuSessions(seeded, now, Some(warmSessions))
@@ -226,8 +243,8 @@ object Seeder:
         planned.filter(SeedRows.needsPassword).map(user => user.id -> PopulationPlan.passwordOf(user.id)),
       )
       passkeys <- enrol(planned)
-      minted <- mint(services, warmSessions, planned)
-      seeded = assemble(planned, hashed, passkeys, minted)
+      minted <- mint(services, population, warmSessions, planned)
+      seeded = assemble(population, planned, hashed, passkeys, minted)
       _ <- services.sut.write(seeded, seedConfig.tenantId, now, from, until, warmSessions)
       // Cleared on every attempt, not just a genuine resume: `vu_sessions` is this batch's own
       // table, unlike the SUT's, and an attempt that minted tokens and died before the `vu_users`
@@ -253,14 +270,19 @@ object Seeder:
     */
   private def mint(
       services: SeedServices,
+      population: PopulationConfig,
       warmSessions: Option[WarmSessionConfig],
       planned: Chunk[VirtualUser],
   ): Task[Map[Long, RefreshTokenMaterial]] =
     (warmSessions, services.minter) match
       case (Some(_), Some(minter)) =>
-        minter.mintAll(planned.filter(SeedRows.needsWarmSession).map(_.id)).map(_.toMap)
+        minter.mintAll(warmSessionsOf(population, planned)).map(_.toMap)
       case _ =>
         ZIO.succeed(Map.empty)
+
+  /** Who gets a warm session, each with the cell its token is issued under. */
+  private def warmSessionsOf(population: PopulationConfig, planned: Chunk[VirtualUser]): Chunk[(Long, Option[RoutingKey.CellId])] =
+    planned.filter(SeedRows.needsWarmSession).map(user => user.id -> PopulationPlan.cellOf(population, user.id))
 
   private def withVuSessions(
       seeded: Chunk[SeededUser],
@@ -289,6 +311,7 @@ object Seeder:
       planned.filter(SeedRows.needsPasskey).map(user => user.id -> PasskeyMaterial.generate(random)).toMap
 
   private def assemble(
+      population: PopulationConfig,
       planned: Chunk[VirtualUser],
       hashed: Chunk[HashedPassword],
       passkeys: Map[Long, PasskeyMaterial],
@@ -305,6 +328,7 @@ object Seeder:
         password = byId.get(user.id),
         passkey = passkey,
         refreshToken = refreshTokens.get(user.id),
+        cell = PopulationPlan.cellOf(population, user.id),
       )
 
   /** §10 step 7. Every table the seeder touched, including the emulator's own `vu_users`: the
@@ -321,7 +345,7 @@ object Seeder:
   /** One bare connection per SUT database. Registered with `Scope` so it closes on every exit
     * path, including the pre-flight's.
     */
-  private def connect(config: SutDatabaseConfig, owner: SchemaOwner): ZIO[Scope, Throwable, Connection] =
+  private def connect(config: SutDatabaseConfig, owner: SchemaOwner, cell: Option[RoutingKey.CellId]): ZIO[Scope, Throwable, Connection] =
     ZIO
       .acquireRelease(
         ZIO.attemptBlocking(
@@ -332,7 +356,7 @@ object Seeder:
           ),
         ),
       )(connection => ZIO.attemptBlocking(connection.close()).orDie)
-      .tap(_ => ZIO.logInfo(s"Connected to the SUT's ${owner.service} database"))
+      .tap(_ => ZIO.logInfo(s"Connected to the SUT's ${owner.service} database" + cell.fold("")(id => s" of cell $id")))
 
   /** The emulator's own store, migrated. The seeder runs before any driver, so it is the process
     * that applies this schema; `migrate = false` would make `PostgresHikariDataSource` *validate*
