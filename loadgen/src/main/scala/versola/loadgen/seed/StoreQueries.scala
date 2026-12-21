@@ -20,3 +20,10 @@ final class StoreQueries(xa: TransactorZIO) extends BasicCodecs:
   def maxVirtualUserId: Task[Option[Long]] =
     xa.connectMeasured("seed-max-virtual-user-id"):
       sql"SELECT max(id) FROM vu_users".query[Option[Long]].run().headOption.flatten
+
+  /** The users of `[from, until)` that already have a `vu_sessions` row, so a backfill leaves
+    * their sessions alone: a campaign may have rotated those tokens since they were seeded.
+    */
+  def usersWithSession(from: Long, until: Long): Task[Set[Long]] =
+    xa.connectMeasured("seed-users-with-session"):
+      sql"SELECT user_id FROM vu_sessions WHERE user_id >= $from AND user_id < $until".query[Long].run().toSet

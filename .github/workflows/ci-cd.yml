@@ -188,11 +188,15 @@ jobs:
       # staged auth/central services the e2e step below spins up. Skipped on release for the
       # same reason e2e's staging is: a release only builds and publishes images from a commit
       # that already passed this on its push-to-main run.
-      - name: Run loadgen and mockapi tests
+      - name: Run loadgen, mockapi and loadgen contract tests
         if: github.event_name != 'release'
         env:
           POSTGRES_HOST: localhost:5432
-        run: sbt "loadgen/test" "mockapi/test"
+          # The pgbouncer service above; PoolerStatsReaderSpec fails without them rather than guessing a host.
+          PGBOUNCER_HOST: localhost:6432
+          PGBOUNCER_USER: dev
+          PGBOUNCER_PASSWORD: "1234"
+        run: sbt "loadgen/test" "mockapi/test" "loadgenContract/test"
 
       # tools (gen-env.scala) isn't in root's aggregate either, so `sbt test` below never runs its
       # specs: SecretSchemaSpec is the secret schema versola-cli reads. Needs no database.
@@ -698,23 +702,33 @@ jobs:
             sleep 2
           done
 
-      # Right after edge is ready, before anything forces a configuration
-      # sync: central-admin has to be served by edge's very first sync.
+      # Runs right after edge reports ready and before anything triggers a configuration sync:
+      # central-admin must already be served by the very first sync edge performs, so a later
+      # sync that would paper over a missing one must not have happened yet.
       - name: Check central-admin login right after a fresh start
         if: github.event_name != 'release'
         run: bash .github/scripts/check-fresh-start-login.sh
 
-      # Runs loadgen's own Provisioner/HttpAdminClient, unmodified, against this real central --
-      # not FakeCentral, loadgen's hand-maintained stand-in, which has twice let a wire-shape
-      # mismatch between the two pass its own suite (see LoadgenProvisionSpec's own doc comment).
-      # A separate step, ahead of the general e2e run below, so a decode mismatch here is
-      # reported as "provisioning broke", not lost among the rest of e2e's failures.
-      - name: Run loadgen provision against a real central
+      # Runs loadgen's real provisioner and admin HTTP client, unmodified, against the real central.
+      # loadgen's own tests use a hand-maintained FakeCentral, and a wire-shape mismatch between the
+      # two has slipped through that stand-in before. Kept as a step ahead of the full e2e run so a
+      # decode mismatch is reported as "provisioning broke" instead of being lost among other e2e failures.
+      - name: Run loadgen provisioning against a real central
         if: github.event_name != 'release'
+        env:
+          # The e2e specs that read or write the services' database directly have no default URL, so a
+          # local run cannot silently hit an unrelated Postgres; here it is the job's `postgres` service.
+          E2E_DB_URL: jdbc:postgresql://localhost:5432/auth
+          E2E_CENTRAL_DB_URL: jdbc:postgresql://localhost:5432/auth
         run: sbt "e2e/testOnly versola.e2e.flows.provision.LoadgenProvisionSpec"
 
       - name: Run e2e tests
         if: github.event_name != 'release'
+        env:
+          # The e2e specs that read or write the services' database directly have no default URL, so a
+          # local run cannot silently hit an unrelated Postgres; here it is the job's `postgres` service.
+          E2E_DB_URL: jdbc:postgresql://localhost:5432/auth
+          E2E_CENTRAL_DB_URL: jdbc:postgresql://localhost:5432/auth
         run: sbt e2e/test
 
       - name: Stop services
@@ -1500,6 +1514,9 @@ jobs:
         with:
           version: v3.16.3
 
+      # Only on push and pull_request, which is what the job's guard allows: on `release` and
+      # `workflow_dispatch` the docker-* jobs publish the very tags this looks up, so the check
+      # would race them.
       - name: Check chart images exist in ghcr
         run: .github/scripts/check-chart-images.sh
 
@@ -1537,19 +1554,20 @@ jobs:
         if: ${{ !cancelled() }}
         run: .github/scripts/check-console-headers.sh --fetch-cli
 
-  # Separate from helm-checks on purpose. That job installs only Helm and
-  # reports in seconds; this one runs gen-env.scala through scala-cli, which
-  # has to compile it first, so folding the two together would slow the fast
-  # checks down to the slow one's pace for no gain -- they share no setup
+  # Separate from helm-checks on purpose. That job installs only Helm and finishes in seconds;
+  # this one needs Scala CLI and a compile of scripts/gen-env.scala, and folding the two together
+  # would hold every cheap chart check to the slow one's pace for no gain -- they share no setup
   # beyond the checkout.
   #
-  # Same event guard as helm-checks, for a different reason: nothing here
-  # races the docker-* jobs, but a drift between the chart and the generator
-  # is something to catch on the PR that introduces it, which is where this
-  # runs.
+  # Same event guard as helm-checks, for a different reason: nothing here reads a published image,
+  # but drift between the chart and the generator should fail on the pull request that introduces
+  # it, not on the release that ships it. A release only re-publishes a commit already checked.
   helm-secret-vars:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || github.event_name == 'pull_request'
+    # Longer than helm-checks' 10: the job compiles gen-env.scala, and the step-ca tests pull a
+    # container image, so a cold runner needs the room.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -1607,8 +1625,9 @@ jobs:
   # API server accepts it.
   #
   # Its own job: it is the only one that needs a cluster and pulls an image from ghcr, so it is the
-  # slowest of the helm-* jobs. Same event guard, and for the same reason as helm-checks' images step: it pulls the
-  # chart's default mockapi tag, which the docker-* jobs are pushing on release/workflow_dispatch.
+  # slowest of the helm-* jobs. Same event guard, and for the same reason as helm-checks' images
+  # step: it pulls the chart's default mockapi tag, which the docker-* jobs are pushing on
+  # release/workflow_dispatch.
   helm-install:
     runs-on: ubuntu-latest
     timeout-minutes: 15

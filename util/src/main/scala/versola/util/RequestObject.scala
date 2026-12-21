@@ -95,11 +95,17 @@ object RequestObject:
     */
   val Ttl: Duration = 5.minutes
 
-  /** FAPI 2.0 Message Signing / FAPI 1.0 Advanced §5.2.2-17: `nbf` no more than 60 minutes in
-    * the past, and `exp` no more than 60 minutes after `nbf`. Independent of the tenant's
-    * `clientAssertionMaxLifetime`, which bounds `exp` against the clock rather than against
-    * the object's own start. */
-  val MaxValidityWindow: Duration = 60.minutes
+  /** FAPI 1.0 Advanced §5.2.2-17 / FAPI 2.0 Message Signing: an object may not have been valid
+    * for longer than this -- `nbf` no further back than this from now, and `exp` no further
+    * ahead than this from `nbf`.
+    */
+  val MaxValidityWindow: Duration = 1.hour
+
+  /** What the server remembers of a verified object so a second presentation can be refused:
+    * its `jti`, and how long that record has to live (the signed `exp`, past which the object
+    * is refused on its own).
+    */
+  final case class ReplayKey(jti: String, expiresAt: Instant)
 
   /** Signs an authorization request as a request object -- the counterpart of [[verify]], for
     * a caller acting as the client rather than as the server (`versola.edge.SSOClient`).
@@ -109,13 +115,14 @@ object RequestObject:
     * §10.8 refuses an object carrying `sub`, which `serialize` always sets, and §9.4.1's `typ`
     * is not one of [[JWT.Type]]'s. The signer itself is still [[JWT.signerFor]].
     *
+    * `nbf` is set to the signing instant because FAPI 2.0 Message Signing requires it, and
+    * `aud` is a single string (the issuer) for the same reason as in [[ClientAssertion.issue]].
+    *
     * @param parameters the authorization request, in the shape a plain query would have
     *   carried it -- the inverse of [[parameters]]. Must include `client_id`, which §6.3
     *   requires to match the one sent alongside the object. Claims that carry the object
     *   rather than a parameter are set here and dropped from this map, so a caller cannot
     *   introduce an `iss` or `exp` of its own.
-    * @param audience what the receiving server accepts as `aud`, sent as a single string: pass
-    *   the issuer identifier (§4), the one value every security profile accepts.
     */
   def sign(
       parameters: Map[String, Chunk[String]],
@@ -133,13 +140,13 @@ object RequestObject:
           .`type`(JOSEObjectType(Type))
           .build()
 
+        val signedAt = Date.from(now)
         val builder = JWTClaimsSet.Builder()
           .issuer(clientId)
           .audience(audience)
           .jwtID(UUID.randomUUID().toString)
-          .issueTime(Date.from(now))
-          // FAPI 2.0 Message Signing requires `nbf`; the object is valid from the moment it is signed.
-          .notBeforeTime(Date.from(now))
+          .issueTime(signedAt)
+          .notBeforeTime(signedAt)
           .expirationTime(Date.from(now.plusSeconds(ttl.toSeconds)))
 
         parameters.iterator
@@ -165,7 +172,7 @@ object RequestObject:
       case Chunk(single) => Some(single)
       case many => Some(many.asJava)
 
-  /** Verifies a request object and returns the authorization request parameters it carries.
+  /** Verifies a request object and returns the claims it carries, control claims included.
     *
     * @param token the raw `request` parameter
     * @param keys the client's registered public keys, the only ones the signature is checked
@@ -173,14 +180,12 @@ object RequestObject:
     * @param allowedAlgorithms the algorithms this deployment advertises ([[Algorithm.MetadataField]])
     * @param clientId the client named by the `client_id` parameter outside the object, which
     *   RFC 9101 §6.3 requires the object's own `client_id` claim to match
-    * @param audience which `aud` values name this server: under FAPI 2.0 (§5.3.2.1-8) the
-    *   issuer identifier alone, as a string; otherwise the issuer (§4) or the authorization
-    *   endpoint's URL, which clients in the wild also send
+    * @param audience which `aud` values name this server (see [[JwtAudience]])
     * @param now current time
     * @param maxLifetime furthest into the future `exp` may sit, bounding how long an observed
     *   object stays replayable
-    * @param requireNotBefore FAPI 2.0 Message Signing / FAPI 1.0 Advanced §5.2.2-13 require an
-    *   `nbf` claim, which RFC 9101 itself leaves optional -- set for a `fapi2` tenant
+    * @param requireNotBefore whether `nbf` must be present, as FAPI 2.0 Message Signing
+    *   demands of a tenant on that profile
     */
   def verify(
       token: String,
@@ -226,11 +231,43 @@ object RequestObject:
       // observed in a URL could be replayed as client authentication at the token endpoint.
       _ <- ZIO.fail(Error.ImpersonatesClientAssertion).when(claims.get("sub").isDefined)
 
-      aud <- requireAudience(claims)
+      aud <- readAudience(claims)
       _ <- ZIO.fail(Error.AudienceMismatch).unless(audience.accepts(aud))
 
       _ <- verifyValidityWindow(claims, now, maxLifetime, requireNotBefore)
     yield claims
+
+  /** Source-compatible form for callers holding a plain set of acceptable audiences; `nbf`
+    * stays optional there. */
+  def verify(
+      token: String,
+      keys: JWT.PublicKeys,
+      allowedAlgorithms: Set[ClientAssertion.Algorithm],
+      clientId: String,
+      acceptedAudiences: Set[String],
+      now: Instant,
+      maxLifetime: Duration,
+  ): IO[Error, Json.Obj] =
+    verify(
+      token = token,
+      keys = keys,
+      allowedAlgorithms = allowedAlgorithms,
+      clientId = clientId,
+      audience = JwtAudience.AnyOf(acceptedAudiences),
+      now = now,
+      maxLifetime = maxLifetime,
+      requireNotBefore = false,
+    )
+
+  /** What to remember so the same object cannot be spent twice. `None` when the object carries
+    * no `jti` -- whether that is acceptable is the caller's policy, not this object's.
+    * `exp` is read the same way [[verify]] reads it, so the record never outlives the object.
+    */
+  def replayKey(claims: Json.Obj): IO[Error, Option[ReplayKey]] =
+    ZIO.foreach(claims.get("jti")):
+      case Json.Str(jti) =>
+        requireInstant(claims, "exp", BigDecimal.RoundingMode.FLOOR).map(ReplayKey(jti, _))
+      case _ => ZIO.fail(Error.MalformedClaim("jti"))
 
   /** When the object is valid for, and for how long: `exp`, `nbf` and `iat` read together,
     * since each bound is only meaningful against the others.
@@ -238,8 +275,8 @@ object RequestObject:
     * The two roundings go opposite ways on purpose. A claim may carry a fraction finer than
     * the nanosecond `Instant` holds, and dropping it must never widen the window: `exp` is
     * floored towards the epoch, so the object cannot be reconstructed as expiring later than
-    * the client signed, and `nbf` is ceilinged away from it, so a moment less than a
-    * nanosecond from now cannot reconstruct as already past and be accepted immediately.
+    * the client signed, and `nbf` and `iat` are ceilinged away from it, so a moment less than
+    * a nanosecond from now cannot reconstruct as already past and be accepted immediately.
     */
   private def verifyValidityWindow(
       claims: Json.Obj,
@@ -255,57 +292,17 @@ object RequestObject:
       _ <- ZIO.fail(Error.Expired).unless(expiresAt.isAfter(now))
       _ <- ZIO.fail(Error.LifetimeTooLong).when(expiresAt.isAfter(now.plus(maxLifetime)))
 
-      notBefore <-
-        if requireNotBefore then requireInstant(claims, "nbf", BigDecimal.RoundingMode.CEILING).asSome
-        else optionalInstant(claims, "nbf", BigDecimal.RoundingMode.CEILING)
-      // §5.2.2-17: however recently it expires, an object that started more than an hour ago
-      // -- or that claims a validity window longer than an hour -- is refused.
-      _ <- ZIO.fail(Error.NotBeforeTooOld).when(notBefore.exists(_.isBefore(now.minus(MaxValidityWindow))))
-      _ <- ZIO.fail(Error.LifetimeTooLong).when(notBefore.exists(nbf => expiresAt.isAfter(nbf.plus(MaxValidityWindow))))
-      // FAPI 2.0 §5.3.2.1-13: up to a minute of clock skew is absorbed, as for an assertion
-      // (see [[ClientAssertion.FutureLeeway]]); further ahead than that is refused.
-      _ <- ZIO.fail(Error.NotYetValid).when(notBefore.exists(_.isAfter(now.plus(ClientAssertion.FutureLeeway))))
+      notBefore <- optionalInstant(claims, "nbf", BigDecimal.RoundingMode.CEILING)
+      _ <- ZIO.fail(Error.MissingClaim("nbf")).when(requireNotBefore && notBefore.isEmpty)
+      latestAllowed = now.plus(ClientAssertion.FutureLeeway)
+      _ <- ZIO.foreachDiscard(notBefore): nbf =>
+        ZIO.fail(Error.NotBeforeTooOld).when(nbf.isBefore(now.minus(MaxValidityWindow))) *>
+          ZIO.fail(Error.LifetimeTooLong).when(expiresAt.isAfter(nbf.plus(MaxValidityWindow))) *>
+          ZIO.fail(Error.NotYetValid).when(nbf.isAfter(latestAllowed))
 
       issuedAt <- optionalInstant(claims, "iat", BigDecimal.RoundingMode.CEILING)
-      _ <- ZIO.fail(Error.IssuedInFuture).when(issuedAt.exists(_.isAfter(now.plus(ClientAssertion.FutureLeeway))))
+      _ <- ZIO.fail(Error.IssuedInFuture).when(issuedAt.exists(_.isAfter(latestAllowed)))
     yield ()
-
-  /** [[verify]] against a plain set of accepted audiences, i.e. [[JwtAudience.AnyOf]] -- kept
-    * source-compatible for callers outside auth (edge's tests); see [[ClientAssertion.verify]]. */
-  def verify(
-      token: String,
-      keys: JWT.PublicKeys,
-      allowedAlgorithms: Set[ClientAssertion.Algorithm],
-      clientId: String,
-      acceptedAudiences: Set[String],
-      now: Instant,
-      maxLifetime: Duration,
-  ): IO[Error, Json.Obj] =
-    verify(
-      token,
-      keys,
-      allowedAlgorithms,
-      clientId,
-      JwtAudience.AnyOf(acceptedAudiences),
-      now,
-      maxLifetime,
-      requireNotBefore = false,
-    )
-
-  /** What a replay guard needs from a verified object: its `jti`, and the signed `exp` that
-    * decides how long the record must be kept (past it the object is refused on `exp` alone).
-    * Mirrors [[ClientAssertion.Assertion]]. */
-  case class ReplayKey(jti: String, expiresAt: Instant)
-
-  /** The replay key of claims [[verify]] already accepted -- `None` when the object carries no
-    * `jti`, which RFC 9101 leaves optional. A `jti` that is present but not a string is
-    * malformed rather than absent. */
-  def replayKey(claims: Json.Obj): IO[Error, Option[ReplayKey]] =
-    claims.get("jti") match
-      case None => ZIO.none
-      case Some(Json.Str(jti)) =>
-        requireInstant(claims, "exp", BigDecimal.RoundingMode.FLOOR).map(exp => Some(ReplayKey(jti, exp)))
-      case Some(_) => ZIO.fail(Error.MalformedClaim("jti"))
 
   /** The authorization request parameters a verified object's claims stand for, in the shape
     * a plain query or form request would have produced.
@@ -345,16 +342,16 @@ object RequestObject:
     ZIO.fromOption(claims.get(name)).orElseFail(Error.MissingClaim(name))
       .flatMap(json => ZIO.fromEither(json.as[String]).orElseFail(Error.MalformedClaim(name)))
 
-  /** RFC 7519 §4.1.3 allows `aud` to be one string or an array of them; which of the two was
-    * sent is kept, since FAPI 2.0 accepts only the former. */
-  private def requireAudience(claims: Json.Obj): IO[Error, Either[String, Set[String]]] =
+  /** `aud` with its JSON shape kept (`Left` for a string, `Right` for an array), as
+    * [[ClientAssertion]] reads it: the issuer-only rule has to tell the two apart. */
+  private def readAudience(claims: Json.Obj): IO[Error, Either[String, Set[String]]] =
     ZIO.fromOption(claims.get("aud")).orElseFail(Error.MissingClaim("aud"))
       .flatMap:
-        case Json.Str(single) => ZIO.succeed(Left(single))
+        case Json.Str(single) => ZIO.left(single)
         case json =>
           ZIO.fromEither(json.as[Set[String]]).orElseFail(Error.MalformedClaim("aud"))
             .filterOrFail(_.nonEmpty)(Error.MissingClaim("aud"))
-            .map(Right(_))
+            .map(Right.apply)
 
   private def requireInstant(claims: Json.Obj, name: String, rounding: BigDecimal.RoundingMode.Value): IO[Error, Instant] =
     ZIO.fromOption(claims.get(name)).orElseFail(Error.MissingClaim(name)).flatMap(instant(_, name, rounding))

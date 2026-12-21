@@ -201,7 +201,7 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
           json(Json.Obj("resources" -> array(visible.map { (resourceId, stored) =>
             Json.Obj(
               "resourceId" -> Json.Str(resourceId),
-              "audience" -> array(stored.audience.toList.sorted.map(Json.Str(_))),
+              "audience" -> array(stored.audience.sorted.map(Json.Str(_))),
               "endpoints" -> array(stored.endpointIds.toList.sortBy(_.toString).map(idObject)),
             )
           })))
@@ -212,11 +212,8 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
         state.modify: s =>
           if s.resources.contains(resourceId) then (uniqueViolation, s)
           else
-            val stored = StoredResource(
-              spec,
-              objects(spec, "endpoints").map(endpointIdOf).toSet,
-              audience = strings(spec, "audience").toSet,
-            )
+            val endpointIds = objects(spec, "endpoints").map(endpointIdOf).toSet
+            val stored = StoredResource(spec, endpointIds, strings(spec, "audience"))
             (Response.status(Status.Created), s.copy(resources = s.resources.updated(resourceId, stored)))
 
       case (Method.PUT, "/configuration/resources") =>
@@ -229,7 +226,7 @@ final class FakeCentral(state: Ref[FakeCentral.State], staleClientListing: Boole
               val deleted = strings(spec, "deleteEndpoints").map(UUID.fromString).toSet
               val created = objects(spec, "createEndpoints").map(endpointIdOf).toSet
               val endpoints = (stored.endpointIds -- deleted -- created) ++ created
-              val updated = StoredResource(spec, endpoints, audience = stored.patchedAudience(spec))
+              val updated = stored.copy(endpointIds = endpoints, audience = stored.patchedAudience(spec))
               (Response.status(Status.NoContent), s.copy(resources = s.resources.updated(resourceId, updated)))
 
       case (Method.GET, "/configuration/permissions") =>
@@ -400,6 +397,7 @@ object FakeCentral:
     "policyUri",
     "tosUri",
     "consentFlow",
+    "themeOverrides",
   )
 
   /** Every member the per-kind client requests declare, mandatory or not -- mirrors
@@ -465,6 +463,9 @@ object FakeCentral:
       ) -> (update ++ Set("permissions", "dpopBoundAccessTokens", "mtlsAuth", "certificateBoundAccessTokens", "jwks")),
     )
 
+  /** What every client update names: the client, and the scope patch with both of its sets. */
+  private val updateClient = Set("clientId", "scope", "scope.add", "scope.remove")
+
   val requiredMembers: Map[(Method, String), Set[String]] = Map(
     (Method.POST, "/configuration/clients/web") -> Set(
       "tenantId",
@@ -514,9 +515,9 @@ object FakeCentral:
       "certificateBoundAccessTokens",
       "estEnrollment",
     ),
-    (Method.PUT, "/configuration/clients/web") -> Set("clientId", "redirectUris", "scope"),
-    (Method.PUT, "/configuration/clients/native") -> Set("clientId", "redirectUris", "scope"),
-    (Method.PUT, "/configuration/clients/service") -> Set("clientId", "scope", "permissions"),
+    (Method.PUT, "/configuration/clients/web") -> (updateClient ++ Set("redirectUris", "redirectUris.add", "redirectUris.remove")),
+    (Method.PUT, "/configuration/clients/native") -> (updateClient ++ Set("redirectUris", "redirectUris.add", "redirectUris.remove")),
+    (Method.PUT, "/configuration/clients/service") -> (updateClient ++ Set("permissions", "permissions.add", "permissions.remove")),
     (Method.POST, "/configuration/resources") -> Set(
       "tenantId",
       "resourceId",
@@ -535,9 +536,24 @@ object FakeCentral:
       "createEndpoints",
     ),
     (Method.POST, "/configuration/permissions") -> Set("tenantId", "permission", "description", "endpointIds"),
-    (Method.PUT, "/configuration/permissions") -> Set("tenantId", "permission", "description"),
+    (Method.PUT, "/configuration/permissions") -> Set(
+      "tenantId",
+      "permission",
+      "description",
+      "description.add",
+      "description.delete",
+    ),
     (Method.POST, "/configuration/roles") -> Set("tenantId", "id", "description", "permissions"),
-    (Method.PUT, "/configuration/roles") -> Set("tenantId", "id", "description", "permissions"),
+    (Method.PUT, "/configuration/roles") -> Set(
+      "tenantId",
+      "id",
+      "description",
+      "description.add",
+      "description.delete",
+      "permissions",
+      "permissions.add",
+      "permissions.remove",
+    ),
     (Method.POST, "/configuration/auth-request-presets") -> Set("clientId", "presets"),
     (Method.PUT, "/configuration/challenges/challenge-settings") -> Set(
       "tenantId",
@@ -593,13 +609,12 @@ object FakeCentral:
 
   case class StoredTenant(description: String, edgeId: Option[String], profile: String)
 
-  case class StoredResource(spec: Json.Obj, endpointIds: Set[UUID], audience: Set[String]):
-    /** Applies the audience patch the way central's `PatchAudience.patch` does: remove before
-      * add, so a client moved from one resource's audience to another in the same run is not
-      * dropped by whichever write central happens to apply first.
-      */
-    def patchedAudience(spec: Json.Obj): Set[String] =
-      audience -- strings(obj(spec, "audience"), "remove") ++ strings(obj(spec, "audience"), "add")
+  case class StoredResource(spec: Json.Obj, endpointIds: Set[UUID], audience: List[String]):
+    /** The audience after an update's `audience` patch, as central's `PatchAudience.patch` computes
+      * it on the stored list: order kept, removals first, an addition not already stored appended. */
+    def patchedAudience(update: Json.Obj): List[String] =
+      val patch = obj(update, "audience")
+      audience.filterNot(strings(patch, "remove").contains) ++ strings(patch, "add").filterNot(audience.contains)
 
   /** The listings [[FakeCentral.staleListings]] serves cold. Clients are not among them: their
     * listing has its own flag, because the provisioner's 409 fallback needs it stale throughout.

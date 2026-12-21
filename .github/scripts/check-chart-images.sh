@@ -1,57 +1,58 @@
 #!/usr/bin/env bash
 #
-# Asserts that every ghcr.io image a chart renders BY DEFAULT actually exists
-# in the registry.
+# Checks that every ghcr.io image the charts render with their DEFAULT values exists in the registry.
 #
-# Why this exists: k8s/*/values.yaml leaves `image.tag: ""` for every service,
-# which _helpers.tpl resolves to .Chart.AppVersion. appVersion is hand-edited,
-# nothing bumps it on release, and nothing checked it -- so k8s/loadgen shipped
-# pointing at versola-loadgen:0.4.0 and versola-mockapi:0.4.0, tags that were
-# never published (their docker-* jobs landed in c17190d8, after the 0.4.0
-# release), and `helm install` with defaults gave ImagePullBackOff.
+# It checks existence, not currency: a chart whose appVersion names an older published release
+# passes, and only a tag that was never published fails.
 #
-# This checks existence, NOT currency. If a chart's appVersion names an older
-# release whose images are still in ghcr, this passes: the chart is stale but
-# it installs. It fails only for a tag that was never published, which is the
-# failure that actually breaks users. That also makes it cause-agnostic -- a
-# typo'd `repository:`, or a new service whose docker-* job was forgotten,
-# fails here the same way.
+# Why it exists: a chart's image tags default to its appVersion, which is edited by hand and bumped
+# by nothing. k8s/loadgen once shipped pointing at 0.4.0 images that had never been published, and
+# the pods sat in ImagePullBackOff.
 #
-# Deliberately not run on `release`/`workflow_dispatch` events: there the
-# docker-* jobs are pushing these very tags concurrently, so a check would
-# race them. See the `helm-images` job in ci-cd.yml.
+# Usage: check-chart-images.sh [chart-dir ...]
+#        With no arguments: k8s/loadgen, k8s/versola and k8s/versola-edge.
+# Needs: helm, curl, sed.
 #
-# Usage: .github/scripts/check-chart-images.sh [chart-dir ...]
-#        defaults to k8s/loadgen, k8s/versola and k8s/versola-edge
+# Not run on `release` or `workflow_dispatch` in CI: the docker-* jobs publish these very tags at the
+# same time, so the check would race them.
 
 set -euo pipefail
+cd "$(dirname "$0")/../.."
 
 REGISTRY_HOST="ghcr.io"
+MANIFEST_ACCEPT=(
+  -H "Accept: application/vnd.oci.image.index.v1+json"
+  -H "Accept: application/vnd.oci.image.manifest.v1+json"
+  -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json"
+  -H "Accept: application/vnd.docker.distribution.manifest.v2+json"
+)
 
-# Both charts guard on a required `existingSecret` and refuse to render
-# without one (the images run with -Denv.path and abort startup if no config
-# volume is mounted). These names are never deployed -- they only get the
-# templates past `required`, so that the image refs render.
-render_chart() {
-  local chart="$1"
-  case "$(basename "$chart")" in
+if [ "$#" -gt 0 ]; then
+  charts=("$@")
+else
+  charts=(k8s/loadgen k8s/versola k8s/versola-edge)
+fi
+
+# Prints the --set flags a chart needs to render at all. They only satisfy `required` checks; the
+# names are placeholders and nothing is deployed.
+placeholder_values() {
+  case "$(basename "$1")" in
     loadgen)
-      helm template check "$chart" \
+      printf '%s\n' \
         --set driver.config.existingSecret=ci-check \
         --set coordinator.config.existingSecret=ci-check
       ;;
     versola)
-      # The migration Job (#209) mounts each service's env.conf, so it needs the config names too.
-      helm template check "$chart" \
+      # The migration Job mounts each service's env.conf, so the config names are needed as well.
+      printf '%s\n' \
         --set secrets.existingSecret=ci-check \
         --set services.auth.config.existingSecret=ci-check \
         --set services.central.config.existingSecret=ci-check \
         --set services.edge.config.existingSecret=ci-check
       ;;
     versola-edge)
-      # Needs its central block, the enrollment token and the edge's config; none is deployed. The pin is
-      # only checked for being a certificate.
-      helm template check "$chart" \
+      # The pin only has to look like a certificate; nothing is contacted.
+      printf '%s\n' \
         --set central.mtlsUrl=https://central-mtls.ci.invalid \
         --set central.enrollment.url=https://central.ci.invalid \
         --set central.enrollment.token=ci-check \
@@ -59,80 +60,73 @@ render_chart() {
         --set config.existingSecret=ci-check \
         --set secrets.existingSecret=ci-check
       ;;
-    *)
-      helm template check "$chart"
-      ;;
   esac
 }
 
-# Anonymous pull token; all versolauth packages are public, so no credentials.
-image_exists() {
-  local repo="$1" tag="$2" token status
-  token="$(curl -fsS "https://${REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${REGISTRY_HOST}" \
-    | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
-  if [ -z "$token" ]; then
-    echo "could not obtain a pull token for ${repo}" >&2
-    return 2
-  fi
-  status="$(curl -sS -o /dev/null -w '%{http_code}' -I \
-    -H "Authorization: Bearer ${token}" \
-    -H 'Accept: application/vnd.oci.image.index.v1+json' \
-    -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
-    -H 'Accept: application/vnd.docker.distribution.manifest.list.v2+json' \
-    -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
-    "https://${REGISTRY_HOST}/v2/${repo}/manifests/${tag}")"
-  [ "$status" = "200" ]
+# Prints the distinct ghcr.io image references in the manifests read from stdin.
+ghcr_images() {
+  sed -nE "s/^[[:space:]]*-?[[:space:]]*image:[[:space:]]*[\"']?([^\"'[:space:]]+)[\"']?[[:space:]]*\$/\\1/p" \
+    | grep "^${REGISTRY_HOST}/" | sort -u || true
 }
 
-charts=("$@")
-if [ ${#charts[@]} -eq 0 ]; then
-  charts=(k8s/loadgen k8s/versola k8s/versola-edge)
-fi
+# Succeeds when the registry has a manifest for repo:tag.
+image_exists() {
+  local repo="$1" tag="$2" token status
+  token="$(curl -fsS "https://${REGISTRY_HOST}/token?scope=repository:${repo}:pull" \
+    | sed -nE 's/.*"token":"([^"]+)".*/\1/p')" || token=""
+  if [ -z "$token" ]; then
+    echo "    could not get a pull token for ${repo}" >&2
+    return 1
+  fi
+  status="$(curl -sS -o /dev/null -w '%{http_code}' -I \
+    -H "Authorization: Bearer ${token}" "${MANIFEST_ACCEPT[@]}" \
+    "https://${REGISTRY_HOST}/v2/${repo}/manifests/${tag}")" || status=""
+  [ "$status" = "200" ]
+}
 
 failed=0
 checked=0
 
 for chart in "${charts[@]}"; do
-  echo "==> ${chart} (appVersion $(helm show chart "$chart" | sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}/\1/p'))"
+  app_version="$(helm show chart "$chart" | sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p')"
+  echo "==> ${chart} (appVersion ${app_version})"
 
-  # Non-ghcr images (nginx:1.27-alpine and the like) are somebody else's
-  # registry and not what this guard is about, so they are filtered out here.
-  refs="$(render_chart "$chart" \
-    | sed -n 's/^[[:space:]]*image:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' \
-    | grep "^${REGISTRY_HOST}/" \
-    | sort -u)"
+  values=()
+  while IFS= read -r flag; do
+    [ -n "$flag" ] && values+=("$flag")
+  done < <(placeholder_values "$chart")
 
-  if [ -z "$refs" ]; then
-    echo "    no ${REGISTRY_HOST} images rendered -- check the chart or this script's parsing" >&2
+  rendered="$(helm template check "$chart" ${values[@]+"${values[@]}"})"
+  images="$(ghcr_images <<<"$rendered")"
+  if [ -z "$images" ]; then
+    echo "    ${chart} rendered no ${REGISTRY_HOST} images -- check the chart or this script's parsing" >&2
     failed=1
     continue
   fi
 
   while IFS= read -r ref; do
-    repo="${ref#"${REGISTRY_HOST}"/}"
-    tag="${repo##*:}"
-    repo="${repo%:*}"
+    path="${ref#"${REGISTRY_HOST}"/}"
+    repo="${path%:*}"
+    tag="${path##*:}"
     checked=$((checked + 1))
     if image_exists "$repo" "$tag"; then
-      echo "    ok      ${ref}"
+      echo "    ok       ${ref}"
     else
-      echo "    MISSING ${ref}" >&2
+      echo "    MISSING  ${ref}" >&2
       failed=1
     fi
-  done <<< "$refs"
+  done <<<"$images"
 done
 
-echo
 if [ "$failed" -ne 0 ]; then
-  cat >&2 <<'MSG'
-FAIL: a chart renders an image tag that does not exist in ghcr.
+  cat >&2 <<'EOF'
 
-Bump the chart's appVersion in k8s/<chart>/Chart.yaml to a release whose
-images were actually published, or publish the missing images. Images are
-pushed only by the docker-* jobs in ci-cd.yml, and only on a `release`
-event, tagged with the release name.
-MSG
+FAIL: a chart renders an image that is not in the registry (or the chart renders none).
+Either bump `appVersion` in k8s/<chart>/Chart.yaml to a release whose images were published, or
+publish the missing images. Images are pushed only by the docker-* jobs on a `release` event,
+tagged with the release name.
+EOF
   exit 1
 fi
 
-echo "OK: all ${checked} ${REGISTRY_HOST} image refs exist."
+echo "OK: all ${checked} ${REGISTRY_HOST} images the charts render by default exist."

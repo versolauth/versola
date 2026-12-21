@@ -92,13 +92,12 @@ object BootstrapService:
       .when(envName.isTest)(AuthFactor(`type` = AuthFactorType.otp, required = true))
       .toList :+ AuthFactor(`type` = AuthFactorType.passkeyEnroll, required = true)
 
-  /** How `central-admin` authenticates, decided by whether bootstrap was given a certificate
-    * for the edge fronting it (#353).
+  /** How `central-admin` authenticates, decided by whether bootstrap was given a
+    * [[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed]] (#353).
     *
-    * With one: RFC 8705 §2.1 `tls_client_auth` by edge, recognised by the certificate's own
-    * subject DN, with PAR required -- what the default tenant's FAPI 2.0 profile asks of an
-    * edge-fronted web client. Its tokens are certificate-bound by the method itself
-    * (`OAuthClientRecord.bindsAccessTokens`), so no DPoP is asked for.
+    * With the seed: RFC 8705 §2.1 `tls_client_auth`, which the default tenant's FAPI 2.0 profile admits, behind PAR. The
+    * certificate the seed carries is presented by the edge, and the client is recognised by its own subject DN. Its tokens
+    * are bound to that certificate by the method itself, so DPoP stays off.
     *
     * With the seed but no certificate in it: the same, except that central issues the
     * certificate itself (`issueEdgeClientCertificate`) and renews it, so there is no
@@ -116,38 +115,38 @@ object BootstrapService:
   ):
     def conformant: Boolean = authMethod == AuthMethod.tls_client_auth
 
+  /** `Left` names a seed that could not be presented, so that boot is refused rather than leaving the console locked out. */
   private[versola] def centralAdminCredential(
       seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
   ): Either[String, CentralAdminCredential] =
-    seed match
-      case None =>
-        Right(CentralAdminCredential(
-          AuthMethod.client_secret,
-          None,
-          None,
-          requirePushedAuthorizationRequests = false,
-          issueEdgeClientCertificate = false,
-        ))
-      case Some(CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, _, _)) =>
-        Right(CentralAdminCredential(
-          authMethod = AuthMethod.tls_client_auth,
-          mtlsAuth = None,
-          edgeClientCertificate = None,
-          requirePushedAuthorizationRequests = true,
-          issueEdgeClientCertificate = true,
-        ))
-      case Some(CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(Some(pem), _, _)) =>
-        for
-          certificate <- PrivateClientCertificate.validate(pem)
+    def viaEdge(mtlsAuth: Option[MutualTlsAuth], certificate: Option[PrivateClientCertificate], issued: Boolean) =
+      CentralAdminCredential(
+        authMethod = AuthMethod.tls_client_auth,
+        mtlsAuth = mtlsAuth,
+        edgeClientCertificate = certificate,
+        requirePushedAuthorizationRequests = true,
+        issueEdgeClientCertificate = issued,
+      )
+
+    seed.fold(Right(centralAdminSecretFallback)): mtls =>
+      mtls.certificate match
+        case None => Right(viaEdge(mtlsAuth = None, certificate = None, issued = true))
+        case Some(pem) =>
+          PrivateClientCertificate.validate(pem)
             .left.map(reason => s"bootstrap.central-admin-mtls.certificate $reason")
-          material <- certificate.material
-        yield CentralAdminCredential(
-          authMethod = AuthMethod.tls_client_auth,
-          mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, material.subjectDn)),
-          edgeClientCertificate = Some(certificate),
-          requirePushedAuthorizationRequests = true,
-          issueEdgeClientCertificate = false,
-        )
+            .flatMap: certificate =>
+              certificate.material.map: material =>
+                val subject = MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.subject_dn, material.subjectDn)
+                viaEdge(mtlsAuth = Some(subject), certificate = Some(certificate), issued = false)
+
+  private val centralAdminSecretFallback: CentralAdminCredential =
+    CentralAdminCredential(
+      authMethod = AuthMethod.client_secret,
+      mtlsAuth = None,
+      edgeClientCertificate = None,
+      requirePushedAuthorizationRequests = false,
+      issueEdgeClientCertificate = false,
+    )
 
   /** `central-admin` and `utils` are registered with the method bootstrap's configuration calls
     * for, and keep it: a client's authentication method is fixed when it is created. A boot
@@ -706,7 +705,15 @@ object BootstrapService:
       (
         RoleId("support"),
         localized("Support Engineer", "Инженер поддержки"),
-        List("users:read", "users:manage", "users:credentials", "oauth:read", "access:read", "security:read", "resources:read").map(Permission(_)) :+ accountPermission,
+        List(
+          "users:read",
+          "users:manage",
+          "users:credentials",
+          "oauth:read",
+          "access:read",
+          "security:read",
+          "resources:read",
+        ).map(Permission(_)) :+ accountPermission,
       ),
       (
         RoleId("frontend-developer"),
@@ -1203,6 +1210,37 @@ object BootstrapService:
   private[versola] def centralEndpoints(envName: EnvName): List[(String, String)] =
     if envName.isProd then centralEndpointCatalog else centralEndpointCatalog ++ serviceEndpointCatalog
 
+  /** RFC 8705 §6.5: auth receives the certificate in the header a TLS terminator forwards it in, and central refuses an
+    * `mtlsAuth` registration until the tenant names one. Written only where the tenant has none, so an operator's choice
+    * stands; a tenant without a settings row is left for `seedChallengeSettings`. */
+  private[versola] def seedMtlsTermination(
+      challengeSettingsRepo: ChallengeSettingsRepository,
+      tenantId: TenantId,
+      seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
+  ): Task[Unit] =
+    ZIO.foreachDiscard(seed): seed =>
+      val encodingNames = MtlsCertificateEncoding.values.mkString(", ")
+      for
+        _ <- ZIO.when(seed.certificateHeader.isBlank):
+          ZIO.fail(RuntimeException("bootstrap.central-admin-mtls.certificate-header must not be blank"))
+        encoding <- ZIO.fromOption(MtlsCertificateEncoding.values.find(_.toString == seed.certificateEncoding))
+          .orElseFail(RuntimeException(
+            s"bootstrap.central-admin-mtls.certificate-encoding '${seed.certificateEncoding}' is none of $encodingNames",
+          ))
+        stored <- challengeSettingsRepo.findByTenant(tenantId)
+        _ <- stored match
+          case None =>
+            ZIO.logWarning(s"bootstrap.central-admin-mtls: tenant '$tenantId' has no challenge settings, certificate header not seeded")
+          case Some(settings) if settings.mtlsCertificateHeader.isEmpty =>
+            challengeSettingsRepo.upsert(
+              settings.copy(
+                mtlsCertificateHeader = Some(seed.certificateHeader),
+                mtlsCertificateEncoding = Some(encoding),
+              ),
+            )
+          case Some(_) => ZIO.unit
+      yield ()
+
   /** What a campaign's provisioning writes, and only that: its tenant, clients, resources, roles,
     * permissions, presets and challenge settings, plus the syncs. The tenant because a campaign's
     * security profile is fixed when its tenant is created, so `loadgen provision` creates one;
@@ -1335,7 +1373,8 @@ object BootstrapService:
           _ <- seedPasswordTemplate(tenantId)
           _ <- seedJwks(config)
           _ <- seedChallengeSettings(tenantId, config.passkey)
-          _ <- seedMtlsTermination(tenantId, config.centralAdminMtls)
+          // After the settings row exists, and before the clients: registering central-admin reads the header.
+          _ <- seedMtlsTermination(challengeSettingsRepo, tenantId, config.centralAdminMtls)
           _ <- seedSystemSettings()
           _ <- seedTheme()
           _ <- seedLocales()
@@ -1475,48 +1514,13 @@ object BootstrapService:
                   recordCreated("admin-user", adminUserId.toString),
             )
 
-    /** RFC 8705 §6.5: `central-admin`'s certificate reaches auth through the default tenant's
-      * TLS terminator, in the header that tenant names -- which central also requires before it
-      * registers any `mtlsAuth`. Set only while the tenant names none. */
-    private def seedMtlsTermination(
-        tenantId: TenantId,
-        seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
-    ): Task[Unit] =
-      ZIO.foreachDiscard(seed): mtls =>
-        for
-          encoding <- ZIO.fromOption(MtlsCertificateEncoding.values.find(_.toString == mtls.certificateEncoding))
-            .orElseFail(RuntimeException(
-              s"bootstrap.central-admin-mtls.certificate-encoding '${mtls.certificateEncoding}' is none of " +
-                MtlsCertificateEncoding.values.mkString(", "),
-            ))
-          settings <- challengeSettingsRepo.findByTenant(tenantId)
-          _ <- ZIO.foreachDiscard(settings.filter(_.mtlsCertificateHeader.isEmpty)): current =>
-            challengeSettingsRepo.upsert(current.copy(
-              mtlsCertificateHeader = Some(mtls.certificateHeader),
-              mtlsCertificateEncoding = Some(encoding),
-            ))
-        yield ()
-
     private def seedClient(config: CentralConfig.BootstrapConfig): Task[Unit] =
+      ZIO.fromEither(BootstrapService.centralAdminCredential(config.centralAdminMtls)).mapError(RuntimeException(_))
+        .flatMap(seedClient(config, _))
+
+    private def seedClient(config: CentralConfig.BootstrapConfig, credential: CentralAdminCredential): Task[Unit] =
       val redirectUris = config.redirectUris.map(RedirectUri(_)).toSet
       val authFlow = BootstrapService.adminAuthFlow(envName)
-      ZIO.fromEither(BootstrapService.centralAdminCredential(config.centralAdminMtls))
-        .mapError(RuntimeException(_))
-        .flatMap(seedClient(config, redirectUris, authFlow, _))
-
-    private def seedClient(
-        config: CentralConfig.BootstrapConfig,
-        redirectUris: Set[RedirectUri],
-        authFlow: AuthFlow,
-        credential: BootstrapService.CentralAdminCredential,
-    ): Task[Unit] =
-      val warnNonConformant = ZIO.unless(credential.conformant)(
-        ZIO.logWarning(
-          s"'${CentralConfig.centralClientId}' is seeded with client_secret, which the FAPI 2.0 profile of tenant " +
-            s"'${CentralConfig.defaultTenantId}' does not admit -- configure bootstrap.central-admin-mtls to have " +
-            "edge authenticate as it with tls_client_auth instead",
-        ),
-      )
       val request = CreateClientRequest(
         tenantId = CentralConfig.defaultTenantId,
         id = CentralConfig.centralClientId,
@@ -1556,6 +1560,11 @@ object BootstrapService:
         estEnrollment = false,
         partnerId = None,
       )
+      // A locked-out admin console is worse than a non-conformant one, so the fallback is seeded anyway.
+      val warnNonConformant = warnOutsideProfile(
+        CentralConfig.centralClientId,
+        "bootstrap.central-admin-mtls to have edge authenticate as it with tls_client_auth instead",
+      ).unless(credential.conformant)
       // Issued by central: `register` takes the profile enforcement as it is, which for the one
       // credential that issues (tls_client_auth) is the enforcement `conformant` asks for anyway.
       val register =
@@ -1674,12 +1683,10 @@ object BootstrapService:
         estEnrollment = false,
         partnerId = None,
       )
-      // #353: a `client_secret` service client, which the default tenant's FAPI 2.0 profile
-      // does not admit, is still seeded for a deployment that configured no key for it.
-      val warnNonConformant = ZIO.logWarning(
-        s"'${seed.clientId}' is seeded with client_secret, which the FAPI 2.0 profile of tenant " +
-          s"'${CentralConfig.defaultTenantId}' does not admit -- configure " +
-          "bootstrap.utility-client.public-key-jwk to have it authenticate with private_key_jwt instead",
+      // Outside the profile, but still seeded for a deployment that configured no key for it.
+      val warnNonConformant = warnOutsideProfile(
+        seed.clientId,
+        "bootstrap.utility-client.public-key-jwk to have it authenticate with private_key_jwt instead",
       ).unless(credential.conformant)
       warnNonConformant *> clientService.registerClient(
         request,
@@ -1731,6 +1738,12 @@ object BootstrapService:
           case e: Throwable => ZIO.fail(e)
         },
         _ => ZIO.unit,
+      )
+
+    private def warnOutsideProfile(clientId: ClientId, remedy: String): UIO[Unit] =
+      ZIO.logWarning(
+        s"'$clientId' is seeded with client_secret, which the FAPI 2.0 profile of tenant " +
+          s"'${CentralConfig.defaultTenantId}' does not admit -- configure $remedy",
       )
 
     private def registrationConfigurationError(error: InvalidRegistrationConfiguration | Throwable): Throwable =

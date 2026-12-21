@@ -6,6 +6,7 @@ import versola.oauth.client.model.{ClientId, SecurityProfile}
 import versola.oauth.clientauth.ClientAssertionRepository
 import versola.util.http.Observability
 import versola.util.{CoreConfig, JwtAudience, RequestObject}
+import zio.json.ast.Json
 import zio.{Chunk, Clock, IO, ZIO, ZLayer}
 
 /** RFC 9101 §6: resolves a `request` parameter into the authorization request parameters it
@@ -28,14 +29,13 @@ trait RequestObjectService:
   def resolve(params: Map[String, Chunk[String]]): IO[Error, Map[String, Chunk[String]]]
 
 object RequestObjectService:
+
   def live: ZLayer[CoreConfig & OAuthConfigurationService & ClientAssertionRepository, Nothing, RequestObjectService] =
     ZLayer.fromFunction(Impl(_, _, _))
 
-  /** @param replayGuard remembers every `(client, jti)` a verified object carried, until its
-    *   `exp` -- the same store client assertions are checked against. RFC 7519 §4.1.7 makes a
-    *   `jti` unique per issuer across everything it signs, and a client signs both kinds of JWT
-    *   with the same registered keys, so one namespace per client is the stricter reading:
-    *   a `jti` spent on an assertion cannot be spent again on a request object, or vice versa.
+  /** @param replayGuard shared with client assertions: a `jti` is recorded once per client
+    *   whichever kind of JWT carried it, so one spent on an assertion cannot be reused on a
+    *   request object, or the reverse
     */
   class Impl(
       config: CoreConfig,
@@ -73,7 +73,7 @@ object RequestObjectService:
         // question for a request object as for an assertion -- how long an observed one stays
         // replayable -- so it is the same setting rather than a second one to keep in step.
         maxLifetime <- configurationService.getClientAssertionMaxLifetime(clientId)
-        profile <- configurationService.getSecurityProfile(clientId)
+        securityProfile <- configurationService.getSecurityProfile(clientId)
         now <- Clock.instant
 
         claims <- RequestObject.verify(
@@ -81,50 +81,40 @@ object RequestObjectService:
           keys = keys,
           allowedAlgorithms = allowedAlgorithms,
           clientId = clientId,
-          audience = audience(profile),
-          // FAPI 2.0 Message Signing: a `fapi2` tenant requires `nbf`; RFC 9101 alone does not.
-          requireNotBefore = profile == SecurityProfile.fapi2,
+          audience = audienceFor(securityProfile),
           now = now,
           maxLifetime = maxLifetime,
+          requireNotBefore = securityProfile == SecurityProfile.fapi2,
         ).mapError(reason => Error.InvalidRequestObject(reason.toString))
-        _ <- rejectReplay(clientId, claims, profile)
+
+        _ <- guardAgainstReplay(clientId, securityProfile, claims)
       yield RequestObject.parameters(claims)
 
-    /** #358 / RFC 9101 §10: a by-value object sent straight to `/authorize` has no PAR-style
-      * one-time `request_uri` protecting it, so without this it could be replayed to
-      * re-initiate the same signed request for as long as its `exp` allows. Checked after
-      * every other rule, so only an object that would otherwise be accepted is recorded --
-      * mirroring `ClientAssertionService`.
-      *
-      * A `fapi2` tenant requires the `jti` this needs; a `standard` one, where RFC 9101 leaves
-      * it optional, is protected only when the client sends one.
+    /** Refuses an object whose `jti` was already spent. Under `fapi2` an object without a `jti`
+      * is refused too, since it could not be tracked; a `standard` tenant's is admitted unprotected.
       */
-    private def rejectReplay(
-        clientId: ClientId,
-        claims: zio.json.ast.Json.Obj,
-        profile: SecurityProfile,
-    ): IO[Error, Unit] =
-      for
-        key <- RequestObject.replayKey(claims)
-          .mapError(reason => Error.InvalidRequestObject(reason.toString))
-        _ <- ZIO.when(key.isEmpty && profile == SecurityProfile.fapi2):
-          ZIO.fail(Error.InvalidRequestObject("no jti"))
-        _ <- ZIO.foreachDiscard(key): key =>
-          replayGuard.recordIfAbsent(clientId, key.jti, key.expiresAt)
-            // A replay guard that cannot answer is this server's failure, not the client's: it
-            // surfaces as a 500 rather than as `invalid_request_object`, and the request is
-            // never admitted unchecked.
-            .orDie
-            .flatMap: fresh =>
-              ZIO.unless(fresh)(ZIO.fail(Error.InvalidRequestObject("jti replayed")))
-      yield ()
+    private def guardAgainstReplay(clientId: ClientId, profile: SecurityProfile, claims: Json.Obj): IO[Error, Unit] =
+      RequestObject.replayKey(claims)
+        .mapError(reason => Error.InvalidRequestObject(reason.toString))
+        .flatMap:
+          case None if profile == SecurityProfile.fapi2 =>
+            ZIO.fail(Error.InvalidRequestObject("no jti"))
+          case None =>
+            ZIO.unit
+          case Some(key) =>
+            // A store that cannot answer must not admit the request, so this is a defect
+            // (a 500) rather than a refusal the client could retry around.
+            replayGuard.recordIfAbsent(clientId = clientId, jti = key.jti, expiresAt = key.expiresAt).orDie.flatMap: firstUse =>
+              ZIO.unless(firstUse)(ZIO.fail(Error.InvalidRequestObject("jti replayed"))).unit
 
-    /** RFC 9101 §4 names the issuer identifier; §10.3 recommends naming the endpoint the
-      * request is for, and clients built against OpenID Connect Core §6.1 send that instead.
-      * FAPI 2.0 §5.3.2.1-8 takes the issuer alone, as a string, which is what a `fapi2`
-      * tenant is held to; a `standard` tenant still accepts either.
+    /** FAPI 2.0 §5.3.2.1-8 names the issuer identifier alone. Otherwise RFC 9101 §4 names the
+      * issuer; §10.3 recommends naming the endpoint the request is for, and clients built
+      * against OpenID Connect Core §6.1 send that instead.
       */
-    private def audience(profile: SecurityProfile): JwtAudience = profile match
-      case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(config.jwt.issuer)
-      case SecurityProfile.standard =>
-        JwtAudience.AnyOf(Set(config.jwt.issuer, s"${config.jwt.issuer}/authorize"))
+    private def audienceFor(profile: SecurityProfile): JwtAudience =
+      val issuer = config.jwt.issuer
+      profile match
+        case SecurityProfile.standard =>
+          val base = issuer.stripSuffix("/")
+          JwtAudience.AnyOf(Set(issuer, base, s"$base/authorize"))
+        case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)

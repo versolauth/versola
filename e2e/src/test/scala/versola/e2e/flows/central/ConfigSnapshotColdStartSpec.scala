@@ -138,7 +138,7 @@ object ConfigSnapshotColdStartSpec extends ZIOSpec[OAuthClient & EdgeApi & EdgeF
   private def forgeClients(table: String, keyPattern: String): ZIO[Scope, Throwable, Unit] =
     def connect[A](f: java.sql.Connection => A): Task[A] =
       for
-        url <- System.env("E2E_DB_URL").map(_.getOrElse("jdbc:postgresql://localhost:5432/auth"))
+        url <- CentralDatabase.requiredEnv("E2E_DB_URL")
         user <- System.env("E2E_DB_USER").map(_.getOrElse("dev"))
         password <- System.env("E2E_DB_PASSWORD").map(_.getOrElse("1234"))
         result <- ZIO.attemptBlocking:

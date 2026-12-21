@@ -1,68 +1,55 @@
-# Deploying Versola to Kubernetes
+# Kubernetes
 
 Three charts live here:
 
-| Chart | What it deploys |
+| Chart | Deploys |
 |---|---|
-| [`versola/`](versola) | `auth`, `central`, `edge` and the admin console — the system itself |
+| [`versola/`](versola) | the system itself: `auth`, `central`, `edge` and the admin `console` |
 | [`versola-edge/`](versola-edge) | one `edge` that runs outside that cluster, enrolled through central ([section 10](#10-a-remote-edge)) |
-| [`loadgen/`](loadgen) | the load emulator: coordinator, driver fleet and `mockapi` — never the system under test |
+| [`loadgen/`](loadgen) | the load emulator: a coordinator, a fleet of drivers and `mockapi`. It never deploys the system under test ([section 8](#8-the-load-emulator)) |
 
-> **Scope.** This is not how the shared production host runs today. That is a Docker Compose
-> deployment on a single VPS driven by `versola-cli`, documented in [`../deploy.md`](../deploy.md),
-> and the two paths share the configuration *format* and nothing else — no `versola-cli`, no
-> compose file, no `versola-proxy`, no OpenBao-backed `*.secrets.env`. Where `deploy.md` is a runbook for one specific machine, this is
-> an installation guide for a cluster you bring yourself.
+> **This is not how the shared production host runs.** That is Docker Compose on a single VPS driven by
+> `versola-cli`, documented in [`../deploy.md`](../deploy.md). The two paths share the configuration
+> *format* and nothing else: no `versola-cli`, no compose file, no `versola-proxy`, no OpenBao-backed
+> `*.secrets.env`. `deploy.md` is a runbook for one specific machine; this file is an installation guide for
+> a cluster you bring yourself.
 
----
+## 1. What the charts do not bring
 
-## 1. What these charts deliberately do not bundle
+The charts bundle no Postgres, no secret backend and no Prometheus or Grafana. Each of the three is an
+external prerequisite that must exist, and be reachable from the cluster, before the first install:
 
-Straight from `versola/values.yaml`, and the same principle holds in `loadgen/values.yaml`:
-
-> No bundled Postgres. […] No bundled secret backend. This chart consumes secret values/refs
-> (native Secret, External Secrets Operator, Vault, …), it never generates or mandates one.
-> […] No bundled Prometheus or Grafana.
-
-All three are **external prerequisites**, not things that appear when you `helm install`. "We
-already have Postgres" is not the same as "the chart will find it" — each has to exist, and be
-reachable from the cluster, before the first install.
-
----
+- **Postgres.** Services are configured with the connection URL of a database that already exists.
+- **Secrets.** The charts consume ordinary Kubernetes Secrets, and Secrets populated by External Secrets
+  Operator, Vault or anything else look the same to them. They never generate a secret and never insist on a
+  particular source.
+- **Observability.** See [section 11](#11-known-rough-edges).
 
 ## 2. Prerequisites
 
-- **A cluster on Kubernetes 1.28 or newer.** The loadgen driver reads its shard index from the
-  `apps.kubernetes.io/pod-index` label the StatefulSet controller stamps on each pod; the
-  `PodIndexLabel` gate is on by default from 1.28 and the field is GA since 1.32. The `versola`
-  chart alone has no such floor.
-- **PostgreSQL reachable from the cluster.** One instance per service is the campaign topology
-  (see [`loadgen-runbook`](https://github.com/versolauth/loadgen-runbook), `docs/03-postgres-topology.md`);
-  one instance with three schemas is enough for anything smaller. Either way the services
-  validate their schema at boot and refuse to start if migrations have not been applied — see
-  [§5](#5-applying-migrations).
-- **An ingress controller, and an IngressClass the chart can name.** See [§7](#7-ingress).
-- **[scala-cli](https://scala-cli.virtuslab.org/install) on your workstation**, to generate
-  configuration. Not needed in the cluster.
-- **Helm.** Helm 4 applies manifests server-side, which matters in one place — see
-  [§5](#5-applying-migrations).
-- **Published images** in `ghcr.io/versolauth/`: `versola-auth`, `versola-central`,
-  `versola-edge` for the system; `versola-loadgen`, `versola-mockapi` for the
-  emulator; `versola-tools` for migrations, and for the console, which is a stock nginx serving the
-  static build `versola-tools` carries (an init container copies it out). All are public, so no `imagePullSecrets` are needed.
-  Both charts default their image tag to their own `appVersion`, and CI guards that this matches
-  a tag that was actually published.
+- **Kubernetes 1.28 or newer** for `loadgen`: the driver learns its shard number from the
+  `apps.kubernetes.io/pod-index` label, which the StatefulSet controller sets from 1.28 (the feature gate is on by
+  default there and the field is GA in 1.32). The `versola` chart alone has no such floor.
+- **PostgreSQL reachable from the cluster.** The campaign topology runs one instance per service (see
+  `docs/03-postgres-topology.md` in the loadgen-runbook repository); one instance holding three schemas is
+  enough for a smaller setup. The services validate their schema at boot and refuse to start without
+  migrations ([section 5](#5-applying-migrations)).
+- **An ingress controller**, and an IngressClass you can name ([section 7](#7-ingress)).
+- **`scala-cli`** on your workstation, for generating the configuration and for nothing else.
+- **Helm.** Helm 4 applies manifests server-side, which matters for one detail in section 5.
+- **Published images** under `ghcr.io/versolauth/`: `versola-auth`, `versola-central`, `versola-edge`,
+  `versola-loadgen`, `versola-mockapi` and `versola-tools`. The last carries the migration tool and the
+  console's static build; the console itself runs a stock nginx, and an init container copies the build out of
+  the tools image. All of them are public, so no `imagePullSecrets` are needed. Both charts default an image's
+  tag to the chart's `appVersion`, and CI checks that this tag was actually published.
 
----
+## 3. Generating the configuration
 
-## 3. Generating configuration
-
-Each service reads one HOCON file, mounted at `/app/config/env.conf`, in which every secret is a
-`${VAR}` placeholder resolved from the process environment. `scripts/gen-env.scala` generates
-that file, the placeholders, and the values behind them as a single coherent set — coherent
-matters, because several values must agree across services (`CENTRAL_SECRET_KEY` and
-`CLIENT_SECRETS_SECRET` are shared between auth and central, and central holds the public half
-of edge's key).
+Every service reads one HOCON file, `/app/config/env.conf`, in which each secret appears as a `${VAR}`
+placeholder resolved from the environment. `scripts/gen-env.scala` produces that file, the placeholders and the
+values behind them as one coherent set. That coherence is the point: some values have to agree across services
+(`CENTRAL_SECRET_KEY` and `CLIENT_SECRETS_SECRET` are shared by auth and central, and central holds edge's public
+key), and generating the pieces separately would let them drift.
 
 Run it and answer `k8s` at the first prompt:
 
@@ -70,27 +57,22 @@ Run it and answer `k8s` at the first prompt:
 scala-cli run scripts/gen-env.scala
 ```
 
-Unlike `docker-local`/`vps`, this mode stays **interactive** — it asks for each value in turn,
-one prompt at a time, rather than deriving everything from a couple of environment variables.
-That is deliberate: a k8s deployment is a manual, occasional bootstrap (there is no pipeline
-driving it, unlike `vps`'s `Deploy` workflow), and the campaign topology genuinely needs a
-human's input at several of these prompts — three independent Postgres instances, not one host
-split by `?currentSchema=`, and auth's internal address, which under an Ingress is never the
-same as its public one. Read every default the tool shows before accepting it; the ones that
-matter most:
+This mode stays interactive. It is an occasional bootstrap rather than something a pipeline repeats, the
+topology it serves can have three independent Postgres instances, and auth's internal address differs from its
+public one as soon as an Ingress is involved. A few prompts have defaults that are fine on a laptop and wrong in
+a cluster, so do not accept them blindly:
 
-| Prompt | Don't accept the default as-is | Answer instead |
+| Prompt | Default | What to give instead |
 |---|---|---|
-| Auth internal URL | defaults to the public URL you just typed | central's cluster-DNS address, e.g. `http://versola-auth:8080` |
+| Auth internal URL | the public URL | the address central uses to reach auth from inside the cluster, such as `http://versola-auth:8080` |
 | Postgres URL (×3, one per service) | defaults to `localhost` | each service's real JDBC URL. Verified TLS (`sslmode=verify-full`) is the default and prod refuses to start without it; mount the database's CA bundle with the service's `extraVolumes`/`extraVolumeMounts` and set `postgres.ssl-root-cert` to its path (see [deploy.md](../deploy.md#postgres-tls)) |
-| Postgres password (×3) | a placeholder default (`1234`) | the password that database actually has — this tool never talks to a database, so a made-up value here just disagrees with it silently later |
+| Postgres password (x3) | the placeholder `1234` | the real password of each service's role. The tool never contacts a database, so a wrong value is not caught here |
 | Admin bootstrap password | the fixed development password `Admin1234!` (the `--admin-password` flag takes the same default when you leave it out) | a password only you know. It is the first admin login on a cluster that serves users, and the default is public in this repository |
 | Environment name | defaults to `prod`, right for a deployment that serves users | `prod`, or any name ending in it, keeps production behaviour. Any other name (a campaign stand, `qa`) is a **test environment**: one-time codes are fixed and nothing is delivered, `/service/` is served. Never that for real users |
 
-Every prompt above also accepts a `--flag=value` on the command line instead — give it and the
-prompt is skipped entirely, still reading any prompt you didn't give a flag for. Supply all of
-them and the whole run is non-interactive, which is what scripting this bootstrap (rather than
-typing it by hand) needs:
+Every prompt also has a `--flag=value` form. Giving the flag skips that prompt, and a prompt you give no flag
+for is still asked. Supply all of them and the run is non-interactive, which is what scripting the bootstrap
+needs:
 
 ```bash
 scala-cli run scripts/gen-env.scala -- \
@@ -112,107 +94,96 @@ scala-cli run scripts/gen-env.scala -- \
   --otp=false --smtp=false
 ```
 
-`--otp`/`--smtp` (and their `--otp-*`/`--smtp-*` sub-flags, e.g. `--otp-url`, `--smtp-host`) work
-the same way — see `scripts/gen-env.scala`'s own `cliArgs` comment for the full flag-to-prompt
-mapping. A bare `--flag` with no `=value` is treated as `true`, so `--otp` alone answers that
-prompt's yes/no the same as `--otp=true`.
+`--otp` and `--smtp`, with their sub-flags (`--otp-url`, `--smtp-host` and so on), work the same way; the
+`cliArgs` comment in `scripts/gen-env.scala` has the full flag-to-prompt mapping. A bare `--flag` without a
+value means `true`.
 
-Output lands in `.local/env/k8s/`:
+The files land in `.local/env/k8s/`: `auth.conf`, `central.conf` and `edge.conf` hold the placeholders, and
+`auth.generated-secrets.env`, `central.generated-secrets.env` and `edge.generated-secrets.env` hold the matching
+`KEY=value` lines.
 
-| File | Contents |
-|---|---|
-| `auth.conf`, `central.conf`, `edge.conf` | configuration with `${VAR}` placeholders |
-| `auth.generated-secrets.env`, … | the values behind those placeholders, as `KEY=value` |
+### The utility client
 
-Two of central's generated values need a matching home outside these files entirely.
+Two of central's generated values need a home outside these files.
 
-`bootstrap.utility-client` is the client `loadgen provision` authenticates as to reach central's
-admin API (see [§8](#8-the-load-emulator)). It is seeded as RFC 7523 `private_key_jwt` with
-DPoP-bound tokens, which the default tenant's FAPI 2.0 profile admits (versolauth/versola#424).
-`gen-env` generates a P-256 pair: the public half is `UTILITY_CLIENT_PUBLIC_JWK` in
-`central.generated-secrets.env`, and the private half is written to
-`utils.private-key.jwk` (mode 0600), which is *not* a `*.generated-secrets.env` file
-and so is never loaded into central. It is the private key of the `utils` client, for whatever
-authenticates as it: today `loadgen`, which takes its contents as `provision.provisioner-private-key`,
-for example from a Secret of its own:
+`bootstrap.utility-client` is the client that `loadgen provision` authenticates as when it calls central's admin
+API ([section 8](#8-the-load-emulator)). It is seeded for RFC 7523 `private_key_jwt` with DPoP-bound tokens,
+which is what the default tenant's FAPI 2.0 profile admits (versolauth/versola#424). The generator creates a P-256
+key pair. The public half is `UTILITY_CLIENT_PUBLIC_JWK` in `central.generated-secrets.env`. The private half is
+written to `utils.private-key.jwk` (mode 0600), which belongs to no `*.generated-secrets.env` file, so central
+never holds it. Whatever authenticates as `utils` needs that file: today that is `loadgen`, which reads its
+contents as `provision.provisioner-private-key`, for example from a Secret of its own:
 
 ```bash
 kubectl create secret generic versola-utils-key --from-file=private-key.jwk=.local/env/k8s/utils.private-key.jwk
 ```
 
-Central seeds `utils` once, so a later `gen-env` run would produce a pair whose public half central
-never sees (versolauth/versola#380). To rerun `gen-env` against a deployment that already has its key, hand it back through the
-environment of that one command (a bare assignment on its own line would not reach `scala-cli`):
+Central seeds `utils` only once, so a second generator run would mint a pair whose public half central never sees
+(versolauth/versola#380). To run the generator again against a deployment that already has its key, hand the key
+back through the environment of that one command. A bare assignment on a line of its own would not reach
+`scala-cli`:
 
 ```bash
 UTILS_PRIVATE_KEY_JWK="$(kubectl get secret versola-utils-key -o jsonpath='{.data.private-key\.jwk}' | base64 -d)" \
   scala-cli run scripts/gen-env.scala
 ```
 
-`gen-env` then writes that pair's public half into `central.generated-secrets.env` and the same
-private key into `utils.private-key.jwk`, instead of generating a new one. (`versola-cli` does the equivalent for
-`docker-local` and `vps` out of OpenBao, at `secret/versola/<target>/utils`.)
+The generator then derives the public half from that key, writes it into `central.generated-secrets.env` and
+rewrites the same private key to `utils.private-key.jwk`. (`versola-cli` does the equivalent for `docker-local` and
+`vps`, out of OpenBao at `secret/versola/<target>/utils`.)
 
-**Upgrading a deployment that already seeded `utils` with a `client_secret`:** a client's
-authentication method is fixed when it is created, so central refuses to start (naming `utils`,
-both methods and the setting) on a `central.conf` that now carries `public-key-jwk`. Either keep
-the previous `central.conf` for `bootstrap.utility-client`, or delete the `utils` client so the
-next boot registers it again with the new key, and give `loadgen` the new private key.
+**Upgrading a deployment that seeded `utils` with a `client_secret`.** A client's authentication method is fixed
+when the client is created, so central refuses to start on a `central.conf` that now carries `public-key-jwk`. The
+error names the client, both methods and the setting. Either keep the previous `central.conf` block for
+`bootstrap.utility-client`, or delete the `utils` client so the next boot registers it again with the new key, and
+give `loadgen` the new private key.
 
-`bootstrap.resource-secret` has no counterpart to match — central is the only reader — but it
-still has to be present at central's *first* boot: central seeds each of the two exactly once,
-the first time it finds neither configured, and a value added to the config later has no effect
-on one already seeded (versolauth/versola#380).
+`bootstrap.resource-secret` has no counterpart to match, since central is the only reader. It still has to be
+present at central's *first* boot: central seeds each of the two secrets once, when it finds neither configured,
+and a value added to the config later changes nothing on a deployment that is already seeded
+(versolauth/versola#380).
 
-### `vps` mode
+### The `vps` mode
 
-`vps` is the other placeholder-emitting mode, kept non-interactive for the `Deploy` workflow's
-sake and driven entirely by `AUTH_URL`/`POSTGRES_HOST`/`ENV_NAME` (see `deploy.md`). It assumes
-one VPS behind everything — one Postgres host shared by all three services via
-`?currentSchema=`, auth's internal address equal to its public one — which is correct for that
-one machine and wrong for a cluster. Use `k8s` instead unless you're specifically scripting a
-non-interactive run against values a cluster doesn't have (a CI job that only checks the chart
-and the generator still agree, for instance — see `.github/scripts/check-chart-secret-vars.sh`).
+`vps` is the other mode that writes placeholders. It is non-interactive, built for the Deploy workflow, and takes
+its inputs from `AUTH_URL`, `POSTGRES_HOST` and `ENV_NAME`. It assumes one VPS, one Postgres host with
+`?currentSchema=` URLs and an internal auth address equal to the public one, which is wrong for a cluster. Use
+`k8s`, unless you are scripting a non-interactive run such as the CI drift check
+`.github/scripts/check-chart-secret-vars.sh`.
 
----
+## 4. Two kinds of Secret
 
-## 4. The two kinds of Secret
-
-The chart consumes two, and they are not interchangeable:
-
-| Values key | Holds | Delivered as |
+| Chart value | Holds | Shape |
 |---|---|---|
-| `services.<name>.config.existingSecret` | one key, `env.conf` — **one Secret per service** | a mounted file |
-| `secrets.existingSecret` | the values its `${VAR}` placeholders reference — **one Secret shared by all three** | individual `secretKeyRef` entries |
+| `services.<name>.config.existingSecret` | the service's `env.conf` | one key, `env.conf`; one Secret per service; mounted as a file |
+| `secrets.existingSecret` | the values behind the `${VAR}` placeholders | one Secret shared by all three services; delivered as individual `secretKeyRef` entries |
 
-The second is shared rather than per-service on purpose: `gen-env.scala` produces one coherent
-set, and splitting it would invent a boundary the source of truth does not have. Nothing gains
-broader access — each Deployment pulls only the keys it needs.
+The values live in one shared Secret because the generator yields one coherent set, and splitting it per service
+would invent a boundary the data does not have. Each Deployment still pulls only the keys that service needs.
 
-**Key names are not the variable names.** `versola.secretKeyFor` kebab-cases each variable, then
-prefixes it with the service name unless the result already starts with that prefix; the two
-genuinely shared values stay bare. So:
+A key's name is not the variable's name. `versola.secretKeyFor` turns the variable into kebab case and prefixes
+the service name, unless the name already starts with it. `CENTRAL_SECRET_KEY` and `CLIENT_SECRETS_SECRET` stay
+bare, because auth and central must read the identical value.
 
-| Variable | Service | Key |
+| Variable | Service | Key in the Secret |
 |---|---|---|
 | `ACCESS_TOKENS_SECRET` | auth | `auth-access-tokens-secret` |
-| `AUTH_CODES_SECRET` | auth | `auth-codes-secret` — not `auth-auth-codes-secret` |
-| `EDGE_PUBLIC_JWK` | central | `central-edge-public-jwk` — central holds edge's public half |
-| `CENTRAL_SECRET_KEY` | auth *and* central | `central-secret-key` — one key, one value |
-| `POSTGRES_PASSWORD` | each | `auth-postgres-password`, `central-postgres-password`, `edge-postgres-password` |
+| `AUTH_CODES_SECRET` | auth | `auth-codes-secret` (the prefix is not doubled) |
+| `EDGE_PUBLIC_JWK` | central | `central-edge-public-jwk` |
+| `CENTRAL_SECRET_KEY` | auth and central | `central-secret-key` |
+| `POSTGRES_PASSWORD` | auth, central, edge | `auth-postgres-password`, `central-postgres-password`, `edge-postgres-password` |
 
-Twenty-nine keys in total. `versola.secretEnv` fails the template if `secrets.existingSecret` is
-unset, and a missing key surfaces as an unresolved HOCON substitution at startup, so both
-mistakes fail loudly rather than silently.
+At the time of writing the shared Secret needs 30 keys (count the `secretKeyRef` entries of a render, or read
+`versola.requiredSecretVars`). `versola.secretEnv` fails the template if `secrets.existingSecret` is unset, and a
+key that is missing from the Secret shows up as an unresolved HOCON substitution when the service starts.
 
-**Upgrading an existing Secret:** edge now reads its native-app blob key from `EDGE_NATIVE_BLOB_KEY`
-instead of a literal in `edge.conf`, so the shared Secret needs one more key, `edge-native-blob-key`
-(32 random bytes, URL-safe base64 without padding — it is in the new `edge.generated-secrets.env`).
-Add it before upgrading the chart, or edge's pods will not start. Until then the old edge keeps the
-literal from the `edge.conf` it was generated with; a new one regenerates it, so a native login
-in flight across the switch has to be restarted.
+**Upgrading an existing Secret.** Edge now reads its native-app blob key from `EDGE_NATIVE_BLOB_KEY` rather than
+from a literal in `edge.conf`, so the shared Secret needs one more key, `edge-native-blob-key`: 32 random bytes in
+URL-safe base64 without padding, which the new `edge.generated-secrets.env` already contains. Add it before
+upgrading the chart, or edge's pods will not start. Until it is regenerated, the old edge keeps the literal from
+the `edge.conf` it was generated with. A native login that is in flight across the switch has to be restarted.
 
-Build both kinds from the generated files without the values passing through a terminal:
+Build the config Secrets with `kubectl`, reading the file directly so no value passes through a terminal:
 
 ```bash
 kubectl create secret generic auth-config -n versola \
@@ -220,22 +191,19 @@ kubectl create secret generic auth-config -n versola \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-The shared Secret is the same idea, with one `--from-literal` per key — or generate it from the
-three `*.generated-secrets.env` files, mapping variable names to key names by the rule above.
-
----
+The shared Secret is built the same way, with one `--from-literal` per key, or from the three generated `.env`
+files by applying the naming rule above.
 
 ## 5. Applying migrations
 
-The services **validate** their schema at boot and fail to start when migrations are missing.
-They do not apply them: `RUN_MIGRATIONS` is `"false"` in the Deployment template. The chart's
-migration Job does (`migrations.*` in `values.yaml`): on every `helm install` and `helm upgrade` it
-runs `versola-tools migrate` once, before the new pods start. If it fails, the release fails and the
-Deployments are left as they were.
+The services validate their schema at boot and fail when it is missing; they do not migrate. `RUN_MIGRATIONS` is
+`"false"` in the Deployment template. The chart's migration Job does the work (`migrations.*` in `values.yaml`):
+on every `helm install` and `helm upgrade` it runs `versola-tools migrate` once, before the new pods start. If it
+fails, the release fails and the Deployments are left as they were.
 
-Setting `RUN_MIGRATIONS` through `services.<name>.extraEnv` does not work: that renders after the
-hardcoded entry, so the container gets two `env` entries of the same name, and Helm 4's server-side
-apply rejects `duplicate entries for key [name="RUN_MIGRATIONS"]`.
+Setting `RUN_MIGRATIONS` through `services.<name>.extraEnv` does not work. It renders after the hardcoded entry,
+so the container ends up with two `env` entries of the same name, and Helm 4's server-side apply rejects
+`duplicate entries for key [name="RUN_MIGRATIONS"]`.
 
 ### What the Job reads
 
@@ -311,19 +279,15 @@ place. Ordering becomes the tool's job; put its annotations in `migrations.annot
 With `migrations.enabled=false`, or for a one-off (`--dry-run`, a single service), run the same Job
 yourself. It needs the same two things per service: the env.conf mounted as `<service>.conf` under
 `/opt/versola-tools/config`, and `POSTGRES_PASSWORD` in the environment.
-
 ```bash
 helm template versola k8s/versola -f values.yaml --set migrations.dryRun=true \
   -s templates/migrate-job.yaml | kubectl apply -f -
 ```
 
-It creates each schema if absent, then migrates each service independently. `--dry-run` reports
-what would be applied, including against a database with no history at all, without touching
-anything.
+The tool creates each schema if it is absent and then migrates the three independently. With `--dry-run` it
+reports what would be applied, even on a database that has no migration history yet, and changes nothing.
 
----
-
-## 6. Installing the charts
+## 6. Installing the system
 
 ```bash
 helm upgrade --install versola k8s/versola --namespace versola --create-namespace \
@@ -431,111 +395,99 @@ Which to pick (provisional: this is reasoning from how pools behave, to be repla
 - Burst cost: `dynamic` with `MIN=0` turns a burst into a burst of connects (TCP, plus TLS where used), visible as a latency step at the start of the burst; raise `MIN` to the steady-state concurrency to avoid it.
 - Memory: each connection holds a socket and Netty channel buffers (and TLS state), small per connection but multiplied by targets x pods; compare pod memory and the backends' connection counts between the two kinds.
 
----
 
 ## 7. Ingress
 
-The chart exposes route *groups*, not individual paths. A host lists the groups it serves, and
-nothing is exposed that is not listed — there is no catch-all group.
+Routing is expressed as route *groups*, not as paths. A host lists the groups it serves and exposes nothing else:
+there is no catch-all group, so a path that no listed group names is simply not routed.
 
 | Group | Backend | Paths |
 |---|---|---|
-| `oidc` | auth | `/authorize` `/token` `/par` `/introspect` `/revoke` `/userinfo` `/logout` `/.well-known/` `/challenge` |
-| `login` | edge | `/login/` `/complete` `/logout/` |
-| `api` | edge | `/resources/` `/permissions/` |
-| `native` | edge | `/native/` — what a mobile app calls under FAPI 2.0 (#420); list it on any host with native clients |
+| `oidc` | auth | `/authorize /token /par /introspect /revoke /userinfo /logout /.well-known/ /challenge` |
+| `login` | edge | `/login/ /complete /logout/` |
+| `api` | edge | `/resources/ /permissions/` |
+| `native` | edge | `/native/`: what a mobile app calls under FAPI 2.0 (#420). List it on any host whose native clients reach edge through the Ingress |
 | `console` | console | `console.basePath` |
-| `users` | auth | `/users`, `/users/` — normally reached over cluster DNS instead |
-| `service` | auth | `/service/` — non-prod config-sync tooling, `404` when `env` is `prod` |
-| `settings` | auth | `/settings` on auth's *additional* port |
+| `users` | auth | `/users`, `/users/`. Normally reached over cluster DNS, not through the Ingress |
+| `service` | auth | `/service/`: config-sync tooling for non-production environments; answers 404 when `env` is production |
+| `settings` | auth | `/settings`, on auth's additional port |
 
-`/logout` is the one overlap: auth owns it exactly, edge owns the `/logout/` prefix.
+`/logout` appears in two groups without overlapping: auth owns exactly `/logout`, and edge owns the `/logout/`
+prefix.
 
-**`ingress.className` is required.** The template fails rather than fall back to the cluster's
-default IngressClass — a cluster whose only controller is a stock `ingress-nginx` install has no
-default, because that chart does not mark its own class as default. Left to the fallback, the
-Ingress would render, look entirely correct, and be adopted by nobody: `ADDRESS` stays empty and
-requests get a bare `404` from the controller, which reads as a routing bug rather than an
-unclaimed resource. Annotating the class as default *afterwards* does not fix an Ingress already
-created without one either — the default is applied at admission, so the object has to be
-recreated or patched with an explicit `spec.ingressClassName`. Name the class up front instead.
+**`ingress.className` is required** for the plain Ingress, and the render fails without it. An empty class falls
+back to the cluster's default IngressClass, and a stock ingress-nginx install has none. The Ingress would render
+and look right, yet no controller would claim it: the ADDRESS column stays empty and every request gets a bare
+404 that reads as a routing mistake. Annotating a class as the default afterwards does not repair an Ingress that
+was created without one, because the default is applied at admission; recreate it or patch
+`spec.ingressClassName`. The Gateway API path (`ingress.gatewayAPI.enabled`) needs no class and renders without
+one.
 
-There is no route group for central, but nothing needs one: `loadgen provision` reaches central
-through `auth` (a `client_credentials` token, the `oidc` group's `/token`) and then `edge`'s
-generic resource proxy (the `api` group's `/resources/`), both already exposed. central's admin
-API is otherwise reached over cluster DNS, by callers that are already inside the cluster.
-
----
+There is no route group for central. `loadgen provision` reaches central through auth, with a
+`client_credentials` token from `/token` (group `oidc`), and then through edge's generic resource proxy (group
+`api`, path `/resources/`). Central's admin API is otherwise reached over cluster DNS, from inside the cluster.
 
 ## 8. The load emulator
 
-`loadgen/` deploys the instrument, never the system under test. Its configuration follows the
-same two-Secret shape, with two differences:
+[`loadgen/`](loadgen) deploys the instrument and never the system under test. It has the same two-Secret shape as
+section 4, with two differences:
 
-- **Each role needs its own config Secret.** `role` lives in the file, not the environment, so
-  one Secret cannot serve both the coordinator and the drivers:
-  `driver.config.existingSecret` and `coordinator.config.existingSecret` are both required, and
-  the template fails rather than rendering a pod that would crash-loop on a missing config.
-- **`envName` is a chart value**, injected as `ENV_NAME`, and the config is expected to say
-  `env = ${ENV_NAME}`. An empty `envName` fails the template.
+- **Each role needs a Secret of its own.** `role` lives in the config file, so one file cannot serve both. Both
+  `driver.config.existingSecret` and `coordinator.config.existingSecret` are required, and the templates fail
+  rather than render pods that would crash-loop without a config.
+- **`envName` is a chart value**, injected as `ENV_NAME`. The config file says `env = ${ENV_NAME}`, and an empty
+  `envName` fails the render.
 
-`driver.replicaCount` is also `SHARD_COUNT`, and it must equal the `seed.shard-count` the
-population was seeded with. Changing it after seeding leaves the new shards' rows unowned.
+`driver.replicaCount` is also `SHARD_COUNT`, and it must equal the `seed.shard-count` the population was seeded
+with. Changing it after seeding leaves the new shards' rows owned by nobody.
 
 ### Keeping the emulator and the system apart
 
-A campaign's numbers are only as good as the isolation of whatever produces them: a driver
-sharing a node with auth adds its own CPU contention to the latencies it reports. Both charts take
-`nodeSelector`, `tolerations` and `affinity`, chart-wide under `global` and per component, so the
-two can share one cluster on separate node groups:
+A driver that shares a node with auth contaminates the latencies it reports. Both charts accept
+`nodeSelector`, `tolerations` and `affinity` under `global`, for every pod, and under each component. For example,
+with a cloud node-group label:
 
 ```yaml
-# loadgen values
+# k8s/versola values
 global:
-  nodeSelector: { yandex.cloud/node-group-id: <loadgen node group> }
-
-# versola values
-global:
-  nodeSelector: { yandex.cloud/node-group-id: <system node group> }
+  nodeSelector:
+    yandex.cloud/node-group-id: <group of the system under test>
 ```
 
-- **A component's own value replaces the global one**; it is not merged with it. An empty one
-  inherits. So a component cannot opt out of a global value by leaving its own empty — give it a
-  different value instead.
-- **The coordinator keeps its standby spread.** It defaults to a preferred `podAntiAffinity` that
-  keeps its standby off the active replica's node, and that default survives a `nodeAffinity` you
-  add to pin the chart. An explicit `podAntiAffinity` of your own replaces it.
-- **A selector keeps a chart's pods on its group; it does not keep other workloads off it.** For a
-  dedicated loadgen group, taint the group and give loadgen the matching toleration, so nothing
-  else schedules there.
+```yaml
+# k8s/loadgen values
+global:
+  nodeSelector:
+    yandex.cloud/node-group-id: <group of the load emulator>
+```
+
+The rules:
+
+- **A component's value replaces the global one**; nothing is merged. An empty component value inherits the
+  global one, so a component cannot opt out by leaving its own empty.
+- **The coordinator keeps its standby spread.** With more than one replica it prefers different nodes, and that
+  survives a `nodeAffinity` you add. A `podAntiAffinity` of your own replaces the built-in one entirely.
+- **A selector keeps this chart's pods on its group but does not keep other workloads off it.** For a group
+  dedicated to the emulator, taint the group and add the matching toleration.
 - **The three fields live under `global` or a component, never at the top level.** `--set
-  nodeSelector.workload=loadgen` sets a path no template reads; Helm would install it happily and
-  place nothing. Both charts refuse to render instead, naming the path they do read.
+  nodeSelector.workload=loadgen` sets a path no template reads; Helm would install it happily and place nothing.
+  Both charts refuse to render instead, and name the path they do read.
+- **A pod whose selector matches no node stays Pending** with a "didn't match Pod's node affinity/selector"
+  event; it does not schedule somewhere else. Run `kubectl get pods -o wide` before a run to confirm where
+  everything landed.
 
-A pod whose selector matches no node stays `Pending`, with `didn't match Pod's node
-affinity/selector` in its events — it does not quietly schedule somewhere else. Check placement
-with `kubectl get pods -o wide` before a run, not after.
+### Reaching the system under test, and being reached
 
-### Reaching the system under test, and being reached by it
+Traffic flows both ways. The drivers call auth and edge, through the Ingress or over cluster DNS. Edge calls
+`mockapi`, because it proxies `/resources/` to the URI that `loadgen provision` registered in central. In one
+cluster both directions work over cluster DNS; across clusters `mockapi` must be reachable from the system's
+cluster.
 
-Traffic goes both ways, which is easy to miss:
-
-- drivers call auth and edge — through the ingress, or over cluster DNS if co-located;
-- **edge calls `mockapi`**, because it proxies `/resources/` to whatever URI `loadgen provision`
-  registered in central.
-
-In one cluster both directions work over cluster DNS. If the emulator and the system under test
-are in different clusters, `mockapi` needs to be reachable *from* the system's cluster, not only
-the other way round.
-
-The `mockapi` Service names each resource separately, and an nginx sidecar makes each one look
-like its own origin: `proxy_pass http://127.0.0.1:8100/resources/core/` means a `GET /accounts`
-on the core port arrives at mockapi as `GET /resources/core/accounts`. The URI registered in
-central is therefore a **bare origin with no path**. Writing `http://host:8110/resources/core`
-doubles the prefix, and every resource call returns `404` in a way that looks like edge is
-broken rather than like a configuration mistake.
-
----
+`mockapi` is exposed as one Service per resource, and an nginx sidecar makes each look like an origin of its own.
+It rewrites, for example, `proxy_pass http://127.0.0.1:8100/resources/core/`, so `GET /accounts` on the core port
+arrives at mockapi as `GET /resources/core/accounts`. That is why the URI registered in central has to be a bare
+origin with no path: a path such as `/resources/core` doubles the prefix, and every resource call returns a 404
+that looks like an edge bug.
 
 ## 9. Certificates for mutual TLS
 
@@ -658,7 +610,8 @@ cluster, partner edges' clients and external mutual-TLS clients need public name
 A **web** client that authenticates with a certificate (`tls_client_auth`, what a FAPI 2.0 tenant admits) needs
 the same listener, and edge uses it by itself: with `versola-internal-url` plaintext (the chart's `http://versola-auth:8080`)
 and the `native { }` block present, edge sends that client's `/par`, `/token` and the `/userinfo` of its
-certificate-bound tokens to `native.auth-mutual-tls-url`, pinned to `native.trusted-certificates`. Every other call
+certificate-bound tokens to `native.auth-mutual-tls-url`, pinned to `native.trusted-certificates` (the pinned leaf must also name
+the host of that URL: edge verifies the host it dials as well as the pin). Every other call
 (a secret or key client, a key-bound token's `/userinfo`) stays on `versola-internal-url`. With a TLS terminator in front of
 auth instead (`versola-internal-url` is `https`), nothing moves. With neither, the login is refused with
 `CredentialNeedsTls` (versolauth/versola#551).
@@ -808,32 +761,29 @@ one identity; a second edge in the same place is a second release with its own e
 
 ## 11. Known rough edges
 
-All of these have open issues; none of them has a fix in the chart yet.
+| Issue | What | Chart fix |
+|---|---|---|
+| [#380](https://github.com/versolauth/versola/issues/380) | Central's admin API secret cannot be read or rotated after bootstrap has generated it. Set `bootstrap.resource-secret` before the first start. | none yet |
 
-| | |
-|---|---|
-| [#380](https://github.com/versolauth/versola/issues/380) | central's admin API secret cannot be obtained or rotated once bootstrap has generated it — set `bootstrap.resource-secret` **before** the first start |
+Every item listed here has an open issue and no chart-side fix.
 
-Observability is external by design. The Grafana dashboard is checked in under `dashboards/grafana/` at the repository root, outside both charts, and is not installed by either. Nothing here deploys Prometheus, and neither chart creates
-`ServiceMonitor` or `PodMonitor` objects — both `loadgen` and `versola` carry `prometheus.io/scrape`
-annotations on every pod (`versola`'s via `metrics.prometheusAnnotations`, default `true`), so how
-scraping happens is still the cluster's business, but a `kubernetes_sd_configs`/annotation-based
-scraper (vmagent, vanilla Prometheus) can now find every replica of every component without any
-extra manifest here.
+### Observability
 
-**Don't point a scrape target at this chart's Service DNS names instead of the annotations.**
-`versola-auth`/`-central`/`-edge` are ClusterIP, one Service per component fronting every
-replica — that name resolves to the Service's single, stable ClusterIP, not to a random pod; the
-randomness is one layer below DNS, in kube-proxy's iptables/IPVS rules, which DNAT each new
-connection to that ClusterIP to one of the backing pods, chosen essentially at random. So at
-`replicaCount > 1` the instance label such a target produces (the ClusterIP:port itself) stays
-fixed while the pod actually behind it varies per connection, `rate()`/`increase()` over the
-result undercounts and jitters, and the series never carries a `pod` label. This is exactly what
-happened in the target cluster's `vmagent` (a `job_name: versola-sut` static target on the Service
-DNS, first caught as a several-times
-distortion during the 1M-run loadgen campaign) — see
-[`k8s/monitoring/vmagent-values.yaml`](monitoring/vmagent-values.yaml) for that cluster's actual
-fix, checked in there because it previously existed only as a live Helm release nobody had a copy
-of.
+Observability is external by design. The Grafana dashboards are checked in under `dashboards/grafana/` at the
+repository root, and neither chart installs them. Nothing here deploys Prometheus, and neither chart creates a
+`ServiceMonitor` or `PodMonitor`. Both charts annotate every pod instead (`versola` through
+`metrics.prometheusAnnotations`, on by default), so a scraper that works from those annotations with
+`kubernetes_sd_configs`, such as vmagent or a vanilla Prometheus, finds every replica of every component without
+any extra manifest.
 
-The dashboard and how to load it are described in [`dashboards/grafana/README.md`](../dashboards/grafana/README.md). It selects series by `namespace` and the `app_kubernetes_io_component` label, which the vmagent job above copies from the pod label onto every series.
+**Do not point scrape targets at the Service DNS names** (`versola-auth`, `versola-central`, `versola-edge`). Each
+is a ClusterIP Service in front of all the replicas, and kube-proxy picks a random backend for every new
+connection. With `replicaCount` above 1 the `instance` label then stays constant while the pod behind it varies, so
+`rate()` and `increase()` under-count and jitter, and the series have no `pod` label. This happened in the target
+cluster: its vmagent scraped a static `job_name: versola-sut` target on the Service names and showed a several-fold
+distortion during the 1M-run load campaign. [`monitoring/vmagent-values.yaml`](monitoring/vmagent-values.yaml) is the
+fix. It is checked in because it used to exist only as a live release.
+
+How to load the dashboard is described in [`dashboards/grafana/README.md`](../dashboards/grafana/README.md). It
+selects series by `namespace` and `app_kubernetes_io_component`, which the vmagent job copies from the pod label
+onto every series.

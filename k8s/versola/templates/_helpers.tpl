@@ -170,14 +170,11 @@ checksum/secret: {{ join "," $parts | sha256sum }}
 {{- end -}}
 
 {{/*
-Pod annotations for annotation-based Prometheus/VictoriaMetrics discovery,
-pointing at a component's diagnostics port. Expects a dict: {root: $, port:
-<diagnostics port>}. Empty when metrics.prometheusAnnotations is false --
-see values.yaml's `metrics` block for why this chart carries scrape
-configuration at all when its Service is ClusterIP-only.
-
-/metrics is on the diagnostics port for all three components --
-VersolaApp's serviceRoutes.
+Pod annotations that let an annotation-driven scraper (vmagent, vanilla Prometheus) find one target per
+replica. Expects a dict: {root: $, port: <diagnostics port of the component>}. Prints nothing when
+`metrics.prometheusAnnotations` is false. /metrics is served on the diagnostics port by all three
+services. See values.yaml's `metrics` block for why the chart sets these although its Services are
+ClusterIP-only.
 */}}
 {{- define "versola.scrapeAnnotations" -}}
 {{- if .root.Values.metrics.prometheusAnnotations -}}

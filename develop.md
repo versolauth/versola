@@ -274,13 +274,15 @@ host is in `EST_SMOKE_ALLOWED_HOSTS`, never prints a token or a key, and waits f
 
 ### Native apps through edge (#420)
 
-`edge/dev/env.conf`'s `native { ... }` block (written by the `local` target) turns on edge's
-`POST /native/{start,complete,token,revoke}/{clientId}` endpoints: edge authenticates to auth
-as an edge-fronted native client (`applicationType = native`, `tls_client_auth`) straight on
-auth's `MPORT` listener, pinning `auth/dev/mtls/server.crt`. The client certificate edge
-presents is the `edgeClientCertificate` central syncs, and must be issued by a CA in auth's
-`mutual-tls.trusted-certificates` -- zio-http hands auth the leaf only. Without the block every
-native endpoint answers 404.
+The `native { ... }` block that the `local` target writes into `edge/dev/env.conf` switches on edge's
+`POST /native/{start,complete,token,revoke}/{clientId}` endpoints; without the block every one of them
+answers 404.
+
+Edge authenticates to auth there as an edge-fronted native client (`applicationType = native`,
+`tls_client_auth`), calling auth's `MPORT` listener directly and pinning `auth/dev/mtls/server.crt`. The
+client certificate it presents is the `edgeClientCertificate` that central syncs. That certificate has to
+be issued by a CA named in auth's `mutual-tls.trusted-certificates`, because the HTTP server passes auth
+only the leaf certificate, never the chain.
 
 A registration can ask central to issue that certificate (`issueEdgeClientCertificate`, #440)
 instead of supplying it: central signs one from its `client-certificate-authority` and registers

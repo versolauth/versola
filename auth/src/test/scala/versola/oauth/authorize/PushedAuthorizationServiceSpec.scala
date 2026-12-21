@@ -5,8 +5,7 @@ import versola.auth.TestEnvConfig
 import versola.oauth.authorize.model.{AuthorizeRequest, Error, PushedAuthorizationError, ResponseMode, ResponseTypeEntry}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.*
-import versola.oauth.client.model.SecurityProfile
-import versola.oauth.clientauth.{ClientAssertionService, ClientAuthentication}
+import versola.oauth.clientauth.{ClientAssertionService, ClientAuthentication, InMemoryClientAssertionRepository}
 import versola.oauth.dpop.DpopService
 import versola.oauth.model.{CodeChallenge, CodeChallengeMethod, RequestUri}
 import versola.util.{ClientAssertion, Dpop, JsonSchemaValidator, JsonWebKeySet, RequestObject, Secret, SecureRandom, SecurityService, UnitSpecBase}
@@ -16,6 +15,8 @@ import zio.json.*
 import zio.json.ast.Json
 import zio.prelude.NonEmptySet
 import zio.test.*
+
+import java.util.UUID
 
 object PushedAuthorizationServiceSpec extends UnitSpecBase:
 
@@ -106,7 +107,10 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     val clientAssertionService = stub[ClientAssertionService]
     val clientAuthentication = ClientAuthentication.Impl(configuration, clientAssertionService, TestEnvConfig.coreConfig, ClientAuthFailures.noop)
 
-    val requestObjectService = RequestObjectService.Impl(config, configuration, versola.oauth.clientauth.InMemoryClientAssertionRepository.make)
+    /** The real object verifier over a real replay guard, shared by every push of one case so
+      * that presenting an object twice is observable. */
+    val replayGuard = InMemoryClientAssertionRepository.make
+    val requestObjectService = RequestObjectService.Impl(config, configuration, replayGuard)
 
     def service: UIO[PushedAuthorizationService] = build(_ => parser)
 
@@ -157,10 +161,10 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     def jarClient: UIO[Unit] =
       for
         _ <- configuration.find.succeedsWith(Some(clientWithJwks))
+        _ <- configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         _ <- clientAssertionService.verify.succeedsWith(())
         _ <- configuration.getRequestObjectSigningAlgorithms.succeedsWith(Set(ClientAssertion.Algorithm.ES256))
         _ <- configuration.getClientAssertionMaxLifetime.succeedsWith(5.minutes)
-        _ <- configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
       yield ()
 
   /** A client that registered a key set, so it can push a JAR request object signed with it. */
@@ -194,6 +198,29 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
       signingKeyPair.getPrivate.asInstanceOf[java.security.interfaces.ECPrivateKey],
     ))
     jwt.serialize()
+
+  /** A request object a fapi2 tenant accepts at the test clock's epoch: it names the issuer as
+    * audience, is valid from now for a minute and carries its own single-use id. A named claim
+    * replaces the default of that name. */
+  private def pushedObject(overrides: (String, Json)*): String = pushedObjectWithout(Set.empty, overrides*)
+
+  private def pushedObjectWithout(omitting: Set[String], overrides: (String, Json)*): String =
+    val defaults = List[(String, Json)](
+      "iss" -> Json.Str(clientId),
+      "aud" -> Json.Str(config.jwt.issuer),
+      "exp" -> Json.Num(60),
+      "nbf" -> Json.Num(0),
+      "jti" -> Json.Str(UUID.randomUUID().toString),
+      "client_id" -> Json.Str(clientId),
+      "redirect_uri" -> Json.Str(redirectUri.encode),
+      "response_type" -> Json.Str("code"),
+      "scope" -> Json.Str("openid"),
+    )
+    val replaced = overrides.map(_._1).toSet ++ omitting
+    signedRequestObject((defaults.filterNot((name, _) => replaced.contains(name)) ++ overrides)*)
+
+  private def pushingObject(requestObject: String): Map[String, Chunk[String]] =
+    Map("client_id" -> Chunk(clientId.toString), "request" -> Chunk(requestObject))
 
   /** RFC 8705 §2.1: authenticates by certificate, so it holds no secret. */
   private val mtlsClientRecord = clientRecord.copy(
@@ -246,25 +273,12 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     },
     test("stores what a pushed request object stated, not the object itself") {
       val env = Env()
-      val requestObject = signedRequestObject(
-        "iss" -> Json.Str(clientId),
-        "aud" -> Json.Str(config.jwt.issuer),
-        // A minute ahead of the test clock, which starts at the epoch.
-        "exp" -> Json.Num(60),
-        "jti" -> Json.Str(java.util.UUID.randomUUID().toString),
-        "nbf" -> Json.Num(0),
-        "client_id" -> Json.Str(clientId),
-        "redirect_uri" -> Json.Str(redirectUri.encode),
-        "response_type" -> Json.Str("code"),
-        "scope" -> Json.Str("openid"),
-        "state" -> Json.Str("from-the-object"),
-      )
       for
         _ <- env.happyPath
         _ <- env.jarClient
         service <- env.service
         _ <- service.push(
-          Map("client_id" -> Chunk(clientId.toString), "request" -> Chunk(requestObject)),
+          pushingObject(pushedObject("state" -> Json.Str("from-the-object"))),
           assertionCredentials,
           None,
           request,
@@ -273,6 +287,7 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
         created = env.repository.create.calls.head._2
       yield assertTrue(
         created.params.get("state") == Some(List("from-the-object")),
+        created.params.get("scope") == Some(List("openid")),
         // Redeeming the request_uri must not have to verify the object a second time, by
         // which point its own `exp` may well have passed.
         !created.params.contains("request"),
@@ -313,32 +328,89 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     },
     test("accepts a pushed request object from a client that registered require_signed_request_object") {
       val env = Env()
-      val requestObject = signedRequestObject(
-        "iss" -> Json.Str(clientId),
-        "aud" -> Json.Str(config.jwt.issuer),
-        "exp" -> Json.Num(60),
-        "jti" -> Json.Str(java.util.UUID.randomUUID().toString),
-        "nbf" -> Json.Num(0),
-        "client_id" -> Json.Str(clientId),
-        "redirect_uri" -> Json.Str(redirectUri.encode),
-        "response_type" -> Json.Str("code"),
-        "scope" -> Json.Str("openid"),
-      )
       for
         _ <- env.happyPath
         _ <- env.jarClient
         _ <- env.configuration.find.succeedsWith(Some(clientWithJwks.copy(requireSignedRequestObject = true)))
         service <- env.service
-        _ <- service.push(
-          Map("client_id" -> Chunk(clientId.toString), "request" -> Chunk(requestObject)),
-          assertionCredentials,
-          None,
-          request,
-          Nil,
-        )
-        created = env.repository.create.times
-      yield assertTrue(created == 1)
+        _ <- service.push(pushingObject(pushedObject()), assertionCredentials, None, request, Nil)
+        stored = env.repository.create.times
+      yield assertTrue(stored == 1)
     },
+    suite("a pushed request object that fails verification")(
+      test("is refused once its exp has passed") {
+        val env = Env()
+        for
+          _ <- env.happyPath
+          _ <- env.jarClient
+          service <- env.service
+          result <- service.push(pushingObject(pushedObject("exp" -> Json.Num(0))), assertionCredentials, None, request, Nil).flip
+        yield assertTrue(
+          result == PushedAuthorizationError.from(Error.InvalidRequestObject(RequestObject.Error.Expired.toString)),
+          env.repository.create.calls.isEmpty,
+        )
+      },
+      test("is refused while its nbf lies beyond the clock leeway") {
+        val env = Env()
+        for
+          _ <- env.happyPath
+          _ <- env.jarClient
+          service <- env.service
+          result <- service.push(
+            pushingObject(pushedObject("nbf" -> Json.Num(61))),
+            assertionCredentials,
+            None,
+            request,
+            Nil,
+          ).flip
+        yield assertTrue(
+          result == PushedAuthorizationError.from(Error.InvalidRequestObject(RequestObject.Error.NotYetValid.toString)),
+          env.repository.create.calls.isEmpty,
+        )
+      },
+      test("is refused when it has no nbf, which a fapi2 tenant requires") {
+        val env = Env()
+        val undated = pushedObjectWithout(Set("nbf"))
+        for
+          _ <- env.happyPath
+          _ <- env.jarClient
+          service <- env.service
+          result <- service.push(pushingObject(undated), assertionCredentials, None, request, Nil).flip
+        yield assertTrue(
+          result == PushedAuthorizationError.from(Error.InvalidRequestObject(RequestObject.Error.MissingClaim("nbf").toString)),
+          env.repository.create.calls.isEmpty,
+        )
+      },
+      test("is refused the second time, because its jti was spent by the first push") {
+        val env = Env()
+        val once = pushedObject("jti" -> Json.Str("spent-once"))
+        for
+          _ <- env.happyPath
+          _ <- env.jarClient
+          service <- env.service
+          first <- service.push(pushingObject(once), assertionCredentials, None, request, Nil).either
+          second <- service.push(pushingObject(once), assertionCredentials, None, request, Nil).flip
+          stored = env.repository.create.times
+        yield assertTrue(
+          first.isRight,
+          second == PushedAuthorizationError.from(Error.InvalidRequestObject("jti replayed")),
+          stored == 1,
+        )
+      },
+      test("is refused without a jti, since fapi2 relies on it for replay protection") {
+        val env = Env()
+        val anonymous = pushedObjectWithout(Set("jti"))
+        for
+          _ <- env.happyPath
+          _ <- env.jarClient
+          service <- env.service
+          result <- service.push(pushingObject(anonymous), assertionCredentials, None, request, Nil).flip
+        yield assertTrue(
+          result == PushedAuthorizationError.from(Error.InvalidRequestObject("no jti")),
+          env.repository.create.calls.isEmpty,
+        )
+      },
+    ),
     test("never persists the client authentication parameters") {
       val env = Env()
       for
@@ -563,10 +635,10 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     test("rejects a hybrid flow request pushed without a nonce — parser not stubbed") {
       val env = Env()
       for
+        _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
         _ <- env.configuration.verifySecret.succeedsWith(Some(clientRecord))
         _ <- env.configuration.find.succeedsWith(Some(clientRecord))
         _ <- env.configuration.getIpHeader.succeedsWith("X-Real-IP")
-        _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.standard)
         service <- env.serviceWithRealParser
         result <- service.push(
           validParams("response_type" -> Chunk("code id_token")),
@@ -582,10 +654,10 @@ object PushedAuthorizationServiceSpec extends UnitSpecBase:
     test("refuses to store a hybrid flow request for a client of a fapi2 tenant") {
       val env = Env()
       for
+        _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         _ <- env.configuration.verifySecret.succeedsWith(Some(clientRecord))
         _ <- env.configuration.find.succeedsWith(Some(clientRecord))
         _ <- env.configuration.getIpHeader.succeedsWith("X-Real-IP")
-        _ <- env.configuration.getSecurityProfile.succeedsWith(SecurityProfile.fapi2)
         service <- env.serviceWithRealParser
         result <- service.push(
           validParams("response_type" -> Chunk("code id_token"), "nonce" -> Chunk("n-0S6_WzA2Mj")),

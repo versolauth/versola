@@ -337,10 +337,8 @@ object HttpAdminClientSpec extends ZIOSpecDefault:
           state.resources(coreResource.resourceId).endpointIds == coreResource.endpoints.map(_.id).toSet,
         )
       },
-      // Central stores a resource's audience as an ordered list and patches it in place (see
-      // `PatchAudience.patch`); sending the full desired list back as `add` would duplicate every
-      // client already in it instead of leaving the list untouched, so the update names only what
-      // changed.
+      // Central keeps the audience as an ordered list and patches it in place, so sending the whole
+      // desired list as `add` would put every client already in it there twice.
       test("patches a resource's audience by add and remove rather than resending it whole") {
         val narrowed = coreResource.copy(audience = List(CampaignBlueprint.mobileOtpClientId, "stale-client"))
         for
@@ -348,12 +346,41 @@ object HttpAdminClientSpec extends ZIOSpecDefault:
           _ <- admin.registerResource(narrowed)
           _ <- admin.registerResource(coreResource)
           state <- fake.snapshot
-          update = parse(state.callsTo(Method.PUT, "/configuration/resources").head.body)
+          patch = obj(parse(state.callsTo(Method.PUT, "/configuration/resources").head.body), "audience")
         yield assertTrue(
-          strings(obj(update, "audience"), "remove") == List("stale-client"),
-          strings(obj(update, "audience"), "add").toSet == coreResource.audience.toSet - CampaignBlueprint.mobileOtpClientId,
-          state.resources(coreResource.resourceId).audience == coreResource.audience.toSet,
+          strings(patch, "remove") == List("stale-client"),
+          strings(patch, "add").toSet == coreResource.audience.toSet - CampaignBlueprint.mobileOtpClientId,
+          // A list, so a client stored twice would fail this where a set would hide it.
+          state.resources(coreResource.resourceId).audience.sorted == coreResource.audience.sorted,
         )
+      },
+      test("sends an empty audience patch when the stored audience already matches") {
+        for
+          (admin, fake) <- fakeAdmin()
+          _ <- admin.registerResource(coreResource)
+          _ <- admin.registerResource(coreResource)
+          state <- fake.snapshot
+          patch = obj(parse(state.callsTo(Method.PUT, "/configuration/resources").head.body), "audience")
+        yield assertTrue(
+          strings(patch, "add").isEmpty,
+          strings(patch, "remove").isEmpty,
+          field(patch, "add").isDefined,
+          field(patch, "remove").isDefined,
+          state.resources(coreResource.resourceId).audience.sorted == coreResource.audience.sorted,
+        )
+      },
+      test("an update names every member central's decoder requires") {
+        for
+          (admin, fake) <- fakeAdmin()
+          _ <- admin.registerResource(coreResource)
+          _ <- admin.registerResource(coreResource)
+          state <- fake.snapshot
+          update = parse(state.callsTo(Method.PUT, "/configuration/resources").head.body)
+          missing = FakeCentral.requiredMembers((Method.PUT, "/configuration/resources")).filterNot: member =>
+            member.split('.').foldLeft[Option[Json]](Some(update))((found, name) =>
+              found.collect { case o: Json.Obj => o }.flatMap(field(_, name)),
+            ).isDefined
+        yield assertTrue(str(update, "resourceId") == coreResource.resourceId, missing.isEmpty)
       },
       // The listing the create-or-update choice is made on is cached, so a retry after a partial
       // run can be told the resource is absent and have the create rejected as a duplicate.
