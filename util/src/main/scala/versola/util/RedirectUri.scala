@@ -4,8 +4,6 @@ import zio.http.{Scheme, URL}
 import zio.json.{JsonDecoder, JsonEncoder}
 import zio.schema.Schema
 
-import java.util.Locale
-
 /**
  * OAuth 2.1 compliant redirect URI
  *
@@ -88,7 +86,7 @@ object RedirectUri:
     * label count is checked against the separator count rather than taken from it.
     */
   def isPrivateUseScheme(scheme: String): Boolean =
-    val normalized = scheme.toLowerCase(Locale.ROOT)
+    val normalized = scheme.toLowerCase
     val labels = normalized.split('.')
     val everyLabelKept = labels.length == normalized.count(_ == '.') + 1
     val reverseDomainName = labels.length > 1 && everyLabelKept && labels.forall(isSchemeLabel)

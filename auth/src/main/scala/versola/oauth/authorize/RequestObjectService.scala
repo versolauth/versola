@@ -115,6 +115,5 @@ object RequestObjectService:
       val issuer = config.jwt.issuer
       profile match
         case SecurityProfile.standard =>
-          val base = issuer.stripSuffix("/")
-          JwtAudience.AnyOf(Set(issuer, base, s"$base/authorize"))
+          JwtAudience.AnyOf(Set(issuer, s"$issuer/authorize"))
         case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)

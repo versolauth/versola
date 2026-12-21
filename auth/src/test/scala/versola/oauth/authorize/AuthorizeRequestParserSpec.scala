@@ -1096,12 +1096,11 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
           lenient.isRight,
         )
       },
-      test("a standard-profile issuer ending in a slash is matched with and without it, and the endpoint is not doubled") {
+      test("a standard-profile issuer is matched as configured, or with /authorize appended to it verbatim") {
         val config = TestEnvConfig.coreConfig
-        val base = config.jwt.issuer.stripSuffix("/")
         val env = Env()
         val service = RequestObjectService.Impl(
-          config = config.copy(jwt = config.jwt.copy(issuer = base + "/")),
+          config = config.copy(jwt = config.jwt.copy(issuer = "https://id.example/")),
           configurationService = env.configuration,
           replayGuard = InMemoryClientAssertionRepository.make,
         )
@@ -1113,16 +1112,16 @@ object AuthorizeRequestParserSpec extends UnitSpecBase:
         val mismatch = Left(Error.InvalidRequestObject(RequestObject.Error.AudienceMismatch.toString))
         for
           _ <- jarSetup(env)
-          endpoint <- resolve(s"$base/authorize")
-          bareIssuer <- resolve(base)
-          issuerAsConfigured <- resolve(s"$base/")
-          doubledSlash <- resolve(s"$base//authorize")
-          trailingSlash <- resolve(s"$base/authorize/")
+          issuerAsConfigured <- resolve("https://id.example/")
+          appended <- resolve("https://id.example//authorize")
+          withoutSlash <- resolve("https://id.example")
+          normalisedEndpoint <- resolve("https://id.example/authorize")
+          trailingSlash <- resolve("https://id.example//authorize/")
         yield assertTrue(
-          endpoint.isRight,
-          bareIssuer.isRight,
           issuerAsConfigured.isRight,
-          doubledSlash == mismatch,
+          appended.isRight,
+          withoutSlash == mismatch,
+          normalisedEndpoint == mismatch,
           trailingSlash == mismatch,
         )
       },

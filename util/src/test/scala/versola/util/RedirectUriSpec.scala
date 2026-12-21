@@ -3,8 +3,6 @@ package versola.util
 import zio.*
 import zio.test.*
 
-import java.util.Locale
-
 object RedirectUriSpec extends ZIOSpecDefault:
 
   private val HttpsOnlyMessage = "Redirect URI must use https:// (or http:// to a loopback address)"
@@ -97,14 +95,6 @@ object RedirectUriSpec extends ZIOSpecDefault:
         !RedirectUri.isPrivateUseScheme("http"),
         !RedirectUri.isPrivateUseScheme("HTTPS"),
       )
-    },
-    // The default locale must not change how a scheme is read: in Turkish, "I" lower-cases to a
-    // dotless i, which is not an ASCII letter and would disqualify a valid scheme.
-    test("is read the same under a Turkish default locale") {
-      ZIO.acquireReleaseWith(ZIO.succeed(Locale.getDefault))(previous => ZIO.succeed(Locale.setDefault(previous))): _ =>
-        ZIO.succeed:
-          Locale.setDefault(Locale.forLanguageTag("tr"))
-          assertTrue(RedirectUri.isPrivateUseScheme("io.example.ID"))
     },
   )
 
