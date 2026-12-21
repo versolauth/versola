@@ -60,7 +60,7 @@ COPY migrate-tool/target/universal/stage/lib migrate-lib
 #
 # `tail -n 1`, not the raw output, feeds --add-modules below -- migrate-lib's jars (Jackson's,
 # specifically, pulled in transitively by Flyway/the Postgres driver) are multi-release JARs, and
-# combined with `--multi-release 25` this jdeps prints "Warning: split package: ..." advisory
+# combined with `--multi-release 27` this jdeps prints "Warning: split package: ..." advisory
 # lines to the SAME stdout stream --print-module-deps writes its actual comma-separated result
 # to, ahead of it -- genEnv's own jars never triggered this, so the single-app version of this
 # line never needed to filter anything. These warnings are harmless (they don't stop jdeps from
@@ -69,7 +69,7 @@ COPY migrate-tool/target/universal/stage/lib migrate-lib
 # list, which fails outright ("Module Warning: split package: ... not found") rather than just
 # producing a warning of its own. jdeps always prints its real answer as the final line, so this
 # only needs `tail -n 1`, not real parsing.
-RUN jdeps --multi-release 25 --recursive --ignore-missing-deps --print-module-deps \
+RUN jdeps --multi-release 27 --recursive --ignore-missing-deps --print-module-deps \
       --class-path 'stage/lib/*:migrate-lib/*' stage/lib/*.jar migrate-lib/*.jar > /tmp/jdeps-output.txt 2>&1 && \
     MODULES="$(tail -n 1 /tmp/jdeps-output.txt)" && \
     echo "Detected modules: $MODULES" && \
