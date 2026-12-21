@@ -1221,16 +1221,12 @@ object BootstrapService:
     ZIO.foreachDiscard(seed): seed =>
       val encodingNames = MtlsCertificateEncoding.values.mkString(", ")
       for
-        _ <- ZIO.when(seed.certificateHeader.isBlank):
-          ZIO.fail(RuntimeException("bootstrap.central-admin-mtls.certificate-header must not be blank"))
         encoding <- ZIO.fromOption(MtlsCertificateEncoding.values.find(_.toString == seed.certificateEncoding))
           .orElseFail(RuntimeException(
             s"bootstrap.central-admin-mtls.certificate-encoding '${seed.certificateEncoding}' is none of $encodingNames",
           ))
         stored <- challengeSettingsRepo.findByTenant(tenantId)
         _ <- stored match
-          case None =>
-            ZIO.logWarning(s"bootstrap.central-admin-mtls: tenant '$tenantId' has no challenge settings, certificate header not seeded")
           case Some(settings) if settings.mtlsCertificateHeader.isEmpty =>
             challengeSettingsRepo.upsert(
               settings.copy(
@@ -1238,7 +1234,7 @@ object BootstrapService:
                 mtlsCertificateEncoding = Some(encoding),
               ),
             )
-          case Some(_) => ZIO.unit
+          case _ => ZIO.unit
       yield ()
 
   /** What a campaign's provisioning writes, and only that: its tenant, clients, resources, roles,

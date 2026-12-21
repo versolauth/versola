@@ -56,6 +56,9 @@ object PostgresOAuthClientRepositorySpec extends PostgresSpec, OAuthClientReposi
               PostgresPartnerRepository(xa).create(record).as(record.consoleClientId)
         ,
         PostgresResourceRepository(xa),
+        new OAuthClientRepositorySpec.ThemeFixtures:
+          override def theme(id: String): Task[Unit] =
+            xa.connect(sql"INSERT INTO themes (id, css) VALUES ($id, '') ON CONFLICT (id) DO NOTHING".update.run()).unit,
       )
 
   override def beforeEach(env: OAuthClientRepositorySpec.Env) =
