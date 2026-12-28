@@ -891,6 +891,9 @@ test.describe('move to another cell', () => {
     await row(page).getByRole('button', { name: 'Move to another cell…' }).click();
 
     const dialog = page.getByRole('dialog', { name: 'Move to another cell' });
+    // The move carries the browser session along: the dialog must not warn of a sign-out that does not happen.
+    await expect(dialog).toContainText('Browser sessions and apps keep working; a sign-in in progress is started again.');
+    await expect(dialog).not.toContainText('signs in again');
     // Not its own cell, not the draining kz-3, not the other partition's ru-1.
     await expect(dialog.getByLabel('Target cell').locator('option')).toHaveText(['kz-2 (astana, closed)']);
     await dialog.getByRole('button', { name: 'Move user' }).click();

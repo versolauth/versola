@@ -135,7 +135,7 @@ object PostgresSessionRepositorySpec extends PostgresSpec, SessionRepositorySpec
         for
           first <- RoundTrips.counted(repository.create(sessionId1, session1, ttl, None, None))
           second <- RoundTrips.counted(
-            repository.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+            repository.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded))),
           )
           prior <- repository.findSession(sessionId1)
           now <- repository.findSession(sessionId2)
@@ -146,7 +146,7 @@ object PostgresSessionRepositorySpec extends PostgresSpec, SessionRepositorySpec
       ) {
         for
           _ <- repository.create(sessionId1, session1, ttl, None, None)
-          counted <- RoundTrips.counted(repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1))))
+          counted <- RoundTrips.counted(repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded))))
           prior <- repository.findSession(sessionId1)
           now <- repository.findSession(sessionId2)
         yield assertTrue(counted._1 == 5, prior.isEmpty, now.isDefined)

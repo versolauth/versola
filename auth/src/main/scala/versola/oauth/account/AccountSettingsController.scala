@@ -54,14 +54,27 @@ object AccountSettingsController extends Controller:
       Observability.setError(refusal match
         case DepartureRefusal.Leaving => "user_leaving"
         case DepartureRefusal.Moved(_) => "moved").as(DepartureResponses.of(refusal))
+    // A user this cell does not hold has no page here and nothing is written for them: an empty page would say "no sessions, no password"
+    // of a person who has both in their own cell, and a passkey enrolled here would be one they cannot sign in with.
+    case Absent => Observability.setError(UserNotFound).as(Response.json(s"""{"error":"$UserNotFound"}""").status(Status.NotFound))
     case other => Observability.errorResponse(other)
+
+  /** The `error` of the `404` every route here answers for a user this cell does not hold. */
+  val UserNotFound = "user_not_found"
+
+  /** The user is not one of this cell's; carried as far as [[routes]], which answers it. */
+  private case object Absent extends RuntimeException with NoStackTrace
 
   /** A user who is leaving, or has left, is not served here; carried as far as [[routes]], which answers it. */
   private final case class Away(refusal: DepartureRefusal) extends RuntimeException with NoStackTrace
 
-  /** One read by user id, before the user's rows are read or changed. */
-  private def present(userId: UserId): ZIO[UserDepartures, Throwable, Unit] =
-    away(ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)))
+  /** Asked before the user's rows are read or changed: the user is one this cell holds and is not leaving it. A user who is not here is
+    * asked about once more, so that one who left between the two reads is answered as moved and not as unknown. */
+  private def present(userId: UserId): ZIO[UserDepartures & UserRepository, Throwable, UserRecord] =
+    val refused = away(ZIO.serviceWithZIO[UserDepartures](_.refuse(userId)))
+    refused *> ZIO.serviceWithZIO[UserRepository](_.find(userId)).flatMap:
+      case Some(user) => ZIO.succeed(user)
+      case None => refused *> ZIO.fail(Absent)
 
   /** A write the repository refused because the user's move began after [[present]] was asked: the answer is the same. */
   private def away[R, A](effect: ZIO[R, Throwable | DepartureRefusal, A]): ZIO[R, Throwable, A] =
@@ -74,10 +87,10 @@ object AccountSettingsController extends Controller:
       for
         _ <- authorizeResource(request)
         userId <- request.queryZIO[UserId]("userId")
-        _ <- present(userId)
+        user <- present(userId)
         clientId <- request.queryZIO[ClientId]("clientId")
         sessionId <- request.queryZIO[PublicSessionId]("sessionId")
-        view <- accountView(userId, clientId, sessionId)
+        view <- accountView(user, clientId, sessionId)
         requestedLocales <- request.queryZIO[Option[String]]("ui_locales")
         uiLocales = UiLocales.resolve(request, hints = requestedLocales.fold(List.empty[String])(UiLocales.split))
         response <- ZIO.serviceWithZIO[ConversationRenderService](_.renderAccount(clientId, view, uiLocales))
@@ -183,13 +196,12 @@ object AccountSettingsController extends Controller:
       for
         _ <- authorizeResource(request)
         body <- request.bodyAs[StartEnrollmentRequest]
-        _ <- present(body.userId)
+        user <- present(body.userId)
         config <- ZIO.service[CoreConfig]
         settings <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasskeySettings(body.clientId))
           .someOrFail(BadRequest("passkeys are not enabled"))
-        user <- ZIO.serviceWithZIO[UserRepository](_.find(body.userId))
-        accountName = user.flatMap(_.passkeyAccountName).getOrElse(settings.rpName)
-        displayName = user.flatMap(_.nameClaim).getOrElse(accountName)
+        accountName = user.passkeyAccountName.getOrElse(settings.rpName)
+        displayName = user.nameClaim.getOrElse(accountName)
         ceremony <- ZIO.serviceWithZIO[WebAuthnService](_.startRegistration(settings, body.userId, accountName, displayName))
         now <- Clock.instant
         ticket = PasskeyEnrollmentTicket.serialize(
@@ -275,23 +287,23 @@ object AccountSettingsController extends Controller:
     retryAfter.fold(response)(seconds => response.addHeader(Header.RetryAfter.ByDuration(seconds.seconds)))
 
   private def accountView(
-      userId: UserId,
+      user: UserRecord,
       clientId: ClientId,
       sessionId: PublicSessionId,
   ): ZIO[
-    SessionService & PasskeyRepository & PasswordService & OAuthConfigurationService & UserRepository,
+    SessionService & PasskeyRepository & PasswordService & OAuthConfigurationService,
     Throwable,
     StepView.AccountSettings,
   ] =
+    val userId = user.id
     for
-      user <- ZIO.serviceWithZIO[UserRepository](_.find(userId))
       sessions <- listSessions(userId, sessionId)
       passkeys <- listPasskeys(userId)
       passkeySettings <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasskeySettings(clientId))
       hasPassword <- ZIO.serviceWithZIO[PasswordService](_.hasPassword(userId))
       passwordRegex <- ZIO.serviceWithZIO[OAuthConfigurationService](_.getPasswordRegex)
     yield StepView.AccountSettings(
-      user = user.flatMap(accountUser),
+      user = accountUser(user),
       sessions = sessions,
       passkeys = passkeys,
       passkeysEnabled = passkeySettings.isDefined,

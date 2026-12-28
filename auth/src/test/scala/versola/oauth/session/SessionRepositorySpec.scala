@@ -55,6 +55,9 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
     ttlByClient = Map(clientId1 -> 5.minutes, clientId2 -> 30.minutes),
   )
 
+  /** What a sign-in is told about the revocation it records when it ends another user's session. */
+  val superseded = terms.copy(cause = RevocationCause.Superseded)
+
   /** What the repository has recorded as revoked, by key: the whole list is small in a test. */
   def recorded(env: SessionRepositorySpec.Env): Task[Map[RevocationKey, Revocation]] =
     env.revocations.activeSince(RevocationCursor.Beginning, 100).map(_.revocations.map(r => r.key -> r).toMap)
@@ -738,14 +741,14 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
       // the login then neither fails nor touches the prior session's tokens: they are not moved onto
       // the new session, and not expired either.
       expiredPriorSessionLeavesTokensAlone(env)("migrating", later => PriorSession.MigrateTokens(sessionId1, Set.empty, later, None)),
-      expiredPriorSessionLeavesTokensAlone(env)("invalidating", _ => PriorSession.Invalidate(sessionId1)),
+      expiredPriorSessionLeavesTokensAlone(env)("invalidating", _ => PriorSession.Invalidate(sessionId1, superseded)),
       test("create carries over prior session's client ids on rotation") {
         // The same user signs in again (step-up, re-authentication): their RPs stay registered.
         val rotated = session2.copy(userId = userId1, clients = List(ClientEntry(clientId1, Instant.EPOCH)))
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
           _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
-          _ <- env.repository.create(sessionId2, rotated, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
+          _ <- env.repository.create(sessionId2, rotated, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId).toSet == Set(clientId1, clientId2)))
       },
@@ -755,9 +758,42 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
         for
           _ <- env.repository.create(sessionId1, session1, ttl, None, None)
           _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
-          _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1)))
+          _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded)))
           found <- env.repository.findSession(sessionId2)
         yield assertTrue(found.exists(_.clients.map(_.clientId) == List(clientId2)))
+      },
+      // The previous person's session is over as after a logout: the access tokens issued under it are refused, not left to expire.
+      test("create for another user records the revocation of the prior session it ends, for as long as that session's clients' tokens live") {
+        for
+          now <- Clock.instant
+          _ <- env.repository.create(sessionId1, session1, ttl, None, None)
+          _ <- env.repository.touch(sessionId1, userId1, clientId2, None)
+          _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded)))
+          revoked <- recorded(env)
+          user <- env.revocationUser(RevocationKey.Sid(publicId1))
+          entry = revoked.get(RevocationKey.Sid(publicId1))
+        yield assertTrue(
+          entry.exists(e => !e.expiresAt.isBefore(now.plusSeconds(30.minutes.toSeconds))),
+          user.contains(userId1),
+          !revoked.contains(RevocationKey.Sid(session2.publicId)),
+        )
+      },
+      test("create for the same user records no revocation: the new session continues the prior one") {
+        val rotated = session2.copy(userId = userId1)
+        for
+          _ <- env.repository.create(sessionId1, session1, ttl, None, None)
+          _ <- env.repository.create(sessionId2, rotated, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded)))
+          revoked <- recorded(env)
+        yield assertTrue(revoked.isEmpty)
+      },
+      test("create for another user records no revocation for a prior session that had already ended") {
+        for
+          _ <- env.repository.create(sessionId1, session1, ttl, None, None)
+          _ <- env.repository.invalidate(sessionId1, terms)
+          before <- recorded(env)
+          _ <- env.repository.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded)))
+          after <- recorded(env)
+        yield assertTrue(before == after)
       },
     ) ++ fenceTests(env)
 
@@ -797,7 +833,7 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
       FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
     cases("create")(live, snapshot = repo.findSession(sessionId1), arrange = ZIO.unit) ++
       cases("create that expires the prior session and its tokens")(
-        repo.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+        repo.create(sessionId2, session1.copy(publicId = publicId3), ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded))),
       ) ++
       cases("create that carries the prior session's tokens over")(
         repo.create(
@@ -812,7 +848,7 @@ trait SessionRepositorySpec extends DatabaseSpecBase[SessionRepositorySpec.Env]:
       // Another user signing in on the device ends the previous user's session and their tokens: the previous user's departure counts, not only the new one's
       FencedWrites.cases("create for another user that expires the prior session of a user who is leaving or gone", env.departures, userId1)(
         liveWithToken,
-        repo.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1))),
+        repo.create(sessionId2, session2, ttl, None, Some(PriorSession.Invalidate(sessionId1, superseded))),
         state,
       ) ++
       // The slide of the idle window and the registration of a client are writes of a row that travels with the user

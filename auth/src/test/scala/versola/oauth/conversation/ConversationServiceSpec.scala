@@ -16,6 +16,7 @@ import versola.oauth.conversation.model.{AuthId, ConversationRecord, Conversatio
 import versola.oauth.conversation.otp.OtpService
 import versola.oauth.conversation.otp.model.SubmitOtpResult
 import versola.oauth.model.*
+import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.model.*
 import versola.oauth.session.model.PriorSession
 import versola.oauth.session.{SessionRepository, UserAgentRepository}
@@ -197,6 +198,12 @@ object ConversationServiceSpec extends UnitSpecBase:
   private val requestedScope = conversationRecord.scope
 
   /** Everything `issueCode` reaches for, so consent tests can assert on what it was handed. */
+  /** The prior session is ended outright, with the revocation a sign-in of another user records. */
+  private def invalidatesAsSuperseded(prior: Option[PriorSession], id: MAC.Of[SessionId]): Boolean =
+    prior.exists:
+      case PriorSession.Invalidate(ended, revocation) => ended == id && revocation.cause == RevocationCause.Superseded
+      case _: PriorSession.MigrateTokens => false
+
   private def issueCodeStubs(env: Env, vocabulary: Map[Acr, NonEmptyList[PassedAuthFactor]] = Map.empty) =
     for
       _ <- env.configService.getAcrVocabulary.succeedsWith(vocabulary)
@@ -210,6 +217,7 @@ object ConversationServiceSpec extends UnitSpecBase:
       _ <- env.securityService.mac.succeedsWith(MAC(Array.fill(32)(1.toByte)))
       _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
       _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+      _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
       _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
       _ <- env.conversationRepository.delete.succeedsWith(true)
       _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -688,7 +696,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           sessionCalls = env.sessionRepository.create.calls
         yield assertTrue(
           result.isInstanceOf[ConversationResult.Complete],
-          sessionCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)),
+          invalidatesAsSuperseded(sessionCalls.head._5, priorSessionIdMac),
         )
       },
       test("invalidates the prior session when its user was not recorded") {
@@ -706,7 +714,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- issueCodeStubs(env)
           result <- env.service.finish(authId, record)
           sessionCalls = env.sessionRepository.create.calls
-        yield assertTrue(sessionCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+        yield assertTrue(invalidatesAsSuperseded(sessionCalls.head._5, priorSessionIdMac))
       },
       test("completes conversation and creates session/code") {
         val env = Env()
@@ -729,6 +737,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -779,6 +788,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -819,6 +829,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -832,7 +843,7 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(s == sessionId) &&
             assertTrue(createCalls.nonEmpty) &&
             assertTrue(createCalls.head._1 == sessionIdMac) &&
-            assertTrue(createCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+            assertTrue(invalidatesAsSuperseded(createCalls.head._5, priorSessionIdMac))
           case _ => assertTrue(false)
       },
       test("invalidates prior session and creates new one during re-auth") {
@@ -863,6 +874,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -876,7 +888,7 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(s == sessionId) &&
             assertTrue(createCalls.nonEmpty) &&
             assertTrue(createCalls.head._1 == sessionIdMac) &&
-            assertTrue(createCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+            assertTrue(invalidatesAsSuperseded(createCalls.head._5, priorSessionIdMac))
           case _ => assertTrue(false)
       },
       test("reuses the cookie's user agent id when the row is still present") {
@@ -908,6 +920,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -953,6 +966,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -1198,6 +1212,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(None)
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())

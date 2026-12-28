@@ -5,7 +5,7 @@ import versola.audit.{AuditReportService, AuthActors, AuthAuditDetails, AuthAudi
 import versola.auth.TestEnvConfig
 import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, CredentialId, PasskeyName, PasskeyRecord, Password}
 import versola.oauth.challenge.passkey.PasskeyRepository
-import versola.oauth.challenge.password.model.PasswordChangeEffect
+import versola.oauth.challenge.password.model.{PasswordChangeEffect, PasswordReuseError}
 import versola.oauth.challenge.password.{PasswordReset, PasswordService}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ApplicationType, AuthMethod, ClientId, OAuthClientRecord, ScopeToken, TenantId}
@@ -1790,6 +1790,19 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           drafts.head.details == AuthAuditDetails.Account(via = "admin", detail = None),
           !drafts.head.details.toJson.toString.contains("S3cret-Pass!"),
         )
+      },
+      test("POST /users/password/set answers 409 password_reused for a password of the user's history, and records no change") {
+        val passwordSvc = stub[PasswordService]
+        for
+          _ <- passwordSvc.setPassword.failsWith(PasswordReuseError(3))
+          configuration <- configured()
+          (resp, drafts) <- audited(
+            json(Method.POST, List("users", "password", "set"), s"""{"userId":"$passkeyUserId","password":"S3cret-Pass!"}""", _),
+            password = passwordSvc,
+            configuration = configuration,
+          )
+          body <- resp.body.asString
+        yield assertTrue(resp.status == Status.Conflict, body == """{"error":"password_reused"}""", drafts.isEmpty)
       },
       test("a full audit queue does not undo an administrator's action: the claims are patched and the answer is the normal one") {
         val repo = stub[UserRepository]

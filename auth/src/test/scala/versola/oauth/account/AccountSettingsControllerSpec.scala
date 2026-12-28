@@ -221,6 +221,8 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
           ),
         )
         _ <- configuration.accountResourceSecrets.succeedsWith(resourceSecrets)
+        // The caller is a user of this cell unless the case says otherwise.
+        _ <- userRepository.find.succeedsWith(Some(UserRecord.empty(userId)))
         _ <- setup(stubs)
 
         routedRequest <- if authenticate then withCaller(request, userId, callerSessionId, callerSecret) else ZIO.succeed(request)
@@ -253,7 +255,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         resourceSecrets = List(accountResourceSecret, previousAccountResourceSecret),
         callerSecret = previousAccountResourceSecret,
         setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
-          userRepository.find.succeedsWith(None) *>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
@@ -360,6 +362,17 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
                   yield assertTrue(body == """{"error":"moved","cell":"kz-2"}""", untouched(stubs)),
                 verifyAudit = drafts => assertTrue(drafts.isEmpty),
               ),
+              // A user of another cell has no rows here: nothing is shown as theirs and nothing is written for them.
+              controllerTestCase(
+                description = s"$name answers a user this cell does not hold with 404 user_not_found, and touches nothing",
+                request = request,
+                expectedStatus = Status.NotFound,
+                setup = stubs => stubs._5.find.succeedsWith(None),
+                verify = (response, stubs) =>
+                  for body <- response.body.asString
+                  yield assertTrue(body == """{"error":"user_not_found"}""", untouched(stubs)),
+                verifyAudit = drafts => assertTrue(drafts.isEmpty),
+              ),
             ),
           )*,
         )
@@ -450,7 +463,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
         setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
-          userRepository.find.succeedsWith(None) *>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
@@ -470,7 +483,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
         setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
-          userRepository.find.succeedsWith(None) *>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             sessionService.listByUser.succeedsWith(List(ownSession, otherDeviceSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
@@ -548,7 +561,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
         setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
-          userRepository.find.succeedsWith(None) *>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector.empty) *>
             passwordService.hasPassword.succeedsWith(false) *>
@@ -566,7 +579,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         request = Request.get(URL.empty / "settings"),
         expectedStatus = Status.Ok,
         setup = (configuration, sessionService, passkeyRepository, _, userRepository, renderService, passwordService, _) =>
-          userRepository.find.succeedsWith(None) *>
+          userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             sessionService.listByUser.succeedsWith(List(ownSession)) *>
             passkeyRepository.listByUser.succeedsWith(Vector(passkey)) *>
             passwordService.hasPassword.succeedsWith(false) *>
@@ -635,7 +648,7 @@ object AccountSettingsControllerSpec extends UnitSpecBase:
         expectedStatus = Status.Ok,
         setup = (configuration, _, _, webAuthnService, userRepository, _, _, _) =>
           configuration.getPasskeySettings.succeedsWith(Some(passkeySettings)) *>
-            userRepository.find.succeedsWith(None) *>
+            userRepository.find.succeedsWith(Some(UserRecord.empty(userId))) *>
             webAuthnService.startRegistration.succeedsWith(PasskeyCeremony("req-state", """{"publicKey":{}}""")),
         verify = (response, stubs) =>
           for

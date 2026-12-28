@@ -104,10 +104,10 @@ class PostgresSessionRepository(xa: TransactorZIO)
     // started again with both (the account switch of a device, which is rare).
     Clock.instant.flatMap: now =>
       val idleExpiresAt = idleTtl.map(t => now.plusSeconds(t.toSeconds))
-      def write(priorClients: List[ClientEntry])(using DbCon): Unit =
+      def write(priorClients: List[ClientEntry], revoked: Option[Step[Int]])(using DbCon): Unit =
         val clients = (session.clients ++ priorClients).distinctBy(_.clientId)
-        // The new session and the ending of the prior one are one message: two statements, one round trip.
-        Pipeline.run(List(insertSession(id, session, clients, now, ttl, idleExpiresAt)) ++ priorSession.map(endPrior(id, _, now)))
+        // The new session and the ending of the prior one are one message: two or three statements, one round trip.
+        Pipeline.run(List(insertSession(id, session, clients, now, ttl, idleExpiresAt)) ++ priorSession.map(endPrior(id, _, now)) ++ revoked)
         ()
       priorSession match
         case None =>
@@ -127,11 +127,26 @@ class PostgresSessionRepository(xa: TransactorZIO)
               // A prior session that is gone has no owner.
               results(ownerStep).headOption.filter(_ != session.userId) match
                 case Some(other) => throw PostgresSessionRepository.OtherOwner(other)
-                case None => write(results(priorClientsStep).headOption.getOrElse(Nil))
+                case None => write(results(priorClientsStep).headOption.getOrElse(Nil), revoked = None)
             .catchSome:
               case PostgresSessionRepository.OtherOwner(other) =>
-                UserWriteFence.transactWithOfTwo(xa, "create-session-of-two-users")(session.userId, other)(priorClientsStep): results =>
-                  write(results(priorClientsStep).headOption.getOrElse(Nil))
+                // The session of another user ends here for good, so the access tokens issued under it are refused from now on, as after a
+                // logout: read while it is still live, and recorded in the message that ends it. One that had already ended recorded its own.
+                val endedStep = Step.query[(PublicSessionId, List[ClientEntry])](
+                  sql"SELECT public_id, clients FROM sso_sessions WHERE id = ${prior.id} AND user_id = $other AND expires_at > $now",
+                )
+                UserWriteFence.transactWithOfTwo(xa, "create-session-of-two-users")(session.userId, other)(priorClientsStep, endedStep): results =>
+                  val revoked = prior match
+                    case PriorSession.Invalidate(_, revocation) =>
+                      results(endedStep).headOption.map: (publicId, clients) =>
+                        PostgresAuthRevocationRepository.upsertStepForUser(
+                          revocation = sessionRevocation(publicId, clients, now, revocation),
+                          cause = revocation.cause,
+                          tenantId = revocation.tenantId,
+                          userId = other,
+                        )
+                    case _: PriorSession.MigrateTokens => None
+                  write(results(priorClientsStep).headOption.getOrElse(Nil), revoked)
 
   private def insertSession(
       id: MAC.Of[SessionId],
@@ -158,7 +173,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   private def endPrior(id: MAC.Of[SessionId], prior: PriorSession, now: Instant): Step[Int] =
     prior match
-      case PriorSession.Invalidate(prior) =>
+      case PriorSession.Invalidate(prior, _) =>
         // Single data-modifying CTE: expire the prior session, then expire only the
         // refresh tokens that belonged to it (RETURNING short-circuits the second
         // statement when the prior session was already expired).

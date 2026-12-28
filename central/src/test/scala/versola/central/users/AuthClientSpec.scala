@@ -601,7 +601,10 @@ object AuthClientSpec extends ZIOSpecDefault:
         moved <- answered(Status.Conflict, """{"error":"user_moved"}""")
         other <- answered(Status.Conflict, """{"error":"user_exists"}""")
         elsewhere <- answered(Status.BadRequest, """{"error":"user_leaving"}""")
+        reused <- answered(Status.Conflict, """{"error":"password_reused"}""")
       yield assertTrue(
+        // the cell's own refusal of a password it has in the user's history is carried as what it is, not as a failed call
+        reused == Left(AuthClient.PasswordReused),
         leaving == Left(AuthClient.UserLeavingCell),
         moved == Left(AuthClient.UserLeavingCell),
         other.left.exists(_ != AuthClient.UserLeavingCell),

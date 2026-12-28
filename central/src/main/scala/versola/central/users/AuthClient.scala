@@ -110,6 +110,7 @@ trait AuthClient:
       channel: Option[DeliveryChannel],
   ): Task[Option[String]]
 
+  /** Fails with [[AuthClient.PasswordReused]] when the password is one of the user's last ones. */
   def setPassword(userId: UserId, password: String): Task[Unit]
 
   /** Forces auth to reload all configuration caches from central, through `POST /service/configuration/sync`, which `auth` serves outside
@@ -255,6 +256,9 @@ object AuthClient:
   /** A cell refused a call about a user because the user is leaving it, or has left it, for another cell (`409` with the
     * code `user_leaving` or `user_moved`): a move started between central's own check and the call. */
   case object UserLeavingCell extends Exception("the user is being moved to another cell")
+
+  /** A cell refused a password because it is one of the user's last ones (`409` with the code `password_reused`). */
+  case object PasswordReused extends Exception("the password is one of the user's last ones")
 
   private case class Refusal(error: String) derives JsonDecoder
 
@@ -921,9 +925,9 @@ object AuthClient:
 
     private def failResponse(response: Response): Task[Nothing] =
       response.body.asString.flatMap: body =>
-        val leaving = response.status == Status.Conflict &&
-          body.fromJson[AuthClient.Refusal].exists(refusal => refusal.error == "user_leaving" || refusal.error == "user_moved")
-        if leaving then ZIO.fail(AuthClient.UserLeavingCell)
+        val refused = Option.when(response.status == Status.Conflict)(body.fromJson[AuthClient.Refusal].toOption.map(_.error)).flatten
+        if refused.exists(error => error == "user_leaving" || error == "user_moved") then ZIO.fail(AuthClient.UserLeavingCell)
+        else if refused.contains("password_reused") then ZIO.fail(AuthClient.PasswordReused)
         else
           ZIO.logError(s"Auth call failed: ${response.status.code} $body") *>
             ZIO.fail(new RuntimeException(s"Auth call failed: ${response.status.code} $body"))

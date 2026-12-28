@@ -40,6 +40,7 @@ import versola.oauth.conversation.model.{AuthId, CodeAlternative, ConversationRe
 import versola.oauth.conversation.otp.OtpService
 import versola.oauth.conversation.otp.model.SubmitOtpResult
 import versola.oauth.model.{AuthorizationCode, AuthorizationCodeRecord, UserAgentData}
+import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{ClientEntry, PriorSession, PublicSessionId, SessionId, SessionRecord, UserAgentDetails, UserAgentId}
 import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
@@ -1338,12 +1339,11 @@ object ConversationService:
             // user's login (an account switch, which the credential card allows) must not do. The
             // previous user's tokens are expired instead.
             // The prior session's user was recorded when /authorize looked that session up.
-            priorSession = conversation.priorSessionId.map: prior =>
+            // Another user's session ends for good, and the access tokens issued under it with it (see [[PriorSession.Invalidate]]).
+            priorSession <- ZIO.foreach(conversation.priorSessionId): prior =>
               val sameUser = conversation.priorSessionUserId.contains(userId)
-              if conversation.hasOfflineAccess && sameUser then
-                PriorSession.MigrateTokens(prior, amr, now, conversation.targetAcr)
-              else
-                PriorSession.Invalidate(prior)
+              if conversation.hasOfflineAccess && sameUser then ZIO.succeed(PriorSession.MigrateTokens(prior, amr, now, conversation.targetAcr))
+              else configService.accessTokenTtls.map(ttls => PriorSession.Invalidate(prior, RevocationTerms.widest(RevocationCause.Superseded, ttls)))
             _ <- sessionRepository.create(sessionIdMac, session, sessionTtl, sessionIdleTtl, priorSession)
             _ <- audit.log(
               AuditDraft(

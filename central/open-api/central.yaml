@@ -1984,7 +1984,10 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          $ref: '#/components/responses/UserMoving'
+          description: |
+            Either the user has an unfinished move between cells (see `UserMoving`; the body is plain text), or the
+            password is one of the user's last ones, which the password history refuses: then the body is
+            `{"error":"password_reused"}`. Nothing is changed.
         '404':
           description: The deployment runs in production.
 

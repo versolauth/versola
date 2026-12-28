@@ -1587,7 +1587,7 @@ export class VersolaUserRecord extends LitElement {
     return html`
       <dialog class="modal" aria-labelledby="move-title" @close=${() => { this.pendingMove = false; }}>
         <h2 id="move-title">Move to another cell</h2>
-        <p class="lead">The user's data is carried to the other cell in the background. Browser sessions end and the person signs in again; an app holding a refresh token keeps working. Changes to the user are refused until the move is over.</p>
+        <p class="lead">The user's data is carried to the other cell in the background. Browser sessions and apps keep working; a sign-in in progress is started again. Changes to the user are refused until the move is over.</p>
         <div class="form-group" style="margin-bottom:var(--spacing-lg)">
           <label for="move-target">Target cell</label>
           <select id="move-target" .value=${this.moveTarget} aria-describedby=${this.moveError ? 'move-error' : 'move-hint'}

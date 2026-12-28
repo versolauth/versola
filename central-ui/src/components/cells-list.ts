@@ -1230,7 +1230,7 @@ export class VersolaCellsList extends LitElement {
       <dialog class="modal" aria-labelledby="rebalance-title" @close=${() => this.closeRebalance()}>
         <form @submit=${this.submitRebalance} novalidate>
           <h2 id="rebalance-title">Move users out of ${from.id}</h2>
-          <p class="lead">A part of the users of the cell is moved to other cells in the background; the cell keeps its state and serves the rest. The users are picked at random, not the oldest first. Each is signed out of the browser and signs in again; an app holding a refresh token keeps working.</p>
+          <p class="lead">A part of the users of the cell is moved to other cells in the background; the cell keeps its state and serves the rest. The users are picked at random, not the oldest first. Their browser sessions and apps keep working; a sign-in in progress is started again.</p>
           <div class="form-group">
             <label for="rebalance-count">Number of users</label>
             <input id="rebalance-count" type="text" inputmode="numeric" autocomplete="off" class="compact-input ${countError ? 'input-error' : ''}" .value=${this.rebalanceCount}

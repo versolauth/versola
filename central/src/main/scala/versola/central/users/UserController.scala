@@ -517,4 +517,7 @@ object UserController extends AuditedController:
                 _ <- service.setPassword(body.userId, body.password)
               yield Response.status(Status.NoContent))
                 .catchSome(RoleGrantGuard.refused)
+                .catchSome:
+                  case AuthClient.PasswordReused =>
+                    Observability.setError("password_reused").as(Response.json("""{"error":"password_reused"}""").status(Status.Conflict))
     }

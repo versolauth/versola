@@ -686,6 +686,9 @@ test('moves some users out of a cell: the count and the target are sent, and the
   await page.getByRole('menuitem', { name: 'Move users out of kz-1' }).click();
   const dialog = rebalanceDialog(page);
   await expect(dialog).toContainText('The cell holds 1200 users.');
+  // a moved user keeps the browser session: the dialog must not warn of a sign-out that does not happen
+  await expect(dialog).toContainText('Their browser sessions and apps keep working; a sign-in in progress is started again.');
+  await expect(dialog).not.toContainText('signs in again');
   // the target is optional: the open cells of the partition but the cell itself are offered
   await expect(dialog.getByLabel('Target cell (Optional)').locator('option')).toHaveText(['The open cells of the partition, by weight', 'kz-2 (astana)']);
   expect(await axe(page)).toEqual([]);

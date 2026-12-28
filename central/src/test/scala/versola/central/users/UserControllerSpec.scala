@@ -1106,6 +1106,17 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       authorization = internalAuthorization,
     ),
     controllerTestCase(
+      description = "set password answers 409 password_reused when the cell refuses a password of the user's history",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "users" / "password" / "set",
+        body = Body.fromString(s"""{"userId":"$userId","password":"Temp1234!"}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.setPassword.failsWith(AuthClient.PasswordReused),
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body == """{"error":"password_reused"}""")),
+    ),
+    controllerTestCase(
       description = "reset password returns 204 No Content",
       request = Request(
         method = Method.POST,

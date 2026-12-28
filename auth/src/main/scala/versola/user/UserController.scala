@@ -555,11 +555,20 @@ object UserController extends Controller:
         passwordService <- ZIO.service[PasswordService]
         // The tokens issued before the change are refused, recorded with the password; sessions and refresh tokens stay.
         terms <- ZIO.serviceWithZIO[OAuthConfigurationService](_.accessTokenTtls).map(RevocationTerms.widest(RevocationCause.PasswordChanged, _))
-        _ <- passwordService.setPassword(body.userId, Password(body.password), PasswordChangeEffect.RefuseEarlierTokens(terms))
-          .mapError:
-            case PasswordReuseError(n) => RuntimeException(s"Password reuse: must differ from last $n passwords")
-            case refusal: DepartureRefusal => UserAway(refusal)
-            case t: Throwable => t
-        _ <- audited(AuthAuditKinds.AccountPasswordSet, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
-      yield Response.status(Status.NoContent)
+        set <- passwordService.setPassword(body.userId, Password(body.password), PasswordChangeEffect.RefuseEarlierTokens(terms))
+          .as(true)
+          .catchAll:
+            // The password history refuses it, as it refuses the user's own change: an answer of the caller's, not a failure of the service.
+            case _: PasswordReuseError => ZIO.succeed(false)
+            case refusal: DepartureRefusal => ZIO.fail(UserAway(refusal))
+            case t: Throwable => ZIO.fail(t)
+        response <-
+          if set then
+            audited(AuthAuditKinds.AccountPasswordSet, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
+              .as(Response.status(Status.NoContent))
+          else Observability.setError(PasswordReused).as(Response.json(s"""{"error":"$PasswordReused"}""").status(Status.Conflict))
+      yield response
     }
+
+  /** The `error` of `409` of [[setPasswordEndpoint]]: the password is one of the user's last ones. */
+  val PasswordReused = "password_reused"
