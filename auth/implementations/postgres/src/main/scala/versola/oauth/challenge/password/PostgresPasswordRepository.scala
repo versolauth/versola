@@ -8,7 +8,7 @@ import versola.oauth.revocation.{PostgresAuthRevocationRepository, RevocationTer
 import versola.oauth.session.PostgresSessionRepository
 import versola.oauth.session.model.SessionRecord
 import versola.user.model.UserId
-import versola.user.move.UserWriteFence.Held
+import versola.user.move.UserWriteFence.FencedUser
 import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.BasicCodecs
 import versola.util.{Salt, Secret}
@@ -101,7 +101,7 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
           if toDelete.nonEmpty then
             val ids = toDelete.map(_.id)
             sql"""DELETE FROM user_passwords WHERE id = ANY($ids)""".update.run()
-          Right(apply(userId, now, change))
+          Right(apply(now, change))
         }
       }.absolve
     yield result
@@ -123,18 +123,18 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
               VALUES ($userId, $passwordHash, $salt, $now, $expiresAt)
            """.update.run()
 
-        apply(userId, now, change)
+        apply(now, change)
       }
 
   /** What the password being stored does to the user's tokens and sessions, in the password's transaction. */
-  private def apply(userId: UserId, now: Instant, change: PasswordChangeEffect)(using DbCon, Held): List[SessionRecord] =
+  private def apply(now: Instant, change: PasswordChangeEffect)(using DbCon, FencedUser): List[SessionRecord] =
     change match
       case PasswordChangeEffect.Untouched => Nil
       case PasswordChangeEffect.RefuseEarlierTokens(terms) =>
-        PostgresAuthRevocationRepository.upsertUser(userId, now, terms)
+        PostgresAuthRevocationRepository.upsertUser(now, terms)
         Nil
-      case PasswordChangeEffect.EndAllSessions(terms) => sessions.endAllSessions(userId, now, terms)
-      case PasswordChangeEffect.EndOtherSessions(keep, terms) => sessions.endOtherSessions(userId, keep, now, terms)
+      case PasswordChangeEffect.EndAllSessions(terms) => sessions.endAllSessions(now, terms)
+      case PasswordChangeEffect.EndOtherSessions(keep, terms) => sessions.endOtherSessions(keep, now, terms)
 
   override def deleteTemporary(userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
     UserWriteFence.transactMeasured(xa, "delete-temporary-password")(userId):

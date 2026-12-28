@@ -114,8 +114,8 @@ object PostgresUserWriteFenceSpec extends ZIOSpec[TransactorZIO]:
         for
           xa <- ZIO.succeed(RoundTrips.shared)
           _ <- leave(xa, other, DepartureState.Leaving)
-          refused <- UserWriteFence.transactMeasured(xa, "two")(user, other)(()).either
-          served <- UserWriteFence.transactMeasured(xa, "two")(user, user)(()).either
+          refused <- UserWriteFence.transactMeasuredOfTwo(xa, "two")(user, other)(()).either
+          served <- UserWriteFence.transactMeasuredOfTwo(xa, "two")(user, user)(()).either
         yield assertTrue(refused == Left(DepartureRefusal.Leaving), served == Right(()))
       },
       test("two writers of one user hold the shared fence together: neither waits for the other") {
@@ -152,7 +152,7 @@ object PostgresUserWriteFenceSpec extends ZIOSpec[TransactorZIO]:
       test("the fence of two users is still one message") {
         for
           xa <- ZIO.succeed(RoundTrips.shared)
-          counted <- RoundTrips.counted(UserWriteFence.transactMeasured(xa, "two")(user, other)(()))
+          counted <- RoundTrips.counted(UserWriteFence.transactMeasuredOfTwo(xa, "two")(user, other)(()))
         yield assertTrue(counted._1 == 2)
       },
       test("a write sent with the fence adds no round trip") {

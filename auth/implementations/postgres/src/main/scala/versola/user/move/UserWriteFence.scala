@@ -3,6 +3,7 @@ package versola.user.move
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.AuthMetrics
+import versola.user.model.UserId
 import versola.util.postgres.{BasicCodecs, Pipeline, Results, Step}
 import zio.{IO, Task, Trace, ZIO}
 
@@ -41,8 +42,8 @@ import java.util.UUID
   * waits for the writers that hold the fence, which may be waiting for that family.
   *
   * What must go through the fence, and what must not, is in the repository of each table. The type makes the first part checkable: a
-  * statement that writes a row that travels with the user is in a private function that takes a [[Held]], and the only way to have
-  * one is to be inside [[transactMeasured]]. One transaction writes the rows of one user, with one exception: a sign-in that replaces the session of
+  * statement that writes a row that travels with the user is in a private function that takes the user as a [[FencedUser]], and the only
+  * way to have one is to be inside [[transactMeasured]]. One transaction writes the rows of one user, with one exception: a sign-in that replaces the session of
   * another user's (the account switch of a device) ends that user's refresh tokens too, and takes both fences, sorted by id.
   */
 object UserWriteFence extends BasicCodecs:
@@ -58,13 +59,17 @@ object UserWriteFence extends BasicCodecs:
   private val LockNotAvailable = "55P03"
   private val MaxCauseDepth = 10
 
-  /** Proof that the transaction holds the shared fence of the user whose id it carries and found no departure. Only [[transactMeasured]] makes one. */
-  opaque type Held = Set[UUID]
+  /** A user whose shared fence the transaction holds, and for whom it found no departure. Only [[transactMeasured]] and its siblings make one,
+    * and a statement that writes a row that travels with the user takes the user as this and not as an id: it cannot be handed another user's. */
+  opaque type FencedUser = UUID
 
-  /** The writer's own check that the fence it was handed is the one of the user it writes: a fence of another user is a defect, and the
-    * write is not made. */
-  def requireFor(userId: UUID)(using held: Held): Unit =
-    if !held.contains(userId) then throw IllegalStateException("a write of a user's rows under the fence of another user")
+  extension (user: FencedUser) def id: UserId = UserId(user)
+
+  /** The user the transaction holds the fence of. */
+  def fenced(using user: FencedUser): UserId = user.id
+
+  /** The two users of a transaction that writes the rows of both, as the caller named them. */
+  final case class FencedUsers(first: FencedUser, second: FencedUser)
 
   /** What the fence of the users asks of the database, in the order of their ids as text (the same in every transaction, so that two of them
     * that share users never wait for each other in turn): every lock first, then every user's row of `user_departures`. All of it is one
@@ -96,15 +101,15 @@ object UserWriteFence extends BasicCodecs:
   /** A statement that was sent together with the fence failed, so what the fence found is not known: the departure is read again. */
   private final case class Unconfirmed(failure: Throwable) extends Exception(failure)
 
-  /** Runs `body` in a transaction that holds the shared fence of `userIds`, with the fence first. When one of the users is leaving or has
+  /** Runs `body` in a transaction that holds the shared fence of `userId`, with the fence first. When the user is leaving or has
     * moved the body is not run, the transaction is rolled back, and the failure is the refusal; it is counted in
     * `auth_user_write_refused_total`, since a refusal here is a write that the check of its endpoint let through.
     *
     * The fence is one round trip. */
-  def transactMeasured[A](xa: TransactorZIO, operation: String)(userIds: UUID*)(body: (DbTx, Held) ?=> A)(using
+  def transactMeasured[A](xa: TransactorZIO, operation: String)(userId: UUID)(body: (DbTx, FencedUser) ?=> A)(using
       Trace,
   ): IO[Throwable | DepartureRefusal, A] =
-    transactWith(xa, operation)(userIds*)()(_ => body)
+    transactWith(xa, operation)(userId)()(_ => body)
 
   /** [[transactMeasured]] with `steps` sent in the same round trip as the fence, after it, and their results handed to the body.
     *
@@ -114,7 +119,26 @@ object UserWriteFence extends BasicCodecs:
     * Each step is a statement as it would be run alone, after the fence, in the same snapshot rules. A step that fails is reported as the
     * refusal when the user turns out to be leaving or moved, and as its own failure otherwise.
     */
-  def transactWith[A](xa: TransactorZIO, operation: String)(userIds: UUID*)(steps: Step[?]*)(body: (DbTx, Held) ?=> Results => A)(using
+  def transactWith[A](xa: TransactorZIO, operation: String)(userId: UUID)(steps: Step[?]*)(body: (DbTx, FencedUser) ?=> Results => A)(using
+      Trace,
+  ): IO[Throwable | DepartureRefusal, A] =
+    behindFence(xa, operation, List(userId), steps)(results => body(using summon[DbTx], userId)(results))
+
+  /** [[transactMeasured]] for the one kind of transaction that writes the rows of two users (a sign-in that replaces another user's session on
+    * a device): the fences of both, taken in the order of their ids whatever the order they are named in. */
+  def transactMeasuredOfTwo[A](xa: TransactorZIO, operation: String)(first: UUID, second: UUID)(body: (DbTx, FencedUsers) ?=> A)(using
+      Trace,
+  ): IO[Throwable | DepartureRefusal, A] =
+    transactWithOfTwo(xa, operation)(first, second)()(_ => body)
+
+  /** [[transactWith]] for two users (see [[transactMeasuredOfTwo]]). */
+  def transactWithOfTwo[A](xa: TransactorZIO, operation: String)(first: UUID, second: UUID)(steps: Step[?]*)(
+      body: (DbTx, FencedUsers) ?=> Results => A,
+  )(using Trace): IO[Throwable | DepartureRefusal, A] =
+    behindFence(xa, operation, List(first, second), steps): results =>
+      body(using summon[DbTx], FencedUsers(first = first, second = second))(results)
+
+  private def behindFence[A](xa: TransactorZIO, operation: String, userIds: Seq[UUID], steps: Seq[Step[?]])(body: DbTx ?=> Results => A)(using
       Trace,
   ): IO[Throwable | DepartureRefusal, A] =
     val acquisition = Acquisition(userIds)
@@ -124,7 +148,7 @@ object UserWriteFence extends BasicCodecs:
         catch case failure: SQLException if steps.nonEmpty => throw Unconfirmed(failure)
       acquisition.refusal(results) match
         case Some(refusal) => throw Refused(refusal)
-        case None => body(using summon[DbTx], acquisition.ordered.toSet)(results)
+        case None => body(results)
     .catchSome:
       case Refused(refusal) => AuthMetrics.userWriteRefused(refusal) *> ZIO.fail(refusal)
       case Unconfirmed(failure) =>

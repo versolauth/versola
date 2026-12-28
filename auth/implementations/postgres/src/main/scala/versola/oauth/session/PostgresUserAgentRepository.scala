@@ -5,7 +5,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.model.UserAgentData
 import versola.oauth.session.model.{UserAgentDetails, UserAgentId, UserAgentRecord}
 import versola.user.model.UserId
-import versola.user.move.UserWriteFence.Held
+import versola.user.move.UserWriteFence.{FencedUser, FencedUsers}
 import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.postgres.{BasicCodecs, Step}
 import zio.{Clock, Duration, IO, Task, ZIO, ZLayer}
@@ -45,14 +45,14 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
       UserWriteFence.transactMeasured(xa, "create-user-agent")(data.userId):
         insertRow(id, data, now, now.plusSeconds(ttl.toSeconds))
 
-  /** The write of [[create]], which takes the fence of `data.userId` as an argument: only [[UserWriteFence.transactMeasured]] makes one. */
-  private def insertRow(id: UserAgentId, data: UserAgentData, now: Instant, expiresAt: Instant)(using DbCon, Held): Unit =
-    UserWriteFence.requireFor(data.userId)
+  /** The write of [[create]], for the user the transaction holds the fence of: only [[UserWriteFence.transactMeasured]] makes one. */
+  private def insertRow(id: UserAgentId, data: UserAgentData, now: Instant, expiresAt: Instant)(using DbCon, FencedUser): Unit =
+    val userId = UserWriteFence.fenced
     val details = data.details
     sql"""
       INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
       VALUES (
-        $id, ${data.userId}, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
+        $id, $userId, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
         $now, $expiresAt
       )
       ON CONFLICT (id) DO NOTHING
@@ -81,23 +81,20 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
             case None => results(slideOwn) > 0
         .catchSome:
           case PostgresUserAgentRepository.OtherOwner(other) =>
-            UserWriteFence.transactMeasured(xa, "touch-user-agent-of-two-users")(data.userId, other)(
-              slideRow(id, data, Some(other), expiresAt),
+            UserWriteFence.transactMeasuredOfTwo(xa, "touch-user-agent-of-two-users")(data.userId, other)(
+              slideRow(id, data, expiresAt),
             )
 
-  /** The write of [[touch]] for a row that was another user's: `owner` is the row's user as it was read, and the update is made only while it
-    * still is, so that a row that changed hands in between (whose new owner this transaction holds no fence for) is not written. */
-  private def slideRow(id: UserAgentId, data: UserAgentData, owner: Option[UserId], expiresAt: Instant)(using DbCon, Held): Boolean =
-    UserWriteFence.requireFor(data.userId)
-    owner.foreach(previous => UserWriteFence.requireFor(previous))
+  /** The write of [[touch]] for a row that was another user's: the second of `users` is the row's user as it was read, and the update is made
+    * only while it still is, so that a row that changed hands in between (whose new owner this transaction holds no fence for) is not written. */
+  private def slideRow(id: UserAgentId, data: UserAgentData, expiresAt: Instant)(using DbCon)(using users: FencedUsers): Boolean =
     val details = data.details
-    owner.exists: previous =>
-      sql"""
-        UPDATE user_agents
-        SET expires_at = $expiresAt, user_id = ${data.userId},
-            platform = ${details.platform}, os = ${details.os}, browser = ${details.browser}, version = ${details.version}
-        WHERE id = $id AND user_id = $previous
-      """.update.run() > 0
+    sql"""
+      UPDATE user_agents
+      SET expires_at = $expiresAt, user_id = ${users.first.id},
+          platform = ${details.platform}, os = ${details.os}, browser = ${details.browser}, version = ${details.version}
+      WHERE id = $id AND user_id = ${users.second.id}
+    """.update.run() > 0
 
   override def findByUserId(userId: UserId): Task[List[UserAgentRecord]] =
     Clock.instant.flatMap: now =>

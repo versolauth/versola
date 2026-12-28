@@ -35,7 +35,7 @@ import versola.oauth.session.model.{
 }
 import versola.oauth.userinfo.model.RequestedClaims
 import versola.user.model.UserId
-import versola.user.move.UserWriteFence.Held
+import versola.user.move.UserWriteFence.{FencedUser, FencedUsers}
 import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.MAC
 import versola.util.postgres.{BasicCodecs, Pipeline, Step}
@@ -130,7 +130,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
                 case None => write(results(priorClientsStep).headOption.getOrElse(Nil))
             .catchSome:
               case PostgresSessionRepository.OtherOwner(other) =>
-                UserWriteFence.transactWith(xa, "create-session-of-two-users")(session.userId, other)(priorClientsStep): results =>
+                UserWriteFence.transactWithOfTwo(xa, "create-session-of-two-users")(session.userId, other)(priorClientsStep): results =>
                   write(results(priorClientsStep).headOption.getOrElse(Nil))
 
   private def insertSession(
@@ -244,16 +244,16 @@ class PostgresSessionRepository(xa: TransactorZIO)
   override def invalidateByUserId(userId: UserId, revocation: RevocationTerms): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
       UserWriteFence.transactMeasured(xa, "invalidate-sessions-by-user")(userId):
-        endAllSessions(userId, now, revocation)
+        endAllSessions(now, revocation)
 
   /** The statements of [[invalidateByUserId]] on the caller's connection, so that a change which has to sign the
     * user out everywhere (an administrator's password reset) runs them in its own transaction: the change and
     * the sessions ending commit together or not at all. Returns the sessions ended. */
-  private[versola] def endAllSessions(userId: UserId, now: Instant, revocation: RevocationTerms)(using DbCon, Held): List[SessionRecord] =
-    UserWriteFence.requireFor(userId)
+  private[versola] def endAllSessions(now: Instant, revocation: RevocationTerms)(using DbCon, FencedUser): List[SessionRecord] =
+    val userId = UserWriteFence.fenced
     // Bounded at this call's own `now`, the instant the sessions end: a token the user obtains by
     // logging in again afterwards is issued after it and keeps working.
-    PostgresAuthRevocationRepository.upsertUser(userId, now, revocation)
+    PostgresAuthRevocationRepository.upsertUser(now, revocation)
     sql"""
       WITH expired AS (
         UPDATE sso_sessions
@@ -309,7 +309,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
           else revokeLocked(locked ++ toLock, ended ++ expired, roundsLeft - 1)
 
         val families = revokeLocked(Set.empty, Set.empty, roundsLeft = PostgresSessionRepository.MaxRevokeRounds).toList.sortBy(identity[String])
-        revokeFamiliesTokens(userId, families, now, revocation)
+        revokeFamiliesTokens(families, now, revocation)
         families
 
   /** What a user's own password change does when they ask to be signed out elsewhere: ends every session of
@@ -321,12 +321,11 @@ class PostgresSessionRepository(xa: TransactorZIO)
     *
     * Returns the sessions ended, for the caller to tell their relying parties. */
   private[versola] def endOtherSessions(
-      userId: UserId,
       keep: PublicSessionId,
       now: Instant,
       revocation: RevocationTerms,
-  )(using DbCon, Held): List[SessionRecord] =
-    UserWriteFence.requireFor(userId)
+  )(using DbCon, FencedUser): List[SessionRecord] =
+    val userId = UserWriteFence.fenced
     val ended = sql"""
       UPDATE sso_sessions
       SET expires_at = $now
@@ -343,7 +342,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       UPDATE refresh_tokens SET expires_at = $now
       WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
     """.update.run()
-    revokeSessions(userId, ended, now, revocation)
+    revokeSessions(ended, now, revocation)
     ended
 
   override def findRefreshTokensByUserId(userId: UserId): Task[List[RefreshTokenRecord]] =
@@ -360,25 +359,23 @@ class PostgresSessionRepository(xa: TransactorZIO)
         """.query[RefreshTokenRecord].run().toList
 
   /** The `sid` claim of an access token is the session's public id, which is what the row names. */
-  private def revokeSession(publicId: PublicSessionId, userId: UserId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
+  private def revokeSession(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms)(using
       DbCon,
-      Held,
+      FencedUser,
   ): Unit =
     PostgresAuthRevocationRepository.upsertForUser(
       sessionRevocation(publicId, clients, now, revocation),
       revocation.cause,
       revocation.tenantId,
-      userId,
     )
     ()
 
   /** [[revokeSession]] for every session ended at once, in one batch. */
-  private def revokeSessions(userId: UserId, ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon, Held): Unit =
+  private def revokeSessions(ended: List[SessionRecord], now: Instant, revocation: RevocationTerms)(using DbCon, FencedUser): Unit =
     PostgresAuthRevocationRepository.upsertAll(
       ended.map(record => sessionRevocation(record.publicId, record.clients, now, revocation)),
       revocation.cause,
       revocation.tenantId,
-      userId,
     )
 
   private def sessionRevocation(publicId: PublicSessionId, clients: List[ClientEntry], now: Instant, revocation: RevocationTerms): Revocation =
@@ -418,7 +415,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       val tokens = Step.update(sql"UPDATE refresh_tokens SET expires_at = $now WHERE session_id = $id AND user_id = $owner")
       UserWriteFence.transactWith(xa, "invalidate-session")(owner)(session, tokens): results =>
         val ended = results(session).headOption
-        ended.foreach(record => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
+        ended.foreach(record => revokeSession(record.publicId, record.clients, now, revocation))
         ended
 
   override def invalidateByPublicId(
@@ -451,7 +448,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       """)
       UserWriteFence.transactWith(xa, "invalidate-session-by-public-id")(owner)(session, tokens): results =>
         val ended = results(session).headOption
-        ended.foreach((_, record) => revokeSession(record.publicId, record.userId, record.clients, now, revocation))
+        ended.foreach((_, record) => revokeSession(record.publicId, record.clients, now, revocation))
         ended
 
   override def invalidateByPublicIdForUser(
@@ -472,7 +469,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
       """)
       UserWriteFence.transactWith(xa, "invalidate-session-by-public-id-for-user")(userId)(session, tokens): results =>
         val ended = results(session).headOption
-        ended.foreach(clients => revokeSession(publicId, userId, clients, now, revocation))
+        ended.foreach(clients => revokeSession(publicId, clients, now, revocation))
         ended.isDefined
 
   // ── refresh token methods ─────────────────────────────────────────────────
@@ -755,23 +752,22 @@ class PostgresSessionRepository(xa: TransactorZIO)
 
   /** `fam:<family>` is written under the same lock and in the same transaction as the expiry, so a
     * family cannot end without the record that its access tokens must stop being accepted too. */
-  private def revokeFamilyTokens(family: RefreshTokenFamilyId, userId: UserId, now: Instant, revocation: RevocationTerms)(using
+  private def revokeFamilyTokens(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms)(using
       DbCon,
-      Held,
+      FencedUser,
   ): Unit =
-    PostgresAuthRevocationRepository.upsertForUser(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId, userId)
+    PostgresAuthRevocationRepository.upsertForUser(familyRevocation(family, now, revocation), revocation.cause, revocation.tenantId)
     ()
 
   /** [[revokeFamilyTokens]] for every family ended at once, in one batch. */
-  private def revokeFamiliesTokens(userId: UserId, families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using
+  private def revokeFamiliesTokens(families: List[RefreshTokenFamilyId], now: Instant, revocation: RevocationTerms)(using
       DbCon,
-      Held,
+      FencedUser,
   ): Unit =
     PostgresAuthRevocationRepository.upsertAll(
       families.map(familyRevocation(_, now, revocation)),
       revocation.cause,
       revocation.tenantId,
-      userId,
     )
 
   private def familyRevocation(family: RefreshTokenFamilyId, now: Instant, revocation: RevocationTerms): Revocation =

@@ -23,69 +23,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
-object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec:
-
-  private val bounds = UserMoveRepository.CandidateBounds(batch = 5, rounds = 4)
-
-  override lazy val environment =
-    ZLayer:
-      for
-        xa <- ZIO.service[TransactorZIO]
-        secureRandom <- SecureRandom.live.build.map(_.get[SecureRandom])
-      yield UserMoveRepositorySpec.Env(
-        moves = PostgresUserMoveRepository(xa, bounds),
-        users = PostgresUserRepository(xa, secureRandom),
-        rebalances = PostgresCellRebalanceRepository(xa),
-        fixtures = new UserMoveRepositorySpec.Fixtures:
-          override def claimWrittenAt(user: UserId, at: Instant): Task[Unit] =
-            xa.connect(sql"UPDATE user_directory SET created_at = $at WHERE user_id = $user".update.run()).unit
-
-          override def registerCells(cells: CellId*): Task[Unit] =
-            xa.connect:
-              sql"INSERT INTO partitions (id) VALUES ('move-spec-kz') ON CONFLICT DO NOTHING".update.run()
-              sql"INSERT INTO regions (id, partition_id) VALUES ('move-spec-region', 'move-spec-kz') ON CONFLICT DO NOTHING".update.run()
-              cells.foreach: cell =>
-                sql"""INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
-                      VALUES (${cell: String}, 'move-spec-region', 'http://auth.internal:9003', NULL, ARRAY[]::text[], 'closed', 0, '[]'::jsonb)
-                      ON CONFLICT DO NOTHING""".update.run()
-            .unit
-
-          override def removeCells(cells: CellId*): Task[Unit] =
-            xa.connect:
-              // what names the cells goes first: a row that does, left behind, would keep the cells (and every other suite counts the cells)
-              sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run()
-              sql"DELETE FROM cell_retirements WHERE cell_id IN (SELECT id FROM cells WHERE region_id = 'move-spec-region')".update.run()
-              sql"DELETE FROM cells WHERE region_id = 'move-spec-region'".update.run()
-              sql"DELETE FROM regions WHERE id = 'move-spec-region'".update.run()
-              sql"DELETE FROM partitions WHERE id = 'move-spec-kz'".update.run()
-              sql"DELETE FROM retired_cells WHERE cell_id = 'move-spec-lost'".update.run()
-            .unit
-
-          override def deleted(cell: CellId): Task[Unit] =
-            xa.connect:
-              sql"INSERT INTO retired_cells (cell_id, heir, retired_at, release_ordered_at) VALUES (${cell: String}, NULL, now(), NULL)".update.run()
-            .unit
-
-          override def releaseOrdered(cell: CellId): Task[Unit] =
-            xa.connect:
-              sql"UPDATE retired_cells SET release_ordered_at = now() WHERE cell_id = ${cell: String}".update.run()
-            .unit
-
-          override def retiring(cell: CellId): Task[Unit] =
-            xa.connect:
-              sql"""INSERT INTO cell_retirements (id, cell_id, heir, state, cursor, copied, total, attempts, failure, not_before, started_at, updated_at)
-                    VALUES (gen_random_uuid(), ${cell: String}, 'move-spec-heir', 'running', NULL, 0, NULL, 0, NULL, now(), now(), now())""".update.run()
-            .unit
-        ,
-        bounds = bounds,
-      )
-
-  override def beforeEach(env: UserMoveRepositorySpec.Env) =
-    ZIO.serviceWithZIO[TransactorZIO] { xa =>
-      xa.connect(
-        sql"TRUNCATE TABLE user_moves, user_former_cells, cell_rebalances, cell_retirements, user_directory, identifier_directory, user_outbox, user_outbox_dead".update.run(),
-      )
-    }.unit
+object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec, PostgresUserMoveStand:
 
   override def implementationCases(env: UserMoveRepositorySpec.Env) =
     List(
@@ -252,63 +190,6 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           text.contains("user_directory_cell_idx"),
           !text.contains("user_directory_pkey"),
           !text.contains("Seq Scan on user_directory"),
-        )
-      },
-      test("ending an exhausted rebalance reads only its own unfinished moves, by the partial index, and never the directory") {
-        val rebalance = UUID.fromString("00000000-0000-7000-8000-0000000000f1")
-        for
-          xa <- ZIO.service[TransactorZIO]
-          _ <- xa.connect:
-            sql"""INSERT INTO cell_rebalances (id, from_cell, to_cell, requested, started, state, created_at, updated_at)
-                  VALUES ($rebalance, 'kz-1', 'kz-2', 5000, 5000, 'running', now(), now())""".update.run()
-          // a rebalance that moved five thousand users: all done but a handful, as the end of a large one
-          _ <- xa.connect:
-            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id, rebalance_id)
-                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, 'kz-1', 'kz-2',
-                         CASE WHEN n % 1000 = 0 THEN 'leaving' ELSE 'done' END, now(), now(), 0, NULL, 'rebalance', now(),
-                         ('00000000-0000-7000-9000-' || lpad(n::text, 12, '0'))::uuid, $rebalance
-                  FROM generate_series(1, 5000) AS n""".update.run()
-          _ <- xa.connect(sql"ANALYZE user_moves".update.run())
-          lines <- xa.connect:
-            sql"""EXPLAIN UPDATE cell_rebalances SET state = 'done', updated_at = now()
-                  WHERE id = $rebalance AND state = 'running'
-                    AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $rebalance AND phase NOT IN ('done', 'failed'))""".query[
-              String,
-            ].run()
-          text = lines.mkString("\n")
-        yield assertTrue(text.contains("user_moves_open_rebalance_idx"), !text.contains("user_directory"), !text.contains("Seq Scan on user_moves"))
-      },
-      test(
-        "a batch of candidates is read from the (cell, user) index even past the last user of a cell that is most of the table, where the key's order reads every newer user",
-      ) {
-        for
-          xa <- ZIO.service[TransactorZIO]
-          // the shape of the ends of a cell's ids (above): the old cell is four fifths of the table and every later user is another cell's. A search that
-          // begins at or past the last user of the old cell finds none of it on the primary key and reads every newer row to learn that
-          _ <- xa.connect:
-            sql"""INSERT INTO user_directory (user_id, cell_id)
-                  SELECT ('00000000-0000-7000-8000-' || lpad(n::text, 12, '0'))::uuid, CASE WHEN n <= 40000 THEN 'kz-1' ELSE 'kz-2' END
-                  FROM generate_series(1, 50000) AS n""".update.run()
-          _ <- xa.connect(sql"ANALYZE user_directory".update.run())
-          before <- xa.connect:
-            sql"""EXPLAIN SELECT user_id FROM user_directory
-                  WHERE cell_id = 'kz-1' AND user_id >= '00000000-0000-7000-8000-000000040001'::uuid
-                  ORDER BY user_id LIMIT 500""".query[String].run()
-          plans <- ZIO.foreach(List("000000000001", "000000020000", "000000040001")): start =>
-            val from = UUID.fromString(s"00000000-0000-7000-8000-$start")
-            xa.connect:
-              sql"""EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) SELECT user_id FROM user_directory
-                    WHERE cell_id >= 'kz-1' AND cell_id <= 'kz-1' AND user_id >= $from AND (true OR user_id > $from)
-                    ORDER BY cell_id, user_id LIMIT 500""".query[String].run().mkString("\n")
-          // rows the scans went through, whatever they returned: none of them reads the ten thousand rows of the other cell
-          read = plans.map(plan => "Rows Removed by Filter: (\\d+)".r.findAllMatchIn(plan).map(_.group(1).toLong).sum)
-        yield assertTrue(
-          // the shape is the one that matters: the statement this replaced walks the primary key
-          before.mkString("\n").contains("user_directory_pkey"),
-          plans.forall(_.contains("user_directory_cell_idx")),
-          plans.forall(!_.contains("user_directory_pkey")),
-          plans.forall(!_.contains("Seq Scan on user_directory")),
-          read == List(0L, 0L, 0L),
         )
       },
       test("a search that finds nobody to move does not wait for the target cell's row: it is locked only when a move is about to be recorded") {

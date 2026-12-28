@@ -8,7 +8,7 @@ import versola.oauth.client.model.TenantId
 import versola.oauth.revocation.{PostgresAuthRevocationRepository, RevocationTerms}
 import versola.role.model.RoleId
 import versola.user.model.*
-import versola.user.move.UserWriteFence.Held
+import versola.user.move.UserWriteFence.FencedUser
 import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.Patch.toUpdate
 import versola.util.postgres.BasicCodecs
@@ -49,7 +49,7 @@ class PostgresUserRepository(
         case Left(None) => ZIO.fail(IllegalStateException("a credential conflicted with a user that is not there"))
         case Left(Some(existing)) =>
           UserWriteFence.transactMeasured(xa, "register-existing-user")(existing):
-            verifyExisting(existing, credential).map: user =>
+            verifyExisting(credential).map: user =>
               addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
               user
           .flatMap:
@@ -97,8 +97,8 @@ class PostgresUserRepository(
       case Right(phone) => findByPhoneQuery(phone).run().headOption.map(_.id)
 
   /** The verified claim of the contact a confirmed code was just sent to, on the user that holds it (`None` when no such user is left). */
-  private def verifyExisting(id: UserId, credential: Either[Email, Phone])(using DbCon, Held): Option[UserRecord] =
-    UserWriteFence.requireFor(id)
+  private def verifyExisting(credential: Either[Email, Phone])(using DbCon, FencedUser): Option[UserRecord] =
+    val id = UserWriteFence.fenced
     credential match
       case Left(email) =>
         sql"""update users set claims = claims || '{"email_verified": true}'::jsonb
@@ -137,16 +137,15 @@ class PostgresUserRepository(
       login: Option[Login],
   ): IO[Throwable | DepartureRefusal, Unit] =
     UserWriteFence.transactMeasured(xa, "upsert-user")(id):
-      upsertRow(id, version, email, phone, login)
+      upsertRow(version, email, phone, login)
 
   private def upsertRow(
-      id: UserId,
       version: UUID,
       email: Option[Email],
       phone: Option[Phone],
       login: Option[Login],
-  )(using DbCon, Held): Unit =
-    UserWriteFence.requireFor(id)
+  )(using DbCon, FencedUser): Unit =
+    val id = UserWriteFence.fenced
     sql"""insert into users (id, email, phone, login, claims, last_version)
             values ($id, $email, $phone, $login, '{}'::jsonb, $version)
             on conflict (id) do update set
@@ -171,16 +170,15 @@ class PostgresUserRepository(
       login: Option[Patch[Login]],
   ): IO[Throwable | DepartureRefusal, Unit] =
     UserWriteFence.transactMeasured(xa, "patch-user")(id):
-      patchRow(id, version, email, phone, login)
+      patchRow(version, email, phone, login)
 
   private def patchRow(
-      id: UserId,
       version: UUID,
       email: Option[Patch[Email]],
       phone: Option[Patch[Phone]],
       login: Option[Patch[Login]],
-  )(using DbCon, Held): Unit =
-    UserWriteFence.requireFor(id)
+  )(using DbCon, FencedUser): Unit =
+    val id = UserWriteFence.fenced
     val (updEmail, valEmail) = email.toUpdate
     val (updPhone, valPhone) = phone.toUpdate
     val (updLogin, valLogin) = login.toUpdate
@@ -199,19 +197,19 @@ class PostgresUserRepository(
     ()
 
   override def patchClaims(id: UserId, patch: Json.Obj): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "patch-user-claims")(id)(patchClaimsRow(id, patch))
+    UserWriteFence.transactMeasured(xa, "patch-user-claims")(id)(patchClaimsRow(patch))
 
-  private def patchClaimsRow(id: UserId, patch: Json.Obj)(using DbCon, Held): Unit =
-    UserWriteFence.requireFor(id)
+  private def patchClaimsRow(patch: Json.Obj)(using DbCon, FencedUser): Unit =
+    val id = UserWriteFence.fenced
     sql"update users set claims = jsonb_strip_nulls(claims || $patch::jsonb) where id = $id".update.run()
     ()
 
   override def delete(id: UserId): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "delete-user")(id)(deleteRows(id))
+    UserWriteFence.transactMeasured(xa, "delete-user")(id)(deleteRows())
 
   /** The deletion itself is the one the completion of a move runs, which is not behind the fence (it is what the fence is for). */
-  private def deleteRows(id: UserId)(using DbTx, Held): Unit =
-    UserWriteFence.requireFor(id)
+  private def deleteRows()(using DbTx, FencedUser): Unit =
+    val id = UserWriteFence.fenced
     PostgresUserRepository.purge(id)
 
   override def findRolesByUserAndTenant(userId: UserId, tenantId: TenantId): Task[List[RoleId]] =
@@ -240,17 +238,16 @@ class PostgresUserRepository(
     if add.isEmpty && remove.isEmpty then ZIO.unit
     else
       Clock.instant.flatMap: now =>
-        UserWriteFence.transactMeasured(xa, "update-roles")(userId)(updateRolesRows(userId, tenantId, add, remove, now, revocation))
+        UserWriteFence.transactMeasured(xa, "update-roles")(userId)(updateRolesRows(tenantId, add, remove, now, revocation))
 
   private def updateRolesRows(
-      userId: UserId,
       tenantId: TenantId,
       add: Set[RoleId],
       remove: Set[RoleId],
       now: Instant,
       revocation: RevocationTerms,
-  )(using DbCon, Held): Unit =
-    UserWriteFence.requireFor(userId)
+  )(using DbCon, FencedUser): Unit =
+    val userId = UserWriteFence.fenced
     // A role the same call adds back is not taken away: the user holds it after as before.
     val removed = Option.when(remove.nonEmpty):
       sql"DELETE FROM user_roles WHERE user_id = $userId AND tenant_id = $tenantId AND role_id = ANY($remove) RETURNING role_id"
@@ -260,14 +257,14 @@ class PostgresUserRepository(
             SELECT $userId, $tenantId, unnest($add)
             ON CONFLICT DO NOTHING"""
         .update.run()
-    if removed.exists(_.nonEmpty) then PostgresAuthRevocationRepository.upsertUser(userId, now, revocation)
+    if removed.exists(_.nonEmpty) then PostgresAuthRevocationRepository.upsertUser(now, revocation)
     ()
 
   override def markVerified(userId: UserId, credential: Either[Email, Phone]): IO[Throwable | DepartureRefusal, Option[Json.Obj]] =
-    UserWriteFence.transactMeasured(xa, "mark-credential-verified")(userId)(markVerifiedRow(userId, credential))
+    UserWriteFence.transactMeasured(xa, "mark-credential-verified")(userId)(markVerifiedRow(credential))
 
-  private def markVerifiedRow(userId: UserId, credential: Either[Email, Phone])(using DbCon, Held): Option[Json.Obj] =
-    UserWriteFence.requireFor(userId)
+  private def markVerifiedRow(credential: Either[Email, Phone])(using DbCon, FencedUser): Option[Json.Obj] =
+    val userId = UserWriteFence.fenced
     credential match
       case Left(email) =>
         sql"""update users set claims = claims || jsonb_build_object('email_verified', true)
