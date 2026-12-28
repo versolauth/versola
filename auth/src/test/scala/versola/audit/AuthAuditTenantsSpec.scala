@@ -23,8 +23,10 @@ object AuthAuditTenantsSpec extends UnitSpecBase:
 
   private val sizing = AuditEvents.Sizing(queueCapacity = 100, batchSize = 10, flushInterval = 1.second, maintenanceInterval = 1.hour)
 
+  /** Keeps a row once per id, as the table does: the writer offers a batch again when it is stopped before it knows the batch was stored. */
   private class Keeping(stored: Ref[List[AuditEvent]]) extends AuditEventRepository:
-    override def insertBatch(events: List[AuditEvent]): Task[Unit] = stored.update(_ ++ events)
+    override def insertBatch(events: List[AuditEvent]): Task[Unit] =
+      stored.update(rows => rows ++ events.filterNot(event => rows.exists(_.id == event.id)))
 
     override def maintainPartitions(from: LocalDate, days: Int, keepFrom: LocalDate): Task[PartitionReport] =
       ZIO.succeed(PartitionReport(movedFromDefault = 0L, daysLeftInDefault = Nil, created = 0, dropped = 0))

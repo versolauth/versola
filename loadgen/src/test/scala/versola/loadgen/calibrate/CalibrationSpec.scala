@@ -3,7 +3,16 @@ package versola.loadgen.calibrate
 import io.opentelemetry.api
 import versola.loadgen.config.*
 import versola.loadgen.metrics.{LatencyRecorder, LatencySummary, MeasurementId}
-import versola.loadgen.protocol.{AccessToken, ActionCall, ActionClient, EdgeActionClient, EdgeCredential, LoadgenHttpClient}
+import versola.loadgen.protocol.{
+  AccessToken,
+  ActionCall,
+  ActionClient,
+  ActionOutcome,
+  EdgeActionClient,
+  EdgeCredential,
+  LoadgenHttpClient,
+  ProtocolError,
+}
 import versola.loadgen.scenario.BusinessActions
 import versola.loadgen.scheduler.{ArrivalProcess, CampaignSchedule, RandomSource, ScheduleLag}
 import versola.loadgen.store.{MetricSnapshotRepository, MetricSnapshotRow}
@@ -35,7 +44,7 @@ object CalibrationSpec extends ZIOSpecDefault:
   private val writeDelay: Duration = 13.millis
 
   /** What the measurement test allows between the stub's configured delay and the driver's
-    * reported quantile.
+    * reported median, and between the reported p99 and the tail the calls themselves had.
     *
     * Wider than the gate's 2 ms, and it has to be: the stub sleeps in the *same JVM* as the
     * driver, on `ClockLive`, whose wakeup is good to a millisecond or two and no better, and the
@@ -45,9 +54,14 @@ object CalibrationSpec extends ZIOSpecDefault:
     *
     * So this test is not where the 2 ms lives. It pins the pipeline: a wrong time unit, a lost
     * snapshot interval, a latency measured from the wrong instant or a merge over the wrong
-    * geometry all miss by far more than this. The 2 ms boundary is pinned exactly, on synthetic
-    * quantiles, by the verdict suite; and against the real `mockapi` by the 30-minute run the
-    * gate exists to be.
+    * geometry all miss by far more than this.
+    *
+    * The p99 is not held to the configured delay: of some 440 writes it is decided by the worst
+    * five, so one pause of the shared JVM puts it 20 to 60 ms up while every measurement is right.
+    * It is held to [[CallTimes]] instead, which saw the same pause.
+    *
+    * The 2 ms boundary is pinned exactly, on synthetic quantiles, by the verdict suite; and against
+    * the real `mockapi` by the 30-minute run the gate exists to be.
     */
   private val harnessTolerance: Duration = 20.millis
 
@@ -140,6 +154,31 @@ object CalibrationSpec extends ZIOSpecDefault:
     val configuredMicros = configured.toNanos / 1000L
     measuredMicros >= configuredMicros && measuredMicros - configuredMicros <= harnessTolerance.toNanos / 1000L
 
+  /** How long each call took by a clock around the client alone, kept as plain numbers: what the
+    * driver reports went through the recorder, the snapshots and the merge, this did not.
+    */
+  private final class CallTimes(client: ActionClient, taken: Ref[Map[CalibrationProfile, Vector[Long]]]) extends ActionClient:
+    override def call(credential: EdgeCredential, action: ActionCall): IO[ProtocolError, ActionOutcome] =
+      for
+        startedAt <- Clock.instant
+        outcome <- client.call(credential, action)
+        completedAt <- Clock.instant
+        micros = Duration.fromInterval(startedAt, completedAt).toNanos / 1000L
+        _ <- taken.update(_.updatedWith(CalibrationProfile.of(action.method))(known => Some(known.getOrElse(Vector.empty) :+ micros)))
+      yield outcome
+
+    def p99Micros(profile: CalibrationProfile): UIO[Long] =
+      taken.get.map: times =>
+        val sorted = times.getOrElse(profile, Vector.empty).sorted
+        sorted(math.ceil(sorted.size * 0.99).toInt - 1)
+
+  /** A latency is the call's own time plus how late the driver started it, so the reported p99 lies
+    * between the calls' p99 and that plus the worst start delay of the run, whatever the host did.
+    */
+  private def reproducesTail(measured: LatencySummary, callsP99Micros: Long, lag: LatencySummary): Boolean =
+    measured.p99Micros >= callsP99Micros &&
+      measured.p99Micros <= callsP99Micros + lag.maxMicros + harnessTolerance.toNanos / 1000L
+
   private def settled(samples: Long): CalibrationOutcomes =
     CalibrationOutcomes(started = samples * 2L, completed = samples * 2L, failed = 0L)
 
@@ -204,10 +243,12 @@ object CalibrationSpec extends ZIOSpecDefault:
   private def measured(
       ratePerSecond: Double,
       duration: Duration,
-  ): ZIO[Scope & Server & Client, Throwable, (List[LatencySummary], CalibrationOutcomes)] =
+  ): ZIO[Scope & Server & Client, Throwable, (List[LatencySummary], CalibrationOutcomes, CallTimes)] =
     for
       client <- stubServer
       _ <- warmUp(client, 200)
+      taken <- Ref.make(Map.empty[CalibrationProfile, Vector[Long]])
+      calls = CallTimes(client, taken)
       actions <- ZIO.fromEither(BusinessActions.from(actionsConfig)).mapError(IllegalStateException(_))
       latencies <- LatencyRecorder.make
       lag <- ScheduleLag.make
@@ -221,7 +262,7 @@ object CalibrationSpec extends ZIOSpecDefault:
       loop = CalibrationLoop(
         arrivals = ArrivalProcess.startingAt(startedAt, random.split()),
         rate = schedule.envelope(ratePerSecond),
-        client = client,
+        client = calls,
         bearer = bearer,
         actions = actions,
         latencies = latencies,
@@ -242,7 +283,7 @@ object CalibrationSpec extends ZIOSpecDefault:
         startedAt = startedAt,
       )
       finished <- outcomes.get
-    yield (summaries, finished)
+    yield (summaries, finished, calls)
 
   def spec = suite("Calibration")(
     suite("verdict")(
@@ -374,11 +415,13 @@ object CalibrationSpec extends ZIOSpecDefault:
       test("reproduces a known distribution end to end, through the store and the merge") {
         for
           result <- measured(ratePerSecond = 150.0, duration = 10.seconds)
-          (summaries, outcomes) = result
+          (summaries, outcomes, calls) = result
           _ <- ZIO.foreachDiscard(summaries)(summary => Console.printLine(summary.toString)).orDie
           read <- profile(summaries, CalibrationProfile.Read.measurement)
           write <- profile(summaries, CalibrationProfile.Write.measurement)
           lag <- profile(summaries, CalibrationLoop.scheduleLagMeasurement)
+          readCallsP99 <- calls.p99Micros(CalibrationProfile.Read)
+          writeCallsP99 <- calls.p99Micros(CalibrationProfile.Write)
         yield assertTrue(
           outcomes.failed == 0L,
           outcomes.inFlight == 0L,
@@ -389,9 +432,9 @@ object CalibrationSpec extends ZIOSpecDefault:
           // is the load-bearing half: a driver reporting *less* than the stub slept for would be
           // measuring from the wrong instant, which is the failure a passing p50 hides best.
           within(read.p50Micros, readDelay),
-          within(read.p99Micros, readDelay),
+          reproducesTail(read, readCallsP99, lag),
           within(write.p50Micros, writeDelay),
-          within(write.p99Micros, writeDelay),
+          reproducesTail(write, writeCallsP99, lag),
           lag.p99Micros <= CalibrationVerdict.scheduleLagP99.toNanos / 1000L,
         )
       }.provideSome[Scope](sut),
