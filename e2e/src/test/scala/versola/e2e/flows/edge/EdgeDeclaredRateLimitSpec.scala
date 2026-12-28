@@ -88,8 +88,28 @@ object EdgeDeclaredRateLimitSpec extends ZIOSpec[OAuthClient & CentralApi & Edge
       "mode" -> Json.Str(mode),
     )
 
-  /** Reloads the edge's configuration, then waits out the limiter's own once-a-second poll of what was loaded. */
-  private val reachEdge = ZIO.serviceWithZIO[EdgeApi](_.syncConfiguration) *> ZIO.sleep(3.seconds)
+  /** Brings a change to the edge once central serves it. Central answers the edge's sync from a cache that a notification
+    * refreshes after the write is committed: an edge that syncs before that loads the old limits, and nothing makes it ask again
+    * within the test. The listing polled here is answered from that same cache. The limiter then polls what was loaded once a second.
+    *
+    * @param served whether the resource, as central lists it, already carries the change.
+    */
+  private def reachEdge(f: EdgeFixture)(served: Json.Obj => Boolean) =
+    for
+      central <- ZIO.service[CentralApi]
+      _ <- central.get("/configuration/resources", "tenantId" -> Fixtures.suiteTenant)
+        .flatMap(_.items("resources"))
+        .map(_.exists(resource => resource.str("resourceId").contains(f.resourceId) && served(resource)))
+        .repeat(Schedule.spaced(50.millis) *> Schedule.recurUntil[Boolean](identity))
+        .timeoutFail(RuntimeException("central does not serve the changed limits"))(10.seconds)
+      _ <- ZIO.serviceWithZIO[EdgeApi](_.syncConfiguration)
+      _ <- ZIO.sleep(3.seconds)
+    yield ()
+
+  private def endpointLimited(f: EdgeFixture, name: String)(resource: Json.Obj): Boolean =
+    resource.objs("endpoints").exists(endpoint => endpoint.str("id").contains(f.endpoint(name)) && endpoint.obj("rateLimit").isDefined)
+
+  private def clientsLimited(resource: Json.Obj): Boolean = resource.arr("audienceRateLimits").nonEmpty
 
   private def setEndpointLimit(f: EdgeFixture, name: String, path: String, rateLimit: Option[Json]) =
     ZIO.serviceWithZIO[CentralApi](
@@ -139,7 +159,7 @@ object EdgeDeclaredRateLimitSpec extends ZIOSpec[OAuthClient & CentralApi & Edge
         stub <- ZIO.service[UpstreamStub]
         established <- ZIO.service[EdgeSession]
         _ <- setEndpointLimit(f, "limited", "/limited", Some(limit("enforce", 2, by = "subject")))
-        _ <- reachEdge
+        _ <- reachEdge(f)(endpointLimited(f, "limited"))
         _ <- stub.reset
         call = (path: String) => edgeApi.proxy(Method.GET, f.resourceId, path, established.auth)
         first <- call("/limited")
@@ -148,7 +168,7 @@ object EdgeDeclaredRateLimitSpec extends ZIOSpec[OAuthClient & CentralApi & Edge
         free <- ZIO.foreach(1 to 3)(_ => call("/free"))
         seen <- stub.requests
         _ <- setEndpointLimit(f, "limited", "/limited", None)
-        _ <- reachEdge
+        _ <- reachEdge(f)(!endpointLimited(f, "limited")(_))
         lifted <- ZIO.foreach(1 to 3)(_ => call("/limited"))
       yield assertTrue(
         first.status == Status.Ok,
@@ -170,14 +190,14 @@ object EdgeDeclaredRateLimitSpec extends ZIOSpec[OAuthClient & CentralApi & Edge
         edgeApi <- ZIO.service[EdgeApi]
         established <- ZIO.service[EdgeSession]
         stored <- setAudienceLimits(f, List(audienceLimit(f, limit("enforce", 2))))
-        _ <- reachEdge
+        _ <- reachEdge(f)(clientsLimited)
         call = edgeApi.proxy(Method.GET, f.resourceId, "/free", established.auth)
         first <- call
         second <- call
         third <- call
         read <- ZIO.serviceWithZIO[CentralApi](_.get("/configuration/resources", "tenantId" -> Fixtures.suiteTenant))
         removed <- setAudienceLimits(f, Nil)
-        _ <- reachEdge
+        _ <- reachEdge(f)(!clientsLimited(_))
         lifted <- ZIO.foreach(1 to 3)(_ => call)
       yield assertTrue(
         stored.status == Status.NoContent,
@@ -196,10 +216,10 @@ object EdgeDeclaredRateLimitSpec extends ZIOSpec[OAuthClient & CentralApi & Edge
         edgeApi <- ZIO.service[EdgeApi]
         established <- ZIO.service[EdgeSession]
         _ <- setAudienceLimits(f, List(audienceLimit(f, limit("shadow", 1))))
-        _ <- reachEdge
+        _ <- reachEdge(f)(clientsLimited)
         calls <- ZIO.foreach(1 to 3)(_ => edgeApi.proxy(Method.GET, f.resourceId, "/free", established.auth))
         _ <- setAudienceLimits(f, Nil)
-        _ <- reachEdge
+        _ <- reachEdge(f)(!clientsLimited(_))
       yield assertTrue(calls.forall(_.status == Status.Ok))
     },
   )
