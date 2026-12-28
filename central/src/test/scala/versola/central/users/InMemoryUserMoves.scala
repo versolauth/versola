@@ -52,7 +52,13 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   override def find(userId: UserId): Task[Option[UserMove]] = state.get.map(_.moves.get(userId))
 
-  override def holdsWrites(userId: UserId): Task[Boolean] = state.get.map(_.moves.get(userId).exists(_.phase.holdsWrites))
+  override def holdsWrites(userId: UserId): Task[Boolean] =
+    state.get.map(s => s.moves.get(userId).exists(m => m.phase.holdsWrites && !(m.phase == MovePhase.Abandoning && s.released.contains(m.moveId))))
+
+  override def sourceReleased(userId: UserId, moveId: UUID, now: Instant): Task[Unit] =
+    write: s =>
+      val abandoning = s.moves.get(userId).exists(m => m.moveId == moveId && m.phase == MovePhase.Abandoning)
+      ((), if abandoning then s.copy(released = s.released + moveId) else s)
 
   override def start(move: UserMove): Task[MoveStart] =
     write: s =>
@@ -260,6 +266,7 @@ object InMemoryUserMoves:
       written: Map[UserId, Instant],
       pending: Set[UserId],
       former: Vector[(UserId, CellId, Instant)],
+      released: Set[UUID],
   )
   private case class Crash(at: Int, applied: Boolean)
   private case class Faults(writes: Int, crash: Option[Crash], dead: Boolean)
@@ -272,6 +279,13 @@ object InMemoryUserMoves:
 
   def make: UIO[InMemoryUserMoves] =
     for
-      state <- Ref.make(State(Map.empty, Map.empty, Map.empty, Set.empty, Vector.empty))
+      state <- Ref.make(State(
+        moves = Map.empty,
+        directory = Map.empty,
+        written = Map.empty,
+        pending = Set.empty,
+        former = Vector.empty,
+        released = Set.empty,
+      ))
       faults <- Ref.make(Faults(writes = 0, crash = None, dead = false))
     yield InMemoryUserMoves(state, faults)

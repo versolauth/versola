@@ -277,6 +277,7 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
                 SELECT 1 FROM user_moves m
                 WHERE m.user_id = u1.user_id
                 AND m.phase NOT IN ('done', 'failed', 'kept')
+                AND NOT (m.phase = 'abandoning' AND m.source_released_at IS NOT NULL)
               )
               ORDER BY id
               LIMIT $limit

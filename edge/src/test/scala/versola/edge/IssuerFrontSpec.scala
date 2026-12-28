@@ -86,6 +86,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
       unreachable: Set[String],
       pins: Set[String] = Set.empty,
       trust: Set[String] => ClientSSLConfig = _ => ClientSSLConfig.Default,
+      hanging: Set[String] = Set.empty,
   )(answer: String => Response) =
     for
       seen <- Ref.make(List.empty[Request])
@@ -95,13 +96,15 @@ object IssuerFrontSpec extends ZIOSpecDefault:
       client <- ZIO.service[Client]
       tracing <- tracingLayer.build
       edgeConfig = config(mode, pins)
-      upstream <- (ZLayer.succeed[Client](refusing(client, unreachable)) ++ ZLayer.succeed(edgeConfig) >>> IssuerFront.upstreamWith(trust)).build
+      upstream <-
+        (ZLayer.succeed[Client](refusing(client, unreachable, hanging)) ++ ZLayer.succeed(edgeConfig) >>> IssuerFront.upstreamWith(trust)).build
       environment = ZEnvironment[CellTable](cells) ++ upstream ++ ZEnvironment[EdgeConfig](edgeConfig) ++ tracing
       call = (request: Request) => IssuerFront.routes.sandbox.runZIO(request).provideEnvironment(environment ++ ZEnvironment(Scope.global))
     yield (seen, call, cells)
 
-  /** A client whose connections to the cells in `unreachable` (the first segment of the path) fail, as a refused connection does. */
-  private def refusing(client: Client, unreachable: Set[String]): Client =
+  /** A client whose connections to the cells in `unreachable` (the first segment of the path) fail, as a refused connection does, and whose
+    * requests to the cells in `hanging` are taken and never answered. */
+  private def refusing(client: Client, unreachable: Set[String], hanging: Set[String]): Client =
     client.transform(
       client.bodyEncoder,
       client.bodyDecoder,
@@ -116,6 +119,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
             proxy: Option[Proxy],
         )(using trace: Trace): ZIO[Scope, Throwable, Response] =
           if url.path.segments.headOption.exists(unreachable.contains) then ZIO.fail(ConnectException("connection refused"))
+          else if url.path.segments.headOption.exists(hanging.contains) then ZIO.never
           else client.driver.request(version, method, url, headers, body, sslConfig, proxy)
 
         def socket[Env1 <: Any](version: Version, url: URL, headers: Headers, app: WebSocketApp[Env1])(using
@@ -481,6 +485,30 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           placed.status == Status.Ok,
           afterPlaced == List("kz-1", "kz-2"),
         )
+      },
+      test("a cell that takes a request and never answers is given the deadline and no longer: 503, and the cell is set aside") {
+        for
+          _ <- rolls
+          (seen, call, cells) <- frontOf(table(both), unreachable = Set.empty, hanging = Set("kz-1"))(ok)
+          cookie = Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")
+          pending <- call(Request.post(url("https://idp.example/challenge"), Body.empty).addHeader(cookie)).fork
+          _ <- TestClock.adjust(IssuerFront.Deadline.minusMillis(1))
+          early <- pending.poll
+          _ <- TestClock.adjust(1.millis)
+          answer <- pending.join
+          aside <- cells.aside
+        yield assertTrue(early.isEmpty, answer.status == Status.ServiceUnavailable, aside == Set("kz-1"))
+      },
+      test("a placed request that the cell never answers is placed at another cell once the deadline has passed") {
+        for
+          _ <- rolls
+          (seen, call, cells) <- frontOf(table(both), unreachable = Set.empty, hanging = Set("kz-1"))(ok)
+          pending <- call(Request.get(url("https://idp.example/challenge"))).fork
+          _ <- TestClock.adjust(IssuerFront.Deadline)
+          answer <- pending.join
+          reached <- hosts(seen)
+          aside <- cells.aside
+        yield assertTrue(answer.status == Status.Ok, reached == List("kz-2"), aside == Set("kz-1"))
       },
       test("a connection failure of a request routed by value is the failure it is today, and records the cell") {
         for

@@ -52,6 +52,39 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           found.map(_.phase).contains(MovePhase.Kept),
         )
       },
+      test("a move being given up holds the user until its source has confirmed, and nothing after: the outbox of the user is delivered") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- reach(env, u1, MovePhase.Exported, MovePhase.Arrived)
+          _ <- env.moves.beginAbandon(
+            userId = u1,
+            moveId = moveIdOf(u1),
+            from = MovePhase.Arrived,
+            error = MoveError.ArriveFailed,
+            now = later(1),
+            notBefore = later(1),
+          )
+          holds <- env.moves.holdsWrites(u1)
+          held <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- env.moves.sourceReleased(userId = u1, moveId = moveIdOf(u1), now = later(2))
+          holdsAfter <- env.moves.holdsWrites(u1)
+          delivered <- env.users.claimDueEvents(10, Duration.fromSeconds(0))
+          _ <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(3))
+          // the next move of the user starts unmarked
+          _ <- env.moves.start(move(u1).copy(moveId = UUID.randomUUID()))
+          next <- env.moves.find(u1)
+          _ <- ZIO.foreachDiscard(next): started =>
+            env.moves.beginAbandon(
+              userId = u1,
+              moveId = started.moveId,
+              from = MovePhase.Leaving,
+              error = MoveError.ArriveFailed,
+              now = later(4),
+              notBefore = later(4),
+            )
+          holdsNext <- env.moves.holdsWrites(u1)
+        yield assertTrue(holds, held.isEmpty, !holdsAfter, delivered.map(_.userId) == Vector(u1), holdsNext)
+      },
       test(
         "the users the directory places in a deleted cell are released, with their identifiers and the events waiting for the cell, in batches; the others are left",
       ) {
@@ -320,6 +353,12 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             now = later(3),
             notBefore = later(3),
           )
+          // another move's id marks nothing
+          _ <- env.moves.sourceReleased(userId = u1, moveId = UUID.randomUUID(), now = later(4))
+          heldByOther <- env.moves.holdsWrites(u1)
+          _ <- env.moves.sourceReleased(userId = u1, moveId = moveIdOf(u1), now = later(4))
+          released <- env.moves.holdsWrites(u1)
+          stillAbandoning <- env.moves.find(u1)
           finished <- env.moves.abandoned(userId = u1, moveId = moveIdOf(u1), now = later(6))
           failed <- env.moves.find(u1)
           unfinished <- env.moves.holdsWrites(u1)
@@ -338,6 +377,10 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           stillUnfinished,
           // the second reach for the same move changes nothing, and does not replace the error
           !twice,
+          // once the source has confirmed that it serves the user again the move holds nothing, though it is not over
+          heldByOther,
+          !released,
+          stillAbandoning.map(_.phase).contains(MovePhase.Abandoning),
           finished,
           failed.map(m => (m.phase, m.error, m.updatedAt)).contains((MovePhase.Failed, Some(MoveError.ArriveFailed), later(6))),
           !unfinished,

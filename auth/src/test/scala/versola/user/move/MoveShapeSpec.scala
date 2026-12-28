@@ -30,6 +30,21 @@ object MoveShapeSpec extends UnitSpecBase:
 
   private val bare = documentOne.copy(userAgents = Nil)
 
+  /** `bare` with no session either: the order the families of tokens are given up in, with nothing else to give up. */
+  private val tokensOnly = bare.copy(sessions = Nil)
+
+  private def in(session: UserMoveDocument.Session)(token: UserMoveDocument.RefreshToken) =
+    token.copy(sessionId = session.id, publicSessionId = session.publicId)
+
+  /** A session no refresh token was issued in, whose two expiries are `expiresIn` seconds after `now`. */
+  private def spareSession(n: Int, expiresIn: Long) =
+    sessionOne.copy(
+      id = Chunk.fromArray(ByteBuffer.allocate(32).putInt(n).array()),
+      publicId = f"v1.kz-1.spare-$n%04d",
+      expiresAt = now.plusSeconds(expiresIn),
+      idleExpiresAt = None,
+    )
+
   /** A remembered device that no session of `documentOne` names, with a user agent string of `rawLength` characters; `lastUsed` seconds
     * after `now` is when its cookie expires. */
   private def spareAgent(n: Int, lastUsed: Long, rawLength: Int = 700) =
@@ -109,7 +124,7 @@ object MoveShapeSpec extends UnitSpecBase:
       },
       test("leaves out the oldest families, the fewest that make it fit, and counts their rows") {
         val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
-        val document = bare.copy(refreshTokens = families)
+        val document = tokensOnly.copy(refreshTokens = families)
         // room for a fixed number of tokens: the size of the document with the 10 newest
         val tenNewest = document.copy(refreshTokens = families.drop(30))
         val cap = UserMoveDocument.encode(tenNewest).length
@@ -126,35 +141,96 @@ object MoveShapeSpec extends UnitSpecBase:
         val recent = tokenAt(1, "family-a", 100)
         val old = tokenAt(2, "family-a", 1)
         val other = tokenAt(3, "family-b", 50)
-        val document = bare.copy(refreshTokens = List(recent, old, other))
+        val document = tokensOnly.copy(refreshTokens = List(recent, old, other))
         val cap = UserMoveDocument.encode(document.copy(refreshTokens = List(recent, old))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         assertTrue(shaped.document.refreshTokens.map(_.id).toSet == Set(recent.id, old.id), shaped.leftOut == Map(LeftOut.TokenOverCap -> 1))
       },
-      test("with every refresh token gone and the document still over the cap, the sessions closest to expiry go, the fewest that make it fit") {
+      test("the sessions no refresh token was issued in go before any refresh token, the closest to expiry first, the fewest that make it fit") {
+        val tokens = (0 until 5).toList.map(n => in(sessionOne)(tokenAt(n, s"family-$n", n.toLong)))
+        val spare = (0 until 30).toList.map(n => spareSession(n, expiresIn = 1000L + n))
+        val document = bare.copy(refreshTokens = tokens, sessions = sessionOne :: spare)
+        // room for the session of the tokens and the ten spare ones furthest from expiry
+        val cap = UserMoveDocument.encode(document.copy(sessions = sessionOne :: spare.drop(20))).length
+        val shaped = MoveShape.shape(document, knowsAll, cap).get
+        assertTrue(
+          shaped.document.refreshTokens == tokens,
+          shaped.document.sessions == sessionOne :: spare.drop(20),
+          shaped.leftOut == Map(LeftOut.SessionOverCap -> 20),
+          // one byte less and the next spare session goes as well, and still no token
+          MoveShape.shape(document, knowsAll, cap - 1).get.leftOut == Map(LeftOut.SessionOverCap -> 21),
+        )
+      },
+      test("with every spare session gone and the document still over the cap, the oldest families go, and the sessions of the tokens stay") {
+        val tokens = (0 until 40).toList.map(n => in(sessionOne)(tokenAt(n, s"family-$n", n.toLong)))
+        val spare = (0 until 8000).toList.map(n => spareSession(n, expiresIn = 1000L + n))
+        val document = bare.copy(refreshTokens = tokens, sessions = sessionOne :: spare)
+        val cap = UserMoveDocument.encode(document.copy(refreshTokens = tokens.drop(30), sessions = List(sessionOne))).length
+        val shaped = MoveShape.shape(document, knowsAll, cap).get
+        assertTrue(
+          shaped.document.refreshTokens == tokens.drop(30),
+          shaped.document.sessions == List(sessionOne),
+          shaped.leftOut == Map(LeftOut.SessionOverCap -> 8000, LeftOut.TokenOverCap -> 30),
+        )
+      },
+      test("a user with a few hundred tokens and thousands of sessions keeps every token") {
+        val held = (0 until 500).toList.map(n => spareSession(10000 + n, expiresIn = 5000L + n))
+        val tokens = held.zipWithIndex.map((session, n) => in(session)(tokenAt(n, s"family-$n", n.toLong)))
+        val spare = (0 until 7500).toList.map(n => spareSession(n, expiresIn = 1000L + n))
+        val document = bare.copy(refreshTokens = tokens, sessions = held ++ spare)
+        val shaped = MoveShape.shape(document, knowsAll, Cap).get
+        assertTrue(
+          UserMoveDocument.encode(document).length > Cap,
+          UserMoveDocument.encode(shaped.document).length <= Cap,
+          shaped.document.refreshTokens == tokens,
+          held.forall(shaped.document.sessions.contains),
+          !shaped.leftOut.contains(LeftOut.TokenOverCap),
+          shaped.leftOut(LeftOut.SessionOverCap) == document.sessions.size - shaped.document.sessions.size,
+        )
+      },
+      test("with every refresh token gone and the document still over the cap, the sessions that are left go, the closest to expiry first") {
         val nearest = sessionTwo // idle in half an hour: the earlier of its two expiries
         val later = sessionOne.copy(publicId = "v1.kz-1.later", id = Chunk.fill(32)(78.toByte), idleExpiresAt = Some(now.plusSeconds(7200)))
-        val document = bare.copy(sessions = List(sessionOne, nearest, later))
-        val withoutTokens = document.copy(refreshTokens = Nil)
-        val cap = UserMoveDocument.encode(withoutTokens.copy(sessions = List(sessionOne, later))).length
+        val sessions = List(sessionOne, nearest, later)
+        // a token was issued in each of them, so none is spare
+        val tokens = sessions.zipWithIndex.map((session, n) => in(session)(tokenAt(n, s"family-$n", n.toLong)))
+        val document = bare.copy(refreshTokens = tokens, sessions = sessions)
+        val cap = UserMoveDocument.encode(document.copy(refreshTokens = Nil, sessions = List(sessionOne, later))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         // the session with no idle window and the one with the later idle expiry stay: the nearer expiry is the one given up
         assertTrue(
           shaped.document.refreshTokens.isEmpty,
           shaped.document.sessions.map(_.publicId).toSet == Set(sessionOne.publicId, later.publicId),
           shaped.leftOut(LeftOut.SessionOverCap) == 1,
-          shaped.leftOut(LeftOut.TokenOverCap) == documentOne.refreshTokens.size,
+          shaped.leftOut(LeftOut.TokenOverCap) == 3,
           UserMoveDocument.encode(shaped.document).length <= cap,
           // one byte less and the next goes as well
           MoveShape.shape(document, knowsAll, cap - 1).get.leftOut(LeftOut.SessionOverCap) == 2,
         )
       },
-      test("a session is given up only when the refresh tokens alone cannot make the document fit") {
-        val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
-        val document = bare.copy(refreshTokens = families)
+      test("a session a refresh token was issued in is given up only when the refresh tokens alone cannot make the document fit") {
+        val families = (0 until 40).toList.map(n => in(sessionOne)(tokenAt(n, s"family-$n", n.toLong)))
+        val document = bare.copy(refreshTokens = families, sessions = List(sessionOne))
         val cap = UserMoveDocument.encode(document.copy(refreshTokens = families.drop(30))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
-        assertTrue(shaped.document.sessions == documentOne.sessions, !shaped.leftOut.contains(LeftOut.SessionOverCap))
+        assertTrue(shaped.document.sessions == List(sessionOne), shaped.leftOut == Map(LeftOut.TokenOverCap -> 30))
+      },
+      test("the rows a storage did not read are counted with those left out, under the same reasons") {
+        val tokens = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
+        val document = tokensOnly.copy(refreshTokens = tokens)
+        val cap = UserMoveDocument.encode(document.copy(refreshTokens = tokens.drop(30))).length
+        val rows = MoveShape.MoveRows(
+          document = document,
+          notRead = Map(LeftOut.TokenOverCap -> 66000, LeftOut.SessionOverCap -> 7, LeftOut.UserAgentOverCap -> 0),
+        )
+        val shaped = MoveShape.shape(rows, knowsAll, cap).get
+        val whole = MoveShape.unusable(rows, knowsAll)
+        assertTrue(
+          shaped.document.refreshTokens == tokens.drop(30),
+          shaped.leftOut == Map(LeftOut.TokenOverCap -> 66030, LeftOut.SessionOverCap -> 7),
+          whole.document == document,
+          whole.leftOut == Map(LeftOut.TokenOverCap -> 66000, LeftOut.SessionOverCap -> 7),
+        )
       },
       test("is none when the document is over the cap with no refresh token and no session, whatever is left out") {
         val huge = documentOne.copy(
@@ -239,7 +315,7 @@ object MoveShapeSpec extends UnitSpecBase:
       ) {
         val spare = (0 until 5).toList.map(n => spareAgent(n, lastUsed = n.toLong + 1))
         val families = (0 until 40).toList.map(n => tokenAt(n, s"family-$n", n.toLong))
-        val document = documentOne.copy(userAgents = documentOne.userAgents ++ spare, refreshTokens = families)
+        val document = documentOne.copy(userAgents = documentOne.userAgents ++ spare, refreshTokens = families, sessions = Nil)
         val cap = UserMoveDocument.encode(document.copy(userAgents = Nil, refreshTokens = families.drop(30))).length
         val shaped = MoveShape.shape(document, knowsAll, cap).get
         assertTrue(

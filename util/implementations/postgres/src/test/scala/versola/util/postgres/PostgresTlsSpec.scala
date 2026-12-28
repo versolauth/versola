@@ -89,6 +89,7 @@ object PostgresTlsSpec extends ZIOSpecDefault:
           connectionTimeout = 1.second,
           maxLifetime = Duration.Zero,
           leakDetectionThreshold = Duration.Zero,
+          socketTimeout = None,
           poolMetricsInterval = None,
         )
         PostgresHikariDataSource

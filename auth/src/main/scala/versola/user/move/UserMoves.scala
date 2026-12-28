@@ -241,7 +241,7 @@ object UserMoves:
         _ <- refuse(MoveError.NotLeaving).unless(departure.state == DepartureState.Leaving)
         to <- ZIO.fromEither(RoutingKey.CellId.parse(departure.toCell)).orElse(refuse(MoveError.InvalidCell))
         read <- moves.read(userId, departure.moveId, at).someOrElseZIO(refuse(MoveError.UserNotFound))
-        shape <- knowledge(read)
+        shape <- knowledge(read.document)
         // What cannot be used here is left out, and so are the oldest tokens when the document is over the cap: a user can always be moved.
         shaped <- ZIO.fromOption(MoveShape.shape(read, shape, MaxDocumentBytes)).orElse(refuse(MoveError.TooLarge))
         document = shaped.document
@@ -257,7 +257,7 @@ object UserMoves:
         // The rows are shaped as the export shaped them, so that the digest is of what travelled; the rows read here only say which
         // clients and tenants the completion has to ask the configuration about.
         read <- moves.read(userId, moveId, liveAt)
-        shape <- read.fold(ZIO.succeed(MoveKnowledge(clients = Map.empty, tenants = Set.empty)))(knowledge)
+        shape <- read.fold(ZIO.succeed(MoveKnowledge(clients = Map.empty, tenants = Set.empty)))(rows => knowledge(rows.document))
         result <- moves.complete(userId, moveId, digest, liveAt, shape, MaxDocumentBytes)
         _ <- result match
           // Whether this call did it or an earlier one that was cut short before the event was recorded, the event is owed until it is.

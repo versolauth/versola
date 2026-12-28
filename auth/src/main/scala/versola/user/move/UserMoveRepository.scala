@@ -11,8 +11,13 @@ import java.util.UUID
 trait UserMoveRepository:
   /** The user's rows, with the refresh tokens, browser sessions (by both expiries), remembered devices and revocations that have not expired at `liveAt`, read in one repeatable-read transaction for
     * the move `moveId` the document is made for; none when this cell does not hold the user. `liveAt` is the instant the first export of the move
-    * fixed, and every later export and the completion use the same one: a row that expires between two of them is then no change. */
-  def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]]
+    * fixed, and every later export and the completion use the same one: a row that expires between two of them is then no change.
+    *
+    * Of the collections [[MoveShape.shape]] trims, at most [[MoveShape.MostRows]] rows are read, whatever the user has: the families of
+    * refresh tokens with the newest tokens (whole families, as many as are within the bound together), the sessions a live refresh token
+    * was issued in and then those furthest from expiry, the devices a live session is on and then the most recently used. The rows that
+    * were not read are counted ([[MoveShape.MoveRows.notRead]]); they are the ones the shaping would give up first. */
+  def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[MoveShape.MoveRows]]
 
   /** Takes the document in, in one transaction, and records the arrival (`from` is the cell that sealed it). The sessions, devices and revocations
     * of the document that have not expired at `at` (a session by both of its expiries) are written with the rows, for the user the document is for

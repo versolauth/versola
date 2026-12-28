@@ -44,7 +44,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
 
   /** The rows judged live at the instant of the test clock, as the export and the completion of a move that has just begun do. */
   private def readNow(env: Env, userId: UserId, moveId: UUID): Task[Option[UserMoveDocument]] =
-    Clock.instant.flatMap(env.moves.read(userId, moveId, _))
+    Clock.instant.flatMap(env.moves.read(userId, moveId, _).map(_.map(_.document)))
 
   private def completeNow(env: Env, userId: UserId, moveId: UUID, digest: String): Task[Completed] =
     Clock.instant.flatMap(env.moves.complete(userId, moveId, digest, _, knowsAll, UserMoves.MaxDocumentBytes))
@@ -169,12 +169,68 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           afterwards <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
         yield assertTrue(
           written == Written.Inserted,
-          imported.refreshTokens.size == 5000,
-          sorted(imported) == sorted(big),
+          // every row was written; what is read back for a move is bounded, in whole families
+          imported.refreshTokens.size == MoveShape.MostRows,
+          sorted(imported) == sorted(readOf(big, imported)),
           // the same move again replaces the rows with the same rows
           again == Written.Replaced,
-          sorted(afterwards) == sorted(big),
+          sorted(afterwards) == sorted(readOf(big, afterwards)),
           rows >= 5000,
+        )
+      },
+      test("of a user with more refresh tokens than can travel, the newest families are read, up to the bound, and the rest is counted") {
+        val most = MoveShape.MostRows
+        val big = manyRows(tokens = most + 500, sessions = 100, agents = 100)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(big, "kz-1", now)
+          _ <- env.moves.keep(UserId(userOne), moveOne, now)
+          read <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+          shaped = MoveShape.shape(read, knowsAll, UserMoves.MaxDocumentBytes)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(shaped.get.document), now, knowsAll, UserMoves.MaxDocumentBytes)
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(
+          // the newest families, in the order they were always read in
+          read.document.refreshTokens.map(_.id) == big.refreshTokens.drop(500).map(_.id),
+          read.document.sessions.size == 100,
+          read.notRead == Map(MoveShape.LeftOut.TokenOverCap -> 500),
+          // what travels fits, keeps the newest tokens, and counts every row that stayed behind, read or not
+          shaped.exists(travelling => UserMoveDocument.encode(travelling.document).length <= UserMoves.MaxDocumentBytes),
+          shaped.exists(_.document.refreshTokens.lastOption.map(_.id) == big.refreshTokens.lastOption.map(_.id)),
+          shaped.exists(travelling =>
+            travelling.leftOut(MoveShape.LeftOut.TokenOverCap) == big.refreshTokens.size - travelling.document.refreshTokens.size,
+          ),
+          // the completion shapes the same rows the same way, and deletes every row, read or not
+          shaped.exists(travelling =>
+            result == Completed.Moved(
+              toCell = "kz-2",
+              tokens = travelling.document.refreshTokens.size,
+              sessions = travelling.document.sessions.size,
+              changed = false,
+              leftOut = travelling.leftOut,
+            ),
+          ),
+          rows == 0,
+        )
+      },
+      test(
+        "of a user with more sessions and devices than can travel, those of the tokens and of the sessions are read first, then the latest, up to the bound",
+      ) {
+        val most = MoveShape.MostRows
+        val big = manyRows(tokens = 100, sessions = most + 500, agents = most + 500)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(big, "kz-1", now)
+          read <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+        yield assertTrue(
+          read.document.refreshTokens.size == 100,
+          // the sessions of the tokens, whatever their expiry, and then the furthest from expiry, in the order they were always read in
+          read.document.sessions.map(_.publicId).toSet == (big.sessions.take(100) ++ big.sessions.drop(600)).map(_.publicId).toSet,
+          read.document.sessions.map(_.createdAt) == read.document.sessions.map(_.createdAt).sorted,
+          // the devices of the sessions, and then the most recently used
+          read.document.userAgents.map(_.id).toSet == (big.userAgents.take(100) ++ big.userAgents.drop(600)).map(_.id).toSet,
+          read.notRead == Map(MoveShape.LeftOut.SessionOverCap -> 500, MoveShape.LeftOut.UserAgentOverCap -> 500),
         )
       },
       test("the same move again while pending replaces the user's rows with the document's, in one step") {
@@ -817,7 +873,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
           _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
-          exported <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+          exported <- env.moves.read(UserId(userOne), moveOne, now).map(_.map(_.document)).someOrFail("no document")
           // the two revocations of the user (600 and 1800 seconds) are past; the tokens, which last until December, are not
           _ <- TestClock.setTime(now.plusSeconds(3600))
           result <- env.moves.complete(UserId(userOne), moveOne, digestOf(exported), now, knowsAll, UserMoves.MaxDocumentBytes)
@@ -839,8 +895,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now.plusSeconds(3600))
           _ <- env.fixtures.seed(documentOne)
-          early <- env.moves.read(UserId(userOne), moveOne, now)
-          late <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(3600))
+          early <- env.moves.read(UserId(userOne), moveOne, now).map(_.map(_.document))
+          late <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(3600)).map(_.map(_.document))
         yield assertTrue(
           early.exists(_.revocations.map(_.key).toSet == Set(revocationJti.key, revocationSub.key)),
           late.exists(_.revocations.isEmpty),
@@ -872,8 +928,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
-          idle <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(1801)).someOrFail("no document")
-          absolute <- env.moves.read(UserId(userOne), moveOne, tokenExpiry).someOrFail("no document")
+          idle <- env.moves.read(UserId(userOne), moveOne, now.plusSeconds(1801)).map(_.map(_.document)).someOrFail("no document")
+          absolute <- env.moves.read(UserId(userOne), moveOne, tokenExpiry).map(_.map(_.document)).someOrFail("no document")
         yield assertTrue(
           idle.sessions.map(_.publicId) == List(sessionOne.publicId),
           idle.userAgents.map(_.id) == List(agentOne.id, agentTwo.id),
@@ -915,9 +971,9 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           _ <- TestClock.setTime(now.plusSeconds(1800))
           at = now.plusSeconds(1800)
           written <- env.moves.write(travelling, "kz-2", at)
-          document <- env.moves.read(UserId(userOne), moveOne, at).someOrFail("no document")
+          document <- env.moves.read(UserId(userOne), moveOne, at).map(_.map(_.document)).someOrFail("no document")
           // the second still has its absolute expiry, but its idle window ended at `at` exactly: both expiries must be ahead
-          all <- env.moves.read(UserId(userOne), moveOne, now).someOrFail("no document")
+          all <- env.moves.read(UserId(userOne), moveOne, now).map(_.map(_.document)).someOrFail("no document")
         yield assertTrue(written == Written.Inserted, document.sessions.isEmpty, all.sessions.isEmpty, all.userAgents.map(_.id) == List(agentTwo.id))
       },
       test("a session another user holds here is not overwritten and not taken: nothing of the document is written") {
@@ -1070,6 +1126,41 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
 object UserMoveRepositorySpec:
   case class Env(moves: UserMoveRepository, departures: UserDepartureRepository, revocations: AuthRevocationRepository, fixtures: Fixtures)
 
+  /** [[liveOne]] with this many rows of the collections a user can fill without bound. The first hundred devices carry the sessions and
+    * expire soonest, the others expire later the higher their number. The first hundred sessions are the ones the newest hundred tokens
+    * were issued in and expire soonest, the others expire later the higher their number. One token to a family, issued later the higher
+    * its number. */
+  private def manyRows(tokens: Int, sessions: Int, agents: Int): UserMoveDocument =
+    def id(n: Int) = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array())
+    def uuid(n: Int) = UUID.fromString(f"0198e5a0-0000-7000-8000-${n.toLong + 0x2000000L}%012x")
+    val tokenTemplate = liveOne.refreshTokens.filter(_.rotatedAt.isEmpty).head
+    val manyAgents = (0 until agents).toList.map: n =>
+      liveOne.userAgents.head.copy(id = uuid(n), createdAt = now.minusSeconds(9000), expiresAt = now.plusSeconds(5000L + n))
+    val manySessions = (0 until sessions).toList.map: n =>
+      liveOne.sessions.head.copy(
+        id = id(n + 2000000),
+        publicId = f"v1.kz-1.many-$n%05d",
+        userAgentId = uuid(n % 100),
+        createdAt = now.minusSeconds(8000L - n),
+        expiresAt = now.plusSeconds(4000L + n),
+        idleExpiresAt = None,
+      )
+    val manyTokens = (0 until tokens).toList.map: n =>
+      tokenTemplate.copy(
+        id = id(n),
+        familyId = f"family-many-$n%05d",
+        sessionId = if n >= tokens - 100 then manySessions(n - (tokens - 100)).id else id(n + 1000000),
+        publicSessionId = if n >= tokens - 100 then manySessions(n - (tokens - 100)).publicId else s"kz-1.session-gone-$n",
+        issuedAt = now.minusSeconds(20000L - n),
+        expiresAt = tokenExpiry,
+      )
+    liveOne.copy(refreshTokens = manyTokens, sessions = manySessions, userAgents = manyAgents)
+
+  /** `whole` with only the refresh tokens that `read` has: what a bounded read of it gives. */
+  private def readOf(whole: UserMoveDocument, read: UserMoveDocument): UserMoveDocument =
+    val ids = read.refreshTokens.map(_.id).toSet
+    whole.copy(refreshTokens = whole.refreshTokens.filter(token => ids.contains(token.id)))
+
   /** What the repositories do not write: a user with every column given as the document says, a session, a tombstone, and what is
     * left in the tables after a move. The storage's runner supplies it. */
   trait Fixtures:
@@ -1213,8 +1304,9 @@ object UserMoveRepositorySpec:
       idempotencyKey = Option.when(rotated)(bytes(n + 40)),
       // the rotated one was retired by carry-over: the flag is shown to travel with the row
       retiredByCarryOver = rotated,
-      sessionId = bytes(n + 50, 32),
-      publicSessionId = s"kz-1.session-$n",
+      // the session it was issued in: token 1 in [[sessionOne]], token 2 in [[sessionTwo]]; a higher number names a session that is gone
+      sessionId = if n <= 2 then bytes(n + 60, 32) else bytes(n + 50, 32),
+      publicSessionId = if n <= 2 then s"v1.kz-1.session-${n + 60}" else s"kz-1.session-$n",
       clientId = "app",
       audience = List("resource://api", "https://api.example.com"),
       scope = List("openid", "offline_access"),

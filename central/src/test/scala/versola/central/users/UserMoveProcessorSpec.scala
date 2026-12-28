@@ -560,6 +560,34 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.depart.calls.size == settings.maxAttempts,
         )
       },
+      test("a move being given up holds the user's writes for as long as the source has not confirmed that it serves the user again") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.cancelDeparture.failsWith(AuthClient.CellRefused(503))
+          _ <- begun(f, MovePhase.Arrived)
+          _ <- f.moves.beginAbandon(
+            userId = userId,
+            moveId = moveId,
+            from = MovePhase.Arrived,
+            error = MoveError.ArriveRejected,
+            now = Instant.EPOCH,
+            notBefore = Instant.EPOCH,
+          )
+          _ <- f.processor.processOnce
+          holds <- f.moves.holdsWrites(userId)
+          _ <- f.client.cancelDeparture.succeedsWith(())
+          _ <- TestClock.adjust(settings.maxBackoff + settings.lease + 1.second)
+          _ <- f.processor.processOnce
+          over <- f.moves.find(userId)
+          holdsAfter <- f.moves.holdsWrites(userId)
+        yield assertTrue(
+          holds,
+          // the target is not asked before the source has answered
+          over.map(_.phase).contains(MovePhase.Failed),
+          !holdsAfter,
+        )
+      },
       test(
         "the source serves the user again after one pass even when the target fails every call, and the move stays abandoning until the discard succeeds",
       ) {
@@ -581,7 +609,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // not finished, so another move of the user to the same target is refused by the unfinished-move rule
           now <- Clock.instant
           second <- f.moves.start(newMove(MovePhase.Leaving, now).copy(moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a2")))
-          unfinished <- f.moves.holdsWrites(userId)
+          holds <- f.moves.holdsWrites(userId)
           _ <- failedAt(3, f)
           stillStuck <- f.moves.find(userId)
           _ <- f.client.discardArrival.succeedsWith(())
@@ -594,7 +622,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           // after the one pass: the source was told before the target was asked, and the target failed
           afterOne.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Abandoning, 1, Some(MoveError.ArriveRejected))),
           second == MoveStart.InProgress,
-          unfinished,
+          // the source confirmed that it serves the user: the user's writes are not held, although the move is not over
+          !holds,
           stillStuck.map(_.phase).contains(MovePhase.Abandoning),
           over.map(_.phase).contains(MovePhase.Failed),
           directory.contains(source),

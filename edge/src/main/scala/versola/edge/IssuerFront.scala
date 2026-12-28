@@ -7,7 +7,7 @@ import zio.http.codec.PathCodec.trailing
 import zio.json.*
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
-import zio.{Cause, Chunk, Random, UIO, URLayer, ZIO, ZLayer}
+import zio.{Cause, Chunk, Duration, Random, UIO, URLayer, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
 import java.util.Base64
@@ -60,6 +60,15 @@ object IssuerFront extends Controller:
     * the server before any route runs, so on the wire this is not reached and the bound is the library's. The check in [[forward]] keeps the
     * bound where it is read, should the server ever be configured to hand over larger bodies, and answers with the page. */
   val BodyLimit: Int = 100 * 1024
+
+  /** How long a cell is given to answer a request sent on to it, from the first byte sent to the last read: what [[HandoffForward.Deadline]] is
+    * for a sign-in handed over. A sign-in step answers in well under a second; a cell that holds a request this long is not serving, and without a
+    * bound the browser waits for as long as the cell keeps the connection open. */
+  val Deadline: Duration = 10.seconds
+
+  /** A cell did not answer within [[Deadline]]. Counted as a cell that did not serve ([[CellHealth]]), and answered as one that could not be
+    * reached. */
+  final class CellTimedOut(cell: String) extends RuntimeException(s"cell $cell did not answer within ${Deadline.toSeconds} s", null, false, false)
 
   private val refusedTotal = Metric.counter("edge_issuer_refused_total")
 
@@ -374,6 +383,7 @@ object IssuerFront extends Controller:
         )).toList))
       val outgoing = Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
       ZIO.scoped(client.request(outgoing).flatMap(response => response.body.asChunk.map(relayed(response, _))))
+        .timeoutFail(CellTimedOut(cell.fold("auth")(_.id)))(Deadline)
 
   /** The `Cookie` header a cell is sent: what the browser sent, less edge's own session, which is not auth's to see where the issuer's address and
     * edge's are one. */

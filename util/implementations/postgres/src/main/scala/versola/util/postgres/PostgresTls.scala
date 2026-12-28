@@ -75,7 +75,7 @@ object PostgresTls:
     try URLDecoder.decode(value, StandardCharsets.UTF_8)
     catch case _: IllegalArgumentException => value
 
-  private def parameters(url: String): Map[String, String] =
+  private[postgres] def parameters(url: String): Map[String, String] =
     url.split("\\?", 2).lift(1).toList
       .flatMap(_.split("[&;]"))
       .filter(_.nonEmpty)

@@ -40,8 +40,8 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
         for
           _ <- env.fixtures.seed(documentOne)
           counted <- RoundTrips.counted(PostgresUserMoveRepository(RoundTrips.shared).read(UserId(userOne), moveOne, now))
-          plain <- env.moves.read(UserId(userOne), moveOne, now)
-        yield assertTrue(counted._1 == 2, counted._2.isDefined, counted._2 == plain)
+          plain <- env.moves.read(UserId(userOne), moveOne, now).map(_.map(_.document))
+        yield assertTrue(counted._1 == 2, counted._2.isDefined, counted._2.map(_.document) == plain)
       },
       test("an arrival asks everything it decides from in one message, the clash included, and one that is refused sends nothing more") {
         val counting = PostgresUserMoveRepository(RoundTrips.shared)
@@ -190,7 +190,7 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           _ <- sessions.invalidateByPublicId(PublicSessionId("v1.kz-1.live-2"), terms)
           _ <- sessions.invalidateByPublicIdForUser(PublicSessionId("v1.kz-1.live-3"), UserId(userOne), terms)
           _ <- TestClock.adjust(1.second)
-          document <- Clock.instant.flatMap(at => env.moves.read(UserId(userOne), moveOne, at)).someOrFail("no document")
+          document <- Clock.instant.flatMap(at => env.moves.read(UserId(userOne), moveOne, at).map(_.map(_.document))).someOrFail("no document")
         yield assertTrue(document.sessions.map(_.publicId) == List("v1.kz-1.live-4"))
       },
       test("a session ended at the new cell after the move is not usable there, and the document that carried it cannot bring it back") {

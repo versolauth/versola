@@ -2271,7 +2271,7 @@ object CellSecrets:
        |  password = ${passwordField(authPgPass, "POSTGRES_PASSWORD")}
        |  maximum-pool-size = 10
        |  minimum-idle = 10
-       |  connection-timeout = "30 seconds"
+       |  connection-timeout = "5 seconds"
        |  max-lifetime = "30 minutes"
        |  leak-detection-threshold = "60 seconds"
        |  # Absent unless POSTGRES_POOL_METRICS_INTERVAL is set, which leaves HikariCP

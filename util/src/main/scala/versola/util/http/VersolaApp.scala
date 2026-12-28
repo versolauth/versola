@@ -194,6 +194,11 @@ trait VersolaApp(serviceName: String) extends ZIOApp:
     */
   def runMigrations: Boolean = boolEnv("RUN_MIGRATIONS", default = false)
 
+  /** Whether the service can serve what it is sent, beyond having started: read at every `/readiness` once the service is ready, so it is
+    * a value something keeps and not a call. A service that can do nothing without its database answers with what a probe of the pool
+    * last found, and is taken out of rotation while the database cannot be reached; the default is a service that is ready once started. */
+  def serving: URIO[Dependencies, Boolean] = ZIO.succeed(true)
+
   /** Optional readiness-gated warmup, run once between the application server binding and
     * [[ReadinessService.setReady]] -- see [[Warmup.run]] for why that window is safe and why
     * this must be fail-open. Defaults to a no-op, so overriding it is opt-in per service.
@@ -280,6 +285,7 @@ trait VersolaApp(serviceName: String) extends ZIOApp:
       _ <- scope.addFinalizer(fibers.interrupt.unit)
 
       appDependencies <- dependencies.build
+      _ <- readinessService.dependsOn(serving.provideEnvironment(appDependencies))
       mainRoutes <- mountedRoutes.provideEnvironment(appDependencies)
 
       guard <- ZIO.service[OutboundGuard]

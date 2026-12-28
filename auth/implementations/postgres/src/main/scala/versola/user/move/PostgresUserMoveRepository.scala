@@ -40,7 +40,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
   private given DbCodec[UserAgent] = DbCodec.derived[UserAgent]
 
   /** The rows of the user for the move `moveId`, those refresh tokens that have not expired at `liveAt` (all of them with none). */
-  private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[UserMoveDocument] =
+  private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[MoveShape.MoveRows] =
     // Nine tables, one message ([[Pipeline]]): a user is read twice in a move (the export, and the check before the completion), and a cell
     // that is drained reads every user it holds. Each statement is the one that was sent alone before, so the rows and their order, and with
     // them the digest of the document, are the same.
@@ -54,34 +54,82 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     val consents = Step.query[Consent](
       sql"SELECT client_id, to_jsonb(scope), granted_at, expires_at FROM user_consents WHERE user_id = $userId ORDER BY client_id",
     )
+    // The three collections that a user can fill without bound are read up to `MoveShape.MostRows` rows each, the rows the shaping gives
+    // up last, and the rest is only counted: a user with tens of thousands of tokens must not be read whole to be told that most of them
+    // do not travel. Under the bound the rows and their order are what they were, and so is the digest.
+    val most = MoveShape.MostRows
+    val liveToken = sql"user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)"
+    // Whole families, the ones with the newest tokens first, for as long as their rows together are within the bound: every row is given
+    // the newest instant of its family, and then the count of the rows of its family and of every family before it. Windows over one read
+    // of the user's rows and no join, so that the time does not depend on a plan: with 70 000 tokens it is a tenth of a second.
     val refreshTokens = Step.query[RefreshToken](
       sql"""SELECT id, family_id, rotated_at, idempotency_key, COALESCE(retired_by_carry_over, FALSE), session_id, public_session_id, client_id,
                    to_jsonb(audience), to_jsonb(scope), issued_at, expires_at, requested_claims, to_jsonb(ui_locales),
                    nonce, acr, amr, auth_time, cnf, to_jsonb(authorization_details)
-            FROM refresh_tokens
-            WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+            FROM (
+              SELECT families.*, COUNT(*) OVER (ORDER BY newest DESC, family_id DESC) AS upto
+              FROM (SELECT *, MAX(issued_at) OVER (PARTITION BY family_id) AS newest FROM refresh_tokens WHERE $liveToken) AS families
+            ) AS ranked
+            WHERE upto <= $most
             ORDER BY issued_at, id""",
     )
+    val allTokens = Step.query[Long](sql"SELECT COUNT(*) FROM refresh_tokens WHERE $liveToken")
     // A session is carried if it is usable at `liveAt` by both of its expiries: one that ended (expired in place, or idle) is not,
     // and a logout or an administrator's force-logout ends a session by setting `expires_at`, so what it ended does not come back.
+    val liveSession = sql"""user_id = $userId AND ($liveAt::timestamptz IS NULL OR
+                              (expires_at > $liveAt::timestamptz AND (idle_expires_at IS NULL OR idle_expires_at > $liveAt::timestamptz)))"""
+    // Those a live refresh token was issued in first, then the furthest from expiry (the sooner of the two). The sessions and the session
+    // ids of the tokens are read as one set and a session is marked where a token names it: again a window and no join.
     val sessions = Step.query[Session](sql"""SELECT id, public_id, clients, user_agent_id, created_at, amr, expires_at, idle_expires_at
-                                             FROM sso_sessions
-                                             WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR
-                                               (expires_at > $liveAt::timestamptz AND (idle_expires_at IS NULL OR idle_expires_at > $liveAt::timestamptz)))
+                                             FROM (
+                                               SELECT * FROM (
+                                                 SELECT found.*, BOOL_OR(marks) OVER (PARTITION BY id) AS held
+                                                 FROM (
+                                                   SELECT id, public_id, clients, user_agent_id, created_at, amr, expires_at, idle_expires_at, FALSE AS marks
+                                                   FROM sso_sessions WHERE $liveSession
+                                                   UNION ALL
+                                                   SELECT session_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, TRUE
+                                                   FROM refresh_tokens WHERE $liveToken
+                                                 ) AS found
+                                               ) AS marked
+                                               WHERE NOT marks
+                                               ORDER BY held DESC, LEAST(expires_at, COALESCE(idle_expires_at, expires_at)) DESC, public_id DESC
+                                               LIMIT $most
+                                             ) AS kept
                                              ORDER BY created_at, id""")
+    val allSessions = Step.query[Long](sql"SELECT COUNT(*) FROM sso_sessions WHERE $liveSession")
     // Every remembered device that is still remembered, with or without a live session: it is what recognises the browser at the next sign-in.
+    // Those a live session is on first, then the most recently used.
+    val liveAgent = sql"user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)"
     val userAgents = Step.query[UserAgent](sql"""SELECT id, platform, os, browser, version, raw, created_at, expires_at
-                                                 FROM user_agents
-                                                 WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+                                                 FROM (
+                                                   SELECT * FROM (
+                                                     SELECT found.*, BOOL_OR(marks) OVER (PARTITION BY id) AS used
+                                                     FROM (
+                                                       SELECT id, platform, os, browser, version, raw, created_at, expires_at, FALSE AS marks
+                                                       FROM user_agents WHERE $liveAgent
+                                                       UNION ALL
+                                                       SELECT user_agent_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, TRUE
+                                                       FROM sso_sessions WHERE $liveSession
+                                                     ) AS found
+                                                   ) AS marked
+                                                   WHERE NOT marks
+                                                   ORDER BY used DESC, GREATEST(expires_at, created_at) DESC, id DESC
+                                                   LIMIT $most
+                                                 ) AS kept
                                                  ORDER BY created_at, id""")
+    val allAgents = Step.query[Long](sql"SELECT COUNT(*) FROM user_agents WHERE $liveAgent")
     // The revocations of the user that still refuse something: a token revoked here must stay revoked where the user goes.
     val revocations = Step.query[Revocation](sql"""SELECT revoked_key, expires_at, issued_before, cause, tenant_id
                                                    FROM auth_revocations
                                                    WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
                                                    ORDER BY revoked_key""")
-    val rows = Pipeline.run(List(user, passwords, passkeys, roles, consents, refreshTokens, sessions, userAgents, revocations))
+    val rows = Pipeline.run(
+      List(user, passwords, passkeys, roles, consents, refreshTokens, sessions, userAgents, revocations, allTokens, allSessions, allAgents),
+    )
+    def notRead(all: Step[Vector[Long]], read: Int): Int = (rows(all).headOption.getOrElse(0L) - read).max(0L).toInt
     rows(user).headOption.map: found =>
-      UserMoveDocument(
+      val document = UserMoveDocument(
         version = Version,
         userId = userId,
         moveId = moveId,
@@ -95,8 +143,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
         userAgents = rows(userAgents).toList,
         revocations = rows(revocations).toList,
       )
+      MoveShape.MoveRows(
+        document = document,
+        notRead = Map(
+          MoveShape.LeftOut.TokenOverCap -> notRead(allTokens, document.refreshTokens.size),
+          MoveShape.LeftOut.SessionOverCap -> notRead(allSessions, document.sessions.size),
+          MoveShape.LeftOut.UserAgentOverCap -> notRead(allAgents, document.userAgents.size),
+        ).filter(_._2 > 0),
+      )
 
-  override def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]] =
+  override def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[MoveShape.MoveRows]] =
     // One snapshot for every table: a write that lands between two reads must not be half in the document.
     xa.repeatableRead.transactMeasured("read-user-for-move")(readRows(userId, moveId, Some(liveAt)))
 

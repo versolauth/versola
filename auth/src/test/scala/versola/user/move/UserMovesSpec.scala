@@ -128,7 +128,7 @@ object UserMovesSpec extends UnitSpecBase:
       liveAt: Option[Instant] = None,
   ): ZIO[SecurityService, Throwable | MoveError, UserMoves.Exported] =
     first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving))) *>
-      first.moves.read.succeedsWith(Some(document)) *> knowing(first) *>
+      first.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = document, notRead = Map.empty))) *> knowing(first) *>
       first.service.flatMap(_.exportUser(userId, liveAt))
 
   private def envelopeOf(content: String, purpose: String = CellEnvelope.Purpose.UserMove) =
@@ -240,7 +240,7 @@ object UserMovesSpec extends UnitSpecBase:
           _ <- owingArrival(second)
           _ <- knowing(second)
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
-          _ <- first.moves.read.succeedsWith(Some(unusable))
+          _ <- first.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = unusable, notRead = Map.empty)))
           _ <- first.configuration.findByTenant.returnsZIO(tenant =>
             ZIO.succeed(if (tenant: String).startsWith("tenant-") then Vector(app) else Vector.empty),
           )
@@ -269,6 +269,9 @@ object UserMovesSpec extends UnitSpecBase:
             familyId = s"family-$n",
             issuedAt = now.plusSeconds(n.toLong),
             expiresAt = UserMoveRepositorySpec.tokenExpiry,
+            // issued in the sessions of the document: a session no token was issued in would be given up before any token
+            sessionId = documentOne.sessions(n % documentOne.sessions.size).id,
+            publicSessionId = documentOne.sessions(n % documentOne.sessions.size).publicId,
           )
         val many = documentOne.copy(refreshTokens = (0 until 3000).toList.map(tokenAt))
         for
@@ -330,7 +333,10 @@ object UserMovesSpec extends UnitSpecBase:
         )
         for
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
-          _ <- first.moves.read.succeedsWith(Some(documentOne.copy(sessions = documentOne.sessions :+ deleted)))
+          _ <- first.moves.read.succeedsWith(Some(MoveShape.MoveRows(
+            document = documentOne.copy(sessions = documentOne.sessions :+ deleted),
+            notRead = Map.empty,
+          )))
           _ = first.configuration.find.returns(id => ZIO.succeed(if id == ClientId("deleted-app") then None else Some(app)))
           _ <- first.configuration.findByTenant.succeedsWith(Vector(app))
           exported <- first.service.flatMap(_.exportUser(userId, None))
@@ -341,7 +347,7 @@ object UserMovesSpec extends UnitSpecBase:
         val other = Cell(Some(one))
         for
           _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
-          _ <- first.moves.read.succeedsWith(Some(documentOne))
+          _ <- first.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(first)
           noKey <- first.service.flatMap(_.exportUser(userId, None)).either
           _ <- other.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Leaving)))
@@ -354,7 +360,7 @@ object UserMovesSpec extends UnitSpecBase:
       test("completes the departure and records user.moved_out with the cell the user went to, and no deletion") {
         val cell = Cell(Some(one))
         for
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = false, leftOut = Map.empty))
           _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = false, leftOut = Map.empty, at = now))
@@ -378,7 +384,7 @@ object UserMovesSpec extends UnitSpecBase:
         def counted = Metric.counter("auth_moved_out_changed_total").value.map(_.count)
         for
           before <- counted
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 2, sessions = 2, changed = true, leftOut = Map.empty))
           _ <- owingMovedOut(cell, MovedOut(cell = "kz-2", changed = true, leftOut = Map.empty, at = now))
@@ -402,7 +408,7 @@ object UserMovesSpec extends UnitSpecBase:
         for
           before <- counted("token_over_cap")
           beforeClient <- counted("consent_unknown_client")
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(
             Completed.Moved(
@@ -455,7 +461,7 @@ object UserMovesSpec extends UnitSpecBase:
         val owed = MovedOut(cell = "kz-2", changed = false, leftOut = Map("token_scope" -> 3), at = now)
         for
           before <- counted
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           calls <- Ref.make(0)
           // the repository commits the completion the first time; a repeat finds it done
@@ -498,7 +504,7 @@ object UserMovesSpec extends UnitSpecBase:
         val cell = Cell(Some(one), log = Some(log))
         val owed = MovedOut(cell = "kz-2", changed = false, leftOut = Map.empty, at = now)
         for
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.Moved(toCell = "kz-2", tokens = 1, sessions = 0, changed = false, leftOut = Map.empty))
           _ <- owingMovedOut(cell, owed)
@@ -526,7 +532,7 @@ object UserMovesSpec extends UnitSpecBase:
       test("is refused for a user who is not leaving, or whose departure is of another move") {
         val cell = Cell(Some(one))
         for
-          _ <- cell.moves.read.succeedsWith(Some(documentOne))
+          _ <- cell.moves.read.succeedsWith(Some(MoveShape.MoveRows(document = documentOne, notRead = Map.empty)))
           _ <- knowing(cell)
           _ <- cell.moves.complete.succeedsWith(Completed.NotLeaving)
           service <- cell.service

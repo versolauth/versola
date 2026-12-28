@@ -507,6 +507,10 @@ object UserMoveProcessor:
         // The source first: the directory still names it and the move can never flip any more, so the user is served again at once,
         // whatever the target does. The discard at the target is retried until it succeeds, and keeps nobody unavailable meanwhile.
         _ <- at(Step.Cleanup, move)(unlessGone(client.cancelDeparture(move.fromCell, move.userId, move.moveId)))
+        // Recorded before the target is asked: a target that does not answer delays the end of the move, and must not keep an
+        // administrator from changing a user the source already serves.
+        released <- Clock.instant
+        _ <- at(Step.Cleanup, move)(repo.sourceReleased(userId = move.userId, moveId = move.moveId, now = released))
         _ <- at(
           Step.Cleanup,
           move,

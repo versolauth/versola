@@ -9,6 +9,7 @@ import zio.config.magnolia.deriveConfig
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Paths}
+import java.util.Properties
 import java.util.concurrent.locks.ReentrantLock
 
 object PostgresHikariDataSource:
@@ -93,30 +94,7 @@ object PostgresHikariDataSource:
           // that fiber are the two ends of one accumulator: the tracker has to be installed on the
           // HikariConfig, which is gone by the time there is a HikariDataSource to poll.
           poolMetrics = postgres.poolMetricsInterval.map(_ -> ConnectionWaitBuckets(DbMetrics.connectionWaitBoundaries.values))
-          dataSource = HikariDataSource {
-            val config = HikariConfig()
-            config.setDriverClassName("org.postgresql.Driver")
-            config.setJdbcUrl(postgres.url)
-            config.setUsername(postgres.user)
-            // Secret is an opaque Array[Byte] newtype (kept out of toString/logging); HikariConfig
-            // needs a plain String, so it's decoded back here at the point of use only.
-            config.setPassword(new String(postgres.password, StandardCharsets.UTF_8))
-            // Hands pgjdbc `sslmode=verify-full` (and `sslrootcert`) unless the URL sets its own.
-            config.setDataSourceProperties(PostgresTls.properties(postgres.url, postgres.sslRootCert))
-            config.setMaximumPoolSize(postgres.maximumPoolSize)
-            config.setMinimumIdle(postgres.minimumIdle)
-            config.setConnectionTimeout(postgres.connectionTimeout.toMillis)
-            config.setMaxLifetime(postgres.maxLifetime.toMillis)
-            config.setLeakDetectionThreshold(postgres.leakDetectionThreshold.toMillis)
-            poolMetrics.foreach((_, buckets) => config.setMetricsTrackerFactory(PoolMetrics.trackerFactory(buckets)))
-            // poolName aids diagnostics; taken from the caller-provided service name. It is also the
-            // `pool_name` label of the pool metrics, which is what distinguishes the two pools a
-            // multi-database process holds -- HikariCP's own "HikariPool-N" fallback numbers them in
-            // construction order, so leaving it unset makes those two series swap identities across
-            // a restart.
-            serviceName.foreach(config.setPoolName)
-            config
-          }
+          dataSource = HikariDataSource(poolConfig(postgres, serviceName, poolMetrics.map(_._2)))
           _ <- ZIO.attemptBlocking:
             val locations = migrationLocations.getOrElse(detectMigrationDirectories())
 
@@ -166,6 +144,55 @@ object PostgresHikariDataSource:
               PoolMetrics.publishing(dataSource, buckets, interval)
             .as(dataSource)
 
+  /** The pool as HikariCP is asked for it: `tracked` are the buckets its acquisition times go to, when the pool publishes metrics. */
+  private[postgres] def poolConfig(postgres: PostgresConfig, serviceName: Option[String], tracked: Option[ConnectionWaitBuckets]): HikariConfig =
+    val config = HikariConfig()
+    config.setDriverClassName("org.postgresql.Driver")
+    config.setJdbcUrl(postgres.url)
+    config.setUsername(postgres.user)
+    // Secret is an opaque Array[Byte] newtype (kept out of toString/logging); HikariConfig
+    // needs a plain String, so it's decoded back here at the point of use only.
+    config.setPassword(new String(postgres.password, StandardCharsets.UTF_8))
+    // Hands pgjdbc `sslmode=verify-full` (and `sslrootcert`), and the bounds on a silent connection, unless the URL sets its own.
+    config.setDataSourceProperties(driverProperties(postgres))
+    // The other end of the same failure: a session whose client went silent inside a transaction keeps its row locks until
+    // the database ends it. Set for the session, by the pool, so that it holds whatever the database's own default is.
+    config.setConnectionInitSql(s"SET idle_in_transaction_session_timeout = ${IdleInTransactionTimeout.toMillis}")
+    config.setMaximumPoolSize(postgres.maximumPoolSize)
+    config.setMinimumIdle(postgres.minimumIdle)
+    config.setConnectionTimeout(postgres.connectionTimeout.toMillis)
+    config.setMaxLifetime(postgres.maxLifetime.toMillis)
+    config.setLeakDetectionThreshold(postgres.leakDetectionThreshold.toMillis)
+    tracked.foreach(buckets => config.setMetricsTrackerFactory(PoolMetrics.trackerFactory(buckets)))
+    // poolName aids diagnostics; taken from the caller-provided service name. It is also the
+    // `pool_name` label of the pool metrics, which is what distinguishes the two pools a
+    // multi-database process holds -- HikariCP's own "HikariPool-N" fallback numbers them in
+    // construction order, so leaving it unset makes those two series swap identities across
+    // a restart.
+    serviceName.foreach(config.setPoolName)
+    config
+
+  /** What a connection of the pool waits for an answer of the database when `socket-timeout` is not set. Above every statement the
+    * services run in a request or a background pass; a process with longer statements (a seeder, a migration run through the pool)
+    * sets its own. */
+  val DefaultSocketTimeout: Duration = 2.minutes
+
+  /** How long a session of the pool may sit inside a transaction without a statement before the database ends it and frees what it
+    * locked. A transaction here is statements one after another with no wait on anything else in between, so a session that is idle
+    * this long has lost its client. */
+  val IdleInTransactionTimeout: Duration = 60.seconds
+
+  /** The driver properties of a pooled connection: the TLS policy ([[PostgresTls]]), and what bounds a connection that went silent.
+    * `tcpKeepAlive` lets the operating system notice a peer that is gone while the connection is idle; `socketTimeout` bounds the wait
+    * for an answer, which keep-alive does not (unanswered data is retransmitted for many minutes first). A value in the URL wins. */
+  private[postgres] def driverProperties(postgres: PostgresConfig): Properties =
+    val properties = PostgresTls.properties(postgres.url, postgres.sslRootCert)
+    val inUrl = PostgresTls.parameters(postgres.url)
+    if !inUrl.contains("tcpKeepAlive") then properties.setProperty("tcpKeepAlive", "true")
+    if !inUrl.contains("socketTimeout") then
+      properties.setProperty("socketTimeout", postgres.socketTimeout.getOrElse(DefaultSocketTimeout).toSeconds.toString)
+    properties
+
   /** Validates pool-tuning values before they reach HikariCP.
     *
     * HikariCP silently corrects (or, for `maximumPoolSize`, throws with a terse message on) several
@@ -211,6 +238,10 @@ object PostgresHikariDataSource:
       ):
         s"leak-detection-threshold (${postgres.leakDetectionThreshold}) must not exceed max-lifetime " +
           s"(${postgres.maxLifetime}) when max-lifetime > 0 (HikariCP silently disables it otherwise)"
+      ,
+      // pgjdbc counts whole seconds, and 0 is "no bound": a value in between would silently become one of the two.
+      Option.when(postgres.socketTimeout.exists(timeout => timeout.toMillis != 0 && timeout.toMillis < 1000)):
+        s"socket-timeout must be 0 (no bound) or >= 1 second when set, got ${postgres.socketTimeout.get}"
       ,
       // Not a HikariCP minimum -- this one is ours. A sub-second interval buys nothing (the gauges
       // are levels, read at a resolution no Prometheus scrape can see) and costs a wakeup per pool

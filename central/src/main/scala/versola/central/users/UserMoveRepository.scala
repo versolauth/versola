@@ -13,8 +13,8 @@ import java.util.UUID
 trait UserMoveRepository:
   def find(userId: UserId): Task[Option[UserMove]]
 
-  /** Whether the user has a move whose phase holds the user's writes ([[MovePhase.holdsWrites]]): one that is neither `done`, `failed` nor `kept` (one that is
-    * `abandoning` is not over). */
+  /** Whether the user has a move that holds the user's writes: one whose phase does ([[MovePhase.holdsWrites]]: neither `done`, `failed`
+    * nor `kept`), except a move that is `abandoning` whose source has confirmed that it serves the user again ([[sourceReleased]]). */
   def holdsWrites(userId: UserId): Task[Boolean]
 
   /** Stores `move`, in place of a finished or abandoned move of the same user. One row per user. In one transaction that first takes the
@@ -71,6 +71,12 @@ trait UserMoveRepository:
     * reach for the same move (one to abandon it, the other to flip it) exactly one update succeeds, and only the instance whose did
     * undoes what the move did. `false` when the move is not at `from` any more: nothing was changed. */
   def beginAbandon(userId: UserId, moveId: UUID, from: MovePhase, error: String, now: Instant, notBefore: Instant): Task[Boolean]
+
+  /** The source cell confirmed that it serves the user again in the move `moveId`, which is `Abandoning`: from now on the move holds
+    * neither the user's writes nor the events of its outbox, although it is not over until the target has forgotten the arrival. The
+    * directory names the source and the move can never flip, so a write made meanwhile is made where the user stays. Nothing for a move
+    * that is not `Abandoning`, or was marked before. */
+  def sourceReleased(userId: UserId, moveId: UUID, now: Instant): Task[Unit]
 
   /** The clean-up of an abandoned move is done: `Abandoning` to `Failed`, the error as it was set. `false` when the move is not
     * `Abandoning`. */

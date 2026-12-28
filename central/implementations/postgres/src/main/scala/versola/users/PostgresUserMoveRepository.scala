@@ -62,7 +62,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
   override def holdsWrites(userId: UserId): Task[Boolean] =
     xa.connectMeasured("user-move-holds-writes"):
       sql"""SELECT COUNT(*) FROM user_moves
-            WHERE user_id = $userId AND phase NOT IN ('done', 'failed', 'kept')""".query[Long].run().head > 0
+            WHERE user_id = $userId AND phase NOT IN ('done', 'failed', 'kept')
+              AND NOT (phase = 'abandoning' AND source_released_at IS NOT NULL)""".query[Long].run().head > 0
 
   /** The row of a new move in place of a finished or abandoned one; nothing when the move of the user is unfinished. */
   private def upsert(move: UserMove)(using DbCon): Boolean =
@@ -74,7 +75,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
             from_cell = EXCLUDED.from_cell, to_cell = EXCLUDED.to_cell, phase = EXCLUDED.phase, started_at = EXCLUDED.started_at,
             updated_at = EXCLUDED.updated_at, attempts = EXCLUDED.attempts, error = EXCLUDED.error, reason = EXCLUDED.reason,
             not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest, live_at = EXCLUDED.live_at,
-            rebalance_id = NULL
+            rebalance_id = NULL, source_released_at = NULL
           WHERE user_moves.phase IN ('done', 'failed')""".update.run() > 0
 
   /** The target's row, locked `FOR SHARE`: kept until this transaction ends, so that a retirement of the target (which locks the row `FOR UPDATE`, and
@@ -181,6 +182,12 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       // move is never rolled back whatever the caller believed
       sql"""UPDATE user_moves SET phase = 'abandoning', error = $error, updated_at = $now, not_before = $notBefore
             WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code} AND phase IN ('leaving', 'exported', 'arrived')""".update.run() > 0
+
+  override def sourceReleased(userId: UserId, moveId: UUID, now: Instant): Task[Unit] =
+    xa.connectMeasured("source-released-user-move"):
+      sql"""UPDATE user_moves SET source_released_at = $now
+            WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning' AND source_released_at IS NULL""".update.run()
+      ()
 
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     xa.transactMeasured("abandoned-user-move"):

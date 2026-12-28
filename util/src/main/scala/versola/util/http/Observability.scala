@@ -286,6 +286,11 @@ object Observability:
       case AuditUnavailableException =>
         setError("audit_unavailable") *>
           ZIO.succeed(Response.status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "1")))
+      // The database cannot be reached: nothing is wrong with the request, and nothing can be served. No `Retry-After`, so that whatever
+      // is in front reads it as a process to send no more to ([[DatabaseUnavailable]]). The cause is recorded as for any unhandled failure.
+      case ex: Throwable if DatabaseUnavailable.is(ex) =>
+        Observability.cause.set(Some(Cause.fail(ex))) *>
+          setError(DatabaseUnavailable.Code).as(Response.status(Status.ServiceUnavailable))
       case ex: Throwable => Observability.cause.set(Some(Cause.fail(ex))).as(Response.internalServerError)
 
   private def toLog(request: Request, masking: HttpObservabilityConfig.Server): UIO[HttpRequestLog] = {

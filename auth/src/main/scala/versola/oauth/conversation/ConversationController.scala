@@ -123,7 +123,8 @@ object ConversationController extends Controller:
         // Handled locally (rather than re-failed to the global `Observability.handleErrors`
         // error mapper) so the resulting 500 still carries `no-store` below — this route's
         // response is never safe to cache, including on unexpected failure.
-        case ex: Throwable => Observability.cause.set(Some(Cause.fail(ex))).as(Response.internalServerError)
+        // [[Observability.errorResponse]] answers a database that cannot be reached `503`, and anything else `500`, and records the cause.
+        case ex: Throwable => Observability.errorResponse(ex)
       }.map(_.addHeader(Header.CacheControl.NoStore))
     }
 

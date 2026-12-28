@@ -1,7 +1,9 @@
 package versola.user.move
 
 import versola.oauth.client.model.TenantId
+import zio.json.*
 
+import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.UUID
 
@@ -45,7 +47,8 @@ object MoveShape:
       * reach, and a session that cannot be ended everywhere it was used is not one to hand over. The user signs in again. */
     case SessionUnknownClient extends LeftOut("session_unknown_client", "session_client")
 
-    /** The sessions closest to expiry, left out because the document was over [[UserMoves.MaxDocumentBytes]] with no refresh token in it. */
+    /** The sessions closest to expiry, left out because the document was over [[UserMoves.MaxDocumentBytes]]: first those no refresh token
+      * of the document was issued in, and the others only when no refresh token is left in it. */
     case SessionOverCap extends LeftOut("session_over_cap", "session_over_cap")
 
     /** Remembered devices, left out because the document was over [[UserMoves.MaxDocumentBytes]]: first those that no session and no
@@ -102,15 +105,38 @@ object MoveShape:
       counts.filter(_._2 > 0),
     )
 
+  /** The most rows of a trimmed collection a storage reads for a move ([[UserMoveRepository.read]]): well over what a document of
+    * [[UserMoves.MaxDocumentBytes]] can hold of any of them (a refresh token or a session is several hundred bytes encoded), so that what
+    * a user accumulated bounds neither the memory of the export nor its time. A storage reads the rows [[shape]] would give up last and
+    * counts the rest. */
+  val MostRows: Int = 4000
+
+  /** The rows of a user as a storage read them for a move: the document, with at most [[MostRows]] of each trimmed collection, and how
+    * many rows of those collections were not read, counted under the reason [[shape]] would have left them out for. */
+  final case class MoveRows(document: UserMoveDocument, notRead: Map[LeftOut, Int]):
+    /** `shaped` with the rows that were never read counted among those left out. */
+    def counted(shaped: Shaped): Shaped =
+      shaped.copy(leftOut = notRead.filter(_._2 > 0).foldLeft(shaped.leftOut): (counts, more) =>
+        counts.updated(more._1, counts.getOrElse(more._1, 0) + more._2))
+
+  /** [[shape]] of the rows a storage read, with what it did not read counted as left out. */
+  def shape(rows: MoveRows, knowledge: MoveKnowledge, maxBytes: Int): Option[Shaped] =
+    shape(rows.document, knowledge, maxBytes).map(rows.counted)
+
+  /** [[unusable]] of the rows a storage read, with what it did not read counted as left out. */
+  def unusable(rows: MoveRows, knowledge: MoveKnowledge): Shaped = rows.counted(unusable(rows.document, knowledge))
+
   /** What travels: [[unusable]] applied, and then, when the document is over `maxBytes` encoded, rows left out in this order, the fewest
     * that make it fit:
     *
     *   1. the remembered devices that no session of the document and no refresh token's session belongs to, the least recently used first
     *      (a device is recognised at the next sign-in, which a user can do without; one with a session or a token is worth more);
     *   2. the other devices, the least recently used first;
-    *   3. the families of refresh tokens whose newest token was issued longest ago (whole families, the oldest first);
-    *   4. the sessions closest to expiry (the earlier of the two expiries) go next: a session is cheaper to lose than a token, which an
-    *      offline client holds on a device and cannot get again without the user.
+    *   3. the sessions that no refresh token of the document was issued in, the closest to expiry first (the earlier of the two
+    *      expiries): a session is cheaper to lose than a token, which an offline client holds on a device and cannot get again without
+    *      the user, and a browser whose session is gone signs in again;
+    *   4. the families of refresh tokens whose newest token was issued longest ago (whole families, the oldest first);
+    *   5. the sessions that are left, the closest to expiry first.
     *
     * A device is "used" by the later of its expiry (the cookie slides on a sign-in) and its creation. None when it is over the cap without
     * any device, refresh token and session, which nothing here can fix. */
@@ -125,42 +151,61 @@ object MoveShape:
         val middle = (low + high) / 2
         if fitsWithout(middle) then high = middle else low = middle + 1
       low
+    // One step of the order above: `rows` in the order they are given up, and `from` without the first `count` of them. The fewest that
+    // make the document fit when that is enough (`Right`), or the document without any of them (`Left`) for the next step.
+    // The count is first reckoned from the encoded size of each row (`size`), so that a document of thousands of rows is encoded a
+    // few times and not once for every step of a search; the reckoning is then checked against the document itself, and the search
+    // is the fallback where it is off, so what travels never depends on it.
+    def giveUp[A](from: UserMoveDocument, rows: List[A], size: A => Int)(
+        without: (UserMoveDocument, List[A]) => UserMoveDocument,
+    ): Either[UserMoveDocument, UserMoveDocument] =
+      val none = without(from, rows)
+      if rows.isEmpty || !fits(none) then Left(none)
+      else
+        def fitsWithout(count: Int) = fits(without(from, rows.take(count)))
+        val over = UserMoveDocument.encode(from).length.toLong - maxBytes
+        // what leaving out the first rows frees: each row and the comma after it
+        val freed = rows.iterator.map(row => size(row) + 1L).scanLeft(0L)(_ + _).drop(1)
+        val reckoned = freed.indexWhere(_ >= over) match
+          case -1 => rows.size
+          case index => index + 1
+        val exact = fitsWithout(reckoned) && (reckoned == 1 || !fitsWithout(reckoned - 1))
+        Right(without(from, rows.take(if exact then reckoned else fewest(rows.size)(fitsWithout))))
+    def bytes[A: JsonEncoder](row: A): Int = row.toJson.getBytes(StandardCharsets.UTF_8).length
+    def result(travelling: UserMoveDocument): Shaped =
+      val counts = Map(
+        LeftOut.UserAgentOverCap -> (usable.document.userAgents.size - travelling.userAgents.size),
+        LeftOut.TokenOverCap -> (usable.document.refreshTokens.size - travelling.refreshTokens.size),
+        LeftOut.SessionOverCap -> (usable.document.sessions.size - travelling.sessions.size),
+      ).filter(_._2 > 0)
+      Shaped(travelling, usable.leftOut ++ counts)
+    def withoutAgents(from: UserMoveDocument, gone: List[UserMoveDocument.UserAgent]): UserMoveDocument =
+      val ids = gone.map(_.id).toSet
+      from.copy(userAgents = from.userAgents.filterNot(agent => ids.contains(agent.id)))
+    def withoutSessions(from: UserMoveDocument, gone: List[UserMoveDocument.Session]): UserMoveDocument =
+      val ids = gone.map(_.publicId).toSet
+      from.copy(sessions = from.sessions.filterNot(session => ids.contains(session.publicId)))
+    def withoutFamilies(from: UserMoveDocument, gone: List[String]): UserMoveDocument =
+      val families = gone.toSet
+      from.copy(refreshTokens = from.refreshTokens.filterNot(token => families.contains(token.familyId)))
+    def soonest(sessions: List[UserMoveDocument.Session]) = sessions.sortBy(session => (earliest(session): Instant, session.publicId))
     if fits(usable.document) then Some(usable)
     else
-      val agents = agentsInOrderOfLoss(usable.document)
-      def withoutAgents(count: Int): UserMoveDocument =
-        val gone = agents.take(count).map(_.id).toSet
-        usable.document.copy(userAgents = usable.document.userAgents.filterNot(agent => gone.contains(agent.id)))
-      if fits(withoutAgents(agents.size)) then
-        val result = withoutAgents(fewest(agents.size)(count => fits(withoutAgents(count))))
-        Some(Shaped(result, usable.leftOut + (LeftOut.UserAgentOverCap -> (usable.document.userAgents.size - result.userAgents.size))))
-      else
-        val base = withoutAgents(agents.size)
-        val agentsGone = Option.when(agents.nonEmpty)(LeftOut.UserAgentOverCap -> agents.size)
-        val families: List[List[UserMoveDocument.RefreshToken]] = base.refreshTokens
-          .groupBy(_.familyId).toList
-          .sortBy((family, tokens) => (tokens.map(_.issuedAt).max: Instant, family))
-          .map(_._2)
-        def withoutFamilies(count: Int): UserMoveDocument =
-          val gone = families.take(count).flatten.map(_.id).toSet
-          base.copy(refreshTokens = base.refreshTokens.filterNot(token => gone.contains(token.id)))
-        if fits(withoutFamilies(families.size)) then
-          val result = withoutFamilies(fewest(families.size)(count => fits(withoutFamilies(count))))
-          val dropped = base.refreshTokens.size - result.refreshTokens.size
-          Some(Shaped(result, usable.leftOut ++ agentsGone + (LeftOut.TokenOverCap -> dropped)))
-        else
-          val noTokens = withoutFamilies(families.size)
-          val sessions = noTokens.sessions.sortBy(session => (earliest(session): Instant, session.publicId))
-          def withoutSessions(count: Int): UserMoveDocument =
-            val gone = sessions.take(count).map(_.publicId).toSet
-            noTokens.copy(sessions = noTokens.sessions.filterNot(session => gone.contains(session.publicId)))
-          if sessions.isEmpty || !fits(withoutSessions(sessions.size)) then None
-          else
-            val result = withoutSessions(fewest(sessions.size)(count => fits(withoutSessions(count))))
-            val tokens = base.refreshTokens.size
-            val left = usable.leftOut ++ agentsGone ++ Option.when(tokens > 0)(LeftOut.TokenOverCap -> tokens) +
-              (LeftOut.SessionOverCap -> (usable.document.sessions.size - result.sessions.size))
-            Some(Shaped(result, left))
+      val steps =
+        for
+          noAgents <- giveUp(usable.document, agentsInOrderOfLoss(usable.document), bytes[UserMoveDocument.UserAgent])(withoutAgents).swap
+          // a token names the session it was issued in by the session's id, as the storage's read does when it bounds the rows
+          tokenSessions = noAgents.refreshTokens.map(_.sessionId).toSet
+          (held, spare) = noAgents.sessions.partition(session => tokenSessions.contains(session.id))
+          noSpare <- giveUp(noAgents, soonest(spare), bytes[UserMoveDocument.Session])(withoutSessions).swap
+          families = noSpare.refreshTokens.groupBy(_.familyId).toList
+            .sortBy((family, tokens) => (tokens.map(_.issuedAt).max: Instant, family))
+            .map((family, tokens) => family -> (tokens.map(token => bytes(token) + 1).sum - 1))
+          noTokens <- giveUp(noSpare, families.map(_._1), families.toMap)(withoutFamilies).swap
+          none <- giveUp(noTokens, soonest(held), bytes[UserMoveDocument.Session])(withoutSessions).swap
+        yield none
+      // `Left` is the document that fits, found at one of the steps; `Right` is what is left when every step gave up all it had.
+      steps.left.toOption.map(result)
 
   /** The remembered devices of the document in the order they are given up: those no session of the document belongs to first, and in
     * each group the least recently used first (then by id, so that the order does not depend on how the rows came). */

@@ -30,7 +30,9 @@ enum MovePhase(val code: String):
   def unfinished: Boolean = this != Done && this != Failed
 
   /** The user's writes are refused and the events of its outbox wait: an unfinished move that has not been `kept`. A kept arrival is the target's for good,
-    * and what is left of the move is the source dropping its copy, which a source that is down delays and which changes nothing the user can see. */
+    * and what is left of the move is the source dropping its copy, which a source that is down delays and which changes nothing the user can see.
+    * The same holds for a move that is `abandoning` once its source has confirmed that it serves the user again, which the phase alone does not
+    * say ([[UserMoveRepository.sourceReleased]]). */
   def holdsWrites: Boolean = unfinished && this != Kept
 
 object MovePhase:

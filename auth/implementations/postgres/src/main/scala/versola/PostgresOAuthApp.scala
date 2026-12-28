@@ -106,7 +106,7 @@ import versola.util.SequentialLayers.*
 import versola.util.audit.{AuditEventRepository, AuditEvents, AuditTenants}
 import versola.util.http.VersolaApp
 import versola.util.net.{AsnResolver, AsnSettings, GeoResolver, GeoSettings}
-import versola.util.postgres.{PostgresConfig, PostgresConfigSnapshotRepository, PostgresHikariDataSource, PostgresWalMetrics}
+import versola.util.postgres.{DatabaseHealth, PostgresConfig, PostgresConfigSnapshotRepository, PostgresHikariDataSource, PostgresWalMetrics}
 import versola.util.revocation.{PostgresRevocationNotifications, RevocationCache}
 import zio.*
 import zio.config.magnolia.{DeriveConfig, deriveConfig}
@@ -126,6 +126,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
 
   type Dependencies =
     CoreConfig &
+      DatabaseHealth &
       DpopProofRepository &
       DpopNonceService &
       ClientAssertionRepository &
@@ -219,6 +220,9 @@ object PostgresOAuthApp extends VersolaApp("auth"):
 
   override protected def internalPeers =
     ZIO.serviceWith[CoreConfig](config => Set(versola.util.http.OutboundGuard.peerOf(config.central.url)))
+
+  // A cell without its database can serve no request: it leaves the rotation until the database answers again.
+  override def serving: URIO[Dependencies, Boolean] = ZIO.serviceWithZIO[DatabaseHealth](_.healthy)
 
   override def routes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes) @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax)
@@ -316,7 +320,8 @@ object PostgresOAuthApp extends VersolaApp("auth"):
         )
 
   val repositories = PostgresHikariDataSource.transactor(serviceName = Some("auth"), migrate = runMigrations) >++> (
-    PostgresWalMetrics.live() >++>
+    DatabaseHealth.live >++>
+      PostgresWalMetrics.live() >++>
       PostgresUserRepository.live >++>
       PostgresUserDepartureRepository.live >++>
       PostgresUserMoveRepository.live >++>
