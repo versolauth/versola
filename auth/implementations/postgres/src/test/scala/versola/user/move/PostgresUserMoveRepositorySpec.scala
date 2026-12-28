@@ -43,6 +43,32 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           plain <- env.moves.read(UserId(userOne), moveOne, now)
         yield assertTrue(counted._1 == 2, counted._2.isDefined, counted._2 == plain)
       },
+      test("an arrival asks everything it decides from in one message, the clash included, and one that is refused sends nothing more") {
+        val counting = PostgresUserMoveRepository(RoundTrips.shared)
+        for
+          _ <- env.fixtures.seed(documentOne)
+          taken <- RoundTrips.counted(counting.write(documentOne.copy(roles = Nil), "kz-1", now))
+        yield assertTrue(taken == (2, Written.Taken))
+      },
+      test("keeping an arrival is its lock and its update in one message, and discarding one is a message that reads and one that writes") {
+        val counting = PostgresUserMoveRepository(RoundTrips.shared)
+        for
+          written <- env.moves.write(documentOne, "kz-1", now)
+          discarded <- RoundTrips.counted(counting.discard(UserId(userOne), moveOne, "kz-1", now))
+          rows <- env.fixtures.rowsOf(userOne)
+          nothing <- RoundTrips.counted(counting.discard(UserId(userTwo), moveTwo, "kz-1", now))
+          again <- env.moves.write(documentOne.copy(moveId = moveTwo), "kz-1", now)
+          kept <- RoundTrips.counted(counting.keep(UserId(userOne), moveTwo, now))
+        yield assertTrue(
+          written == Written.Inserted,
+          // the lock and the reads, the deletions and the new state, the commit
+          discarded == (3, Some("kz-1")),
+          rows == 0,
+          nothing == (3, None),
+          again == Written.Inserted,
+          kept == (2, true),
+        )
+      },
       test("a write the fence refuses is counted in auth_user_write_refused_total by the state of the user, and one it lets through is not") {
         def counted(state: String) = Metric.counter("auth_user_write_refused_total").tagged(MetricLabel("state", state)).value.map(_.count)
         def write = env.revocations.revoke(

@@ -11,7 +11,7 @@ import versola.user.model.*
 import versola.user.move.UserWriteFence.FencedUser
 import versola.user.move.{DepartureRefusal, UserWriteFence}
 import versola.util.Patch.toUpdate
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import versola.util.{Email, Patch, Phone}
 import zio.json.*
 import zio.json.ast.Json
@@ -302,27 +302,34 @@ object PostgresUserRepository:
   /** Every row of the user in this cell. One set of deletions for what a deletion does and what a move completes with: the
     * difference between the two is what is done around them (the revocation, the logout, the audit event), not what goes. */
   def purge(id: UUID)(using DbTx): Unit =
-    // Throttling is keyed by subject text -- the user id or the identifier a challenge was
-    // sent to -- so the identifiers are read before the account row goes.
-    sql"""delete from challenge_throttle
-          where subject in (
-            select id::text from users where id = $id
-            union select email from users where id = $id and email is not null
-            union select phone from users where id = $id and phone is not null
-          )""".update.run()
-    // A conversation that started from this user's session is as dead as the session.
-    // Two statements, one for each column, which the planner uses an index of each for: an OR of the two reads the whole table.
-    sql"delete from auth_conversations where user_id = $id".update.run()
-    sql"delete from auth_conversations where prior_session_user_id = $id".update.run()
-    sql"delete from authorization_codes where user_id = $id".update.run()
-    sql"delete from refresh_tokens where user_id = $id".update.run()
-    sql"delete from sso_sessions where user_id = $id".update.run()
-    sql"delete from user_agents where user_id = $id".update.run()
-    sql"delete from passkeys where user_id = $id".update.run()
-    sql"delete from user_passwords where user_id = $id".update.run()
-    // user_roles and user_consents reference users and go with the row.
-    sql"delete from users where id = $id".update.run()
+    Pipeline.run(purgeSteps(id))
     ()
+
+  /** The deletions of [[purge]], in their order, for a caller that sends them in one message with statements of its own. They are ten
+    * statements with one parameter each, none of which reads what another wrote, so they are sent as one round trip ([[Pipeline]]). */
+  def purgeSteps(id: UUID): List[Step[Int]] =
+    List(
+      // Throttling is keyed by subject text -- the user id or the identifier a challenge was
+      // sent to -- so the identifiers are read before the account row goes.
+      sql"""delete from challenge_throttle
+            where subject in (
+              select id::text from users where id = $id
+              union select email from users where id = $id and email is not null
+              union select phone from users where id = $id and phone is not null
+            )""",
+      // A conversation that started from this user's session is as dead as the session.
+      // Two statements, one for each column, which the planner uses an index of each for: an OR of the two reads the whole table.
+      sql"delete from auth_conversations where user_id = $id",
+      sql"delete from auth_conversations where prior_session_user_id = $id",
+      sql"delete from authorization_codes where user_id = $id",
+      sql"delete from refresh_tokens where user_id = $id",
+      sql"delete from sso_sessions where user_id = $id",
+      sql"delete from user_agents where user_id = $id",
+      sql"delete from passkeys where user_id = $id",
+      sql"delete from user_passwords where user_id = $id",
+      // user_roles and user_consents reference users and go with the row.
+      sql"delete from users where id = $id",
+    ).map(Step.update)
 
   def live: ZLayer[TransactorZIO, Throwable, UserRepository] =
     ZLayer.fromFunction(PostgresUserRepository(_))

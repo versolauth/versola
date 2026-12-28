@@ -4,6 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.oauth.AuthMetrics
 import versola.user.model.UserId
+import versola.user.move.MoveStateCodecs.given
 import versola.util.postgres.{BasicCodecs, Pipeline, Results, Step}
 import zio.{IO, Task, Trace, ZIO}
 
@@ -79,21 +80,19 @@ object UserWriteFence extends BasicCodecs:
     val ordered: List[UUID] = userIds.distinct.sortBy(_.toString).toList
     private val locks: List[Step[Unit]] =
       ordered.map(user => Step.run(sql"SELECT pg_advisory_xact_lock_shared($LockNamespace, hashtext(${user.toString}))"))
-    private val departures: List[Step[Vector[(String, String)]]] =
-      ordered.map(user => Step.query[(String, String)](sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user"))
+    private val departures: List[Step[Vector[(String, DepartureState)]]] =
+      ordered.map(user => Step.query[(String, DepartureState)](sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user"))
     val steps: List[Step[?]] = locks ++ departures
 
     /** The first refusal among the users, in the order of their ids. */
     def refusal(results: Results): Option[DepartureRefusal] =
       departures.iterator.map(step => refusalOf(results(step).headOption)).collectFirst { case Some(refusal) => refusal }
 
-  private def refusalOf(row: Option[(String, String)]): Option[DepartureRefusal] =
-    row.flatMap: (toCell, state) =>
-      DepartureState.parse(state) match
-        case Some(DepartureState.Leaving) => Some(DepartureRefusal.Leaving)
-        case Some(DepartureState.Moved) => Some(DepartureRefusal.Moved(toCell))
-        // A state this build does not know is not read as "not leaving".
-        case None => throw IllegalStateException("unknown departure state")
+  // A state this build does not know fails the read ([[MoveStateCodecs]]): it is not read as "not leaving".
+  private def refusalOf(row: Option[(String, DepartureState)]): Option[DepartureRefusal] =
+    row.map:
+      case (_, DepartureState.Leaving) => DepartureRefusal.Leaving
+      case (toCell, DepartureState.Moved) => DepartureRefusal.Moved(toCell)
 
   /** The transaction holds the fence of the users and found a departure: it is rolled back, and the failure is the refusal. */
   private final case class Refused(refusal: DepartureRefusal) extends Exception(null, null, false, false)
@@ -162,7 +161,7 @@ object UserWriteFence extends BasicCodecs:
     xa.connectMeasured("recheck-user-departure"):
       acquisition.ordered.iterator
         .map: user =>
-          refusalOf(sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user".query[(String, String)].run().headOption)
+          refusalOf(sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user".query[(String, DepartureState)].run().headOption)
         .collectFirst { case Some(refusal) => refusal }
 
   /** The exclusive side, for the start of a move: in the caller's transaction, the lock of the user, taken after a `lock_timeout` so that

@@ -290,6 +290,16 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           rows <- env.fixtures.rowsOf(userOne)
         yield assertTrue(kept == Written.Taken, pendingNoUser == Written.Taken, rows == 0)
       },
+      test("an arrival in a state this build does not know fails the write, the discard and the keeping of what is read: it is not replaced") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "state-of-a-later-build", now)
+          written <- env.moves.write(live, "kz-1", now).either
+          discarded <- env.moves.discard(UserId(userOne), moveOne, "kz-1", now).either
+          arrival <- env.fixtures.arrival(userOne)
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(written.isLeft, discarded.isLeft, arrival == Some((moveOne, "kz-1", "state-of-a-later-build")), rows == 0)
+      },
       test("another move id for a user who is gone is taken, and the arrival is rewritten for it") {
         for
           _ <- TestClock.setTime(now)
@@ -1102,6 +1112,9 @@ object UserMoveRepositorySpec:
 
     /** A user who moved out of this cell at `at`, as a completed departure leaves them: the `user_departures` row, with nothing of the user. */
     def movedUser(userId: UUID, toCell: String, at: Instant): Task[Unit]
+
+    /** A `user_departures` row as the table stores it, in whatever state is named. */
+    def seedDeparture(userId: UUID, toCell: String, moveId: UUID, state: String, at: Instant): Task[Unit]
 
     /** The tombstones a retired cell handed over for users, as `(user, cell, expiry)`. */
     def departedUsers: Task[List[(UUID, String, Instant)]]

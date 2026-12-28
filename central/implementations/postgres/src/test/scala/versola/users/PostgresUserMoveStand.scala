@@ -4,8 +4,8 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.central.configuration.topology.CellId
 import versola.central.users.{
-  CellRebalanceRepositorySpec,
   CellRebalance,
+  CellRebalanceRepositorySpec,
   MovePhase,
   OutboxEvent,
   RebalanceStart,
@@ -15,8 +15,8 @@ import versola.central.users.{
   UserMoveRepository,
   UserMoveRepositorySpec,
 }
-import versola.util.{DatabaseSpecBase, SecureRandom}
 import versola.util.postgres.PostgresSpec
+import versola.util.{DatabaseSpecBase, SecureRandom}
 import zio.*
 import zio.test.*
 

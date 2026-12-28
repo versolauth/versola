@@ -54,6 +54,18 @@ trait UserDepartureRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
           found.map(_.at).contains(now),
         )
       },
+      test("a departure in a state this build does not know fails every read of it and every write behind it: it is not read as not leaving") {
+        val revocation = RevocationRecord(key = RevocationKey.Jti("behind-unknown"), expiresAt = now.plusSeconds(60), issuedBefore = None)
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seedDeparture(userOne, "kz-2", moveOne, "state-of-a-later-build", now)
+          found <- env.departures.find(UserId(userOne)).either
+          away <- env.departures.findAway(UserId(userOne)).either
+          write <- env.revocations.revoke(revocation, RevocationCause.Revoke, None, Some(UserId(userOne))).either
+          completed <- completeNow(env, UserId(userOne), moveOne, "digest").either
+          recorded <- env.fixtures.revocations
+        yield assertTrue(found.isLeft, away.isLeft, write.isLeft, completed.isLeft, recorded == 0)
+      },
       test("a user who is not leaving has no departure") {
         for found <- env.departures.find(UserId(userOne))
         yield assertTrue(found.isEmpty)

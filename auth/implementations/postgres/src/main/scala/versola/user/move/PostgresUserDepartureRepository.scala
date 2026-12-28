@@ -6,6 +6,7 @@ import versola.oauth.client.model.ClientId
 import versola.oauth.model.RefreshToken
 import versola.oauth.session.model.{PublicSessionId, SessionId}
 import versola.user.model.UserId
+import versola.user.move.MoveStateCodecs.given
 import versola.util.postgres.BasicCodecs
 import versola.util.{Base64, MAC}
 import zio.{Chunk, Clock, Duration, IO, Task, ZIO, ZLayer}
@@ -26,23 +27,11 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
   private case class SessionRow(id: Chunk[Byte], publicId: String, toCell: String, expiresAt: Instant, movedAt: Instant)
   private given DbCodec[TokenRow] = DbCodec.derived
   private given DbCodec[SessionRow] = DbCodec.derived
+  private given DbCodec[UserDeparture] = DbCodec.derived
 
   override def find(userId: UserId): Task[Option[UserDeparture]] =
     xa.connectMeasured("find-user-departure"):
-      sql"SELECT to_cell, move_id, state, at FROM user_departures WHERE user_id = $userId"
-        .query[(String, UUID, String, Instant)]
-        .run()
-        .headOption
-        // A state this build does not know is not read as "not leaving".
-        .map((toCell, moveId, state, at) =>
-          UserDeparture(
-            userId = userId,
-            toCell = toCell,
-            moveId = moveId,
-            state = DepartureState.parse(state).getOrElse(throw IllegalStateException("unknown departure state")),
-            at = at,
-          ),
-        )
+      sql"SELECT user_id, to_cell, move_id, state, at FROM user_departures WHERE user_id = $userId".query[UserDeparture].run().headOption
 
   override def begin(userId: UserId, toCell: String, moveId: UUID, at: Instant): IO[Throwable | DepartureBusy.type, Boolean] =
     xa.transactMeasured("begin-user-departure"):
@@ -51,7 +40,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
       UserWriteFence.lockExclusively(userId)
       val written =
         sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
-            VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving.value}, $at)
+            VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving}, $at)
             ON CONFLICT (user_id) DO NOTHING""".update.run() > 0
       if written then PostgresUserDepartureRepository.notifyAdded(users = List(userId), tokens = false, sessions = false)
       written
@@ -61,7 +50,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
   override def cancel(userId: UserId, moveId: UUID): Task[Boolean] =
     xa.connectMeasured("cancel-user-departure"):
       sql"""DELETE FROM user_departures
-            WHERE user_id = $userId AND move_id = $moveId AND state = ${DepartureState.Leaving.value}""".update.run() > 0
+            WHERE user_id = $userId AND move_id = $moveId AND state = ${DepartureState.Leaving}""".update.run() > 0
 
   override def findToken(token: MAC.Of[RefreshToken], clientId: ClientId): Task[Option[String]] =
     Clock.instant.flatMap: now =>
@@ -90,10 +79,8 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
         // One round trip for both: the user's own departure first, and a tombstone a retired cell handed over when there is none.
         sql"""(SELECT state, to_cell FROM user_departures WHERE user_id = $userId)
               UNION ALL
-              (SELECT ${DepartureState.Moved.value}, to_cell FROM departed_users WHERE user_id = $userId AND expires_at > $now)
-              LIMIT 1""".query[(String, String)].run().headOption.map: (state, toCell) =>
-          // A state this build does not know is not read as "not leaving".
-          (DepartureState.parse(state).getOrElse(throw IllegalStateException("unknown departure state")), toCell)
+              (SELECT ${DepartureState.Moved}, to_cell FROM departed_users WHERE user_id = $userId AND expires_at > $now)
+              LIMIT 1""".query[(DepartureState, String)].run().headOption
 
   override def snapshot(movedSince: Instant): Task[DepartureSnapshot] =
     Clock.instant.flatMap: now =>
@@ -194,7 +181,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
             val lower = afterId.fold(sql"TRUE")(id => sql"user_id > $id")
             sql"""SELECT DISTINCT ON (user_id) user_id, to_cell, ts, own FROM (
                     (SELECT user_id, to_cell, at AS ts, TRUE AS own FROM user_departures
-                     WHERE state = ${DepartureState.Moved.value} AND at > $movedSince AND $lower ORDER BY user_id LIMIT $room)
+                     WHERE state = ${DepartureState.Moved} AND at > $movedSince AND $lower ORDER BY user_id LIMIT $room)
                     UNION ALL
                     (SELECT user_id, to_cell, expires_at AS ts, FALSE AS own FROM departed_users
                      WHERE expires_at > $now AND $lower ORDER BY user_id LIMIT $room)

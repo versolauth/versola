@@ -16,8 +16,8 @@ import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
-import versola.util.MAC
 import versola.util.DatabaseSpecBase
+import versola.util.MAC
 import versola.util.postgres.{BasicCodecs, PostgresSpec}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import versola.util.{Salt, Secret}
@@ -152,6 +152,11 @@ trait PostgresMoveStand extends DatabaseSpecBase[Env], BasicCodecs:
       xa.connect(
         sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
               VALUES ($userId, $toCell, ${UUID.randomUUID()}, ${DepartureState.Moved.value}, $at)""".update.run(),
+      ).unit
+
+    override def seedDeparture(userId: UUID, toCell: String, moveId: UUID, state: String, at: Instant): Task[Unit] =
+      xa.connect(
+        sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at) VALUES ($userId, $toCell, $moveId, $state, $at)""".update.run(),
       ).unit
 
     override def departedUsers: Task[List[(UUID, String, Instant)]] =

@@ -3,7 +3,6 @@ package versola.util.postgres
 import com.augustnagro.magnum.*
 
 import java.sql.PreparedStatement
-import scala.collection.mutable
 
 /** One statement of a message that is sent to the database in a single round trip ([[Pipeline]]), with what is read from its result.
   *
@@ -52,19 +51,35 @@ final class Results private[postgres] (values: Map[Step[?], Any]):
   * A failing statement fails the whole call, and the results of the ones before it are lost with it; the transaction is then aborted.
   */
 object Pipeline:
+  /** The most parameters the driver takes in one prepared statement, counted over all the statements it holds and not for each. */
+  private val MaxParameters = 65535
+
+  /** The steps in messages, each within [[MaxParameters]], in the order given. A step that is over the limit alone is a message of its own,
+    * which the driver refuses. */
+  private def messages(steps: Seq[Step[?]]): List[List[Step[?]]] =
+    val (done, last, _) = steps.foldLeft((List.empty[List[Step[?]]], List.empty[Step[?]], 0)):
+      case ((done, current, count), step) =>
+        val parameters = step.frag.params.size
+        if current.nonEmpty && count + parameters > MaxParameters then (current.reverse :: done, List(step), parameters)
+        else (done, step :: current, count + parameters)
+    (if last.isEmpty then done else last.reverse :: done).reverse
+
+  /** One round trip for the steps, and one more for each time their parameters together pass what one message may carry (65535): the steps
+    * of a call that names thousands of ids are still run in order, in as few messages as hold them. */
   def run(steps: Seq[Step[?]])(using con: DbCon): Results =
-    if steps.isEmpty then Results(Map.empty)
-    else
-      val sqlText = steps.map(_.frag.sqlString).mkString(";\n")
-      val statement = con.connection.prepareStatement(sqlText)
-      try
-        var position = 1
-        steps.foreach: step =>
-          position = step.frag.writer.write(statement, position)
-        var isResultSet = statement.execute()
-        val values = mutable.LinkedHashMap.empty[Step[?], Any]
-        steps.zipWithIndex.foreach: (step, index) =>
-          values.update(step, step.read(statement, isResultSet))
-          if index < steps.size - 1 then isResultSet = statement.getMoreResults()
-        Results(values.toMap)
-      finally statement.close()
+    Results(messages(steps).flatMap(send).toMap)
+
+  private def send(steps: List[Step[?]])(using con: DbCon): List[(Step[?], Any)] =
+    val sqlText = steps.map(_.frag.sqlString).mkString(";\n")
+    val statement = con.connection.prepareStatement(sqlText)
+    try
+      var position = 1
+      steps.foreach: step =>
+        position = step.frag.writer.write(statement, position)
+      var isResultSet = statement.execute()
+      val values = List.newBuilder[(Step[?], Any)]
+      steps.zipWithIndex.foreach: (step, index) =>
+        values += (step -> step.read(statement, isResultSet))
+        if index < steps.size - 1 then isResultSet = statement.getMoreResults()
+      values.result()
+    finally statement.close()

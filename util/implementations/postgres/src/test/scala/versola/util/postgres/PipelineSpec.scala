@@ -87,6 +87,16 @@ object PipelineSpec extends PostgresSpec:
         (results(twice), results(again), results(read))
       }.map((first, second, label) => assertTrue(first == 1, second == 1, label == Vector("one!!")))
     },
+    test("steps whose parameters together pass the 65535 of one message are sent in as many as hold them, in order, each with its result") {
+      def among(values: Range) =
+        Step.query[Int](sql"SELECT id FROM pipeline_spec WHERE id IN (${Fragments.joined(values.map(value => sql"$value"), sql", ")})")
+      val low = among(1 to 40000)
+      val high = among(40001 to 80000)
+      inTransaction {
+        val results = Pipeline.run(List(insert(7, "low"), insert(79999, "high"), low, high))
+        (results(low), results(high))
+      }.map((first, second) => assertTrue(first == Vector(7), second == Vector(79999)))
+    },
     test("no steps are no statement, and the result of a step that was not run is not there") {
       val notRun = labelOf(1)
       inTransaction {
@@ -104,7 +114,8 @@ object PipelineSpec extends PostgresSpec:
           try
             Pipeline.run(List(insert(1, "one"), duplicate, insert(2, "two")))
             None
-          catch case failure: SQLException => Some(failure)
+          catch
+            case failure: SQLException => Some(failure)
         // The transaction is aborted: nothing more is run in it, the write that succeeded before the failure included.
         val next =
           try
