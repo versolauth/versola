@@ -506,6 +506,8 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           env.antifraud.steps.count(_.outcome == AntifraudOutcome.sent) == 1,
           env.antifraud.smsAsked.size == 2,
           env.antifraud.smsReleased == 1,
+          // Both were decided and held the number's count; the one that sent nothing gave it back.
+          env.antifraud.givenBack == 1,
         )
       },
       test("a wrong solution is recorded and the challenge put again, and sends nothing") {
@@ -600,6 +602,71 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           steps.map(_.outcome) == List(AntifraudOutcome.blocked),
           steps.flatMap(_.decision) == List(blocked),
           env.antifraud.smsAsked.isEmpty,
+          // Nothing was sent: the number's count, held for the decision, is given back.
+          env.antifraud.givenBack == 1,
+        )
+      },
+      test("a real code that goes out keeps the number's count; a challenge that is put to the client gives it back") {
+        val sent = Env()
+        val challenged = Env(decision = challenging, challengeVerifier = FakeVerifier(ChallengeResult.Passed))
+        for
+          _ <- sent.submissionLimiter.statusFor.succeedsWith(LimitStatus.Allowed)
+          _ <- sent.submissionLimiter.tryAcquire.succeedsWith(LimitStatus.Allowed)
+          _ <- sent.otpService.prepareOtp.succeedsWith(realOtp)
+          _ <- sent.conversationRepository.overwrite.succeedsWith(true)
+          _ <- sent.otpService.sendOtp.succeedsWith(())
+          _ <-
+            sent.service.prepareInitialOtp(authId, initialConversation, Right(Phone("+491512345678")), factorIndex = 0, proof = ProofInput.NoScript)
+          _ <- challenged.submissionLimiter.statusFor.succeedsWith(LimitStatus.Allowed)
+          _ <- challenged.submissionLimiter.tryAcquire.succeedsWith(LimitStatus.Allowed)
+          _ <- challenged.configService.find.succeedsWith(None)
+          result <-
+            challenged.service.prepareInitialOtp(
+              authId,
+              initialConversation,
+              Right(Phone("+491512345678")),
+              factorIndex = 0,
+              proof = ProofInput.Asked,
+            )
+        yield assertTrue(
+          sent.otpService.sendOtp.calls.size == 1,
+          sent.antifraud.givenBack == 0,
+          result.isInstanceOf[ConversationResult.Challenged],
+          challenged.antifraud.givenBack == 1,
+        )
+      },
+      test("a refusal by the tenant's limit names the limit in the event, and one by the SMS budget names the budget: both are throttled") {
+        val limited = Env()
+        val closed = Env(smsAllowed = false)
+        for
+          _ <- limited.submissionLimiter.statusFor.succeedsWith(LimitStatus.Allowed)
+          _ <- limited.submissionLimiter.tryAcquire.succeedsWith(LimitStatus.RateLimited(30L))
+          _ <- limited.conversationRepository.overwrite.succeedsWith(true)
+          _ <- limited.service.prepareInitialOtp(
+            authId,
+            initialConversation,
+            Right(Phone("+491512345678")),
+            factorIndex = 0,
+            proof = ProofInput.NoScript,
+          )
+          _ <- closed.submissionLimiter.statusFor.succeedsWith(LimitStatus.Allowed)
+          _ <- closed.submissionLimiter.tryAcquire.succeedsWith(LimitStatus.Allowed)
+          _ <- closed.otpService.prepareOtp.succeedsWith(realOtp)
+          _ <- closed.conversationRepository.overwrite.succeedsWith(true)
+          _ <-
+            closed.service.prepareInitialOtp(authId, initialConversation, Right(Phone("+491512345678")), factorIndex = 0, proof = ProofInput.NoScript)
+          byLimit = limited.antifraud.steps
+          byBudget = closed.antifraud.steps
+        yield assertTrue(
+          byLimit.map(_.outcome) == List(AntifraudOutcome.throttled),
+          // Not a decision of the engine: the rule is named, no action is.
+          byLimit.flatMap(_.decision) == List(Decision(action = DecisionAction.Allow, score = 0, firedRules = List("tenant_otp_request"))),
+          // The limit refused before anything was decided, so nothing was held.
+          limited.antifraud.givenBack == 0,
+          byBudget.map(_.outcome) == List(AntifraudOutcome.throttled),
+          byBudget.flatMap(_.decision).map(d => (d.action, d.wouldAction, d.firedRules)) ==
+            List((DecisionAction.Block, DecisionAction.Block, List("sms_budget"))),
+          closed.antifraud.givenBack == 1,
         )
       },
       test("a Fake decision sends nothing, is answered like a send and recorded as faked") {
@@ -619,6 +686,8 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           steps.map(_.outcome) == List(AntifraudOutcome.faked),
           // A fake code is not charged to the range's budget.
           env.antifraud.smsAsked == List(false),
+          // Nor does it stay counted against the number.
+          env.antifraud.givenBack == 1,
         )
       },
       test("a fake send waits as long as the antifraud sample says, a real one does not wait, and is timed") {
@@ -738,6 +807,7 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           step.outcome == AntifraudOutcome.sent,
           step.decision.exists(d => d.action == DecisionAction.Allow && d.wouldAction == DecisionAction.Block && d.firedRules == List("sms_budget")),
           env.antifraud.smsReleased == 0,
+          env.antifraud.givenBack == 0,
           env.otpService.sendOtp.calls.size == 1,
         )
       },
@@ -978,7 +1048,13 @@ object OtpConversationServiceSpec extends UnitSpecBase:
             factorIndex = 0,
             proof = ProofInput.NoScript,
           )
-        yield assertTrue(failing.antifraud.smsReleased == 1, lost.antifraud.smsReleased == 1)
+        yield assertTrue(
+          failing.antifraud.smsReleased == 1,
+          lost.antifraud.smsReleased == 1,
+          // The number's count, held since the decision, goes back the same way.
+          failing.antifraud.givenBack == 1,
+          lost.antifraud.givenBack == 1,
+        )
       },
       test("a code that was charged is given back when the write fails or the request is interrupted, not only on the expected branches") {
         val broken = Env()
@@ -1004,7 +1080,12 @@ object OtpConversationServiceSpec extends UnitSpecBase:
             .fork
           _ <- Live.live(ZIO.sleep(zio.Duration.fromMillis(200)))
           _ <- fiber.interrupt
-        yield assertTrue(broken.antifraud.smsReleased == 1, interrupted.antifraud.smsReleased == 1)
+        yield assertTrue(
+          broken.antifraud.smsReleased == 1,
+          interrupted.antifraud.smsReleased == 1,
+          broken.antifraud.givenBack == 1,
+          interrupted.antifraud.givenBack == 1,
+        )
       },
       test("an interruption after the send has succeeded does not give the code back, one before it has finished does") {
         val phone = Right(versola.util.Phone("+4915123456789"))

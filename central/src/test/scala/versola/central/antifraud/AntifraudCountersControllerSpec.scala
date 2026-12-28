@@ -4,6 +4,7 @@ import io.opentelemetry.api
 import org.scalamock.stubs.ZIOStubs
 import versola.central.TestAdminAuth
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.topology.CellId
 import versola.central.users.UserId
 import versola.util.http.Observability
 import zio.*
@@ -112,5 +113,16 @@ object AntifraudCountersControllerSpec extends ZIOSpecDefault, ZIOStubs:
         invalid <- runAs(post("""{"scope":"velocity","value":"1.2.3.4"}"""), service)
         text <- invalid.body.asString
       yield assertTrue(invalid.status == Status.BadRequest, text == "a value goes with its valueType")
+    },
+    test("a cell that did not answer is 503 cell_unavailable with its name and the cells where the counters are cleared") {
+      val service = stub[AntifraudCountersService]
+      for
+        _ <- service.reset.failsWith(AntifraudListError.CellUnavailable(cells = List(CellId("kz-2")), applied = List(CellId("kz-1"))))
+        refused <- runAs(post("""{"scope":"velocity","valueType":"phone","value":"+77011234567"}"""), service)
+        body <- refused.body.asString
+      yield assertTrue(
+        refused.status == Status.ServiceUnavailable,
+        body.fromJson[Json] == """{"error":"cell_unavailable","cells":["kz-2"],"applied":["kz-1"]}""".fromJson[Json],
+      )
     },
   ).provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging

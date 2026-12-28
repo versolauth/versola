@@ -268,7 +268,53 @@ object CellAuthClientSpec extends UnitSpecBase:
           env.ofCells(kz1).previewAntifraudListEntry.succeedsWith(CheckedListEntry("hashed", Some(PreviewResponse(matched = Some(3), total = 100))))
         _ <- env.ofCells(kz2).previewAntifraudListEntry.failsWith(new RuntimeException("kz-2 is down"))
         failed <- env.client.previewAntifraudListEntry(entryCheck).either
-      yield assertTrue(failed.left.exists(_.isInstanceOf[RuntimeException]))
+      yield assertTrue(failed == Left(AntifraudListError.CellUnavailable(cells = List(CellId("kz-2")), applied = Nil)))
+    } @@ TestAspect.silentLogging,
+    test("an entry is checked by a cell while the configured auth does not answer, and the call fails with every name when none does") {
+      val env = Env()
+      val down = Env()
+      for
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
+        _ <- env.configured.checkAntifraudListEntry.failsWith(new RuntimeException("the configured auth is down"))
+        _ <- env.ofCells(kz1).checkAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.1", None))
+        checked <- env.client.checkAntifraudListEntry(entryCheck)
+        _ <- down.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
+        _ <- down.configured.checkAntifraudListEntry.failsWith(new RuntimeException("down"))
+        _ <- down.ofCells(kz1).checkAntifraudListEntry.failsWith(new RuntimeException("down"))
+        _ <- down.ofCells(kz2).checkAntifraudListEntry.failsWith(new RuntimeException("down"))
+        none <- down.client.checkAntifraudListEntry(entryCheck).either
+      yield assertTrue(
+        checked == CheckedListEntry("10.0.0.1", None),
+        env.ofCells(kz2).checkAntifraudListEntry.calls.isEmpty,
+        none == Left(AntifraudListError.CellUnavailable(cells = List(CellId("local-1"), CellId("kz-1"), CellId("kz-2")), applied = Nil)),
+      )
+    } @@ TestAspect.silentLogging,
+    test("a refusal of an entry by the auth that answers is the answer: no other is asked") {
+      val env = Env()
+      for
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(cells))
+        _ <- env.configured.checkAntifraudListEntry.failsWith(AntifraudListError.Invalid("not an IP address"))
+        refused <- env.client.checkAntifraudListEntry(entryCheck).either
+      yield assertTrue(
+        refused == Left(AntifraudListError.Invalid("not an IP address")),
+        env.ofCells.values.forall(_.checkAntifraudListEntry.calls.isEmpty),
+      )
+    },
+    test("with one auth and no cell a failure of a check, a preview or a reset is the failure itself, as before there were cells") {
+      val env = Env()
+      for
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(Vector.empty))
+        _ <- env.configured.checkAntifraudListEntry.failsWith(new RuntimeException("down"))
+        _ <- env.configured.previewAntifraudListEntry.failsWith(new RuntimeException("down"))
+        _ <- env.configured.resetAntifraudCounters.failsWith(new RuntimeException("down"))
+        checked <- env.client.checkAntifraudListEntry(entryCheck).either
+        previewed <- env.client.previewAntifraudListEntry(entryCheck).either
+        cleared <- env.client.resetAntifraudCounters(reset).either
+      yield assertTrue(
+        checked.left.exists(_.isInstanceOf[RuntimeException]),
+        previewed.left.exists(_.isInstanceOf[RuntimeException]),
+        cleared.left.exists(_.isInstanceOf[RuntimeException]),
+      )
     },
     test("a cell's refusal of an entry fails the preview with that refusal") {
       val env = Env("kz-1")
@@ -339,8 +385,11 @@ object CellAuthClientSpec extends UnitSpecBase:
         _ <- env.ofCells(kz1).resetAntifraudCounters.succeedsWith(ResetCountersResponse(5))
         _ <- env.ofCells(kz2).resetAntifraudCounters.failsWith(new RuntimeException("kz-2 is down"))
         failed <- env.client.resetAntifraudCounters(reset).either
-      yield assertTrue(failed.left.exists(_.isInstanceOf[RuntimeException]))
-    },
+      yield assertTrue(
+        // With the cell that did not answer, and the one where the counters are cleared all the same.
+        failed == Left(AntifraudListError.CellUnavailable(cells = List(CellId("kz-2")), applied = List(CellId("kz-1")))),
+      )
+    } @@ TestAspect.silentLogging,
     test("the reset goes to the configured auth when there is no cell") {
       val env = Env()
       for

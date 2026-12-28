@@ -5,6 +5,7 @@ import versola.oauth.client.model.{ClientId, RateLimit, SubmissionLimits, Tenant
 import zio.{Clock, NonEmptyChunk, Task, ZIO, ZLayer}
 
 import java.time.Instant
+import java.util.Locale
 
 enum LimitStatus:
   case Allowed
@@ -81,6 +82,11 @@ trait SubmissionLimiter:
 
 object SubmissionLimiter:
 
+  /** The subject as it is counted. The same mailbox is one subject however its letters are cased (RFC 5321 section 2.4: the domain is
+    * case-insensitive, and the mail providers in use deliver every casing of a local part to one mailbox), or each spelling of an address
+    * would have a limit of its own. A phone number and a user id have no letters to fold. */
+  def key(subject: String): String = subject.toLowerCase(Locale.ROOT)
+
   def live = ZLayer.fromFunction(Impl(_, _))
 
   class Impl(
@@ -127,7 +133,7 @@ object SubmissionLimiter:
               configService.find(clientId).flatMap:
                 case None => ZIO.succeed(LimitStatus.Allowed)
                 case Some(client) =>
-                  throttleRepo.find(client.tenantId, subject, challengeType).flatMap:
+                  throttleRepo.find(client.tenantId, key(subject), challengeType).flatMap:
                     case None => ZIO.succeed(LimitStatus.Allowed)
                     case Some(record) => Clock.instant.map(ThrottlePolicy.evaluate(record, wLimits, _))
       yield result
@@ -147,7 +153,7 @@ object SubmissionLimiter:
               case None => ZIO.succeed(LimitStatus.Allowed)
               case Some(client) =>
                 for
-                  records <- throttleRepo.findAll(client.tenantId, subject, typeWindows.map(_._1))
+                  records <- throttleRepo.findAll(client.tenantId, key(subject), typeWindows.map(_._1))
                   now <- Clock.instant
                   byType = records.map(r => r.challengeType -> r).toMap
                 yield typeWindows
@@ -170,11 +176,11 @@ object SubmissionLimiter:
                 case None => ZIO.succeed(LimitStatus.Allowed)
                 case Some(client) =>
                   for
-                    records <- throttleRepo.findAllForSubjects(client.tenantId, subjects, challengeType)
+                    records <- throttleRepo.findAllForSubjects(client.tenantId, subjects.map(key), challengeType)
                     now <- Clock.instant
                     bySubject = records.map(r => r.subject -> r).toMap
                   yield subjects
-                    .map(s => bySubject.get(s).fold(LimitStatus.Allowed)(ThrottlePolicy.evaluate(_, wLimits, now)))
+                    .map(s => bySubject.get(key(s)).fold(LimitStatus.Allowed)(ThrottlePolicy.evaluate(_, wLimits, now)))
                     .foldLeft(LimitStatus.Allowed)(worstStatus)
       yield result
 
@@ -184,7 +190,7 @@ object SubmissionLimiter:
     override def reset(clientId: ClientId, subject: String, challengeType: ChallengeType): Task[Unit] =
       configService.find(clientId).flatMap:
         case None => ZIO.unit
-        case Some(client) => throttleRepo.delete(client.tenantId, subject, challengeType)
+        case Some(client) => throttleRepo.delete(client.tenantId, key(subject), challengeType)
 
     /** Shared preamble for the write paths: resolves the windows configured for the challenge type,
       * the owning tenant, and the current instant, and hands them to `f`. Short-circuits to
@@ -205,7 +211,7 @@ object SubmissionLimiter:
 
     override def recordLimit(clientId: ClientId, subject: String, challengeType: ChallengeType): Task[LimitStatus] =
       withWindows[LimitStatus](clientId, challengeType, LimitStatus.Allowed): (tenantId, limits, wLimits, now) =>
-        throttleRepo.recordAttempt(tenantId, subject, challengeType, now, wLimits, limits.banDurationSeconds)
+        throttleRepo.recordAttempt(tenantId, key(subject), challengeType, now, wLimits, limits.banDurationSeconds)
 
     /** Claims one attempt: returns the status as of *before* this attempt, and only records it when
       * that status is `Allowed`.
@@ -240,7 +246,7 @@ object SubmissionLimiter:
                 case charged: Reservation.Granted => charge(rest, charged :: granted)
                 // Charged to the subjects before this one and refused here: the request will not check anything, so it must not cost them.
                 case Reservation.Denied(status) => refund(granted).as(Acquisition.Denied(status))
-        charge(subjects.distinct.sorted, Nil)
+        charge(subjects.map(key).distinct.sorted, Nil)
 
     // Best effort, on purpose: the answer was right and the user is signed in; a failed give-back leaves the attempt charged, which is the
     // safe side, whereas failing here would answer a correct password or code with an error. Nothing an attacker can trigger.
@@ -260,5 +266,5 @@ object SubmissionLimiter:
     override def recordLimitAll(clientId: ClientId, subjects: List[String], challengeType: ChallengeType): Task[LimitStatus] =
       withWindows[LimitStatus](clientId, challengeType, LimitStatus.Allowed): (tenantId, limits, wLimits, now) =>
         ZIO
-          .foreachPar(subjects)(throttleRepo.recordAttempt(tenantId, _, challengeType, now, wLimits, limits.banDurationSeconds))
+          .foreachPar(subjects.map(key).distinct)(throttleRepo.recordAttempt(tenantId, _, challengeType, now, wLimits, limits.banDurationSeconds))
           .map(_.foldLeft(LimitStatus.Allowed)(worstStatus))

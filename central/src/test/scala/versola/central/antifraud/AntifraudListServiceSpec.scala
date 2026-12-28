@@ -1,6 +1,7 @@
 package versola.central.antifraud
 
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellId
 import versola.central.users.{AuthClient, UserId}
 import versola.util.{ListDigest, PageLimit, PageOffset, UnitSpecBase}
 import zio.*
@@ -193,15 +194,48 @@ object AntifraudListServiceSpec extends UnitSpecBase:
             enough <- env.service.create(request, AntifraudCaller.Operator).either
           yield assertTrue(few.isRight, enough.left.exists(_.isInstanceOf[AntifraudListError.Invalid]), env.repository.upsert.calls.size == 1)
         },
-        test("an entry of a value no cell counts (matched unknown) is not refused") {
+        test(
+          "an enforcing entry of a kind no cell counts (an address, a network, an email domain) is checked by one auth and not asked of every cell",
+        ) {
+          def created(valueType: AntifraudValueType, value: String) =
+            val env = Env()
+            for
+              _ <- TestClock.setTime(now)
+              _ <- env.storing
+              _ <- env.auth.antifraudListHits.succeedsWith(Nil)
+              _ <- env.auth.checkAntifraudListEntry.succeedsWith(CheckedListEntry(value, None))
+              result <- env.service.create(request.copy(valueType = valueType, value = Some(value)), AntifraudCaller.Operator).either
+            yield (result.map(_.shadow), env.auth.previewAntifraudListEntry.calls.isEmpty, env.auth.checkAntifraudListEntry.calls.map(_.shadow))
+          for
+            ip <- created(AntifraudValueType.ip, "10.0.0.1")
+            cidr <- created(AntifraudValueType.cidr, "10.0.0.0/24")
+            domain <- created(AntifraudValueType.email_domain, "example.com")
+          yield assertTrue(
+            // Stored as an enforcing entry, on the answer of the one auth that validated it.
+            ip == (Right(false), true, List(false)),
+            cidr == ip,
+            domain == ip,
+          )
+        },
+        test("an enforcing entry of a kind the cells count is not stored while one of them does not answer, and the refusal names it") {
           val env = Env()
+          val silent = AntifraudListError.CellUnavailable(cells = List(CellId("kz-2")), applied = Nil)
           for
             _ <- TestClock.setTime(now)
-            _ <- env.storing
-            _ <- env.auth.antifraudListHits.succeedsWith(Nil)
-            _ <- env.auth.previewAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.1", Some(PreviewResponse(matched = None, total = 100000))))
-            created <- env.service.create(request.copy(valueType = AntifraudValueType.ip, value = Some("10.0.0.1")), AntifraudCaller.Operator).either
-          yield assertTrue(created.isRight)
+            _ <- env.auth.previewAntifraudListEntry.failsWith(silent)
+            refused <- env.service.create(request, AntifraudCaller.Operator).either
+          yield assertTrue(refused == Left(silent), env.repository.upsert.calls.isEmpty)
+        },
+        test("the kinds whose share is judged are the ones auth's event log has a column for") {
+          assertTrue(
+            AntifraudListService.Measured == Set(
+              AntifraudValueType.phone_hash,
+              AntifraudValueType.prefix,
+              AntifraudValueType.asn,
+              AntifraudValueType.country,
+              AntifraudValueType.ua_hash,
+            ),
+          )
         },
       ),
       suite("scope")(

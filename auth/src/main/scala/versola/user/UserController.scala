@@ -12,7 +12,7 @@ import versola.oauth.challenge.password.model.{PasswordChangeEffect, PasswordReu
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, TenantId}
 import versola.oauth.clientauth.ClientAssertionRepository
-import versola.oauth.conversation.limit.ChallengeThrottleRepository
+import versola.oauth.conversation.limit.{ChallengeThrottleRepository, SubmissionLimiter}
 import versola.oauth.handoff.CellHandoff
 import versola.oauth.logout.LogoutService
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
@@ -467,7 +467,8 @@ object UserController extends Controller:
         _ <- present(body.userId)
         _ <- actedBy(body.actorId)
         tenantId = body.tenantId
-        subjects = (List(body.userId.toString) ++ body.email.map(_.toString) ++ body.phone.map(_.toString)).distinct
+        // By the key the limiter counts under (see [[SubmissionLimiter.key]]).
+        subjects = (List(body.userId.toString) ++ body.email.map(_.toString) ++ body.phone.map(_.toString)).map(SubmissionLimiter.key).distinct
         _ <- ZIO.foreachDiscard(subjects)(throttleRepo.deleteAllForSubject(tenantId, _))
         _ <- audited(AuthAuditKinds.AccountLimitsReset, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
       yield Response.status(Status.NoContent)

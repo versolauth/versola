@@ -56,16 +56,22 @@ trait AntifraudEvents:
   /** Decides what to do with an OTP request for `credential` (see [[Antifraud]]); the request's IP is the one the
     * request's log context carries. Never fails; always [[Decision.allow]] while the decision engine is off.
     * A `repeated` request is one that was challenged and is made again with its answer: it is judged, but not counted
-    * a second time, and judged on the counts it is already in, not as one request more than it is. What is counted here is
-    * the request's source (address, device, ASN, range); the destination is
-    * counted by [[otpRequested]] when a code is really sent, so that asking for codes to somebody else's number, and
-    * being challenged or faked for it, never raises the count that is held against that number's owner. */
+    * a second time, and judged on the counts it is already in, not as one request more than it is.
+    *
+    * The request is counted before it is judged, so that requests made at the same moment are each judged on a count the
+    * others are in: its source (address, device, ASN, range), which stays counted unless the request is blocked, and its
+    * destination, which is held for the code that is about to go. A destination's count is of the codes sent to it: the caller
+    * gives the hold back with [[otpNotSent]] whenever no real code went out (the request was refused, challenged or faked, the
+    * provider failed), so that asking for codes to somebody else's number never raises the count held against its owner. */
   def decideOtpRequest(
       clientId: ClientId,
       userAgent: Option[String],
       credential: Either[Email, Phone],
       repeated: Boolean,
   ): UIO[Decision]
+
+  /** Gives back the destination's count that [[decideOtpRequest]] held, for a request that sent no real code. */
+  def otpNotSent(credential: Either[Email, Phone]): UIO[Unit]
 
   /** An OTP was requested for `credential` and this is how it ended. */
   def otpRequested(
@@ -168,6 +174,8 @@ object AntifraudEvents:
 
     override def decideOtpRequest(clientId: ClientId, userAgent: Option[String], credential: Either[Email, Phone], repeated: Boolean): UIO[Decision] =
       ZIO.succeed(Decision.allow)
+
+    override def otpNotSent(credential: Either[Email, Phone]): UIO[Unit] = ZIO.unit
 
     override def otpRequested(
         authId: AuthId,
@@ -308,60 +316,74 @@ object AntifraudEvents:
     ): UIO[Decision] =
       if !settings.decision.enabled then ZIO.succeed(Decision.allow)
       else
-        (for
-          client <- configService.find(clientId)
-          hash <- subjectHash(credential)
-          ip <- Observability.currentIp
-          // The one lookup of the request: from the database in memory, never a call outside the process.
-          network <- ip.fold(ZIO.none)(asn.resolve)
-          // From the country database alone: the country an AS is registered in is not where its subscribers are.
-          country <- ip.fold(ZIO.none)(geo.resolve)
-          // A cache read, like the client's: what `country_outside_regions` compares the country with.
-          regions <- configService.getPhoneRegions(clientId)
-          context = AntifraudContext(
-            tenantId = client.map(_.tenantId),
-            clientId = clientId,
-            action = AntifraudAction.otp_request,
-            subjectHash = Some(hash),
-            destPrefix = credential.toOption.map(destPrefix),
-            deviceId = None,
-            ip = ip,
+        Ref.make(false).flatMap: held =>
+          decide(clientId, userAgent, credential, repeated, held).catchAllCause: cause =>
+            val failed = Antifraud.failed(settings.decision, tuning, Antifraud.Failure.Error)
+            // The caller gives the destination's count back for every request that sends no code, whether or not this got as far as
+            // holding it: it is held here then, so that the give-back takes this request's own count and not another's.
+            val hold = subjectHash(credential).flatMap(hash => velocity.record(destination(hash))).ignore.unlessZIO(held.get)
+            ZIO.logDebugCause("could not build the antifraud context", cause) *> hold *>
+              AntifraudMetrics.evaluationFailed(Antifraud.Failure.Error.reason) *> AntifraudMetrics.decided(failed).as(failed)
+
+    private def decide(
+        clientId: ClientId,
+        userAgent: Option[String],
+        credential: Either[Email, Phone],
+        repeated: Boolean,
+        held: Ref[Boolean],
+    ): Task[Decision] =
+      for
+        hash <- subjectHash(credential)
+        client <- configService.find(clientId)
+        ip <- Observability.currentIp
+        _ <- ZIO.when(ip.exists(VelocityRules.network(_).isEmpty))(AntifraudMetrics.addressUnreadable)
+        // The one lookup of the request: from the database in memory, never a call outside the process.
+        network <- ip.fold(ZIO.none)(asn.resolve)
+        // From the country database alone: the country an AS is registered in is not where its subscribers are.
+        country <- ip.fold(ZIO.none)(geo.resolve)
+        // A cache read, like the client's: what `country_outside_regions` compares the country with.
+        regions <- configService.getPhoneRegions(clientId)
+        context = AntifraudContext(
+          tenantId = client.map(_.tenantId),
+          clientId = clientId,
+          action = AntifraudAction.otp_request,
+          subjectHash = Some(hash),
+          destPrefix = credential.toOption.map(destPrefix),
+          deviceId = None,
+          ip = ip,
+          asn = network.map(_.info.asn),
+          // Whole: a `ua_hash` entry is the hash of the whole header, and a cut one would never match it.
+          userAgent = userAgent,
+          ja4 = None,
+          signals =
+            credential.left.toOption.map(email => AntifraudLists.EmailDomainSignal -> emailDomain(email)).toMap ++
+              network.map(found => AsnRules.ClassSignal -> found.asnClass.toString) ++
+              country.map(GeoRules.CountrySignal -> _) ++
+              // From the country calling code of the number, which says nothing of an email address and, for a number
+              // whose region cannot be told, nothing either.
+              credential.toOption.flatMap(Phone.regionCode).map(GeoRules.PhoneCountrySignal -> _) ++
+              GeoRules.regionsSignal(regions.map(_.region)).map(GeoRules.TenantRegionsSignal -> _),
+        )
+        // Counted and read in one step, then judged: every request of a burst is judged on a count of its own, so as many
+        // of them as a limit allows are within it and no more (see `VelocityCounters.reserve`).
+        counted <- velocity.reserve(context, recorded = repeated) <* held.set(true)
+        decision <- antifraud.evaluate(counted)
+        // A refused request does not weigh on its source. Its destination is the caller's to give back.
+        _ <- ZIO.when(decision.action == DecisionAction.Block && !repeated)(velocity.unrecord(context.copy(subjectHash = None)))
+        _ <- AntifraudMetrics.decided(decision) *> AntifraudMetrics.rulesFired(decision.firedRules)
+        // The check goes on the `receive-http` line of the request, not into a line of its own.
+        _ <- Observability.updateAntifraud(details(AntifraudAction.otp_request, credential))(
+          _.copy(
+            decision = decision.action.toString,
+            wouldAction = Some(decision.wouldAction.toString),
+            score = decision.score,
+            rules = decision.firedRules,
             asn = network.map(_.info.asn),
-            // Whole: a `ua_hash` entry is the hash of the whole header, and a cut one would never match it.
-            userAgent = userAgent,
-            ja4 = None,
-            signals =
-              credential.left.toOption.map(email => AntifraudLists.EmailDomainSignal -> emailDomain(email)).toMap ++
-                network.map(found => AsnRules.ClassSignal -> found.asnClass.toString) ++
-                country.map(GeoRules.CountrySignal -> _) ++
-                // From the country calling code of the number, which says nothing of an email address and, for a number
-                // whose region cannot be told, nothing either.
-                credential.toOption.flatMap(Phone.regionCode).map(GeoRules.PhoneCountrySignal -> _) ++
-                GeoRules.regionsSignal(regions.map(_.region)).map(GeoRules.TenantRegionsSignal -> _),
-          )
-          // Decided on the counts with this request in them, and counted only if it is let through. The number itself
-          // is not counted here but when a code is sent to it (`otpRequested`): a request that is refused, challenged
-          // or faked sends nothing, and counting it would let anyone raise the count held against the number's owner.
-          counted <- velocity.snapshot(context, recorded = repeated)
-          decision <- antifraud.evaluate(counted)
-          _ <- ZIO.unless(decision.action == DecisionAction.Block || repeated)(velocity.record(context.copy(subjectHash = None)))
-          _ <- AntifraudMetrics.decided(decision) *> AntifraudMetrics.rulesFired(decision.firedRules)
-          // The check goes on the `receive-http` line of the request, not into a line of its own.
-          _ <- Observability.updateAntifraud(details(AntifraudAction.otp_request, credential))(
-            _.copy(
-              decision = decision.action.toString,
-              wouldAction = Some(decision.wouldAction.toString),
-              score = decision.score,
-              rules = decision.firedRules,
-              asn = network.map(_.info.asn),
-              asnClass = network.map(_.asnClass.toString),
-              country = country,
-            ),
-          )
-        yield decision).catchAllCause: cause =>
-          val failed = Antifraud.failed(settings.decision, tuning, Antifraud.Failure.Error)
-          ZIO.logDebugCause("could not build the antifraud context", cause) *>
-            AntifraudMetrics.evaluationFailed(Antifraud.Failure.Error.reason) *> AntifraudMetrics.decided(failed).as(failed)
+            asnClass = network.map(_.asnClass.toString),
+            country = country,
+          ),
+        )
+      yield decision
 
     private def details(action: AntifraudAction, credential: Either[Email, Phone]): AntifraudDetails =
       AntifraudDetails(
@@ -441,30 +463,28 @@ object AntifraudEvents:
         outcome: AntifraudOutcome,
         decision: Option[Decision],
     ): UIO[Unit] =
-      ZIO.when(outcome == AntifraudOutcome.sent)(countSent(clientId, credential)) *>
-        event(authId, clientId, userAgent, credential, AntifraudAction.otp_request, outcome, decision)
+      event(authId, clientId, userAgent, credential, AntifraudAction.otp_request, outcome, decision)
 
-    /** The one count of the destination: a code sent to it. Its other keys were counted when the request was decided. */
-    private def countSent(clientId: ClientId, credential: Either[Email, Phone]): UIO[Unit] =
-      (for
-        client <- configService.find(clientId)
-        hash <- subjectHash(credential)
-        _ <- velocity.record(
-          AntifraudContext(
-            tenantId = client.map(_.tenantId),
-            clientId = clientId,
-            action = AntifraudAction.otp_request,
-            subjectHash = Some(hash),
-            destPrefix = None,
-            deviceId = None,
-            ip = None,
-            asn = None,
-            userAgent = None,
-            ja4 = None,
-            signals = Map.empty,
-          ),
-        )
-      yield ()).catchAllCause(cause => ZIO.logDebugCause("could not count a sent code", cause))
+    /** The one key of a destination, which is counted by its hash and nothing else. */
+    private def destination(hash: String): AntifraudContext =
+      AntifraudContext(
+        tenantId = None,
+        clientId = ClientId(""),
+        action = AntifraudAction.otp_request,
+        subjectHash = Some(hash),
+        destPrefix = None,
+        deviceId = None,
+        ip = None,
+        asn = None,
+        userAgent = None,
+        ja4 = None,
+        signals = Map.empty,
+      )
+
+    override def otpNotSent(credential: Either[Email, Phone]): UIO[Unit] =
+      ZIO.when(settings.decision.enabled):
+        subjectHash(credential).flatMap(hash => velocity.unrecord(destination(hash)))
+      .unit.catchAllCause(cause => ZIO.logDebugCause("could not give back the count of a code that was not sent", cause))
 
     override def challengeStep(
         authId: AuthId,
@@ -523,6 +543,10 @@ object AntifraudEvents:
         // How the step ended goes on the `receive-http` line of the request too, with the network it came from.
         _ <- Observability.updateAntifraud(details(action, credential))(d =>
           d.copy(
+            // What the step was told the decision came to: the SMS budget and the tenant's limit add theirs after the engine decided.
+            decision = decision.fold(d.decision)(_.action.toString),
+            wouldAction = decision.map(_.wouldAction.toString).orElse(d.wouldAction),
+            rules = decision.fold(d.rules)(_.firedRules),
             outcome = Some(outcome.toString),
             asn = network.map(_.info.asn).orElse(d.asn),
             asnClass = network.map(_.asnClass.toString).orElse(d.asnClass),
@@ -779,6 +803,12 @@ object AntifraudMetrics:
     * ([[Antifraud.Failure]]). */
   def evaluationFailed(reason: String): UIO[Unit] =
     evaluationFailedTotal.tagged(Set(MetricLabel("reason", reason))).increment
+
+  private val addressUnreadableTotal = Metric.counter("antifraud_address_unreadable_total")
+
+  /** A request whose address was there and is not an address (see `ClientIp`): no rule that goes by the address
+    * applies to it. More than a trickle means the proxy in front writes the header in a form that is not read. */
+  val addressUnreadable: UIO[Unit] = addressUnreadableTotal.increment
 
   private val challengesTotal = Metric.counter("antifraud_challenges_total")
 

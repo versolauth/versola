@@ -3889,8 +3889,11 @@ paths:
         hash, which no request carries yet); an `allow` for anything but an exact subject; an entry that
         names many clients, or whose `source` is not `manual`, without `expiresAt`; an `expiresAt` in the past; and
         an enforcing (not `shadow`) entry that would have matched more than 5% of the last 24 hours of events, summed over
-        every cell (judged over at least 100 events): add it as `shadow` first. An enforcing entry therefore needs every cell
-        to answer, and is not stored while one does not; a `shadow` entry needs only the auth that validates it.
+        every cell (judged over at least 100 events): add it as `shadow` first. The share can be judged only for the kinds of
+        value the event log of a cell has a column for: `phone_hash`, `prefix`, `asn`, `country` and `ua_hash`. An enforcing entry
+        of one of those therefore needs every cell to answer, and while one does not it is not stored and the answer is
+        `503` `cell_unavailable` with the name of the cell. A `shadow` entry, and an entry of a kind no cell counts (`ip`, `cidr`,
+        `email_domain`), needs one auth to validate it, whichever answers, so an address can be denied while a cell is down.
         Needs `antifraud:manage`.
       operationId: createAntifraudListEntry
       requestBody:
@@ -3910,6 +3913,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: The body names a tenant other than the admin's.
+        '503':
+          description: >-
+            `cell_unavailable`: the cells named in `cells` did not answer, and nothing was stored.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellUnavailable' }
     delete:
       tags: [Antifraud lists]
       summary: Remove an entry (a tenant's)
@@ -3977,6 +3986,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           description: The body names a tenant other than the admin's.
+        '503':
+          description: >-
+            `cell_unavailable`: the cells named in `cells` did not answer, and a sum without them would understate what the entry matches.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellUnavailable' }
 
   /antifraud/lists/audit:
     get:
@@ -4068,6 +4083,12 @@ paths:
           description: The body is not valid, or auth refused the entry (text body with the reason).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: >-
+            `cell_unavailable`: the cells named in `cells` did not answer, and nothing was stored (see `POST /antifraud/lists`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellUnavailable' }
     delete:
       tags: [Antifraud lists]
       summary: Remove an entry (the operator's)
@@ -4119,6 +4140,12 @@ paths:
           description: The body is not valid, or auth refused the entry.
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: >-
+            `cell_unavailable`: the cells named in `cells` did not answer, and a sum without them would understate what the entry matches.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellUnavailable' }
 
   /antifraud/global/lists/audit:
     get:
@@ -4424,7 +4451,8 @@ paths:
       description: |
         Clears the velocity counters, the SMS budget, or both: all of them, or those of one value (a phone, an address or a
         range of numbers). It is the support path for "my number gets no code" and for a range that was closed. The counters are
-        each cell's own, so the reset goes to every cell, and one that cannot be reached fails the call. Each auth hashes
+        each cell's own, so the reset goes to every cell, and one that cannot be reached fails the call with `503`, which names it and
+        the cells where the counters are cleared all the same. Each auth hashes
         a phone, clears the memory of every instance for the velocity counters (they pick the reset up within
         `antifraud.tuning.refresh-interval`) and the stored rows, deletes the SMS budget in the cell's database (one budget for the
         cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together. Needs `antifraud:operate`.
@@ -4450,6 +4478,12 @@ paths:
           description: The body is not valid, or auth refused it (text body with the reason).
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: >-
+            `cell_unavailable`: the cells named in `cells` did not answer and still count; the counters are cleared in the cells named in `applied`. Repeat the call once the cell is back (a reset is safe to repeat).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AntifraudCellUnavailable' }
 
   /antifraud/rules:
     get:
@@ -8983,6 +9017,22 @@ components:
           type: string
           enum: [cell_unavailable]
       required: [error]
+    AntifraudCellUnavailable:
+      type: object
+      description: An antifraud call that needs the answer of every cell, and the cells that did not give theirs.
+      properties:
+        error:
+          type: string
+          enum: [cell_unavailable]
+        cells:
+          type: array
+          description: The cells that did not answer. An auth that central is configured with and that is no registered cell is named by its cell id, or `auth` when it has none.
+          items: { $ref: '#/components/schemas/TopologyId' }
+        applied:
+          type: array
+          description: The cells that did what was asked all the same (a reset of the counters); empty where nothing is done until all answer.
+          items: { $ref: '#/components/schemas/TopologyId' }
+      required: [error, cells, applied]
     StartCellRebalanceRequest:
       type: object
       properties:

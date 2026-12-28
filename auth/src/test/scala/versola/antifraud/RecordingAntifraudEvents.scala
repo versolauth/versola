@@ -79,6 +79,13 @@ final class RecordingAntifraudEvents(
   override def decideOtpRequest(clientId: ClientId, userAgent: Option[String], credential: Either[Email, Phone], repeated: Boolean): UIO[Decision] =
     zio.ZIO.succeed(synchronized(decided += repeated)) *> zio.ZIO.succeed(decision)
 
+  private val notSent = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  /** How often a held count of the destination was given back ([[otpNotSent]]). */
+  def givenBack: Int = notSent.get
+
+  override def otpNotSent(credential: Either[Email, Phone]): UIO[Unit] = zio.ZIO.succeed(notSent.incrementAndGet()).unit
+
   override def otpRequested(
       authId: AuthId,
       clientId: ClientId,

@@ -18,6 +18,20 @@ object VelocityCountersSpec extends UnitSpecBase:
   private def newCounters(settings: VelocityCounters.Settings, limits: VelocityCounters.Limits = AntifraudTestSettings.velocityLimits) =
     VelocityCounters(settings, limits, AntifraudTestSettings.thresholds)
 
+  private def context(subject: Option[String]) = AntifraudContext(
+    tenantId = None,
+    clientId = ClientId("c"),
+    action = AntifraudAction.otp_request,
+    subjectHash = subject,
+    destPrefix = None,
+    deviceId = None,
+    ip = None,
+    asn = None,
+    userAgent = None,
+    ja4 = None,
+    signals = Map.empty,
+  )
+
   import VelocityKey.*
   import VelocityWindow.*
 
@@ -91,6 +105,48 @@ object VelocityCountersSpec extends UnitSpecBase:
         counters.count(phone, "h", OneHour, t0.plusSeconds(120)) == 200 * 500,
         counters.count(device, "h", OneHour, t0.plusSeconds(120)) == 0,
       )
+    },
+    test("of 60 requests of one key reserved at the same moment each reads a count of its own, so a limit of 20 has exactly 20 within it") {
+      val limited = AntifraudTestSettings.thresholds.copy(phone = AntifraudTestSettings.limit.copy(perHour = 20))
+      val counters = VelocityCounters(on, AntifraudTestSettings.velocityLimits, limited)
+      val ctx = context(subject = Some("h"))
+      for
+        read <- ZIO.foreachPar(1 to 60)(_ => counters.reserve(ctx, recorded = false).map(_.signals(VelocityRules.signal(phone, OneHour)).toInt))
+        again <- counters.reserve(ctx.copy(subjectHash = None, ip = Some("203.0.113.7")), recorded = true)
+        at <- Clock.instant
+      yield assertTrue(
+        read.sorted == (1 to 60).toList,
+        read.count(_ <= 20) == 20,
+        // A request that is made again is read, not counted a second time, under the keys of its source.
+        counters.count(ip, "4:203.0.113.7", OneHour, at) == 0,
+        again.signals.get(VelocityRules.signal(ip, OneHour)).forall(_ == "0"),
+      )
+    } @@ TestAspect.nonFlaky(20),
+    test("a request that is taken back is no longer counted, whichever fiber takes it back, and the count never goes below zero") {
+      val counters = newCounters(on)
+      for
+        _ <- ZIO.foreachParDiscard(1 to 60)(_ => ZIO.succeed(counters.record(phone, "h", t0)))
+        _ <- ZIO.foreachParDiscard(1 to 40)(_ => ZIO.succeed(counters.unrecord(phone, "h", t0)))
+        left = counters.count(phone, "h", OneHour, t0)
+        _ <- ZIO.succeed((1 to 100).foreach(_ => counters.unrecord(phone, "h", t0)))
+        _ <- ZIO.succeed(counters.unrecord(phone, "never counted", t0))
+      yield assertTrue(left == 20, counters.count(phone, "h", OneHour, t0) == 0, counters.count(phone, "never counted", OneHour, t0) == 0)
+    },
+    test("a request counted just before the minute turned is taken back from the minute it was counted in") {
+      val counters = newCounters(on)
+      counters.record(phone, "h", t0.plusSeconds(59))
+      counters.record(phone, "h", t0.plusSeconds(61))
+      counters.unrecord(phone, "h", t0.plusSeconds(61))
+      counters.unrecord(phone, "h", t0.plusSeconds(62))
+      assertTrue(counters.count(phone, "h", OneHour, t0.plusSeconds(62)) == 0)
+    },
+    test("what is taken back is written to the database as the new total") {
+      val counters = newCounters(on, AntifraudTestSettings.velocityLimits.copy(shareFrom = 1))
+      (1 to 5).foreach(_ => counters.record(phone, "h", t0))
+      val first = counters.drain(t0, 100).map(_._1.count)
+      counters.unrecord(phone, "h", t0)
+      val second = counters.drain(t0, 100).map(_._1.count)
+      assertTrue(first == List(5), second == List(4))
     },
     test("many parallel recorders on one hot key finish quickly and lose nothing") {
       val counters = newCounters(on)

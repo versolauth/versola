@@ -20,8 +20,10 @@ import java.util.UUID
   *
   * ==The share of the traffic==
   * An entry that enforces something and would have matched more than [[AntifraudListService.MaxTrafficShare]] of the events
-  * of the last 24 hours, over all the cells, is refused: add it as a `shadow` entry first. So an enforcing entry needs every
-  * cell to answer, and a shadow one only the `auth` that validates it.
+  * of the last 24 hours, over all the cells, is refused: add it as a `shadow` entry first. So an enforcing entry of a kind the cells
+  * can count ([[AntifraudListService.Measured]]) needs every cell to answer, and is refused with the name of the one that does not
+  * ([[AntifraudListError.CellUnavailable]]); a shadow one, and one of a kind no cell counts (an address, a network, an email domain),
+  * needs one `auth` to validate it, whichever answers.
   */
 trait AntifraudListService:
   def create(request: NewListEntryRequest, caller: AntifraudCaller): IO[AntifraudListError | Throwable, ListEntryResponse]
@@ -44,6 +46,11 @@ object AntifraudListService:
 
   /** An enforcing entry that would have matched more than this share of the last 24 hours of events is refused. */
   val MaxTrafficShare = 0.05
+
+  /** The kinds of value a cell can count in its event log, so the only ones the share can be judged of: the others are previewed
+    * with `matched` null (see auth's `AntifraudListRepository.preview`). */
+  val Measured: Set[AntifraudValueType] =
+    Set(AntifraudValueType.phone_hash, AntifraudValueType.prefix, AntifraudValueType.asn, AntifraudValueType.country, AntifraudValueType.ua_hash)
 
   /** The share is judged only over at least this many events. */
   val ShareMinEvents = 100L
@@ -91,7 +98,11 @@ object AntifraudListService:
     override def create(request: NewListEntryRequest, caller: AntifraudCaller): IO[Failure, ListEntryResponse] =
       for
         entry <- check(request, caller)
-        checked <- if entry.shadow then authClient.checkAntifraudListEntry(entry) else authClient.previewAntifraudListEntry(entry)
+        // The share is asked of every cell only where there is one to ask for: a kind of value the event log has no column for is
+        // counted by no cell (`matched` is null), and making its entry wait for all of them would only mean that no address can be
+        // denied anywhere while one cell is down.
+        measured = !entry.shadow && AntifraudListService.Measured.contains(entry.valueType)
+        checked <- if measured then authClient.previewAntifraudListEntry(entry) else authClient.checkAntifraudListEntry(entry)
         _ <- ZIO.foreachDiscard(checked.preview.filter(tooWide)): preview =>
           ZIO.fail(
             AntifraudListError.Invalid(

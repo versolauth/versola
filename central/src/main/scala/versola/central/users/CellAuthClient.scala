@@ -225,23 +225,39 @@ final class CellAuthClient(
   ): IO[AuthAuditError | Throwable, Json.Obj] =
     ofCell(cell).flatMap(_.getUserAuditSummary(userId, from, to))
 
+  /** Any `auth` can say whether an entry is valid (the rule and the key of the hash are the same in all): the configured one, and
+    * a cell in its place while it does not answer, so that one `auth` being down does not stop an operator from listing a value. */
   override def checkAntifraudListEntry(entry: ListEntryCheck): IO[AntifraudListError | Throwable, CheckedListEntry] =
-    configured.checkAntifraudListEntry(entry)
+    named.flatMap:
+      // One `auth` and no cell: its failure is the failure of the call, as it was before there were cells.
+      case Vector((_, only)) => only.checkAntifraudListEntry(entry)
+      case clients =>
+        def ask(left: List[(CellId, AuthClient)], silent: List[CellId]): IO[AntifraudListError | Throwable, CheckedListEntry] =
+          left match
+            case Nil => ZIO.fail(AntifraudListError.CellUnavailable(cells = silent.reverse, applied = Nil))
+            case (cell, client) :: rest =>
+              client.checkAntifraudListEntry(entry).catchSome { case error: Throwable => unanswered(cell, error) *> ask(rest, cell :: silent) }
+        // The configured `auth` first, as before.
+        ask(clients.toList.sortBy((cell, _) => !configuredCell.contains(cell)), Nil)
 
   /** Every cell is asked, and what the entry matched is the sum. They agree on the value (it is normalised by the same
-    * rule, and a phone is hashed with the key they share), so the first one's is answered. */
+    * rule, and a phone is hashed with the key they share), so the first one's is answered. A cell that does not answer fails
+    * the call with its name ([[AntifraudListError.CellUnavailable]]): a sum without it would understate what the entry matches. */
   override def previewAntifraudListEntry(entry: ListEntryCheck): IO[AntifraudListError | Throwable, CheckedListEntry] =
-    every.flatMap(clients => ZIO.foreachPar(clients)(_.previewAntifraudListEntry(entry))).map: answers =>
-      val previews = answers.flatMap(_.preview)
-      CheckedListEntry(
-        value = answers.head.value,
-        preview = Option.when(previews.nonEmpty):
-          PreviewResponse(
-            // A kind of value the event log has no column for is counted by no cell.
-            matched = Option.when(previews.exists(_.matched.isDefined))(previews.flatMap(_.matched).sum),
-            total = previews.map(_.total).sum,
-          ),
-      )
+    ofEvery(_.previewAntifraudListEntry(entry)).flatMap: (answers, silent) =>
+      if silent.nonEmpty then ZIO.fail(AntifraudListError.CellUnavailable(cells = silent, applied = Nil))
+      else
+        val previews = answers.flatMap(_._2.preview)
+        ZIO.succeed:
+          CheckedListEntry(
+            value = answers.head._2.value,
+            preview = Option.when(previews.nonEmpty):
+              PreviewResponse(
+                // A kind of value the event log has no column for is counted by no cell.
+                matched = Option.when(previews.exists(_.matched.isDefined))(previews.flatMap(_.matched).sum),
+                total = previews.map(_.total).sum,
+              ),
+          )
 
   override def antifraudListHits(ids: List[UUID]): Task[List[ListHits]] =
     every.flatMap: clients =>
@@ -256,11 +272,13 @@ final class CellAuthClient(
   override def checkAntifraudSettings(check: SettingsCheck): IO[AntifraudListError | Throwable, AntifraudSettings] =
     configured.checkAntifraudSettings(check)
 
-  /** Every cell clears its own counters. One that cannot be reached fails the call: an operator who cleared a number
-    * must not be told it is done while a cell still refuses it. */
+  /** Every cell clears its own counters. One that cannot be reached fails the call, with its name and the names of the cells
+    * that did clear theirs: an operator who cleared a number must not be told it is done while a cell still refuses it, nor that
+    * nothing was done where it was. */
   override def resetAntifraudCounters(request: ResetCountersRequest): IO[AntifraudListError | Throwable, ResetCountersResponse] =
-    every.flatMap(clients => ZIO.foreachPar(clients)(_.resetAntifraudCounters(request))).map: answers =>
-      ResetCountersResponse(answers.map(_.generation).max)
+    ofEvery(_.resetAntifraudCounters(request)).flatMap: (answers, silent) =>
+      if silent.nonEmpty then ZIO.fail(AntifraudListError.CellUnavailable(cells = silent, applied = answers.map(_._1)))
+      else ZIO.succeed(ResetCountersResponse(answers.map(_._2.generation).max))
 
   override def antifraudRules: IO[AntifraudListError | Throwable, AntifraudRulesResponse] = configured.antifraudRules
 
@@ -287,7 +305,35 @@ final class CellAuthClient(
       ZIO.foreach(cells)(clientOf).map: ofCells =>
         if configuredCell.exists(own => cells.exists(_.id == own)) then ofCells else ofCells :+ this.configured
 
+  /** [[every]], each with the cell it is the `auth` of; the configured `auth` that is no registered cell goes by the cell id it has, or by
+    * [[CellAuthClient.Configured]] when it has none. */
+  private def named: Task[Vector[(CellId, AuthClient)]] =
+    current.flatMap: cells =>
+      ZIO.foreach(cells)(cell => clientOf(cell).map(cell.id -> _)).map: ofCells =>
+        if configuredCell.exists(own => cells.exists(_.id == own)) then ofCells
+        else ofCells :+ (configuredCell.getOrElse(CellAuthClient.Configured) -> this.configured)
+
+  private def unanswered(cell: CellId, error: Throwable): UIO[Unit] =
+    ZIO.logWarningCause(s"cell '$cell' did not answer an antifraud call", Cause.fail(error))
+
+  /** Asks every `auth` (see [[named]]) at once: the answers, and the cells that gave none. What an `auth` refuses (a `400`) is the
+    * answer to the call and fails it, as it did; only a call that failed is a cell that did not answer. */
+  private def ofEvery[A](call: AuthClient => IO[AntifraudListError | Throwable, A])
+      : IO[AntifraudListError | Throwable, (List[(CellId, A)], List[CellId])] =
+    named.flatMap:
+      // One `auth` and no cell: its failure is the failure of the call, as it was before there were cells.
+      case Vector((cell, only)) => call(only).map(answer => (List(cell -> answer), Nil))
+      case clients =>
+        ZIO.foreachPar(clients.toList): (cell, client) =>
+          call(client).map(answer => Right(cell -> answer)).catchSome { case error: Throwable => unanswered(cell, error).as(Left(cell)) }
+        .map(results => (results.collect { case Right(answer) => answer }, results.collect { case Left(cell) => cell }))
+
   /** The nudge: [[every]]. One that cannot be reached fails the call, as the
     * one `auth` did: the caller asked for the configuration to be read now. */
   override def syncConfiguration(): Task[Unit] =
     every.flatMap(clients => ZIO.foreachParDiscard(clients)(_.syncConfiguration()))
+
+object CellAuthClient:
+
+  /** What the configured `auth` goes by in an answer that names cells, while it has no cell id of its own. */
+  val Configured: CellId = CellId("auth")

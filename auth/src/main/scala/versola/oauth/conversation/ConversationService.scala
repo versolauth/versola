@@ -271,8 +271,12 @@ object RegistrationEntry:
   case class Refused(reason: String) extends RegistrationEntry
 
 object ConversationService:
-  /** What the event log names the SMS budget as when, in `shadow`, it would have refused a code that went out. */
+  /** What the event log names the SMS budget as when it refused a code, or, in `shadow`, would have refused one that went out. */
   private val SmsBudgetRule = "sms_budget"
+
+  /** What the event log names the tenant's own limit on requests for a code as, so that a refusal by it can be told from one by
+    * the budget: both are `throttled`. It is not a decision of the antifraud engine, so the event carries no action for it. */
+  private val TenantLimitRule = "tenant_otp_request"
 
   /** Built from the services by name: `ZLayer.fromFunction` takes at most 22 arguments, and the constructor has more. */
   def live =
@@ -509,6 +513,8 @@ object ConversationService:
         credential: Either[Email, Phone],
         factorIndex: Int,
         decision: Decision,
+        // Set once a real code has gone out: the destination's count, held since the decision, then stands (see `decideAndSend`).
+        codeSent: Ref[Boolean],
         // A `Block` whose answer is the code page, nothing sent, because the person has a way past the code (see
         // [[CodeAlternativeService]]): a fake send for a refused request, so that the page cannot be told from the page of
         // a request that was let through.
@@ -542,10 +548,13 @@ object ConversationService:
               case Left(_) => ZIO.succeed(SmsBudget.Decision.Allowed)
             allowed = budget != SmsBudget.Decision.Refused
             // In shadow a closed range sends the code all the same, and the event says what the budget would have done.
-            recorded =
-              if budget == SmsBudget.Decision.WouldRefuse then
+            // A refusal says what refused, as the shadow of one does: without the rule a closed range reads like the tenant's limit.
+            recorded = budget match
+              case SmsBudget.Decision.WouldRefuse =>
                 decision.copy(wouldAction = DecisionAction.Block, firedRules = decision.firedRules :+ SmsBudgetRule)
-              else decision
+              case SmsBudget.Decision.Refused =>
+                decision.copy(action = DecisionAction.Block, wouldAction = DecisionAction.Block, firedRules = decision.firedRules :+ SmsBudgetRule)
+              case SmsBudget.Decision.Allowed => decision
             sentOut <- Ref.make(false)
             giveBack = ZIO.foreachDiscard(credential.toOption.filter(_ => charged))(phone =>
               antifraudEvents.releaseSms(conversation.clientId, phone, chargedAt),
@@ -574,7 +583,7 @@ object ConversationService:
                       // The flag goes up in the same uninterruptible step in which the send is known to have
                       // succeeded, so an interruption cannot fall between the two and give back a code that went.
                       ZIO.uninterruptibleMask(sending =>
-                        sending(sendTimed(sentStep, credential, authId, conversation)) <* sentOut.set(true),
+                        sending(sendTimed(sentStep, credential, authId, conversation)) <* sentOut.set(true) <* codeSent.set(!sentStep.isFake),
                       )
                         .tapBoth(
                           _ => otpRequested(authId, conversation, credential, AntifraudOutcome.provider_error, Some(recorded)),
@@ -659,7 +668,13 @@ object ConversationService:
           case denied => ZIO.succeed(denied)
         result <- requestStatus match
           case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
-            otpRequested(authId, conversation, credential, AntifraudOutcome.throttled) *>
+            otpRequested(
+              authId,
+              conversation,
+              credential,
+              AntifraudOutcome.throttled,
+              Some(Decision(action = DecisionAction.Allow, score = 0, firedRules = List(TenantLimitRule))),
+            ) *>
               accessDenied(authId, conversation)
           case LimitStatus.Allowed => decideAndSend(authId, conversation, credential, factorIndex, proof, verdict, paid, waited)
       yield result
@@ -691,10 +706,32 @@ object ConversationService:
         waited: Boolean,
     ): Task[ConversationResult.Render] =
       val solved = verdict.contains(ChallengeResult.Passed)
+      // The decision counts the destination before it judges (see `AntifraudEvents.decideOtpRequest`). From there to the send nothing may
+      // leave that count standing for a code that did not go out: a refusal, a challenge, a fake, an error and an interruption all give
+      // it back, which is why the stretch is entered uninterruptibly and the return is the exit of what follows.
+      ZIO.uninterruptibleMask: restore =>
+        for
+          codeSent <- Ref.make(false)
+          // A request that was paid for is the one already counted, made again; a wrong or forged answer is not, or any
+          // request could opt out of the counters by attaching one.
+          decision <- antifraudEvents.decideOtpRequest(conversation.clientId, conversation.userAgent, credential, repeated = paid)
+          result <- restore(judged(authId, conversation, credential, factorIndex, proof, verdict, waited, solved, decision, codeSent))
+            .onExit(_ => ZIO.unlessZIO(codeSent.get)(antifraudEvents.otpNotSent(credential)))
+        yield result
+
+    private def judged(
+        authId: AuthId,
+        conversation: ConversationRecord,
+        credential: Either[Email, Phone],
+        factorIndex: Int,
+        proof: ProofInput,
+        verdict: Option[ChallengeResult],
+        waited: Boolean,
+        solved: Boolean,
+        decision: Decision,
+        codeSent: Ref[Boolean],
+    ): Task[ConversationResult.Render] =
       for
-        // A request that was paid for is the one already counted, made again; a wrong or forged answer is not, or any
-        // request could opt out of the counters by attaching one.
-        decision <- antifraudEvents.decideOtpRequest(conversation.clientId, conversation.userAgent, credential, repeated = paid)
         result <-
           if decision.action == DecisionAction.Block then
             // Where the code page offers a passkey, a refused send is answered as a send: the code page, nothing sent, as
@@ -711,12 +748,12 @@ object ConversationService:
               codeAlternatives.available(conversation).flatMap:
                 case Nil =>
                   otpRequested(authId, conversation, credential, AntifraudOutcome.blocked, Some(decision)) *> accessDenied(authId, conversation)
-                case _ => sendInitialOtp(authId, conversation, credential, factorIndex, decision, withheld = true)
+                case _ => sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent, withheld = true)
           else if decision.action != DecisionAction.Challenge then
-            sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+            sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           else if solved then
             challengeStep(authId, conversation, credential, AntifraudOutcome.challenge_passed, decision, level = None) *>
-              sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+              sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           // A challenge paid by waiting: the code goes out, as the ask of a request that did the work would have sent it.
           else if waited then
             challengeStep(
@@ -728,8 +765,8 @@ object ConversationService:
               level = None,
               kind = ChallengeVerifier.PauseKind,
             ) *>
-              sendInitialOtp(authId, conversation, credential, factorIndex, decision)
-          else challenge(authId, conversation, credential, factorIndex, decision, proof, verdict)
+              sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
+          else challenge(authId, conversation, credential, factorIndex, decision, proof, verdict, codeSent)
       yield result
 
     private def pending(conversation: ConversationRecord): Boolean =
@@ -825,6 +862,7 @@ object ConversationService:
         decision: Decision,
         proof: ProofInput,
         verdict: Option[ChallengeResult],
+        codeSent: Ref[Boolean],
     ): Task[ConversationResult.Render] =
       // The conversation's count, which `settle` got when the answer was wrong; an answer that came after a right one
       // (or a request that gave none) goes by what the conversation has.
@@ -838,7 +876,7 @@ object ConversationService:
       for
         _ <- ZIO.when(wrongNow)(challengeStep(authId, conversation, credential, AntifraudOutcome.challenge_failed, decision, level = None))
         result <-
-          if !challengeVerifier.enabled then sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+          if !challengeVerifier.enabled then sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           else if attempts >= challengeVerifier.maxAttempts then refuse
           else if proof == ProofInput.NoScript then leavePending(authId, conversation, credential, factorIndex, decision)
           else
@@ -846,7 +884,7 @@ object ConversationService:
               case Some(challenge) =>
                 challengeStep(authId, conversation, credential, AntifraudOutcome.challenged, decision, Some(challenge.level))
                   .as(ConversationResult.Challenged(challenge): ConversationResult.Render)
-              case None => sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+              case None => sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
       yield result
 
     override def prepareInitialPassword(
