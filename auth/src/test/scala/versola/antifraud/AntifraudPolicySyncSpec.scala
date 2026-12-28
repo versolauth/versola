@@ -30,11 +30,16 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
     createdAt = Instant.parse("2026-11-01T00:00:00Z"),
   )
 
+  /** A sync of its own for a case, made where the case builds its stubs. */
+  private def made(source: AntifraudPolicySource, settings: AntifraudSettingsRepository, lists: AntifraudListRepository): AntifraudPolicySync =
+    Unsafe.unsafe: unsafe ?=>
+      Runtime.default.unsafe.run(AntifraudPolicySync.make(source, settings, lists)).getOrThrow()
+
   private class Env:
     val source = stub[AntifraudPolicySource]
     val settings = stub[AntifraudSettingsRepository]
     val lists = stub[AntifraudListRepository]
-    val sync = AntifraudPolicySync.Impl(source, settings, lists)
+    val sync = made(source, settings, lists)
 
     /** The copy is at the given versions: the settings row (none at all for `None`) and the lists, which were last taken
       * whole at `fullAt`: the time the test clock starts at, so a whole copy is not due unless the case says it is. */
@@ -538,7 +543,7 @@ object AntifraudPolicySyncSpec extends UnitSpecBase:
           override def liveRequest(request: Request): ZIO[Scope, Throwable, Response] =
             ZIO.succeed(Response.json("""{"version":8,"full":true,"entries":[],"removed":[]}"""))
         val source = AntifraudPolicySource.Impl(TestEnvConfig.coreConfig, central)
-        val sync = AntifraudPolicySync.Impl(source, env.settings, env.lists)
+        val sync = made(source, env.settings, env.lists)
         for
           _ <- digestCopy(env, 7, before = mine, after = mine)
           noDigestState <- source.state.either
