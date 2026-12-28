@@ -26,6 +26,22 @@ object DatabaseHealthSpec extends ZIOSpecDefault:
         back <- health.healthy
       yield assertTrue(atStart, probed, afterOne, !afterTwo, !stillDown, back)
     },
+    // The pool may take its whole connection-timeout to say it has no connection: the answer must not wait for it.
+    test("a probe that does not answer counts as failed once per interval, and its late answer is the answer of that probe") {
+      for
+        late <- Promise.make[Nothing, Boolean]
+        health <- DatabaseHealth.watching(late.await, interval, failures = 2)
+        _ <- TestClock.adjust(interval)
+        started <- health.healthy
+        _ <- TestClock.adjust(interval)
+        afterOne <- health.healthy
+        _ <- TestClock.adjust(interval)
+        afterTwo <- health.healthy
+        _ <- late.succeed(true)
+        _ <- TestClock.adjust(interval)
+        back <- health.healthy
+      yield assertTrue(started, afterOne, !afterTwo, back)
+    },
     test("a probe that failed alone between two that succeeded changes nothing") {
       for
         answers <- Ref.make(List(true, false, true, false, true))

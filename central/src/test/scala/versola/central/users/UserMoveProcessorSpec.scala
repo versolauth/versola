@@ -279,6 +279,34 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           next <- f.moves.claimDue(now, 1, settings.lease)
         yield assertTrue(claimed.size == 1, held.isEmpty, next.map(_.moveId) == Vector(moveId))
       },
+      // The stop of an instance in the middle of a step: the export has been recorded, with a lease later than the one of the claim, and the
+      // arrival is still on its way. The lease to end is the one the step wrote, or the user waits out the whole of it.
+      test("a pass interrupted between the export and the arrival ends the lease that step wrote: the move is claimed at once") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          reached <- Promise.make[Nothing, Unit]
+          // the target takes the connection and does not answer
+          _ <- f.client.arrive.returnsZIO(_ => reached.succeed(()) *> ZIO.never)
+          now <- Clock.instant
+          claimed <- f.moves.claimDue(now, 1, settings.lease)
+          // the steps of the pass write their leases later than the claim did
+          _ <- TestClock.adjust(1.second)
+          pass <- f.processor.drive(claimed.head).fork
+          _ <- reached.await
+          during <- f.moves.find(userId)
+          later <- Clock.instant
+          held <- f.moves.claimDue(later, 1, settings.lease)
+          _ <- pass.interrupt
+          next <- f.moves.claimDue(later, 1, settings.lease)
+        yield assertTrue(
+          during.map(_.phase).contains(MovePhase.Exported),
+          during.exists(move => claimed.headOption.exists(first => move.notBefore.isAfter(first.notBefore))),
+          held.isEmpty,
+          next.map(m => (m.moveId, m.phase)) == Vector((moveId, MovePhase.Exported)),
+        )
+      },
       test("a move that another instance holds the lease of is not carried on by a pass that did not claim it") {
         for
           f <- fixture

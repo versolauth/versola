@@ -66,6 +66,35 @@ spec:
       # templates/pki.yaml gives exactly that and nothing else.
       serviceAccountName: {{ include "versola.fullname" $ }}-central
       {{- end }}
+      {{- if and $.Values.pki.enabled (eq $name "edge") }}
+      initContainers:
+        # Writes the leaf of auth's and of central's listener certificate, and only the leaf, where edge pins them
+        # (see versola.pki.volumes for why the Secrets' own tls.crt cannot be mounted as it is).
+        - name: pin-leaf
+          image: {{ include "versola.image" (dict "global" $.Values.global "svc" (dict "image" $.Values.migrations.image) "chart" $.Chart) }}
+          imagePullPolicy: {{ $.Values.global.imagePullPolicy }}
+          command:
+            - sh
+            - -ec
+            - |
+              for pair in /src/auth:/out/auth /src/central:/out/central; do
+                awk '/-----BEGIN CERTIFICATE-----/{n++} n==1{print} /-----END CERTIFICATE-----/{if(n==1) exit}' "${pair%%:*}/tls.crt" > "${pair##*:}/tls.crt"
+                test -s "${pair##*:}/tls.crt"
+              done
+          {{- with (include "versola.containerSecurityContext" (dict "root" $ "override" $svc.containerSecurityContext) | trim) }}
+          securityContext:
+            {{- . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - {name: mtls-auth-leaf-src, mountPath: /src/auth, readOnly: true}
+            - {name: central-mtls-server-leaf-src, mountPath: /src/central, readOnly: true}
+            - {name: mtls-auth-pin, mountPath: /out/auth}
+            - {name: central-mtls-server-pin, mountPath: /out/central}
+            - {name: tmp, mountPath: /tmp}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 32Mi}
+      {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ include "versola.image" (dict "global" $.Values.global "svc" $svc "chart" $.Chart) }}

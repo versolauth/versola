@@ -613,12 +613,19 @@ identity there (#554). Without trust-manager the trust files are the leaf Secret
         path: ca.crt
   {{- end }}
 {{- else if eq .service "edge" -}}
-- name: mtls-auth-pin
+# cert-manager's tls.crt is the leaf followed by its issuing CA, and edge refuses a pin file holding a
+# certificate authority (EdgeConfig.refuseCertificateAuthority: Netty trusts every block of the file, so a
+# CA there would admit everything it issued). The pins are therefore emptyDirs that the `pin-leaf` init
+# container fills with the first block (the leaf) of these two Secrets.
+- name: mtls-auth-leaf-src
   secret:
     secretName: {{ include "versola.pki.serverSecret" $root }}
     items:
       - key: tls.crt
         path: tls.crt
+- name: mtls-auth-pin
+  emptyDir:
+    sizeLimit: 1Mi
 - name: central-mtls-client
   secret:
     secretName: {{ include "versola.pki.edgeCentralSecret" $root }}
@@ -628,12 +635,15 @@ identity there (#554). Without trust-manager the trust files are the leaf Secret
       - key: tls.key
         path: tls.key
 # Central's leaf only, as edge pins auth's: never its key.
-- name: central-mtls-server-pin
+- name: central-mtls-server-leaf-src
   secret:
     secretName: {{ include "versola.pki.centralServerSecret" $root }}
     items:
       - key: tls.crt
         path: tls.crt
+- name: central-mtls-server-pin
+  emptyDir:
+    sizeLimit: 1Mi
 {{- end -}}
 {{- end -}}
 {{- end -}}

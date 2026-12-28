@@ -1679,8 +1679,11 @@ object CellSecrets:
     else Seq("/app/mtls/server.crt")
   // vps: authInternalUrl is the public domain there, which nothing proxies to this port -- edge
   // is on the same host and reaches the listener (bound to BIND_HOST) on loopback.
+  // `--mtls-external-url` names it outright: every cell of a deployment must carry the same value (it is in the discovery document they all
+  // answer), and a further cell has no `--auth-internal-url` of its own to derive the first cell's from.
   val mtlsExternalUrl =
-    if isVps then "https://127.0.0.1:8083" else s"https://${URI.create(authInternalUrl).getHost}:8083"
+    if isVps then "https://127.0.0.1:8083"
+    else cliArgs.get("mtls-external-url").filter(_.nonEmpty).getOrElse(s"https://${URI.create(authInternalUrl).getHost}:8083")
   // vps, opt-in: the public name remote edges and external mTLS clients reach the listener on
   // (versola-cli publishes it through its proxy; `mtls-init` adds it to the leaf's SAN). Only
   // what auth advertises (`mtls_endpoint_aliases`) changes: the local edge keeps `mtlsExternalUrl`.

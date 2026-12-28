@@ -200,8 +200,17 @@ kubectl create secret generic auth-config -n versola \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-The shared Secret is built the same way, with one `--from-literal` per key, or from the three generated `.env`
-files by applying the naming rule above.
+The shared Secret is built from the three generated `.env` files by applying the naming rule above. `secrets-from-env.sh`
+does it, for the config Secrets as well, and reads every value through a private temporary file, never the command line:
+
+```bash
+k8s/secrets-from-env.sh versola .local/env/k8s versola-secrets --postgres-ca-secret=pg-ca
+```
+
+`--postgres-ca-secret` appends `postgres.ssl-root-cert = "/app/pg-ca/ca.crt"` to every `env.conf`: `gen-env` writes no such
+line for the `k8s` target, and a verified (`verify-full`) connection to a database whose CA the JVM does not trust fails
+without it. The CA itself is mounted by every service's own `extraVolumes` / `extraVolumeMounts` (central and edge accept
+them too, although `values.yaml` lists them under `auth` only).
 
 ## 5. Applying migrations
 
@@ -424,6 +433,11 @@ there is no catch-all group, so a path that no listed group names is simply not 
 | `service` | auth | `/service/`: config-sync tooling for non-production environments; answers 404 when `env` is production |
 | `settings` | auth | `/settings`, on auth's additional port |
 
+**The console's host needs `login` and `api` beside `console`.** With `console.mode: direct` the console calls edge's
+routes on its own origin (`/permissions/`, `/resources/`) and signs in through `/complete` of that origin. A host that lists
+only `console` serves the page and then shows "Access Denied" without ever redirecting to the sign-in
+(`routes: [console, login, api]`).
+
 `/logout` appears in two groups without overlapping: auth owns exactly `/logout`, and edge owns the `/logout/`
 prefix.
 
@@ -569,6 +583,20 @@ generates the rest:
 `gen-env` refuses a further cell for the `vps` and `k8s` targets without `--shared-secrets-from`, and the flag without `--central-public-jwk-file`.
 The `docker-local` target takes the flag but does not need it: its secrets are placeholders that `versola-cli` resolves against the stand's one OpenBao, where an
 existing value wins over the generated one. Only the targets that write `auth.generated-secrets.env` (`docker-local`, `vps`, `k8s`) can use the flag.
+
+Two values of a further cell's run are not the defaults, and nothing fails loudly when they are:
+
+- `--central-url` is the address the cell's `auth` calls `central` at. The default is the short Service name of the first
+  release (`http://versola-central:8090`), which resolves only in its own namespace; a cell in another namespace never becomes
+  Ready and logs `UnknownHostException`. Give `http://<release>-central.<namespace>.svc:8090`.
+- `mutual-tls.external-url` must be equal in every cell (above), and `gen-env` derives it from the host of `--auth-internal-url`.
+  Give a further cell `--mtls-external-url=<the first release's value>` (`https://versola-auth:8083` for the first release above),
+  or the same `--auth-internal-url` as the first release.
+
+A further cell's `auth` is not Ready until it is registered (`central` answers `401` to a key it does not know), so install its
+release without `--wait`, or register the cell first, and let `edge` learn it: each `edge` pod reloads its topology every
+`configuration-cache-refresh-interval` (5 minutes by default), and until then a sign-in of that cell's user ends in `503
+handoff_failed`. `POST /service/configuration/sync` on every edge pod (not through the Service, which reaches one) shortens it.
 
 Make a further cell's configuration with
 
