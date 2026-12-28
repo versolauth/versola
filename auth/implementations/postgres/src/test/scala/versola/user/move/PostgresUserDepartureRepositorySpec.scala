@@ -17,7 +17,7 @@ import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
 import versola.util.MAC
-import versola.util.postgres.{BasicCodecs, PostgresSpec}
+import versola.util.postgres.{BasicCodecs, PostgresSpec, RoundTrips}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import versola.util.{Salt, Secret}
 import zio.json.EncoderOps
@@ -67,6 +67,25 @@ object PostgresUserDepartureRepositorySpec extends PostgresSpec, UserDepartureRe
 
   override def implementationCases(env: Env) =
     List(
+      test("a batch of tombstones is imported in the same round trips whatever it holds: 2500 of each kind as one of each") {
+        val counting = PostgresUserDepartureRepository(RoundTrips.shared)
+        def id(n: Int) = Chunk.fromArray(Array.fill[Byte](30)(9) ++ Array((n >> 8).toByte, n.toByte))
+        def batch(from: Int, size: Int) =
+          TombstoneRows(
+            tokens = (from until from + size).toList.map(n => Tombstone.Token(id(n), "kz-3", "app", now.plusSeconds(100), now)),
+            sessions =
+              (from until from + size).toList.map(n => Tombstone.Session(id(10000 + n), s"v1.kz-1.sid-$n", "kz-3", now.plusSeconds(100), now)),
+            users = (from until from + size).toList.map(n => Tombstone.User(UUID(7L, n.toLong), "kz-3", now.plusSeconds(100))),
+            next = None,
+          )
+        for
+          small <- RoundTrips.counted(counting.importTombstones(batch(from = 0, size = 1), now))
+          large <- RoundTrips.counted(counting.importTombstones(batch(from = 1, size = 2500), now))
+          tokens <- env.fixtures.tombstones
+          sessions <- env.fixtures.sessionTombstones
+          users <- env.fixtures.departedUsers
+        yield assertTrue(small._1 == large._1, tokens.size == 2501, sessions.size == 2501, users.size == 2501)
+      },
       test("the import of a user's tombstone waits for the arrival lock of that user and then stores nothing for the user who arrived") {
         val entered = CountDownLatch(1)
         val release = CountDownLatch(1)

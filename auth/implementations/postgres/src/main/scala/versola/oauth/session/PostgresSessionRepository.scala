@@ -274,19 +274,24 @@ class PostgresSessionRepository(xa: TransactorZIO)
       revocation: RevocationTerms,
   ): IO[Throwable | DepartureRefusal, List[RefreshTokenFamilyId]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "revoke-refresh-tokens-by-user-and-client")(userId):
-        def liveFamilies: Set[RefreshTokenFamilyId] =
-          sql"""
-            SELECT DISTINCT family_id FROM refresh_tokens
-            WHERE user_id = $userId AND client_id = $clientId AND expires_at > $now AND rotated_at IS NULL
-          """.query[RefreshTokenFamilyId].run().toSet
+      val live = sql"""
+        SELECT DISTINCT family_id FROM refresh_tokens
+        WHERE user_id = $userId AND client_id = $clientId AND expires_at > $now AND rotated_at IS NULL
+      """
+      // The families of the first round are asked with the fence, in its round trip.
+      val liveFirst = Step.query[RefreshTokenFamilyId](live)
+      UserWriteFence.transactWith(xa, "revoke-refresh-tokens-by-user-and-client")(userId)(liveFirst): found =>
+        def liveFamilies: Set[RefreshTokenFamilyId] = live.query[RefreshTokenFamilyId].run().toSet
 
-        def expireLive: Set[RefreshTokenFamilyId] =
-          sql"""
+        // The locks of the families, in their order, and the update behind them: one message ([[Pipeline]]). The update is a statement of
+        // its own after the locks, so it starts once all of them are held.
+        def expireLive(toLock: List[RefreshTokenFamilyId]): Set[RefreshTokenFamilyId] =
+          val expired = Step.query[RefreshTokenFamilyId](sql"""
             UPDATE refresh_tokens SET expires_at = $now
             WHERE user_id = $userId AND client_id = $clientId AND expires_at > $now AND rotated_at IS NULL
             RETURNING family_id
-          """.query[RefreshTokenFamilyId].run().toSet
+          """)
+          Pipeline.run(toLock.map(lockFamilyByIdStep) :+ expired)(expired).toSet
 
         // Every family is locked before the update, in a fixed order so two of these cannot wait on each
         // other: a rotation in flight either commits first, and has its successor expired below, or waits and
@@ -300,15 +305,24 @@ class PostgresSessionRepository(xa: TransactorZIO)
         // bound is for a grant storm that keeps creating them, after which the remainder is left to the
         // family-level `fam:` record alone.
         @tailrec
-        def revokeLocked(locked: Set[RefreshTokenFamilyId], ended: Set[RefreshTokenFamilyId], roundsLeft: Int): Set[RefreshTokenFamilyId] =
-          val toLock = (liveFamilies -- locked).toList.sortBy(identity[String])
-          toLock.foreach(lockFamilyById)
-          val expired = expireLive
+        def revokeLocked(
+            live: Set[RefreshTokenFamilyId],
+            locked: Set[RefreshTokenFamilyId],
+            ended: Set[RefreshTokenFamilyId],
+            roundsLeft: Int,
+        ): Set[RefreshTokenFamilyId] =
+          val toLock = (live -- locked).toList.sortBy(identity[String])
+          val expired = expireLive(toLock)
           val unlocked = expired -- locked -- toLock
           if unlocked.isEmpty || roundsLeft == 0 then ended ++ expired
-          else revokeLocked(locked ++ toLock, ended ++ expired, roundsLeft - 1)
+          else revokeLocked(live = liveFamilies, locked = locked ++ toLock, ended = ended ++ expired, roundsLeft = roundsLeft - 1)
 
-        val families = revokeLocked(Set.empty, Set.empty, roundsLeft = PostgresSessionRepository.MaxRevokeRounds).toList.sortBy(identity[String])
+        val families = revokeLocked(
+          live = found(liveFirst).toSet,
+          locked = Set.empty,
+          ended = Set.empty,
+          roundsLeft = PostgresSessionRepository.MaxRevokeRounds,
+        ).toList.sortBy(identity[String])
         revokeFamiliesTokens(families, now, revocation)
         families
 
@@ -333,15 +347,18 @@ class PostgresSessionRepository(xa: TransactorZIO)
       RETURNING user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
     """.query[SessionRecord].run().toList
     // Locked first, as in `revokeRefreshTokensByUserAndClient`: this is the intruder's own refresh being
-    // raced, and a rotation that commits after the update's snapshot would leave its successor live.
-    sql"""
+    // raced, and a rotation that commits after the update's snapshot would leave its successor live. The locks and
+    // the update behind them are one message ([[Pipeline]]).
+    val families = sql"""
       SELECT DISTINCT family_id FROM refresh_tokens
       WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
-    """.query[RefreshTokenFamilyId].run().toList.sortBy(identity[String]).foreach(lockFamilyById)
-    sql"""
-      UPDATE refresh_tokens SET expires_at = $now
-      WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
-    """.update.run()
+    """.query[RefreshTokenFamilyId].run().toList.sortBy(identity[String])
+    Pipeline.run(
+      families.map(lockFamilyByIdStep) :+ Step.update(sql"""
+        UPDATE refresh_tokens SET expires_at = $now
+        WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
+      """),
+    )
     revokeSessions(ended, now, revocation)
     ended
 
@@ -514,10 +531,6 @@ class PostgresSessionRepository(xa: TransactorZIO)
         hashtext($familyId)
       )
     """)
-
-  private def lockFamilyById(familyId: RefreshTokenFamilyId)(using DbCon): Unit =
-    Pipeline.run(List(lockFamilyByIdStep(familyId)))
-    ()
 
   override def createRefreshToken(
       refreshToken: MAC.Of[RefreshToken],

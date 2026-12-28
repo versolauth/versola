@@ -5,7 +5,7 @@ import com.augustnagro.magnum.sql
 import versola.oauth.client.model.{AuthMethodRef, ScopeToken}
 import versola.oauth.model.UserAgentData
 import versola.oauth.revocation.PostgresAuthRevocationRepository
-import versola.oauth.revocation.RevocationCause
+import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{PriorSession, RefreshTokenFamilyId, RefreshTokenRecord}
 import versola.user.model.UserId
 import versola.user.move.PostgresDepartureFixtures
@@ -109,6 +109,18 @@ object PostgresSessionRepositorySpec extends PostgresSpec, SessionRepositorySpec
           counted <- RoundTrips.counted(repository.createRefreshToken(tokenThree, Some(tokenOne), tokenRecord(now), None).either)
           third <- repository.findToken(tokenThree)
         yield assertTrue(counted._1 == 2, counted._2.isLeft, third.isEmpty)
+      },
+      test("the tokens of a user at a client are revoked in the same round trips whether they are of one family or of four") {
+        val terms = RevocationTerms(cause = RevocationCause.OfflineAccessRevoked, ttl = 15.minutes, tenantId = None, ttlByClient = Map.empty)
+        def token(n: Int) = MAC(Array.fill(32)((60 + n).toByte))
+        for
+          now <- Clock.instant
+          _ <- repository.createRefreshToken(token(0), None, tokenRecord(now, "family-0"), None)
+          one <- RoundTrips.counted(repository.revokeRefreshTokensByUserAndClient(userId1, clientId1, terms))
+          _ <- ZIO.foreachDiscard(1 to 4)(n => repository.createRefreshToken(token(n), None, tokenRecord(now, s"family-$n"), None))
+          four <- RoundTrips.counted(repository.revokeRefreshTokensByUserAndClient(userId1, clientId1, terms))
+          left <- ZIO.foreach((0 to 4).toList)(n => repository.findToken(token(n)))
+        yield assertTrue(one._2.size == 1, four._2.size == 4, one._1 == four._1, left.forall(_.isEmpty))
       },
       test("the touch of a session a request found is the fence with the update, and the end: 2 round trips") {
         for

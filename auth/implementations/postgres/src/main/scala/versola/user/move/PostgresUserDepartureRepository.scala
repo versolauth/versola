@@ -7,7 +7,7 @@ import versola.oauth.model.RefreshToken
 import versola.oauth.session.model.{PublicSessionId, SessionId}
 import versola.user.model.UserId
 import versola.user.move.MoveStateCodecs.given
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Fragments, Pipeline, Step}
 import versola.util.{Base64, MAC}
 import zio.{Chunk, Clock, Duration, IO, Task, ZIO, ZLayer}
 
@@ -216,26 +216,43 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
       // Each row is written only when this cell holds nothing live under the same key. An existing tombstone is replaced only by one of a
       // later move (`moved_at`): the one that went on from here to somewhere else and came back by a retired cell's batch is not undone by
       // it, and a batch delivered again changes nothing.
-      rows.tokens.filter(_.expiresAt.isAfter(now)).foreach: row =>
+      //
+      // The rows of a kind are written in statements of many, and every statement in one message ([[Pipeline]]): a batch is a round trip or
+      // two where a row each was thousands. A statement cannot write one key twice, so of the rows of a batch that share a key only the one a
+      // row each would have left is sent: the latest move's (the first of them when two are of the same moment), and the last named for a user.
+      def latest[A, K](rows: List[A])(key: A => K, movedAt: A => Instant): List[A] =
+        rows.groupBy(key).values.map(_.reduceLeft((kept, next) => if movedAt(next).isAfter(movedAt(kept)) then next else kept)).toList
+      def statements[A](rows: List[A])(statement: Frag => Frag)(values: A => Frag): List[Step[Int]] =
+        rows.grouped(PostgresUserDepartureRepository.ImportRowsPerStatement).toList.map: group =>
+          Step.update(statement(Fragments.joined(group.map(values), sql", ")))
+      val tokens = statements(latest(rows.tokens.filter(_.expiresAt.isAfter(now)))(_.id, _.movedAt))(values =>
         sql"""INSERT INTO departed_refresh_tokens (id, to_cell, client_id, expires_at, moved_at)
-              SELECT ${row.id}, ${row.toCell}, ${row.clientId}, ${row.expiresAt}, ${row.movedAt}
-              WHERE NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE id = ${row.id})
+              SELECT v.id, v.to_cell, v.client_id, v.expires_at, v.moved_at
+              FROM (VALUES $values) AS v(id, to_cell, client_id, expires_at, moved_at)
+              WHERE NOT EXISTS (SELECT 1 FROM refresh_tokens WHERE refresh_tokens.id = v.id)
               ON CONFLICT (id) DO UPDATE
               SET to_cell = excluded.to_cell, client_id = excluded.client_id, expires_at = excluded.expires_at, moved_at = excluded.moved_at
-              WHERE departed_refresh_tokens.moved_at < excluded.moved_at""".update.run()
-      rows.sessions.filter(_.expiresAt.isAfter(now)).foreach: row =>
+              WHERE departed_refresh_tokens.moved_at < excluded.moved_at""",
+      )(row => sql"(${row.id}, ${row.toCell}, ${row.clientId}, ${row.expiresAt}, ${row.movedAt})")
+      val sessions = statements(latest(rows.sessions.filter(_.expiresAt.isAfter(now)))(_.id, _.movedAt))(values =>
         sql"""INSERT INTO departed_sessions (id, public_id, to_cell, expires_at, moved_at)
-              SELECT ${row.id}, ${row.publicId}, ${row.toCell}, ${row.expiresAt}, ${row.movedAt}
-              WHERE NOT EXISTS (SELECT 1 FROM sso_sessions WHERE id = ${row.id})
+              SELECT v.id, v.public_id, v.to_cell, v.expires_at, v.moved_at
+              FROM (VALUES $values) AS v(id, public_id, to_cell, expires_at, moved_at)
+              WHERE NOT EXISTS (SELECT 1 FROM sso_sessions WHERE sso_sessions.id = v.id)
               ON CONFLICT (id) DO UPDATE
               SET public_id = excluded.public_id, to_cell = excluded.to_cell, expires_at = excluded.expires_at, moved_at = excluded.moved_at
-              WHERE departed_sessions.moved_at < excluded.moved_at""".update.run()
-      users.foreach: row =>
+              WHERE departed_sessions.moved_at < excluded.moved_at""",
+      )(row => sql"(${row.id}, ${row.publicId}, ${row.toCell}, ${row.expiresAt}, ${row.movedAt})")
+      val lastNamed = users.groupBy(_.userId).values.map(_.last).toList
+      val departed = statements(lastNamed)(values =>
         sql"""INSERT INTO departed_users (user_id, to_cell, expires_at)
-              SELECT ${row.userId}, ${row.toCell}, ${row.expiresAt}
-              WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = ${row.userId})
-                AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_id = ${row.userId})
-              ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""".update.run()
+              SELECT v.user_id, v.to_cell, v.expires_at
+              FROM (VALUES $values) AS v(user_id, to_cell, expires_at)
+              WHERE NOT EXISTS (SELECT 1 FROM users WHERE users.id = v.user_id)
+                AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_departures.user_id = v.user_id)
+              ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""",
+      )(row => sql"(${row.userId}, ${row.toCell}, ${row.expiresAt})")
+      Pipeline.run(tokens ++ sessions ++ departed)
       if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then
         PostgresUserDepartureRepository.notifyAdded(users = users.map(_.userId), tokens = rows.tokens.nonEmpty, sessions = rows.sessions.nonEmpty)
 
@@ -277,6 +294,9 @@ object PostgresUserDepartureRepository:
   /** The most statements of one kind a pass of the cleanup runs: a pass deletes at most `CleanupBatch` times this many rows of a kind. */
   val CleanupBatchesPerPass: Int = 200
 
+  /** The most tombstones one statement of an import writes: five parameters each. */
+  val ImportRowsPerStatement: Int = 1000
+
   /** The most a count of the summary reads: see `summary`. */
   val SummaryCap: Int = 1000000
 
@@ -298,10 +318,11 @@ object PostgresUserDepartureRepository:
     val groups = users.grouped(UsersPerNotification).toList match
       case Nil => List(Nil)
       case several => several
-    groups.zipWithIndex.foreach: (group, index) =>
+    // One notification for each group (a payload has a limit), all of them in one message ([[Pipeline]]).
+    Pipeline.run(groups.zipWithIndex.map: (group, index) =>
       // The flags go with the first notification only.
       val items = (if index == 0 then flags else Nil) ++ group.map(user => s"u:$user")
-      sql"SELECT 1 FROM pg_notify($Channel, ${items.mkString(",")})".query[Int].run()
+      Step.run(sql"SELECT 1 FROM pg_notify($Channel, ${items.mkString(",")})"))
     ()
 
   /** What a notification of [[Channel]] says; none when it cannot be read, which is a reason to read everything again. */

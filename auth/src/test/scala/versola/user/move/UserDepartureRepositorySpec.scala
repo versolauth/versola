@@ -397,6 +397,37 @@ trait UserDepartureRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
           away.contains((DepartureState.Moved, "kz-3")),
         )
       },
+      test("a batch that names a key more than once stores what a row each would: the latest move's, and the last word about a user") {
+        val earlier = now.minusSeconds(100)
+        val rows = TombstoneRows(
+          tokens = List(
+            Tombstone.Token(tokenId(1), "kz-3", "app", now.plusSeconds(100), earlier),
+            Tombstone.Token(tokenId(1), "kz-4", "app", now.plusSeconds(200), now),
+            Tombstone.Token(tokenId(1), "kz-5", "app", now.plusSeconds(300), earlier),
+            Tombstone.Token(tokenId(2), "kz-3", "app", now.plusSeconds(100), now),
+          ),
+          sessions = List(
+            Tombstone.Session(tokenId(11), "v1.kz-1.sid-11", "kz-4", now.plusSeconds(200), now),
+            Tombstone.Session(tokenId(11), "v1.kz-1.sid-11", "kz-3", now.plusSeconds(100), earlier),
+          ),
+          users = List(
+            Tombstone.User(heirUserOne, "kz-3", now.plusSeconds(100)),
+            Tombstone.User(heirUserOne, "kz-4", now.plusSeconds(200)),
+          ),
+          next = None,
+        )
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.departures.importTombstones(rows, now)
+          tokens <- env.fixtures.tombstones
+          sessions <- env.fixtures.sessionTombstones
+          users <- env.fixtures.departedUsers
+        yield assertTrue(
+          tokens.toSet == Set((tokenId(1), "kz-4", now.plusSeconds(200)), (tokenId(2), "kz-3", now.plusSeconds(100))),
+          sessions == List((tokenId(11), "kz-4", now.plusSeconds(200))),
+          users == List((heirUserOne, "kz-4", now.plusSeconds(200))),
+        )
+      },
       test("an imported tombstone replaces the one that is stored under the same key") {
         for
           _ <- TestClock.setTime(now)
