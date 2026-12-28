@@ -8,7 +8,7 @@
 # Pinned by digest, not just `:25-jre` -- a floating tag would let an
 # upstream Temurin update silently change what a given Versola release
 # runs on, defeating the point of pinning the runtime at all. Bump this
-# deliberately when a new Java 25 patch/point release is wanted, not by
+# deliberately when a new Java 27 patch/point release is wanted, not by
 # surprise on a rebuild.
 #
 # See Dockerfile.auth's comment on the diagnostics-tools stage below: jcmd is
