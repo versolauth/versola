@@ -36,6 +36,10 @@ object SutSchema:
 
   case class SeededTable(owner: SchemaOwner, name: String, columns: List[SeededColumn])
 
+  /** A table as the pairs of column name and `udt_name` it is seeded with, in `COPY` order. */
+  private def table(owner: SchemaOwner, name: String)(columns: (String, String)*): SeededTable =
+    SeededTable(owner = owner, name = name, columns = columns.map(SeededColumn(_, _)).toList)
+
   /** `id` and `claims` are the only columns of `users` that are `NOT NULL` without a default, so
     * they are the only ones the seeder is obliged to write. `phone` is written because it is the
     * credential the campaign's login flows resolve the user by; `email`, `login`, `ui_locales`
@@ -46,14 +50,10 @@ object SutSchema:
     * claim, and 10M rows of synthetic JSONB would change the table's size and its TOAST
     * behaviour, which the capacity plan measures (design doc §5.3).
     */
-  val users: SeededTable = SeededTable(
-    owner = SchemaOwner.Auth,
-    name = "users",
-    columns = List(
-      SeededColumn("id", "uuid"),
-      SeededColumn("phone", "text"),
-      SeededColumn("claims", "jsonb"),
-    ),
+  val users: SeededTable = table(SchemaOwner.Auth, "users")(
+    "id" -> "uuid",
+    "phone" -> "text",
+    "claims" -> "jsonb",
   )
 
   /** `id` is `SERIAL` and therefore the one seeded column with a default -- it is left to the
@@ -65,26 +65,18 @@ object SutSchema:
     * answering `TemporaryExpired` for the whole cohort the moment the seeded timestamp passes.
     * Naming the column in the `COPY` is what keeps that decision visible.
     */
-  val userPasswords: SeededTable = SeededTable(
-    owner = SchemaOwner.Auth,
-    name = "user_passwords",
-    columns = List(
-      SeededColumn("user_id", "uuid"),
-      SeededColumn("password", "bytea"),
-      SeededColumn("salt", "bytea"),
-      SeededColumn("created_at", "timestamptz"),
-      SeededColumn("expires_at", "timestamptz"),
-    ),
+  val userPasswords: SeededTable = table(SchemaOwner.Auth, "user_passwords")(
+    "user_id" -> "uuid",
+    "password" -> "bytea",
+    "salt" -> "bytea",
+    "created_at" -> "timestamptz",
+    "expires_at" -> "timestamptz",
   )
 
-  val userRoles: SeededTable = SeededTable(
-    owner = SchemaOwner.Auth,
-    name = "user_roles",
-    columns = List(
-      SeededColumn("user_id", "uuid"),
-      SeededColumn("tenant_id", "text"),
-      SeededColumn("role_id", "text"),
-    ),
+  val userRoles: SeededTable = table(SchemaOwner.Auth, "user_roles")(
+    "user_id" -> "uuid",
+    "tenant_id" -> "text",
+    "role_id" -> "text",
   )
 
   /** `public_key` carries the COSE encoding of the P-256 public key, which is what auth stores
@@ -98,21 +90,17 @@ object SutSchema:
     * the registration ceremony's evidence, which a seeded credential never produced, and nothing
     * on the assertion path reads them.
     */
-  val passkeys: SeededTable = SeededTable(
-    owner = SchemaOwner.Auth,
-    name = "passkeys",
-    columns = List(
-      SeededColumn("id", "bytea"),
-      SeededColumn("user_id", "uuid"),
-      SeededColumn("public_key", "bytea"),
-      SeededColumn("signature_counter", "int8"),
-      SeededColumn("device_type", "text"),
-      SeededColumn("backed_up", "bool"),
-      SeededColumn("backup_eligible", "bool"),
-      SeededColumn("transports", "_text"),
-      SeededColumn("created_at", "timestamptz"),
-      SeededColumn("updated_at", "timestamptz"),
-    ),
+  val passkeys: SeededTable = table(SchemaOwner.Auth, "passkeys")(
+    "id" -> "bytea",
+    "user_id" -> "uuid",
+    "public_key" -> "bytea",
+    "signature_counter" -> "int8",
+    "device_type" -> "text",
+    "backed_up" -> "bool",
+    "backup_eligible" -> "bool",
+    "transports" -> "_text",
+    "created_at" -> "timestamptz",
+    "updated_at" -> "timestamptz",
   )
 
   /** A warm session's refresh token (dev spec §10 step 6), in auth's database.
@@ -122,44 +110,36 @@ object SutSchema:
     * lacks it. There is deliberately no foreign key from this table to `users`, which is why
     * [[SutWriter]] deletes it explicitly and before `users`.
     */
-  val refreshTokens: SeededTable = SeededTable(
-    owner = SchemaOwner.Auth,
-    name = "refresh_tokens",
-    columns = List(
-      SeededColumn("id", "bytea"),
-      SeededColumn("family_id", "text"),
-      SeededColumn("rotated_at", "timestamptz"),
-      SeededColumn("idempotency_key", "bytea"),
-      SeededColumn("session_id", "bytea"),
-      SeededColumn("public_session_id", "text"),
-      SeededColumn("user_id", "uuid"),
-      SeededColumn("client_id", "text"),
-      SeededColumn("audience", "_text"),
-      SeededColumn("scope", "_text"),
-      SeededColumn("issued_at", "timestamptz"),
-      SeededColumn("expires_at", "timestamptz"),
-      SeededColumn("requested_claims", "jsonb"),
-      SeededColumn("ui_locales", "_text"),
-      SeededColumn("nonce", "text"),
-      SeededColumn("acr", "text"),
-      SeededColumn("amr", "jsonb"),
-      SeededColumn("auth_time", "timestamptz"),
-      SeededColumn("cnf", "jsonb"),
-      SeededColumn("authorization_details", "_jsonb"),
-    ),
+  val refreshTokens: SeededTable = table(SchemaOwner.Auth, "refresh_tokens")(
+    "id" -> "bytea",
+    "family_id" -> "text",
+    "rotated_at" -> "timestamptz",
+    "idempotency_key" -> "bytea",
+    "session_id" -> "bytea",
+    "public_session_id" -> "text",
+    "user_id" -> "uuid",
+    "client_id" -> "text",
+    "audience" -> "_text",
+    "scope" -> "_text",
+    "issued_at" -> "timestamptz",
+    "expires_at" -> "timestamptz",
+    "requested_claims" -> "jsonb",
+    "ui_locales" -> "_text",
+    "nonce" -> "text",
+    "acr" -> "text",
+    "amr" -> "jsonb",
+    "auth_time" -> "timestamptz",
+    "cnf" -> "jsonb",
+    "authorization_details" -> "_jsonb",
   )
 
   /** Central's routing index (§10 step 5). Written directly rather than through the outbox: the
     * outbox exists to carry a user central created to auth, and the seeder writes both sides
     * itself, so there is nothing left to dispatch.
     */
-  val userIndex: SeededTable = SeededTable(
-    owner = SchemaOwner.Central,
-    name = "user_index",
-    columns = List(
-      SeededColumn("id", "uuid"),
-      SeededColumn("phone", "text"),
-    ),
+  val userIndex: SeededTable = table(SchemaOwner.Central, "user_index")(
+    "id" -> "uuid",
+    "phone" -> "text",
   )
 
   /** Write order, and therefore also the reverse of the delete order. `users` first because

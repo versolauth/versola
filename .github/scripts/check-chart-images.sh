@@ -86,35 +86,44 @@ image_exists() {
 failed=0
 checked=0
 
-for chart in "${charts[@]}"; do
+# Looks one image reference up in the registry, and records a missing one as a failure.
+check_image() {
+  local ref="$1" name="${1#"${REGISTRY_HOST}"/}"
+  checked=$((checked + 1))
+  if image_exists "${name%:*}" "${name##*:}"; then
+    echo "    ok      ${ref}"
+  else
+    echo "    MISSING ${ref}" >&2
+    failed=1
+  fi
+}
+
+# Renders one chart with its placeholder values and checks every image it names.
+check_chart() {
+  local chart="$1" app_version flag rendered images ref values=()
   app_version="$(helm show chart "$chart" | sed -nE 's/^appVersion:[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/p')"
   echo "==> ${chart} (appVersion ${app_version})"
 
-  values=()
   while IFS= read -r flag; do
-    [ -n "$flag" ] && values+=("$flag")
+    [ -z "$flag" ] || values+=("$flag")
   done < <(placeholder_values "$chart")
 
+  # Assigned on its own line so that a failed render stops the script instead of reading as "no images".
   rendered="$(helm template check "$chart" ${values[@]+"${values[@]}"})"
   images="$(ghcr_images <<<"$rendered")"
   if [ -z "$images" ]; then
     echo "    no ${REGISTRY_HOST} images rendered -- check the chart or this script's parsing" >&2
     failed=1
-    continue
+    return
   fi
 
   while IFS= read -r ref; do
-    path="${ref#"${REGISTRY_HOST}"/}"
-    repo="${path%:*}"
-    tag="${path##*:}"
-    checked=$((checked + 1))
-    if image_exists "$repo" "$tag"; then
-      echo "    ok      ${ref}"
-    else
-      echo "    MISSING ${ref}" >&2
-      failed=1
-    fi
+    check_image "$ref"
   done <<<"$images"
+}
+
+for chart in "${charts[@]}"; do
+  check_chart "$chart"
 done
 
 echo

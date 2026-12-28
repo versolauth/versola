@@ -131,8 +131,11 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       ),
     )
 
-  private def material(generated: TestCertificates.Generated): PrivateClientCertificate.Material =
-    PrivateClientCertificate(generated.bundle).material.fold(reason => throw IllegalStateException(reason), identity)
+  private def callerWith(generated: TestCertificates.Generated): NativeAuthClient.Caller =
+    NativeAuthClient.Caller(
+      clientId = MobileApp,
+      certificate = PrivateClientCertificate(generated.bundle).material.fold(reason => throw IllegalStateException(reason), identity),
+    )
 
   private def form(fields: (String, String)*) = Form(fields.map((name, value) => FormField.simpleField(name, value))*)
 
@@ -155,9 +158,9 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString))
-          relayed <- client.token(
-            MobileApp,
-            material(clientCertificate),
+          relayed <- client.post(
+            NativeAuthClient.Endpoint.Token,
+            callerWith(clientCertificate),
             form("grant_type" -> "refresh_token", "refresh_token" -> "rt"),
             Headers(Header.Custom("DPoP", Proof)),
           )
@@ -181,8 +184,13 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString))
-          _ <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
-          _ <- client.revoke(MobileApp, material(clientCertificate), form("token" -> "rt"), Headers(Header.Custom("DPoP", Proof)))
+          _ <- client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty)
+          _ <- client.post(
+            NativeAuthClient.Endpoint.Revocation,
+            callerWith(clientCertificate),
+            form("token" -> "rt"),
+            Headers(Header.Custom("DPoP", Proof)),
+          )
           seen <- listening.seen.get
         yield assertTrue(seen.map(_.path) == List("/par", "/revoke"), seen.head.proof.isEmpty, seen(1).proof.contains(Proof))
     },
@@ -190,7 +198,12 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString))
-          _ <- client.par(MobileApp, material(clientCertificate), form("client_id" -> MobileApp, "scope" -> "openid"))
+          _ <- client.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            callerWith(clientCertificate),
+            form("client_id" -> MobileApp, "scope" -> "openid"),
+            Headers.empty,
+          )
           seen <- listening.seen.get
         yield assertTrue(seen.head.body == "client_id=mobile-app&scope=openid")
     },
@@ -199,7 +212,8 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
         for
           other <- write(listening.directory, "other.crt", TestCertificates.generate(subject = "CN=impostor").certificatePem)
           client <- authClient(listening, Set(other.toString))
-          outcome <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          outcome <-
+            client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty).exit
           seen <- listening.seen.get
         yield assertTrue(outcome.isFailure, seen.isEmpty)
     },
@@ -210,7 +224,8 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
         for
           other <- write(listening.directory, "outgoing.crt", TestCertificates.generate(subject = "CN=outgoing").certificatePem)
           client <- authClient(listening, Set(other.toString, listening.serverPin.toString))
-          relayed <- client.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
+          relayed <-
+            client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty)
         yield assertTrue(relayed.status == Status.BadRequest)
     },
     test("a pinned listener whose certificate does not name the host dialled is not spoken to") {
@@ -219,8 +234,10 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           pins = Set(listening.serverPin.toString)
           named <- authClient(listening, pins, host = "localhost")
           unnamed <- authClient(listening, pins, host = "127.0.0.1")
-          reached <- named.par(MobileApp, material(clientCertificate), form("scope" -> "openid"))
-          refused <- unnamed.par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          reached <-
+            named.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty)
+          refused <-
+            unnamed.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty).exit
           seen <- listening.seen.get
         yield assertTrue(reached.status == Status.BadRequest, refused.isFailure, seen.size == 1)
     },
@@ -228,7 +245,8 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString))
-          outcome <- client.par(MobileApp, material(strangerCertificate), form("scope" -> "openid")).exit
+          outcome <-
+            client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(strangerCertificate), form("scope" -> "openid"), Headers.empty).exit
           seen <- listening.seen.get
         yield assertTrue(outcome.isFailure, seen.isEmpty)
     },
@@ -236,7 +254,7 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString), CookiePrefix)
-          relayed <- client.revoke(MobileApp, material(clientCertificate), form("token" -> "rt"), Headers.empty)
+          relayed <- client.post(NativeAuthClient.Endpoint.Revocation, callerWith(clientCertificate), form("token" -> "rt"), Headers.empty)
           response = relayed.toResponse
         yield assertTrue(
           relayed.headers.get("Set-Cookie").isDefined,
@@ -248,8 +266,12 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
       secured: listening =>
         for
           client <- authClient(listening, Set(listening.serverPin.toString), OversizePrefix)
-          relayed <- client.token(MobileApp, material(clientCertificate), form("grant_type" -> "refresh_token"), Headers.empty)
+          relayed <- client.post(NativeAuthClient.Endpoint.Token, callerWith(clientCertificate), form("grant_type" -> "refresh_token"), Headers.empty)
         yield assertTrue(relayed.body.size == OversizeBytes)
+    },
+    test("a caller printed by accident does not show its private key") {
+      val printed = callerWith(clientCertificate).toString
+      assertTrue(printed.contains(MobileApp), !printed.contains("PRIVATE KEY"))
     },
     test("without a native block there is nothing to call") {
       secured: listening =>
@@ -257,7 +279,9 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           http <- Client.default.build.map(_.get[Client])
           files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
           bare = edgeConfig(listening, Set.empty).copy(native = None)
-          outcome <- NativeAuthClient.Impl(http, bare, files).par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          client = NativeAuthClient.Impl(http, bare, files)
+          outcome <-
+            client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty).exit
         yield assertTrue(outcome.causeOption.flatMap(_.failureOption).contains(NativeAuthClient.NotConfigured))
     },
   ) @@ TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.silentLogging

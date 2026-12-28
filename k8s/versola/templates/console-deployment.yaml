@@ -47,18 +47,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /* Placement: the component's own value if set, otherwise global's. A replacement, not a merge. */}}
-      {{- with (.Values.console.nodeSelector | default .Values.global.nodeSelector) }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with (.Values.console.tolerations | default .Values.global.tolerations) }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with (.Values.console.affinity | default .Values.global.affinity) }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
+      {{- with (include "versola.placement" (dict "root" $ "own" .Values.console) | trim) }}
+      {{- . | nindent 6 }}
       {{- end }}
       terminationGracePeriodSeconds: {{ .Values.console.terminationGracePeriodSeconds }}
       {{- with (include "versola.podSecurityContext" (dict "root" $ "override" .Values.console.podSecurityContext) | trim) }}

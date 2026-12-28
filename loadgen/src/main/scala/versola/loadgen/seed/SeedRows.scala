@@ -1,8 +1,9 @@
 package versola.loadgen.seed
 
-import versola.loadgen.model.{CredentialKind, Platform, SessionKind, VirtualUser}
+import versola.loadgen.model.{CredentialKind, Platform, SessionKind, UserRole, VirtualUser}
 import versola.loadgen.provision.CampaignBlueprint
 import versola.loadgen.store.StoreCodes
+import versola.util.Base64
 
 import java.time.Instant
 import java.util.UUID
@@ -36,7 +37,7 @@ case class SeededUser(
   */
 object SeedRows:
 
-  /** `role_id` comes from [[versola.loadgen.provision.CampaignBlueprint]]'s constants rather than
+  /** `role_id` comes from [[CampaignBlueprint]]'s constants rather than
     * from HOCON, because the campaign's two roles are the definition of the campaign and the
     * provisioner writes them into central from the same constants. A seeder with its own copy in
     * config could grant a role that does not exist, which central would accept here (there is no
@@ -44,10 +45,9 @@ object SeedRows:
     * that logs in and then 403s on everything.
     */
   def userRole(user: VirtualUser): String =
-    import versola.loadgen.model.UserRole
     user.role match
-      case UserRole.RetailUser => versola.loadgen.provision.CampaignBlueprint.retailUserRoleId
-      case UserRole.RetailBasic => versola.loadgen.provision.CampaignBlueprint.retailBasicRoleId
+      case UserRole.RetailUser => CampaignBlueprint.retailUserRoleId
+      case UserRole.RetailBasic => CampaignBlueprint.retailBasicRoleId
 
   /** `users (id, phone, claims)` */
   def users(seeded: SeededUser): String =
@@ -126,11 +126,11 @@ object SeedRows:
     val cnf = material.dpopJkt.map(jkt => "{\"jkt\":\"" + jkt + "\"}")
     val identity = CopyRow.empty
       .bytes(material.tokenMac)
-      .text(base64Url(material.familyId))
+      .text(Base64.urlEncode(material.familyId))
       .nullValue() // rotated_at
       .nullValue() // idempotency_key
       .bytes(material.sessionMac)
-      .text(base64Url(material.publicSessionId))
+      .text(Base64.urlEncode(material.publicSessionId))
       .uuid(seeded.sutUserId)
       .text(clientId)
     val grant = identity
@@ -166,7 +166,7 @@ object SeedRows:
       .long(user.id)
       .short(StoreCodes.sessionKind.encode(SessionKind.MobileToken))
       .text(clientId)
-      .text(base64Url(material.rawToken))
+      .text(Base64.urlEncode(material.rawToken))
     // edge_cookie and sso_session: a mobile session has neither.
     nulls(session, 2)
       .instant(now)
@@ -252,8 +252,7 @@ object SeedRows:
   /** Base64url, matching `SoftAuthenticator`'s `Credential.id` -- the driver compares the
     * credential id auth echoes in the assertion options against this string.
     */
-  def credentialIdOf(passkey: PasskeyMaterial): String =
-    java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(passkey.credentialId)
+  def credentialIdOf(passkey: PasskeyMaterial): String = Base64.urlEncode(passkey.credentialId)
 
   /** Which cohorts need which credential, in one place so the writer and the planner cannot
     * disagree about whether a user has a password.
@@ -261,9 +260,6 @@ object SeedRows:
   def needsPassword(user: VirtualUser): Boolean = user.credential == CredentialKind.OtpPassword
 
   def needsPasskey(user: VirtualUser): Boolean = user.credential == CredentialKind.Passkey
-
-  private def base64Url(bytes: Array[Byte]): String =
-    java.util.Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
 
   private def nulls(row: CopyRow, count: Int): CopyRow =
     (0 until count).foldLeft(row)((current, _) => current.nullValue())

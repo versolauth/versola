@@ -46,6 +46,16 @@ object SecurityProfileApiSpec extends CentralApiSpec:
       result <- central.post(clients, client).flatMap(use).ensuring(central.delete(clients, "clientId" -> id).ignore)
     yield result
 
+  /** Central's answer to registering a client in a new FAPI 2.0 tenant; neither outlives the call.
+    * `client` is given the id to register under and the tenant's, in that order. */
+  private def registrationInNewTenant(
+      central: CentralApi,
+      idPrefix: String,
+  )(client: (String, String) => Task[Json.Obj]): Task[ApiResult] =
+    CentralApi.id(idPrefix).flatMap: clientId =>
+      withNewTenant(central): tenantId =>
+        client(clientId, tenantId).flatMap(registering(central, _)(ZIO.succeed(_)))
+
   /** Points the tenant at the header its proxy forwards a client certificate in, changing nothing else of its settings. */
   private def setMtlsHeader(central: CentralApi, tenantId: String): Task[Unit] =
     for
@@ -87,9 +97,8 @@ object SecurityProfileApiSpec extends CentralApiSpec:
     test("a FAPI 2.0 tenant names every violation of a client_secret client with bearer tokens and no PAR") {
       for
         central <- api
-        clientId <- CentralApi.id("e2e-secret")
-        refused <- withNewTenant(central): tenantId =>
-          registering(central, Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect)))(ZIO.succeed(_))
+        refused <- registrationInNewTenant(central, "e2e-secret"): (clientId, tenantId) =>
+          ZIO.succeed(Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect)))
       yield assertTrue(
         refused.status == Status.BadRequest,
         refused.body.contains("not client_secret"),
@@ -100,27 +109,22 @@ object SecurityProfileApiSpec extends CentralApiSpec:
     test("a FAPI 2.0 tenant refuses a public client") {
       for
         central <- api
-        clientId <- CentralApi.id("e2e-public")
-        refused <- withNewTenant(central): tenantId =>
-          registering(central, Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect), authMethod = "none"))(ZIO.succeed(_))
+        refused <- registrationInNewTenant(central, "e2e-public"): (clientId, tenantId) =>
+          ZIO.succeed(Fixtures.client(clientId, tenantId = tenantId, redirectUris = Set(HttpsRedirect), authMethod = "none"))
       yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("not none"))
     },
     test("a FAPI 2.0 tenant refuses a private-use redirect scheme before it looks at anything else of the client") {
       for
         central <- api
-        clientId <- CentralApi.id("e2e-scheme")
-        signer <- AssertionSigner.make
-        refused <- withNewTenant(central): tenantId =>
-          registering(central, conformantClient(clientId, tenantId, signer, redirectUri = PrivateUseRedirect))(ZIO.succeed(_))
+        refused <- registrationInNewTenant(central, "e2e-scheme"): (clientId, tenantId) =>
+          AssertionSigner.make.map(conformantClient(clientId, tenantId, _, redirectUri = PrivateUseRedirect))
       yield assertTrue(refused.status == Status.BadRequest, refused.body.contains("private-use schemes are not accepted"))
     },
     test("a FAPI 2.0 tenant accepts a conformant client") {
       for
         central <- api
-        clientId <- CentralApi.id("e2e-conformant")
-        signer <- AssertionSigner.make
-        created <- withNewTenant(central): tenantId =>
-          registering(central, conformantClient(clientId, tenantId, signer))(ZIO.succeed(_))
+        created <- registrationInNewTenant(central, "e2e-conformant"): (clientId, tenantId) =>
+          AssertionSigner.make.map(conformantClient(clientId, tenantId, _))
       yield assertTrue(created.status == Status.Created)
     },
     // Bootstrap does exactly this: names the header and registers a certificate client straight after. Registration
@@ -128,10 +132,8 @@ object SecurityProfileApiSpec extends CentralApiSpec:
     test("a tls_client_auth client registers right after the tenant is told where to read the certificate from") {
       for
         central <- api
-        clientId <- CentralApi.id("e2e-mtls")
-        created <- withNewTenant(central): tenantId =>
-          setMtlsHeader(central, tenantId) *> registering(
-            central,
+        created <- registrationInNewTenant(central, "e2e-mtls"): (clientId, tenantId) =>
+          setMtlsHeader(central, tenantId).as:
             Fixtures.client(
               id = clientId,
               tenantId = tenantId,
@@ -141,8 +143,7 @@ object SecurityProfileApiSpec extends CentralApiSpec:
               mtlsAuth = Some(Fixtures.mutualTlsAuth("subject_dn", "CN=e2e-mtls-client")),
               certificateBoundAccessTokens = true,
               requirePushedAuthorizationRequests = true,
-            ),
-          )(ZIO.succeed(_))
+            )
       yield assertTrue(created.status == Status.Created)
     },
     test("a FAPI 2.0 tenant refuses a patch that takes a client out of the profile, and accepts one that does not") {
