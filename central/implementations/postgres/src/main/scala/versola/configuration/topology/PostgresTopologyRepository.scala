@@ -20,7 +20,7 @@ import versola.central.configuration.topology.{
   TopologyRepository,
 }
 import versola.central.users.RetiredCell
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.json.ast.Json
 import zio.{Duration, Task, ZIO, ZLayer, durationInt}
 
@@ -236,18 +236,24 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
               ON CONFLICT (cell_id) DO UPDATE SET heir = excluded.heir, retired_at = excluded.retired_at""".update.run()
         RetireResult.Retired
 
-  /** One transaction at REPEATABLE READ: the five tables are read from one snapshot. */
+  /** One transaction at REPEATABLE READ: the five tables are read from one snapshot, and in one message ([[Pipeline]]). */
   override def getTopology: Task[Topology] =
+    val partitions = Step.query[PartitionRecord](sql"SELECT id FROM partitions ORDER BY id")
+    val regions = Step.query[RegionRecord](sql"SELECT id, partition_id FROM regions ORDER BY id")
+    val cells = Step.query[CellRecord](sql"""
+      SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+      FROM cells ORDER BY id
+    """)
+    val edgeRegions = Step.query[(EdgeId, RegionId)](sql"SELECT id, region_id FROM edges WHERE region_id IS NOT NULL")
+    val retired = Step.query[RetiredCell](sql"SELECT cell_id, heir, retired_at, release_ordered_at FROM retired_cells ORDER BY cell_id")
     xa.repeatableRead.transactMeasured("get-topology"):
+      val found = Pipeline.run(List(partitions, regions, cells, edgeRegions, retired))
       Topology(
-        partitions = sql"SELECT id FROM partitions ORDER BY id".query[PartitionRecord].run(),
-        regions = sql"SELECT id, partition_id FROM regions ORDER BY id".query[RegionRecord].run(),
-        cells = sql"""
-          SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
-          FROM cells ORDER BY id
-        """.query[CellRecord].run(),
-        edgeRegions = sql"SELECT id, region_id FROM edges WHERE region_id IS NOT NULL".query[(EdgeId, RegionId)].run().toMap,
-        retired = sql"SELECT cell_id, heir, retired_at, release_ordered_at FROM retired_cells ORDER BY cell_id".query[RetiredCell].run(),
+        partitions = found(partitions),
+        regions = found(regions),
+        cells = found(cells),
+        edgeRegions = found(edgeRegions).toMap,
+        retired = found(retired),
       )
 
   override def getEdgeRegions: Task[Map[EdgeId, RegionId]] =

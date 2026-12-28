@@ -2,8 +2,8 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.user.move.RoundTrips
 import versola.util.postgres.PostgresSpec
+import versola.util.postgres.RoundTrips
 import zio.*
 import zio.test.*
 

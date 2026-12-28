@@ -1,8 +1,7 @@
-package versola.user.move
+package versola.util.postgres
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.zaxxer.hikari.HikariDataSource
-import versola.util.postgres.{PostgresHikariDataSource, PostgresSpec}
 import zio.*
 
 import java.io.PrintWriter

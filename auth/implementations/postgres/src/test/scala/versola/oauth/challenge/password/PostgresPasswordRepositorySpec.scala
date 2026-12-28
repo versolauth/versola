@@ -2,11 +2,13 @@ package versola.oauth.challenge.password
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
+import versola.oauth.challenge.password.model.PasswordChangeEffect
 import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.oauth.session.PostgresSessionRepository
 import versola.user.move.PostgresDepartureFixtures
-import versola.util.postgres.PostgresSpec
-import zio.{ZIO, ZLayer}
+import versola.util.postgres.{PostgresSpec, RoundTrips}
+import zio.test.*
+import zio.{Clock, ZIO, ZLayer}
 
 import java.util.UUID
 
@@ -36,3 +38,47 @@ object PostgresPasswordRepositorySpec extends PostgresSpec, PasswordRepositorySp
             (${(userAgentId2: UUID)}, ${(userId2: UUID)}, 'desktop', TIMESTAMP '2020-01-01 00:00:00+00', TIMESTAMP '2100-01-01 00:00:00+00')
         """.update.run()
     }.unit
+
+  override def implementationCases(env: PasswordRepositorySpec.Env) =
+    List(
+      test("a password is stored in two messages: the fence with the history lock and the history, then every write; a temporary one in one") {
+        val counting = PostgresPasswordRepository(RoundTrips.shared)
+        for
+          now <- Clock.instant
+          first <- RoundTrips.counted(
+            counting.create(
+              userId = userId1,
+              password = pass(1),
+              salt = salt(1),
+              historySize = 1,
+              numDifferent = 1,
+              expectedHead = None,
+              change = PasswordChangeEffect.Untouched,
+            ),
+          )
+          head <- env.repository.list(userId1).map(_.map(_.id).maxOption)
+          // with a history to prune: the same two messages
+          second <- RoundTrips.counted(
+            counting.create(
+              userId = userId1,
+              password = pass(2),
+              salt = salt(2),
+              historySize = 1,
+              numDifferent = 1,
+              expectedHead = head,
+              change = PasswordChangeEffect.Untouched,
+            ),
+          )
+          temporary <- RoundTrips.counted(
+            counting.createTemporary(userId1, pass(3), salt(3), now.plusSeconds(3600), PasswordChangeEffect.Untouched),
+          )
+          stored <- env.repository.list(userId1)
+        yield assertTrue(
+          first._1 == 3,
+          second._1 == 3,
+          temporary._1 == 2,
+          stored.count(_.expiresAt.isEmpty) == 1,
+          stored.count(_.expiresAt.isDefined) == 1,
+        )
+      },
+    )

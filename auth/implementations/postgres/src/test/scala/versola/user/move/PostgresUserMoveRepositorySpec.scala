@@ -17,7 +17,7 @@ import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.Written
 import versola.user.move.UserMoveRepositorySpec.*
 import versola.util.MAC
-import versola.util.postgres.{BasicCodecs, PostgresSpec}
+import versola.util.postgres.{BasicCodecs, PostgresSpec, RoundTrips}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import versola.util.{Salt, Secret}
 import zio.json.EncoderOps

@@ -97,6 +97,14 @@ object PipelineSpec extends PostgresSpec:
         (results(low), results(high))
       }.map((first, second) => assertTrue(first == Vector(7), second == Vector(79999)))
     },
+    test("a setting made by a step holds for the steps after it in the message: a statement timeout stops a later statement") {
+      inTransaction {
+        try
+          Pipeline.run(List(Step.update(sql"SET LOCAL statement_timeout = '100ms'"), Step.run(sql"SELECT pg_sleep(5)")))
+          None
+        catch case failure: SQLException => sqlState(failure)
+      }.map(state => assertTrue(state.contains("57014"))) // query_canceled
+    },
     test("no steps are no statement, and the result of a step that was not run is not there") {
       val notRun = labelOf(1)
       inTransaction {

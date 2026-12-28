@@ -5,7 +5,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.EdgeId
 import versola.central.configuration.topology.{CellHandoffKey, TopologyRepositorySpec}
 import versola.configuration.edges.PostgresEdgeRepository
-import versola.util.postgres.{NotificationEvent, PostgresNotificationListener, PostgresSpec}
+import versola.util.postgres.{NotificationEvent, PostgresNotificationListener, PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
@@ -39,6 +39,14 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
 
   private def cases(env: TopologyRepositorySpec.Env) =
     List(
+      test("the topology is read in one message, its five tables from one snapshot, and the commit") {
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          counted <- RoundTrips.counted(PostgresTopologyRepository(RoundTrips.shared).getTopology)
+          plain <- env.repository.getTopology
+        yield assertTrue(counted == (2, plain), plain.regions.exists(_.id == almaty.id))
+      },
       test("two instances that both found a cell due add one key between them: the one that waited for the lock asks again, and finds the other's") {
         for
           xa <- ZIO.service[TransactorZIO]

@@ -8,9 +8,10 @@ import versola.oauth.revocation.PostgresAuthRevocationRepository
 import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.model.{PriorSession, RefreshTokenFamilyId, RefreshTokenRecord}
 import versola.user.model.UserId
-import versola.user.move.{PostgresDepartureFixtures, RoundTrips}
+import versola.user.move.PostgresDepartureFixtures
 import versola.util.MAC
 import versola.util.postgres.PostgresSpec
+import versola.util.postgres.RoundTrips
 import versola.util.revocation.{Revocation, RevocationKey}
 import zio.*
 import zio.test.*

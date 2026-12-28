@@ -10,7 +10,7 @@ import versola.oauth.session.model.SessionRecord
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.FencedUser
 import versola.user.move.{DepartureRefusal, UserWriteFence}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import versola.util.{Salt, Secret}
 import zio.prelude.EqualOps
 import zio.{Clock, IO, Task, ZLayer}
@@ -52,9 +52,24 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       expectedHead: Option[Long],
       change: PasswordChangeEffect,
   ): IO[Throwable | DepartureRefusal | PasswordReuseError | PasswordHistoryChanged.type, List[SessionRecord]] =
+    // The lock of the user's password history, and the history read behind it. Both are sent with the fence, in its round trip.
+    val historyLock = Step.run(
+      sql"SELECT 1 FROM pg_advisory_xact_lock(${PostgresPasswordRepository.PasswordHistoryLockNamespace}, hashtext(${userId.toString}))",
+    )
+    // Only permanent passwords count toward history and reuse checks.
+    // Order by id (SERIAL), not created_at: id is assigned at INSERT inside the serialized
+    // section, so it reflects the true commit order. `now` is captured before the advisory
+    // lock, so created_at values of two contending changes can be inverted relative to commit
+    // order — ordering by id keeps reuse/prune correct under contention.
+    val history = Step.query[PasswordRecord](sql"""
+      SELECT id, user_id, password, salt, created_at, expires_at
+      FROM user_passwords
+      WHERE user_id = $userId AND expires_at IS NULL
+      ORDER BY id DESC
+    """)
     for
       now <- Clock.instant
-      result <- UserWriteFence.transactMeasured(xa, "create-password")(userId) {
+      result <- UserWriteFence.transactWith(xa, "create-password")(userId)(historyLock, history) { found =>
         // Serialise concurrent password changes for the same user. The transaction runs at
         // READ COMMITTED, so FOR UPDATE alone cannot stop a second, concurrent change from
         // missing the not-yet-visible insert of the first (phantom read); it also would not
@@ -68,39 +83,24 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
         // Password history has no such anchor (two different passwords are both valid rows) and
         // the empty-history case has nothing to lock, so we serialise on the user id instead.
         //
-        // The SELECT result (a single dummy row) is intentionally ignored; we call it only to
-        // acquire the lock.
-        sql"SELECT 1 FROM pg_advisory_xact_lock(${PostgresPasswordRepository.PasswordHistoryLockNamespace}, hashtext(${userId.toString}))"
-          .query[Int].run()
-
-        // Only permanent passwords count toward history and reuse checks.
-        // Order by id (SERIAL), not created_at: id is assigned at INSERT inside the serialized
-        // section, so it reflects the true commit order. `now` is captured before the advisory
-        // lock, so created_at values of two contending changes can be inverted relative to commit
-        // order — ordering by id keeps reuse/prune correct under contention.
-        val permanents = sql"""
-          SELECT id, user_id, password, salt, created_at, expires_at
-          FROM user_passwords
-          WHERE user_id = $userId AND expires_at IS NULL
-          ORDER BY id DESC
-        """.query[PasswordRecord].run()
+        // The lock's result is intentionally ignored; it is run only to acquire the lock. It is a statement of its own in the message
+        // (`historyLock`, then `history`), so the read that follows it starts once the lock is held.
+        val permanents = found(history)
 
         // The service checked reuse before this transaction, so a change that committed since then
         // makes that check stale: refuse, and the service checks again against the new history.
         if permanents.headOption.map(_.id) != expectedHead then Left(PasswordHistoryChanged)
         else {
-          // Remove any temporary passwords so they are never part of history
-          sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
-           """.update.run()
-
-          sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
-              VALUES ($userId, $password, $salt, $now, NULL)
-           """.update.run()
-
-          val toDelete = permanents.drop(historySize - 1)
-          if toDelete.nonEmpty then
-            val ids = toDelete.map(_.id)
-            sql"""DELETE FROM user_passwords WHERE id = ANY($ids)""".update.run()
+          val toDelete = permanents.drop(historySize - 1).map(_.id)
+          // What is written is known once the history is: one message.
+          Pipeline.run(
+            List(
+              // Remove any temporary passwords so they are never part of history
+              Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL"),
+              Step.update(sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
+                                VALUES ($userId, $password, $salt, $now, NULL)"""),
+            ) ++ Option.when(toDelete.nonEmpty)(Step.update(sql"DELETE FROM user_passwords WHERE id = ANY($toDelete)")),
+          )
           Right(apply(now, change))
         }
       }.absolve
@@ -114,17 +114,14 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       change: PasswordChangeEffect,
   ): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "create-temporary-password")(userId) {
+      // Both statements are known before anything is read, so they are sent with the fence: a user who is leaving or moved has them
+      // rolled back with the transaction.
+      UserWriteFence.transactWith(xa, "create-temporary-password")(userId)(
         // Remove any existing temporary for this user (at most one temp at a time)
-        sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
-           """.update.run()
-
-        sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
-              VALUES ($userId, $passwordHash, $salt, $now, $expiresAt)
-           """.update.run()
-
-        apply(now, change)
-      }
+        Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL"),
+        Step.update(sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
+                          VALUES ($userId, $passwordHash, $salt, $now, $expiresAt)"""),
+      )(_ => apply(now, change))
 
   /** What the password being stored does to the user's tokens and sessions, in the password's transaction. */
   private def apply(now: Instant, change: PasswordChangeEffect)(using DbCon, FencedUser): List[SessionRecord] =

@@ -108,19 +108,20 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
 
   override def forget(id: UserAgentId, userId: UserId): IO[Throwable | DepartureRefusal, Boolean] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "forget-user-agent")(userId):
-        sql"""
+      // Three statements that are known before anything is read, sent with the fence in its round trip.
+      val forgotten = Step.update(sql"DELETE FROM user_agents WHERE id = $id AND user_id = $userId")
+      UserWriteFence.transactWith(xa, "forget-user-agent")(userId)(
+        Step.update(sql"""
           UPDATE refresh_tokens SET expires_at = $now
           WHERE expires_at > $now
             AND session_id IN (SELECT id FROM sso_sessions WHERE user_agent_id = $id AND user_id = $userId)
-        """.update.run()
-        sql"""
+        """),
+        Step.update(sql"""
           UPDATE sso_sessions SET expires_at = $now
           WHERE user_agent_id = $id AND user_id = $userId AND expires_at > $now
-        """.update.run()
-        sql"""
-          DELETE FROM user_agents WHERE id = $id AND user_id = $userId
-        """.update.run() > 0
+        """),
+        forgotten,
+      )(_(forgotten) > 0)
 
 object PostgresUserAgentRepository:
   /** Signals, from inside the transaction of `touch`, that the user agent is another user's, whose fence it does not hold. */
