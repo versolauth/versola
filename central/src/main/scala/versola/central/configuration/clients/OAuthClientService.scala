@@ -796,20 +796,17 @@ object OAuthClientService:
       * switch has to be held to the profile the switch just stored, which the cache may not carry yet.
       */
     private def validateRedirectUris(tenantId: Option[TenantId], uris: Set[RedirectUri]): IO[InvalidConsentUri | Throwable, Unit] =
-      def refusals(allowPrivateUseSchemes: Boolean): List[InvalidConsentUri] =
-        uris.toList.map(_.toString).sorted.flatMap: uri =>
-          RedirectUri.validateForRegistration(uri, allowPrivateUseSchemes).left.toOption
-            .map(reason => InvalidConsentUri("redirectUris", s"'$uri': $reason"))
-
-      val strict = refusals(allowPrivateUseSchemes = false)
-      if strict.isEmpty then ZIO.unit
-      else
-        ZIO.foreach(tenantId)(challengeSettingsService.getSecurityProfile)
-          .map(_.getOrElse(ChallengeSettingsRecord.DefaultSecurityProfile))
-          .flatMap: profile =>
-            // Under any profile but `standard` the strict result already is the answer.
-            val remaining = if profile == SecurityProfile.standard then refusals(allowPrivateUseSchemes = true) else strict
-            ZIO.foreachDiscard(remaining.headOption)(ZIO.fail(_))
+      val strictlyInvalid = uris.filter(RedirectUri.validateForRegistration(_).isLeft)
+      ZIO.unless(strictlyInvalid.isEmpty):
+        for
+          profile <- ZIO.foreach(tenantId)(challengeSettingsService.getSecurityProfile)
+            .map(_.getOrElse(ChallengeSettingsRecord.DefaultSecurityProfile))
+          allowPrivateUseSchemes = profile == SecurityProfile.standard
+          _ <- ZIO.foreachDiscard(strictlyInvalid): uri =>
+            ZIO.fromEither(RedirectUri.validateForRegistration(uri, allowPrivateUseSchemes))
+              .mapError(reason => InvalidConsentUri("redirectUris", s"'$uri': $reason"))
+        yield ()
+      .unit
 
     /** Unlike `logoUri`/`policyUri`/`tosUri` (browser-loaded consent links, HTTPS-only), a
       * logout notification URI may target `http://localhost` for local development - matching

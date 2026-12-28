@@ -148,6 +148,40 @@ object JarFlowSpec extends E2ESpec:
     ZIO.attempt(String(Base64.getUrlDecoder.decode(jwt.split('.')(1)), StandardCharsets.UTF_8))
       .flatMap(json => ZIO.fromEither(json.fromJson[Json.Obj]).mapError(RuntimeException(_)))
 
+  /** What `/authorize` answers a request object it refuses with, whatever rule the object broke: auth deliberately names
+    * no rule on the wire (`Error.InvalidRequestObject`), the cause is only in its log and audit trail. So what is
+    * asserted is the code and description RFC 9101 §6.2 gives, which a refusal for any other reason (an unknown
+    * client is `invalid_request` / `Bad Request`) does not carry. */
+  private val InvalidObject =
+    ("invalid_request_object", "The request parameter does not contain a valid Request Object for this client")
+
+  private def refusal(result: AuthorizeResult): Task[(Status, String, String)] =
+    result.response.body.asString.flatMap: body =>
+      ZIO.fromEither(body.fromJson[Json.Obj]).mapError(error => RuntimeException(s"Unparsable /authorize error body [$error]: $body"))
+        .map(json => (result.response.status, json.str("error").getOrElse(""), json.str("error_description").getOrElse("")))
+
+  /** A request object that passed verification in a client of a FAPI 2.0 tenant: such a client then fails only on not having
+    * pushed the request, which is a redirect to its redirect URI with `invalid_request` and not a refusal of the object. */
+  private def passedVerification(result: AuthorizeResult): Task[Boolean] =
+    if result.response.status != Status.SeeOther then ZIO.succeed(false)
+    else queryOf(result.location, "error").map(_.contains("invalid_request"))
+
+  /** The same client sends a conformant object, then the one under test. The first shows the client is known to auth and
+    * the tenant admits a conformant object, so the second is refused for its own defect and for no other reason. */
+  private def conformantThenRefused(
+      auth: OAuthClient,
+      claims: List[(String, Json)] => List[(String, Json)] = identity,
+      overrides: List[(String, Json)] = Nil,
+  ): Task[TestResult] =
+    withFapi2Client(auth): client =>
+      for
+        conformant <- signedObject(client, auth).flatMap((jwt, _) => sendObject(client, auth, jwt))
+        controlPassed <- passedVerification(conformant)
+        refused <- signedObject(client, auth, claims, overrides).flatMap((jwt, _) => sendObject(client, auth, jwt))
+        outcome <- refusal(refused)
+      yield assertTrue(controlPassed).label("a conformant object of the same client in the same tenant is not refused") &&
+        assertTrue(outcome == (Status.BadRequest, InvalidObject._1, InvalidObject._2))
+
   private def isChallengeRedirect(result: AuthorizeResult): Boolean =
     result.response.status == Status.SeeOther && result.location.contains("/challenge")
 
@@ -215,20 +249,12 @@ object JarFlowSpec extends E2ESpec:
     },
     // FAPI 2.0 §5.3.2.1-8: the audience is the issuer identifier alone, as a string.
     test("in a FAPI 2.0 tenant an object whose aud is the authorization endpoint URL is refused") {
-      for
-        auth <- authClient
-        refused <- withFapi2Client(auth): client =>
-          signedObject(client, auth, overrides = List("aud" -> Json.Str(s"${auth.issuer}/authorize")))
-            .flatMap((jwt, _) => sendObject(client, auth, jwt))
-      yield assertTrue(refused.response.status == Status.BadRequest)
+      authClient.flatMap(auth =>
+        conformantThenRefused(auth, overrides = List("aud" -> Json.Str(s"${auth.issuer}/authorize"))),
+      )
     },
     test("in a FAPI 2.0 tenant an object whose aud is an array is refused") {
-      for
-        auth <- authClient
-        refused <- withFapi2Client(auth): client =>
-          signedObject(client, auth, overrides = List("aud" -> Json.Arr(Json.Str(auth.issuer))))
-            .flatMap((jwt, _) => sendObject(client, auth, jwt))
-      yield assertTrue(refused.response.status == Status.BadRequest)
+      authClient.flatMap(auth => conformantThenRefused(auth, overrides = List("aud" -> Json.Arr(Json.Str(auth.issuer)))))
     },
     // FAPI 2.0 §5.3.2.1-13 together with the 60 s `FutureLeeway`: nbf and iat may run ahead of the server's clock by that much.
     test("an object dated ten seconds ahead is accepted") {
@@ -249,32 +275,27 @@ object JarFlowSpec extends E2ESpec:
         refused <- sendObject(client, auth, jwt)
       yield assertTrue(refused.response.status == Status.BadRequest)
     },
-    test("the leeway ends between sixty and sixty-one seconds ahead") {
+    // The verifier truncates to whole seconds and the request takes some time to arrive, so an object dated exactly at
+    // the limit or one second past it can land on either side. The boundary of the leeway is probed from just inside
+    // (a second of margin) and from well outside it (five seconds), where no normal latency can flip the answer.
+    test("the leeway ends between fifty-nine and sixty-five seconds ahead") {
       for
         auth <- authClient
         client <- jarClient(auth)
         issuedAt <- now
         ahead = (seconds: Long) => List("nbf" -> number(issuedAt + seconds), "exp" -> number(issuedAt + seconds + ObjectLifetime))
-        (atLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway))
-        (pastLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway + 1))
+        (atLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway - 1))
+        (pastLimit, _) <- signedObject(client, auth, overrides = ahead(FutureLeeway + 5))
         accepted <- sendObject(client, auth, atLimit)
         refused <- sendObject(client, auth, pastLimit)
       yield assertTrue(isChallengeRedirect(accepted), refused.response.status == Status.BadRequest)
     },
     // FAPI 2.0 Message Signing: the object states when it starts to be valid, and says which one it is.
     test("in a FAPI 2.0 tenant an object without nbf is refused") {
-      for
-        auth <- authClient
-        refused <- withFapi2Client(auth): client =>
-          signedObject(client, auth, claims = without("nbf")).flatMap((jwt, _) => sendObject(client, auth, jwt))
-      yield assertTrue(refused.response.status == Status.BadRequest)
+      authClient.flatMap(auth => conformantThenRefused(auth, claims = without("nbf")))
     },
     test("in a FAPI 2.0 tenant an object without jti is refused") {
-      for
-        auth <- authClient
-        refused <- withFapi2Client(auth): client =>
-          signedObject(client, auth, claims = without("jti")).flatMap((jwt, _) => sendObject(client, auth, jwt))
-      yield assertTrue(refused.response.status == Status.BadRequest)
+      authClient.flatMap(auth => conformantThenRefused(auth, claims = without("jti")))
     },
     // #358: the jti is what makes an object single-use.
     test("an object is accepted once and refused when sent again") {

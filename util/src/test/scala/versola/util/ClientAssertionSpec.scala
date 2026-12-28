@@ -392,9 +392,13 @@ object ClientAssertionSpec extends ZIOSpecDefault:
       val forged = sign(payload(set("iss", Json.Str("someone-else"))), signer = ECDSASigner(strangerSecret))
       outcome(forged).map(r => assertTrue(r == Left(ClientAssertion.Error.InvalidSignature)))
     },
-    test("an issuer mismatch is reported ahead of a missing jti") {
+    test("a missing jti is reported ahead of an issuer mismatch") {
       outcome(signed(set("iss", Json.Str("someone-else")), drop("jti")))
-        .map(r => assertTrue(r == Left(ClientAssertion.Error.IssuerMismatch)))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("jti"))))
+    },
+    test("a missing exp is reported ahead of an issuer mismatch") {
+      outcome(signed(set("iss", Json.Str("someone-else")), drop("exp")))
+        .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("exp"))))
     },
     test("issuer mismatch is reported ahead of audience mismatch") {
       outcome(signed(set("iss", Json.Str("someone-else")), set("aud", Json.Str("https://x.example"))))
@@ -404,14 +408,16 @@ object ClientAssertionSpec extends ZIOSpecDefault:
       outcome(signed(drop("aud"), drop("jti")))
         .map(r => assertTrue(r == Left(ClientAssertion.Error.MissingClaim("aud"))))
     },
-    test("audience mismatch is reported ahead of a missing jti or exp") {
+    test("a missing jti or exp is reported ahead of an audience mismatch") {
       val foreign = set("aud", Json.Str("https://x.example"))
       for
         noJti <- outcome(signed(foreign, drop("jti")))
         noExp <- outcome(signed(foreign, drop("exp")))
+        both <- outcome(signed(foreign))
       yield assertTrue(
-        noJti == Left(ClientAssertion.Error.AudienceMismatch),
-        noExp == Left(ClientAssertion.Error.AudienceMismatch),
+        noJti == Left(ClientAssertion.Error.MissingClaim("jti")),
+        noExp == Left(ClientAssertion.Error.MissingClaim("exp")),
+        both == Left(ClientAssertion.Error.AudienceMismatch),
       )
     },
     test("audience mismatch is reported ahead of expiry") {

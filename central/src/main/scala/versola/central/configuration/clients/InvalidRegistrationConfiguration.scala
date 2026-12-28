@@ -5,6 +5,7 @@ import versola.central.configuration.partners.PartnerId
 import versola.central.configuration.{ConsentFlowDto, CreateClientRequest, UpdateClientRequest}
 import versola.util.theme.ThemeOverrides
 import versola.util.{ClientAssertion, Dpop, JsonWebKeySet, Patch, PrivateClientCertificate, PrivateJsonWebKey, RedirectUri}
+import zio.http.{Scheme, URL}
 import zio.json.ast.Json
 import zio.{Duration, duration2DurationOps}
 
@@ -457,30 +458,20 @@ object InvalidRegistrationConfiguration:
     val pushedRequests = Option.when(subject.redirectUris.nonEmpty && !subject.requirePushedAuthorizationRequests):
       "FAPI 2.0 requires pushed authorization requests for a client with redirect URIs: set requirePushedAuthorizationRequests"
 
-    val redirects = subject.redirectUris.toList.map(_.toString).sorted
+    val redirects = subject.redirectUris.toList.sortBy(uri => uri: String)
       .filterNot(admittedRedirectUri(_, loopbackAllowed))
       .map(uri => s"FAPI 2.0 requires https redirect URIs (loopback http only for a native client), not '$uri'")
 
     List(authMethod, senderConstraint, pushedRequests).flatten ++ redirects
 
-  /** The scheme (lower-cased) and host of a redirect URI, when it parses and names a host. One reading shared by the profile
-    * check and the edge-fronted native check, so they cannot disagree on what a host-bearing `https` URI is. */
-  private def schemeAndHost(uri: String): Option[(String, String)] =
-    Try(URI(uri)).toOption.flatMap: parsed =>
-      for
-        scheme <- Option(parsed.getScheme)
-        host <- Option(parsed.getHost)
-      yield (scheme.toLowerCase, host)
-
   /** `https`, or `http` to a loopback host where that is allowed. A private-use scheme is never admitted.
     *
     * [[RedirectUri.isLoopback]] rather than a second list: the two decide the same question -- whether plain HTTP is tolerated
     * for this host -- and a copy here would let the structural check and the profile check drift apart on what counts as loopback. */
-  private def admittedRedirectUri(uri: String, loopbackAllowed: Boolean): Boolean =
-    schemeAndHost(uri).exists:
-      case ("https", _) => true
-      case ("http", host) => loopbackAllowed && RedirectUri.isLoopback(host)
-      case _ => false
+  private def admittedRedirectUri(uri: RedirectUri, loopbackAllowed: Boolean): Boolean =
+    URL.decode(uri).toOption.exists: url =>
+      url.scheme.contains(Scheme.HTTPS) ||
+        (loopbackAllowed && url.scheme.contains(Scheme.HTTP) && url.host.exists(RedirectUri.isLoopback))
 
   /** The tenant-policy question -- does this tenant admit this working client -- kept apart from
     * [[validateEdgeFrontedNative]], which asks whether a native client can work at all. One failure carries every reason. */
@@ -539,7 +530,8 @@ object InvalidRegistrationConfiguration:
 
   /** An App Link / Universal Link: `https` naming a host, the only redirect an edge-fronted native client may register. */
   private def isHttpsWithHost(uri: String): Boolean =
-    schemeAndHost(uri).exists((scheme, _) => scheme == "https")
+    Try(URI(uri)).toOption.exists: parsed =>
+      Option(parsed.getScheme).exists(_.equalsIgnoreCase("https")) && parsed.getHost != null
 
   // ── typed registration: what each kind of client is held to ────────────────────────────────
   //

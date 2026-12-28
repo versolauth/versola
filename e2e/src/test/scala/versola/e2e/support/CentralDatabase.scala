@@ -103,6 +103,18 @@ object CentralDatabase:
       RuntimeException(s"$name is not set: export it as the JDBC URL of the Postgres the staged services use (never a default)"),
     )
 
+  /** Seconds a connection attempt may take before it fails: an unreachable database (a wrong address, a stack that is
+    * down) is a failure in seconds with the address in the message, not the driver's wait of minutes. */
+  private val LoginTimeoutSeconds = 10
+
+  /** Opens a connection, failing within [[LoginTimeoutSeconds]] with a message naming the database. */
+  def connect(url: String, user: String, password: String): Connection =
+    DriverManager.setLoginTimeout(LoginTimeoutSeconds)
+    try DriverManager.getConnection(url, user, password).nn
+    catch
+      case error: java.sql.SQLException =>
+        throw RuntimeException(s"cannot connect to $url as $user within $LoginTimeoutSeconds s: ${error.getMessage}", error)
+
   /** Runs one single-row-expected write and fails unless it changed exactly one row. */
   private def update(sql: String, what: String)(bind: PreparedStatement => Unit): Task[Unit] =
     withConnection: connection =>
@@ -121,12 +133,12 @@ object CentralDatabase:
       user <- optionalEnv(UserVariable).map(_.getOrElse("dev"))
       password <- optionalEnv(PasswordVariable).map(_.getOrElse("1234"))
       result <- ZIO.attemptBlocking:
-        val connection = DriverManager.getConnection(url, user, password).nn
+        val connection = connect(url, user, password)
         try use(connection)
         finally connection.close()
     yield result
 
   /** The real environment: inside a test, ZIO's `System` is the test one, which is empty, and a variable an
     * operator set to point this at a Postgres of their own would be ignored. */
-  private def optionalEnv(name: String): Task[Option[String]] =
+  def optionalEnv(name: String): Task[Option[String]] =
     ZIO.attempt(Option(JavaSystem.getenv(name)))

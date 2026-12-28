@@ -17,7 +17,6 @@
 # same time, so the check would race them.
 
 set -euo pipefail
-cd "$(dirname "$0")/../.."
 
 REGISTRY_HOST="ghcr.io"
 MANIFEST_ACCEPT=(
@@ -72,15 +71,15 @@ ghcr_images() {
 # Succeeds when the registry has a manifest for repo:tag.
 image_exists() {
   local repo="$1" tag="$2" token status
-  token="$(curl -fsS "https://${REGISTRY_HOST}/token?scope=repository:${repo}:pull" \
-    | sed -nE 's/.*"token":"([^"]+)".*/\1/p')" || token=""
+  token="$(curl -fsS "https://${REGISTRY_HOST}/token?scope=repository:${repo}:pull&service=${REGISTRY_HOST}" \
+    | sed -nE 's/.*"token":"([^"]+)".*/\1/p')"
   if [ -z "$token" ]; then
-    echo "    could not get a pull token for ${repo}" >&2
-    return 1
+    echo "could not obtain a pull token for ${repo}" >&2
+    return 2
   fi
   status="$(curl -sS -o /dev/null -w '%{http_code}' -I \
     -H "Authorization: Bearer ${token}" "${MANIFEST_ACCEPT[@]}" \
-    "https://${REGISTRY_HOST}/v2/${repo}/manifests/${tag}")" || status=""
+    "https://${REGISTRY_HOST}/v2/${repo}/manifests/${tag}")"
   [ "$status" = "200" ]
 }
 
@@ -99,7 +98,7 @@ for chart in "${charts[@]}"; do
   rendered="$(helm template check "$chart" ${values[@]+"${values[@]}"})"
   images="$(ghcr_images <<<"$rendered")"
   if [ -z "$images" ]; then
-    echo "    ${chart} rendered no ${REGISTRY_HOST} images -- check the chart or this script's parsing" >&2
+    echo "    no ${REGISTRY_HOST} images rendered -- check the chart or this script's parsing" >&2
     failed=1
     continue
   fi
@@ -110,23 +109,25 @@ for chart in "${charts[@]}"; do
     tag="${path##*:}"
     checked=$((checked + 1))
     if image_exists "$repo" "$tag"; then
-      echo "    ok       ${ref}"
+      echo "    ok      ${ref}"
     else
-      echo "    MISSING  ${ref}" >&2
+      echo "    MISSING ${ref}" >&2
       failed=1
     fi
   done <<<"$images"
 done
 
+echo
 if [ "$failed" -ne 0 ]; then
   cat >&2 <<'EOF'
+FAIL: a chart renders an image tag that does not exist in ghcr.
 
-FAIL: a chart renders an image that is not in the registry (or the chart renders none).
-Either bump `appVersion` in k8s/<chart>/Chart.yaml to a release whose images were published, or
-publish the missing images. Images are pushed only by the docker-* jobs on a `release` event,
-tagged with the release name.
+Bump the chart's appVersion in k8s/<chart>/Chart.yaml to a release whose
+images were actually published, or publish the missing images. Images are
+pushed only by the docker-* jobs in ci-cd.yml, and only on a `release`
+event, tagged with the release name.
 EOF
   exit 1
 fi
 
-echo "OK: all ${checked} ${REGISTRY_HOST} images the charts render by default exist."
+echo "OK: all ${checked} ${REGISTRY_HOST} image refs exist."

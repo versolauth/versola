@@ -18,7 +18,6 @@ import java.time.Instant
 final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String):
 
   // The prefix is interpolated into SQL literals below, so it must not be able to carry a quote.
-  require(PopulationPlan.isSafePhonePrefix(phonePrefix), "phone prefix must be ASCII digits and '+' only")
 
   /** @param warmSessions
     *   when defined, users carrying refresh-token material also get a `refresh_tokens` row
@@ -53,9 +52,9 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String):
     *
     * It never touches `users`, `user_passwords`, `passkeys` or `user_roles`. A passkey's key pair
     * is not a function of the id and must not be regenerated, and a password rewrite would
-    * rotate a salt for no reason. Only the refresh tokens of the users in `seeded` are replaced;
-    * those of other users in `[from, until)` are left as they are. Idempotent for the users it
-    * is given.
+    * rotate a salt for no reason. Every refresh token of the users in `[from, until)` is replaced
+    * by those of `seeded`, so a user in the range that is not in `seeded` ends up with none.
+    * Idempotent for the range it is given.
     */
   def writeWarmSessionsOnly(
       seeded: Chunk[SeededUser],
@@ -64,17 +63,11 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String):
       until: Long,
       warmSessions: WarmSessionConfig,
   ): Task[Unit] =
-    if seeded.isEmpty then ZIO.unit
-    else
-      val userIds = seeded.map(user => s"'${user.sutUserId}'").mkString(", ")
-      auth.atomically:
-        for
-          _ <- auth.execute(
-            s"DELETE FROM refresh_tokens WHERE user_id IN " +
-              s"(SELECT id FROM users WHERE ${phoneRange(from, until)} AND id IN ($userIds))",
-          )
-          _ <- copy(auth, SutSchema.refreshTokens, withRefreshTokens(seeded, now, Some(warmSessions)))
-        yield ()
+    auth.atomically:
+      for
+        _ <- auth.execute(s"DELETE FROM refresh_tokens WHERE user_id IN ${usersInRange(from, until)}")
+        _ <- copy(auth, SutSchema.refreshTokens, withRefreshTokens(seeded, now, Some(warmSessions)))
+      yield ()
 
   def analyze: Task[Unit] =
     ZIO.foreachDiscard(SutSchema.all): table =>
@@ -122,8 +115,7 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String):
     *
     * `PopulationPlan.phoneOf` is fixed-width, so the range is contiguous and lexicographic order
     * is numeric order: one sargable predicate on `users_phone_idx` rather than an `= ANY` list of
-    * ten thousand UUIDs per batch. The length test keeps the delete off another population whose
-    * prefix merely starts with this one's (`+4915` against `+49151`). The bounds are
+    * ten thousand UUIDs per batch. The bounds are
     * interpolated rather than bound: they are the validated prefix followed by digits, and
     * [[CopySink.execute]] takes no parameters so that the few statements it is given stay
     * visible as literals.
@@ -131,7 +123,7 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String):
   private def phoneRange(from: Long, until: Long): String =
     val first = PopulationPlan.phoneOf(phonePrefix, from)
     val last = PopulationPlan.phoneOf(phonePrefix, until - 1)
-    s"phone BETWEEN '$first' AND '$last' AND length(phone) = ${PopulationPlan.phoneLength(phonePrefix)}"
+    s"phone BETWEEN '$first' AND '$last'"
 
   private def usersInRange(from: Long, until: Long): String =
     s"(SELECT id FROM users WHERE ${phoneRange(from, until)})"

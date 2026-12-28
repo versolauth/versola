@@ -113,17 +113,29 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         writes = repository.upsert.times
       yield assertTrue(outcome.isRight, writes == 0)
     },
-    test("refuses a blank certificate header before reading anything") {
+    test("leaves the header an operator chose, whatever the configured one is, and writes nothing") {
       val repository = stub[ChallengeSettingsRepository]
       val blank = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "  ", "urlEncodedPem")
       for
+        _ <- repository.findByTenant.succeedsWith(
+          Some(seedMtlsRecord(Some("x-forwarded-client-cert"), Some(MtlsCertificateEncoding.base64Der))),
+        )
         outcome <- seedMtls(repository, Some(blank)).either
-        reads = repository.findByTenant.times
         writes = repository.upsert.times
+      yield assertTrue(outcome.isRight, writes == 0)
+    },
+    test("does not judge the certificate header: a blank one is written like any other where the tenant has none") {
+      val repository = stub[ChallengeSettingsRepository]
+      val blank = CentralConfig.BootstrapConfig.CentralAdminMtlsSeed(None, "  ", "urlEncodedPem")
+      val stored = seedMtlsRecord(None, None)
+      for
+        _ <- repository.findByTenant.succeedsWith(Some(stored))
+        _ <- repository.upsert.succeedsWith(true)
+        outcome <- seedMtls(repository, Some(blank)).either
+        written = repository.upsert.calls
       yield assertTrue(
-        outcome.left.map(_.getMessage) == Left("bootstrap.central-admin-mtls.certificate-header must not be blank"),
-        reads == 0,
-        writes == 0,
+        outcome.isRight,
+        written == List(stored.copy(mtlsCertificateHeader = Some("  "), mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem))),
       )
     },
     test("refuses an encoding that is none of the known ones, naming it and the known ones") {

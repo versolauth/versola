@@ -36,8 +36,22 @@ final class ScenarioRecorder private (
     taxonomyRef: Ref[ErrorTaxonomy],
     abortRef: Ref[Option[CampaignAbort]],
     eventSampleRate: Double,
-    failureLog: FailureLog,
 ) extends FlowObserver:
+
+  /** Every failed step gets its own warning, naming the endpoint and the reason: the counts alone
+    * cannot say which call broke. Planned outcomes are expected branches and log nothing.
+    */
+  private def logFailure(flow: FlowName, step: StepName, outcome: StepOutcome, error: Option[ProtocolError]): UIO[Unit] =
+    (outcome, error) match
+      case (StepOutcome.Failed(failed), Some(cause)) =>
+        val detail = cause match
+          case ProtocolError.Transport(thrown) => s"transport: ${thrown.getClass.getSimpleName}: ${thrown.getMessage}"
+          case ProtocolError.UnexpectedStatus(expected, got, endpoint) => s"unexpected-status: $endpoint expected $expected got $got"
+          case ProtocolError.MalformedResponse(endpoint, reason) => s"malformed: $endpoint: $reason"
+          case ProtocolError.RefreshRejected(reason) => s"refresh-rejected: $reason"
+          case other => other.toString
+        ZIO.logWarning(s"step failed: flow=${flow.value} step=${step.value} outcome=${failed.label} detail=$detail")
+      case _ => ZIO.unit
 
   /** Runs one scheduled unit with its intended start in scope. */
   def forArrival[R, E, A](userId: Long, intendedStart: Instant)(effect: ZIO[R, E, A]): ZIO[R, E, A] =
@@ -58,7 +72,7 @@ final class ScenarioRecorder private (
           _ <- taxonomyRef.update(_.record(outcome))
           _ <- record(flow, step, outcome, latency, error)
           _ <- sample(context, flow, step, outcome, latency)
-          _ <- failureLog.record(flow, step, outcome, error)
+          _ <- logFailure(flow, step, outcome, error)
         yield ()
 
   override def flow(flow: FlowName, elapsedNanos: Long, error: Option[ProtocolError]): UIO[Unit] =
@@ -173,5 +187,4 @@ object ScenarioRecorder:
       arrival <- FiberRef.make(Option.empty[ArrivalContext])
       taxonomy <- Ref.make(ErrorTaxonomy.empty)
       abort <- Ref.make(Option.empty[CampaignAbort])
-      failureLog <- FailureLog.scoped()
-    yield ScenarioRecorder(arrival, latencies, buffer, taxonomy, abort, sampleRate, failureLog)
+    yield ScenarioRecorder(arrival, latencies, buffer, taxonomy, abort, sampleRate)

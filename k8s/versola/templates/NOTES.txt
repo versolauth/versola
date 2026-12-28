@@ -33,16 +33,20 @@ routes /complete, but the preset config still has to name the same host.
 {{- end }}
 
 {{ if .Values.metrics.prometheusAnnotations -}}
-Every pod carries prometheus.io/scrape annotations on its diagnostics port, so a
-scraper built on kubernetes_sd (vmagent, Prometheus) can discover each replica
-as its own target. Do not point a scrape target at a Service DNS name instead:
-the connection lands on a random pod each time, and with more than one replica
-the per-replica rates stay wrong. Use pod or endpoints discovery.
+Every pod carries prometheus.io/scrape annotations on its diagnostics port,
+so a kubernetes_sd_configs-based scraper (vmagent, Prometheus) can discover
+each replica individually. If your scrape config instead targets this
+chart's Service DNS name directly, every scrape still lands on a random
+pod behind that ClusterIP and per-replica rate()/increase() stays wrong
+regardless of these annotations -- point the scrape config at the pod/
+Endpoints role, not the Service.
 {{- else -}}
-metrics.prometheusAnnotations is false, so no pod is discoverable by annotation.
-Select the pods another way (a PodMonitor or VMPodScrape, or explicit pod or
-endpoints service discovery). A target on a Service DNS name folds every replica
-into one `instance` and under-counts as soon as replicaCount is above 1.
+metrics.prometheusAnnotations is false, so no pod here is discoverable by
+an annotation-based scraper. Make sure your scrape config selects these
+pods some other way (PodMonitor/VMPodScrape, or an explicit kubernetes_sd
+config keyed on pod/Endpoints) -- a scrape config pointed at this chart's
+Service DNS name will alias every replica onto one instance label and
+undercount rate()/increase() when replicaCount > 1.
 {{- end }}
 
 Each service's config must be supplied via its own `services.<name>.config.existingSecret`,

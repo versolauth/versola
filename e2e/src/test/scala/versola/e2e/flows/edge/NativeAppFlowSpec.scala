@@ -104,8 +104,14 @@ object NativeAppFlowSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & Ed
           (edgeApi.syncConfiguration *> authApi.syncConfiguration() *> call)
             .repeat(Schedule.spaced(ReadyPollInterval) *> Schedule.recurUntil[A](answer => !pending(status(answer))))
             .timeout(ReadyDeadline)
-            .someOrElse(first)
+            .someOrFail(RuntimeException(
+              s"edge and auth caches did not catch up within $ReadyDeadline: awaited an answer other than " +
+                s"${pending.map(_.code).toList.sorted.mkString("/")}, the first answer was ${status(first)}",
+            ))
     yield settled
+
+  private def refreshTokenOf(issued: TokenResult.Success): IO[RuntimeException, String] =
+    ZIO.fromOption(issued.refreshToken).orElseFail(RuntimeException("no refresh token issued"))
 
   private def claims(accessToken: String): Task[Json.Obj] =
     for
@@ -198,9 +204,11 @@ object NativeAppFlowSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & Ed
         proxied <- untilCachesCatchUp(
           edgeApi.proxyDpop(Method.GET, f.resourceId, "/items", ProvisionerSession(issued.accessToken, prover)),
         )(_.status, Set(Status.NotFound, Status.Forbidden))
-        refreshed <- refresh(started, issued.refreshToken.getOrElse(""), prover).flatMap(tokenOf)
-        revoked <- relay("revoke", Some(started.revocation_endpoint), List("token" -> refreshed.refreshToken.getOrElse("")), Some(prover))
-        afterRevoke <- refresh(started, refreshed.refreshToken.getOrElse(""), prover)
+        issuedRefresh <- refreshTokenOf(issued)
+        refreshed <- refresh(started, issuedRefresh, prover).flatMap(tokenOf)
+        refreshedToken <- refreshTokenOf(refreshed)
+        revoked <- relay("revoke", Some(started.revocation_endpoint), List("token" -> refreshedToken), Some(prover))
+        afterRevoke <- refresh(started, refreshedToken, prover)
         afterRevokeBody <- bodyOf(afterRevoke)
         cnf = token.obj("cnf")
       yield assertTrue(
@@ -277,7 +285,7 @@ object NativeAppFlowSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & Ed
         prover <- DpopProver.make
         stranger <- DpopProver.make
         (started, issued) <- tokens(prover)
-        refreshToken = issued.refreshToken.getOrElse("")
+        refreshToken <- refreshTokenOf(issued)
         refused <- refresh(started, refreshToken, stranger)
         refusedBody <- bodyOf(refused)
         rightful <- refresh(started, refreshToken, prover)
@@ -311,7 +319,8 @@ object NativeAppFlowSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & Ed
         renewal <- central.postEmpty("/configuration/clients/edge-certificate/renew", "clientId" -> f.clientId)
         // Both services read the renewed certificate from central by a notification the renewal does not wait for.
         _ <- edgeApi.syncConfiguration *> authApi.syncConfiguration()
-        refreshed <- refresh(started, before.refreshToken.getOrElse(""), prover).flatMap(tokenOf)
+        beforeRefresh <- refreshTokenOf(before)
+        refreshed <- refresh(started, beforeRefresh, prover).flatMap(tokenOf)
         (_, fresh) <- tokens(prover)
       yield assertTrue(renewal.status == Status.NoContent).label("central renewed the certificate") &&
         assertTrue(refreshed.tokenType == "DPoP").label("the refresh token issued before the renewal is still honoured") &&

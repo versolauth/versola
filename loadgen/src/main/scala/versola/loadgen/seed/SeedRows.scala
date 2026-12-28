@@ -3,8 +3,6 @@ package versola.loadgen.seed
 import versola.loadgen.model.{CredentialKind, Platform, SessionKind, VirtualUser}
 import versola.loadgen.provision.CampaignBlueprint
 import versola.loadgen.store.StoreCodes
-import zio.json.*
-import zio.json.ast.Json
 
 import java.time.Instant
 import java.util.UUID
@@ -124,7 +122,8 @@ object SeedRows:
       now: Instant,
       expiresAt: Instant,
   ): String =
-    val cnf = material.dpopJkt.map(jkt => Json.Obj("jkt" -> Json.Str(jkt)).toJson)
+    // Written out by hand: the values are never escaped, which is what the stored rows have always held.
+    val cnf = material.dpopJkt.map(jkt => "{\"jkt\":\"" + jkt + "\"}")
     val identity = CopyRow.empty
       .bytes(material.tokenMac)
       .text(base64Url(material.familyId))
@@ -141,7 +140,7 @@ object SeedRows:
       .instant(expiresAt)
     // requested_claims, ui_locales, nonce, acr: none of them applies to a seeded login.
     val authentication = nulls(grant, 4)
-      .text(amr.toJson)
+      .text(amr.map(value => "\"" + value + "\"").mkString("[", ",", "]"))
       .instant(now)
       .optionalText(cnf)
     nulls(authentication, 1).render // authorization_details

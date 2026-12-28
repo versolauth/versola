@@ -9,9 +9,10 @@ import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.{PatchClientRedirectUris, PatchClientScope, PatchPermissions, ResourceUri}
 import versola.util.http.{DeclaredRateLimit, DeclaredRateLimitBy, GuardMode, RateLimitWindow}
 import versola.util.theme.{Background, BrandColor, Mode, Shape, Surface, ThemeOverrides}
-import versola.util.{DatabaseSpecBase, Dpop, Patch, RedirectUri, Secret}
+import versola.util.{DatabaseSpecBase, Dpop, JsonWebKeySet, Patch, RedirectUri, Secret}
 import zio.*
 import zio.http.URL
+import zio.json.ast.Json
 import zio.prelude.EqualOps
 import zio.test.*
 
@@ -399,49 +400,87 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
           found.map(_.edgeSigningKey) === Some(Some(secret1)),
         )
       },
+      // Every field of OAuthClientPatch. Both `Some` and the add/remove sets of the three set fields are given values that differ from
+      // the client's, and the client is created with the nullable fields set where a `Patch.Modified` replaces them.
       test("update client should write every patchable field to its own column") {
+        val jwks = JsonWebKeySet(Json.Obj("keys" -> Json.Arr()))
+        val consent = ConsentFlow(
+          allowPartial = true,
+          rememberDuration = Some(1.hour),
+          requiredScopes = Set(writeScope),
+          offlineAccessOptional = true,
+        )
+        val mtls = MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "client.example.com")
+        val overrides = ThemeOverrides(
+          brand = BrandColor.parse("#112233").toOption,
+          shape = Some(Shape.sharp),
+          surface = Some(Surface.neutral),
+          mode = Some(Mode.dark),
+          background = Some(Background.flat),
+        )
         val patched = OAuthClientPatch.empty.copy(
           clientName = Some(Map("en" -> "Renamed")),
+          redirectUris = PatchClientRedirectUris(add = Set(redirectUri2), remove = Set(redirectUri1)),
+          scope = PatchClientScope(add = Set(writeScope), remove = Set(readScope)),
+          permissions = PatchPermissions(add = Set(writePermission), remove = Set(readPermission)),
           accessTokenTtl = Some(11.minutes),
           refreshTokenTtl = Some(12.minutes),
+          theme = Some("brand"),
           authFlow = Some(Patch.Deleted),
+          otpTemplateId = Some("sms"),
           frontChannelLogoutUri = Some(Patch.Modified(frontLogoutUri)),
           frontChannelLogoutSessionRequired = Some(true),
           backChannelLogoutUri = Some(Patch.Modified(backLogoutUri)),
           logoUri = Some(Patch.Modified("https://example.com/logo.png")),
           policyUri = Some(Patch.Modified("https://example.com/policy")),
           tosUri = Some(Patch.Modified("https://example.com/tos")),
+          consentFlow = Some(Patch.Modified(consent)),
           dpopBoundAccessTokens = Some(true),
           dpopSigningAlgs = Some(Set(Dpop.Algorithm.ES256)),
+          dpopMinRsaKeySize = Some(Patch.Modified(3072)),
+          mtlsAuth = Some(Patch.Modified(mtls)),
           certificateBoundAccessTokens = Some(true),
+          jwks = Some(Patch.Modified(jwks)),
           requireSignedRequestObject = Some(true),
           requirePushedAuthorizationRequests = Some(true),
           edgeSigningKey = Some(Patch.Modified(secret2)),
           edgeClientCertificate = Some(Patch.Modified(secret2)),
           applicationType = Some(ApplicationType.native),
+          themeOverrides = Some(overrides),
         )
         val expected = client.copy(
           clientName = Map("en" -> "Renamed"),
+          redirectUris = Set(redirectUri2),
+          scope = Set(writeScope),
+          permissions = Set(writePermission),
           accessTokenTtl = 11.minutes,
           refreshTokenTtl = 12.minutes,
+          theme = "brand",
           authFlow = None,
+          otpTemplateId = "sms",
           frontChannelLogoutUri = Some(frontLogoutUri),
           frontChannelLogoutSessionRequired = true,
           backChannelLogoutUri = Some(backLogoutUri),
           logoUri = Some("https://example.com/logo.png"),
           policyUri = Some("https://example.com/policy"),
           tosUri = Some("https://example.com/tos"),
+          consentFlow = Some(consent),
           dpopBoundAccessTokens = true,
           dpopSigningAlgs = Set(Dpop.Algorithm.ES256),
+          dpopMinRsaKeySize = Some(3072),
+          mtlsAuth = Some(mtls),
           certificateBoundAccessTokens = true,
+          jwks = Some(jwks),
           requireSignedRequestObject = true,
           requirePushedAuthorizationRequests = true,
           edgeSigningKey = Some(secret2),
           edgeClientCertificate = Some(secret2),
           applicationType = ApplicationType.native,
+          themeOverrides = Some(overrides),
         )
 
         for
+          _ <- env.themes.theme("brand")
           _ <- env.repository.createClient(client)
           _ <- env.repository.updateClient(clientId, patched)
           found <- env.repository.find(clientId)
@@ -493,4 +532,13 @@ object OAuthClientRepositorySpec:
   trait PartnerFixtures:
     def partner(id: PartnerId, maxClients: Int): Task[ClientId]
 
-  case class Env(repository: OAuthClientRepository, partners: PartnerFixtures, resources: ResourceRepository)
+  /** A theme row, which a client's `theme` column refers to. */
+  trait ThemeFixtures:
+    def theme(id: String): Task[Unit]
+
+  case class Env(
+      repository: OAuthClientRepository,
+      partners: PartnerFixtures,
+      resources: ResourceRepository,
+      themes: ThemeFixtures,
+  )

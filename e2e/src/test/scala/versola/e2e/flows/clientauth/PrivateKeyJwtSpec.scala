@@ -99,6 +99,19 @@ object PrivateKeyJwtSpec extends E2ESpec:
       _ <- awaitKnownToAuth(auth, signer, id)
     yield Registered(id, result.secret, signer)
 
+  /** The positive control of a FAPI 2.0 refusal: an assertion of the same client with the audience a conformant one has
+    * is not refused as `invalid_client`. Auth answers `invalid_client` to every assertion it refuses whatever the rule
+    * (the reason goes to its audit log only), so a refusal asserted alone could as well be a client auth does not know
+    * yet or a tenant that refuses every assertion. The request carries a DPoP proof, which the tenant requires. */
+  private def conformantIsNotRefused(auth: OAuthClient, client: Registered): Task[Boolean] =
+    for
+      prover <- DpopProver.make
+      assertion <- fresh(auth, client)
+      result <- auth.clientCredentials(client.id, "", useBasicAuth = false, assertion = Some(assertion), dpop = Some(prover))
+    yield result match
+      case _: TokenResult.Success => true
+      case TokenResult.Failure(_, body) => !body.contains("invalid_client")
+
   /** A well-formed JWK Set holding a key no algorithm auth verifies with can use: `ES256` names P-256 (RFC 7518 §3.4),
     * so nothing here could ever check a signature made with this one. */
   private val unusableJwks: Task[Json.Obj] =
@@ -152,24 +165,30 @@ object PrivateKeyJwtSpec extends E2ESpec:
       test("an audience that is the token endpoint URL") {
         for
           (_, auth) <- setup(Flows.Id.LoginPassword)
-          error <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
+          outcome <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
             for
               client <- fapi2AssertionClient(auth, tenantId)
+              control <- conformantIsNotRefused(auth, client)
               assertion <- client.signer.assertion(client.id, s"${auth.issuer}/token")
               error <- refusedWith(auth, client.id, assertion)
-            yield error
-        yield assertTrue(error == "invalid_client")
+            yield (control, error)
+          (control, error) = outcome
+        yield assertTrue(control, error == "invalid_client")
+          .label("the conformant assertion of the same client passes, so the refusal is for the audience")
       },
       test("an audience sent as a one-element array, even when it names only the issuer") {
         for
           (_, auth) <- setup(Flows.Id.LoginPassword)
-          error <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
+          outcome <- SecurityProfiles.withFapi2Tenant(auth.central): tenantId =>
             for
               client <- fapi2AssertionClient(auth, tenantId)
+              control <- conformantIsNotRefused(auth, client)
               assertion <- client.signer.assertion(client.id, auth.issuer, audienceAsArray = true)
               error <- refusedWith(auth, client.id, assertion)
-            yield error
-        yield assertTrue(error == "invalid_client")
+            yield (control, error)
+          (control, error) = outcome
+        yield assertTrue(control, error == "invalid_client")
+          .label("the conformant assertion of the same client passes, so the refusal is for the audience")
       },
     ),
     test("a client that registered keys is refused its own secret") {

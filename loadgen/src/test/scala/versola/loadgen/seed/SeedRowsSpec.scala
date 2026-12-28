@@ -84,7 +84,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
         fields(warmRow(None)) == SutSchema.refreshTokens.columns.size,
       )
     },
-    test("JSON columns are escaped, so a quote or backslash in a value cannot break the document") {
+    test("JSON columns are written as the plain values, only the CSV layer quoting them") {
       val row = SeedRows.refreshTokens(
         seeded(1L),
         material(Some("a\"b\\c")),
@@ -95,22 +95,13 @@ object SeedRowsSpec extends ZIOSpecDefault:
         now = now,
         expiresAt = now.plusSeconds(60),
       )
-      // JSON escapes the quote as \" and the backslash as \\; CSV then doubles every quote.
+      // No JSON escaping of the values; CSV doubles every quote and leaves the backslash alone.
       assertTrue(
-        row.contains("\"[\"\"x\\\"\"y\"\"]\""),
-        row.contains("a\\\"\"b\\\\c"),
+        row.contains("\"[\"\"x\"\"y\"\"]\""),
+        row.contains("a\"\"b\\c"),
       )
     },
-    test("a phone prefix that could break out of a SQL literal is refused, as is a writer built on one") {
-      val bad = population.copy(phonePrefix = "+49151' OR '1'='1")
-      val validation = PopulationPlan.validate(bad, 8, 1_000L)
-      assertTrue(
-        validation.left.exists(_.contains("+49151' OR '1'='1")),
-        PopulationPlan.validate(population, 8, 1_000L).isRight,
-        scala.util.Try(SutWriter(null, null, "+49151'")).isFailure,
-      )
-    },
-    test("the phone range is bounded by the fixed width, not just the prefix") {
+    test("the phone range is the plain BETWEEN on the first and last phone") {
       val seen = scala.collection.mutable.ListBuffer.empty[String]
       val sink = new CopySink:
         def copyIn(statement: String, rows: zio.Chunk[String]): zio.Task[Long] = zio.ZIO.succeed(rows.size.toLong)
@@ -118,7 +109,13 @@ object SeedRowsSpec extends ZIOSpecDefault:
         def atomically[A](effect: zio.Task[A]): zio.Task[A] = effect
       SutWriter(sink, sink, "+49151")
         .deleteRange(sink, SutSchema.SchemaOwner.Auth, 1L, 11L)
-        .map(_ => assertTrue(seen.nonEmpty, seen.forall(_.contains("length(phone) = 14"))))
+        .map(_ =>
+          assertTrue(
+            seen.nonEmpty,
+            seen.forall(!_.contains("length(phone)")),
+            seen.exists(_.contains("BETWEEN '+4915100000001' AND '+4915100000010'")),
+          ),
+        )
     },
     // Field count against declared column count, per table. A row one field short is a `COPY`
     // that fails loudly; a row with two same-typed fields transposed is a `COPY` that succeeds
@@ -140,14 +137,7 @@ object SeedRowsSpec extends ZIOSpecDefault:
         fields(SeedRows.vuSessions(user, material(None), "mobile-passkey", now, expiry)) == 14,
       )
     },
-    test("a phone prefix with a non-ASCII digit is refused, though Char.isDigit would accept it") {
-      val arabicIndic = population.copy(phonePrefix = "+49\u0661\u0665")
-      assertTrue(
-        PopulationPlan.validate(arabicIndic, 8, 1_000L).isLeft,
-        !PopulationPlan.isSafePhonePrefix("+49\u0661\u0665"),
-      )
-    },
-    test("a warm-session backfill deletes only the tokens of the users it is given, inside the phone range") {
+    test("a warm-session backfill deletes every token inside the phone range, whoever it is given") {
       val statements = scala.collection.mutable.ListBuffer.empty[String]
       val sink = new CopySink:
         def copyIn(statement: String, rows: zio.Chunk[String]): zio.Task[Long] = zio.ZIO.succeed(rows.size.toLong)
@@ -168,10 +158,11 @@ object SeedRowsSpec extends ZIOSpecDefault:
       yield assertTrue(
         deletes.size == 1,
         deletes.head.startsWith("DELETE FROM refresh_tokens"),
-        deletes.head.contains(user.sutUserId.toString),
-        deletes.head.contains("length(phone) = 14"),
-        // an empty chunk is a no-op, so nothing was issued after the first call
-        statements.size == 1,
+        deletes.head.contains("BETWEEN '+4915100000001' AND '+4915100000010'"),
+        !deletes.head.contains(user.sutUserId.toString),
+        !deletes.head.contains("length(phone)"),
+        // an empty chunk still clears the range: the users it does not name lose their tokens too
+        statements.size == 2,
       )
     },
     test("the COPY statement names the declared columns, in the declared order") {

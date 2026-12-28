@@ -123,8 +123,11 @@ object LoadgenProvisionSpec extends ZIOSpec[Client & E2EConfig & EdgeApi & OAuth
         flows <- FlowResources.load
         campaign = provision(config)
         blueprint = CampaignBlueprint(targets(config), campaign, flows)
-        _ <- central.postEmpty("/service/configuration/sync")
+        synced <- central.postEmpty("/service/configuration/sync")
           .repeat(Schedule.recurUntil[ApiResult](_.status.isSuccess) && Schedule.spaced(SyncSpacing) && Schedule.recurs(SyncAttempts))
+        _ <- ZIO.fail(RuntimeException(
+          s"POST /service/configuration/sync never succeeded in ${SyncAttempts + 1} attempts, last status ${synced._1.status}: ${synced._1.body}",
+        )).unless(synced._1.status.isSuccess)
         first <- provisionWithRetry(client, config, campaign, blueprint)
         second <- provisionWithRetry(client, config, campaign, blueprint)
         session <- ProvisionerCredential.session(auth, config, List("resource://central"))

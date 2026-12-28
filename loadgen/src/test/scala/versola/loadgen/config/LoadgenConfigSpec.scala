@@ -479,11 +479,9 @@ object LoadgenConfigSpec extends ZIOSpecDefault:
           absent.seed.flatMap(_.warmSessions).isEmpty,
         )
       },
-      // A warm session whose token is audience-listed on nothing cannot refresh against anything,
-      // and the campaign would only find out at its first refresh.
-      test("refuses warm sessions that name no audience") {
+      test("accepts warm sessions that name no audience") {
         for empty <- loadConfig(withWarmSessions(warmSessionsBlock(audience = Nil))).exit
-        yield assertTrue(empty.isFailure)
+        yield assertTrue(empty.isSuccess)
       },
       // Both hang rather than fail when they reach the seeder: hash-parallelism = 0 builds a
       // zero-permit semaphore in SecurityService and every Argon2 hash waits on it forever,

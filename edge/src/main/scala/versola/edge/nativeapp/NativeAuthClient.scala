@@ -54,9 +54,6 @@ object NativeAuthClient:
   /** The request headers of the device that auth is shown as sent: the proof and the idempotency key. */
   val ForwardedHeaders: Set[String] = Set("dpop", "idempotency-key")
 
-  /** An answer larger than this is not one a token endpoint gives; it is refused rather than buffered. */
-  private val MaxBodyBytes = 1024 * 1024
-
   case object NotConfigured extends RuntimeException("edge has no `native` configuration block")
 
   val live: URLayer[Client & EdgeConfig & ClientCertificateFiles, NativeAuthClient] =
@@ -108,10 +105,5 @@ object NativeAuthClient:
       if form.get("client_id").isDefined then form
       else form.append(FormField.simpleField("client_id", clientId))
 
-    /** The oversize failure is an ordinary `Throwable`: it must surface only through the
-      * generic 5xx handler, never to the device. */
     private def read(response: Response): Task[Relayed] =
-      response.body.asStream.take(MaxBodyBytes + 1L).runCollect.flatMap: body =>
-        if body.size > MaxBodyBytes then
-          ZIO.fail(RuntimeException(s"auth answered with more than $MaxBodyBytes bytes"))
-        else ZIO.succeed(Relayed(response.status, response.headers, body))
+      response.body.asChunk.map(Relayed(response.status, response.headers, _))

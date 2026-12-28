@@ -339,9 +339,9 @@ object EdgeConfig:
         if certificate.asInstanceOf[X509Certificate].getBasicConstraints != -1 then
           throw IllegalArgumentException(
             s"$name ($path) is a certificate authority, not a leaf. " +
-              "trusting a CA would accept any certificate it has issued as this internal " +
-              "endpoint, wherever the pin is used. Point this at the specific certificate the " +
-              "endpoint presents instead, a leaf that names the host edge dials.",
+              "zio-http's client performs no hostname verification on this connection, so trusting a " +
+              "CA would accept any certificate it has issued -- for any host -- as this internal " +
+              "endpoint. Point this at the specific certificate the endpoint presents instead.",
           )
     }
 

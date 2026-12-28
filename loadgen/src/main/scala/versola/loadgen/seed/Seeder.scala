@@ -250,10 +250,9 @@ object Seeder:
     * batches of `seed.batch-size`. Passwords and passkeys are left exactly as they are: a
     * passkey's key pair is not a function of the id, so regenerating it would lock the user out.
     *
-    * Only users without a `vu_sessions` row are warmed. A user that has one keeps it, because a
-    * campaign may have rotated that refresh token since it was seeded and replacing it would
-    * strand a live session. Without a minter there is nothing to draw tokens with, so the
-    * backfill is skipped rather than reported as done.
+    * Every mobile user in the range gets a fresh token and session, replacing whatever it had.
+    * Without a minter nothing is drawn, so the range's existing tokens and sessions are cleared
+    * and not replaced.
     */
   private def backfillWarmSessions(
       services: SeedServices,
@@ -263,19 +262,11 @@ object Seeder:
       upTo: Long,
   ): Task[Unit] =
     if upTo < 1L then ZIO.unit
-    else if services.minter.isEmpty then
-      ZIO.logWarning(s"seed.warm-sessions is set but no token minter is wired; skipping the backfill of 1..$upTo")
     else
-      for
-        _ <- ZIO.logInfo(s"Backfilling warm mobile sessions onto the existing population 1..$upTo (dev spec §10 step 6)")
-        counts <- ZIO.foreach(batches(1L, upTo, seedConfig.batchSize)): (from, until) =>
+      ZIO.logInfo(s"Backfilling warm mobile sessions onto the existing population 1..$upTo (dev spec §10 step 6)") *>
+        ZIO.foreachDiscard(batches(1L, upTo, seedConfig.batchSize)): (from, until) =>
           backfillBatch(services, population, seedConfig, warmSessions, from, until)
-        _ <- ZIO.logInfo(
-          s"Backfill complete: ${counts.map(_._1).sum} sessions added, ${counts.map(_._2).sum} users already warm",
-        )
-      yield ()
 
-  /** @return how many sessions were added and how many users already had one */
   private def backfillBatch(
       services: SeedServices,
       population: PopulationConfig,
@@ -283,20 +274,17 @@ object Seeder:
       warmSessions: WarmSessionConfig,
       from: Long,
       until: Long,
-  ): Task[(Int, Int)] =
+  ): Task[Unit] =
     for
       now <- Clock.instant
-      alreadyWarm <- services.storeQueries.usersWithSession(from, until)
-      cold = plan(population, seedConfig, from, until).filterNot(user => alreadyWarm.contains(user.id))
-      tokens <- mintFor(services, Some(warmSessions), cold)
-      seeded = assemble(cold, Chunk.empty, Map.empty, tokens)
-      _ <- services.sut.writeWarmSessionsOnly(seeded.filter(_.refreshToken.isDefined), now, from, until, warmSessions)
+      planned = plan(population, seedConfig, from, until)
+      tokens <- mintFor(services, Some(warmSessions), planned)
+      seeded = assemble(planned, Chunk.empty, Map.empty, tokens)
+      _ <- services.sut.writeWarmSessionsOnly(seeded, now, from, until, warmSessions)
+      _ <- clearVuSessions(services, from, until)
       _ <- copyVuSessions(services, seeded, Some(warmSessions), now)
-      added = tokens.size
-      _ <- ZIO.logInfo(
-        s"Backfilled warm sessions for ids $from..${until - 1}: $added added, ${alreadyWarm.size} already warm",
-      )
-    yield (added, alreadyWarm.size)
+      _ <- ZIO.logInfo(s"Backfilled warm sessions for ids $from..${until - 1}")
+    yield ()
 
   /** P-256 key pairs for the passkey cohort (§10 step 3). Sequential on purpose: generating one
     * is ~0.1 ms against Argon2's ~30 ms, so it is not the cost centre, and `SecureRandom`

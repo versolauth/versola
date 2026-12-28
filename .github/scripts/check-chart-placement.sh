@@ -22,7 +22,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 if ! python3 -c 'import yaml' 2>/dev/null; then
-  echo "check-chart-placement.sh: python3 with PyYAML is required (pip install pyyaml)" >&2
+  echo "check-chart-placement: needs python3 with PyYAML (import yaml failed)" >&2
   exit 2
 fi
 
@@ -124,14 +124,14 @@ def render(chart, release, base, values=None):
 def versola(values=None):
     pods = render("versola", "versola", VERSOLA_BASE, values)
     missing = VERSOLA_PODS - set(pods)
-    assert not missing, f"versola did not render {sorted(missing)}; got {sorted(pods)}"
+    assert not missing, f"versola rendered without {sorted(missing)}"
     return pods
 
 
 def loadgen(values=None):
     pods = render("loadgen", "loadgen", LOADGEN_BASE, values)
     missing = LOADGEN_PODS - set(pods)
-    assert not missing, f"loadgen did not render {sorted(missing)}; got {sorted(pods)}"
+    assert not missing, f"loadgen rendered without {sorted(missing)}"
     return pods
 
 
@@ -142,7 +142,7 @@ def remote_edge(values=None):
 
 
 def expect(pod, field, got, want):
-    assert got == want, f"{pod}: {field} is {got!r}, expected {want!r}"
+    assert got == want, f"{pod}: {field} = {got!r}, want {want!r}"
 
 
 def expect_placement(pod_name, pod, selector=None, tolerations=None, affinity=None):
@@ -167,9 +167,7 @@ def check(name, fn):
         fn()
     except AssertionError as exc:
         failures.append(name)
-        print(f"FAIL  {name}")
-        for line in str(exc).splitlines():
-            print(f"      {line}")
+        print(f"FAIL  {name}\n      {exc}")
     else:
         print(f"PASS  {name}")
 
@@ -182,7 +180,7 @@ def top_level_placement_is_rejected():
     for chart, base in (("versola", VERSOLA_BASE), ("loadgen", LOADGEN_BASE)):
         for field, value in misplaced.items():
             proc = helm(f"k8s/{chart}", chart, base, {field: value})
-            assert proc.returncode != 0, f"{chart}: rendered with top-level {field} instead of failing"
+            assert proc.returncode != 0, f"{chart}: rendered with top-level {[field]} instead of failing"
             for want in (f"top-level `{field}`", f"global.{field}"):
                 assert want in proc.stderr, f"{chart}: top-level {field} failed without naming {want}:\n{proc.stderr}"
 

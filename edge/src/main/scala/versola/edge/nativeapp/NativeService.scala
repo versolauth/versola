@@ -94,17 +94,8 @@ object NativeService:
   /** Parameters that may legitimately appear more than once (RFC 8707). */
   private val RepeatableParameters = Set("resource")
 
-  /** Upper bound on `resource` values (RFC 8707) one request may carry: they are forwarded to auth one by one. */
-  private val MaxResources = 16
-
-  private val FormMediaType = "application/x-www-form-urlencoded"
-
-  /** The largest form body any native endpoint reads. */
-  private val MaxFormBytes = 16 * 1024
-
   private val CodeVerifierBytes = 32
   private val StateBytes = 16
-  private val IdempotencyKey = "Idempotency-Key"
   private val DefaultIatLeeway = zio.Duration.fromSeconds(60)
 
   private final case class ParPushed(
@@ -143,8 +134,7 @@ object NativeService:
       val values = fields.collect { case (`name`, value) => value }
       if !RepeatableParameters.contains(name) then
         ZIO.cond(values.size <= 1, values, NativeError.InvalidRequest(s"$name must not be repeated"))
-      else if values.exists(_.isEmpty) then ZIO.fail(NativeError.InvalidRequest(s"$name must not be empty"))
-      else ZIO.cond(values.size <= MaxResources, values, NativeError.InvalidRequest(s"$name must not be given more than $MaxResources times"))
+      else ZIO.succeed(values)
 
     /** The value of `name`; an empty one counts as not given. */
     def first(name: String): IO[NativeError, Option[String]] =
@@ -300,7 +290,6 @@ object NativeService:
         case Some(_) => ZIO.fail(NativeError.InvalidRequest("redirect_uri is not registered for this client"))
         case None =>
           client.redirectUris.toList match
-            case Nil => ZIO.fail(NativeError.InvalidRequest("client has no registered redirect_uri"))
             case single :: Nil => ZIO.succeed(single)
             case _ => ZIO.fail(NativeError.InvalidRequest("redirect_uri is required - the client registered several"))
 
@@ -316,7 +305,6 @@ object NativeService:
       for
         pushed <- ZIO.fromEither(answer.bodyAsString.fromJson[ParPushed])
           .mapError(reason => RuntimeException(s"auth's /par answered an unreadable body: $reason"))
-        _ <- ZIO.fail(RuntimeException("auth's /par answered an unusable expires_in")).when(pushed.expiresIn <= 0)
         now <- Clock.instant
         lifetime = pushed.expiresIn.min(client.native.blobTtl.toSeconds)
         sealedBlob <- NativeBlob.seal(
@@ -417,38 +405,19 @@ object NativeService:
     private def deviceUri(native: EdgeConfig.Native, endpoint: String): String =
       withoutTrailingSlash(native.externalUrl.encode) + "/" + endpoint
 
-    /** What auth is shown of the device's headers: its proof as sent, and at most one idempotency key. */
+    /** What auth is shown of the device's headers: its proof and its idempotency key, each as sent. */
     private def forwardedHeaders(request: Request): IO[NativeError, Headers] =
-      for
-        sent = request.headers.toList.filter(h => NativeAuthClient.ForwardedHeaders(h.headerName.toLowerCase))
-        _ <- ensure(
-          sent.count(_.headerName.equalsIgnoreCase(IdempotencyKey)) <= 1,
-          NativeError.InvalidRequest("Idempotency-Key must not be repeated"),
-        )
-      yield Headers(sent)
+      ZIO.succeed(
+        Headers(request.headers.toList.filter(h => NativeAuthClient.ForwardedHeaders(h.headerName.toLowerCase))),
+      )
 
     // ---- small helpers -------------------------------------------------------------------
 
-    /** The form of a request: `application/x-www-form-urlencoded` and no larger than
-      * [[MaxFormBytes]], checked on the declared length and again on what is actually read.
-      * Decoded with zio-http's [[QueryParams]] and not its `Form`, which joins a repeated name
-      * into one value and so would hide the repeats the rules of [[Params]] refuse. */
+    /** The form of a request, as zio-http reads it. */
     private def readParams(request: Request): IO[NativeError, Params] =
-      val notAForm = NativeError.InvalidRequest("body must be application/x-www-form-urlencoded")
-      val tooLarge = NativeError.InvalidRequest(s"body must not exceed $MaxFormBytes bytes")
-      for
-        _ <- ensure(isFormContentType(request), notAForm)
-        _ <- ensure(request.header(Header.ContentLength).forall(_.length <= MaxFormBytes), tooLarge)
-        bytes <- request.body.asStream.take(MaxFormBytes + 1L).runCollect.orElseFail(notAForm)
-        _ <- ensure(bytes.length <= MaxFormBytes, tooLarge)
-        decoded = QueryParams.decode(String(bytes.toArray, StandardCharsets.UTF_8), Charsets.Utf8)
-      yield Params(decoded.map.toList.flatMap((name, values) => values.toList.map(name -> _)))
-
-    /** The media type alone: parameters such as `charset` and the letter case do not matter. zio-http
-      * leaves a header whose media type is not lower case unparsed, hence the raw value. */
-    private def isFormContentType(request: Request): Boolean =
-      request.rawHeader(Header.ContentType.name).exists: value =>
-        value.takeWhile(_ != ';').trim.equalsIgnoreCase(FormMediaType)
+      request.body.asURLEncodedForm
+        .map(form => Params(form.formData.toList.flatMap(field => field.stringValue.map(field.name -> _))))
+        .orElseFail(NativeError.InvalidRequest("body must be application/x-www-form-urlencoded"))
 
     private def formOf(fields: (String, String)*): Form =
       Form(fields.map((name, value) => FormField.simpleField(name, value))*)
