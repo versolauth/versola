@@ -191,6 +191,8 @@ object UserController extends AuditedController:
         .catchAll:
           case UserConflict =>
             Observability.setError("user_conflict", Some("the user or one of its identifiers exists")).as(Response.status(Status.Conflict))
+          case NoCellTakesUsers =>
+            Observability.setError("no_cell_takes_users", Some("no cell takes users")).as(refusal("no_cell_takes_users", None))
           case error: Throwable => ZIO.fail(error)
     }
 

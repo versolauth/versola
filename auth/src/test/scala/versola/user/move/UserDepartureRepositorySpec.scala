@@ -66,6 +66,39 @@ trait UserDepartureRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
           recorded <- env.fixtures.revocations
         yield assertTrue(found.isLeft, away.isLeft, write.isLeft, completed.isLeft, recorded == 0)
       },
+      test("a user whose arrival central has not told this cell to keep is leaving, for every read and every write, until it is kept") {
+        def revocation(jti: String) = RevocationRecord(key = RevocationKey.Jti(jti), expiresAt = now.plusSeconds(60), issuedBefore = None)
+        def write(jti: String) = env.revocations.revoke(revocation(jti), RevocationCause.Revoke, None, Some(UserId(userOne))).either
+        for
+          _ <- TestClock.setTime(now)
+          written <- env.moves.write(documentOne, "kz-1", now)
+          pending <- env.departures.findAway(UserId(userOne))
+          viewed <- env.departures.snapshot(now.minusSeconds(60))
+          refused <- write("while-pending")
+          kept <- env.moves.keep(UserId(userOne), moveOne, now)
+          served <- env.departures.findAway(UserId(userOne))
+          viewedAfter <- env.departures.snapshot(now.minusSeconds(60))
+          allowed <- write("once-kept")
+        yield assertTrue(
+          written == Written.Inserted,
+          pending.contains((DepartureState.Leaving, "kz-1")),
+          viewed.users.contains(UserId(userOne)),
+          refused == Left(DepartureRefusal.Leaving),
+          kept,
+          served.isEmpty,
+          !viewedAfter.users.contains(UserId(userOne)),
+          allowed.isRight,
+        )
+      },
+      test("an arrival that was abandoned keeps nobody away: its rows are gone, and the user may arrive again") {
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.moves.write(documentOne, "kz-1", now)
+          _ <- env.moves.discard(UserId(userOne), moveOne, "kz-1", now)
+          away <- env.departures.findAway(UserId(userOne))
+          viewed <- env.departures.snapshot(now.minusSeconds(60))
+        yield assertTrue(away.isEmpty, !viewed.users.contains(UserId(userOne)))
+      },
       test("a user who is not leaving has no departure") {
         for found <- env.departures.find(UserId(userOne))
         yield assertTrue(found.isEmpty)
@@ -503,6 +536,7 @@ trait UserDepartureRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
           written <- env.moves.write(liveOne, "kz-2", now)
           _ <- env.departures.importTombstones(rows, now)
           afterArrival <- env.fixtures.departedUsers
+          _ <- env.moves.keep(UserId(userOne), moveOne, now)
           away <- env.departures.findAway(UserId(userOne))
         yield assertTrue(written == Written.Inserted, afterArrival.isEmpty, away.isEmpty)
       },
@@ -606,15 +640,24 @@ trait UserDepartureRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
           after <- env.departures.findAway(UserId(heirUserOne))
         yield assertTrue(during.contains((DepartureState.Moved, "kz-3")), after.isEmpty)
       },
-      test("the user whose tombstone was imported arrives here: their tombstone is forgotten and they are served") {
+      test("the user whose tombstone was imported arrives here: their tombstone is forgotten and they are served once the arrival is kept") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.departures.importTombstones(TombstoneRows(Nil, Nil, List(Tombstone.User(userOne, "kz-3", now.plusSeconds(3600))), None), now)
           before <- env.departures.findAway(UserId(userOne))
           written <- env.moves.write(liveOne, "kz-2", now)
-          after <- env.departures.findAway(UserId(userOne))
+          arrived <- env.departures.findAway(UserId(userOne))
           left <- env.fixtures.departedUsers
-        yield assertTrue(before.contains((DepartureState.Moved, "kz-3")), written == Written.Inserted, after.isEmpty, left.isEmpty)
+          _ <- env.moves.keep(UserId(userOne), moveOne, now)
+          after <- env.departures.findAway(UserId(userOne))
+        yield assertTrue(
+          before.contains((DepartureState.Moved, "kz-3")),
+          written == Written.Inserted,
+          // not the tombstone any more: the arrival, until it is kept
+          arrived.contains((DepartureState.Leaving, "kz-2")),
+          left.isEmpty,
+          after.isEmpty,
+        )
       },
       test("the departures of a user are answered before anything imported: a leaving user is leaving, a moved one is moved") {
         for

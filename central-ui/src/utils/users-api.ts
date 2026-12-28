@@ -42,6 +42,16 @@ export function failureText(status: number, body: string, fallback: string): str
 
 export const IDENTIFIER_TAKEN_MESSAGE = 'One of the identifiers is already taken by another user.';
 
+/** What an operator is told when a user cannot be created because every cell is closed, draining or has no weight. */
+export const NO_OPEN_CELL_MESSAGE = 'No cell takes new users now: every cell is closed, draining or has no weight. Open a cell and try again.';
+
+/** The message for a `409` answer to creating a user: central names the reason in the body, and an empty body is a taken identifier. */
+export function createConflictText(body: string): string {
+  if (MOVING_TEXT.test(body)) return USER_MOVING_MESSAGE;
+  if (body.includes('no_cell_takes_users')) return NO_OPEN_CELL_MESSAGE;
+  return IDENTIFIER_TAKEN_MESSAGE;
+}
+
 export const DEFAULT_TEMPORARY_PASSWORD_TTL_HOURS = 12;
 
 function toUser(record: UserSearchRecordDto): User {
@@ -110,7 +120,7 @@ export async function createUser(user: Omit<User, 'id'>): Promise<User> {
 
   if (response.status === 409) {
     const text = await response.text();
-    throw new Error(MOVING_TEXT.test(text) ? USER_MOVING_MESSAGE : IDENTIFIER_TAKEN_MESSAGE);
+    throw new Error(createConflictText(text));
   }
 
   if (!response.ok) {

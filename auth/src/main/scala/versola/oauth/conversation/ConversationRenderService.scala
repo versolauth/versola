@@ -48,6 +48,11 @@ trait ConversationRenderService:
       uiLocales: Option[List[String]],
   ): Task[Response]
 
+  /** The page of a sign-out that could not be done now and may be tried again in a moment (the user is being moved between cells): `503`
+    * with `Retry-After`, the unavailable page with a button that asks for the same address again. Nothing of a client is on it: a
+    * sign-out that was not done has nowhere to send the person. */
+  def renderLogoutUnavailable(uiLocales: Option[List[String]], retryAfterSeconds: Int): Task[Response]
+
   /** `uiLocale` is the language the form was submitted in; the redirect to the next step carries it
     * so that step renders in it, since nothing but the URL ties the two requests together.
     */
@@ -215,7 +220,8 @@ object ConversationRenderService:
     case class ConversationExpired(redirectUri: Option[String]) extends StepView
 
     @jsonHint("service-unavailable")
-    case class ServiceUnavailable(redirectUri: Option[String]) extends StepView
+    /** @param retry the page offers to ask for the same address again: what failed is expected to pass in a moment */
+    case class ServiceUnavailable(redirectUri: Option[String], retry: Boolean) extends StepView
 
   case class FormConfig(
       step: StepView,
@@ -349,9 +355,18 @@ object ConversationRenderService:
         renderTerminal(
           Some(clientId),
           "service-unavailable",
-          StepView.ServiceUnavailable(uri),
+          StepView.ServiceUnavailable(redirectUri = uri, retry = false),
           uiLocales,
         )
+
+    override def renderLogoutUnavailable(uiLocales: Option[List[String]], retryAfterSeconds: Int): Task[Response] =
+      renderTerminal(None, "service-unavailable", StepView.ServiceUnavailable(redirectUri = None, retry = true), uiLocales).map: page =>
+        // a page whose form is not configured stays the 404 it is
+        if page.status == Status.Ok then
+          page.status(Status.ServiceUnavailable)
+            .addHeader(Header.Custom("Retry-After", retryAfterSeconds.toString))
+            .addHeader(Header.CacheControl.NoStore)
+        else page
 
     /** The link back to the client for an error the user is shown a page about first. It is
       * an authorization error response like any other, so under JARM it is signed rather than

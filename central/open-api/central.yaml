@@ -1290,7 +1290,10 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
-          description: One of the identifiers is already taken.
+          description: |
+            One of the identifiers is already taken (empty body), or cells are registered and none of them takes users
+            (every one is closed, draining or has no weight): `{"error":"no_cell_takes_users"}`. A user is placed in an
+            open cell by weight and is not created in a cell that does not take users; open a cell and try again.
     patch:
       tags: [Users]
       summary: Patch a user's identifiers
@@ -8704,6 +8707,13 @@ components:
               type: integer
               format: int64
               description: How many moves that leave the cell are not finished.
+            arriving:
+              type: integer
+              format: int64
+              description: >-
+                How many moves into the cell are not finished. A user of such a move is taken by no other move until it ends, so a
+                `draining` cell that still has `users`, with `moving` at 0 and this above 0, is waiting for those moves: one that is stuck
+                on its way in (`GET /users/moves?cell=<id>`) keeps the drain open until it is finished or sent again.
             movedPerMinute:
               type: number
               format: double

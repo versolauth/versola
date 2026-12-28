@@ -127,8 +127,9 @@ object UserMoveService:
         // its answers are being copied to an heir and it is then deleted: no user is moved into it
         retiring <- retirements.all
         _ <- ZIO.fail(MoveRefusal.TargetRetiring).when(retiring.exists(_.cellId == to))
-        // last, so that the cheaper refusals are not answered by a call to two cells; a cell that does not answer is a refusal too
-        _ <- fingerprints.check(Vector(from, to)).mapError(MoveRefusal.of)
+        // last, so that the cheaper refusals are not answered by a call to two cells; a cell that does not answer is a refusal too.
+        // Anew: one move asked for by hand is not worth believing what a cell said a minute ago, before it was restarted
+        _ <- fingerprints.checkAnew(Vector(from, to)).mapError(MoveRefusal.of)
         // the row names the cell the move leaves, so that the flip, the drain and the counts find the user there; not before the refusals above
         _ <- ZIO.when(user.cellId.isEmpty)(users.place(userId, from))
         now <- Clock.instant

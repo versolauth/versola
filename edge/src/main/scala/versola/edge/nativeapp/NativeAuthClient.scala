@@ -1,6 +1,6 @@
 package versola.edge.nativeapp
 
-import versola.edge.{CellHealth, CellRouting, CellRoutingError, CellTable, CellTopology, ClientCertificateFiles, EdgeCell, EdgeConfig}
+import versola.edge.{CellHealth, CellRouting, CellRoutingError, CellTable, CellTopology, ClientCertificateFiles, EdgeCell, EdgeConfig, IssuerFront}
 import versola.util.http.Observability
 import versola.util.{JWT, PrivateClientCertificate, RoutingKey}
 import zio.http.*
@@ -153,22 +153,24 @@ object NativeAuthClient:
           case Some(failed) if placed && unserved(first) =>
             Random.nextDouble.flatMap: secondRoll =>
               CellRouting.placeElsewhere(topology.takingMutualTls, failed.id, secondRoll, aside) match
-                case Some(other) => cells.placementMoved(failed.id) *> noted(Some(other))(call).flatMap(afterMoved(topology, Some(other), call))
-                case None => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))
-          case _ => ZIO.fromEither(first).flatMap(afterMoved(topology, initial, call))
+                case Some(other) =>
+                  cells.placementMoved(failed.id) *> noted(Some(other))(call).flatMap(afterMoved(topology, Set(other.id), call))
+                case None => ZIO.fromEither(first).flatMap(afterMoved(topology, initial.map(_.id).toSet, call))
+          case _ => ZIO.fromEither(first).flatMap(afterMoved(topology, initial.map(_.id).toSet, call))
       yield answer).mapError(unwrapped).catchSome:
         case error @ (_: CellRoutingError.Unknown | _: CellRoutingError.Malformed) =>
           Observability.setError(CellRoutingError.code(error), Some(error.getMessage)).as(InvalidGrant)
         case error: CellRoutingError =>
           Observability.setError(CellRoutingError.code(error), Some(error.getMessage)) *> ZIO.fail(error)
 
-    /** The one replay on `421 moved`, as it always was: at the cell the answer names, never the one just asked. */
-    private def afterMoved(topology: CellTopology, asked: Option[EdgeCell], call: Option[EdgeCell] => Task[Relayed])(first: Relayed): Task[Relayed] =
-      val moved = Option.when(first.status.code == 421)(first.bodyAsString.fromJson[Moved].toOption).flatten
+    /** The replay on `421 moved`: at the cell the answer names, and on from there while the answer is `moved` again (a user who moved more
+      * than once since the value was issued), never at a cell already asked and at no more than [[IssuerFront.MaxMovedFollows]] cells after
+      * the first. */
+    private def afterMoved(topology: CellTopology, asked: Set[String], call: Option[EdgeCell] => Task[Relayed])(answer: Relayed): Task[Relayed] =
+      val moved = Option.when(answer.status.code == 421)(answer.bodyAsString.fromJson[Moved].toOption).flatten
         .collect { case Moved("moved", Some(cell)) => cell }
-        .flatMap(topology.resolve)
-        .filterNot(target => asked.exists(_.id == target.id))
-      moved.fold(ZIO.succeed(first))(target => call(Some(target)))
+        .flatMap(IssuerFront.movedTarget(topology, asked, _))
+      moved.fold(ZIO.succeed(answer))(target => call(Some(target)).flatMap(afterMoved(topology, asked + target.id, call)))
 
     /** `call` at `cell`, with a cell that did not serve set aside for placement ([[CellHealth]]): a request of [[exchange]] that got no
       * answer (told apart from a failure before it was sent, which says nothing of the cell) or an answer of its proxy layer. */

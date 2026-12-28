@@ -24,6 +24,8 @@ final class FakeCellFingerprints private (answers: Ref[Map[CellId, Option[Map[St
           val names = reported.flatMap(a => reported.flatMap(differing(a, _))).distinct.sorted.toList
           ZIO.fail(FingerprintRefusal.Differ(names)).when(names.nonEmpty).unit
 
+  override def checkAnew(cells: Vector[CellId]): IO[FingerprintRefusal, Unit] = check(cells)
+
   override def checkOpening(cell: CellId, peers: Vector[CellId]): IO[FingerprintRefusal, Unit] =
     answerOf(cell).flatMap:
       case None => ZIO.fail(FingerprintRefusal.Unavailable(cell))

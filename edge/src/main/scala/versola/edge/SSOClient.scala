@@ -290,15 +290,18 @@ object SSOClient:
           .tapError(error => Observability.setError(CellRoutingError.code(error), Some(error.getMessage)))
       yield cell
 
-    /** Runs `call` at `initial` and, when that cell answers that the user moved, once more at the cell it names: only one
-      * that this edge knows and that is another cell than the one asked. */
+    /** Runs `call` at `initial` and, when that cell answers that the user moved, at the cell it names, and on from there while the answer
+      * is `moved` again (a user who moved more than once since the value was issued): only at a cell this edge knows and has not asked for
+      * this call, and at no more than [[IssuerFront.MaxMovedFollows]] cells after the first. */
     private def routed[E, A](initial: Option[EdgeCell])(call: Option[EdgeCell] => IO[E | Throwable, A]): IO[E | Throwable, A] =
-      call(initial).catchSome:
-        case SSOClient.CellMoved(to) =>
-          cells.current.flatMap: topology =>
-            topology.resolve(to) match
-              case Some(target) if !initial.exists(_.id == target.id) => call(Some(target))
-              case _ => ZIO.fail(SSOClient.CellMoved(to))
+      def from(cell: Option[EdgeCell], asked: Set[String]): IO[E | Throwable, A] =
+        call(cell).catchSome:
+          case SSOClient.CellMoved(to) =>
+            cells.current.flatMap: topology =>
+              IssuerFront.movedTarget(topology, asked, to) match
+                case Some(target) => from(Some(target), asked + target.id)
+                case None => ZIO.fail(SSOClient.CellMoved(to))
+      from(initial, initial.map(_.id).toSet)
 
     /** `421` is auth's answer that the user is in another cell. Any other `421` (a proxy's Misdirected Request) is a
       * failure said as such: its body is read here, so it is not handed on to be read a second time. */

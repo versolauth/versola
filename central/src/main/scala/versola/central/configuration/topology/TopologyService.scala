@@ -93,6 +93,8 @@ enum CellDeletion:
   * @param usersEstimate about how many there are, for a cell counted past the cap: the store's estimate ([[UserRepository.estimateInCell]]), which may
   *   be stale; none for a cell under the cap, and when the store has no estimate above the cap. Shown to an operator, and nothing is decided on it
   * @param moving the moves leaving the cell that are not finished
+  * @param arriving the moves into the cell that are not finished. A user of one is taken by no other move until it ends, so a draining cell
+  *   with users left, none of them moving out and some of these is waiting for them: a move that is stuck on its way in keeps the drain open
   * @param departures what the cell says of its departures and of the refresh tokens and sessions it still answers `moved` for; `None` when it
   *   did not answer in time, which is not an error of the request
   * @param retirement the retirement of the cell under way, if there is one
@@ -112,6 +114,7 @@ case class CellStatus(
     usersMore: Boolean,
     usersEstimate: Option[Long],
     moving: Long,
+    arriving: Long,
     departures: Option[AuthClient.DeparturesSummary],
     drainBlocked: Option[String],
     drainBlockedSettings: List[String],
@@ -706,6 +709,7 @@ object TopologyService:
         cells <- repository.getCells
         regions <- repository.getRegions
         moving <- moves.unfinishedFromCounts
+        arriving <- moves.unfinishedToCounts
         retiring <- retirements.all
         partitionOf = regions.map(region => region.id -> region.partitionId).toMap
         // the cells of each partition, compared with one another; a cell in no partition is compared with none
@@ -724,6 +728,7 @@ object TopologyService:
             usersMore = HeldUsers.of(held.users).more,
             usersEstimate = held.estimate,
             moving = moving.getOrElse(cell.id, 0L),
+            arriving = arriving.getOrElse(cell.id, 0L),
             departures = held.departures,
             drainBlocked = noOpen.orElse(bySettings.map(_._1)),
             drainBlockedSettings = bySettings.fold(Nil)(_._2),

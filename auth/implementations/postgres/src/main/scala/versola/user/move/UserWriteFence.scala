@@ -81,12 +81,21 @@ object UserWriteFence extends BasicCodecs:
     private val locks: List[Step[Unit]] =
       ordered.map(user => Step.run(sql"SELECT pg_advisory_xact_lock_shared($LockNamespace, hashtext(${user.toString}))"))
     private val departures: List[Step[Vector[(String, DepartureState)]]] =
-      ordered.map(user => Step.query[(String, DepartureState)](sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user"))
+      ordered.map(user => Step.query[(String, DepartureState)](awayOf(user)))
     val steps: List[Step[?]] = locks ++ departures
 
     /** The first refusal among the users, in the order of their ids. */
     def refusal(results: Results): Option[DepartureRefusal] =
       departures.iterator.map(step => refusalOf(results(step).headOption)).collectFirst { case Some(refusal) => refusal }
+
+  /** What keeps a user's rows from being written here: the user's departure, or an arrival that central has not told this cell to keep
+    * (`pending`: the rows are here, the directory still names the cell they came from, and a move that is abandoned deletes them with
+    * whatever was written to them meanwhile). Such an arrival reads as `leaving`. A user has one or the other: an arrival is written only
+    * for a user who is not here, and removes the departure. */
+  private def awayOf(user: UUID): Frag =
+    sql"""SELECT to_cell, state FROM user_departures WHERE user_id = $user
+          UNION ALL
+          SELECT from_cell, ${DepartureState.Leaving} FROM user_arrivals WHERE user_id = $user AND state = ${ArrivalState.Pending}"""
 
   // A state this build does not know fails the read ([[MoveStateCodecs]]): it is not read as "not leaving".
   private def refusalOf(row: Option[(String, DepartureState)]): Option[DepartureRefusal] =
@@ -161,7 +170,7 @@ object UserWriteFence extends BasicCodecs:
     xa.connectMeasured("recheck-user-departure"):
       acquisition.ordered.iterator
         .map: user =>
-          refusalOf(sql"SELECT to_cell, state FROM user_departures WHERE user_id = $user".query[(String, DepartureState)].run().headOption)
+          refusalOf(awayOf(user).query[(String, DepartureState)].run().headOption)
         .collectFirst { case Some(refusal) => refusal }
 
   /** The exclusive side, for the start of a move: in the caller's transaction, the lock of the user, taken after a `lock_timeout` so that

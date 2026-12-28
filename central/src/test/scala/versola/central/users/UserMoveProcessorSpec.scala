@@ -263,6 +263,22 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           done.map(_.phase).contains(MovePhase.Done),
         )
       },
+      test("a pass that is interrupted ends its lease: the instance that follows claims the move at once, and not when the lease runs out") {
+        for
+          f <- fixture
+          _ <- begun(f)
+          reached <- Promise.make[Nothing, Unit]
+          // the source never answers: the pass is in its first step when the instance stops
+          _ <- f.client.depart.returnsZIO(_ => reached.succeed(()) *> ZIO.never)
+          now <- Clock.instant
+          claimed <- f.moves.claimDue(now, 1, settings.lease)
+          pass <- f.processor.drive(claimed.head).fork
+          _ <- reached.await
+          held <- f.moves.claimDue(now, 1, settings.lease)
+          _ <- pass.interrupt
+          next <- f.moves.claimDue(now, 1, settings.lease)
+        yield assertTrue(claimed.size == 1, held.isEmpty, next.map(_.moveId) == Vector(moveId))
+      },
       test("a move that another instance holds the lease of is not carried on by a pass that did not claim it") {
         for
           f <- fixture

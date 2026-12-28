@@ -118,6 +118,10 @@ trait UserMoveRepository:
   /** How many unfinished moves leave each cell. */
   def unfinishedFromCounts: Task[Map[CellId, Long]]
 
+  /** How many unfinished moves lead into each cell: a user of such a move is in no other move until it ends, so the drain of the cell
+    * it leads into waits for it. */
+  def unfinishedToCounts: Task[Map[CellId, Long]]
+
   /** Whether a move from or to `cell` is unfinished. */
   def involvesUnfinished(cell: CellId): Task[Boolean]
 

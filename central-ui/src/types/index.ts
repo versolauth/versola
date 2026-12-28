@@ -513,6 +513,8 @@ export interface CellStatus extends Cell {
   usersEstimate?: number | null;
   /** How many moves that leave the cell are not finished. */
   moving: number;
+  /** How many moves into the cell are not finished: a user of one is taken by no other move, so a drain of this cell waits for them. */
+  arriving?: number;
   /** The refresh tokens of moved-out users the cell still answers `moved` for. Absent when the cell did not answer: unknown, not zero. */
   tokens?: number;
   /** When the last of those tokens expires. */

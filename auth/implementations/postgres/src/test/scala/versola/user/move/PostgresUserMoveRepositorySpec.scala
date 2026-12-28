@@ -202,10 +202,11 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           sessions = PostgresSessionRepository(xa)
           written <- env.moves.write(liveOne, "kz-2", now)
           before <- sessions.findSession(carried)
+          // the session can be ended here once the arrival is kept (until then the user's rows are not written to), and a redelivery of
+          // the same envelope is not taken after that: the ended session is not written again
+          _ <- env.moves.keep(UserId(userOne), moveOne, now)
           ended <- sessions.invalidate(carried, terms)
           after <- sessions.findSession(carried)
-          // a redelivery of the same envelope is not taken once the arrival is kept: the ended session is not written again
-          _ <- env.moves.keep(UserId(userOne), moveOne, now)
           again <- env.moves.write(liveOne, "kz-2", now)
           stillGone <- sessions.findSession(carried)
         yield assertTrue(

@@ -250,7 +250,11 @@ object LogoutController extends Controller:
       ended <- ZIO.serviceWithZIO[LogoutService](_.logout(identifier, redirect, state)).either
       response <- ended match
         // A user who is leaving this cell keeps the session: try again in a moment (versolauth/versola#1051).
-        case Left(refusal: DepartureRefusal) => Observability.setError("user_leaving").as(DepartureResponses.of(refusal))
+        // A person asked for this, so the answer is a page with a way to try again and not the JSON of the protocol endpoints.
+        case Left(DepartureRefusal.Leaving) =>
+          Observability.setError("user_leaving") *> render.renderLogoutUnavailable(uiLocales, DepartureRefusal.RetryAfterSeconds)
+        // read by the edge in front, which asks the cell the user is in
+        case Left(refusal: DepartureRefusal.Moved) => Observability.setError("user_leaving").as(DepartureResponses.of(refusal))
         case Left(failure: Throwable) => ZIO.fail(failure)
         case Right(result) =>
           render.renderLogout(result.logoutUris, result.postLogoutRedirectUri, result.state, uiLocales, result.clientId)

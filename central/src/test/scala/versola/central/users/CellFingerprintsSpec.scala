@@ -127,6 +127,45 @@ object CellFingerprintsSpec extends ZIOSpecDefault, ZIOStubs:
           result <- fingerprints.checkOpening(kz1, Vector.empty).either
         yield assertTrue(result.isRight)
       },
+      test("a cell that was restarted with other settings is not opened by what it answered a moment ago, and is once it is repaired") {
+        for
+          answers <- Ref.make(alike)
+          (_, fingerprints) <- fixture(cell => if cell == kz1 then answers.get else ZIO.succeed(alike))
+          before <- fingerprints.checkOpening(kz1, Vector(kz2)).either
+          _ <- answers.set(alike + ("passwords-secret" -> "zz"))
+          changed <- fingerprints.checkOpening(kz1, Vector(kz2)).either
+          _ <- answers.set(alike)
+          repaired <- fingerprints.checkOpening(kz1, Vector(kz2)).either
+        yield assertTrue(before.isRight, changed == Left(FingerprintRefusal.Differ(List("passwords-secret"))), repaired.isRight)
+      },
+    ),
+    suite("checkAnew")(
+      test("asks every cell again, whatever was answered within the minute, and the cached check then sees the same answer") {
+        for
+          answers <- Ref.make(alike)
+          (client, fingerprints) <- fixture(cell => if cell == kz2 then answers.get else ZIO.succeed(alike))
+          cached <- fingerprints.check(Vector(kz1, kz2)).either
+          _ <- answers.set(alike + ("passwords-secret" -> "zz"))
+          stale <- fingerprints.check(Vector(kz1, kz2)).either
+          anew <- fingerprints.checkAnew(Vector(kz1, kz2)).either
+          after <- fingerprints.check(Vector(kz1, kz2)).either
+        yield assertTrue(
+          cached.isRight,
+          stale.isRight,
+          anew == Left(FingerprintRefusal.Differ(List("passwords-secret"))),
+          after == Left(FingerprintRefusal.Differ(List("passwords-secret"))),
+          client.fingerprints.calls.size == 4,
+        )
+      },
+      test("a cell that does not answer now is unavailable, though it answered within the minute") {
+        for
+          down <- Ref.make(false)
+          (_, fingerprints) <- fixture(cell => ZIO.ifZIO(down.get.map(_ && cell == kz2))(failing, ZIO.succeed(alike)))
+          _ <- fingerprints.check(Vector(kz1, kz2))
+          _ <- down.set(true)
+          result <- fingerprints.checkAnew(Vector(kz1, kz2)).either
+        yield assertTrue(result == Left(FingerprintRefusal.Unavailable(kz2)))
+      },
     ),
     suite("differences")(
       test("each cell that differs from another is listed with the names, one that agrees or does not answer is not") {

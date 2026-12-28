@@ -210,18 +210,20 @@ object IssuerEndpoints extends Controller:
         case _ =>
           ZIO.fromEither(first).flatMap: answer =>
             if answer.status != Status.MisdirectedRequest then settled(endpoint, source, "relayed", answer)
-            else followed(endpoint, config, cells, topology, cell, source, request, body, answer)
+            else followed(endpoint, config, cells, topology, cell.map(_.id).toSet, source, request, body, answer)
 
-  /** `auth` answered that the user is in another cell. The request is sent once more, as it came, to the cell it names, when this edge knows that
-    * cell and it is another than the one asked; whatever that cell answers is the last word, and a second `421` is not followed. A `421` that is
-    * not `auth`'s (a proxy's Misdirected Request), one that names no known cell, and one that names the cell just asked are `503`: the caller is
-    * told to come back, and is never given a `421` or a cell. */
+  /** `auth` answered that the user is in another cell. The request is sent again, as it came, to the cell it names, when this edge knows that
+    * cell and has not asked it for this request. A user who moved more than once since the value was issued is found by going on: the cell
+    * the value names says where the user went, and that cell where they went from it, up to [[IssuerFront.MaxMovedFollows]] cells after the
+    * first. A cell is never asked twice, so a chain that turns back on itself ends. A `421` that is not `auth`'s (a proxy's Misdirected
+    * Request), one that names no known cell, one that names a cell already asked, and one past the bound are `503`: the caller is told to
+    * come back, and is never given a `421` or a cell. */
   private def followed(
       endpoint: Endpoint,
       config: EdgeConfig,
       cells: CellTable,
       topology: CellTopology,
-      cell: Option[EdgeCell],
+      asked: Set[String],
       source: String,
       request: Request,
       body: Chunk[Byte],
@@ -232,12 +234,13 @@ object IssuerEndpoints extends Controller:
         case None => misdirected(endpoint, source, "cell_misdirected")
         case Some(named) =>
           // a cell that was deleted is answered for by its heir: a routing decision and not another follow
-          topology.resolve(named).filterNot(known => cell.exists(_.id == known.id)) match
+          topology.resolve(named).filterNot(known => asked.contains(known.id)) match
             case None => misdirected(endpoint, source, "moved_cell_unknown")
             case Some(target) =>
-              attempt(config, cells, Some(target), request, body).flatMap(ZIO.fromEither(_)).flatMap: second =>
-                if second.status == Status.MisdirectedRequest then misdirected(endpoint, source, "moved_again")
-                else settled(endpoint, source, "followed", second)
+              attempt(config, cells, Some(target), request, body).flatMap(ZIO.fromEither(_)).flatMap: next =>
+                if next.status != Status.MisdirectedRequest then settled(endpoint, source, "followed", next)
+                else if IssuerFront.followsOn(asked) then followed(endpoint, config, cells, topology, asked + target.id, source, request, body, next)
+                else misdirected(endpoint, source, "moved_again")
 
   private def misdirected(endpoint: Endpoint, source: String, code: String): UIO[Response] =
     Observability.setError(code) *> count(endpoint, source, "moved_refused").as(CellUnavailable.endpointResponse)

@@ -582,6 +582,18 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         yield assertTrue(body.isEmpty),
     ),
     controllerTestCase(
+      description = "create user returns 409 with the error code when no cell takes users",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "users",
+        body = Body.fromString(createRequestBody),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.create.failsWith(NoCellTakesUsers),
+      expectedReason = Some("no_cell_takes_users"),
+      verify = (response, _) => response.body.asString.map(body => assertTrue(body == """{"error":"no_cell_takes_users"}""")),
+    ),
+    controllerTestCase(
       description = "patch claims returns 202 Accepted",
       request = Request(
         method = Method.PATCH,

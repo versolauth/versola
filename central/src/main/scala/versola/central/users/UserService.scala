@@ -51,7 +51,9 @@ trait UserService:
     * session's, so a token routinely outlives the session it was issued under. */
   def getRefreshTokens(id: UserId): IO[UserMoving | Throwable, List[RefreshTokenResponse]]
 
-  def create(request: CreateUserRequest): IO[UserConflict | Throwable, UserId]
+  /** Refused with [[NoCellTakesUsers]] when cells are registered and none of them is open with a weight: a user is not put in a cell
+    * the operator closed or is emptying, as a registration is not. */
+  def create(request: CreateUserRequest): IO[UserConflict | NoCellTakesUsers | Throwable, UserId]
 
   /** Claim credentials and return the canonical ID for self-service registration.
     *
@@ -84,10 +86,11 @@ trait UserService:
     */
   def homeCell(request: HomeCellRequest): Task[Option[CellId]]
 
-  /** The writes below that change what travels with a user (identifiers, claims, roles, passkeys, password, refresh tokens, and the
-    * user itself) fail with [[UserMoving]] while the user has an unfinished move (versolauth/versola#1051). The reads of what the user's
-    * cell holds (roles, sessions, devices, refresh tokens, passkeys) and the other calls to that cell (forgetting a device, ending a
-    * session, resetting the limits) are not blocked by the move, but fail with [[UserMoving]] when the cell says the user is leaving it. */
+  /** The writes below that change what travels with a user (identifiers, claims, roles, passkeys, password, refresh tokens, sessions,
+    * remembered devices, and the user itself) fail with [[UserMoving]] while the user has an unfinished move (versolauth/versola#1051).
+    * Ending a session and forgetting a device are among them: a session ended in one cell while the rows are in two is brought back by the
+    * other's copy when the move is delivered again. The reads of what the user's cell holds (roles, sessions, devices, refresh tokens,
+    * passkeys) and the reset of the limits are not blocked by the move, but fail with [[UserMoving]] when the cell says the user is leaving it. */
   def patch(request: PatchUserRequest): IO[UserNotFound | UserConflict | UserMoving | Throwable, Unit]
 
   def patchClaims(id: UserId, patch: Json.Obj): IO[UserMoving | Throwable, Unit]
@@ -247,7 +250,7 @@ object UserService:
     private def whileIdle[A](id: UserId)(change: Task[A]): IO[UserMoving | Throwable, A] =
       idle(id) *> change.catchSome { case AuthClient.UserLeavingCell => ZIO.fail(UserMoving) }
 
-    /** A call about a user that does not change what travels with the user (a read, forgetting a device, ending a session): the cell
+    /** A call about a user that does not change what travels with the user (a read, a reset of the limits): the cell
       * says the user is leaving it, or has left, when a move began after the directory was read or was flipped meanwhile. The call is
       * made once more, which reads the directory again and so reaches the new cell of a move that has been flipped since; a user that
       * is still leaving is [[UserMoving]]. Any other failure is not made again. */
@@ -319,7 +322,7 @@ object UserService:
         )
 
     override def forgetUserAgent(userId: UserId, userAgentId: String): IO[UserMoving | Throwable, Boolean] =
-      atCell(authClient.forgetUserAgent(userId, userAgentId))
+      whileIdle(userId)(authClient.forgetUserAgent(userId, userAgentId))
 
     private def toUserAgentResponse(agent: AuthClient.UserAgentDto): UserAgentResponse =
       UserAgentResponse(
@@ -362,10 +365,10 @@ object UserService:
       )
 
     override def invalidateSession(userId: UserId): IO[UserMoving | Throwable, Unit] =
-      atCell(authClient.invalidateSession(userId))
+      whileIdle(userId)(authClient.invalidateSession(userId))
 
     override def endSession(userId: UserId, sessionId: String): IO[UserMoving | Throwable, Boolean] =
-      atCell(authClient.endSession(userId, sessionId))
+      whileIdle(userId)(authClient.endSession(userId, sessionId))
 
     override def supersedeSession(request: SupersededSessionRequest): Task[Boolean] =
       authClient.supersedeSession(request.userId, request.sessionId)
@@ -385,18 +388,21 @@ object UserService:
         )
       })
 
-    override def create(request: CreateUserRequest): IO[UserConflict | Throwable, UserId] =
+    override def create(request: CreateUserRequest): IO[UserConflict | NoCellTakesUsers | Throwable, UserId] =
       for
-        id <- secureRandom.nextUUIDv7.map(UserId(_))
-        version <- secureRandom.nextUUIDv7
-        // Placed like a registration is, by the weights of the open cells; with no cell that takes users the user is in
-        // the `auth` central is configured with. The outbox then carries the user to the cell it was placed in.
+        // Placed like a registration is, by the weights of the open cells. An installation with no registered cell has the one `auth`
+        // central is configured with, and the user is there; with cells registered and none of them taking users there is nowhere to
+        // put the user: not in a cell that is closed or being emptied. The outbox then carries the user to the cell it was placed in.
         cells <- registry.all
         roll <- Random.nextDouble
+        picked = CellPlacement.pick(cells, roll)
+        _ <- ZIO.fail(NoCellTakesUsers).when(cells.nonEmpty && picked.isEmpty)
+        id <- secureRandom.nextUUIDv7.map(UserId(_))
+        version <- secureRandom.nextUUIDv7
         _ <- userRepository.create(
           user = UserDirectoryRecord(
             id,
-            cellId = UserPlacement.cellOf(stored = CellPlacement.pick(cells, roll), configured = configuredCell, registered = cells),
+            cellId = UserPlacement.cellOf(stored = picked, configured = configuredCell, registered = cells),
           ),
           identifiers = identifiers(request.email, request.phone, request.login),
           event = OutboxEvent.UpsertUser(userId = id, version = version, email = request.email, phone = request.phone, login = request.login),

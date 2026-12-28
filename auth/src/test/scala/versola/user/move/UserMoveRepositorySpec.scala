@@ -1042,7 +1042,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       Some(UserId(userOne)),
     )
     suite("a user who moves back")(
-      test("is served again: the departure is gone after the arrival, and a write is accepted where it was refused") {
+      test("is served again once the arrival is kept: the departure is gone after the arrival, and a write is accepted where it was refused") {
         for
           _ <- TestClock.setTime(now)
           _ <- env.fixtures.seed(documentOne)
@@ -1052,12 +1052,16 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           refused <- write.either
           written <- env.moves.write(documentOne.copy(moveId = moveTwo), "kz-2", now)
           back <- env.departures.find(UserId(userOne))
+          // the rows are here and the directory still names the other cell: not written to yet
+          early <- write.either
+          _ <- env.moves.keep(UserId(userOne), moveTwo, now)
           accepted <- write.either
         yield assertTrue(
           moved.map(_.state).contains(DepartureState.Moved),
           refused == Left(DepartureRefusal.Moved("kz-2")),
           written == Written.Inserted,
           back.isEmpty,
+          early == Left(DepartureRefusal.Leaving),
           accepted.isRight,
         )
       },

@@ -293,6 +293,12 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
             WHERE phase NOT IN ('done', 'failed') GROUP BY from_cell""".query[CellCount].run()
         .map(count => count.cell -> count.total).toMap
 
+  override def unfinishedToCounts: Task[Map[CellId, Long]] =
+    xa.connectMeasured("count-user-moves-to-cells"):
+      sql"""SELECT to_cell, COUNT(*) FROM user_moves
+            WHERE phase NOT IN ('done', 'failed') GROUP BY to_cell""".query[CellCount].run()
+        .map(count => count.cell -> count.total).toMap
+
   override def involvesUnfinished(cell: CellId): Task[Boolean] =
     xa.connectMeasured("user-moves-involve-cell"):
       sql"""SELECT COUNT(*) FROM user_moves

@@ -1,6 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configureCentralApi } from './central-api';
-import { USER_MOVING_MESSAGE, failureText, searchUsers } from './users-api';
+import { IDENTIFIER_TAKEN_MESSAGE, NO_OPEN_CELL_MESSAGE, USER_MOVING_MESSAGE, createConflictText, failureText, searchUsers } from './users-api';
+
+describe('createConflictText', () => {
+  it('says that no cell takes users when central refuses for that, and not that an identifier is taken', () => {
+    expect(createConflictText('{"error":"no_cell_takes_users"}')).toBe(NO_OPEN_CELL_MESSAGE);
+  });
+
+  it('reads an empty body as a taken identifier', () => {
+    expect(createConflictText('')).toBe(IDENTIFIER_TAKEN_MESSAGE);
+  });
+});
 
 describe('failureText', () => {
   it('turns central\'s user_moving answer into a readable message', () => {

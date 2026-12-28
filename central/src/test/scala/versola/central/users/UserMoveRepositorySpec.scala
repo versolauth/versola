@@ -572,12 +572,14 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           due <- env.moves.claimDue(later(2), limit = 10, lease = Duration.fromSeconds(60))
           byPhase <- env.moves.countUnfinishedByPhase
           fromCells <- env.moves.unfinishedFromCounts
+          toCells <- env.moves.unfinishedToCounts
           involved <- env.moves.involvesUnfinished(kz2)
         yield assertTrue(
           early.isEmpty,
           due.map(m => (m.userId, m.phase)) == Vector((u1, MovePhase.Abandoning)),
           byPhase == Map(MovePhase.Abandoning -> 1L),
           fromCells == Map(kz1 -> 1L),
+          toCells == Map(kz2 -> 1L),
           involved,
         )
       },

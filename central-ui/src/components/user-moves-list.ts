@@ -30,7 +30,7 @@ export class VersolaUserMoves extends LitElement {
   @property({ type: Boolean }) canResolve = false;
 
   /** What a screen that links here asks to see (the Cells screen: the failed moves out of a cell): applied each time it is a new object. */
-  @property({ attribute: false }) filterTo?: { cell: string; phase: UserMovePhase };
+  @property({ attribute: false }) filterTo?: { cell: string; phase?: UserMovePhase };
 
   @state() private moves: UserMove[] = [];
   @state() private resolving = '';
@@ -107,7 +107,7 @@ export class VersolaUserMoves extends LitElement {
   protected willUpdate(changed: Map<PropertyKey, unknown>) {
     if (changed.has('filterTo') && this.filterTo) {
       this.cell = this.filterTo.cell;
-      this.phase = this.filterTo.phase;
+      this.phase = this.filterTo.phase ?? 'all';
       this.reason = '';
       void this.load();
     }

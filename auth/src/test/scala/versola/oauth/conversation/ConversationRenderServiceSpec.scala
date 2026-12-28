@@ -1563,7 +1563,31 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           assertTrue(body.contains("error=temporarily_unavailable")) &&
           assertTrue(body.contains("state=test-state")) &&
           assertTrue(!body.contains("\"client\":")) &&
-          assertTrue(body.contains(""""localeNames":{"en":"English"}"""))
+          assertTrue(body.contains(""""localeNames":{"en":"English"}""")) &&
+          assertTrue(body.contains(""""retry":false"""))
+      },
+      test("a sign-out that cannot be done now is the unavailable page that offers to try again: 503, Retry-After, no client and no way back") {
+        val env = Env()
+        val unavailableForm = formRecord.copy(
+          id = "service-unavailable",
+          localizations = Map("en" -> Map("page_title" -> "Unavailable", "title" -> "Unavailable")),
+        )
+        for
+          _ <- env.configuration.getTheme.succeedsWith(Some(theme))
+          _ <- env.configuration.getForm.succeedsWith(Some(unavailableForm))
+          _ <- env.configuration.getLocales.succeedsWith(locales)
+          _ <- env.configuration.getTenantLogo.succeedsWith(None)
+          response <- env.service.renderLogoutUnavailable(None, retryAfterSeconds = 2)
+          body <- response.body.asString
+        yield assertTrue(
+          response.status == Status.ServiceUnavailable,
+          response.headers.get("Retry-After").contains("2"),
+          response.headers.get(Header.CacheControl).contains(Header.CacheControl.NoStore),
+          body.contains(""""retry":true"""),
+          !body.contains("redirectUri"),
+          !body.contains("\"client\":"),
+          env.configuration.find.calls.isEmpty,
+        )
       },
     ),
     suite("renderSubmit")(

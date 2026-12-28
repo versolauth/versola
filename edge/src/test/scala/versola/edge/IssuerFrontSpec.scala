@@ -664,7 +664,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         },
       ),
       test(
-        "the request is sent again once, to the cell the 421 names, with its cookies, query and body, and the answer of that cell is the browser's",
+        "the request is sent again to the cell the 421 names, with its cookies, query and body, and the answer of that cell is the browser's",
       ) {
         for
           _ <- rolls
@@ -682,8 +682,8 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           get.status == Status.Ok,
           get.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.")),
           afterGet.map(_.url.path.segments.headOption.getOrElse("")) == List("kz-1", "kz-2"),
-          // the first attempt asks for the answer, the one that follows does not: it is the last, so a loop is not possible
-          afterGet.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), None),
+          // the cell that follows is asked to answer `moved` as well: the user may have gone on from it (the cells asked are remembered, so no loop)
+          afterGet.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), Some(MovedReplay.Value)),
           afterGet.forall(_.url.queryParams.getAll("prompt").toList == List("none")),
           afterGet.forall(_.headers.get("Cookie").exists(_.contains("v1.kz-1.abc.def"))),
           // a cell that answered `moved` served the request: it is not left out of placement
@@ -701,15 +701,54 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           reached <- hosts(seen)
         yield assertTrue(answer.status == Status.Ok, reached == List("kz-1", "kz-2"))
       },
-      test("the second answer is final: a 421 from the cell it was sent to is relayed, and nothing is sent a third time") {
+      test("a user who moved twice since the cookie was set is found: each cell says where the user went, and the last one answers") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(chain(3)), unreachable = Set.empty):
+            case "kz-1" => movedTo("kz-2")
+            case "kz-2" => movedTo("kz-3")
+            case name => cookieIssued(name)
+          answer <- call(Request.get(url("https://idp.example/authorize?prompt=none")).addHeader(Header.Custom("Cookie", movedCookie)))
+          reached <- hosts(seen)
+        yield assertTrue(
+          answer.status == Status.Ok,
+          reached == List("kz-1", "kz-2", "kz-3"),
+          answer.headers.get("Set-Cookie").exists(_.contains("v1.kz-3.")),
+        )
+      },
+      test("cells that name each other are not asked twice: the browser is told to come back, and is shown neither the 421 nor a cell") {
         for
           _ <- rolls
           (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => movedTo(if name == "kz-1" then "kz-2" else "kz-1"))
           answer <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", movedCookie)))
+          body <- answer.body.asString
           reached <- hosts(seen)
-        yield assertTrue(answer.status == Status.MisdirectedRequest, reached == List("kz-1", "kz-2"))
+        yield assertTrue(
+          answer.status == Status.ServiceUnavailable,
+          answer.header(Header.RetryAfter).isDefined,
+          !body.contains("kz-"),
+          !body.contains("moved"),
+          reached == List("kz-1", "kz-2"),
+        )
       },
-      test("a POST /logout and the steps under /challenge are not sent again, and are not asked to answer `moved`: the 421 is relayed as it is") {
+      test("the chain is followed to three cells after the first and no further: the last is not asked to answer moved, and its 421 is a 503") {
+        for
+          _ <- rolls
+          (seen, call, _) <- frontOf(table(chain(6)), unreachable = Set.empty)(name => movedTo(s"kz-${name.drop(3).toInt + 1}"))
+          answer <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", movedCookie)))
+          body <- answer.body.asString
+          reached <- hosts(seen)
+          sent <- seen.get.map(_.reverse)
+        yield assertTrue(
+          answer.status == Status.ServiceUnavailable,
+          !body.contains("kz-"),
+          reached == List("kz-1", "kz-2", "kz-3", "kz-4"),
+          sent.map(_.headers.get(MovedReplay.Header).isDefined) == List(true, true, true, false),
+        )
+      },
+      test(
+        "a POST /logout and the steps under /challenge are not sent again, and are not asked to answer `moved`: a 421 is a 503 page with a way back",
+      ) {
         for
           _ <- rolls
           (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then movedTo("kz-2") else ok(name))
@@ -717,14 +756,22 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           step <- call(post("challenge/otp", "code" -> "1").addHeader(Header.Custom("Cookie", "__Host-SSO_CONVERSATION=v1.kz-1.abc.def")))
           reached <- hosts(seen)
           sent <- seen.get.map(_.reverse)
+          logoutPage <- logout.body.asString
+          stepPage <- step.body.asString
         yield assertTrue(
-          logout.status == Status.MisdirectedRequest,
-          step.status == Status.MisdirectedRequest,
+          logout.status == Status.ServiceUnavailable,
+          step.status == Status.ServiceUnavailable,
+          // a fixed address for each, never what was submitted
+          logoutPage.contains("""<a href="/logout">"""),
+          stepPage.contains("""<a href="/challenge">"""),
+          !stepPage.contains("otp"),
           reached == List("kz-1", "kz-1"),
           sent.forall(_.headers.get(MovedReplay.Header).isEmpty),
         )
       },
-      test("a 421 that names a cell this edge does not know, the same cell, or is not a `moved` answer is relayed and not followed") {
+      test(
+        "a 421 that names a cell this edge does not know, the same cell, or is not a `moved` answer is not followed and never the browser's: 503",
+      ) {
         for
           _ <- rolls
           results <- ZIO.foreach(
@@ -739,15 +786,17 @@ object IssuerFrontSpec extends ZIOSpecDefault:
             for
               (seen, call, _) <- frontOf(table(both), unreachable = Set.empty)(name => if name == "kz-1" then first else ok(name))
               answer <- call(Request.get(url("https://idp.example/authorize")).addHeader(Header.Custom("Cookie", movedCookie)))
+              body <- answer.body.asString
               reached <- hosts(seen)
-            yield (answer.status, reached)
+            yield (answer.status, reached, body.contains("kz-") || body.contains("moved"))
         yield assertTrue(
           results == List(
-            (Status.MisdirectedRequest, List("kz-1")),
-            (Status.MisdirectedRequest, List("kz-1")),
-            (Status.MisdirectedRequest, List("kz-1")),
-            (Status.MisdirectedRequest, List("kz-1")),
-            (Status.Ok, List("kz-1")),
+            (Status.ServiceUnavailable, List("kz-1"), false),
+            (Status.ServiceUnavailable, List("kz-1"), false),
+            (Status.ServiceUnavailable, List("kz-1"), false),
+            (Status.ServiceUnavailable, List("kz-1"), false),
+            // not a 421: the cell's own answer, as it is
+            (Status.Ok, List("kz-1"), true),
           ),
         )
       },
@@ -762,6 +811,46 @@ object IssuerFrontSpec extends ZIOSpecDefault:
         yield assertTrue(
           // the first is the edge's own, one value; the others carry none
           sent.map(_.headers.toList.count(_.headerName.equalsIgnoreCase(MovedReplay.Header))) == List(1, 0, 0),
+        )
+      },
+      test("the cell a moved answer is followed to: one this edge knows and has not asked, the heir of a deleted one, and none past the bound") {
+        val cells = chain(6)
+        val retiredTo = cells.copy(retired = Map("kz-0" -> "kz-2"))
+        assertTrue(
+          IssuerFront.movedTarget(cells, asked = Set("kz-1"), named = "kz-2").map(_.id).contains("kz-2"),
+          IssuerFront.movedTarget(retiredTo, asked = Set("kz-1"), named = "kz-0").map(_.id).contains("kz-2"),
+          // the heir was asked already: a deleted cell does not lead back to it
+          IssuerFront.movedTarget(retiredTo, asked = Set("kz-1", "kz-2"), named = "kz-0").isEmpty,
+          IssuerFront.movedTarget(cells, asked = Set("kz-1"), named = "kz-1").isEmpty,
+          IssuerFront.movedTarget(cells, asked = Set("kz-1"), named = "kz-9").isEmpty,
+          // three cells after the first, and no fourth
+          IssuerFront.movedTarget(cells, asked = Set("kz-1", "kz-2", "kz-3"), named = "kz-4").map(_.id).contains("kz-4"),
+          IssuerFront.movedTarget(cells, asked = Set("kz-1", "kz-2", "kz-3", "kz-4"), named = "kz-5").isEmpty,
+        )
+      },
+      test(
+        "the 503 page offers a way back by a fixed address, never by what was asked: the same page for a GET, the step or the sign-out for a POST",
+      ) {
+        def page(request: Request) = CellUnavailable.response(request).body.asString
+        for
+          get <- page(Request.get(url("https://idp.example/authorize?client_id=web&state=%22%3E%3Cscript%3E")))
+          step <- page(post("challenge/email", "email" -> "ada@example.com"))
+          logout <- page(post("logout", "csrf_token" -> "t"))
+          other <- page(post("authorize", "client_id" -> "web"))
+          russian <- page(Request.get(url("https://idp.example/challenge")).addHeader(Header.Custom("Accept-Language", "ru")))
+          json <- page(Request.get(url("https://idp.example/challenge")).addHeader(Header.Custom("Accept", "application/json")))
+          large <- CellUnavailable.tooLarge(Request.get(url("https://idp.example/authorize"))).body.asString
+        yield assertTrue(
+          get.contains("""<a href="">Try again</a>"""),
+          !get.contains("script") && !get.contains("client_id"),
+          step.contains("""<a href="/challenge">Try again</a>"""),
+          !step.contains("ada") && !step.contains("email"),
+          logout.contains("""<a href="/logout">Try again</a>"""),
+          !other.contains("<a "),
+          russian.contains("""<a href="">Повторить</a>"""),
+          json == """{"error":"temporarily_unavailable"}""",
+          // sending the same again does not help: no link
+          !large.contains("<a "),
         )
       },
       test("a 421 is not a cell that did not serve") {
@@ -806,7 +895,7 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           reached <- hosts(seen)
         yield assertTrue(answer.status == Status.Ok, reached == List("kz-2", "kz-1"))
       },
-      test("a value of the deleted cell whose user lives in a third cell is followed once: to the heir, which says moved, and then to the third") {
+      test("a value of the deleted cell whose user lives in a third cell is followed: to the heir, which says moved, and then to the third") {
         // `kz-0` is deleted and `kz-1` answers for it; the user went to `kz-2`, which the heir knows from the tombstone it was given
         for
           _ <- rolls
@@ -821,11 +910,12 @@ object IssuerFrontSpec extends ZIOSpecDefault:
           answer.status == Status.Ok,
           // routing it to the heir is not a follow: the request is sent twice, once to the heir and once to the cell it names
           reached == List("kz-1", "kz-2"),
-          sent.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), None),
+          // the cell it names is asked to say `moved` too, for a user who went on from it
+          sent.map(_.headers.get(MovedReplay.Header)) == List(Some(MovedReplay.Value), Some(MovedReplay.Value)),
           answer.headers.get("Set-Cookie").exists(_.contains("v1.kz-2.")),
         )
       },
-      test("the limit holds: an heir that names the deleted cell again is not followed back to itself, and the answer is the browser's") {
+      test("an heir that names the deleted cell again is not followed back to itself: the browser is told to come back") {
         for
           _ <- rolls
           (seen, call, _) <- frontOf(table(afterRetirement), unreachable = Set.empty)(name => movedTo("kz-0"))
@@ -833,9 +923,9 @@ object IssuerFrontSpec extends ZIOSpecDefault:
             Request.get(url("https://idp.example/authorize?prompt=none")).addHeader(Header.Custom("Cookie", "__Host-SSO_SESSION=v1.kz-0.abc.def")),
           )
           reached <- hosts(seen)
-        yield assertTrue(answer.status == Status.MisdirectedRequest, reached == List("kz-1"))
+        yield assertTrue(answer.status == Status.ServiceUnavailable, reached == List("kz-1"))
       },
-      test("a 421 moved that names an id nobody had, or a deleted cell whose heir is not known, is relayed and not followed") {
+      test("a 421 moved that names an id nobody had, or a deleted cell whose heir is not known, is not followed: 503, never the 421") {
         for
           _ <- rolls
           results <- ZIO.foreach(List("kz-9", "kz-8")): named =>
@@ -846,12 +936,16 @@ object IssuerFrontSpec extends ZIOSpecDefault:
               )
               reached <- hosts(seen)
             yield (answer.status, reached)
-        yield assertTrue(results == List((Status.MisdirectedRequest, List("kz-2")), (Status.MisdirectedRequest, List("kz-2"))))
+        yield assertTrue(results == List((Status.ServiceUnavailable, List("kz-2")), (Status.ServiceUnavailable, List("kz-2"))))
       },
     ).provideLayer(TestClient.layer ++ Scope.default) @@ TestAspect.silentLogging @@ TestAspect.sequential,
   )
 
   /** `kz-0` was deleted and `kz-1` answers for it; `kz-8` was deleted and its heir is no cell this edge knows. */
+  /** `kz-1` .. `kz-<count>`, all open. */
+  private def chain(count: Int) =
+    CellTopology((1 to count).map(n => cell(s"kz-$n")).toVector, region = None, retired = Map.empty, unusable = Set.empty)
+
   private val afterRetirement = CellTopology(
     Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)),
     region = None,

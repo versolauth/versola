@@ -1712,6 +1712,36 @@ const blocked = {
     : item),
 };
 
+test('a drain that waits for a move into the cell says so, and the link shows the moves of the cell', async ({ page }) => {
+  const waiting = {
+    ...topology,
+    cells: [
+      { ...cell('kz-1', 'almaty', 'open', 100), users: 1200 },
+      { ...cell('kz-2', 'almaty', 'draining', 0), users: 1 },
+      { ...cell('kz-3', 'astana', 'closed', 50), users: 0 },
+    ],
+    moves: [
+      { userId: '22222222-2222-2222-2222-222222222222', from: 'kz-1', to: 'kz-2', phase: 'flipped', reason: 'admin', startedAt: '2026-11-20T09:00:00Z', updatedAt: '2026-11-20T09:30:00Z', attempts: 2, error: 'keep_failed' },
+    ],
+  };
+  const api = await loadAdminApp(page, { path: cellsPath, state: waiting });
+  await page.getByRole('button', { name: 'Open cell kz-2' }).click();
+
+  const notice = panel(page, 'kz-2').getByTestId('drain-arrivals');
+  await expect(notice).toContainText('The drain is waiting for 1 move into this cell');
+  await expect(panel(page, 'kz-2').getByRole('region', { name: 'Drain progress' })).toContainText('Moves into this cell');
+
+  await notice.getByRole('link', { name: 'Show the moves of kz-2' }).click();
+  const moves = page.getByRole('region', { name: 'User moves' });
+  await expect(moves.getByLabel('Filter moves by cell')).toHaveValue('kz-2');
+  await expect.poll(async () => (await findRequest(api.requests, 'GET', '/users/moves')).searchParams).toMatchObject({ cell: 'kz-2' });
+  await expect(moves.getByRole('row')).toHaveCount(2);
+
+  // the cell the move leaves, which is not draining, says nothing of it
+  await page.getByRole('button', { name: 'Open cell kz-1' }).click();
+  await expect(panel(page, 'kz-1').getByTestId('drain-arrivals')).toHaveCount(0);
+});
+
 test('a cell that has users it cannot move says how many and why, and the link shows the failed moves out of it', async ({ page }) => {
   const api = await loadAdminApp(page, { path: cellsPath, state: blocked });
   await page.getByRole('button', { name: 'Open cell kz-1' }).click();

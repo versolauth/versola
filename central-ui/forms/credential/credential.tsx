@@ -3,6 +3,7 @@ import { createSignal, onMount, Show } from 'solid-js';
 import { PhoneField, type PhoneFieldApi } from './phone-field';
 import type { PhoneRegion } from './phone';
 import { canSubmitInline, submitInline } from '../shared/inline';
+import { rememberTyped, takeTyped } from './typed';
 import { getAssertionResponse, isPasskeyCancellation, passkeysSupported, submitViaForm } from '../passkey/webauthn';
 import { PageBrand, ClientBadge } from '../shared/brand';
 import { LocaleSelector, createTranslations } from '../shared/locale';
@@ -117,6 +118,23 @@ function CredentialForm(props: { config: FormConfig }) {
     else denyPasskeyOnly();
   });
 
+  // The step drawn again because the service could not answer has what was typed: the person is asked to try again, not to type again.
+  // What was remembered is taken at every draw of this step, so it does not outlive the next page.
+  let credentialForm: HTMLFormElement | undefined;
+  onMount(() => {
+    const typed = takeTyped();
+    if (props.config.error !== 'service_unavailable' || !credentialForm) return;
+    for (const name of ['email', 'login'] as const) {
+      const field = credentialForm.elements.namedItem(name);
+      if (field instanceof HTMLInputElement && typed[name]) field.value = typed[name];
+    }
+    if (typed.phone) {
+      const plain = credentialForm.querySelector<HTMLInputElement>('input[type="tel"][name="phone"]');
+      if (plain) plain.value = typed.phone;
+      else phoneField?.restore(typed.phone);
+    }
+  });
+
   let submitting = false;
   const handleSubmit = (e: SubmitEvent) => {
     const form = e.currentTarget as HTMLFormElement;
@@ -133,6 +151,8 @@ function CredentialForm(props: { config: FormConfig }) {
         }
       } catch (_) {}
     }
+    // Kept in this tab until the next page: a "temporarily unavailable" answer gives the address back (never the password).
+    if (!e.defaultPrevented) rememberTyped(form);
     // Sent from script, so that a request the server wants a proof for solves it unseen and goes on to the next step as
     // any other would. The forms that carry a password never lead to a code.
     if (!e.defaultPrevented && !showPassword() && canSubmitInline(props.config)) {
@@ -162,7 +182,7 @@ function CredentialForm(props: { config: FormConfig }) {
       <Show
         when={step.passkeyOnly}
         fallback={
-        <form method="post" onSubmit={handleSubmit}>
+        <form method="post" onSubmit={handleSubmit} ref={credentialForm}>
           <input type="hidden" name="csrf" value={props.config.csrf ?? ''} />
           <Show when={single === 'email'}>
             <div class="field">

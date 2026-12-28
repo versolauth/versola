@@ -15,6 +15,8 @@ import {
 export type PhoneFieldApi = {
   /** Marks the field invalid and focuses it when the number fits none of the tenant's regions. */
   validate: () => boolean;
+  /** Shows a number that was typed before (`+` and digits), with its region when it is one of the tenant's. */
+  restore: (value: string) => void;
 };
 
 const Chevron = () => (
@@ -141,6 +143,10 @@ export function PhoneField(props: {
       setInvalid(!ok);
       if (!ok) input.focus();
       return ok;
+    },
+    restore: (value: string) => {
+      input.value = value;
+      onInput();
     },
   });
 

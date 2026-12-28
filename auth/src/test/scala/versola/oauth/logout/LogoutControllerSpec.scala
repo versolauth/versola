@@ -439,17 +439,22 @@ object LogoutControllerSpec extends UnitSpecBase:
         )),
     ),
     controllerTestCase(
-      description = "POST /logout for a user who is leaving is 503 with Retry-After: the session and its cookie are left, nothing is rendered",
+      description =
+        "POST /logout for a user who is leaving is the page that offers to try again, 503 as the page gives it: the session and its cookie are left",
       request = postWithCsrf(csrfToken(rawSessionId)),
       expectedStatus = Status.ServiceUnavailable,
-      setup = (logoutService, _, sessionService) =>
-        sessionService.find.succeedsWith(Some(sessionInfo)) *> logoutService.logout.failsWith(DepartureRefusal.Leaving),
+      setup = (logoutService, renderService, sessionService) =>
+        sessionService.find.succeedsWith(Some(sessionInfo)) *> logoutService.logout.failsWith(DepartureRefusal.Leaving) *>
+          renderService.renderLogoutUnavailable.succeedsWith(Response.text("<html>try again</html>").status(Status.ServiceUnavailable)),
       verify = (response, _, renderService, _) =>
-        ZIO.succeed(assertTrue(
-          response.headers.get("Retry-After").contains("2"),
-          renderService.renderLogout.calls.isEmpty,
-          response.headers.get(Header.SetCookie).isEmpty,
-        )),
+        response.body.asString.map(body =>
+          assertTrue(
+            body == "<html>try again</html>",
+            renderService.renderLogoutUnavailable.calls == List((None, DepartureRefusal.RetryAfterSeconds)),
+            renderService.renderLogout.calls.isEmpty,
+            response.headers.get(Header.SetCookie).isEmpty,
+          ),
+        ),
     ),
     controllerTestCase(
       description = "POST /logout rejects a token bound to a different post_logout_redirect_uri",

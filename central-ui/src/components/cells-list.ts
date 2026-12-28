@@ -121,7 +121,7 @@ export class VersolaCellsList extends LitElement {
   @state() private rebalanceTarget = '';
   @state() private rebalanceError = '';
   /** The failed moves out of a cell, which the moves list below shows once the operator follows the link of the users a cell cannot move. */
-  @state() private movesFocus?: { cell: string; phase: 'failed' };
+  @state() private movesFocus?: { cell: string; phase?: 'failed' };
   @state() private rebalanceSubmitted = false;
   @state() private isRebalancing = false;
   /** The cell the delete dialog is open for (a cell with another cell of its partition to hand its answers to). */
@@ -1085,6 +1085,21 @@ export class VersolaCellsList extends LitElement {
     void this.updateComplete.then(() => this.renderRoot.querySelector('versola-user-moves')?.scrollIntoView({ block: 'start' }));
   }
 
+  /** A draining cell that still has users, none of them on the way out, and unfinished moves into it: those users are taken by no other
+   *  move until theirs ends, so the drain waits for them, and a move that is stuck on its way in keeps it open. */
+  private drainWaitingForArrivals(cell: CellStatus) {
+    const arriving = cell.arriving ?? 0;
+    if (cell.state !== 'draining' || arriving === 0 || cell.moving > 0 || cell.users === 0) return '';
+    return html`<div class="banner warn drain-warning" role="status" data-testid="drain-arrivals"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}The drain is waiting for ${arriving === 1 ? '1 move' : `${arriving} moves`} into this cell</div>
+      <div>A user who is still being moved into ${cell.id} is not moved out until that move is finished. If it does not finish by itself, send it again or finish it by hand. <a href="#user-moves" @click=${(e: Event) => this.showMovesOf(e, cell)}>Show the moves of ${cell.id}</a></div></div></div>`;
+  }
+
+  private showMovesOf(event: Event, cell: CellStatus) {
+    event.preventDefault();
+    this.movesFocus = { cell: cell.id };
+    void this.updateComplete.then(() => this.renderRoot.querySelector('versola-user-moves')?.scrollIntoView({ block: 'start' }));
+  }
+
   /** Why a draining cell is waiting, by the closed code central gives. */
   private drainWaiting(cell: CellStatus) {
     const text = cell.drainBlocked === 'settings_differ'
@@ -1103,9 +1118,11 @@ export class VersolaCellsList extends LitElement {
       <versola-record-card heading=${draining ? 'Drain progress' : 'Users and moves'}
         subheading=${draining ? 'The users of this cell are being moved to the other cells of its partition.' : 'The users the directory places in this cell, and the moves that leave it.'} .body=${html`
         ${draining && cell.drainBlocked ? this.drainWaiting(cell) : ''}
+        ${this.drainWaitingForArrivals(cell)}
         ${this.moveBlockers(cell)}
         ${this.row(draining ? 'Users left' : 'Users', html`${heldUsersText(cell)}${usersEstimated(cell) ? html`<div class="hint">An estimate from the statistics of the directory's database: it can lag behind after many users moved. The count is exact once 10,000 or fewer are left.</div>` : ''}`)}
         ${this.row('Moves in progress', html`${cell.moving}`)}
+        ${(cell.arriving ?? 0) > 0 ? this.row('Moves into this cell', html`${cell.arriving}<div class="hint">Moves that bring a user into this cell and are not finished yet.</div>`) : ''}
         ${draining ? this.timeLeftRows(usersLeft(cell) ?? cell.users, cell, usersLeft(cell) === undefined) : ''}
         ${this.row('Carried refresh tokens', html`${this.tokensText(cell)}<div class="hint">Refresh tokens of users moved out of this cell that it still answers for, so the app is sent on to the new cell. Deleting the cell hands these answers to an heir cell of its partition first.</div>`)}
         ${this.row('Carried browser sessions', html`${this.sessionsText(cell)}<div class="hint">Browser sessions of users moved out of this cell that it still answers for, handed over in the same way.</div>`)}

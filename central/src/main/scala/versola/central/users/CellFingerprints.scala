@@ -19,15 +19,20 @@ enum FingerprintRefusal:
   * a name only one of two cells reports is not compared (it is not guessed to be different, or the same).
   *
   * A cell's answer is kept for [[CellFingerprints.CacheTtl]], so that a drain does not ask once per user; one that failed is kept for
-  * [[CellFingerprints.FailureTtl]] only, so that a cell that was repaired is believed soon.
+  * [[CellFingerprints.FailureTtl]] only, so that a cell that was repaired is believed soon. What an operator asks for by hand (one
+  * user's move, the opening of a cell) is rare and asks the cells anew: a cell restarted with other secrets a moment ago is refused at
+  * once, and one that was repaired is accepted at once.
   */
 trait CellFingerprints:
   /** Nothing when each of `cells` answered and they agree; otherwise [[FingerprintRefusal.Unavailable]] for the first that did not
     * answer, or [[FingerprintRefusal.Differ]] with the names in which any two of them differ. */
   def check(cells: Vector[CellId]): IO[FingerprintRefusal, Unit]
 
+  /** [[check]], by what each of `cells` answers now and not by what it answered within [[CellFingerprints.CacheTtl]]. */
+  def checkAnew(cells: Vector[CellId]): IO[FingerprintRefusal, Unit]
+
   /** `cell` is to take users: it must answer, and agree with every other of `peers` that answers (one that does not answer says
-    * nothing and is left out). */
+    * nothing and is left out). Every one of them is asked anew. */
   def checkOpening(cell: CellId, peers: Vector[CellId]): IO[FingerprintRefusal, Unit]
 
   /** For each of `cells` that answers and differs from another one that answers: the names it differs in. A cell that does not answer
@@ -60,11 +65,12 @@ object CellFingerprints:
 
   private[users] class Impl(client: AuthClient, cache: Ref[Map[CellId, Entry]]) extends CellFingerprints:
 
-    /** The answer of `cell`, from the cache while it is believed; `None` when it did not answer. */
-    private def answerOf(cell: CellId): UIO[Option[Map[String, String]]] =
+    /** The answer of `cell`, from the cache while it is believed and `anew` does not ask past it; `None` when it did not answer. What
+      * a cell answers anew is remembered like any other answer. */
+    private def answerOf(cell: CellId, anew: Boolean): UIO[Option[Map[String, String]]] =
       for
         now <- Clock.instant
-        known <- cache.get.map(_.get(cell).filter(entry => entry.until.isAfter(now)))
+        known <- if anew then ZIO.none else cache.get.map(_.get(cell).filter(entry => entry.until.isAfter(now)))
         entry <- known match
           case Some(entry) => ZIO.succeed(entry)
           case None =>
@@ -75,17 +81,21 @@ object CellFingerprints:
                 cache.update(_.updated(cell, entry)).as(entry)
       yield entry.answer
 
-    private def answersOf(cells: Vector[CellId]): UIO[Vector[(CellId, Option[Map[String, String]])]] =
-      ZIO.foreachPar(cells.distinct)(cell => answerOf(cell).map(cell -> _))
+    private def answersOf(cells: Vector[CellId], anew: Boolean = false): UIO[Vector[(CellId, Option[Map[String, String]])]] =
+      ZIO.foreachPar(cells.distinct)(cell => answerOf(cell, anew).map(cell -> _))
 
-    override def check(cells: Vector[CellId]): IO[FingerprintRefusal, Unit] =
-      answersOf(cells).flatMap: answers =>
+    override def check(cells: Vector[CellId]): IO[FingerprintRefusal, Unit] = checked(cells, anew = false)
+
+    override def checkAnew(cells: Vector[CellId]): IO[FingerprintRefusal, Unit] = checked(cells, anew = true)
+
+    private def checked(cells: Vector[CellId], anew: Boolean): IO[FingerprintRefusal, Unit] =
+      answersOf(cells, anew).flatMap: answers =>
         answers.collectFirst { case (cell, None) => cell } match
           case Some(cell) => ZIO.fail(FingerprintRefusal.Unavailable(cell))
           case None => refuseDifferences(answers.collect { case (cell, Some(answer)) => cell -> answer })
 
     override def checkOpening(cell: CellId, peers: Vector[CellId]): IO[FingerprintRefusal, Unit] =
-      answersOf((cell +: peers).distinct).flatMap: answers =>
+      answersOf((cell +: peers).distinct, anew = true).flatMap: answers =>
         answers.collectFirst { case (`cell`, None) => cell } match
           case Some(unavailable) => ZIO.fail(FingerprintRefusal.Unavailable(unavailable))
           case None => refuseDifferences(answers.collect { case (id, Some(answer)) => id -> answer })

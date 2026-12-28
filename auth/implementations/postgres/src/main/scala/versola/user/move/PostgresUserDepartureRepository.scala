@@ -76,8 +76,12 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
   override def findAway(userId: UserId): Task[Option[(DepartureState, String)]] =
     Clock.instant.flatMap: now =>
       xa.connectMeasured("find-user-away"):
-        // One round trip for both: the user's own departure first, and a tombstone a retired cell handed over when there is none.
+        // One round trip for all three: the user's own departure first, then an arrival that central has not told this cell to keep (the
+        // user's rows are here and the directory still names the cell they came from, so they are not served here yet: `leaving`, with
+        // that cell), and a tombstone a retired cell handed over when there is neither.
         sql"""(SELECT state, to_cell FROM user_departures WHERE user_id = $userId)
+              UNION ALL
+              (SELECT ${DepartureState.Leaving}, from_cell FROM user_arrivals WHERE user_id = $userId AND state = ${ArrivalState.Pending})
               UNION ALL
               (SELECT ${DepartureState.Moved}, to_cell FROM departed_users WHERE user_id = $userId AND expires_at > $now)
               LIMIT 1""".query[(DepartureState, String)].run().headOption
@@ -90,6 +94,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
         val users =
           sql"""SELECT user_id FROM user_departures WHERE state = 'leaving'
                 UNION SELECT user_id FROM user_departures WHERE state = 'moved' AND at > $movedSince
+                UNION SELECT user_id FROM user_arrivals WHERE state = ${ArrivalState.Pending}
                 UNION SELECT user_id FROM departed_users WHERE expires_at > $now""".query[UserId].run()
         val tokens = sql"SELECT EXISTS (SELECT 1 FROM departed_refresh_tokens WHERE expires_at > $now)".query[Boolean].run().head
         val sessions = sql"SELECT EXISTS (SELECT 1 FROM departed_sessions WHERE expires_at > $now)".query[Boolean].run().head
@@ -314,16 +319,20 @@ object PostgresUserDepartureRepository:
     * token tombstone stored, `s` for a browser session tombstone stored. A payload that this build cannot read (an item it does not know, an
     * empty one that an older build sends) is read as "something changed" and the view is read again: [[parseNotification]]. */
   private[versola] def notifyAdded(users: Seq[UUID], tokens: Boolean, sessions: Boolean)(using DbCon): Unit =
+    Pipeline.run(notifications(users = users, tokens = tokens, sessions = sessions))
+    ()
+
+  /** [[notifyAdded]] as steps, for a transaction that sends them with its writes: one notification for each group of users (a payload has a
+    * limit), all of them in one message ([[Pipeline]]). */
+  private[versola] def notifications(users: Seq[UUID], tokens: Boolean, sessions: Boolean): List[Step[Unit]] =
     val flags = (if tokens then List("t") else Nil) ++ (if sessions then List("s") else Nil)
     val groups = users.grouped(UsersPerNotification).toList match
       case Nil => List(Nil)
       case several => several
-    // One notification for each group (a payload has a limit), all of them in one message ([[Pipeline]]).
-    Pipeline.run(groups.zipWithIndex.map: (group, index) =>
+    groups.zipWithIndex.map: (group, index) =>
       // The flags go with the first notification only.
       val items = (if index == 0 then flags else Nil) ++ group.map(user => s"u:$user")
-      Step.run(sql"SELECT 1 FROM pg_notify($Channel, ${items.mkString(",")})"))
-    ()
+      Step.run(sql"SELECT 1 FROM pg_notify($Channel, ${items.mkString(",")})")
 
   /** What a notification of [[Channel]] says; none when it cannot be read, which is a reason to read everything again. */
   private[versola] def parseNotification(payload: String): Option[DepartureEvent] =

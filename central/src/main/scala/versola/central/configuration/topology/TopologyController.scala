@@ -341,6 +341,7 @@ case class TopologyResponse(
   * @param usersEstimate about how many there are when `usersMore`: an estimate from the statistics of the directory's database, which may be stale;
   *   absent when there is none
   * @param moving how many moves that leave the cell are unfinished
+  * @param arriving how many moves into the cell are unfinished; the drain of the cell waits for them
   * @param tokens refresh tokens of moved users the cell still answers `moved` for, from the cell's own report; absent when the
   *   cell did not answer
   * @param sessions the same for browser sessions that moved with their users
@@ -372,6 +373,7 @@ case class CellResponse(
     usersMore: Boolean,
     usersEstimate: Option[Long],
     moving: Long,
+    arriving: Long,
     tokens: Option[Long],
     sessions: Option[Long],
     tokensUntil: Option[Instant],
@@ -425,6 +427,7 @@ object CellResponse:
       usersMore = status.exists(_.usersMore),
       usersEstimate = status.flatMap(_.usersEstimate),
       moving = status.fold(0L)(_.moving),
+      arriving = status.fold(0L)(_.arriving),
       tokens = status.flatMap(_.departures).map(_.tokens),
       sessions = status.flatMap(_.departures).map(_.sessions),
       tokensUntil = status.flatMap(_.departures).flatMap(_.tokensUntil),

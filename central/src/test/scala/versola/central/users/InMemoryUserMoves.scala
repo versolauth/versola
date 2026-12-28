@@ -185,6 +185,9 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
   override def unfinishedFromCounts: Task[Map[CellId, Long]] =
     state.get.map(_.moves.values.filter(_.phase.unfinished).groupBy(_.fromCell).map((cell, moves) => cell -> moves.size.toLong))
 
+  override def unfinishedToCounts: Task[Map[CellId, Long]] =
+    state.get.map(_.moves.values.filter(_.phase.unfinished).groupBy(_.toCell).map((cell, moves) => cell -> moves.size.toLong))
+
   override def involvesUnfinished(cell: CellId): Task[Boolean] =
     state.get.map(_.moves.values.exists(m => m.phase.unfinished && (m.fromCell == cell || m.toCell == cell)))
 

@@ -1657,6 +1657,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         // an estimate only when the state names one: central has none for a table whose statistics were never gathered
         ...(cell.usersEstimate === undefined ? {} : { usersEstimate: cell.usersEstimate }),
         moving: state.moves.filter(move => move.from === cell.id && unfinished(move)).length,
+        arriving: state.moves.filter(move => move.to === cell.id && unfinished(move)).length,
         settingsDiffer: cell.settingsDiffer ?? [],
         drainBlockedSettings: cell.drainBlockedSettings ?? [],
         moveBlockers: cell.moveBlockers ?? { users: 0, first: [] },

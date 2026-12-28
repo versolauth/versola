@@ -29,6 +29,10 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
   private val topology =
     CellTopology(Vector(cell("kz-1"), cell("kz-2", EdgeCellState.Closed, 0)), region = None, retired = Map.empty, unusable = Set.empty)
   private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None, retired = Map.empty, unusable = Set.empty)
+
+  /** `kz-1` .. `kz-<count>`, all open. */
+  private def chain(count: Int) =
+    CellTopology((1 to count).map(n => cell(s"kz-$n")).toVector, region = None, retired = Map.empty, unusable = Set.empty)
   private val closed = CellTopology(Vector(cell("kz-1", EdgeCellState.Closed, 0)), region = None, retired = Map.empty, unusable = Set.empty)
 
   private def b64(json: String) = Base64.getUrlEncoder.withoutPadding.encodeToString(json.getBytes("UTF-8"))
@@ -467,7 +471,18 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
           same <- refused("kz-1", "moved_cell_unknown")
         yield assertTrue(unknown, same)
       },
-      test("the cell named answers moved again: not followed, 503") {
+      test("a user who moved twice since the value was issued is found: each cell says where the user went, and the last one answers") {
+        for
+          (seen, call) <- front(chain(3)):
+            case "kz-1" => moved("kz-2")
+            case "kz-2" => moved("kz-3")
+            case cell => ok(cell)
+          answer <- call(form("grant_type=refresh_token&refresh_token=v1.kz-1.r"))
+          body <- answer.body.asString
+          reached <- hosts(seen)
+        yield assertTrue(answer.status == Status.Ok, body == "kz-3", reached == List("kz-1", "kz-2", "kz-3"))
+      },
+      test("cells that name each other are not asked twice: 503, never the 421") {
         for
           (seen, call) <- front(both)(cell => moved(if cell == "kz-1" then "kz-2" else "kz-1"))
           answer <- call(form("grant_type=refresh_token&refresh_token=v1.kz-1.r"))
@@ -476,8 +491,23 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
         yield assertTrue(
           answer.status == Status.ServiceUnavailable,
           answer.header(Header.RetryAfter).isDefined,
-          recorded.contains("moved_again"),
+          recorded.contains("moved_cell_unknown"),
           reached == List("kz-1", "kz-2"),
+        )
+      },
+      test("the chain is followed to three cells after the first and no further: 503") {
+        for
+          (seen, call) <- front(chain(6))(cell => moved(s"kz-${cell.drop(3).toInt + 1}"))
+          answer <- call(form("grant_type=refresh_token&refresh_token=v1.kz-1.r"))
+          body <- answer.body.asString
+          recorded <- errorCode
+          reached <- hosts(seen)
+        yield assertTrue(
+          answer.status == Status.ServiceUnavailable,
+          answer.header(Header.RetryAfter).isDefined,
+          body == """{"error":"temporarily_unavailable"}""",
+          recorded.contains("moved_again"),
+          reached == List("kz-1", "kz-2", "kz-3", "kz-4"),
         )
       },
       test("a 421 that is not auth's (a proxy's, or one with another body) is 503 as well, and the discovery documents are never given one") {

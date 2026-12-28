@@ -284,15 +284,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
                 Step.update(sql"DELETE FROM departed_users WHERE user_id = $userId"),
               ) ++
                 forget(document.refreshTokens.map(_.id))(ids => sql"DELETE FROM departed_refresh_tokens WHERE id IN ($ids)") ++
-                forget(document.sessions.map(_.id))(ids => sql"DELETE FROM departed_sessions WHERE id IN ($ids)") :+
-                recordArrival(
+                forget(document.sessions.map(_.id))(ids => sql"DELETE FROM departed_sessions WHERE id IN ($ids)") ++
+                List(recordArrival(
                   userId = userId,
                   moveId = document.moveId,
                   from = from,
                   state = ArrivalState.Pending,
                   at = at,
                   owed = Some(ArrivalEvent.MovedIn),
-                ),
+                )) ++
+                // The user is here and not served yet (the arrival is `pending`): the view of [[UserDepartures]] learns of them.
+                PostgresUserDepartureRepository.notifications(users = List(userId), tokens = false, sessions = false),
             )
             Written.Inserted
 

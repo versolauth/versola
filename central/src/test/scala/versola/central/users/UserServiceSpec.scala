@@ -196,6 +196,17 @@ object UserServiceSpec extends UnitSpecBase:
         _ <- ZIO.foreachDiscard(1 to 20)(_ => env.service.create(CreateUserRequest(Some(email), None, None)))
       yield assertTrue(env.userRepository.create.calls.map(_._1.cellId).distinct == List(Some(CellId("kz-2"))))
     },
+    test("create is refused when cells are registered and none takes users: the user is not put in a closed or draining cell") {
+      val env = Env()
+      for
+        _ <- env.secureRandom.nextUUIDv7.succeedsWith(UUID.fromString("00000000-0000-0000-0000-000000000002"))
+        _ <- env.topology.getTopology.succeedsWith(TestCentralConfig.topologyOf(
+          Vector(weighted("kz-1", 100, CellState.Closed), weighted("kz-2", 100, CellState.Draining), weighted("kz-3", 0)),
+        ))
+        _ <- env.userRepository.create.succeedsWith(())
+        result <- env.service.create(CreateUserRequest(Some(email), None, None)).either
+      yield assertTrue(result == Left(NoCellTakesUsers), env.userRepository.create.calls.isEmpty)
+    },
     test("the weights of the open cells decide where a user is placed, and no cell that takes users is none") {
       def cellOf(id: String, weight: Int) =
         CellRecord(
@@ -477,6 +488,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("forgetUserAgent delegates to authClient and answers whether it was forgotten") {
       val env = Env()
       for
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.forgetUserAgent.succeedsWith(false)
         forgotten <- env.service.forgetUserAgent(userId, "ua-1")
       yield assertTrue(!forgotten, env.authClient.forgetUserAgent.calls == List((userId, "ua-1")))
@@ -597,6 +609,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("invalidateSession delegates to authClient") {
       val env = Env()
       for
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.invalidateSession.succeedsWith(())
         _ <- env.service.invalidateSession(userId)
       yield assertTrue(env.authClient.invalidateSession.calls == List(userId))
@@ -604,6 +617,7 @@ object UserServiceSpec extends UnitSpecBase:
     test("endSession delegates to authClient and answers whether the session was ended") {
       val env = Env()
       for
+        _ <- env.moves.holdsWrites.succeedsWith(false)
         _ <- env.authClient.endSession.succeedsWith(false)
         ended <- env.service.endSession(userId, "c2lk")
       yield assertTrue(!ended, env.authClient.endSession.calls == List((userId, "c2lk")))
@@ -1193,9 +1207,20 @@ object UserServiceSpec extends UnitSpecBase:
           deletePasskey <- env.service.deletePasskey(userId, "cred-1").either
           reset <- env.service.resetPassword(ResetPasswordRequest(userId, 43200L, None)).either
           set <- env.service.setPassword(userId, "Secret123!").either
+          // what ends a session or forgets a device changes what travels with the user: done in the cell being left after the copy
+          // was taken, the cell that takes the user would bring it back
+          signOut <- env.service.invalidateSession(userId).either
+          endOne <- env.service.endSession(userId, "s-1").either
+          forget <- env.service.forgetUserAgent(userId, "ua-1").either
         yield assertTrue(
           List(patch, claims, delete, roles, revoke, rename, deletePasskey, set).forall(_ == Left(UserMoving)),
           reset == Left(UserMoving),
+          signOut == Left(UserMoving),
+          endOne == Left(UserMoving),
+          forget == Left(UserMoving),
+          env.authClient.invalidateSession.calls.isEmpty,
+          env.authClient.endSession.calls.isEmpty,
+          env.authClient.forgetUserAgent.calls.isEmpty,
           env.userRepository.replaceIdentifiers.calls.isEmpty,
           env.userRepository.delete.calls.isEmpty,
           env.userRepository.enqueueRoleUpdate.calls.isEmpty,
@@ -1206,6 +1231,23 @@ object UserServiceSpec extends UnitSpecBase:
           env.authClient.deletePasskey.calls.isEmpty,
           env.authClient.resetPassword.calls.isEmpty,
           env.authClient.setPassword.calls.isEmpty,
+        )
+      },
+      test("ending a session or forgetting a device that the cell refuses because the move began after central looked is UserMoving, asked once") {
+        val env = Env()
+        for
+          _ <- env.moves.holdsWrites.succeedsWith(false)
+          _ <- env.authClient.forgetUserAgent.failsWith(AuthClient.UserLeavingCell)
+          _ <- env.authClient.invalidateSession.failsWith(AuthClient.UserLeavingCell)
+          _ <- env.authClient.endSession.failsWith(AuthClient.UserLeavingCell)
+          forget <- env.service.forgetUserAgent(userId, "ua-1").either
+          signOut <- env.service.invalidateSession(userId).either
+          endOne <- env.service.endSession(userId, "s-1").either
+        yield assertTrue(
+          List(forget, signOut, endOne).forall(_ == Left(UserMoving)),
+          env.authClient.forgetUserAgent.calls.size == 1,
+          env.authClient.invalidateSession.calls.size == 1,
+          env.authClient.endSession.calls.size == 1,
         )
       },
       test("a user that does not exist is not found, whatever its moves") {
@@ -1224,9 +1266,6 @@ object UserServiceSpec extends UnitSpecBase:
             _ <- env.authClient.getUserDevices.failsWith(AuthClient.UserLeavingCell)
             _ <- env.authClient.getUserRefreshTokens.failsWith(AuthClient.UserLeavingCell)
             _ <- env.authClient.listPasskeys.failsWith(AuthClient.UserLeavingCell)
-            _ <- env.authClient.forgetUserAgent.failsWith(AuthClient.UserLeavingCell)
-            _ <- env.authClient.invalidateSession.failsWith(AuthClient.UserLeavingCell)
-            _ <- env.authClient.endSession.failsWith(AuthClient.UserLeavingCell)
             _ <- env.authClient.resetUserLimits.failsWith(AuthClient.UserLeavingCell)
             results <- ZIO.collectAll(
               List(
@@ -1235,9 +1274,6 @@ object UserServiceSpec extends UnitSpecBase:
                 env.service.getDevices(userId).either,
                 env.service.getRefreshTokens(userId).either,
                 env.service.listPasskeys(userId).either,
-                env.service.forgetUserAgent(userId, "ua-1").either,
-                env.service.invalidateSession(userId).either,
-                env.service.endSession(userId, "s-1").either,
                 env.service.resetLimits(ResetUserLimitsRequest(userId, tenantId, None, None)).either,
               ),
             )
@@ -1248,9 +1284,6 @@ object UserServiceSpec extends UnitSpecBase:
             env.authClient.getUserDevices.calls.size == 2,
             env.authClient.getUserRefreshTokens.calls.size == 2,
             env.authClient.listPasskeys.calls.size == 2,
-            env.authClient.forgetUserAgent.calls.size == 2,
-            env.authClient.invalidateSession.calls.size == 2,
-            env.authClient.endSession.calls.size == 2,
             env.authClient.resetUserLimits.calls.size == 2,
           )
         },

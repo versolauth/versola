@@ -63,9 +63,24 @@ object IssuerFront extends Controller:
 
   private val refusedTotal = Metric.counter("edge_issuer_refused_total")
 
+  /** How many cells a request is sent on to after the first, each named by the `421 moved` of the one before: a user who moved more than once
+    * since a value was issued is found through the cells they passed. Three moves within the life of a refresh token or a session is more than
+    * a drain followed by a rebalance makes. */
+  private[edge] val MaxMovedFollows = 3
+
+  /** Whether a `421 moved` is followed once more, given the cells asked so far for the request (the first one included, when there was one). */
+  private[edge] def followsOn(asked: Set[String]): Boolean = asked.size < MaxMovedFollows
+
+  /** The cell a `421 moved` that names `named` is followed to, by a caller that has asked `asked` for this request: a cell this edge knows
+    * (a deleted one is its heir) and has not asked, and none once [[MaxMovedFollows]] cells after the first were asked. One rule for every
+    * relay of edge that follows `moved`. */
+  private[edge] def movedTarget(topology: CellTopology, asked: Set[String], named: String): Option[EdgeCell] =
+    topology.resolve(named).filterNot(known => asked.contains(known.id)).filter(_ => asked.size <= MaxMovedFollows)
+
   /** A request of the issuer's pages that edge answered itself instead of sending it on. `code` is the `Observability` code of the answer, one of a
     * closed set: `cell_none_open`, `cell_unusable` (no cell takes it), `cell_unreachable` (the cell it belongs to did not answer),
-    * `issuer_body_too_large`. */
+    * `moved_cell_unknown` (a cell said the user moved to one this edge does not know, or has asked already), `cell_misdirected` (a `421`
+    * that says nothing a cell says), `issuer_body_too_large`. */
   private[edge] def refused(code: String): UIO[Unit] = refusedTotal.tagged(MetricLabel("code", code)).increment
 
   private val ConversationCookie = "__Host-SSO_CONVERSATION"
@@ -227,7 +242,7 @@ object IssuerFront extends Controller:
                             attempt(config, cells, Some(other), request, body, follow = false)
                               .flatMap(settled(config, cells, topology, Some(other), request, body, _))
                         case None => ZIO.fromEither(first)
-                  case _ => sentOn(config, cells, topology, cell, request, body, first, follow)
+                  case _ => sentOn(config, cells, topology, cell, request, body, first, follow, cell.map(_.id).toSet)
               .catchAll(error => unreachable(request, error))
         yield answer
 
@@ -263,14 +278,18 @@ object IssuerFront extends Controller:
           HandoffRelay.directiveOf(answer, answered) match
             case Some(directive) =>
               HandoffRelay.relay(config, cells, topology, answering, request, body, handoffMarked(request.url.path.segments.toList), directive)
-            case None => ZIO.succeed(answer)
+            // A `421` that is no directive of a cell is never a browser's to read: it is answered as a cell that cannot serve.
+            case None => Observability.setError("cell_misdirected") *> refused("cell_misdirected").as(CellUnavailable.response(request))
       case other => ZIO.fromEither(other)
 
   /** The cookie of the session the request carries names a session that moved to another cell with its user: the cell it left answered `421
-    * moved` (only to a request that presented the session cookie itself), and the request is sent again, once, to the cell it names, with the
-    * body that was buffered and without [[MovedReplay.Header]], so that the answer of that cell is the last. Its `Set-Cookie`, the session under
-    * its own routing key, reaches the browser as any other header does. A cell this edge does not know is not guessed at: the `421` stands, and
-    * is recorded. The cell that answered `moved` served the request, so it is not set aside ([[CellHealth.refused]] is false for a `421`). */
+    * moved` (only to a request that presented the session cookie itself), and the request is sent again to the cell it names, with the body
+    * that was buffered. A user who moved more than once since the cookie was set is found by going on, up to [[MaxMovedFollows]] cells after
+    * the first and never to a cell already asked (`asked`); the last of them is sent the request without [[MovedReplay.Header]], so that its
+    * answer is the last. Its `Set-Cookie`, the session under its own routing key, reaches the browser as any other header does. A cell this
+    * edge does not know (one registered since its last sync), or one already asked, is not guessed at: the browser is told to come back, as
+    * for a cell that cannot be reached, and is never shown the `421` or the name of a cell. The cell that answered `moved` served the
+    * request, so it is not set aside ([[CellHealth.refused]] is false for a `421`). */
   private def sentOn(
       config: EdgeConfig,
       cells: CellTable,
@@ -280,6 +299,7 @@ object IssuerFront extends Controller:
       body: Chunk[Byte],
       first: Either[Throwable, Response],
       follow: Boolean,
+      asked: Set[String],
   ): ZIO[Upstream, Throwable, Response] =
     first match
       case Right(answer) if answer.status == Status.MisdirectedRequest =>
@@ -287,18 +307,22 @@ object IssuerFront extends Controller:
           HandoffRelay.directiveOf(answer, answered) match
             case Some(directive) =>
               HandoffRelay.relay(config, cells, topology, cell, request, body, handoffMarked(request.url.path.segments.toList), directive)
-            case None if !follow => ZIO.succeed(answer)
             case None =>
-              movedTo(answer, answered) match
-                case None => ZIO.succeed(answer)
+              // A request that was not asked to answer `moved`, and a `421` that is not a cell's `moved` (a proxy's Misdirected Request), have
+              // nothing to follow, and a `421` is never a browser's to read: it is answered as a cell that cannot serve.
+              movedTo(answer, answered).filter(_ => follow) match
+                case None => Observability.setError("cell_misdirected") *> refused("cell_misdirected").as(CellUnavailable.response(request))
                 case Some(named) =>
                   // a cell that was deleted is answered for by its heir: the cell named is resolved to the cell that is there, which is a routing decision
                   // and not another follow, and an answer that names the cell just asked is not sent there again
-                  topology.resolve(named).filterNot(known => cell.exists(_.id == known.id)) match
+                  topology.resolve(named).filterNot(known => asked.contains(known.id)) match
                     case Some(target) =>
-                      attempt(config, cells, Some(target), request, body, follow = false)
-                        .flatMap(settled(config, cells, topology, Some(target), request, body, _))
-                    case None => Observability.setError("moved_cell_unknown").as(answer)
+                      val further = followsOn(asked)
+                      attempt(config, cells, Some(target), request, body, follow = further).flatMap: next =>
+                        if further then sentOn(config, cells, topology, Some(target), request, body, next, follow = true, asked + target.id)
+                        else settled(config, cells, topology, Some(target), request, body, next)
+                    case None =>
+                      Observability.setError("moved_cell_unknown") *> refused("moved_cell_unknown").as(CellUnavailable.response(request))
       case other => ZIO.fromEither(other)
 
   /** One send to `cell`, its failure kept as a value so that it can be sent elsewhere; a cell that did not serve is set aside

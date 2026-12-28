@@ -303,11 +303,27 @@ object UserMoveProcessor:
       * the one this pass just wrote (the same move id, still unfinished, `not_before` the lease this pass set); one that failed (a backoff), was taken
       * over (the lease of the other) or finished is left. When the pass stops at [[MaxStepsPerPass]] with the move still its own, the lease is ended
       * ([[UserMoveRepository.release]]) so that the move is due at once, as a pass that stopped after one step was. The guarded phase updates are the
-      * repository's: an instance that finds the stored move changed under it simply ends here. */
+      * repository's: an instance that finds the stored move changed under it simply ends here.
+      *
+      * A pass that is interrupted (the instance is stopping) ends its lease too, so that the instance that follows takes the move at once and
+      * the user is not left unavailable for what is left of the lease. Only the lease this pass knows it holds: one that a step was writing as
+      * it was interrupted, or that another instance took, is left to run out. */
     private[users] def drive(move: UserMove): Task[Unit] =
+      Ref.make(move.notBefore).flatMap: held =>
+        driveHolding(move, held).onInterrupt:
+          (for
+            until <- held.get
+            now <- Clock.instant
+            _ <- repo.release(userId = move.userId, moveId = move.moveId, leasedUntil = until, now = now)
+          yield ()).catchAllCause(cause =>
+            ZIO.logWarningCause(s"the lease of user move ${move.userId} could not be ended as this instance stops", cause),
+          )
+
+    private def driveHolding(move: UserMove, held: Ref[Instant]): Task[Unit] =
       def next(current: UserMove, steps: Int): Task[Unit] =
         for
           leased <- leasedStep(current)
+          _ <- ZIO.foreachDiscard(leased)(held.set)
           stored <- repo.find(current.userId)
           _ <- (leased, stored) match
             case (Some(until), Some(row)) if row.moveId == current.moveId && row.phase.unfinished && row.notBefore == until =>
