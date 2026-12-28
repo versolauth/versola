@@ -95,6 +95,10 @@ trait ClientAuthentication:
     * which is this server failing rather than the client, and is left for the caller to
     * surface as such.
     *
+    * A public client of a tenant on the `fapi2` profile is refused at every endpoint, whatever
+    * `secretRequired` says (#353): FAPI 2.0 has no public clients. On a `standard` tenant it
+    * authenticates by its bare `client_id` as before.
+    *
     * @param endpoint which endpoint is authenticating, which decides the `aud` an RFC 7523
     *                 assertion may name. Ignored by the other two methods.
     * @param secretRequired refuses a client that presents only its id. `verifySecret` treats a
@@ -103,13 +107,6 @@ trait ClientAuthentication:
     *                       reads or revokes tokens it would let anyone knowing a public id act
     *                       for that client. A certificate or an assertion still authenticates
     *                       one — the point is that no credential at all does not.
-    *
-    * #353: a public client of a tenant on the FAPI 2.0 profile is refused at every endpoint,
-    * whatever `secretRequired` says -- FAPI 2.0 §5.3.2.1 admits no public clients, and central
-    * refusing to register one does not reach a client registered before its tenant asserted
-    * the profile. On a `standard` tenant a public client is authenticated by its bare
-    * `client_id` exactly as before: at `/token` by the PKCE exchange, and at `/revoke` by the
-    * token it presents, which RFC 7009 §2.1 checks was issued to it.
     */
   def authenticate(
       credentials: ClientCredentials,
@@ -135,17 +132,16 @@ enum CertificateRelevance:
 
   def appliesTo(client: OAuthClientRecord): Boolean = this match
     case CertificateRelevance.Authentication => client.authenticatesWithCertificate
-    // Both, not `bindsAccessTokens` alone: the two coincided until an edge-fronted native
-    // client, which authenticates with a certificate that deliberately binds nothing.
-    case CertificateRelevance.TokenIssuance => client.authenticatesWithCertificate || client.bindsAccessTokens
+    // An edge-fronted native client authenticates with a certificate yet binds no token to
+    // it, and a client that binds without authenticating by certificate needs it read too.
+    case CertificateRelevance.TokenIssuance => client.bindsAccessTokens || client.authenticatesWithCertificate
 
 /** The endpoints that authenticate a client, and the path each is served at.
   *
   * RFC 7523 §3 requires an assertion's `aud` to name the server it is sent to. OpenID Connect
   * Core §9 reads that as the endpoint's own URL while the OAuth security BCP reads it as the
-  * issuer identifier. FAPI 2.0 §5.3.2.1-8 settles it as the issuer alone, which is what a
-  * `fapi2` tenant is held to; a `standard` tenant still accepts either, and this is what
-  * supplies the endpoint half for it -- see [[audience]].
+  * issuer identifier. A `standard` tenant accepts either; a FAPI 2.0 tenant accepts the issuer
+  * alone (Security Profile §5.3.2.1-8), see [[audience]].
   */
 enum AuthenticatedEndpoint(val path: String):
   case Token extends AuthenticatedEndpoint("/token")
@@ -157,10 +153,10 @@ enum AuthenticatedEndpoint(val path: String):
     val base = issuer.stripSuffix("/")
     Set(issuer, base, base + path)
 
-  /** The `aud` an assertion sent here must carry under the given security profile. */
-  def audience(issuer: String, profile: SecurityProfile): JwtAudience = profile match
-    case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)
-    case SecurityProfile.standard => JwtAudience.AnyOf(acceptedAudiences(issuer))
+  def audience(issuer: String, profile: SecurityProfile): JwtAudience =
+    profile match
+      case SecurityProfile.standard => JwtAudience.AnyOf(acceptedAudiences(issuer))
+      case SecurityProfile.fapi2 => JwtAudience.IssuerOnly(issuer)
 
 object ClientAuthentication:
   def live: ZLayer[OAuthConfigurationService & ClientAssertionService & CoreConfig & ClientAuthFailures, Nothing, ClientAuthentication] =
@@ -243,9 +239,7 @@ object ClientAuthentication:
             // certificate, and accepting a signature from them would hand the client a
             // second credential it never registered.
             case Some(client) if client.authMethod == AuthMethod.private_key_jwt =>
-              oauthClientService.getSecurityProfile(client.id)
-                .map(endpoint.audience(config.jwt.issuer, _))
-                .flatMap(clientAssertionService.verify(client, assertion, _))
+              verifyAssertion(client, assertion, endpoint)
                 .mapError {
                   case error: Throwable => error
                   case _: ClientAssertionService.Error => ()
@@ -284,10 +278,18 @@ object ClientAuthentication:
                 .tapError(_ => failures.failed(clientId, "invalid_credentials", AuthMethod.client_secret.toString))
       ).tap(client => refuse("profile_refused", client.authMethod.toString).whenZIO(refusedByProfile(client)))
 
-    /** Only a public client can be refused here: every confidential method is one FAPI 2.0
-      * either admits or leaves to central to refuse at registration, since the client did
-      * authenticate. */
+    private def verifyAssertion(
+        client: OAuthClientRecord,
+        assertion: String,
+        endpoint: AuthenticatedEndpoint,
+    ): IO[Throwable | ClientAssertionService.Error, Unit] =
+      for
+        profile <- oauthClientService.getSecurityProfile(client.id)
+        _ <- clientAssertionService.verify(client, assertion, endpoint.audience(config.jwt.issuer, profile))
+      yield ()
+
+    /** FAPI 2.0 has no public clients. The profile is read only for a public client, so a
+      * confidential one costs no lookup. */
     private def refusedByProfile(client: OAuthClientRecord): UIO[Boolean] =
-      if client.isPublic then
-        oauthClientService.getSecurityProfile(client.id).map(_ == SecurityProfile.fapi2)
-      else ZIO.succeed(false)
+      ZIO.when(client.isPublic)(oauthClientService.getSecurityProfile(client.id).map(_ == SecurityProfile.fapi2))
+        .map(_.contains(true))

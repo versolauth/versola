@@ -172,10 +172,11 @@ lazy val migrateTool = project
 
 lazy val e2e = project
   .in(file("e2e"))
-  // `test->test`: reuses loadgen's own flow-JSON classpath resources and provisioning
-  // fixtures (`FlowResources`, `CampaignBlueprint`) rather than a second copy of them here --
-  // the whole point of `LoadgenProvisionSpec` is that loadgen's real admin client and central's
-  // real decoder agree, which a reimplementation on either side could not prove.
+  // `test->test` is the point: it lends e2e loadgen's own test classpath, so the flow-JSON
+  // resources and provisioning fixtures (`FlowResources`, `CampaignBlueprint`) are shared rather
+  // than copied. `LoadgenProvisionSpec` exists to show that loadgen's real admin client and
+  // central's real decoder agree; a second copy of the fixtures on either side would let the two
+  // drift apart and the spec still pass, which defeats it.
   .dependsOn(loadgen % "test->test;compile->compile")
   .settings(
     name := "e2e",
@@ -263,8 +264,8 @@ lazy val tools = project
 // port, `/liveness`, `/readiness`, graceful shutdown) and `PostgresHikariDataSource` -- the
 // emulator's own state store, not the SUT's. Not part of `root`'s aggregate, same reasoning as
 // `e2e`/`tools` above: staged explicitly (`sbt loadgen/stage`), not part of the default
-// `sbt compile`/`sbt test` loop. ci-cd.yml's "Compile" step and its "Run loadgen and mockapi
-// tests" step name this project explicitly, the same way `tools/compile` does for `tools`
+// `sbt compile`/`sbt test` loop. ci-cd.yml's "Compile" step and its "Run loadgen, mockapi and
+// loadgen contract tests" step name this project explicitly, the same way `tools/compile` does for `tools`
 // above -- so it is compiled and tested on every run despite not being aggregated. Staged for
 // release alongside the services ("Stage services for release images") and published as
 // `versola-loadgen` by the `docker-loadgen` job.
@@ -284,7 +285,9 @@ lazy val loadgen = project
     coverageEnabled := false,
     // The store specs share one database (LoadgenPostgresSpec), each truncating its own table
     // between tests, and each builds a pool that runs Flyway against it on first use. Same
-    // reasoning as the three *-postgres-impl projects above.
+    // reasoning as the three *-postgres-impl projects above. SutStatsReaderSpec, SutSchemaGuardSpec
+    // and SeederSmokeSpec also share the scratch SUT databases and rely on running one at a time
+    // (SutDatabases.withSchemaChange assumes SeederSmokeSpec has populated the tables).
     Test / parallelExecution := false,
   )
   .dependsOn(
@@ -335,6 +338,26 @@ lazy val mockapi = project
     Compile / mainClass := Some("versola.mockapi.Main"),
     // Same reasoning as loadgen's coverageEnabled above.
     coverageEnabled := false,
+  )
+
+// Guards that compare loadgen's hand-kept copies of facts owned by central and mockapi with the
+// real thing: the calibration targets against `DelaySampler`, and `FakeCentral`'s member tables
+// against central's own request decoders. loadgen itself must not depend on either, so the
+// guards live in a project that sees all three. Test-only and never published; not aggregated by
+// root, so ci-cd.yml's "Run loadgen, mockapi and loadgen contract tests" step names it explicitly.
+lazy val loadgenContract = project
+  .in(file("loadgen-contract"))
+  .settings(
+    name := "loadgen-contract",
+    commonSettings,
+    publish / skip := true,
+    coverageEnabled := false,
+    Test / parallelExecution := false,
+  )
+  .dependsOn(
+    loadgen % "test->test",
+    central % Compile,
+    mockapi % Compile,
   )
 
 lazy val sbtForkSettings = Seq(

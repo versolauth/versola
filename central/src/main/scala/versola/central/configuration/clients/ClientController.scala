@@ -198,8 +198,8 @@ object ClientController extends AuditedController:
       requirePushedAuthorizationRequests = client.requirePushedAuthorizationRequests,
       edgeSigningKey = edgeSigningKey,
       edgeClientCertificate = edgeClientCertificate,
-      applicationType = client.applicationType,
       edgeCertificateSubject = edgeCertificateSubject,
+      applicationType = client.applicationType,
       themeOverrides = client.themeOverrides,
     )
 

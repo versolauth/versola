@@ -4,14 +4,17 @@ import versola.loadgen.protocol.DpopKeyPool
 import versola.util.{Secret, SecureRandom, SecurityService}
 import zio.{Chunk, Task, ZIO}
 
-/** Mints [[RefreshTokenMaterial]] in bulk for the mobile cohort's warm sessions (§10 step 6).
+/** Draws the refresh-token material of the warm mobile cohort (dev spec §10 step 6).
   *
-  * Shaped after [[BulkHasher]]: the same bounded `ZIO.foreachPar`, and the same reason for
-  * calling into `SecurityService` rather than re-implementing it -- "a seeder that
-  * re-implemented [auth's crypto] would produce a population whose [rows] are all individually
-  * plausible and none of which verify" applies to a MAC exactly as it does to a password hash.
-  * Unlike Argon2, a BLAKE3 MAC costs nothing worth bounding a semaphore over; `parallelism` is
-  * accepted anyway so the seeder has one dial for "how parallel is this batch", not two.
+  * The MACs go through [[SecurityService.mac]], auth's own keyed hash, rather than being
+  * recomputed here: what auth looks up on presentation has to be byte-for-byte what is stored.
+  * A MAC is cheap next to Argon2, so the only bound needed is the fiber budget.
+  *
+  * @param parallelism
+  *   concurrent ids; the same budget the password hasher uses
+  * @param dpop
+  *   the pool the drivers sign with, so the seeded `cnf.jkt` is the key a driver will present;
+  *   `None` on a bearer campaign
   */
 final class BulkTokenMinter(
     security: SecurityService,
@@ -21,22 +24,33 @@ final class BulkTokenMinter(
     parallelism: Int,
     dpop: Option[DpopKeyPool],
 ):
+
   def mintAll(ids: Chunk[Long]): Task[Chunk[(Long, RefreshTokenMaterial)]] =
     ZIO
-      .foreachPar(ids): id =>
-        for
-          rawToken <- secureRandom.nextBytes(32)
-          rawSessionId <- secureRandom.nextBytes(32)
-          familyId <- secureRandom.nextBytes(16)
-          publicSessionId <- secureRandom.nextBytes(16)
-          tokenMac <- security.mac(Secret(rawToken), refreshTokensSecret)
-          sessionMac <- security.mac(Secret(rawSessionId), sessionsSecret)
-        yield id -> RefreshTokenMaterial(
-          rawToken = rawToken,
-          tokenMac = tokenMac,
-          sessionMac = sessionMac,
-          familyId = familyId,
-          publicSessionId = publicSessionId,
-          dpopJkt = dpop.map(_.keyFor(id).jkt),
-        )
+      .foreachPar(ids)(id => mint(id).map((id, _)))
       .withParallelism(parallelism)
+
+  private def mint(id: Long): Task[RefreshTokenMaterial] =
+    for
+      rawToken <- secureRandom.nextBytes(BulkTokenMinter.TokenBytes)
+      tokenMac <- security.mac(Secret(rawToken), refreshTokensSecret)
+      // Drawn only to be MACed: a refresh exchange never reads the raw session id back.
+      rawSessionId <- secureRandom.nextBytes(BulkTokenMinter.TokenBytes)
+      sessionMac <- security.mac(Secret(rawSessionId), sessionsSecret)
+      familyId <- secureRandom.nextBytes(BulkTokenMinter.IdBytes)
+      publicSessionId <- secureRandom.nextBytes(BulkTokenMinter.IdBytes)
+    yield RefreshTokenMaterial(
+      rawToken = rawToken,
+      tokenMac = tokenMac,
+      sessionMac = sessionMac,
+      familyId = familyId,
+      publicSessionId = publicSessionId,
+      dpopJkt = dpop.map(_.keyFor(id).jkt),
+    )
+
+object BulkTokenMinter:
+  /** Width of a raw refresh token and of a raw session id. */
+  val TokenBytes = 32
+
+  /** Width of a family id and of a public session id. */
+  val IdBytes = 16

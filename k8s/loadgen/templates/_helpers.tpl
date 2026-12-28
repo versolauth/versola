@@ -55,14 +55,12 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{/*
-The coordinator's standby spread: the podAntiAffinity it defaults to when
-replicaCount > 1, as YAML for `fromYaml`. Expects the root context.
+The coordinator's standby spread: a podAntiAffinity body that asks the scheduler to keep the
+coordinator replicas on different nodes, so one node failing does not take out both the active one
+and its standby. Expects the root context.
 
-Preferred, not required: a standby on the same node as the active replica
-still survives the process dying, which is the failure §12 describes, and a
-hard constraint would leave the standby Pending on a single-node cluster -- a
-campaign that cannot start at all instead of one that is merely less
-redundant than intended.
+The term is PREFERRED, not required: on a single-node cluster a required one would leave the
+standby Pending for good, and a standby that shares the node still beats none.
 */}}
 {{- define "loadgen.coordinatorStandbySpread" -}}
 preferredDuringSchedulingIgnoredDuringExecution:
@@ -84,9 +82,9 @@ Image reference for a component. Expects a dict: {global: .Values.global, svc: <
 {{/*
 Pod annotations for annotation-based Prometheus discovery, pointing at the
 component's diagnostics port. Expects a dict: {root: $, port: <diagnostics
-port>}. Empty when metrics.prometheusAnnotations is false -- see values.yaml's
-`metrics` block for why this chart carries scrape configuration at all when
-k8s/versola does not.
+port>}. Empty when metrics.prometheusAnnotations is false. The flag and this
+helper are the same in k8s/versola (`versola.scrapeAnnotations`); see the
+`metrics` block of values.yaml for why pods are annotated at all.
 
 /metrics is on the diagnostics port for all three components: VersolaApp's
 serviceRoutes for the coordinator and the drivers, mockapi's own

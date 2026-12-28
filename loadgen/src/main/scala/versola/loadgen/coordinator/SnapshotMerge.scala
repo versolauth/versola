@@ -28,33 +28,30 @@ object SnapshotMerge:
     *         that looks complete.
     */
   def toReports(rows: Iterable[MetricSnapshotRow]): Either[String, List[DriverHistogramReport]] =
-    rows
+    val intervals = rows
       .groupBy(row => (row.campaign, row.driverId, row.capturedAt, row.wireVersion))
       .toList
       .sortBy { case ((campaign, driverId, capturedAt, _), _) => (capturedAt, driverId, campaign) }
-      .foldLeft[Either[String, List[DriverHistogramReport]]](Right(Nil)):
-        case (Left(error), _) => Left(error)
-        case (Right(accumulated), ((campaign, driverId, capturedAt, wireVersion), interval)) =>
-          encode(interval).map: histograms =>
-            accumulated :+ DriverHistogramReport(
-              version = wireVersion,
-              campaign = campaign,
-              driverId = driverId,
-              capturedAtEpochMillis = capturedAt.toEpochMilli,
-              histograms = histograms,
-            )
+    HistogramWire.traverse(intervals):
+      case ((campaign, driverId, capturedAt, wireVersion), interval) =>
+        encode(interval).map: histograms =>
+          DriverHistogramReport(
+            version = wireVersion,
+            campaign = campaign,
+            driverId = driverId,
+            capturedAtEpochMillis = capturedAt.toEpochMilli,
+            histograms = histograms,
+          )
 
   private def encode(rows: Iterable[MetricSnapshotRow]): Either[String, List[EncodedHistogram]] =
-    rows.foldLeft[Either[String, List[EncodedHistogram]]](Right(Nil)):
-      case (Left(error), _) => Left(error)
-      case (Right(accumulated), row) =>
-        measurementOf(row).map: id =>
-          accumulated :+ EncodedHistogram(
-            id = id,
-            unit = row.unit,
-            count = row.sampleCount,
-            encoding = row.histogram,
-          )
+    HistogramWire.traverse(rows): row =>
+      measurementOf(row).map: id =>
+        EncodedHistogram(
+          id = id,
+          unit = row.unit,
+          count = row.sampleCount,
+          encoding = row.histogram,
+        )
 
   /** The store's `(kind, scenario, name)` columns back into track F's label.
     *
@@ -78,7 +75,5 @@ object SnapshotMerge:
   def summaries(rows: Iterable[MetricSnapshotRow]): Either[String, List[LatencySummary]] =
     for
       reports <- toReports(rows)
-      merged <- reports.foldLeft[Either[String, Map[MeasurementId, org.HdrHistogram.Histogram]]](Right(Map.empty)):
-        case (Left(error), _) => Left(error)
-        case (Right(accumulated), report) => HistogramWire.decodeReport(report).map(HistogramWire.merge(_, accumulated))
+      merged <- HistogramWire.mergeReports(reports)
     yield HistogramWire.summarise(merged).sortBy(_.id.toString)

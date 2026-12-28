@@ -19,6 +19,11 @@ import java.util.HexFormat
   */
 final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, directoryKey: IdentifierDirectory.Key):
 
+  // The prefix is interpolated into SQL literals below, so it must not be able to carry a quote.
+
+  /** @param warmSessions
+    *   when defined, users carrying refresh-token material also get a `refresh_tokens` row
+    */
   def write(
       seeded: Chunk[SeededUser],
       tenantId: String,
@@ -45,18 +50,14 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
         yield ()
     yield ()
 
-  /** Backfills warm sessions onto an *already-seeded* id range (§10 step 6, retrofit path):
-    * `refresh_tokens` and, by the caller's own [[CopySink]], `vu_sessions` only -- never `users`,
-    * `user_passwords`, `passkeys` or `user_roles`, which [[write]] would otherwise delete and
-    * regenerate. That distinction matters for exactly one of those four: `passkeys`' key pair is
-    * the one seeded value that is *not* a pure function of the id
-    * ([[PopulationPlan.userOf]]'s doc), so rewriting it here would silently invalidate every
-    * passkey credential a prior seed run (or a live campaign) already exercised, for a user this
-    * call has no reason to touch at all.
+  /** The retrofit path: puts warm sessions on users that already exist, in one auth
+    * transaction.
     *
-    * Idempotent by construction, unlike [[write]]: a MAC computation costs nothing worth
-    * resuming past, so every call simply deletes and rewrites the whole range it is given,
-    * rather than tracking which ids already have one.
+    * It never touches `users`, `user_passwords`, `passkeys` or `user_roles`. A passkey's key pair
+    * is not a function of the id and must not be regenerated, and a password rewrite would
+    * rotate a salt for no reason. Every refresh token of the users in `[from, until)` is replaced
+    * by those of `seeded`, so a user in the range that is not in `seeded` ends up with none.
+    * Idempotent for the range it is given.
     */
   def writeWarmSessionsOnly(
       seeded: Chunk[SeededUser],
@@ -67,16 +68,9 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
   ): Task[Unit] =
     auth.atomically:
       for
-        _ <- deleteRefreshTokens(auth, from, until)
+        _ <- auth.execute(s"DELETE FROM refresh_tokens WHERE user_id IN ${usersInRange(from, until)}")
         _ <- copy(auth, SutSchema.refreshTokens, withRefreshTokens(seeded, now, Some(warmSessions)))
       yield ()
-
-  private def deleteRefreshTokens(sink: CopySink, from: Long, until: Long): Task[Unit] =
-    val low = PopulationPlan.phoneOf(phonePrefix, from)
-    val high = PopulationPlan.phoneOf(phonePrefix, until - 1)
-    sink.execute(
-      s"DELETE FROM refresh_tokens WHERE user_id IN (SELECT id FROM users WHERE phone BETWEEN '$low' AND '$high')",
-    )
 
   def analyze: Task[Unit] =
     ZIO.foreachDiscard(SutSchema.all): table =>
@@ -86,6 +80,7 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
     case SchemaOwner.Auth => auth
     case SchemaOwner.Central => central
 
+  /** An empty row set issues no `COPY`: the sink answers 0 for it, and 0 of 0 is a success. */
   private def copy(sink: CopySink, table: SutSchema.SeededTable, rows: Chunk[String]): Task[Unit] =
     sink.copyIn(SutSchema.copyStatement(table), rows).flatMap: accepted =>
       ZIO
@@ -105,50 +100,56 @@ final class SutWriter(auth: CopySink, central: CopySink, phonePrefix: String, di
       warmSessions: Option[WarmSessionConfig],
   ): Chunk[String] =
     warmSessions.fold(Chunk.empty[String]): config =>
+      val expiresAt = now.plusSeconds(config.refreshTokenTtl.toSeconds)
       seeded.flatMap: seededUser =>
         seededUser.refreshToken.map: material =>
           SeedRows.refreshTokens(
-            seeded = seededUser,
-            material = material,
+            seededUser,
+            material,
             clientId = SeedRows.mobileClientId(config.names, seededUser.user.credential),
             audience = config.audience,
             scope = config.scope,
             amr = SeedRows.amrFor(seededUser.user.credential),
             now = now,
-            expiresAt = now.plusSeconds(config.refreshTokenTtl.toSeconds),
+            expiresAt = expiresAt,
           )
+
+  /** The phones of the id range `[from, until)` of this population.
+    *
+    * `PopulationPlan.phoneOf` is fixed-width, so the range is contiguous and lexicographic order
+    * is numeric order: one sargable predicate on `users_phone_idx` rather than an `= ANY` list of
+    * ten thousand UUIDs per batch. The bounds are
+    * interpolated rather than bound: they are the validated prefix followed by digits, and
+    * [[CopySink.execute]] takes no parameters so that the few statements it is given stay
+    * visible as literals.
+    */
+  private def phoneRange(from: Long, until: Long): String =
+    val first = PopulationPlan.phoneOf(phonePrefix, from)
+    val last = PopulationPlan.phoneOf(phonePrefix, until - 1)
+    s"phone BETWEEN '$first' AND '$last'"
+
+  private def usersInRange(from: Long, until: Long): String =
+    s"(SELECT id FROM users WHERE ${phoneRange(from, until)})"
 
   /** Clears the id range this batch is about to write, so a rerun and a resume are both safe.
     *
-    * By **phone range**, not by a list of user ids. `PopulationPlan.phoneOf` is fixed-width, so
-    * the id range `[from, until)` is a contiguous, lexicographically ordered `BETWEEN` -- one
-    * sargable predicate against `users_phone_idx` rather than a `= ANY($array)` carrying ten
-    * thousand UUID literals per batch. The dependent tables key on `user_id` and reach it through
-    * a subquery on that same index.
-    *
     * Correct because `users` is written first inside the transaction above: if a `users` row for
-    * an id exists at all, this finds it, and if it does not, there is nothing dependent on it to
-    * find. Each `COPY` is one statement, so there is no partially-written `users` batch.
-    *
-    * The bounds are interpolated rather than bound as parameters. They are not input: they are
-    * `PopulationPlan.phoneOf` of a `Long`, which is `+49151` followed by eight digits and can
-    * carry no quote, and [[CopySink.execute]] takes no parameters precisely so that the two
-    * statements it is given (this and `ANALYZE`) stay visible as literals.
+    * an id exists at all, this finds it, and if it does not, nothing dependent on it can exist
+    * either. Each `COPY` is one statement, so there is no partially written `users` batch.
+    * `refresh_tokens` has no foreign key to `users`, so it is deleted explicitly, and before
+    * `users` so the subquery can still find the ids.
     */
   private[seed] def deleteRange(sink: CopySink, owner: SchemaOwner, from: Long, until: Long): Task[Unit] =
-    val low = PopulationPlan.phoneOf(phonePrefix, from)
-    val high = PopulationPlan.phoneOf(phonePrefix, until - 1)
-    val range = s"phone BETWEEN '$low' AND '$high'"
     owner match
       case SchemaOwner.Auth =>
-        val owned = s"(SELECT id FROM users WHERE $range)"
+        val owned = usersInRange(from, until)
         ZIO.foreachDiscard(
           List(
             s"DELETE FROM user_passwords WHERE user_id IN $owned",
             s"DELETE FROM passkeys WHERE user_id IN $owned",
             s"DELETE FROM user_roles WHERE user_id IN $owned",
             s"DELETE FROM refresh_tokens WHERE user_id IN $owned",
-            s"DELETE FROM users WHERE $range",
+            s"DELETE FROM users WHERE ${phoneRange(from, until)}",
           ),
         )(sink.execute)
       case SchemaOwner.Central =>

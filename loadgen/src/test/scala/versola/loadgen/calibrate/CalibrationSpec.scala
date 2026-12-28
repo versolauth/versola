@@ -167,23 +167,23 @@ object CalibrationSpec extends ZIOSpecDefault:
         .mapError(error => IllegalStateException(error.toString))
     yield actions
 
-  /** The stub and the driver's own client, for the whole of one test.
-    *
-    * Provided at the test rather than inside the effect that starts them: `provideSome` closes
-    * the scope it built the layer in as soon as that effect returns, so a client acquired inside
-    * `stubServer` would already have been shut down by the time the first arrival used it.
-    */
-  private val tracingLayer: ULayer[Tracing] =
+  /** Tracing that records nothing, for the driver's own client. */
+  private val noopTracing: ULayer[Tracing] =
     ZLayer.make[Tracing](
       Tracing.live(logAnnotated = false),
       OpenTelemetry.contextZIO,
       ZLayer.succeed(api.OpenTelemetry.noop().getTracer("test")),
     )
 
+  /** The stub and the driver's own client, for the whole of one test.
+    *
+    * Provided at the test rather than inside the effect that starts them: `provideSome` closes
+    * the scope it built the layer in as soon as that effect returns, so a client acquired inside
+    * `stubServer` would already have been shut down by the time the first arrival used it.
+    */
   private val sut: ZLayer[Any, Throwable, Server & Client] =
-    (tracingLayer >>> LoadgenHttpClient.live) ++
-      ((ZLayer.succeed(Server.Config.default.onAnyOpenPort) ++
-        ZLayer.succeed(NettyConfig.default)) >>> Server.customized)
+    val server = ZLayer.succeed(Server.Config.default.onAnyOpenPort) ++ ZLayer.succeed(NettyConfig.default)
+    (noopTracing >>> LoadgenHttpClient.live) ++ (server >>> Server.customized)
 
   private val bearer: EdgeCredential = EdgeCredential.Bearer(AccessToken("calibration"))
 

@@ -121,11 +121,24 @@ object EdgeConfigSpec extends ZIOSpecDefault:
       ),
     )
 
-  private def nativeConfig(trustedCertificates: String*) = EdgeConfig.Native(
+  private val blobKey = Secret.Bytes32.fromBase64Url(secret32).toOption.get
+
+  private def nativeConfig(pins: String*) = EdgeConfig.Native(
     authMutualTlsUrl = URL.decode("https://auth:8083").toOption.get,
-    trustedCertificates = trustedCertificates.toSet,
-    blobKey = Secret.Bytes32.fromBase64Url(secret32).toOption.get,
+    authMutualTlsExternalUrl = None,
+    trustedCertificates = pins.toSet,
+    blobKey = blobKey,
+    blobTtl = 10.minutes,
+    authIssuer = None,
   )
+
+  private def validate(config: EdgeConfig) = ZIO.service[EdgeConfig].provideLayer(ZLayer.succeed(config) >>> EdgeConfig.validated)
+
+  private def parse(hoconText: String) = TypesafeConfigProvider.fromHoconString(hoconText).kebabCase.load(edgeConfigDescriptor)
+
+  private def caCertificate(name: String) = TestCertificates.generate(subject = s"CN=$name,O=Versola,C=KZ", ca = true)
+
+  private def leafCertificate(name: String) = TestCertificates.generate(subject = s"CN=$name,O=Versola,C=KZ")
 
   private def writeCertificate(directory: Path, name: String, pem: String): Task[Path] =
     ZIO.attemptBlocking(Files.write(directory.resolve(name), pem.getBytes(StandardCharsets.UTF_8)).nn)
@@ -154,26 +167,34 @@ object EdgeConfigSpec extends ZIOSpecDefault:
           config.internalUrl != config.versolaUrl,
         )
       },
-      // The actual bug this PR fixes: an env.conf generated before this
-      // field existed (every environment except a freshly regenerated
-      // docker-local one) has no versola-internal-url key at all. This
-      // must still parse — and versolaInternalUrl must fall back to
-      // versolaUrl — or every existing deployment fails to start on
-      // upgrade.
-      test("parses a native block, the external URL defaulting to the one edge dials") {
+      test("a native block names auth's listener and one pin; the address edge dials doubles as the external one and blobs live ten minutes") {
         val block =
-          s"""native {
-             |  auth-mutual-tls-url = "https://localhost:9008"
-             |  trusted-certificates = "/tmp/server.crt"
-             |  blob-key = "$secret32"
-             |}""".stripMargin
-        for config <- TypesafeConfigProvider
-            .fromHoconString(hocon(includeInternalUrl = false, dpopBlock = block))
-            .kebabCase
-            .load(edgeConfigDescriptor)
+          """native {
+            |  auth-mutual-tls-url = "https://localhost:9008"
+            |  trusted-certificates = "/etc/edge/auth-mtls.crt"
+            |  blob-key = "%s"
+            |}""".stripMargin.format(secret32)
+        for config <- parse(hocon(includeInternalUrl = false, dpopBlock = block))
         yield assertTrue(
+          config.native.map(_.authMutualTlsUrl) == Some(URL.decode("https://localhost:9008").toOption.get),
           config.native.map(_.externalUrl) == Some(URL.decode("https://localhost:9008").toOption.get),
+          config.native.map(_.trustedCertificates) == Some(Set("/etc/edge/auth-mtls.crt")),
           config.native.map(_.blobTtl) == Some(10.minutes),
+          config.native.flatMap(_.authIssuer).isEmpty,
+        )
+      },
+      test("a file without a native block serves no native endpoints") {
+        for config <- parse(hocon(includeInternalUrl = false))
+        yield assertTrue(config.native.isEmpty)
+      },
+      test("authIssuer overrides versolaUrl as the issuer of auth's responses, and absent it falls back") {
+        val native = nativeConfig("/pin.pem")
+        val issuer = URL.decode("https://issuer.example").toOption.get
+        val versola = URL.decode("http://localhost:8080").toOption.get
+        assertTrue(
+          native.issuer(versola) == versola,
+          native.copy(authIssuer = Some(issuer)).issuer(versola) == issuer,
+          native.copy(authMutualTlsExternalUrl = Some(issuer)).externalUrl == issuer,
         )
       },
       // The feed is off for every configuration written before it existed, and the cache keys read as they always did.
@@ -203,10 +224,7 @@ object EdgeConfigSpec extends ZIOSpecDefault:
             |    timeout = 4 seconds
             |  }
             |}""".stripMargin
-        for config <- TypesafeConfigProvider
-            .fromHoconString(hocon(includeInternalUrl = false, dpopBlock = block))
-            .kebabCase
-            .load(edgeConfigDescriptor)
+        for config <- parse(hocon(includeInternalUrl = false, dpopBlock = block))
         yield assertTrue(
           config.revocation.cache.reloadInterval == 300.seconds,
           config.revocation.feed == EdgeConfig.RevocationFeed(
@@ -235,10 +253,7 @@ object EdgeConfigSpec extends ZIOSpecDefault:
             |  trusted-certificates = "/app/mtls/callers-ca.crt"
             |  external-url = "https://api-mtls.example.com"
             |}""".stripMargin
-        for config <- TypesafeConfigProvider
-            .fromHoconString(hocon(includeInternalUrl = false, dpopBlock = block))
-            .kebabCase
-            .load(edgeConfigDescriptor)
+        for config <- parse(hocon(includeInternalUrl = false, dpopBlock = block))
         yield assertTrue(
           config.mutualTls == Some(
             EdgeConfig.MutualTls(
@@ -339,11 +354,9 @@ object EdgeConfigSpec extends ZIOSpecDefault:
         yield assertTrue(error.getMessage.contains("first-party, partner"), error.getMessage.contains("'Partner'"))
       },
     ),
-    // The gap #401's own trust-anchor fix could not close by itself: nothing in zio-http's
-    // client verifies the hostname on this connection (see SSOClient's `internalTrust` and
-    // EdgeConfig's own comment), so trusting a CA -- rather than the one leaf certificate the
-    // endpoint actually presents -- would accept any certificate that CA has ever issued, for
-    // any host. `EdgeConfig.validated` is where that is refused instead.
+    // Trusting a CA -- rather than the one leaf certificate the endpoint actually presents --
+    // would accept any certificate that CA has ever issued as that endpoint (see EdgeConfig's own
+    // comment). `EdgeConfig.validated` is where that is refused instead.
     suite("validated")(
       test("refuses a revocation feed whose numbers cannot work, and accepts the defaults") {
         def validate(feed: EdgeConfig.RevocationFeed) =
@@ -394,17 +407,12 @@ object EdgeConfigSpec extends ZIOSpecDefault:
             config <- ZIO.service[EdgeConfig].provideLayer(ZLayer.succeed(baseConfig(Some(path))) >>> EdgeConfig.validated)
           yield assertTrue(config.versolaInternalTrustedCertificates == Set(path.toString))
       },
-      test("refuses a certificate authority pinned for auth's mutual-TLS listener") {
+      test("refuses a certificate authority pinned as the native listener's certificate") {
         ZIO.scoped:
           for
             directory <- tempDirectory
-            ca = TestCertificates.generate(subject = "CN=auth-mtls-ca,O=Versola,C=KZ", ca = true)
-            path <- writeCertificate(directory, "mtls-ca.pem", ca.certificatePem)
-            exit <- ZIO.service[EdgeConfig]
-              .provideLayer(
-                ZLayer.succeed(baseConfig(None).copy(native = Some(nativeConfig(path.toString)))) >>>
-                  EdgeConfig.validated,
-              ).exit
+            path <- writeCertificate(directory, "auth-ca.pem", caCertificate("auth-ca").certificatePem)
+            exit <- validate(baseConfig(None).copy(native = Some(nativeConfig(path.toString)))).exit
           yield assertTrue(exit.isFailure)
       },
       // Every native client is registered `dpopBoundAccessTokens`, `/native/start` verifies
@@ -452,40 +460,50 @@ object EdgeConfigSpec extends ZIOSpecDefault:
           for
             directory <- tempDirectory
             leaf = TestCertificates.generate(subject = "CN=auth-mtls,O=Versola,C=KZ")
-            ca = TestCertificates.generate(subject = "CN=auth-mtls-ca,O=Versola,C=KZ", ca = true)
             leafPath <- writeCertificate(directory, "leaf.pem", leaf.certificatePem)
-            caPath <- writeCertificate(directory, "ca.pem", ca.certificatePem)
-            exit <- ZIO.service[EdgeConfig]
-              .provideLayer(
-                ZLayer.succeed(baseConfig(Some(leafPath)).copy(versolaInternalTrustedCertificates = Set(leafPath.toString, caPath.toString))) >>>
-                  EdgeConfig.validated,
-              ).exit
+            caPath <- writeCertificate(directory, "ca.pem", caCertificate("internal-ca").certificatePem)
+            exit <- validate(
+              baseConfig(Some(leafPath)).copy(versolaInternalTrustedCertificates = Set(leafPath.toString, caPath.toString)),
+            ).exit
           yield assertTrue(exit.isFailure)
       },
       test("refuses a CA that follows a leaf in the same PEM file") {
         ZIO.scoped:
           for
             directory <- tempDirectory
-            leaf = TestCertificates.generate(subject = "CN=auth-mtls,O=Versola,C=KZ")
-            ca = TestCertificates.generate(subject = "CN=auth-mtls-ca,O=Versola,C=KZ", ca = true)
-            path <- writeCertificate(directory, "bundle.pem", leaf.certificatePem + "\n" + ca.certificatePem)
+            leaf = leafCertificate("auth-mtls")
+            path <- writeCertificate(directory, "bundle.pem", leaf.certificatePem + "\n" + caCertificate("bundled-ca").certificatePem)
             exit <- ZIO.service[EdgeConfig].provideLayer(ZLayer.succeed(baseConfig(Some(path))) >>> EdgeConfig.validated).exit
           yield assertTrue(exit.isFailure)
       },
       test("refuses a native block that pins nothing") {
+        for exit <- validate(baseConfig(None).copy(native = Some(nativeConfig()))).exit
+        yield assertTrue(exit.isFailure)
+      },
+      test("refuses a native pin that holds no certificate, and one that names a file that is not there") {
+        ZIO.scoped:
+          for
+            directory <- tempDirectory
+            empty <- writeCertificate(directory, "empty.pem", "")
+            blank <- validate(baseConfig(None).copy(native = Some(nativeConfig(empty.toString)))).exit
+            missing <- validate(baseConfig(None).copy(native = Some(nativeConfig(directory.resolve("absent.pem").toString)))).exit
+          yield assertTrue(blank.isFailure, missing.isFailure)
+      },
+      test("refuses a partner edge that also names a first-party internal secret and a feed, reporting the first rule broken") {
+        val partner = partnerConfig
         for
-          exit <- ZIO.service[EdgeConfig]
-            .provideLayer(ZLayer.succeed(baseConfig(None).copy(native = Some(nativeConfig()))) >>> EdgeConfig.validated)
-            .exit
+          secret <- validate(partner.copy(security = partner.security.copy(internalSecret = Some(Secret.fromBase64Url(secret32).toOption.get)))).flip
+          feed <- validate(partner.copy(revocation = partner.revocation.copy(feed = EdgeConfig.RevocationFeed(enabled = true)))).flip
+        yield assertTrue(secret.getMessage.contains("internal-secret"), feed.getMessage.contains("revocation.feed"))
+      },
+      test("a partner edge is held to the native pin rules as well") {
+        for exit <- validate(partnerConfig.copy(native = Some(nativeConfig()))).exit
         yield assertTrue(exit.isFailure)
       },
       // Central serves the edge surface only on its mutual-TLS listener: an edge configured for
       // anything else cannot reach it, and is refused at startup instead of at the first sync.
       test("refuses a central block with no mutual-tls") {
-        for
-          exit <- ZIO.service[EdgeConfig]
-            .provideLayer(ZLayer.succeed(baseConfig(None).copy(central = baseConfig(None).central.copy(mutualTls = None))) >>> EdgeConfig.validated)
-            .exit
+        for exit <- validate(baseConfig(None).copy(central = baseConfig(None).central.copy(mutualTls = None))).exit
         yield assertTrue(exit.isFailure)
       },
       test("accepts a certificate that central issues, in place of one deployed with the edge") {
@@ -544,35 +562,22 @@ object EdgeConfigSpec extends ZIOSpecDefault:
         yield assertTrue(exit.isFailure, exit.toString.contains("must be https"))
       },
       test("refuses a central url that is not https") {
-        for
-          exit <- ZIO.service[EdgeConfig]
-            .provideLayer(
-              ZLayer.succeed(baseConfig(None).copy(central = baseConfig(None).central.copy(url = URL.decode("http://central:8093").toOption.get))) >>>
-                EdgeConfig.validated,
-            ).exit
-        yield assertTrue(exit.isFailure)
+        for exit <- validate(
+            baseConfig(None).copy(central = baseConfig(None).central.copy(url = URL.decode("http://central:8093").toOption.get)),
+          ).exit
+        yield assertTrue(exit.isFailure, exit.toString.contains("must be https"))
       },
       test("refuses central's pin when it names no certificate") {
-        for
-          exit <- ZIO.service[EdgeConfig]
-            .provideLayer(
-              ZLayer.succeed(baseConfig(None).copy(central = baseConfig(None).central.copy(mutualTls = Some(centralMutualTls())))) >>>
-                EdgeConfig.validated,
-            ).exit
+        for exit <- validate(baseConfig(None).copy(central = baseConfig(None).central.copy(mutualTls = Some(centralMutualTls())))).exit
         yield assertTrue(exit.isFailure)
       },
       test("refuses a certificate authority pinned for central's mutual-TLS listener") {
         ZIO.scoped:
           for
             directory <- tempDirectory
-            ca = TestCertificates.generate(subject = "CN=central-ca,O=Versola,C=KZ", ca = true)
-            path <- writeCertificate(directory, "central-ca.pem", ca.certificatePem)
+            path <- writeCertificate(directory, "central-ca.pem", caCertificate("central-ca").certificatePem)
             config = baseConfig(None)
-            exit <- ZIO.service[EdgeConfig]
-              .provideLayer(ZLayer.succeed(config.copy(central =
-                config.central.copy(mutualTls = Some(centralMutualTls(path))),
-              )) >>> EdgeConfig.validated)
-              .exit
+            exit <- validate(config.copy(central = config.central.copy(mutualTls = Some(centralMutualTls(path))))).exit
           yield assertTrue(exit.isFailure)
       },
       test("passes an absent trust anchor through unexamined") {

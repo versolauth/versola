@@ -15,31 +15,29 @@ import zio.test.*
   */
 object JvmRuntimeMetricsSpec extends ZIOSpecDefault:
 
-  /** The scrape, once the sampling schedule has produced a full reading.
+  private val ExpectedNames = List(
+    "process_cpu_seconds_total",
+    "jvm_memory_used_bytes",
+    "jvm_memory_committed_bytes",
+    "jvm_gc_collection_seconds",
+    "jvm_threads_current",
+  )
+
+  private val PollInterval = 200.millis
+
+  /** The scrape once every expected metric group has appeared.
     *
-    * Polled rather than slept on. `JvmMetricsSchedule.default` collects on a fixed interval
-    * instead of synchronously with layer construction, so the first scrape carries only the
-    * static `jvm_info`; a fixed sleep would be either flaky or slower than it needs to be. The
-    * memoized layer means both tests wait for this once, between them.
+    * The groups are sampled on their own schedule after the layer is built, so the first scrape
+    * can hold only the static `jvm_info`; waiting for one name raced the others. Polling is
+    * bounded: on expiry the last (possibly partial) text is not returned, an empty string is, so
+    * a failure shows as absent names rather than hanging.
     */
+  private def poll: ZIO[PrometheusPublisher, Nothing, String] =
+    ZIO.serviceWithZIO[PrometheusPublisher](_.get).flatMap: text =>
+      if ExpectedNames.forall(text.contains) then ZIO.succeed(text) else poll.delay(PollInterval)
+
   private val scrape: ZIO[PrometheusPublisher, Nothing, String] =
-    ZIO
-      .serviceWithZIO[PrometheusPublisher](_.get)
-      // Every name this spec asserts on, not only `process_cpu_seconds_total`: `liveV2`'s
-      // metric groups populate on their own schedule, so a scrape carrying the first can still
-      // be one sample away from carrying the rest -- polling for one and asserting on several
-      // is exactly the race that made this spec flaky.
-      .repeat(
-        Schedule.spaced(200.millis) *> Schedule.identity[String].untilOutput { scraped =>
-          scraped.contains("process_cpu_seconds_total") &&
-          scraped.contains("jvm_memory_used_bytes") &&
-          scraped.contains("jvm_memory_committed_bytes") &&
-          scraped.contains("jvm_gc_collection_seconds") &&
-          scraped.contains("jvm_threads_current")
-        },
-      )
-      .timeout(30.seconds)
-      .map(_.getOrElse(""))
+    poll.timeout(30.seconds).map(_.getOrElse(""))
 
   def spec = suite("VersolaApp.jvmRuntimeMetrics")(
     test("publishes process CPU, heap, GC and thread metrics under their v2 names") {
@@ -65,9 +63,11 @@ object JvmRuntimeMetricsSpec extends ZIOSpecDefault:
     test("does not emit the v1 memory names") {
       for scraped <- scrape
       yield assertTrue(
+        // an empty scrape (the poll timed out) must not read as "no v1 names"
+        ExpectedNames.forall(scraped.contains),
         !scraped.contains("jvm_memory_bytes_used"),
         !scraped.contains("jvm_memory_bytes_committed"),
-      )
+      ).label(s"scraped metric names: ${scraped.linesIterator.take(40).mkString(", ")}")
     },
   ).provideShared(
     // Composed rather than listed: the sampling layer's value is its daemon fibers, not its

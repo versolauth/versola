@@ -16,26 +16,39 @@ import java.util.Properties
   */
 object PoolerStatsReaderSpec extends ZIOSpecDefault:
 
-  private def host = System.env("PGBOUNCER_HOST").someOrElse("localhost:6432")
+  /** The process's own environment, not ZIO's `System`: inside a test that is `TestSystem`, which has
+    * no variables, so a lookup through it would silently fall back to a default host. An unset
+    * variable fails the spec naming it; a pooler that was not asked for is not guessed at.
+    */
+  private def required(name: String): Task[String] =
+    ZIO
+      .succeed(Option(java.lang.System.getenv(name)).filter(_.nonEmpty))
+      .someOrFail(IllegalStateException(s"$name must be set to run PoolerStatsReaderSpec (e.g. PGBOUNCER_HOST=localhost:6432)"))
+
+  private def host = required("PGBOUNCER_HOST")
 
   // `replication=database` is on every connection here, simple or not -- without it, pgjdbc's
   // own connect-time `SET extra_float_digits` is what fails, before either test's statement runs.
   // See `PoolerStatsCapture.connect` for why. Only `preferQueryMode` varies, because that is the
   // one property the "refused" test below is about.
-  private def properties(simple: Boolean): Properties =
-    val properties = Properties()
-    properties.setProperty("user", "dev")
-    properties.setProperty("password", "1234")
-    properties.setProperty("connectTimeout", SutStatsCapture.connectTimeoutSeconds.toString)
-    properties.setProperty("socketTimeout", SutStatsCapture.socketTimeoutSeconds.toString)
-    properties.setProperty("replication", "database")
-    if simple then properties.setProperty("preferQueryMode", "simple")
-    properties
+  private def properties(simple: Boolean): Task[Properties] =
+    for
+      user <- required("PGBOUNCER_USER")
+      password <- required("PGBOUNCER_PASSWORD")
+    yield
+      val properties = Properties()
+      properties.setProperty("user", user)
+      properties.setProperty("password", password)
+      properties.setProperty("connectTimeout", SutStatsCapture.connectTimeoutSeconds.toString)
+      properties.setProperty("socketTimeout", SutStatsCapture.socketTimeoutSeconds.toString)
+      properties.setProperty("replication", "database")
+      if simple then properties.setProperty("preferQueryMode", "simple")
+      properties
 
   private def console(simple: Boolean = true): ZIO[Scope, Throwable, Connection] =
-    host.flatMap: address =>
+    (host <*> properties(simple)).flatMap: (address, connectionProperties) =>
       ZIO.acquireRelease(
-        ZIO.attemptBlocking(DriverManager.getConnection(s"jdbc:postgresql://$address/pgbouncer", properties(simple))),
+        ZIO.attemptBlocking(DriverManager.getConnection(s"jdbc:postgresql://$address/pgbouncer", connectionProperties)),
       )(connection => ZIO.attemptBlocking(connection.close()).orDie)
 
   def spec = suite("PoolerStatsReader")(

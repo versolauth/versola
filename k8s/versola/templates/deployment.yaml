@@ -20,8 +20,8 @@ spec:
       labels:
         {{- include "versola.componentSelectorLabels" (dict "component" $name "context" $) | nindent 8 }}
       {{- $secretAnn := include "versola.secretRestartAnnotations" (dict "root" $ "service" $name) | trim }}
-      {{- $scrapeAnn := include "versola.scrapeAnnotations" (dict "root" $ "port" $svc.diagnosticsPort) | trim }}
       {{- $pkiAnn := include "versola.pki.annotations" (dict "root" $ "service" $name) | trim }}
+      {{- $scrapeAnn := include "versola.scrapeAnnotations" (dict "root" $ "port" $svc.diagnosticsPort) | trim }}
       {{- if or $secretAnn $scrapeAnn $pkiAnn }}
       annotations:
         {{- if $secretAnn }}{{ $secretAnn | nindent 8 }}{{- end }}
@@ -33,8 +33,7 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Placement: the service's own value if set, otherwise global's -- a
-      # replacement, not a merge. See values.yaml's `global.nodeSelector`.
+      {{- /* Placement: the component's own value if set, otherwise global's. A replacement, not a merge. */}}
       {{- with ($svc.nodeSelector | default $.Values.global.nodeSelector) }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

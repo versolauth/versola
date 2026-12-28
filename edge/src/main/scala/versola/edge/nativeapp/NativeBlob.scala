@@ -7,20 +7,14 @@ import zio.{IO, Task, ZIO}
 import java.nio.charset.StandardCharsets
 import javax.crypto.SecretKey
 
-/** What `/native/start` would have stored in a `LoginRecord` for a web login, handed to the app
-  * instead, sealed under an edge key (AES-256-GCM) so the app can carry it but neither read nor
-  * alter it (#420). Edge keeps no state for native clients: replay is bounded by the single-use
-  * `request_uri` and code, and a blob is useless to anyone without the device key it names.
+/** Everything edge would have kept in a login record for a native app, sealed so that edge keeps
+  * nothing: the app carries the blob from `/native/start` to `/native/complete` and can neither
+  * read nor alter it (AES-256-GCM under a key only this edge holds).
   *
-  * @param clientId the client `/native/start` was called for; `complete` refuses the blob on any
-  *   other client's path.
-  * @param codeVerifier RFC 7636 verifier the pushed `code_challenge` was derived from. Never
-  *   leaves edge in the clear.
-  * @param state what the authorization response must echo.
-  * @param jkt RFC 7638 thumbprint of the device key that signed the start proof, which is also
-  *   the `dpop_jkt` pushed to auth. The completing proof must be signed with the same key.
-  * @param redirectUri the redirect URI pushed, which `/token` must repeat.
-  * @param expiresAt epoch seconds after which the blob is refused.
+  * It must never be logged. A blob can be presented again until it expires; what bounds that is
+  * auth, which accepts a `request_uri` and an authorization code once.
+  *
+  * @param expiresAt epoch seconds
   */
 final case class NativeBlob(
     @jsonField("v") version: Int,
@@ -35,21 +29,23 @@ final case class NativeBlob(
 object NativeBlob:
   val CurrentVersion = 1
 
-  /** Why a blob was refused. Deliberately not detailed on the wire: a caller learns only that
-    * the blob is not one this edge will redeem. */
+  /** Why a blob could not be opened is deliberately not said: whoever presents one learns
+    * nothing about which check it failed. */
   case object Unreadable
 
+  /** URL-safe text, ready to be handed to the app. */
   def seal(blob: NativeBlob, key: SecretKey, securityService: SecurityService): Task[String] =
     securityService
       .encryptAes256(blob.toJson.getBytes(StandardCharsets.UTF_8), key)
       .map(Base64.urlEncode)
 
-  /** GCM authenticates as it decrypts, so a blob altered anywhere -- or sealed under another
-    * edge's key -- fails here rather than decoding into something plausible. */
+  /** The blob `seal` produced under the same key. Bad encoding, a failed authentication tag,
+    * a foreign key, malformed JSON and an unknown version are all [[Unreadable]]. */
   def open(value: String, key: SecretKey, securityService: SecurityService): IO[Unreadable.type, NativeBlob] =
-    for
-      bytes <- ZIO.attempt(Base64.urlDecode(value)).orElseFail(Unreadable)
-      plain <- securityService.decryptAes256(bytes, key).orElseFail(Unreadable)
-      blob <- ZIO.fromEither(String(plain, StandardCharsets.UTF_8).fromJson[NativeBlob]).orElseFail(Unreadable)
-      _ <- ZIO.fail(Unreadable).unless(blob.version == CurrentVersion)
-    yield blob
+    val decoded =
+      for
+        encrypted <- ZIO.attempt(Base64.urlDecode(value))
+        plain <- securityService.decryptAes256(encrypted, key)
+        blob <- ZIO.fromEither(String(plain, StandardCharsets.UTF_8).fromJson[NativeBlob]).mapError(IllegalArgumentException(_))
+      yield blob
+    decoded.orElseFail(Unreadable).filterOrFail(_.version == CurrentVersion)(Unreadable)

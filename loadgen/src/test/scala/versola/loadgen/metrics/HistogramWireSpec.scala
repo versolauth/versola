@@ -105,7 +105,7 @@ object HistogramWireSpec extends ZIOSpecDefault:
       val json = report.toJson
       val parsed = json.fromJson[DriverHistogramReport]
       val samples = parsed.left.map(_.toString).flatMap(HistogramWire.decodeReport)
-      val merged = samples.map(HistogramWire.merge(_))
+      val merged = samples.map(decoded => HistogramWire.merge(decoded))
       assertTrue(
         report.version == HistogramWire.version,
         parsed.map(_.campaign) == Right("c3-10m-steady"),
@@ -121,6 +121,17 @@ object HistogramWireSpec extends ZIOSpecDefault:
         .report("c3", "driver-0", Instant.EPOCH, Chunk(driverOne))
         .copy(version = HistogramWire.version + 1)
       assertTrue(HistogramWire.decodeReport(report).isLeft)
+    },
+    test("mergeReports folds reports into one map, and refuses at the first unreadable one") {
+      val good = HistogramWire.report("c3", "driver-0", Instant.EPOCH, Chunk(driverOne))
+      val other = HistogramWire.report("c3", "driver-1", Instant.EPOCH, Chunk(driverTwo))
+      val stale = good.copy(version = HistogramWire.version + 1)
+      val merged = HistogramWire.mergeReports(List(good, other))
+      val refused = HistogramWire.mergeReports(List(good, stale, other))
+      assertTrue(
+        merged.map(_(proxyStep).getTotalCount) == Right(200L),
+        refused.left.exists(_.contains("unsupported histogram report version")),
+      )
     },
     test("rejects a payload whose count disagrees with its envelope") {
       val tampered = HistogramWire.encode(driverOne).copy(count = 99L)

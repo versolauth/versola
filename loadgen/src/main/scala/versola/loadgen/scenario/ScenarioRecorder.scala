@@ -38,6 +38,21 @@ final class ScenarioRecorder private (
     eventSampleRate: Double,
 ) extends FlowObserver:
 
+  /** Every failed step gets its own warning, naming the endpoint and the reason: the counts alone
+    * cannot say which call broke. Planned outcomes are expected branches and log nothing.
+    */
+  private def logFailure(flow: FlowName, step: StepName, outcome: StepOutcome, error: Option[ProtocolError]): UIO[Unit] =
+    (outcome, error) match
+      case (StepOutcome.Failed(failed), Some(cause)) =>
+        val detail = cause match
+          case ProtocolError.Transport(thrown) => s"transport: ${thrown.getClass.getSimpleName}: ${thrown.getMessage}"
+          case ProtocolError.UnexpectedStatus(expected, got, endpoint) => s"unexpected-status: $endpoint expected $expected got $got"
+          case ProtocolError.MalformedResponse(endpoint, reason) => s"malformed: $endpoint: $reason"
+          case ProtocolError.RefreshRejected(reason) => s"refresh-rejected: $reason"
+          case other => other.toString
+        ZIO.logWarning(s"step failed: flow=${flow.value} step=${step.value} outcome=${failed.label} detail=$detail")
+      case _ => ZIO.unit
+
   /** Runs one scheduled unit with its intended start in scope. */
   def forArrival[R, E, A](userId: Long, intendedStart: Instant)(effect: ZIO[R, E, A]): ZIO[R, E, A] =
     for
@@ -85,26 +100,6 @@ final class ScenarioRecorder private (
     error match
       case None => Right(StepOutcome.ok)
       case Some(failure) => StepOutcome.of(failure)
-
-  /** The error budget's per-scenario counts (§11) say *how many* of a run's steps failed and
-    * under which of the three failure labels; they say nothing about *which* endpoint or *why*,
-    * so a `malformed`/`transport`/`unexpected_status` tail with no reproduction is otherwise
-    * unexplainable after the fact. Only `StepOutcome.Failed` logs -- `Planned` covers the
-    * expected step-up/forbidden/unauthorized branches the scenario itself chose to take.
-    */
-  private def logFailure(flow: FlowName, step: StepName, outcome: StepOutcome, error: Option[ProtocolError]): UIO[Unit] =
-    (outcome, error) match
-      case (StepOutcome.Failed(failed), Some(cause)) =>
-        ZIO.logWarning(s"step failed: flow=${flow.value} step=${step.value} outcome=${failed.label} detail=${detailOf(cause)}")
-      case _ => ZIO.unit
-
-  private def detailOf(error: ProtocolError): String = error match
-    case ProtocolError.Transport(cause) => s"transport: ${cause.getClass.getSimpleName}: ${cause.getMessage}"
-    case ProtocolError.UnexpectedStatus(expected, got, endpoint) =>
-      s"unexpected-status: $endpoint expected $expected got $got"
-    case ProtocolError.MalformedResponse(endpoint, detail) => s"malformed: $endpoint: $detail"
-    case ProtocolError.RefreshRejected(reason) => s"refresh-rejected: $reason"
-    case other => other.toString
 
   /** A refresh rejection is counted by its own metric and deliberately kept out of the duration
     * histograms' label set (§11, and [[LoadgenMetrics.stepCompleted]]'s contract): §7.4 ends the

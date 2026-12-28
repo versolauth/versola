@@ -38,8 +38,9 @@ services:
       DB_USER: ${PG_USER:-dev}
       DB_PASSWORD: ${PG_PASSWORD:-1234}
       AUTH_TYPE: plain
-      # `SHOW CONFIG` is refused to a stats-only login, and the spec reads
-      # `max_client_conn` and `default_pool_size` from it.
+      # The dev login is an admin user, not just a stats user: pgbouncer rejects
+      # `SHOW CONFIG` from a stats-only login, and a test spec reads the
+      # `max_client_conn` and `default_pool_size` settings through it.
       ADMIN_USERS: ${PG_USER:-dev}
       POOL_MODE: transaction
       LISTEN_PORT: 6432

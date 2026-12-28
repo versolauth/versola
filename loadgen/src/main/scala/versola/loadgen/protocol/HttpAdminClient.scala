@@ -285,7 +285,7 @@ final class HttpAdminClient(
     listResources.flatMap: existing =>
       existing.get(spec.resourceId) match
         case None => createResource(spec)
-        case Some(state) => updateResource(spec, state)
+        case Some(current) => updateResource(spec, current)
 
   private def createResource(spec: ResourceSpec): Task[Unit] =
     val body = CreateResourceBody(
@@ -301,30 +301,26 @@ final class HttpAdminClient(
       audienceRateLimits = Nil,
     )
     send(Method.POST, central("configuration", "resources"), Some(body.toJson)).flatMap: response =>
-      convergeAfterFailedCreate("registerResource", response, listResources.map(_.get(spec.resourceId))): state =>
-        updateResource(spec, state)
+      // A concurrent run may have created it first; if the resource is there now, converge on it.
+      val present = listResources.map(_.get(spec.resourceId))
+      convergeAfterFailedCreate("registerResource", response, present)(updateResource(spec, _))
 
   /** Endpoints are replaced by id, and central's update deletes every id it is about to create
     * before creating it, so sending the full desired set is a single atomic desired-state apply:
     * an endpoint whose ACR or CEL rule changed is rewritten, and one the blueprint dropped is
     * deleted rather than left granting access nothing names any more.
     *
-    * Audience is patched like a client's scope or a role's permissions -- central stores it as a
-    * list, not a set, and replays `add` after `remove` on top of what it already has (see
-    * `PatchAudience.patch`), so sending the full desired list back as `add` would duplicate every
-    * client already in it instead of leaving the list untouched.
+    * The audience is patched, not replaced: central applies `add` after `remove` to the stored
+    * list, so resending the whole desired set as `add` would duplicate every entry.
     */
-  private def updateResource(spec: ResourceSpec, existing: ResourceState): Task[Unit] =
-    val desired = spec.endpoints.map(_.id).toSet
+  private def updateResource(spec: ResourceSpec, current: ResourceState): Task[Unit] =
     val desiredAudience = spec.audience.toSet
+    val desiredEndpoints = spec.endpoints.map(_.id).toSet
     val body = UpdateResourceBody(
       resourceId = spec.resourceId,
       resource = Some(spec.resourceUri),
-      audience = PatchAudience(
-        add = desiredAudience -- existing.audience,
-        remove = existing.audience -- desiredAudience,
-      ),
-      deleteEndpoints = existing.endpointIds -- desired,
+      audience = PatchAudience(add = desiredAudience -- current.audience, remove = current.audience -- desiredAudience),
+      deleteEndpoints = current.endpointIds -- desiredEndpoints,
       createEndpoints = spec.endpoints.map(endpointBody),
     )
     send(Method.PUT, central("configuration", "resources"), Some(body.toJson))
@@ -334,8 +330,9 @@ final class HttpAdminClient(
     val url = central("configuration", "resources").addQueryParam("tenantId", tenantId)
     send(Method.GET, url, None).flatMap: response =>
       expectSuccess("listResources", response)
-        *> decode[ResourceListBody]("listResources", response)
-          .map(_.resources.map(entry => entry.resourceId -> ResourceState(entry.audience.toSet, entry.endpoints.map(_.id).toSet)).toMap)
+        *> decode[ResourceListBody]("listResources", response).map(_.resources.map { entry =>
+          entry.resourceId -> ResourceState(entry.audience.toSet, entry.endpoints.map(_.id).toSet)
+        }.toMap)
 
   override def upsertPermissions(specs: List[PermissionSpec]): Task[Unit] =
     listPermissions.flatMap: existing =>
@@ -921,13 +918,10 @@ object HttpAdminClient:
       endpoints: List[ResourceListEndpoint],
   ) derives JsonDecoder
 
-  private case class ResourceListBody(resources: List[ResourceListEntry]) derives JsonDecoder
-
-  /** A resource's patched, multi-value state as central's listing reports it -- what a
-    * desired-state update has to diff the blueprint against to know what to add and remove,
-    * the same role [[ClientState]] plays for a client.
-    */
+  /** What a desired-state update of a resource diffs the blueprint against. */
   private case class ResourceState(audience: Set[String], endpointIds: Set[UUID])
+
+  private case class ResourceListBody(resources: List[ResourceListEntry]) derives JsonDecoder
 
   private case class CreatePermissionBody(
       tenantId: String,

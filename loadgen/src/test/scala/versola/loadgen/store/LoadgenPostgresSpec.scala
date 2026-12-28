@@ -50,7 +50,7 @@ object LoadgenPostgresSpec:
     * compose both provide; only the database differs, so it is reused rather than restated.
     */
   private val config: ZLayer[Any, Throwable, PostgresConfig] =
-    PostgresSpec.config >>> ZLayer.fromZIO:
+    ZLayer.fromZIO(versola.loadgen.seed.SutDatabases.requirePostgresHost) >>> PostgresSpec.config >>> ZLayer.fromZIO:
       ZIO.serviceWithZIO[PostgresConfig]: auth =>
         createDatabase(auth).as:
           auth.copy(url = auth.url.substring(0, auth.url.lastIndexOf('/') + 1) + databaseName + auth.url.dropWhile(_ != '?'))

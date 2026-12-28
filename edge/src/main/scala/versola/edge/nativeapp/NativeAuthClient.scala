@@ -9,17 +9,11 @@ import zio.{Chunk, Random, Task, URLayer, ZIO, ZLayer}
 
 import java.nio.charset.StandardCharsets
 
-/** The back channel of the native flow (#420): calls to auth's own mutual-TLS listener
-  * (`MPORT`, #417) authenticated as a native client by the certificate central synced to this
-  * edge, with no TLS terminator in between.
+/** The back channel to auth for the native endpoints: edge calls auth's mutual-TLS listener as
+  * the client, authenticating with the certificate central synced for it (RFC 8705 §2.1).
   *
-  * Every call answers auth's response whole -- status, the headers the device has to see, and
-  * the buffered body -- because the endpoints relay it untouched: a `use_dpop_nonce` refusal and
-  * the `DPoP-Nonce` it carries are auth's to state, not edge's to reinterpret.
-  *
-  * Connections are pooled: zio-http keys its pool by location *and* SSL configuration, and the
-  * configuration built here is equal for every call with the same certificate, so a handshake
-  * is paid once per pooled connection rather than per request.
+  * Nothing auth answers is interpreted here. A non-2xx answer is a successful [[NativeAuthClient.Relayed]];
+  * only a failure to talk to auth at all (connection, TLS, an unpinned certificate) fails the effect.
   *
   * Where cells are registered (versolauth/versola#559) a call goes to the mutual-TLS listener of the cell that holds
   * the user, by the same rules as `SSOClient`: a pushed request is placed in an open cell, a code or a refresh token
@@ -29,14 +23,9 @@ import java.nio.charset.StandardCharsets
   * and for a value without a key, the call goes to the listener the `native` block names, as before.
   */
 trait NativeAuthClient:
-  /** RFC 9126 `POST /par`. */
-  def par(
-      clientId: String,
-      certificate: PrivateClientCertificate.Material,
-      form: Form,
-  ): Task[NativeAuthClient.Relayed]
+  /** RFC 9126: pushes the authorization request. No device headers are sent. */
+  def par(clientId: String, certificate: PrivateClientCertificate.Material, form: Form): Task[NativeAuthClient.Relayed]
 
-  /** `POST /token` carrying the device's `DPoP` proof exactly as it arrived. */
   def token(
       clientId: String,
       certificate: PrivateClientCertificate.Material,
@@ -44,7 +33,7 @@ trait NativeAuthClient:
       forwardedHeaders: Headers,
   ): Task[NativeAuthClient.Relayed]
 
-  /** RFC 7009 `POST /revoke`. */
+  /** RFC 7009. */
   def revoke(
       clientId: String,
       certificate: PrivateClientCertificate.Material,
@@ -54,26 +43,27 @@ trait NativeAuthClient:
 
 object NativeAuthClient:
 
-  /** What auth answered, buffered so it can be relayed after the pooled connection is
-    * released. */
+  /** Auth's answer, read in full. */
   final case class Relayed(status: Status, headers: Headers, body: Chunk[Byte]):
     def bodyAsString: String = String(body.toArray, StandardCharsets.UTF_8)
 
-    /** The response as the device sees it. Only the headers that carry protocol meaning are
-      * copied -- connection-level ones (`Content-Length`, `Connection`, `Transfer-Encoding`)
-      * belong to the hop they arrived on. */
+    /** What the device is given: the status and body as they came, and of the headers only
+      * [[RelayedHeaders]]. Framing headers belong to the hop between edge and auth, and a
+      * cookie or redirect from there must never reach the device. */
     def toResponse: Response =
-      val kept = headers.toList.filter(h => RelayedHeaders.contains(h.headerName.toLowerCase))
-      Response(status = status, headers = Headers(kept), body = Body.fromChunk(body))
+      Response(
+        status = status,
+        headers = Headers(headers.filter(header => RelayedHeaders.contains(header.headerName.toLowerCase)).toList),
+        body = Body.fromChunk(body),
+      )
 
-  /** RFC 9449 §8/§9 `DPoP-Nonce` and the `WWW-Authenticate` challenge that may accompany it,
-    * the RFC 6749 §5.1 caching headers, and the body's type. */
-  val RelayedHeaders: Set[String] =
-    Set("content-type", "cache-control", "pragma", "dpop-nonce", "www-authenticate")
+  /** RFC 9449 §8/§9 (nonce challenge), RFC 6749 §5.1 (caching) and the body's type. */
+  val RelayedHeaders: Set[String] = Set("content-type", "cache-control", "pragma", "dpop-nonce", "www-authenticate")
 
-  /** The request headers a device sends that auth has to see as sent: the proof itself, and
-    * the idempotency key a refresh may carry. */
+  /** The request headers of the device that auth is shown as sent: the proof and the idempotency key. */
   val ForwardedHeaders: Set[String] = Set("dpop", "idempotency-key")
+
+  case object NotConfigured extends RuntimeException("edge has no `native` configuration block")
 
   val live: URLayer[Client & EdgeConfig & ClientCertificateFiles & CellTable, NativeAuthClient] =
     ZLayer.fromFunction(Impl(_, _, _, _))
@@ -94,11 +84,6 @@ object NativeAuthClient:
     body = Chunk.fromArray("""{"error":"invalid_grant"}""".getBytes(StandardCharsets.UTF_8)),
   )
 
-  /** Raised when the native endpoints are reached on an edge whose configuration carries no
-    * `native` block. The controller answers 404 before this can happen; this is the guard
-    * for any other caller. */
-  case object NotConfigured extends RuntimeException("edge has no `native` configuration block")
-
   class Impl(
       httpClient: Client,
       config: EdgeConfig,
@@ -106,6 +91,9 @@ object NativeAuthClient:
       cells: CellTable,
   ) extends NativeAuthClient:
 
+    /** Worked out once: zio-http pools connections by address and SSL configuration, so every
+      * call has to carry an equal configuration, and a pin set of several files must not
+      * write a new bundle per call. */
     private lazy val serverTrust: Option[ClientSSLConfig] =
       config.native.map(native => EdgeConfig.pinnedTrust(native.trustedCertificates))
 
@@ -114,7 +102,7 @@ object NativeAuthClient:
         certificate: PrivateClientCertificate.Material,
         form: Form,
     ): Task[Relayed] =
-      routed(CellRouting.PlacementWithMutualTls)(post(_, "par", clientId, certificate, form, Headers.empty))
+      routed(CellRouting.PlacementWithMutualTls)(exchange(_, "par", clientId, certificate, form, Headers.empty))
 
     override def token(
         clientId: String,
@@ -123,7 +111,7 @@ object NativeAuthClient:
         forwardedHeaders: Headers,
     ): Task[Relayed] =
       routed(presented(form, "code").orElse(presented(form, "refresh_token")))(
-        post(_, "token", clientId, certificate, form, forwardedHeaders),
+        exchange(_, "token", clientId, certificate, form, forwardedHeaders),
       )
 
     override def revoke(
@@ -138,7 +126,7 @@ object NativeAuthClient:
         if token.startsWith(s"${RoutingKey.Version}.") then ZIO.succeed(CellRouting.ByValue(token))
         else JWT.parseHeader[CellHeader](token).map(_.cell).orElseSucceed(None).map(CellRouting.ByHeader(_))
       ZIO.foreach(routing)(identity).flatMap(routing =>
-        routed(routing)(post(_, "revoke", clientId, certificate, form, forwardedHeaders)),
+        routed(routing)(exchange(_, "revoke", clientId, certificate, form, forwardedHeaders)),
       )
 
     private def field(form: Form, name: String): Option[String] = form.get(name).flatMap(_.stringValue)
@@ -182,7 +170,7 @@ object NativeAuthClient:
         .filterNot(target => asked.exists(_.id == target.id))
       moved.fold(ZIO.succeed(first))(target => call(Some(target)))
 
-    /** `call` at `cell`, with a cell that did not serve set aside for placement ([[CellHealth]]): a request of [[post]] that got no
+    /** `call` at `cell`, with a cell that did not serve set aside for placement ([[CellHealth]]): a request of [[exchange]] that got no
       * answer (told apart from a failure before it was sent, which says nothing of the cell) or an answer of its proxy layer. */
     private def noted(cell: Option[EdgeCell])(call: Option[EdgeCell] => Task[Relayed]): Task[Relayed] =
       call(cell).tapBoth(
@@ -196,16 +184,16 @@ object NativeAuthClient:
     private def unserved(result: Either[Throwable, Relayed]): Boolean =
       result.fold(_.isInstanceOf[NoAnswer], relayed => CellHealth.refused(relayed.status, relayed.headers))
 
-    /** The request of [[post]] failed without an answer; the failure itself is what the caller sees ([[unwrapped]]). */
+    /** The request of [[exchange]] failed without an answer; the failure itself is what the caller sees ([[unwrapped]]). */
     private final case class NoAnswer(cause: Throwable) extends RuntimeException(cause)
 
     private def unwrapped(failure: Throwable): Throwable = failure match
       case NoAnswer(cause) => cause
       case other => other
 
-    private def post(
+    private def exchange(
         cell: Option[EdgeCell],
-        path: String,
+        endpoint: String,
         clientId: String,
         certificate: PrivateClientCertificate.Material,
         form: Form,
@@ -213,26 +201,25 @@ object NativeAuthClient:
     ): Task[Relayed] =
       for
         native <- ZIO.fromOption(config.native).orElseFail(NotConfigured)
-        certificateConfig <- certificateFiles.present(certificate)
+        identity <- certificateFiles.present(certificate)
         // A cell is reached at its own listener and authenticated by its own pins, never by the configured ones.
         target <- cell match
-          case None => ZIO.succeed((native.authMutualTlsUrl, serverTrust.get))
-          case Some(cell) =>
-            ZIO.fromOption(cell.mtlsUrl.zip(cell.trust)).orElseFail(CellUnreachable(cell.id))
+          case None => ZIO.attempt(serverTrust).someOrFail(NotConfigured).map((native.authMutualTlsUrl, _))
+          case Some(cell) => ZIO.fromOption(cell.mtlsUrl.zip(cell.trust)).orElseFail(CellUnreachable(cell.id))
         (base, trust) = target
-        ssl = ClientSSLConfig.FromClientAndServerCert(trust, certificateConfig)
-        // RFC 8705 §2.1: the certificate is the credential, `client_id` names whose it is.
-        identified =
-          if form.get("client_id").isDefined then form
-          else form.append(FormField.simpleField("client_id", clientId))
-        url = base / path
+        connection = ClientSSLConfig.FromClientAndServerCert(trust, identity)
         request = Request
-          .post(url, Body.fromURLEncodedForm(identified))
+          .post(base / endpoint, Body.fromURLEncodedForm(namingClient(form, clientId)))
           .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
           .addHeaders(forwardedHeaders)
-        relayed <- ZIO.scoped(
-          httpClient.ssl(ssl).request(request).mapError(NoAnswer(_)).flatMap(response =>
-            response.body.asChunk.map(Relayed(response.status, response.headers, _)),
-          ),
-        )
+        relayed <- ZIO.scoped:
+          httpClient.ssl(connection).request(request).mapError(NoAnswer(_)).flatMap(read)
       yield relayed
+
+    /** RFC 8705 §2.1: the certificate is the credential, yet `client_id` still names the client. */
+    private def namingClient(form: Form, clientId: String): Form =
+      if form.get("client_id").isDefined then form
+      else form.append(FormField.simpleField("client_id", clientId))
+
+    private def read(response: Response): Task[Relayed] =
+      response.body.asChunk.map(Relayed(response.status, response.headers, _))

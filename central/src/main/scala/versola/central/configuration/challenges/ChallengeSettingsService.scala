@@ -9,29 +9,19 @@ import versola.util.{JWT, ReloadingCache}
 import zio.{Scope, Task, UIO, ZIO, ZLayer}
 
 trait ChallengeSettingsService:
-  /** A cache miss falls through to the repository rather than reading as "no settings for this
-    * tenant": the cache is seeded once and refreshed on a fixed interval (minutes, in a real
-    * deployment), so a tenant whose settings were written after that load -- bootstrap seeding
-    * its own tenant at startup, a tenant created moments ago, a GET right after a PUT that
-    * raced the next refresh -- would otherwise read as having none at all until the interval
-    * next elapses. A cache *hit* is still served from the cache unconditionally: this closes
-    * the false negative, not the staleness a hit can still carry (same tradeoff
-    * [[getSecurityProfile]] and [[getMtlsCertificateHeader]] opt out of entirely, for the
-    * narrower set of callers that cannot tolerate even that).
-    */
+  /** The tenant's settings from the cache; a tenant the cache does not hold is looked up in the repository, because the cache
+    * is reloaded only every few minutes and settings written since (bootstrap, a tenant just created) must not read as absent.
+    * A cache hit is returned as it is, without asking the repository. */
   def getSettings(tenantId: TenantId): Task[Option[ChallengeSettingsRecord]]
   def getAllSettings: Task[Vector[ChallengeSettingsRecord]]
 
-  /** #353: the profile the tenant's clients are held to, read from the repository rather
-    * than the cache -- a registration that follows a switch has to be held to the profile the
-    * switch just stored, not to the one the cache last saw. A tenant with no settings row reads
-    * as [[ChallengeSettingsRecord.DefaultSecurityProfile]], what it would be created with. */
+  /** The tenant's security profile, read from the repository rather than the cache so that a registration straight after a
+    * profile switch sees the stored value. A tenant with no settings gets [[ChallengeSettingsRecord.DefaultSecurityProfile]]. */
   def getSecurityProfile(tenantId: TenantId): Task[SecurityProfile]
 
-  /** The header an `mtlsAuth` registration is validated against, read from the repository
-    * rather than the cache -- for the same reason as [[getSecurityProfile]]: bootstrap sets
-    * this header and registers `central-admin` against it in the same process, and the
-    * registration has to see what bootstrap just stored, not what the cache last saw. */
+  /** The header the tenant's TLS terminator forwards the client certificate in (RFC 8705 §6.5), read from the repository:
+    * bootstrap sets it and registers `central-admin` against it in the same process, before any cache refresh. `None` for a
+    * tenant with no settings or no header. */
   def getMtlsCertificateHeader(tenantId: TenantId): Task[Option[String]]
   def upsertSettings(record: ChallengeSettingsRecord): Task[Unit]
 
@@ -119,19 +109,19 @@ object ChallengeSettingsService:
   ) extends ChallengeSettingsService:
 
     override def getSettings(tenantId: TenantId): Task[Option[ChallengeSettingsRecord]] =
-      cache.get.map(_.find(_.tenantId == tenantId)).flatMap:
-        case found: Some[ChallengeSettingsRecord] => ZIO.succeed(found)
-        case None => repository.findByTenant(tenantId)
-
-    override def getAllSettings: Task[Vector[ChallengeSettingsRecord]] =
-      cache.get
+      cache.get.flatMap: all =>
+        all.find(_.tenantId == tenantId) match
+          case cached @ Some(_) => ZIO.succeed(cached)
+          case None => repository.findByTenant(tenantId)
 
     override def getSecurityProfile(tenantId: TenantId): Task[SecurityProfile] =
-      repository.findByTenant(tenantId)
-        .map(_.fold(ChallengeSettingsRecord.DefaultSecurityProfile)(_.securityProfile))
+      repository.findByTenant(tenantId).map(_.fold(ChallengeSettingsRecord.DefaultSecurityProfile)(_.securityProfile))
 
     override def getMtlsCertificateHeader(tenantId: TenantId): Task[Option[String]] =
       repository.findByTenant(tenantId).map(_.flatMap(_.mtlsCertificateHeader))
+
+    override def getAllSettings: Task[Vector[ChallengeSettingsRecord]] =
+      cache.get
 
     override def upsertSettings(record: ChallengeSettingsRecord): Task[Unit] =
       validateSigningKey(record.signingKeyId, record.securityProfile) *> repository.upsert(record).flatMap: written =>

@@ -2,15 +2,13 @@ package versola.e2e.support
 
 import com.nimbusds.jose.crypto.ECDSASigner
 import com.nimbusds.jose.jwk.{Curve, ECKey}
-import com.nimbusds.jose.{JWSAlgorithm, JWSHeader}
-import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
+import com.nimbusds.jose.{JWSAlgorithm, JWSHeader, JWSObject, Payload}
 import zio.*
 import zio.json.*
 import zio.json.ast.Json
 
 import java.security.interfaces.{ECPrivateKey, ECPublicKey}
-import java.time.Instant
-import java.util.{Date, UUID}
+import java.util.UUID
 
 /** The client half of RFC 7523 `private_key_jwt`: one key pair, the JWK Set a client
   * registers its public half as, and the assertions it signs with the private half.
@@ -42,14 +40,15 @@ final class AssertionSigner private (private val signingKey: ECPrivateKey, publi
 
   /** One assertion.
     *
-    * @param audience RFC 7523 §3 requires this to name the server the assertion is sent to;
-    *   under the default `fapi2` profile auth accepts its issuer identifier alone (FAPI 2.0
-    *   §5.3.2.1-8), a `standard` tenant also the endpoint's own URL.
-    * @param audienceAsArray send `aud` as a one-element JSON array rather than a string, for
-    *   the test that FAPI 2.0 refuses it.
-    * @param jti reused deliberately by the replay test -- every other caller wants a fresh
-    *   one, which is the default.
+    * @param audience RFC 7523 §3 requires this to name the server the assertion is sent to. The `fapi2` profile
+    *   accepts the issuer identifier alone (FAPI 2.0 §5.3.2.1-8); `standard` also accepts the endpoint URL.
+    * @param jti reused deliberately by the replay test -- every other caller wants a fresh one, which is the default.
     * @param lifetime how far ahead `exp` sits, which the tenant's configured ceiling bounds.
+    * @param signWith a key other than the registered one, for the assertion that has to be refused.
+    * @param audienceAsArray sends `aud` as a one-element JSON array. The payload is written by hand: Nimbus
+    *   normalises a single audience back to a string.
+    * @param notBefore offset of `nbf` from now, absent leaves the claim out.
+    * @param issuedAt offset of `iat` from now, absent leaves the claim out.
     */
   def assertion(
       clientId: String,
@@ -58,31 +57,20 @@ final class AssertionSigner private (private val signingKey: ECPrivateKey, publi
       lifetime: Duration = 60.seconds,
       signWith: Option[ECPrivateKey] = None,
       audienceAsArray: Boolean = false,
-      notBefore: Option[Instant] = None,
-      issuedAt: Option[Instant] = None,
+      notBefore: Option[Duration] = None,
+      issuedAt: Option[Duration] = None,
   ): Task[String] =
-    ZIO.attempt:
-      val builder = JWTClaimsSet.Builder()
-        .issuer(clientId)
-        .subject(clientId)
-        .audience(audience)
-        .jwtID(jti.getOrElse(UUID.randomUUID().toString))
-        .expirationTime(Date.from(Instant.now().plusSeconds(lifetime.toSeconds)))
-      notBefore.foreach(instant => builder.notBeforeTime(Date.from(instant)))
-      issuedAt.foreach(instant => builder.issueTime(Date.from(instant)))
-      val claims = builder.build()
-      val header = JWSHeader.Builder(JWSAlgorithm.ES256).keyID(publicJwk.getKeyID).build()
-      if audienceAsArray then
-        // Nimbus writes a one-element `aud` as a string, so the array goes into the raw payload.
-        val payload = claims.toJSONObject
-        payload.put("aud", java.util.ArrayList(java.util.List.of(audience)))
-        val jws = com.nimbusds.jose.JWSObject(header, com.nimbusds.jose.Payload(payload))
-        jws.sign(ECDSASigner(signWith.getOrElse(signingKey)))
-        jws.serialize()
-      else
-        val jwt = SignedJWT(header, claims)
-        jwt.sign(ECDSASigner(signWith.getOrElse(signingKey)))
-        jwt.serialize()
+    // Wall time, not the test clock: the server judges `exp` and `nbf` against its own.
+    Clock.ClockLive.instant.flatMap: now =>
+      def at(offset: Duration): Json = Json.Num(now.plusSeconds(offset.toSeconds).getEpochSecond)
+      val claims = Chunk[(String, Json)](
+        "iss" -> Json.Str(clientId),
+        "sub" -> Json.Str(clientId),
+        "aud" -> (if audienceAsArray then Json.Arr(Json.Str(audience)) else Json.Str(audience)),
+        "jti" -> Json.Str(jti.getOrElse(UUID.randomUUID().toString)),
+        "exp" -> at(lifetime),
+      ) ++ notBefore.map("nbf" -> at(_)) ++ issuedAt.map("iat" -> at(_))
+      sign(Json.Obj(claims), signWith)
 
   /** The private half of a pair this client never registered, for the assertion that has to
     * be refused however well formed it is. */
@@ -93,14 +81,14 @@ final class AssertionSigner private (private val signingKey: ECPrivateKey, publi
     * `iss`/`aud`/`exp`/`client_id`) rather than the fixed assertion shape [[assertion]] signs.
     */
   def requestObject(claims: (String, Json)*)(signWith: Option[ECPrivateKey] = None): Task[String] =
+    sign(Json.Obj(Chunk.fromIterable(claims)), signWith)
+
+  private def sign(claims: Json.Obj, signWith: Option[ECPrivateKey]): Task[String] =
     ZIO.attempt:
-      val payload = Json.Obj(Chunk.fromIterable(claims)*)
-      val jwt = SignedJWT(
-        JWSHeader.Builder(JWSAlgorithm.ES256).keyID(publicJwk.getKeyID).build(),
-        JWTClaimsSet.parse(payload.toString),
-      )
-      jwt.sign(ECDSASigner(signWith.getOrElse(signingKey)))
-      jwt.serialize()
+      val header = JWSHeader.Builder(JWSAlgorithm.ES256).keyID(publicJwk.getKeyID).build()
+      val jws = JWSObject(header, Payload(claims.toJson))
+      jws.sign(ECDSASigner(signWith.getOrElse(signingKey)))
+      jws.serialize()
 
 object AssertionSigner:
 

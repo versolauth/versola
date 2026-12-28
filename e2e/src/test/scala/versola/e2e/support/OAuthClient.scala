@@ -1313,9 +1313,6 @@ final class OAuthClient(client: Client, config: E2EConfig):
       /** The modulus an RSA proof key from this client must reach; `None` leaves the RFC 7518
         * §3.3 floor auth applies to every client. */
       dpopMinRsaKeySize: Option[Int] = None,
-      /** OIDC Registration §2 `application_type`; absent registers a `web` client. `native`
-        * with `tls_client_auth` is the app fronted by edge (#421). */
-      applicationType: Option[String] = None,
       /** #440: central issues the certificate the edge fronting this client presents, from its
         * own CA, and registers the client `tls_client_auth` by its subject. Leaves out
         * `mtlsAuth` and `edgeClientCertificate`, which the issued certificate supplies. */
@@ -1328,6 +1325,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
       /** The partner that owns the client. Consent exists only on a partner's client (owner decision, 2026-11-13): a `consentFlow`
         * without one is refused, and a partner's client always has one. */
       partnerId: Option[String] = None,
+      /** OIDC Registration §2: absent is a web client; `native` with `tls_client_auth` is an app fronted by edge. */
+      applicationType: Option[String] = None,
   ): Task[RegisterClientResult] =
     val flat = OAuthClient.RegisterClientBody(
       tenantId = tenantId,
@@ -1358,11 +1357,11 @@ final class OAuthClient(client: Client, config: E2EConfig):
       edgeClientCertificate = edgeClientCertificate,
       dpopSigningAlgs = dpopSigningAlgs,
       dpopMinRsaKeySize = dpopMinRsaKeySize,
-      applicationType = applicationType,
       issueEdgeClientCertificate = issueEdgeClientCertificate,
       enrollEdgeClientCertificate = enrollEdgeClientCertificate,
       estEnrollment = false,
       partnerId = partnerId,
+      applicationType = applicationType,
     ).toJson
     val (kindPath, typed) = ClientEndpoints.registration(flat.fromJson[Json.Obj].getOrElse(Json.Obj()))
     val req = Request.post(s"${config.centralUrl}$kindPath", Body.fromString(typed.toJson))
@@ -1382,8 +1381,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
     * is a `400` with no redirect, a known one always redirects (to the challenge, or to the
     * registered redirect URI with an error). What is awaited is that redirect, so no credentials
     * are needed and no token is issued. Each attempt asks auth to reload again, because a reload
-    * that ran too early is not repeated on its own. Bounded at ten seconds; on a timeout the
-    * registration still succeeds and the spec's own assertion reports the missing client. */
+    * that ran too early is not repeated on its own. Bounded at ten seconds; on a timeout this
+    * fails and names the client, since an assertion about a client auth never served proves nothing. */
   private def awaitKnownToAuth(clientId: String, redirectUri: String): Task[Unit] =
     val probe =
       for
@@ -1395,8 +1394,8 @@ final class OAuthClient(client: Client, config: E2EConfig):
     probe.retry(Schedule.spaced(100.millis) && Schedule.recurs(100))
       .timeout(10.seconds)
       .withClock(Clock.ClockLive)
+      .someOrFail(RuntimeException(s"auth did not serve client $clientId (redirect URI $redirectUri) within 10 seconds of its registration"))
       .unit
-      .orElse(ZIO.unit)
 
   /** PUT /configuration/clients — patches a registered client through the Central API.
     *
@@ -2085,13 +2084,12 @@ object OAuthClient:
 
   /** Creates the suite's `standard` tenant first -- see [[SecurityProfiles]]. */
   val live: ZLayer[Client & E2EConfig, Nothing, OAuthClient] =
-    ZLayer.fromZIO(
+    ZLayer.fromZIO:
       for
         client <- ZIO.service[Client]
         config <- ZIO.service[E2EConfig]
         _ <- SecurityProfiles.ensureSuiteTenant(CentralApi(client, config, Some("central" -> config.resourceSecret))).orDie
-      yield OAuthClient(client, config),
-    )
+      yield OAuthClient(client, config)
 
   /** The header the bootstrap configures the default tenant to read a client certificate
     * from (see `Flows.layer`). ingress-nginx's name for it, so the fixture matches the

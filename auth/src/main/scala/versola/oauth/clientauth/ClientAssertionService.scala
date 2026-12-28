@@ -18,8 +18,8 @@ trait ClientAssertionService:
   /** @param client the client the assertion claims to be, whose registered keys are the only
     *   ones it is verified against -- a client with no registered key set can never be
     *   authenticated this way and is refused before any verification happens
-    * @param audience the `aud` values that name this server for this client's tenant -- see
-    *   [[ClientAuthentication]], which derives it from the tenant's security profile
+    * @param audience which `aud` values name this server, derived from the client's tenant
+    *   security profile by `ClientAuthentication`
     */
   def verify(
       client: OAuthClientRecord,

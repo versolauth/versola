@@ -15,15 +15,14 @@ case class OAuthClient(
     /** RFC 9126 §6.2: the authorization request must be pushed to `/par` first, so edge
       * redirects the browser to a `request_uri` rather than to the request itself. */
     requirePushedAuthorizationRequests: Boolean,
-    /** OIDC Registration §2 `application_type`. */
     applicationType: ApplicationType,
-    /** The redirect URIs the client registered, which a native start may choose among. */
     redirectUris: Set[String],
 ):
-  /** A native app whose client authentication this edge does (#420): a `native` client edge
-    * holds a certificate for. Central only allows a native client that certificate with
-    * `tls_client_auth`, so holding one is the whole test. */
+  /** Whether edge can act for this client on the native endpoints: a native app whose
+    * credential is a certificate. Central allows a native client no other method
+    * (`tls_client_auth` only), so holding the certificate is the whole test; a client with any
+    * other credential is not one edge fronts. */
   def isEdgeFrontedNative: Boolean =
     applicationType == ApplicationType.native && (credential match
-      case _: ClientCredential.MutualTls => true
-      case _ => false)
+      case ClientCredential.MutualTls(_) => true
+      case ClientCredential.ClientSecret(_) | ClientCredential.PrivateKeyJwt(_) => false)

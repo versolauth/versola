@@ -115,8 +115,7 @@ case class OAuthClientRecord(
     /** When the registration was accepted. Set once, by the service that accepted it, and
       * never patched: an update states what the client is now, not when it appeared. */
     createdAt: Instant,
-    /** OIDC Registration §2 `application_type`. Last and defaulted so that a record built
-      * without naming it is the `web` client every row before the column was. */
+    /** OIDC Dynamic Client Registration 1.0 §2 `application_type`. Rows that predate the column read as `web`. */
     applicationType: ApplicationType,
     /** What this client changes in the theme it uses, laid over it on its sign-in pages (a partner app that
       * brings its own brand colour). `None`, never an empty value, when it changes nothing. */
@@ -130,18 +129,16 @@ case class OAuthClientRecord(
     approval: ClientApproval,
 ) derives Schema, CanEqual, Equal:
 
-  /** A native app whose client authentication is done by the edge fronting it (#420/#421):
-    * the app runs on the device and holds the DPoP key, edge holds the `tls_client_auth`
-    * certificate and presents it on auth's mutual-TLS listener. */
-  def isEdgeFrontedNative: Boolean =
-    applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
-
   /** Whether this client holds a secret at all, which only [[AuthMethod.client_secret]]
     * does -- every other method registers its credential elsewhere, and a secret sitting
     * beside one would be a second way in that nothing checks. */
   def usesSecret: Boolean = authMethod == AuthMethod.client_secret
 
   def isConfidential: Boolean = authMethod != AuthMethod.none
+
+  /** A native app whose edge authenticates for it by certificate (#421). */
+  def isEdgeFrontedNative: Boolean =
+    applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
 
   /** Whether an access token issued to this client carries an RFC 8705 §3 `x5t#S256`
     * confirmation. Authenticating with a certificate implies it: the certificate is
@@ -151,14 +148,14 @@ case class OAuthClientRecord(
     * client authenticating by secret or (once it exists) `private_key_jwt` that still
     * presents a certificate purely to have its tokens bound.
     *
-    * An edge-fronted native client is the one exception: the certificate is edge's, shared
-    * by every installation of the app, so binding a token to it would bind it to nothing the
-    * device holds -- its tokens are bound to the device's DPoP key (`cnf.jkt`) instead.
-    *
     * A partner's client is not an exception (#549, #962): it authenticates with the certificate of its edge group, and its
     * tokens are bound to the certificate of the edge that asked for them like any `tls_client_auth` client's. Every edge of the
     * group holds a certificate of its own, so auth re-binds the token when a refresh comes with another edge's certificate
     * (`authenticatesByEdgeGroup`), which is how a session continues through every edge of the group.
+    *
+    * An edge-fronted native client is the exception: edge's certificate is shared by every
+    * installation of the app, so binding to it would bind nothing. Its tokens are bound to the
+    * device's DPoP key instead.
     */
   def bindsAccessTokens: Boolean =
     (mtlsAuth.nonEmpty && !isEdgeFrontedNative) || certificateBoundAccessTokens

@@ -80,7 +80,7 @@ case class OAuthClientRecord(
       * authorization request to `/par` first, so one that arrives at `/authorize` without a
       * `request_uri` is refused rather than answered. */
     requirePushedAuthorizationRequests: Boolean,
-    /** OIDC Registration §2 `application_type`. Defaulted: `web` is what every client was
+    /** OIDC Dynamic Client Registration §2 `application_type`. `web` is what every client was
       * before central sent the field. */
     applicationType: ApplicationType,
     /** What this client changes in the theme it uses, laid over it on its sign-in pages. */
@@ -98,10 +98,10 @@ case class OAuthClientRecord(
         !flow.primary.credentials.contains(PrimaryCredential.login) &&
         flow.primary.credentials.exists(c => c == PrimaryCredential.email || c == PrimaryCredential.phone)
 
-  /** A native app whose client authentication is done by the edge fronting it (#420): edge
-    * presents this client's `tls_client_auth` certificate, the device holds the DPoP key. */
+  /** A native app whose requests go through edge: edge authenticates as the client with its own
+    * certificate (`tls_client_auth`), though the app itself runs on the user's device. */
   def isEdgeFrontedNative: Boolean =
-    applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
+    authMethod == AuthMethod.tls_client_auth && applicationType == ApplicationType.native
 
   /** Whether a secret is what authenticates this client. A client that holds one without
     * registering the method is not authenticated by it -- the secret is a leftover, and
@@ -124,14 +124,13 @@ case class OAuthClientRecord(
     * client authenticating by secret or `private_key_jwt` that still presents a certificate
     * purely to have its tokens bound.
     *
-    * An edge-fronted native client ([[isEdgeFrontedNative]]) is the exception: the
-    * certificate is edge's, the same for every installation of the app, so a token bound to
-    * it would be replayable by anyone who can reach edge. Its `cnf` carries only the device's
-    * `jkt`, which `dpopBoundAccessTokens` -- enforced for it at registration -- guarantees.
-    *
     * A client named by a group of edges ([[authenticatesByEdgeGroup]], which a partner's client is) is bound like any other
     * `tls_client_auth` client: to the certificate of the edge that asked for the token. It stays usable through the other edges
     * of the group because a refresh with another edge's certificate re-binds it (`OAuthTokenService`), not because it is unbound.
+    *
+    * The exception is an edge-fronted native client ([[isEdgeFrontedNative]]): the certificate it authenticates with is
+    * edge's and is shared by every installation of the app, so a token bound to it could be replayed from any of them.
+    * Such a token carries only the device's DPoP `jkt` in `cnf`, which registration enforces through `dpopBoundAccessTokens`.
     */
   def bindsAccessTokens: Boolean =
     (mtlsAuth.nonEmpty && !isEdgeFrontedNative) || certificateBoundAccessTokens
