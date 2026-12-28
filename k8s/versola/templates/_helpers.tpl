@@ -349,6 +349,21 @@ settings:
 {{- end -}}
 
 {{/*
+Where a pod may run: its `nodeSelector`, `tolerations` and `affinity`, at the pod spec's own indentation.
+Expects a dict: {root: $, own: <the component's values>}. Each field is decided separately, and a component
+that sets one replaces the chart-wide `global` value instead of being merged into it. Unset on both sides
+prints nothing; callers `trim` the leading line break and wrap the call in `with`.
+*/}}
+{{- define "versola.placement" -}}
+{{- range $field := list "nodeSelector" "tolerations" "affinity" }}
+{{- with (index $.own $field | default (index $.root.Values.global $field)) }}
+{{ $field }}:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
 Guard against pod placement set at the top level of values instead of under
 `global` or a component (versolauth/versola#404). Expects the root context.
 
@@ -802,17 +817,8 @@ securityContext:
 imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
-{{- with ($m.nodeSelector | default $root.Values.global.nodeSelector) }}
-nodeSelector:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
-{{- with ($m.tolerations | default $root.Values.global.tolerations) }}
-tolerations:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
-{{- with ($m.affinity | default $root.Values.global.affinity) }}
-affinity:
-  {{- toYaml . | nindent 2 }}
+{{- with (include "versola.placement" (dict "root" $root "own" $m) | trim) }}
+{{- . | nindent 0 }}
 {{- end }}
 containers:
   {{- toYaml $containers | nindent 2 }}

@@ -36,28 +36,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /*
-        Placement: the component's own value if set, otherwise global's. A replacement, not a merge.
-        Affinity is built from a DEEP COPY: adding the standby spread to the map in place would
-        write into `global.affinity` itself and leak into every template Helm renders after this one.
-        A user-supplied podAntiAffinity replaces the built-in one outright; other affinity kinds
-        (nodeAffinity, ...) are kept next to it.
-      */}}
-      {{- with ($coordinator.nodeSelector | default $.Values.global.nodeSelector) }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with ($coordinator.tolerations | default $.Values.global.tolerations) }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- $affinity := deepCopy ($coordinator.affinity | default $.Values.global.affinity | default dict) }}
-      {{- if and (gt (int $coordinator.replicaCount) 1) (not (hasKey $affinity "podAntiAffinity")) }}
-      {{- $_ := set $affinity "podAntiAffinity" (include "loadgen.coordinatorStandbySpread" $ | fromYaml) }}
-      {{- end }}
-      {{- if $affinity }}
-      affinity:
-        {{- toYaml $affinity | nindent 8 }}
+      {{- with (include "loadgen.placement" (dict "root" $ "own" (include "loadgen.coordinatorPlacement" $ | fromYaml)) | trim) }}
+      {{- . | nindent 6 }}
       {{- end }}
       # See values.yaml's top-level comment on preStopSleepSeconds /
       # terminationGracePeriodSeconds.

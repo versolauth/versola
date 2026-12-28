@@ -14,25 +14,29 @@ import java.nio.charset.StandardCharsets
   * only a failure to talk to auth at all (connection, TLS, an unpinned certificate) fails the effect.
   */
 trait NativeAuthClient:
-  /** RFC 9126: pushes the authorization request. No device headers are sent. */
-  def par(clientId: String, certificate: PrivateClientCertificate.Material, form: Form): Task[NativeAuthClient.Relayed]
-
-  def token(
-      clientId: String,
-      certificate: PrivateClientCertificate.Material,
+  /** Posts `form` to `endpoint` as `caller`. `deviceHeaders` go along as given; see [[NativeAuthClient.deviceHeaders]]. */
+  def post(
+      endpoint: NativeAuthClient.Endpoint,
+      caller: NativeAuthClient.Caller,
       form: Form,
-      forwardedHeaders: Headers,
-  ): Task[NativeAuthClient.Relayed]
-
-  /** RFC 7009. */
-  def revoke(
-      clientId: String,
-      certificate: PrivateClientCertificate.Material,
-      form: Form,
-      forwardedHeaders: Headers,
+      deviceHeaders: Headers,
   ): Task[NativeAuthClient.Relayed]
 
 object NativeAuthClient:
+
+  /** What edge calls on auth's mutual-TLS listener for an app; `path` is the last segment of the address. */
+  enum Endpoint(val path: String):
+    /** RFC 9126. Edge composes this request itself, so nothing of the device's goes with it. */
+    case PushedAuthorization extends Endpoint("par")
+    case Token extends Endpoint("token")
+
+    /** RFC 7009. */
+    case Revocation extends Endpoint("revoke")
+
+  /** The client edge speaks for, and the certificate it proves that with. */
+  final case class Caller(clientId: String, certificate: PrivateClientCertificate.Material):
+    /** Without the certificate: its material includes the private key. */
+    override def toString: String = s"Caller($clientId)"
 
   /** Auth's answer, read in full. */
   final case class Relayed(status: Status, headers: Headers, body: Chunk[Byte]):
@@ -52,7 +56,10 @@ object NativeAuthClient:
   val RelayedHeaders: Set[String] = Set("content-type", "cache-control", "pragma", "dpop-nonce", "www-authenticate")
 
   /** The request headers of the device that auth is shown as sent: the proof and the idempotency key. */
-  val ForwardedHeaders: Set[String] = Set("dpop", "idempotency-key")
+  private val ForwardedHeaders: Set[String] = Set("dpop", "idempotency-key")
+
+  def deviceHeaders(request: Request): Headers =
+    Headers(request.headers.toList.filter(header => ForwardedHeaders.contains(header.headerName.toLowerCase)))
 
   case object NotConfigured extends RuntimeException("edge has no `native` configuration block")
 
@@ -71,33 +78,17 @@ object NativeAuthClient:
     private lazy val serverTrust: Option[ClientSSLConfig] =
       config.native.map(native => EdgeConfig.pinnedTrust(native.trustedCertificates))
 
-    override def par(clientId: String, certificate: PrivateClientCertificate.Material, form: Form) =
-      exchange("par", clientId, certificate, form, Headers.empty)
-
-    override def token(clientId: String, certificate: PrivateClientCertificate.Material, form: Form, forwardedHeaders: Headers) =
-      exchange("token", clientId, certificate, form, forwardedHeaders)
-
-    override def revoke(clientId: String, certificate: PrivateClientCertificate.Material, form: Form, forwardedHeaders: Headers) =
-      exchange("revoke", clientId, certificate, form, forwardedHeaders)
-
-    private def exchange(
-        endpoint: String,
-        clientId: String,
-        certificate: PrivateClientCertificate.Material,
-        form: Form,
-        forwardedHeaders: Headers,
-    ): Task[Relayed] =
+    override def post(endpoint: Endpoint, caller: Caller, form: Form, deviceHeaders: Headers): Task[Relayed] =
       for
         native <- ZIO.fromOption(config.native).orElseFail(NotConfigured)
         trust <- ZIO.attempt(serverTrust).someOrFail(NotConfigured)
-        identity <- certificateFiles.present(certificate)
-        connection = ClientSSLConfig.FromClientAndServerCert(trust, identity)
+        identity <- certificateFiles.present(caller.certificate)
         request = Request
-          .post(native.authMutualTlsUrl / endpoint, Body.fromURLEncodedForm(namingClient(form, clientId)))
+          .post(native.authMutualTlsUrl / endpoint.path, Body.fromURLEncodedForm(namingClient(form, caller.clientId)))
           .addHeader(Header.ContentType(MediaType.application.`x-www-form-urlencoded`))
-          .addHeaders(forwardedHeaders)
+          .addHeaders(deviceHeaders)
         relayed <- ZIO.scoped:
-          httpClient.ssl(connection).request(request).flatMap(read)
+          httpClient.ssl(ClientSSLConfig.FromClientAndServerCert(trust, identity)).request(request).flatMap(read)
       yield relayed
 
     /** RFC 8705 §2.1: the certificate is the credential, yet `client_id` still names the client. */

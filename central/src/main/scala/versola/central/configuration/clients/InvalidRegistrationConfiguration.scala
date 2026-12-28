@@ -503,30 +503,34 @@ object InvalidRegistrationConfiguration:
       certificateBoundAccessTokens: Boolean,
       redirectUris: Set[String],
   ): Option[InvalidRegistrationConfiguration] =
-    def invalid(reason: String) = Some(InvalidRegistrationConfiguration(clientId, s"native client $reason"))
+    val defect = (applicationType, authMethod) match
+      case (ApplicationType.web, _) | (ApplicationType.native, AuthMethod.none) => None
+      case (ApplicationType.native, AuthMethod.tls_client_auth) =>
+        // In the order they are reported: a client with several defects is told about the first of them.
+        List(
+          !hasEdgeClientCertificate ->
+            "needs edgeClientCertificate - the app keeps no credential, edge authenticates as it",
+          !requirePushedAuthorizationRequests ->
+            "needs requirePushedAuthorizationRequests - only edge's pushed request binds the code to the device key",
+          !dpopBoundAccessTokens ->
+            "needs dpopBoundAccessTokens - the device's DPoP key is its only sender constraint",
+          certificateBoundAccessTokens ->
+            "cannot set certificateBoundAccessTokens - edge's certificate is shared by every installation",
+          redirectUris.isEmpty ->
+            "needs at least one https redirect URI (App Link / Universal Link)",
+        ).collectFirst { case (true, reason) => reason }
+          .orElse(unreachableRedirect(redirectUris))
+          .map(reason => s"fronted by edge $reason")
+      case (ApplicationType.native, other) =>
+        Some(s"cannot authenticate with $other - a native app is public (none) or fronted by edge (tls_client_auth)")
 
-    applicationType match
-      case ApplicationType.web => None
-      case ApplicationType.native =>
-        authMethod match
-          case AuthMethod.none => None
-          case AuthMethod.tls_client_auth =>
-            if !hasEdgeClientCertificate then
-              invalid("fronted by edge needs edgeClientCertificate - the app keeps no credential, edge authenticates as it")
-            else if !requirePushedAuthorizationRequests then
-              invalid("fronted by edge needs requirePushedAuthorizationRequests - only edge's pushed request binds the code to the device key")
-            else if !dpopBoundAccessTokens then
-              invalid("fronted by edge needs dpopBoundAccessTokens - the device's DPoP key is its only sender constraint")
-            else if certificateBoundAccessTokens then
-              invalid("fronted by edge cannot set certificateBoundAccessTokens - edge's certificate is shared by every installation")
-            else if redirectUris.isEmpty then
-              invalid("fronted by edge needs at least one https redirect URI (App Link / Universal Link)")
-            else
-              // Sorted so a client with several bad ones is always told about the same one.
-              redirectUris.toList.sorted.find(!isHttpsWithHost(_)).flatMap: uri =>
-                invalid(s"fronted by edge accepts only https redirect URIs (App Links / Universal Links), not '$uri'")
-          case AuthMethod.client_secret | AuthMethod.private_key_jwt | AuthMethod.self_signed_tls_client_auth =>
-            invalid(s"cannot authenticate with $authMethod - a native app is public (none) or fronted by edge (tls_client_auth)")
+    defect.map(reason => InvalidRegistrationConfiguration(clientId, s"native client $reason"))
+
+  /** The first redirect, in sorted order so that the answer is stable, that no App Link / Universal Link could open. */
+  private def unreachableRedirect(redirectUris: Set[String]): Option[String] =
+    redirectUris.toList.sorted
+      .find(!isHttpsWithHost(_))
+      .map(uri => s"accepts only https redirect URIs (App Links / Universal Links), not '$uri'")
 
   /** An App Link / Universal Link: `https` naming a host, the only redirect an edge-fronted native client may register. */
   private def isHttpsWithHost(uri: String): Boolean =

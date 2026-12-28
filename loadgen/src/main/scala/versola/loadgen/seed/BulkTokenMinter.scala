@@ -1,7 +1,7 @@
 package versola.loadgen.seed
 
 import versola.loadgen.protocol.DpopKeyPool
-import versola.util.{Secret, SecureRandom, SecurityService}
+import versola.util.{MAC, Secret, SecureRandom, SecurityService}
 import zio.{Chunk, Task, ZIO}
 
 /** Draws the refresh-token material of the warm mobile cohort (dev spec §10 step 6).
@@ -32,11 +32,9 @@ final class BulkTokenMinter(
 
   private def mint(id: Long): Task[RefreshTokenMaterial] =
     for
-      rawToken <- secureRandom.nextBytes(BulkTokenMinter.TokenBytes)
-      tokenMac <- security.mac(Secret(rawToken), refreshTokensSecret)
-      // Drawn only to be MACed: a refresh exchange never reads the raw session id back.
-      rawSessionId <- secureRandom.nextBytes(BulkTokenMinter.TokenBytes)
-      sessionMac <- security.mac(Secret(rawSessionId), sessionsSecret)
+      (rawToken, tokenMac) <- drawMaced(refreshTokensSecret)
+      // Only the MAC is kept: a refresh exchange never reads the raw session id back.
+      (_, sessionMac) <- drawMaced(sessionsSecret)
       familyId <- secureRandom.nextBytes(BulkTokenMinter.IdBytes)
       publicSessionId <- secureRandom.nextBytes(BulkTokenMinter.IdBytes)
     yield RefreshTokenMaterial(
@@ -47,6 +45,13 @@ final class BulkTokenMinter(
       publicSessionId = publicSessionId,
       dpopJkt = dpop.map(_.keyFor(id).jkt),
     )
+
+  /** Fresh random bytes and their MAC under `secret`. */
+  private def drawMaced(secret: Secret.Bytes32): Task[(Array[Byte], MAC)] =
+    for
+      raw <- secureRandom.nextBytes(BulkTokenMinter.TokenBytes)
+      mac <- security.mac(Secret(raw), secret)
+    yield (raw, mac)
 
 object BulkTokenMinter:
   /** Width of a raw refresh token and of a raw session id. */
