@@ -257,7 +257,8 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           http <- Client.default.build.map(_.get[Client])
           files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
           bare = edgeConfig(listening, Set.empty).copy(native = None)
-          outcome <- NativeAuthClient.Impl(http, bare, files, CellTable.empty).par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
+          outcome <-
+            NativeAuthClient.Impl(http, bare, files, CellTable.empty).par(MobileApp, material(clientCertificate), form("scope" -> "openid")).exit
         yield assertTrue(outcome.causeOption.flatMap(_.failureOption).contains(NativeAuthClient.NotConfigured))
     },
   ) @@ TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.silentLogging

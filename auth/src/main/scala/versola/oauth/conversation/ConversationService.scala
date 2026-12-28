@@ -278,30 +278,54 @@ object ConversationService:
   def live =
     ZLayer.fromZIO:
       for
-      otpService <- ZIO.service[OtpService]
-      passwordService <- ZIO.service[PasswordService]
-      conversationRepository <- ZIO.service[ConversationRepository]
-      userRepository <- ZIO.service[UserRepository]
-      authorizationCodeRepository <- ZIO.service[AuthorizationCodeRepository]
-      sessionRepository <- ZIO.service[SessionRepository]
-      authPropertyGenerator <- ZIO.service[AuthPropertyGenerator]
-      securityService <- ZIO.service[SecurityService]
-      userInfoService <- ZIO.service[UserInfoService]
-      config <- ZIO.service[CoreConfig]
-      submissionLimiter <- ZIO.service[SubmissionLimiter]
-      webAuthnService <- ZIO.service[WebAuthnService]
-      passkeyRepository <- ZIO.service[PasskeyRepository]
-      configService <- ZIO.service[OAuthConfigurationService]
-      acrResolutionService <- ZIO.service[AcrResolutionService]
-      userAgentRepository <- ZIO.service[UserAgentRepository]
-      secureRandom <- ZIO.service[SecureRandom]
-      userService <- ZIO.service[UserService]
-      consentService <- ZIO.service[ConsentService]
-      antifraudEvents <- ZIO.service[AntifraudEvents]
-      challengeVerifier <- ZIO.service[ChallengeVerifier]
-      codeAlternatives <- ZIO.service[CodeAlternativeService]
-      audit <- ZIO.service[AuditEvents]
-      yield Impl(otpService, passwordService, conversationRepository, userRepository, authorizationCodeRepository, sessionRepository, authPropertyGenerator, securityService, userInfoService, config, submissionLimiter, webAuthnService, passkeyRepository, configService, acrResolutionService, userAgentRepository, secureRandom, userService, consentService, antifraudEvents, challengeVerifier, codeAlternatives, audit)
+        otpService <- ZIO.service[OtpService]
+        passwordService <- ZIO.service[PasswordService]
+        conversationRepository <- ZIO.service[ConversationRepository]
+        userRepository <- ZIO.service[UserRepository]
+        authorizationCodeRepository <- ZIO.service[AuthorizationCodeRepository]
+        sessionRepository <- ZIO.service[SessionRepository]
+        authPropertyGenerator <- ZIO.service[AuthPropertyGenerator]
+        securityService <- ZIO.service[SecurityService]
+        userInfoService <- ZIO.service[UserInfoService]
+        config <- ZIO.service[CoreConfig]
+        submissionLimiter <- ZIO.service[SubmissionLimiter]
+        webAuthnService <- ZIO.service[WebAuthnService]
+        passkeyRepository <- ZIO.service[PasskeyRepository]
+        configService <- ZIO.service[OAuthConfigurationService]
+        acrResolutionService <- ZIO.service[AcrResolutionService]
+        userAgentRepository <- ZIO.service[UserAgentRepository]
+        secureRandom <- ZIO.service[SecureRandom]
+        userService <- ZIO.service[UserService]
+        consentService <- ZIO.service[ConsentService]
+        antifraudEvents <- ZIO.service[AntifraudEvents]
+        challengeVerifier <- ZIO.service[ChallengeVerifier]
+        codeAlternatives <- ZIO.service[CodeAlternativeService]
+        audit <- ZIO.service[AuditEvents]
+      yield Impl(
+        otpService,
+        passwordService,
+        conversationRepository,
+        userRepository,
+        authorizationCodeRepository,
+        sessionRepository,
+        authPropertyGenerator,
+        securityService,
+        userInfoService,
+        config,
+        submissionLimiter,
+        webAuthnService,
+        passkeyRepository,
+        configService,
+        acrResolutionService,
+        userAgentRepository,
+        secureRandom,
+        userService,
+        consentService,
+        antifraudEvents,
+        challengeVerifier,
+        codeAlternatives,
+        audit,
+      )
 
   class Impl(
       otpService: OtpService,
@@ -1046,7 +1070,11 @@ object ConversationService:
               val userSubject = user.id.toString
               Observability.setUserId(userSubject) *>
                 // The attempt is charged before the password is looked at, as in `checkPassword`.
-                submissionLimiter.acquireAll(conversation.clientId, List(login, userSubject), throttleType(conversation, ChallengeType.PasswordSubmit)).flatMap:
+                submissionLimiter.acquireAll(
+                  conversation.clientId,
+                  List(login, userSubject),
+                  throttleType(conversation, ChallengeType.PasswordSubmit),
+                ).flatMap:
                   case Acquisition.Denied(LimitStatus.RateLimited(_)) =>
                     auditStep(authId, conversation, "password", AuditOutcome.denied, Some("throttled"), Some(user.id)) *>
                       renderStep(authId, conversation, cred.copy(loginFailed = true))
@@ -1478,7 +1506,11 @@ object ConversationService:
           if malformedSubjects.isEmpty then
             failed
           else
-            submissionLimiter.statusForSubjects(conversation.clientId, malformedSubjects, throttleType(conversation, ChallengeType.PasskeyAssertion)).flatMap:
+            submissionLimiter.statusForSubjects(
+              conversation.clientId,
+              malformedSubjects,
+              throttleType(conversation, ChallengeType.PasskeyAssertion),
+            ).flatMap:
               case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
                 accessDenied(authId, conversation)
               case LimitStatus.Allowed =>
@@ -1486,7 +1518,8 @@ object ConversationService:
                   failed
         case Some(credSubject) =>
           val banSubjects = ipSubjectOpt.toList :+ credSubject
-          val resetBoth = resetIp.zipPar(submissionLimiter.reset(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))
+          val resetBoth =
+            resetIp.zipPar(submissionLimiter.reset(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))
           submissionLimiter.statusForSubjects(conversation.clientId, banSubjects, throttleType(conversation, ChallengeType.PasskeyAssertion)).flatMap:
             case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
               auditStep(authId, conversation, "passkey", AuditOutcome.denied, Some("throttled")) *>
@@ -1507,7 +1540,11 @@ object ConversationService:
                         Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
                       case _ =>
                         auditStep(authId, conversation, "passkey", AuditOutcome.failure, Some("invalid_assertion")) *>
-                          (recordIp.zipPar(submissionLimiter.recordLimit(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))) *>
+                          (recordIp.zipPar(submissionLimiter.recordLimit(
+                            conversation.clientId,
+                            credSubject,
+                            throttleType(conversation, ChallengeType.PasskeyAssertion),
+                          ))) *>
                           failed
                     },
                     outcome =>
@@ -1550,7 +1587,7 @@ object ConversationService:
                                 accessDenied(authId, conversation)
                             else
                               (if strictUser then resetBoth else ZIO.unit) *>
-                                Clock.instant.flatMap: now =>
+                                Clock.instant.flatMap { now =>
                                   val keyType = passkeyOpt.fold(AuthMethodRef.swk)(pk =>
                                     if pk.deviceType == CredentialDeviceType.SingleDevice then AuthMethodRef.hwk
                                     else AuthMethodRef.swk,
@@ -1566,9 +1603,11 @@ object ConversationService:
                                     amr = conversation.amr + (PassedAuthFactor.passkey -> PassedFactorRecord(now, passkeyMethods)),
                                   )
                                   auditStep(authId, conversation, "passkey", AuditOutcome.success, userId = Some(outcome.userId)) *>
-                                    conversationRepository.overwrite(authId, updated).flatMap:
-                                    case true => ZIO.succeed(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
-                                    case false => Observability.setError("write_conflict").as(ConversationResult.WriteConflict),
+                                    conversationRepository.overwrite(authId, updated).flatMap {
+                                      case true => ZIO.succeed(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
+                                      case false => Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
+                                    }
+                                },
                   )
 
     override def offerPasskeyEnroll(authId: AuthId, conversation: ConversationRecord): Task[ConversationResult.Render] =
@@ -1697,8 +1736,7 @@ object ConversationService:
             )
             conversationRepository.overwrite(authId, updated).map:
               case true => RegistrationEntry.Registering(updated.copy(version = updated.version + 1))
-              case false => ConversationResult.WriteConflict
-          ,
+              case false => ConversationResult.WriteConflict,
         )
       yield result
 
@@ -1725,7 +1763,11 @@ object ConversationService:
               passwordService.setPassword(userId, newPassword, PasswordChangeEffect.Untouched).foldZIO(
                 {
                   case _: versola.oauth.challenge.password.model.PasswordReuseError =>
-                    submissionLimiter.recordLimitAll(conversation.clientId, subjects, throttleType(conversation, ChallengeType.PasswordSubmit)).flatMap:
+                    submissionLimiter.recordLimitAll(
+                      conversation.clientId,
+                      subjects,
+                      throttleType(conversation, ChallengeType.PasswordSubmit),
+                    ).flatMap:
                       case LimitStatus.Banned => accessDenied(authId, conversation)
                       case LimitStatus.RateLimited(_) =>
                         renderStep(

@@ -1,6 +1,6 @@
 package versola.util.postgres
 
-import com.augustnagro.magnum.{sql, Frag}
+import com.augustnagro.magnum.{Frag, sql}
 import zio.*
 import zio.test.*
 
@@ -20,7 +20,12 @@ object FragmentsSpec extends ZIOSpecDefault:
         null
       val statement = Proxy.newProxyInstance(getClass.getClassLoader, Array(classOf[PreparedStatement]), handler).asInstanceOf[PreparedStatement]
       val failure = AtomicReference[Throwable]()
-      val thread = Thread(null, () => try { fragment.writer.write(statement, 1); () } catch case error: Throwable => failure.set(error), "fragments-spec", stackBytes)
+      val body: Runnable = () =>
+        try
+          fragment.writer.write(statement, 1)
+          ()
+        catch case error: Throwable => failure.set(error)
+      val thread = Thread(null, body, "fragments-spec", stackBytes)
       thread.start()
       thread.join()
       Option(failure.get).foreach(throw _)
@@ -32,7 +37,12 @@ object FragmentsSpec extends ZIOSpecDefault:
       val one = Fragments.joined(Seq(sql"${1}"), sql", ")
       val three = Fragments.joined(Seq(sql"${1}", sql"${2}", sql"${3}"), sql", ")
       for seen <- written(three, 1024 * 1024)
-      yield assertTrue(one.sqlString == "?", three.sqlString == "?, ?, ?", three.params.toList == List(1, 2, 3), seen == Vector(1 -> 1, 2 -> 2, 3 -> 3))
+      yield assertTrue(
+        one.sqlString == "?",
+        three.sqlString == "?, ?, ?",
+        three.params.toList == List(1, 2, 3),
+        seen == Vector(1 -> 1, 2 -> 2, 3 -> 3),
+      )
     },
     test("a list of 20000 values is written on a thread of 256 KiB: the depth does not grow with the length") {
       val values = (1 to 20000).toVector
