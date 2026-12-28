@@ -772,7 +772,10 @@ object AuthorizeEndpointServiceSpec extends UnitSpecBase:
         _ <- env.conversationRepository.create.succeedsWith(())
         // What the router answers for an address that another cell holds: the controller seals the request and ends this conversation.
         _ <- env.conversationRouter.submit.succeedsWith(
-          (ConversationResult.Handoff(home = home, credential = Left(emailHint), conversation = dummyConversation), dummyConversation),
+          (
+            ConversationResult.Handoff(home, ConversationResult.Handoff.Address(credential = Left(emailHint), conversation = dummyConversation)),
+            dummyConversation,
+          ),
         )
         result <- env.service.authorize(baseRequest.copy(loginHint = Some(Left(emailHint))))
       yield assertTrue(

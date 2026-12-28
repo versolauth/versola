@@ -1613,20 +1613,26 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
         val home = RoutingKey.CellId.parse("kz-2").toOption.get
         for
           handoff <- env.service.renderSubmit(
-            ConversationResult.Handoff(home = home, credential = Left(Email("user@example.com")), conversation = conversationRecord),
+            ConversationResult.Handoff(
+              home,
+              ConversationResult.Handoff.Address(credential = Left(Email("user@example.com")), conversation = conversationRecord),
+            ),
             conversationRecord,
             None,
           )
-          elsewhere <- env.service.renderSubmit(ConversationResult.Elsewhere(home, None), conversationRecord, None)
+          elsewhere <-
+            env.service.renderSubmit(ConversationResult.Handoff(home, ConversationResult.Handoff.Submission(None)), conversationRecord, None)
           registration <- env.service.renderSubmit(
-            ConversationResult.RegistrationElsewhere(
-              home = home,
-              registered = CellHandoff.Registered(
-                credential = Left(Email("user@example.com")),
-                verified = PassedFactorRecord(at = Instant.EPOCH, methods = Set(AuthMethodRef.otp)),
-                tenantId = TenantId("t1"),
+            ConversationResult.Handoff(
+              home,
+              ConversationResult.Handoff.Registration(
+                registered = CellHandoff.Registered(
+                  credential = Left(Email("user@example.com")),
+                  verified = PassedFactorRecord(at = Instant.EPOCH, methods = Set(AuthMethodRef.otp)),
+                  tenantId = TenantId("t1"),
+                ),
+                conversation = conversationRecord,
               ),
-              conversation = conversationRecord,
             ),
             conversationRecord,
             None,

@@ -480,14 +480,12 @@ object ConversationRenderService:
 
         // Sealed and answered by the controller that took the submission, which has the cookie the seal is bound to
         // (`ConversationController.handOver`); a result that reaches this is one a caller forgot to seal.
-        case _: ConversationResult.Handoff =>
-          Observability.setError("illegal_state", Some("a sign-in for another cell was not sealed")).as(Response.internalServerError)
-
-        case ConversationResult.Elsewhere(_, _) =>
-          Observability.setError("illegal_state", Some("a submission for another cell was not sealed")).as(Response.internalServerError)
-
-        case _: ConversationResult.RegistrationElsewhere =>
-          Observability.setError("illegal_state", Some("a registration for another cell was not sealed")).as(Response.internalServerError)
+        case ConversationResult.Handoff(_, handed) =>
+          val what = handed match
+            case _: ConversationResult.Handoff.Address => "a sign-in for another cell was not sealed"
+            case _: ConversationResult.Handoff.Submission => "a submission for another cell was not sealed"
+            case _: ConversationResult.Handoff.Registration => "a registration for another cell was not sealed"
+          Observability.setError("illegal_state", Some(what)).as(Response.internalServerError)
 
         case ConversationResult.Complete(redirectUri, state, code, sessionId, idTokenData, userAgentId, userAgentData) =>
           val encodedCode = AuthorizationCode.present(code)

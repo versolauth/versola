@@ -51,30 +51,48 @@ object ConversationResult:
       userAgentData: UserAgentData,
   ) extends Render
 
-  /** The user of the address typed is held by another cell: the sign-in is to be handed there (`CellHandoff`, `CellHandoffController`).
-    * The controller that took the request seals it, since the seal is bound to the cookie the request came with, and keeps the conversation
-    * (`ConversationRouter.keep`).
+  /** What the request names belongs to another cell, and goes there: the edge that forwarded the request makes the second hop (`CellHandoff`,
+    * `HandoffDirective`). The controller that took the request seals it, since the seal is bound to the cookie the request came with, keeps this
+    * cell's conversation (`ConversationRouter.keep`) and answers with the directive.
     *
-    * @param conversation the conversation as it stands, which the seal is made of
+    * @param home the cell it is handed to
+    * @param handed what is handed, and what only that kind of handoff carries
     */
-  case class Handoff(home: RoutingKey.CellId, credential: Either[Email, Phone], conversation: ConversationRecord) extends Render
+  case class Handoff(home: RoutingKey.CellId, handed: Handoff.Handed) extends Render
 
-  /** What was submitted names a user another cell holds, and is to be checked there: the browser repeats the submission
-    * in `home` (`CellHandoff`, versolauth/versola#1048). The controller that took the submission seals it, since the
-    * seal is bound to the cookie the request came with, and then keeps this cell's conversation
-    * (`ConversationRouter.keep`).
-    *
-    * @param passkeyRequest the assertion request a passkey submission answered
-    */
-  case class Elsewhere(home: RoutingKey.CellId, passkeyRequest: Option[String]) extends Render
+  object Handoff:
+    sealed trait Handed:
+      /** What the seal says it is for. */
+      def purpose: CellHandoff.Purpose = this match
+        case _: Address => CellHandoff.Purpose.Address
+        case _: Submission => CellHandoff.Purpose.Submission
+        case _: Registration => CellHandoff.Purpose.Registration
 
-  /** The credential was verified in this cell, which does not take users (versolauth/versola#1052): the verified registration is
-    * handed to `home`, which does. The controller that took the submission seals it, since the seal is bound to the cookie the
-    * request came with, and then keeps this cell's conversation (`ConversationRouter.keep`) and answers with the directive.
-    *
-    * @param conversation the conversation as it stands (its version is the current one, which keeping it needs)
-    */
-  case class RegistrationElsewhere(home: RoutingKey.CellId, registered: CellHandoff.Registered, conversation: ConversationRecord) extends Render
+      /** The conversation the seal is made of, when the handoff names one; a submission is sealed from the one its controller read. */
+      def sealedFrom: Option[ConversationRecord] = this match
+        case address: Address => Some(address.conversation)
+        case _: Submission => None
+        case registration: Registration => Some(registration.conversation)
+
+    /** The user of the address typed is held by another cell: the sign-in starts again there, knowing its user.
+      *
+      * @param conversation the conversation as it stands, which the seal is made of
+      */
+    case class Address(credential: Either[Email, Phone], conversation: ConversationRecord) extends Handed
+
+    /** What was submitted names a user another cell holds, and is to be checked there: the submission is repeated in that cell
+      * (versolauth/versola#1048).
+      *
+      * @param passkeyRequest the assertion request a passkey submission answered
+      */
+    case class Submission(passkeyRequest: Option[String]) extends Handed
+
+    /** The credential was verified in this cell, which does not take users (versolauth/versola#1052): the verified registration is
+      * handed to the cell that does.
+      *
+      * @param conversation the conversation as it stands (its version is the current one, which keeping it needs)
+      */
+    case class Registration(registered: CellHandoff.Registered, conversation: ConversationRecord) extends Handed
 
   case class StepPassed(record: ConversationRecord) extends Decision
 

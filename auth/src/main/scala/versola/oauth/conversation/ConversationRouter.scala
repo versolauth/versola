@@ -47,8 +47,7 @@ trait ConversationRouter:
     * ([[ConversationResult.Handoff]]), which the browser is never sent to. False when another request ended it already. */
   def end(authId: AuthId, conversation: ConversationRecord): Task[Boolean]
 
-  /** Keeps the conversation of a submission that was handed to another cell ([[ConversationResult.Handoff]], [[ConversationResult.Elsewhere]],
-    * [[ConversationResult.RegistrationElsewhere]]) as it is, under a new version. The browser keeps its cookie and so its way back: when the cell
+  /** Keeps the conversation of a submission that was handed to another cell ([[ConversationResult.Handoff]]) as it is, under a new version. The browser keeps its cookie and so its way back: when the cell
     * it was handed to cannot take the sign-in, the person is where they were. The new version is the claim on the handoff: of two requests
     * that submit the same thing at once only one writes, and only that one is sent on, so that there are never two seals for one password or
     * one passkey assertion. False when another request wrote first. */
@@ -573,7 +572,7 @@ object ConversationRouter:
       * step or successful completion.
       *
       * Where the directory refuses the registration because this cell does not take users, the verified registration is handed
-      * to the cell that does (`ConversationResult.RegistrationElsewhere`, sealed by the controller); when `handed`, it was handed here
+      * to the cell that does (`ConversationResult.Handoff.Registration`, sealed by the controller); when `handed`, it was handed here
       * already and is not handed on again.
       */
     private def withVerifiedRegistrationUser(
@@ -626,12 +625,14 @@ object ConversationRouter:
         case (Some(_), None) => cannot("illegal_state", "a registration was refused after a code that was not recorded")
         case (Some(cell), Some(verified)) =>
           configService.get(conversation.clientId).map: client =>
-            ConversationResult.RegistrationElsewhere(
+            ConversationResult.Handoff(
               home = cell,
-              registered = CellHandoff.Registered(credential = credential, verified = verified, tenantId = client.tenantId),
-              // The record as it is stored: the step after the code was passed is advanced in memory only, and the conversation is kept for
-              // the person to submit the same code again where the handoff fails. Kept advanced, each of those would move it one step on.
-              conversation = conversation.copy(registrationStep = conversation.registrationStep.map(_ - 1)),
+              handed = ConversationResult.Handoff.Registration(
+                registered = CellHandoff.Registered(credential = credential, verified = verified, tenantId = client.tenantId),
+                // The record as it is stored: the step after the code was passed is advanced in memory only, and the conversation is kept for
+                // the person to submit the same code again where the handoff fails. Kept advanced, each of those would move it one step on.
+                conversation = conversation.copy(registrationStep = conversation.registrationStep.map(_ - 1)),
+              ),
             )
 
     /** Render the pending registration step, or finish once the flow is exhausted.
@@ -689,7 +690,7 @@ object ConversationRouter:
             case Left(unavailable) => ZIO.succeed(unavailable)
             case Right(Some(home)) =>
               // Sealed by the controller, which has the browser's cookie the seal is bound to, and which keeps this conversation then (`keep`).
-              ZIO.succeed(ConversationResult.Handoff(home = home, credential = credential, conversation = conversation))
+              ZIO.succeed(ConversationResult.Handoff(home, ConversationResult.Handoff.Address(credential = credential, conversation = conversation)))
             case Right(None) => afterUnknownCredential(authId, conversation, credential, proof)
 
     private def identifiedByCredential(
@@ -760,7 +761,7 @@ object ConversationRouter:
                     Observability.setError(directoryErrorCode(cause)).as(Some(ConversationResult.ServiceUnavailable)),
                 {
                   // The conversation is kept by the controller once the seal is made (`keep`).
-                  case Some(cell) if cell != own => ZIO.some(ConversationResult.Elsewhere(cell, passkeyRequest))
+                  case Some(cell) if cell != own => ZIO.some(ConversationResult.Handoff(cell, ConversationResult.Handoff.Submission(passkeyRequest)))
                   case _ => ZIO.none
                 },
               )

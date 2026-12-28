@@ -309,7 +309,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.directory.homeOfLogin.succeedsWith(Some(otherCell))
           (result, _) <- env.router.submit(authId, loginSubmission, None, None)
         yield assertTrue(
-          result == ConversationResult.Elsewhere(otherCell, None),
+          result == ConversationResult.Handoff(otherCell, ConversationResult.Handoff.Submission(None)),
           env.directory.homeOfLogin.calls == List(login),
           // kept by the controller, once the seal is made
           env.conversationRepository.delete.calls.isEmpty,
@@ -407,7 +407,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.directory.homeOfUser.succeedsWith(Some(otherCell))
           (result, _) <- env.router.submit(authId, assertion, None, None)
         yield assertTrue(
-          result == ConversationResult.Elsewhere(otherCell, Some(pendingRequest)),
+          result == ConversationResult.Handoff(otherCell, ConversationResult.Handoff.Submission(Some(pendingRequest))),
           env.directory.homeOfUser.calls == List(testUserId),
           env.conversationRepository.delete.calls.isEmpty,
           env.otpConversationService.finishPasskeyAssertion.calls.isEmpty,
@@ -885,7 +885,7 @@ object ConversationRouterSpec extends UnitSpecBase:
           _ <- env.directory.homeOfUser.succeedsWith(Some(otherCell))
           (result, _) <- env.router.submit(authId, assertion, None, None)
         yield assertTrue(
-          result == ConversationResult.Elsewhere(otherCell, Some(pendingRequest)),
+          result == ConversationResult.Handoff(otherCell, ConversationResult.Handoff.Submission(Some(pendingRequest))),
           env.directory.homeOfUser.calls == List(testUserId),
           env.otpConversationService.finishPasskeyAssertion.calls.isEmpty,
         )
@@ -986,7 +986,10 @@ object ConversationRouterSpec extends UnitSpecBase:
         (result, _) <- env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None)
       yield assertTrue(
         // the conversation as it is stored: the step after the code is advanced in memory only, and is not what is kept
-        result == ConversationResult.RegistrationElsewhere(otherCell, handedRegistration, codeTyped),
+        result == ConversationResult.Handoff(
+          otherCell,
+          ConversationResult.Handoff.Registration(registered = handedRegistration, conversation = codeTyped),
+        ),
         env.otpConversationService.offerSetPassword.calls.isEmpty,
         env.otpConversationService.accessDenied.calls.isEmpty,
         // kept by the controller, once the seal is made
@@ -1000,7 +1003,7 @@ object ConversationRouterSpec extends UnitSpecBase:
       val env = Env(TestEnvConfig.cellCoreConfig)
       def submitted = env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None).map(_._1)
       def keptOf(result: ConversationResult.Render) = result match
-        case elsewhere: ConversationResult.RegistrationElsewhere => elsewhere.conversation
+        case ConversationResult.Handoff(_, registration: ConversationResult.Handoff.Registration) => registration.conversation
         case other => throw IllegalStateException(s"not handed over: $other")
       for
         _ <- env.otpConversationService.find.succeedsWith(Some(codeTyped))
@@ -1273,7 +1276,10 @@ object ConversationRouterSpec extends UnitSpecBase:
           prepared = env.otpConversationService.prepareInitialOtp.times
           registrations = env.otpConversationService.startRegistration.times
         yield assertTrue(
-          result == ConversationResult.Handoff(home = home, credential = Left(submission.email), conversation = emailRecord),
+          result == ConversationResult.Handoff(
+            home,
+            ConversationResult.Handoff.Address(credential = Left(submission.email), conversation = emailRecord),
+          ),
           env.conversationRepository.delete.calls.isEmpty,
           env.conversationRepository.overwrite.calls.isEmpty,
           prepared == 0,
@@ -1448,7 +1454,10 @@ object ConversationRouterSpec extends UnitSpecBase:
           heldInY <- typedInX
           nobodyHashY <- typedInX
         yield assertTrue(
-          heldInY._1 == ConversationResult.Handoff(home = otherCell, credential = Left(email), conversation = emailOtpRecord),
+          heldInY._1 == ConversationResult.Handoff(
+            otherCell,
+            ConversationResult.Handoff.Address(credential = Left(email), conversation = emailOtpRecord),
+          ),
           heldInY == nobodyHashY,
         )
       },

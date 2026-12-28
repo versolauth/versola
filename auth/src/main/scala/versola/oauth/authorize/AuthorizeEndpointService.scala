@@ -369,7 +369,7 @@ object AuthorizeEndpointService:
       // conversation, that no browser has the cookie of), not the first step of it.
       def hinted(submitted: Task[(ConversationResult.Render, ConversationRecord)]): Task[AuthorizeResponse] =
         submitted.map:
-          case (ConversationResult.Handoff(home, credential, conversation), _) =>
+          case (ConversationResult.Handoff(home, ConversationResult.Handoff.Address(credential, conversation)), _) =>
             response match
               case AuthorizeResponse.Initialize(authId) => AuthorizeResponse.HandedOff(home, credential, authId, conversation)
               case other => other

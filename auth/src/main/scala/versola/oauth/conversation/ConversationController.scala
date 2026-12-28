@@ -180,46 +180,13 @@ object ConversationController extends Controller:
           case _ => false
         response <- result match
           // Handed to the edge that forwards the request, which makes the second hop; the answer is not the browser's and is not shaped for a script.
-          case ConversationResult.Handoff(home, credential, conversation) =>
+          case ConversationResult.Handoff(home, handed) =>
             handOver(
               request = request,
               authId = cookie.authId,
-              record = conversation,
+              record = handed.sealedFrom.getOrElse(record),
               home = home,
-              purpose = CellHandoff.Purpose.Address,
-              credential = Some(credential),
-              registered = None,
-              passkeyRequest = None,
-              inline = inline,
-              raw = raw,
-              uiLocale = uiLocale,
-              ip = ip,
-            )
-          case ConversationResult.Elsewhere(home, passkeyRequest) =>
-            handOver(
-              request = request,
-              authId = cookie.authId,
-              record = record,
-              home = home,
-              purpose = CellHandoff.Purpose.Submission,
-              credential = None,
-              registered = None,
-              passkeyRequest = passkeyRequest,
-              inline = inline,
-              raw = raw,
-              uiLocale = uiLocale,
-              ip = ip,
-            )
-          case ConversationResult.RegistrationElsewhere(home, registered, conversation) =>
-            handOver(
-              request = request,
-              authId = cookie.authId,
-              record = conversation,
-              home = home,
-              purpose = CellHandoff.Purpose.Registration,
-              credential = Some(registered.credential),
-              registered = Some(registered),
-              passkeyRequest = None,
+              handed = handed,
               inline = inline,
               raw = raw,
               uiLocale = uiLocale,
@@ -227,7 +194,7 @@ object ConversationController extends Controller:
             )
           case rendered => conversationRenderService.renderSubmit(rendered, record, uiLocale)
       yield result match
-        case _: (ConversationResult.Handoff | ConversationResult.Elsewhere | ConversationResult.RegistrationElsewhere) => response
+        case _: ConversationResult.Handoff => response
         case _ =>
           body match
             case request: CodeRequest if request.proof != ProofInput.NoScript => forScript(result, response)
@@ -256,15 +223,19 @@ object ConversationController extends Controller:
       authId: AuthId,
       record: ConversationRecord,
       home: RoutingKey.CellId,
-      purpose: CellHandoff.Purpose,
-      credential: Option[Either[Email, Phone]],
-      registered: Option[CellHandoff.Registered],
-      passkeyRequest: Option[String],
+      handed: ConversationResult.Handoff.Handed,
       inline: Boolean,
       raw: Chunk[Byte],
       uiLocale: Option[String],
       ip: Option[String],
   ): ZIO[CellHandoff & ConversationRouter & ConversationRenderService & OAuthConfigurationService, Throwable | Error, Response] =
+    val purpose = handed.purpose
+    // The address is the login hint of an `address` seal only: the conversation that starts for it knows its user. A registration carries the credential it verified
+    // in `registered`, and a conversation that began knowing the user would skip the check that the address is not held (a held address is refused).
+    val (loginHint, registered, passkeyRequest) = handed match
+      case address: ConversationResult.Handoff.Address => (Some(address.credential), None, None)
+      case submission: ConversationResult.Handoff.Submission => (None, None, submission.passkeyRequest)
+      case registration: ConversationResult.Handoff.Registration => (None, Some(registration.registered), None)
     for
       render <- ZIO.service[ConversationRenderService]
       // The redirect URI as the client registered it, which is what the cell that takes the request accepts (`CellHandoff.withRegisteredRedirect`).
@@ -283,10 +254,8 @@ object ConversationController extends Controller:
                 CellHandoff.Sealing(
                   to = home,
                   purpose = purpose,
-                  // The address is the login hint of an `address` seal only: the conversation that starts for it knows its user. A registration carries the credential it verified
-                  // in `registered`, and a conversation that began knowing the user would skip the check that the address is not held (a held address is refused).
                   params = CellHandoff.withRegisteredRedirect(
-                    CellHandoff.paramsOf(record, credential.filter(_ => purpose == CellHandoff.Purpose.Address)),
+                    CellHandoff.paramsOf(record, loginHint),
                     registeredRedirects,
                   ),
                   pushed = false,
