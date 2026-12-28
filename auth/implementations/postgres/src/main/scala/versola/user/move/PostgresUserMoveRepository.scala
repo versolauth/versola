@@ -8,7 +8,7 @@ import versola.user.PostgresUserRepository
 import versola.user.model.UserId
 import versola.user.move.UserMoveDocument.*
 import versola.user.move.UserMoveRepository.{ArrivalEvent, Completed, MovedOut, OwedArrival, Written}
-import versola.util.postgres.{BasicCodecs, Fragments}
+import versola.util.postgres.{BasicCodecs, Fragments, Pipeline, Step}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import zio.json.*
 import zio.json.ast.Json
@@ -40,48 +40,60 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
 
   /** The rows of the user for the move `moveId`, those refresh tokens that have not expired at `liveAt` (all of them with none). */
   private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[UserMoveDocument] =
-    sql"""SELECT id, email, phone, login, claims, to_jsonb(ui_locales), last_version FROM users WHERE id = $userId"""
-      .query[User].run().headOption.map: user =>
-        UserMoveDocument(
-          version = Version,
-          userId = userId,
-          moveId = moveId,
-          user = user,
-          passwords =
-            sql"SELECT id, password, salt, created_at, expires_at FROM user_passwords WHERE user_id = $userId ORDER BY id".query[
-              Password,
-            ].run().toList,
-          passkeys = sql"""SELECT id, public_key, signature_counter, device_type, backed_up, backup_eligible, to_jsonb(transports),
-                                  attestation_object, client_data_json, aaguid, name, last_used_at, created_at, updated_at
-                           FROM passkeys WHERE user_id = $userId ORDER BY created_at, id""".query[Passkey].run().toList,
-          roles = sql"SELECT tenant_id, role_id FROM user_roles WHERE user_id = $userId ORDER BY tenant_id, role_id".query[Role].run().toList,
-          consents = sql"SELECT client_id, to_jsonb(scope), granted_at, expires_at FROM user_consents WHERE user_id = $userId ORDER BY client_id"
-            .query[Consent].run().toList,
-          refreshTokens =
-            sql"""SELECT id, family_id, rotated_at, idempotency_key, COALESCE(retired_by_carry_over, FALSE), session_id, public_session_id, client_id,
-                                       to_jsonb(audience), to_jsonb(scope), issued_at, expires_at, requested_claims, to_jsonb(ui_locales),
-                                       nonce, acr, amr, auth_time, cnf, to_jsonb(authorization_details)
-                                FROM refresh_tokens
-                                WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
-                                ORDER BY issued_at, id""".query[RefreshToken].run().toList,
-          // A session is carried if it is usable at `liveAt` by both of its expiries: one that ended (expired in place, or idle) is not,
-          // and a logout or an administrator's force-logout ends a session by setting `expires_at`, so what it ended does not come back.
-          sessions = sql"""SELECT id, public_id, clients, user_agent_id, created_at, amr, expires_at, idle_expires_at
-                           FROM sso_sessions
-                           WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR
-                             (expires_at > $liveAt::timestamptz AND (idle_expires_at IS NULL OR idle_expires_at > $liveAt::timestamptz)))
-                           ORDER BY created_at, id""".query[Session].run().toList,
-          // Every remembered device that is still remembered, with or without a live session: it is what recognises the browser at the next sign-in.
-          userAgents = sql"""SELECT id, platform, os, browser, version, raw, created_at, expires_at
-                             FROM user_agents
-                             WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
-                             ORDER BY created_at, id""".query[UserAgent].run().toList,
-          // The revocations of the user that still refuse something: a token revoked here must stay revoked where the user goes.
-          revocations = sql"""SELECT revoked_key, expires_at, issued_before, cause, tenant_id
-                              FROM auth_revocations
-                              WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
-                              ORDER BY revoked_key""".query[Revocation].run().toList,
-        )
+    // Nine tables, one message ([[Pipeline]]): a user is read twice in a move (the export, and the check before the completion), and a cell
+    // that is drained reads every user it holds. Each statement is the one that was sent alone before, so the rows and their order, and with
+    // them the digest of the document, are the same.
+    val user = Step.query[User](sql"SELECT id, email, phone, login, claims, to_jsonb(ui_locales), last_version FROM users WHERE id = $userId")
+    val passwords =
+      Step.query[Password](sql"SELECT id, password, salt, created_at, expires_at FROM user_passwords WHERE user_id = $userId ORDER BY id")
+    val passkeys = Step.query[Passkey](sql"""SELECT id, public_key, signature_counter, device_type, backed_up, backup_eligible, to_jsonb(transports),
+                                                    attestation_object, client_data_json, aaguid, name, last_used_at, created_at, updated_at
+                                             FROM passkeys WHERE user_id = $userId ORDER BY created_at, id""")
+    val roles = Step.query[Role](sql"SELECT tenant_id, role_id FROM user_roles WHERE user_id = $userId ORDER BY tenant_id, role_id")
+    val consents = Step.query[Consent](
+      sql"SELECT client_id, to_jsonb(scope), granted_at, expires_at FROM user_consents WHERE user_id = $userId ORDER BY client_id",
+    )
+    val refreshTokens = Step.query[RefreshToken](
+      sql"""SELECT id, family_id, rotated_at, idempotency_key, COALESCE(retired_by_carry_over, FALSE), session_id, public_session_id, client_id,
+                   to_jsonb(audience), to_jsonb(scope), issued_at, expires_at, requested_claims, to_jsonb(ui_locales),
+                   nonce, acr, amr, auth_time, cnf, to_jsonb(authorization_details)
+            FROM refresh_tokens
+            WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+            ORDER BY issued_at, id""",
+    )
+    // A session is carried if it is usable at `liveAt` by both of its expiries: one that ended (expired in place, or idle) is not,
+    // and a logout or an administrator's force-logout ends a session by setting `expires_at`, so what it ended does not come back.
+    val sessions = Step.query[Session](sql"""SELECT id, public_id, clients, user_agent_id, created_at, amr, expires_at, idle_expires_at
+                                             FROM sso_sessions
+                                             WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR
+                                               (expires_at > $liveAt::timestamptz AND (idle_expires_at IS NULL OR idle_expires_at > $liveAt::timestamptz)))
+                                             ORDER BY created_at, id""")
+    // Every remembered device that is still remembered, with or without a live session: it is what recognises the browser at the next sign-in.
+    val userAgents = Step.query[UserAgent](sql"""SELECT id, platform, os, browser, version, raw, created_at, expires_at
+                                                 FROM user_agents
+                                                 WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+                                                 ORDER BY created_at, id""")
+    // The revocations of the user that still refuse something: a token revoked here must stay revoked where the user goes.
+    val revocations = Step.query[Revocation](sql"""SELECT revoked_key, expires_at, issued_before, cause, tenant_id
+                                                   FROM auth_revocations
+                                                   WHERE user_id = $userId AND ($liveAt::timestamptz IS NULL OR expires_at > $liveAt::timestamptz)
+                                                   ORDER BY revoked_key""")
+    val rows = Pipeline.run(List(user, passwords, passkeys, roles, consents, refreshTokens, sessions, userAgents, revocations))
+    rows(user).headOption.map: found =>
+      UserMoveDocument(
+        version = Version,
+        userId = userId,
+        moveId = moveId,
+        user = found,
+        passwords = rows(passwords).toList,
+        passkeys = rows(passkeys).toList,
+        roles = rows(roles).toList,
+        consents = rows(consents).toList,
+        refreshTokens = rows(refreshTokens).toList,
+        sessions = rows(sessions).toList,
+        userAgents = rows(userAgents).toList,
+        revocations = rows(revocations).toList,
+      )
 
   override def read(userId: UserId, moveId: UUID, liveAt: Instant): Task[Option[UserMoveDocument]] =
     // One snapshot for every table: a write that lands between two reads must not be half in the document.
