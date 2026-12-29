@@ -414,7 +414,7 @@ object OutboundGuard:
     * connection was reset or the pipe broken (`NativeIoException`, `SocketException`) when the reset was. Looks through the causes, since a
     * client may wrap what Netty raised. Not a timeout and not a failure to connect: neither says the connection had been closed.
     */
-  private[http] def isClosedConnection(failure: Any): Boolean =
+  private[versola] def isClosedConnection(failure: Any): Boolean =
     @scala.annotation.tailrec
     def look(t: Throwable, depth: Int): Boolean = t match
       case null => false

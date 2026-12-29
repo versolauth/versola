@@ -8,14 +8,14 @@ import versola.central.configuration.roles.RoleId
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.{CellId, CellRegistry}
 import versola.util.audit.AuditContext
-import versola.util.http.Observability
+import versola.util.http.{Observability, OutboundGuard}
 import versola.util.{Email, Patch, Phone}
 import zio.Duration
 import zio.http.{Body, Client, Header, MediaType, Method, QueryParams, Request, Response, Status, URL}
 import zio.json.ast.Json
 import zio.json.{DecoderOps, EncoderOps, JsonCodec, JsonDecoder}
 import zio.schema.codec.JsonCodec.zioJsonBinaryCodec
-import zio.{Chunk, IO, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
+import zio.{Chunk, Clock, IO, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
 
 import java.io.IOException
 import java.time.Instant
@@ -772,8 +772,21 @@ object AuthClient:
 
     /** A call of a move: a status that is not a success fails with [[AuthClient.CellRefused]], which carries the status and the
       * `error` code of the body, nothing else of it, and is not logged here (the processor of the move reports it once). A cell that has not
-      * answered within `limit` (the whole call: the token, the connection, the body) fails it with [[AuthClient.CellTimedOut]]. */
+      * answered within `limit` (the whole call: the token, the connection, the body) fails it with [[AuthClient.CellTimedOut]].
+      *
+      * So does one whose connection the client closed for carrying nothing ([[Observability.clientIdleTimeout]]) when `limit` is
+      * longer than that: the cell took the request and said nothing for all that time, which is not answering, and reported as a
+      * closed connection it would be counted as a failure of the step, not as a cell that is silent. A connection closed sooner
+      * (a cell that restarted) stays the failure it is. */
     private def moveCall[A](request: Request, limit: Duration, missingIsDone: Boolean = false)(success: Response => Task[A]): Task[A] =
+      Clock.instant.flatMap: began =>
+        moveAnswer(request, limit, missingIsDone)(success).catchSome:
+          case closed if OutboundGuard.isClosedConnection(closed) =>
+            Clock.instant.flatMap: now =>
+              val waited = Duration.fromInterval(began, now)
+              ZIO.fail(if waited.compareTo(Observability.clientIdleTimeout) >= 0 then AuthClient.CellTimedOut(waited) else closed)
+
+    private def moveAnswer[A](request: Request, limit: Duration, missingIsDone: Boolean)(success: Response => Task[A]): Task[A] =
       executeUnbounded(request): response =>
         response.status match
           case Status.NotFound if missingIsDone => success(response)

@@ -3905,7 +3905,7 @@ paths:
         `503` `cell_unavailable` with the name of the cell. A `shadow` entry, and an entry of a kind no cell counts (`ip`, `cidr`,
         `email_domain`), needs one auth to validate it, whichever answers, so an address can be denied while a cell is down.
 
-        No cell can measure a network, so an enforcing `deny` of a `cidr` wider than `/16` (IPv4) or `/32` (IPv6) is refused
+        No cell can measure a network, so an enforcing `deny` of an IPv4 `cidr` wider than `/16` is refused
         (`400`) unless the same entry (list, value, tenant) has been a `shadow` one for an hour, or the body says
         `acknowledgeUnmeasured: true`. The operator's `/antifraud/global/lists` holds to the same rule.
         Needs `antifraud:manage`.
@@ -8995,7 +8995,7 @@ components:
             what is left is passkeys, roles or core data; repeating does not change it: reduce those and move the user again. `arrive_blocked`: a `413` with no
             code of the cell's: something between central and the cell (a proxy, a gateway) refused the size of the request; check its body-size limit on that path
             (arrivals are up to 3 MiB). `envelope_busy`: the cell answered `503 envelope_busy` (an envelope of the user is being made or read there); retried after a short wait and
-            not counted as an attempt, like `depart_busy`. `cell_timeout`: the cell did not answer within `user-moves.call-timeout` (10 s; `transfer-timeout`, 60 s, for the call that
+            not counted as an attempt, like `depart_busy`. `cell_timeout`: the cell did not answer within `user-moves.call-timeout` (10 s; `transfer-timeout`, 45 s, for the call that
             carries the rows); retried like `cell_unavailable`. Of these `arrive_too_large`, `arrive_blocked`, `export_too_large`, `target_has_user`, `arrive_rejected` end the move
             at once (they are permanent: more attempts would give the same answer), and `invalid_document` is tried again as before; `invalid_document`: the rows do not fit the new cell's configuration (a role, client or
             scope it does not have). `keep_failed`: after the flip, the new cell did not confirm that it keeps the arrival; when it answers that it has no
@@ -9690,7 +9690,7 @@ components:
         acknowledgeUnmeasured:
           type: boolean
           description: |
-            For an enforcing `deny` of a `cidr` wider than `/16` (IPv4) or `/32` (IPv6): the admin takes it that nothing measured
+            For an enforcing `deny` of an IPv4 `cidr` wider than `/16`: the admin takes it that nothing measured
             how many clients it refuses, and it is stored at once. Without it such an entry is `400` until the same entry
             has been a `shadow` one for an hour. Ignored for any other entry. Defaults to `false`.
         userId: { $ref: '#/components/schemas/UserId' }

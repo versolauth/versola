@@ -39,7 +39,9 @@ import java.time.Instant
   * @param callTimeout how long one call of central to a cell that moves little (the departure, the keep, the completion, the cancel, the discard, the
   *   fingerprints, the summary of the departures) may take before it is given up as `cell_timeout`
   * @param transferTimeout the same for a call that carries the user's rows or a batch of tombstones (the export, the arrival, the export and the import
-  *   of the tombstones): an arrival is up to 3 MiB (the limit of `auth`), which a slow link needs longer for than a call of a few bytes
+  *   of the tombstones): an arrival is up to 3 MiB (the limit of `auth`), which a slow link needs longer for than a call of a few bytes. The default
+  *   is below the 50 s after which the HTTP client closes a connection that carries nothing, so a cell that takes the request and stays silent is
+  *   given up at this time; a longer value helps a link that is slow but moving, and a silent cell is then given up at those 50 s
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,
@@ -58,7 +60,7 @@ case class UserMoveSettings(
     formerCellsBatch: Int = 500,
     cellStatusTtl: Duration = Duration.fromSeconds(15),
     callTimeout: Duration = Duration.fromSeconds(10),
-    transferTimeout: Duration = Duration.fromSeconds(60),
+    transferTimeout: Duration = Duration.fromSeconds(45),
 ):
   /** A move parked at `flipped`: the target keeps saying it has no arrival to keep (`keep_failed`), `maxAttempts` times, and the processor tries again only
     * every [[parkedFor]] ([[UserMoveProcessor]]). The same move shows in `GET /users/moves` and in `central_user_moves{phase="flipped"}`, and is what

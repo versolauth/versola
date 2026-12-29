@@ -69,7 +69,7 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
         set <- load("""user-moves { call-timeout = "3 seconds", transfer-timeout = "2 minutes", lease = "5 minutes" }""")
       yield assertTrue(
         defaults.userMoves.callTimeout == 10.seconds,
-        defaults.userMoves.transferTimeout == 60.seconds,
+        defaults.userMoves.transferTimeout == 45.seconds,
         set.userMoves.callTimeout == 3.seconds,
         set.userMoves.transferTimeout == 2.minutes,
         set.userMoves.maxAttempts == UserMoveSettings().maxAttempts,

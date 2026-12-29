@@ -1,5 +1,6 @@
 package versola.central.users
 
+import io.netty.handler.codec.PrematureChannelClosureException
 import versola.central.antifraud.*
 import versola.central.audit.{AuthAuditError, CentralAudit, UserAuditEventsQuery}
 import versola.central.configuration.clients.ClientId
@@ -208,7 +209,13 @@ object AuthClientSpec extends ZIOSpecDefault:
 
   // ── A call of a move is given a time ───────────────────────────────────────
   /** A cell that takes the request and never answers. */
-  private val hangingDriver: ZClient.Driver[Any, Scope, Throwable] = new ZClient.Driver[Any, Scope, Throwable]:
+  private val hangingDriver: ZClient.Driver[Any, Scope, Throwable] = answering(ZIO.never)
+
+  /** A cell that takes the request and says nothing until the client closes the connection for carrying nothing, `after` the request. */
+  private def closedAfter(after: Duration): ZClient.Driver[Any, Scope, Throwable] =
+    answering(ZIO.sleep(after) *> ZIO.fail(PrematureChannelClosureException("channel gone inactive with 1 missing response(s)")))
+
+  private def answering(answer: ZIO[Scope, Throwable, Response]): ZClient.Driver[Any, Scope, Throwable] = new ZClient.Driver[Any, Scope, Throwable]:
     override def request(
         version: Version,
         method: Method,
@@ -217,7 +224,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         body: Body,
         sslConfig: Option[ClientSSLConfig],
         proxy: Option[Proxy],
-    )(using trace: Trace): ZIO[Scope, Throwable, Response] = ZIO.never
+    )(using trace: Trace): ZIO[Scope, Throwable, Response] = answer
 
     override def socket[Env1 <: Any](
         version: Version,
@@ -230,17 +237,19 @@ object AuthClientSpec extends ZIOSpecDefault:
   private val moveId = java.util.UUID.fromString("00000000-0000-7000-8000-0000000000a1")
   private val timeouts = AuthClient.Timeouts(call = 2.seconds, transfer = 7.seconds)
 
-  private def hangingClient: UIO[AuthClient] =
+  private def hangingClient: UIO[AuthClient] = clientOf(hangingDriver, timeouts)
+
+  private def clientOf(driver: ZClient.Driver[Any, Scope, Throwable], limits: AuthClient.Timeouts): UIO[AuthClient] =
     ZIO.succeed(
       AuthClient.Impl(
-        ZClient.fromDriver(hangingDriver),
+        ZClient.fromDriver(driver),
         TestCentralConfig.config.auth.url,
         new AuthTokenService:
           override def getToken(audience: String): Task[String] = ZIO.succeed("token")
           override def refreshToken(audience: String): Task[String] = ZIO.succeed("token")
         ,
         "auth",
-        timeouts,
+        limits,
       ),
     )
 
@@ -250,7 +259,7 @@ object AuthClientSpec extends ZIOSpecDefault:
       assertTrue(
         AuthClient.Timeouts.of(settings) == AuthClient.Timeouts(call = settings.callTimeout, transfer = settings.transferTimeout),
         settings.callTimeout == 10.seconds,
-        settings.transferTimeout == 60.seconds,
+        settings.transferTimeout == 45.seconds,
       )
     },
     test("a call that is not answered fails with CellTimedOut after the time of a call, and not before") {
@@ -305,6 +314,27 @@ object AuthClientSpec extends ZIOSpecDefault:
         _ <- TestClock.adjust(5.seconds)
         exits <- ZIO.foreach(List(exporting, arrive))(_.join)
       yield assertTrue(stillWaiting.forall(_.isEmpty), exits.forall(_ == Exit.fail(AuthClient.CellTimedOut(7.seconds))))
+    },
+    test("an arrival given longer than the client keeps a silent connection is a cell that did not answer when the client closes it") {
+      for
+        client <- clientOf(closedAfter(Observability.clientIdleTimeout), AuthClient.Timeouts(call = 2.seconds, transfer = 2.minutes))
+        arrive <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit.fork
+        _ <- TestClock.adjust(49.seconds)
+        early <- arrive.poll
+        _ <- TestClock.adjust(1.second)
+        exit <- arrive.join
+      yield assertTrue(early.isEmpty, exit == Exit.fail(AuthClient.CellTimedOut(50.seconds)))
+    },
+    test("a connection closed sooner than that is the failure it is, not a cell that did not answer: a cell that restarted") {
+      for
+        client <- clientOf(closedAfter(5.seconds), AuthClient.Timeouts(call = 2.seconds, transfer = 2.minutes))
+        arrive <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit.fork
+        _ <- TestClock.adjust(5.seconds)
+        exit <- arrive.join
+      yield assertTrue(exit.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[PrematureChannelClosureException]))
+    },
+    test("the default time of a transfer is shorter than the client keeps a silent connection, so a silent cell is told by the timeout") {
+      assertTrue(UserMoveSettings().transferTimeout.compareTo(Observability.clientIdleTimeout) < 0)
     },
   )
 

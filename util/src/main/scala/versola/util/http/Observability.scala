@@ -545,6 +545,13 @@ object Observability:
 
   final val defaultClientBodyReadTimeout: Duration = 30.seconds
 
+  /** How long a connection of the shared client may carry no byte in either direction before the client closes it: zio-http's own
+    * default, named here because a call that waits longer than this for an answer never sees its own timeout. It fails at this
+    * point with the connection closed, which a caller that tells "did not answer" from "refused" has to read as the former
+    * (`AuthClient`'s calls of a user move do).
+    */
+  final val clientIdleTimeout: Duration = 50.seconds
+
   /** Resolves one of those bounds from its raw value (`None` when unset). Pure, so it can be tested without the environment. */
   def clientTimeout(raw: Option[String], default: Duration): Option[Duration] =
     raw.map(_.trim.toLowerCase) match
@@ -562,6 +569,7 @@ object Observability:
       ssl = Some(clientTrust),
       connectionTimeout = clientConnectTimeout,
       bodyReadTimeout = clientBodyReadTimeout,
+      idleTimeout = Some(clientIdleTimeout),
     )
 
   def clientConfig(poolSize: Int): ZClient.Config = clientConfig(ConnectionPoolConfig.Fixed(poolSize))
