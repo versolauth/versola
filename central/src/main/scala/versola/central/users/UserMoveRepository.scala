@@ -87,6 +87,11 @@ trait UserMoveRepository:
     * the lease ran out, or one that went into a backoff, is not changed. `false` when it was not changed. */
   def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean]
 
+  /** Renews the lease of the instance that is in the middle of a step: `notBefore` becomes `until`. Under the same guard as [[release]]: only the
+    * move `moveId`, unfinished, whose `notBefore` is still `leasedUntil`. `false` when it was not changed: the step has written a lease of its own
+    * since, or the move is another instance's, in a backoff or finished. */
+  def renew(userId: UserId, moveId: UUID, leasedUntil: Instant, until: Instant): Task[Boolean]
+
   /** The flip, in one transaction: the directory row of the user is given to `move.toCell` only if it still names `move.fromCell`,
     * and the move goes from `Arrived` to `Flipped` with it, and the cell the user left is recorded as left at `now` (see
     * [[formerCells]]). Either all of it changes or none of it does. Of the move `moveId` only: [[FlipResult.NotArrived]] for another. */

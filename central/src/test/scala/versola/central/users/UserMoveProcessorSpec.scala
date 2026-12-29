@@ -307,6 +307,60 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           next.map(m => (m.moveId, m.phase)) == Vector((moveId, MovePhase.Exported)),
         )
       },
+      test("a step that runs longer than the lease stays this instance's: the lease is renewed while it runs, and another instance claims nothing") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          reached <- Promise.make[Nothing, Unit]
+          // the target takes the connection and does not answer for longer than the lease
+          _ <- f.client.arrive.returnsZIO(_ => reached.succeed(()) *> ZIO.never)
+          now <- Clock.instant
+          claimed <- f.moves.claimDue(now, 1, settings.lease)
+          pass <- f.processor.drive(claimed.head).fork
+          _ <- reached.await
+          _ <- TestClock.adjust(settings.lease.multipliedBy(3))
+          later <- Clock.instant
+          during <- f.moves.find(userId)
+          other <- f.moves.claimDue(later, 1, settings.lease)
+          _ <- pass.interrupt
+          next <- f.moves.claimDue(later, 1, settings.lease)
+        yield assertTrue(
+          during.exists(_.notBefore.isAfter(later)),
+          other.isEmpty,
+          // and the lease it ends as it stops is the renewed one, not the one the step wrote first
+          next.map(m => (m.moveId, m.phase)) == Vector((moveId, MovePhase.Exported)),
+        )
+      },
+      test("a move whose instance is gone is another's when the lease runs out, not before: nothing renews it") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          now <- Clock.instant
+          // claimed, and the instance died before it drove it
+          _ <- f.moves.claimDue(now, 1, settings.lease)
+          _ <- TestClock.adjust(settings.lease.minus(1.second))
+          before <- Clock.instant.flatMap(f.moves.claimDue(_, 1, settings.lease))
+          _ <- f.moves.find(userId).map(_.map(_.notBefore))
+          _ <- TestClock.adjust(settings.lease)
+          after <- Clock.instant.flatMap(f.moves.claimDue(_, 1, settings.lease))
+        yield assertTrue(before.isEmpty, after.map(_.moveId) == Vector(moveId))
+      },
+      test("a renewal does not outlive its step: a move left in a backoff is due when the backoff says, and no later") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          _ <- f.client.arrive.failsWith(RuntimeException("refused"))
+          now <- Clock.instant
+          claimed <- f.moves.claimDue(now, 1, settings.lease)
+          _ <- f.processor.drive(claimed.head)
+          failed <- f.moves.find(userId)
+          _ <- TestClock.adjust(settings.leaseRenewal.multipliedBy(5))
+          later <- f.moves.find(userId)
+        yield assertTrue(failed.exists(_.attempts == 1), later.map(_.notBefore) == failed.map(_.notBefore))
+      },
       // What a statement that waits for a row lock is: it cannot be interrupted, and the interruption takes effect when it returns (the repository
       // bounds that wait). The lease is ended then, and it is the one the step before wrote.
       test("a pass interrupted in a call that cannot be interrupted ends its lease once the call returns: the move is claimed at once") {

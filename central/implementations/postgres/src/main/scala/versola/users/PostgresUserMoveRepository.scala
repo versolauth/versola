@@ -211,6 +211,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       sql"""UPDATE user_moves SET not_before = $now
             WHERE user_id = $userId AND move_id = $moveId AND phase NOT IN ('done', 'failed') AND not_before = $leasedUntil""".update.run() > 0
 
+  override def renew(userId: UserId, moveId: UUID, leasedUntil: Instant, until: Instant): Task[Boolean] =
+    xa.connectMeasured("renew-user-move"):
+      sql"""UPDATE user_moves SET not_before = $until
+            WHERE user_id = $userId AND move_id = $moveId AND phase NOT IN ('done', 'failed') AND not_before = $leasedUntil""".update.run() > 0
+
   override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
     xa.transactMeasured("flip-user-move"):
       boundLockWait()

@@ -324,15 +324,36 @@ object UserMoveProcessor:
     private def driveHolding(move: UserMove, held: Ref[Instant]): Task[Unit] =
       def next(current: UserMove, steps: Int): Task[Unit] =
         for
-          leased <- leasedStep(current, held)
+          leased <- renewing(current, held)(leasedStep(current, held))
           stored <- repo.find(current.userId)
+          // what the pass holds now: the lease the step's last write set, or a renewal that came after it
+          until <- held.get
           _ <- (leased, stored) match
-            case (Some(until), Some(row)) if row.moveId == current.moveId && row.phase.unfinished && row.notBefore == until =>
+            case (Some(_), Some(row)) if row.moveId == current.moveId && row.phase.unfinished && row.notBefore == until =>
               if steps < MaxStepsPerPass then next(row, steps + 1)
               else Clock.instant.flatMap(now => repo.release(userId = row.userId, moveId = row.moveId, leasedUntil = until, now = now)).unit
             case _ => ZIO.unit
         yield ()
       next(move, 1)
+
+    /** `step`, with the lease of the pass renewed every [[UserMoveSettings.leaseRenewal]] for as long as it runs, so that a step longer than the lease (a
+      * slow arrival) stays this instance's, and the lease can be short: it is then only how long a move waits for an instance that is gone. The renewal
+      * is guarded by the lease the pass holds ([[UserMoveRepository.renew]]) and noted only if no write of the step set another meanwhile, so the two
+      * never disagree on what the pass holds. It stops with the step: nothing renews a move that waits in a backoff or for the next pass.
+      *
+      * A renewal that fails is not retried before the next one is due and fails nothing: an instance that cannot reach the database loses the move when
+      * the lease runs out, which is the point of it. */
+    private def renewing[A](move: UserMove, held: Ref[Instant])(step: Task[A]): Task[A] =
+      val renew =
+        (for
+          known <- held.get
+          now <- Clock.instant
+          until = leaseFrom(now)
+          renewed <- repo.renew(userId = move.userId, moveId = move.moveId, leasedUntil = known, until = until)
+          _ <- held.update(current => if current == known then until else current).when(renewed)
+        yield ()).uninterruptible
+          .catchAllCause(cause => ZIO.logDebugCause(s"the lease of user move ${move.userId} could not be renewed", cause))
+      ZIO.scoped((ZIO.sleep(settings.leaseRenewal) *> renew).forever.forkScoped *> step)
 
     /** The lease a write of this pass sets: [[UserMoveSettings.lease]] from `now`, in the precision the table keeps, so that it reads back equal. */
     private def leaseFrom(now: Instant): Instant = now.plus(settings.lease).truncatedTo(ChronoUnit.MICROS)

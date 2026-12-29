@@ -33,16 +33,18 @@ object UserMoveSettingsSpec extends ZIOSpecDefault:
       test("a batch smaller than parallel is refused: the instance could never drive the moves a cell is allowed") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(parallel = 12, batchSize = 8)).exists(_.contains("user-moves.batch-size")))
       },
-      test("a lease that is not longer than two transfers and a call is refused, and one that is longer is accepted; the default is") {
-        val settings = UserMoveSettings().copy(callTimeout = Duration.fromSeconds(10), transferTimeout = Duration.fromSeconds(60))
-        val exactly = settings.copy(lease = Duration.fromSeconds(130))
-        val longer = settings.copy(lease = Duration.fromSeconds(131))
+      test("a lease that is not longer than two renewals is refused, and one that is longer is accepted; the default is") {
+        val settings = UserMoveSettings().copy(leaseRenewal = Duration.fromSeconds(10))
         assertTrue(
-          UserMoveSettings().lease.compareTo(Duration.fromSeconds(130)) > 0,
-          UserMoveSettings.problem(exactly).exists(_.contains("user-moves.lease")),
-          UserMoveSettings.problem(settings.copy(lease = Duration.fromSeconds(60))).exists(_.contains("user-moves.lease")),
-          UserMoveSettings.problem(longer).isEmpty,
+          UserMoveSettings.problem(UserMoveSettings()).isEmpty,
+          UserMoveSettings.problem(settings.copy(lease = Duration.fromSeconds(20))).exists(_.contains("user-moves.lease")),
+          UserMoveSettings.problem(settings.copy(lease = Duration.fromSeconds(21))).isEmpty,
+          UserMoveSettings.problem(settings.copy(leaseRenewal = Duration.Zero)).exists(_.contains("user-moves.lease-renewal")),
         )
+      },
+      test("the lease does not depend on how long a transfer may take: a step is kept by its renewals, not by the length of the lease") {
+        val slow = UserMoveSettings().copy(transferTimeout = Duration.fromSeconds(600), callTimeout = Duration.fromSeconds(60))
+        assertTrue(UserMoveSettings.problem(slow).isEmpty, slow.retirementLease.compareTo(Duration.fromSeconds(1260)) > 0)
       },
       test("a poll interval that is not positive is refused") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(pollInterval = Duration.Zero)).exists(_.contains("user-moves.poll-interval")))

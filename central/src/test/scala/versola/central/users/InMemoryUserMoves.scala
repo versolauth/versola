@@ -132,6 +132,12 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
         case Some(m) => (true, put(s, m.copy(notBefore = now)))
         case None => (false, s)
 
+  override def renew(userId: UserId, moveId: UUID, leasedUntil: Instant, until: Instant): Task[Boolean] =
+    write: s =>
+      s.moves.get(userId).filter(m => m.moveId == moveId && m.phase.unfinished && m.notBefore == leasedUntil) match
+        case Some(m) => (true, put(s, m.copy(notBefore = until)))
+        case None => (false, s)
+
   override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
     write: s =>
       s.moves.get(userId).filter(m => m.phase == MovePhase.Arrived && m.moveId == moveId) match

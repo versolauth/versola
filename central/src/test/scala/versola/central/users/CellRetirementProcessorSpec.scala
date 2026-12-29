@@ -363,7 +363,7 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
         any <- processor.processOnce
       yield assertTrue(
         any,
-        env.repo.claimDue.calls.map(call => (call._2, call._3)) == List((settings.batchSize, settings.lease)),
+        env.repo.claimDue.calls.map(call => (call._2, call._3)) == List((settings.batchSize, settings.retirementLease)),
         env.client.exportTombstones.calls.map(_._1).toSet == Set(from, CellId("kz-3")),
       )
     },

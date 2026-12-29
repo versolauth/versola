@@ -265,6 +265,30 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           found.map(m => (m.phase, m.attempts, m.error, m.toCell, m.notBefore)).contains((MovePhase.Leaving, 0, None, kz3, t0)),
         )
       },
+      test("a lease is renewed only by the instance that holds it: for the move, unfinished, whose notBefore is still the one it wrote") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- env.moves.start(move(u1))
+          claimed <- env.moves.claimDue(later(1), limit = 10, lease = Duration.fromSeconds(30))
+          lease = claimed.head.notBefore
+          other <- env.moves.renew(userId = u1, moveId = UUID.randomUUID(), leasedUntil = lease, until = later(90))
+          stale <- env.moves.renew(userId = u1, moveId = moveIdOf(u1), leasedUntil = later(5), until = later(90))
+          renewed <- env.moves.renew(userId = u1, moveId = moveIdOf(u1), leasedUntil = lease, until = later(90))
+          found <- env.moves.find(u1)
+          held <- env.moves.claimDue(later(60), limit = 10, lease = Duration.fromSeconds(30))
+          // the lease that was renewed is the one that can be ended
+          ended <- env.moves.release(userId = u1, moveId = moveIdOf(u1), leasedUntil = later(90), now = later(61))
+          due <- env.moves.claimDue(later(61), limit = 10, lease = Duration.fromSeconds(30))
+        yield assertTrue(
+          !other,
+          !stale,
+          renewed,
+          found.map(m => (m.phase, m.notBefore)).contains((MovePhase.Leaving, later(90))),
+          held.isEmpty,
+          ended,
+          due.map(_.userId) == Vector(u1),
+        )
+      },
       test("the flip, the arrival and the clean-up of an earlier move leave the later move of the user as it is") {
         val earlier = UUID.fromString("00000000-0000-7000-8000-0000000000e1")
         for

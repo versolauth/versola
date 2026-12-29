@@ -109,7 +109,7 @@ object CellRetirementProcessor:
     private[users] def processOnce: UIO[Boolean] =
       (for
         now <- Clock.instant
-        due <- repo.claimDue(now, settings.batchSize, settings.lease)
+        due <- repo.claimDue(now, settings.batchSize, settings.retirementLease)
         _ <- ZIO
           .foreachParDiscard(due)(retirement =>
             drive(retirement).catchAllCause(cause => ZIO.logErrorCause(s"retirement of cell ${retirement.cellId} could not be worked on", cause)),
@@ -129,7 +129,7 @@ object CellRetirementProcessor:
 
     /** A retirement this instance claimed, batch after batch until the cell says it is done, a step fails, or [[MaxBatchesPerPass]] batches are
       * copied (the retirement is released, so that it is due again at once); the deletion follows the last batch. The retirement is held for the lease
-      * for as long as the pass goes on (each batch stored makes it due only after [[UserMoveSettings.lease]] more), so that no other instance repeats
+      * for as long as the pass goes on (each batch stored makes it due only after [[UserMoveSettings.retirementLease]] more), so that no other instance repeats
       * the export and the import of the batch under way. */
     private[users] def drive(retirement: CellRetirement): Task[Unit] =
       def next(current: CellRetirement, batches: Int): Task[Unit] =
@@ -179,7 +179,7 @@ object CellRetirementProcessor:
             cursor = Some(exported.next.getOrElse(Done)),
             copiedMore = exported.rows.toLong,
             now = now,
-            notBefore = now.plus(settings.lease),
+            notBefore = now.plus(settings.retirementLease),
           ))
         _ <- ZIO.fail(StepFailed(Step.Export, Gone, retirement)).unless(stored)
         _ <- copied.incrementBy(exported.rows.toLong)
