@@ -17,7 +17,7 @@ import versola.central.configuration.topology.{CellId, CellRecord, CellRegistry}
 import versola.central.{Caller, CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.audit.AuditEvents
 import versola.util.http.Observability
-import versola.util.{Email, EnvName, JWT, Phone}
+import versola.util.{Email, EnvName, JWT, Patch, Phone}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -178,6 +178,63 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           service.create.calls == List(createRequest),
           body == CreateUserResponse(userId),
         ),
+    ),
+    controllerTestCase(
+      description = "create user stores the address in lower case and the number in E.164, however the admin wrote them",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "users",
+        body = Body.fromString("""{"email":"Jane.Doe@Example.COM","phone":"+787011234567"}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Created,
+      setup = service => service.create.succeedsWith(userId),
+      verify = (_, service) =>
+        ZIO.succeed(
+          assertTrue(
+            service.create.calls == List(
+              CreateUserRequest(email = Some(Email("jane.doe@example.com")), phone = Some(Phone("+77011234567")), login = None),
+            ),
+          ),
+        ),
+    ),
+    controllerTestCase(
+      description = "create user refuses a number or an address that is none with 400, repeats neither, and asks the service nothing",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "users",
+        body = Body.fromString("""{"phone":"8 701 123"}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.BadRequest,
+      verify = (response, service) =>
+        response.body.asString.map(body => assertTrue(service.create.calls.isEmpty, !body.contains("701"))),
+    ),
+    controllerTestCase(
+      description = "patch user sets the address in lower case and the number in E.164, and leaves a removal as it is",
+      request = Request(
+        method = Method.PATCH,
+        url = URL.empty / "users",
+        body = Body.fromString(s"""{"id":"$userId","email":"Jane@Example.com","phone":null}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Accepted,
+      setup = service => service.patch.succeedsWith(()),
+      verify = (_, service) =>
+        ZIO.succeed(
+          assertTrue(
+            service.patch.calls == List(
+              PatchUserRequest(id = userId, email = Some(Patch.Modified(Email("jane@example.com"))), phone = Some(Patch.Deleted), login = None),
+            ),
+          ),
+        ),
+    ),
+    controllerTestCase(
+      description = "patch user refuses an address that is none with 400 and changes nothing",
+      request = Request(
+        method = Method.PATCH,
+        url = URL.empty / "users",
+        body = Body.fromString(s"""{"id":"$userId","email":"not an address"}"""),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.BadRequest,
+      verify = (_, service) => ZIO.succeed(assertTrue(service.patch.calls.isEmpty)),
     ),
     controllerTestCase(
       description = "registered user returns 200 OK with the claimed userId",

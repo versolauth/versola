@@ -1273,6 +1273,9 @@ paths:
         At least one of `email`, `phone` or `login` should be present. This is not currently
         enforced server-side: a request with none of them succeeds and creates a user with no
         identifier, which `GET /users` can never find.
+
+        `email` is stored in lower case and `phone` in E.164 (`+787011234567` with the trunk prefix is `+77011234567`), the forms a
+        sign-in looks a user up by: `A@example.com` and `a@example.com` are one address and one user.
       operationId: createUser
       requestBody:
         required: true
@@ -1287,6 +1290,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateUserResponse'
+        '400':
+          description: The body is malformed, or `email` is not an address or `phone` not a valid number (the value is not repeated).
         '401':
           $ref: '#/components/responses/Unauthorized'
         '409':
@@ -1300,7 +1305,7 @@ paths:
       description: |
         The central index is updated in the request transaction, so an unknown `id` or an
         identifier held by another user is rejected synchronously. Propagation to auth runs
-        asynchronously through the user outbox.
+        asynchronously through the user outbox. An `email` is stored in lower case and a `phone` in E.164, as on creation.
       operationId: patchUser
       requestBody:
         required: true
@@ -1311,6 +1316,8 @@ paths:
       responses:
         '202':
           description: Patch accepted.
+        '400':
+          description: The body is malformed, or `email` is not an address or `phone` not a valid number (the value is not repeated).
         '403':
           $ref: '#/components/responses/RoleGrantRefused'
         '401':

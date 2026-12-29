@@ -9,12 +9,12 @@ import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellId
 import versola.central.configuration.topology.CellRegistry
 import versola.central.{Caller, CentralConfig, authorizeAuth, authorizeBasic}
-import versola.util.http.{Forbidden, Observability}
+import versola.util.http.{BadRequest, Forbidden, Observability}
 import versola.util.{Email, EnvName, PageLimit, Phone, TemporaryPasswordTtl}
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
 import zio.telemetry.opentelemetry.tracing.Tracing
-import zio.{UIO, ZIO}
+import zio.{IO, UIO, ZIO}
 
 import java.time.Instant
 
@@ -178,12 +178,16 @@ object UserController extends AuditedController:
         yield Response.json(tokens.toJson)
     }
 
+  /** The body with its address and number in the stored form; `400` when one of them is none. The value is not repeated in the answer. */
+  private def canonical[A](body: A)(form: A => Either[String, A]): IO[BadRequest, A] =
+    ZIO.fromEither(form(body)).orElse(Observability.setError("invalid_identifier") *> ZIO.fail(BadRequest("email or phone is not valid")))
+
   val createUserEndpoint =
     (Method.POST / "users").audited(Audit.user("user", Audit.create)) -> handler { (request: Request) =>
       (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[UserService]
-        body <- request.bodyAs[CreateUserRequest]
+        body <- request.bodyAs[CreateUserRequest].flatMap(body => canonical(body)(_.canonical))
         id <- service.create(body)
         // the user the row is about is known only now
         _ <- Audit.target(id)
@@ -305,7 +309,7 @@ object UserController extends AuditedController:
       (for
         _ <- authorizeBasic(request)
         service <- ZIO.service[UserService]
-        body <- request.bodyAs[PatchUserRequest]
+        body <- request.bodyAs[PatchUserRequest].flatMap(body => canonical(body)(_.canonical))
         _ <- Audit.target(body.id)
         _ <- Audit.changed(body, "id")
         _ <- RoleGrantGuard.checkUserCredentials(body.id)
@@ -424,7 +428,7 @@ object UserController extends AuditedController:
           (for
             _ <- authorizeBasic(request)
             service <- ZIO.service[UserService]
-            body <- request.bodyAs[ResetUserLimitsRequest]
+            body <- request.bodyAs[ResetUserLimitsRequest].flatMap(body => canonical(body)(_.canonical))
             _ <- Audit.target(body.userId)
             _ <- Audit.tenant(body.tenantId)
             _ <- RoleGrantGuard.checkUserCredentials(body.userId)

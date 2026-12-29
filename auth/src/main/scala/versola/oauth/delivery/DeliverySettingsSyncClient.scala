@@ -101,7 +101,7 @@ object DeliverySettingsSyncClient:
         decrypted <- open(encrypted)
       yield String(decrypted, StandardCharsets.UTF_8)
 
-  private given JsonCodec[Email] = JsonCodec.string.transformOrFail(value => Email.from(value).left.map(_ => "not an email address"), identity)
+  private given JsonCodec[Email] = JsonCodec.string.transformOrFail(value => Email.verbatim(value).left.map(_ => "not an email address"), identity)
 
   private given JsonCodec[URL] = JsonCodec.string.transformOrFail(value => URL.decode(value).left.map(_ => "not an absolute URL"), _.encode)
 

@@ -15,7 +15,28 @@ case class CreateUserRequest(
     email: Option[Email],
     phone: Option[Phone],
     login: Option[Login],
-) derives JsonCodec, Schema
+) derives JsonCodec, Schema:
+  /** The request with its address and number in the form they are stored and looked up in, or what is wrong with one of them. */
+  def canonical: Either[String, CreateUserRequest] =
+    for
+      email <- UserIdentifiers.email(email)
+      phone <- UserIdentifiers.phone(phone)
+    yield CreateUserRequest(email = email, phone = phone, login = login)
+
+/** An address and a number as an admin wrote them, brought to the one form `auth` stores, compares and hashes them in (lower
+  * case, E.164): the form a sign-in looks a user up by. A body is decoded leniently (what `auth` holds is read back through the
+  * same types), so what a request is to write is checked here. */
+object UserIdentifiers:
+  def email(value: Option[Email]): Either[String, Option[Email]] = value.fold(Right(None))(Email.from(_).map(Some(_)))
+  def phone(value: Option[Phone]): Either[String, Option[Phone]] = value.fold(Right(None))(Phone.parse(_).map(Some(_)))
+
+  def emailPatch(patch: Option[Patch[Email]]): Either[String, Option[Patch[Email]]] = patch match
+    case Some(Patch.Modified(value)) => Email.from(value).map(valid => Some(Patch.Modified(valid)))
+    case other => Right(other)
+
+  def phonePatch(patch: Option[Patch[Phone]]): Either[String, Option[Patch[Phone]]] = patch match
+    case Some(Patch.Modified(value)) => Phone.parse(value).map(valid => Some(Patch.Modified(valid)))
+    case other => Right(other)
 
 case class CreateUserResponse(id: UserId) derives JsonCodec, Schema
 
@@ -83,7 +104,13 @@ case class PatchUserRequest(
     email: Option[Patch[Email]],
     phone: Option[Patch[Phone]],
     login: Option[Patch[Login]],
-) derives JsonCodec, Schema
+) derives JsonCodec, Schema:
+  /** As [[CreateUserRequest.canonical]], for the identifiers the change sets. */
+  def canonical: Either[String, PatchUserRequest] =
+    for
+      email <- UserIdentifiers.emailPatch(email)
+      phone <- UserIdentifiers.phonePatch(phone)
+    yield PatchUserRequest(id = id, email = email, phone = phone, login = login)
 
 case class PatchUserClaimsRequest(
     id: UserId,
@@ -102,7 +129,13 @@ case class ResetUserLimitsRequest(
     tenantId: TenantId,
     email: Option[Email],
     phone: Option[Phone],
-) derives JsonCodec, Schema
+) derives JsonCodec, Schema:
+  /** As [[CreateUserRequest.canonical]]: the limits are kept under the stored form of the address and the number. */
+  def canonical: Either[String, ResetUserLimitsRequest] =
+    for
+      email <- UserIdentifiers.email(email)
+      phone <- UserIdentifiers.phone(phone)
+    yield ResetUserLimitsRequest(userId = userId, tenantId = tenantId, email = email, phone = phone)
 
 case class UserSearchRecord(
     id: UserId,

@@ -551,7 +551,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
   given DeriveConfig[Method] = DeriveConfig[String].map(Method.fromString)
 
   given DeriveConfig[Email] = DeriveConfig[String]
-    .mapOrFail(Email.from(_).left.map(message => Config.Error.InvalidData(message = message)))
+    .mapOrFail(Email.verbatim(_).left.map(message => Config.Error.InvalidData(message = message)))
 
   given DeriveConfig[PrivateKey] = DeriveConfig[String]
     .mapOrFail(SecretConfig.signingPrivateKey)
