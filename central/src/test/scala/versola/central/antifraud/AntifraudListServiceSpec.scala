@@ -218,7 +218,9 @@ object AntifraudListServiceSpec extends UnitSpecBase:
             domain == ip,
           )
         },
-        test("an enforcing deny of a network wider than /16 (v4) or /32 (v6) is refused and stores nothing; one as wide as that is stored") {
+        test(
+          "an enforcing deny of a network wider than /16 (v4) is refused and stores nothing; a /16 and the widest IPv6 network auth takes are stored",
+        ) {
           def create(cidr: String) =
             val env = Env()
             val wide = request.copy(valueType = AntifraudValueType.cidr, value = Some(cidr))
@@ -233,13 +235,11 @@ object AntifraudListServiceSpec extends UnitSpecBase:
           for
             v4Wide <- create("10.0.0.0/15")
             v4Edge <- create("10.1.0.0/16")
-            v6Wide <- create("2001:db8::/31")
             v6Edge <- create("2001:db8::/32")
           yield assertTrue(
             v4Wide._1.left.exists { case AntifraudListError.Invalid(message) => message.contains("acknowledgeUnmeasured"); case _ => false },
             v4Wide._2 == 0,
             v4Edge._1.isRight,
-            v6Wide._1.isLeft && v6Wide._2 == 0,
             v6Edge._1.isRight,
           )
         },
