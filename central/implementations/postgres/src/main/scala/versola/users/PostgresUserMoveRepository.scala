@@ -20,7 +20,7 @@ import versola.central.users.{
   UserMoveRepository,
 }
 import versola.util.postgres.BasicCodecs
-import zio.{Duration, Task, ZLayer}
+import zio.{Duration, Task, ZLayer, durationInt}
 
 import java.time.Instant
 import java.util.UUID
@@ -53,6 +53,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     case GaveUp
 
   private case class Batch(found: Option[UserId], last: Option[UserId], size: Int) derives DbCodec
+
+  /** A step of a move does not wait longer than [[PostgresUserMoveRepository.StepLockTimeout]] for a row another transaction holds (the user's row
+    * of the directory, the row of a rebalance): it fails and is tried again as any failed step is. A statement that waits for a lock cannot be
+    * interrupted, so without the bound an instance that is stopping could not end the lease of the move before it is gone, and the move would
+    * wait out the lease. For this transaction only. */
+  private def boundLockWait()(using DbTx): Unit =
+    sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresUserMoveRepository.StepLockTimeout.toMillis.toString)}".update.run()
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
@@ -120,6 +127,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.transactMeasured("advance-user-move"):
+      boundLockWait()
       val advanced = sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
                            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}
                            RETURNING rebalance_id""".returning[Option[UUID]].run()
@@ -191,6 +199,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     xa.transactMeasured("abandoned-user-move"):
+      boundLockWait()
       val failed = sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now
                          WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'
                          RETURNING rebalance_id""".returning[Option[UUID]].run()
@@ -204,6 +213,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
     xa.transactMeasured("flip-user-move"):
+      boundLockWait()
       val ends = sql"SELECT from_cell, to_cell FROM user_moves WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived' FOR UPDATE"
         .query[Ends].run().headOption
       ends match
@@ -467,5 +477,9 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
         true
 
 object PostgresUserMoveRepository:
+  /** How long a step of a move waits for a row lock: well inside the time an instance has to stop (`VersolaApp.GracefulShutdownTimeout`), so that
+    * what follows the wait, ending the lease, fits too. */
+  val StepLockTimeout: Duration = 3.seconds
+
   val live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
     ZLayer.fromFunction(PostgresUserMoveRepository(_, UserMoveRepository.Candidates))

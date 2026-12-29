@@ -1798,9 +1798,12 @@ object CellSecrets:
   val centralMutualTlsUrlDefault =
     if isDockerLocal then "https://central:8093"
     else if isVps then "https://127.0.0.1:8093"
-    // k8s: central's Service in the release, as the chart names it for a release called `versola`; an edge
-    // outside the cluster uses the public name (https://central.<domain>) instead.
-    else if isKubernetes then "https://versola-central:8093"
+    // k8s: central's Service in the release, on the port of this listener. The generator is not told the name of the release, and the
+    // chart names the Service after it, so the host is the one of `--central-url` when that is given (the same Service) and the name of a
+    // release called `versola` otherwise; an edge outside the cluster uses the public name (https://central.<domain>) instead.
+    else if isKubernetes then
+      val host = cliArgs.get("central-url").filter(_.nonEmpty).flatMap(url => Option(URI.create(url).getHost)).getOrElse("versola-central")
+      s"https://$host:8093"
     else s"https://localhost:$centralMutualTlsPort"
   val centralMutualTlsUrl = prompt(
     s"  Central mutual-TLS URL, how edge reaches the edge surface [$centralMutualTlsUrlDefault]: ",

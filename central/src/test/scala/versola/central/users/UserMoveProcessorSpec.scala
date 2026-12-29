@@ -307,6 +307,38 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           next.map(m => (m.moveId, m.phase)) == Vector((moveId, MovePhase.Exported)),
         )
       },
+      // What a statement that waits for a row lock is: it cannot be interrupted, and the interruption takes effect when it returns (the repository
+      // bounds that wait). The lease is ended then, and it is the one the step before wrote.
+      test("a pass interrupted in a call that cannot be interrupted ends its lease once the call returns: the move is claimed at once") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- begun(f)
+          reached <- Promise.make[Nothing, Unit]
+          gate <- Promise.make[Nothing, Unit]
+          exports <- Ref.make(0)
+          // the export answers; the read that verifies the arrival is stuck, and fails when it is let go
+          _ <- f.client.exportDeparture.returnsZIO: _ =>
+            exports.updateAndGet(_ + 1).flatMap: count =>
+              if count == 1 then ZIO.succeed(sealedRows)
+              else (reached.succeed(()) *> gate.await).uninterruptible *> ZIO.fail(RuntimeException("lock timeout"))
+          now <- Clock.instant
+          claimed <- f.moves.claimDue(now, 1, settings.lease)
+          _ <- TestClock.adjust(1.second)
+          pass <- f.processor.drive(claimed.head).fork
+          _ <- reached.await
+          later <- Clock.instant
+          stopping <- pass.interrupt.fork
+          held <- f.moves.claimDue(later, 1, settings.lease)
+          _ <- gate.succeed(())
+          _ <- stopping.join
+          next <- f.moves.claimDue(later, 1, settings.lease)
+        yield assertTrue(
+          held.isEmpty,
+          // not a failed step with a backoff: the move is where it was, and due
+          next.map(m => (m.moveId, m.phase, m.attempts)) == Vector((moveId, MovePhase.Arrived, 0)),
+        )
+      },
       test("a move that another instance holds the lease of is not carried on by a pass that did not claim it") {
         for
           f <- fixture

@@ -53,6 +53,39 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           found.map(_.phase).contains(MovePhase.Arrived),
         )
       },
+      test("a flip does not wait for the user's row of the directory longer than the step's lock timeout: it fails, and the move is as it was") {
+        val user = UserId(UUID.fromString("00000000-0000-0000-0000-000000000001"))
+        val moveId = UUID.fromString("00000000-0000-7000-8000-0000000000e2")
+        val held = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.users.create(
+            user = UserDirectoryRecord(user, Some(CellId("kz-1"))),
+            identifiers = Nil,
+            event = OutboxEvent.UpsertUser(userId = user, version = UUID.randomUUID(), email = None, phone = None, login = None),
+            eventId = UUID.randomUUID(),
+          )
+          _ <- xa.connect:
+            sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, move_id)
+                  VALUES ($user, 'kz-1', 'kz-2', 'arrived', now(), now(), 0, NULL, 'admin', now(), $moveId)""".update.run()
+          // what a write of the user that does not end does: the user's row is locked until the transaction ends
+          locking <- xa.transact:
+            sql"SELECT 1 FROM user_directory WHERE user_id = $user FOR UPDATE".query[Int].run()
+            held.countDown()
+            release.await(30, TimeUnit.SECONDS)
+          .fork
+          _ <- ZIO.attemptBlocking(held.await(10, TimeUnit.SECONDS))
+          flip <- env.moves
+            .flip(userId = user, moveId = moveId, now = Instant.now(), notBefore = Instant.now())
+            .either
+            .timeout(PostgresUserMoveRepository.StepLockTimeout.plusSeconds(7))
+          // the lock of the row of the move went with the transaction: the lease can be ended while the directory's row is still held
+          released <- env.moves.release(userId = user, moveId = moveId, leasedUntil = Instant.EPOCH, now = Instant.now()).timeout(5.seconds)
+          _ <- ZIO.succeed(release.countDown()) *> locking.join
+          found <- env.moves.find(user)
+        yield assertTrue(flip.exists(_.isLeft), released.isDefined, found.map(_.phase).contains(MovePhase.Arrived))
+      } @@ TestAspect.withLiveClock,
       test(
         "the read of the departures of a cell is the newest rows of the (cell_id, left_at) index, at most cap + 1 of them, with no sort of the table",
       ) {

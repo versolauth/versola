@@ -75,7 +75,8 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
     override def didNotServe(cell: String) = health.didNotServe(cell)
     override def placementMoved(from: String) = health.placementMoved(from)
 
-  private def refusing(client: Client, unreachable: Set[String]): Client =
+  /** A client whose connections to the cells in `unreachable` fail, and whose requests to the cells in `hanging` are taken and never answered. */
+  private def refusing(client: Client, unreachable: Set[String], hanging: Set[String]): Client =
     client.transform(
       client.bodyEncoder,
       client.bodyDecoder,
@@ -90,6 +91,7 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
             proxy: Option[Proxy],
         )(using trace: Trace): ZIO[Scope, Throwable, Response] =
           if url.path.segments.headOption.exists(unreachable.contains) then ZIO.fail(ConnectException("connection refused"))
+          else if url.path.segments.headOption.exists(hanging.contains) then ZIO.never
           else client.driver.request(version, method, url, headers, body, sslConfig, proxy)
 
         def socket[Env1 <: Any](version: Version, url: URL, headers: Headers, app: WebSocketApp[Env1])(using
@@ -105,6 +107,7 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
       cells: CellTopology,
       mode: EdgeMode = EdgeMode.FirstParty,
       unreachable: Set[String] = Set.empty,
+      hanging: Set[String] = Set.empty,
   )(answer: String => Response) =
     for
       seen <- Ref.make(List.empty[Request])
@@ -114,7 +117,7 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
       client <- ZIO.service[Client]
       tracing <- tracingLayer.build
       edgeConfig = config(mode)
-      upstream <- (ZLayer.succeed[Client](refusing(client, unreachable)) ++ ZLayer.succeed(edgeConfig) >>> IssuerFront.upstreamWith(_ =>
+      upstream <- (ZLayer.succeed[Client](refusing(client, unreachable, hanging)) ++ ZLayer.succeed(edgeConfig) >>> IssuerFront.upstreamWith(_ =>
         ClientSSLConfig.Default,
       )).build
       environment = ZEnvironment[CellTable](table(cells)) ++ upstream ++ ZEnvironment[EdgeConfig](edgeConfig) ++ tracing
@@ -556,6 +559,44 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
           recorded.contains(CellUnavailable.Code),
           reached.isEmpty,
         )
+      },
+      test("a cell that takes a request and never answers is given the deadline and no longer: 503 in JSON for what belongs to it") {
+        val calls = List(
+          form("grant_type=refresh_token&refresh_token=v1.kz-1.a"),
+          post("introspect", "token=v1.kz-1.a"),
+          userinfo(jwt(Some("kz-1"))),
+        )
+        ZIO
+          .foreach(calls): request =>
+            for
+              (seen, call) <- front(both, hanging = Set("kz-1"))(ok)
+              pending <- call(request).fork
+              _ <- TestClock.adjust(IssuerFront.Deadline.minusMillis(1))
+              early <- pending.poll
+              _ <- TestClock.adjust(1.millis)
+              answer <- pending.join
+              body <- answer.body.asString
+              recorded <- errorCode
+            yield assertTrue(
+              early.isEmpty,
+              answer.status == Status.ServiceUnavailable,
+              answer.header(Header.RetryAfter).isDefined,
+              body == """{"error":"temporarily_unavailable"}""",
+              recorded.contains(CellUnavailable.Code),
+            )
+          .map(_.reduce(_ && _))
+      },
+      test("the metadata placed at a cell that never answers is placed at another once the deadline has passed, and the silent cell is set aside") {
+        for
+          _ <- rolls
+          (seen, call) <- front(both, hanging = Set("kz-1"))(ok)
+          pending <- call(Request.get(url("https://idp.example/.well-known/openid-configuration"))).fork
+          _ <- TestClock.adjust(IssuerFront.Deadline)
+          metadata <- pending.join
+          // set aside: the next placed request is not sent to it, so it answers without the clock moving
+          jwks <- call(Request.get(url("https://idp.example/.well-known/jwks.json")))
+          reached <- hosts(seen)
+        yield assertTrue(metadata.status == Status.Ok, jwks.status == Status.Ok, reached == List("kz-2", "kz-2"))
       },
       test("a code exchange or a revocation placed at a cell that did not serve is not placed again: only what has no state anywhere is") {
         for

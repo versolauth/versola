@@ -278,7 +278,9 @@ object IssuerEndpoints extends Controller:
     ZIO.serviceWithZIO[IssuerFront.Upstream]: upstream =>
       // A cell is authenticated by its own pins; the configured auth by those of the configuration, as edge's own calls are.
       val client = cell.fold(upstream.configured)(_.trust.fold(upstream.client)(upstream.client.ssl))
+      // The same bound as the pages have: a cell that takes a request and stays silent is not waited for, and is then set aside ([[attempt]]).
       ZIO.scoped(client.request(outgoing(config, cell, request, body)).flatMap(response => response.body.asChunk.map(relayed(response, _))))
+        .timeoutFail(IssuerFront.CellTimedOut(cell.fold("auth")(_.id)))(IssuerFront.Deadline)
 
   private def relayed(response: Response, body: Chunk[Byte]): Response =
     // The body is held whole and sent again, so its length and trailers are not the cell's.

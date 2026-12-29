@@ -94,9 +94,15 @@ scala-cli run scripts/gen-env.scala -- \
   --edge-postgres-url='jdbc:postgresql://pg:5432/auth?currentSchema=edge' \
   --edge-postgres-user=versola_app --edge-postgres-password='...' \
   --admin-login=admin --admin-password='...' \
-  --central-redirect-uris=https://admin.example.com/complete \
+  --central-redirect-uris=https://edge.example.com/ \
   --otp=false --smtp=false
 ```
+
+`--central-redirect-uris` is where the browser lands after signing in to the console: the console's own address,
+on the same host as `--edge-url`, with that host's routes `[issuer, login, api, native, console]`. The generator adds
+`<edge-url>/complete` itself; an entry ending in `/complete` in the first place sends the sign-in back to `/complete`
+and ends it in `400 Missing query parameters state`. `central` applies it when it bootstraps an empty database. A console
+on another host than `--edge-url` is not covered here.
 
 `--otp` and `--smtp`, with their sub-flags (`--otp-url`, `--smtp-host` and so on), work the same way; the
 `cliArgs` comment in `scripts/gen-env.scala` has the full flag-to-prompt mapping. A bare `--flag` without a
@@ -784,7 +790,8 @@ what that CA signed, then remove the outgoing source.
 
 **The edge surface on central (#554).** Central serves what an edge reads (`/edge/*`) on its own
 mutual-TLS listener, `services.central.mutualTlsPort` (`8093`, MPORT), and nowhere else; edge's
-`central.url` is `https://<release>-versola-central:8093`. Every call carries two proofs: the
+`central.url` is `https://<release>-versola-central:8093`. `gen-env` writes it with the host of `--central-url`
+(the same Service), or as `--central-mutual-tls-url` names it. Every call carries two proofs: the
 handshake's certificate chains to the issuing CA, and carries the URI name
 `urn:versola:edge:<id>` -- `pki.edgeCentral.edgeId`, which must equal the `id` in edge's
 `env.conf` -- for the same edge the signed token names. cert-manager issues both certificates
