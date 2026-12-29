@@ -30,7 +30,13 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
     override def record(draft: AuditDraft): IO[AuditUnavailable.type, Unit] = drafts.update(_ :+ draft)
     override def recordBestEffort(draft: AuditDraft): UIO[Unit] = drafts.update(_ :+ draft)
 
-  private case class Fixture(moves: InMemoryUserMoves, client: Stub[AuthClient], processor: UserMoveProcessor.Live, audit: Ref[Vector[AuditDraft]])
+  private case class Fixture(
+      moves: InMemoryUserMoves,
+      client: Stub[AuthClient],
+      processor: UserMoveProcessor.Live,
+      audit: Ref[Vector[AuditDraft]],
+      fingerprints: FakeCellFingerprints,
+  )
 
   private def fixture: UIO[Fixture] = InMemoryUserMoves.make.flatMap(fixtureOver)
 
@@ -41,7 +47,17 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       drafts <- Ref.make(Vector.empty[AuditDraft])
       signals <- MoveSignals.make
-    yield Fixture(moves, client, UserMoveProcessor.Live(settings, moves, client, RecordingAudit(drafts), signals, fiber), drafts)
+      fingerprints <- FakeCellFingerprints.agreeing
+      processor = UserMoveProcessor.Live(
+        settings = settings,
+        repo = moves,
+        client = client,
+        fingerprints = fingerprints,
+        audit = RecordingAudit(drafts),
+        signals = signals,
+        fiberRef = fiber,
+      )
+    yield Fixture(moves = moves, client = client, processor = processor, audit = drafts, fingerprints = fingerprints)
 
   private def newMove(phase: MovePhase, now: Instant) =
     UserMove(
@@ -121,12 +137,13 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       fiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       signals <- MoveSignals.make
     yield UserMoveProcessor.Live(
-      settings.copy(formerCellsBatch = batch),
-      f.moves,
-      f.client,
-      RecordingAudit(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[AuditDraft])(using _))),
-      signals,
-      fiber,
+      settings = settings.copy(formerCellsBatch = batch),
+      repo = f.moves,
+      client = f.client,
+      fingerprints = f.fingerprints,
+      audit = RecordingAudit(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[AuditDraft])(using _))),
+      signals = signals,
+      fiberRef = fiber,
     )
   private def kept(f: Fixture) = f.moves.departuresOf(source, Instant.EPOCH, 1000).map(_.fold(0L)(_.users))
 
@@ -1272,6 +1289,51 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
               move <- f.moves.find(userId)
             yield move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.InvalidDocument)))
         yield assertTrue(timedOut, invalid)
+      },
+      test("the second arrival in a row the target does not answer abandons the move: the user is not kept waiting for every attempt") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(60.seconds))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          first <- f.moves.find(userId)
+          _ <- TestClock.adjust(settings.maxBackoff)
+          _ <- f.processor.processOnce
+          second <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          first.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.CellTimeout))),
+          second.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.CellTimeout))),
+          f.client.arrive.calls.size == 2,
+          f.client.cancelDeparture.calls == List((source, userId, moveId)),
+          directory.contains(source),
+        )
+      },
+      test("an arrival the target does not answer makes what the cell said of its settings forgotten, each time; another failure of it does not") {
+        for
+          silent <-
+            for
+              f <- fixture
+              _ <- cellsAnswer(f)
+              _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(60.seconds))
+              _ <- begun(f)
+              _ <- f.processor.processOnce
+              forgotten <- f.fingerprints.forgottenCells
+            yield forgotten
+          refusing <-
+            for
+              f <- fixture
+              _ <- cellsAnswer(f)
+              _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, None))
+              _ <- begun(f)
+              _ <- f.processor.processOnce
+              _ <- TestClock.adjust(settings.maxBackoff)
+              _ <- f.processor.processOnce
+              forgotten <- f.fingerprints.forgottenCells
+              move <- f.moves.find(userId)
+            yield (forgotten, move.map(m => (m.phase, m.attempts)))
+        yield assertTrue(silent == Vector(target), refusing == (Vector.empty, Some((MovePhase.Exported, 2))))
       },
       test(
         "a busy source or target is waited for any number of times and never counts: the move is not abandoned, and goes on once the cell has room",

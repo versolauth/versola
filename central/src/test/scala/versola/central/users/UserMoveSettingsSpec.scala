@@ -46,6 +46,12 @@ object UserMoveSettingsSpec extends ZIOSpecDefault:
         val slow = UserMoveSettings().copy(transferTimeout = Duration.fromSeconds(600), callTimeout = Duration.fromSeconds(60))
         assertTrue(UserMoveSettings.problem(slow).isEmpty, slow.retirementLease.compareTo(Duration.fromSeconds(1260)) > 0)
       },
+      test("fewer than one unanswered arrival before a move is abandoned is refused") {
+        assertTrue(
+          UserMoveSettings.problem(UserMoveSettings(arrivalTimeouts = 0)).exists(_.contains("user-moves.arrival-timeouts")),
+          UserMoveSettings.problem(UserMoveSettings(arrivalTimeouts = 1)).isEmpty,
+        )
+      },
       test("a poll interval that is not positive is refused") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(pollInterval = Duration.Zero)).exists(_.contains("user-moves.poll-interval")))
       },

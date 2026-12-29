@@ -55,6 +55,21 @@ object CellFingerprintsSpec extends ZIOSpecDefault, ZIOStubs:
           result <- fingerprints.check(Vector(kz1, kz2)).either
         yield assertTrue(result.left.exists(_.isInstanceOf[FingerprintRefusal.Unavailable]))
       },
+      test("a cell that was forgotten is asked anew by the next check, and one that is now silent is unavailable") {
+        for
+          silent <- Ref.make(false)
+          (client, fingerprints) <- fixture(_ => ZIO.ifZIO(silent.get)(failing, ZIO.succeed(alike)))
+          _ <- fingerprints.check(Vector(kz1, kz2))
+          _ <- silent.set(true)
+          believed <- fingerprints.check(Vector(kz1, kz2)).either
+          _ <- fingerprints.forget(kz2)
+          asked <- fingerprints.check(Vector(kz1, kz2)).either
+        yield assertTrue(
+          believed.isRight,
+          asked == Left(FingerprintRefusal.Unavailable(kz2)),
+          client.fingerprints.calls == List(kz1, kz2, kz2) || client.fingerprints.calls == List(kz2, kz1, kz2),
+        )
+      },
       test("a cell that stays silent is unavailable after the time it is given, and is not waited for longer") {
         for
           (_, fingerprints) <- fixture(_ => ZIO.never)

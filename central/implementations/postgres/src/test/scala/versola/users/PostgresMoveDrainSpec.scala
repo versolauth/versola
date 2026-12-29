@@ -128,7 +128,9 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
         client <- cells
         signals <- MoveSignals.make
         _ <- (ZLayer.succeed(UserMoveSettings()) ++ ZLayer.succeed[UserMoveRepository](moves) ++ ZLayer.succeed[AuthClient](client) ++
-          ZLayer.succeed[AuditEvents](NoAudit) ++ ZLayer.succeed(signals) ++ ZLayer.environment[Scope] >>> UserMoveProcessor.live).build
+          ZLayer.succeed[AuditEvents](NoAudit) ++ (ZLayer.succeed[AuthClient](client) >>> CellFingerprints.live) ++ ZLayer.succeed(
+            signals,
+          ) ++ ZLayer.environment[Scope] >>> UserMoveProcessor.live).build
         _ <- placed(users, 1)
         now <- Clock.instant
         _ <- moves.start(

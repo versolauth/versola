@@ -59,7 +59,12 @@ trait UserMoveProcessor:
   def redeliver(move: UserMove): IO[MoveRefusal | Throwable, Unit]
 
 object UserMoveProcessor:
-  val live: ZLayer[UserMoveSettings & UserMoveRepository & AuthClient & AuditEvents & MoveSignals & Scope, Nothing, UserMoveProcessor] =
+  val live
+      : ZLayer[
+        UserMoveSettings & UserMoveRepository & AuthClient & CellFingerprints & AuditEvents & MoveSignals & Scope,
+        Nothing,
+        UserMoveProcessor,
+      ] =
     ZLayer:
       ZIO.acquireRelease(
         acquire =
@@ -67,10 +72,11 @@ object UserMoveProcessor:
             settings <- ZIO.service[UserMoveSettings]
             moves <- ZIO.service[UserMoveRepository]
             client <- ZIO.service[AuthClient]
+            fingerprints <- ZIO.service[CellFingerprints]
             audit <- ZIO.service[AuditEvents]
             signals <- ZIO.service[MoveSignals]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            processor: UserMoveProcessor = Live(settings, moves, client, audit, signals, fiberRef)
+            processor: UserMoveProcessor = Live(settings, moves, client, fingerprints, audit, signals, fiberRef)
           yield processor,
       )(_.stop())
         // Outside `acquire` on purpose, as for `UserOutboxProcessor`: acquire is uninterruptible and so would be the fiber.
@@ -166,6 +172,7 @@ object UserMoveProcessor:
       settings: UserMoveSettings,
       repo: UserMoveRepository,
       client: AuthClient,
+      fingerprints: CellFingerprints,
       audit: AuditEvents,
       signals: MoveSignals,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
@@ -580,7 +587,7 @@ object UserMoveProcessor:
     private def unlessGone(call: Task[Unit]): Task[Unit] =
       call.catchSome { case _: AuthClient.CellNotRegistered => ZIO.unit }
 
-    /** A step failed: counted, scheduled again after a backoff, and abandoned when it was the last attempt before the flip, or at
+    /** A step failed: counted, scheduled again after a backoff, and abandoned when it was the last attempt before the flip (the second, of an arrival the target did not answer), or at
       * once when the source's rows will not hold still. The clean-up of an abandoned move, like a step after the flip, is retried
       * without limit. */
     private def failure(failed: StepFailed, held: Ref[Instant]): Task[Unit] =
@@ -620,7 +627,12 @@ object UserMoveProcessor:
         ) *>
           cleanedUpLater(abandon(move, code, held))
       else
+        // an arrival the target did not answer: what the cell said of its settings is forgotten, so the drain asks it anew before it
+        // sends it another user, and sends none while it stays silent; and the user is not kept waiting through every attempt
+        val silentTarget = failed.step == Step.Arrive && errorCode(failed) == MoveError.CellTimeout
+        val last = attempts >= settings.maxAttempts || (silentTarget && attempts >= settings.arrivalTimeouts)
         for
+          _ <- fingerprints.forget(move.toCell).when(silentTarget)
           now <- Clock.instant
           _ <- ZIO.logWarningCause(
             s"user move ${move.userId} ${move.fromCell} -> ${move.toCell}: ${failed.step} failed (attempt $attempts, $code)",
@@ -637,7 +649,7 @@ object UserMoveProcessor:
               notBefore = now.plus(if parked then settings.parkedFor else backoff(attempts)),
             )
           // the last attempt before the flip: the move is given up now rather than at the next claim
-          _ <- ZIO.when(beforeFlip(move.phase) && attempts >= settings.maxAttempts):
+          _ <- ZIO.when(beforeFlip(move.phase) && last):
             cleanedUpLater(abandon(move.copy(attempts = attempts), code, held))
         yield ()
 

@@ -9,6 +9,8 @@ import java.time.Instant
   * (`CentralConfig.userMoves`): every key is optional and has the value below as its default.
   *
   * @param maxAttempts consecutive failures of one step before the flip after which the move is abandoned
+  * @param arrivalTimeouts consecutive arrivals the target cell did not answer in time after which the move is abandoned, without waiting for
+  *   `maxAttempts`: the user is locked in the source while the move waits, and a cell that is silent is not sent further users until it answers
   * @param maxRedeliveries how many times, before the flip, the rows are delivered to the target again because the source changed
   *   them since the last delivery, before the move is abandoned as `source_changed`
   * @param parallel how many moves of one draining cell (or of one rebalance) are unfinished at a time, across all instances of central: one move needs about a
@@ -41,6 +43,7 @@ import java.time.Instant
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,
+    arrivalTimeouts: Int = 2,
     maxRedeliveries: Int = 3,
     parallel: Int = 12,
     retryAfter: Duration = Duration.fromSeconds(600),
@@ -97,6 +100,7 @@ object UserMoveSettings:
     else if settings.batchSize < settings.parallel then Some("user-moves.batch-size must be at least user-moves.parallel")
     else if settings.pollInterval.compareTo(Duration.Zero) <= 0 then Some("user-moves.poll-interval must be positive")
     else if settings.maxAttempts < 1 then Some("user-moves.max-attempts must be at least 1")
+    else if settings.arrivalTimeouts < 1 then Some("user-moves.arrival-timeouts must be at least 1")
     else if settings.callTimeout.compareTo(Duration.Zero) <= 0 || settings.transferTimeout.compareTo(Duration.Zero) <= 0 then
       Some("user-moves.call-timeout and user-moves.transfer-timeout must be positive")
     else if settings.leaseRenewal.compareTo(Duration.Zero) <= 0 then Some("user-moves.lease-renewal must be positive")

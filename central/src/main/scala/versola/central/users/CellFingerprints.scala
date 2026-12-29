@@ -39,6 +39,10 @@ trait CellFingerprints:
     * is neither listed nor compared. Never fails. */
   def differences(cells: Vector[CellId]): UIO[Map[CellId, List[String]]]
 
+  /** What `cell` answered is not believed any more: the next [[check]] asks it anew. For a cell that stopped answering what it is sent
+    * (an arrival that timed out), so that it is given no further users until it answers again. */
+  def forget(cell: CellId): UIO[Unit]
+
 object CellFingerprints:
   /** How long a cell's answer is believed. */
   val CacheTtl: Duration = 60.seconds
@@ -103,6 +107,8 @@ object CellFingerprints:
     private def refuseDifferences(answers: Vector[(CellId, Map[String, String])]): IO[FingerprintRefusal, Unit] =
       val names = answers.flatMap(entry => answers.flatMap(other => differing(entry._2, other._2))).distinct.sorted
       ZIO.fail(FingerprintRefusal.Differ(names.toList)).when(names.nonEmpty).unit
+
+    override def forget(cell: CellId): UIO[Unit] = cache.update(_ - cell)
 
     override def differences(cells: Vector[CellId]): UIO[Map[CellId, List[String]]] =
       answersOf(cells).map: answers =>
