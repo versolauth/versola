@@ -52,6 +52,22 @@ object AntifraudListService:
   val Measured: Set[AntifraudValueType] =
     Set(AntifraudValueType.phone_hash, AntifraudValueType.prefix, AntifraudValueType.asn, AntifraudValueType.country, AntifraudValueType.ua_hash)
 
+  /** A `deny` of a network with a shorter prefix than this is one no cell can measure (the event log has no column an address is
+    * matched by) and wide enough to hold a whole operator: IPv4 /16 is 65 536 addresses, IPv6 /32 a provider's allocation. */
+  val WideV4 = 16
+  val WideV6 = 32
+
+  /** How long the same entry has to have been a shadow one before a wide `deny` is enforced without an acknowledgement: long
+    * enough for `antifraud_list_hits` of the shadow entry to show what it would have refused. */
+  val ShadowedFor: Duration = 1.hour
+
+  /** Whether `cidr`, as auth wrote it (`a.b.c.d/n`, or an IPv6 network), is wider than [[WideV4]] / [[WideV6]]. Text that is no
+    * network is not: auth has refused it before this is asked. */
+  def wide(cidr: String): Boolean =
+    cidr.lastIndexOf('/') match
+      case -1 => false
+      case at => cidr.substring(at + 1).toIntOption.exists(_ < (if cidr.contains(':') then WideV6 else WideV4))
+
   /** The share is judged only over at least this many events. */
   val ShareMinEvents = 100L
 
@@ -110,6 +126,18 @@ object AntifraudListService:
             ),
           )
         now <- Clock.instant
+        // What no cell can measure and is wide enough to refuse a whole network of people: enforced only after an hour as a shadow
+        // entry (its hits are then there to read), or when the admin says so in the request.
+        unmeasuredWide = entry.listType == AntifraudListType.deny && entry.valueType == AntifraudValueType.cidr && !entry.shadow &&
+          AntifraudListService.wide(checked.value) && !request.acknowledgeUnmeasured.contains(true)
+        _ <- ZIO.when(unmeasuredWide):
+          repository.findSame(entry.listType, entry.valueType, checked.value, entry.tenantId).flatMap: same =>
+            ZIO.fail(
+              AntifraudListError.Invalid(
+                s"a deny of a network wider than /$WideV4 (/$WideV6 for IPv6) is not measured by any cell: keep it as a shadow entry for " +
+                  s"${ShadowedFor.toMinutes} minutes first, or send acknowledgeUnmeasured: true",
+              ),
+            ).unless(same.exists(known => known.shadow && !known.createdAt.plus(ShadowedFor).isAfter(now)))
         stored <- repository.upsert(
           entry = ListEntryRecord(
             id = UUID.randomUUID(),

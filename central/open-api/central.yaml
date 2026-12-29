@@ -3897,6 +3897,10 @@ paths:
         of one of those therefore needs every cell to answer, and while one does not it is not stored and the answer is
         `503` `cell_unavailable` with the name of the cell. A `shadow` entry, and an entry of a kind no cell counts (`ip`, `cidr`,
         `email_domain`), needs one auth to validate it, whichever answers, so an address can be denied while a cell is down.
+
+        No cell can measure a network, so an enforcing `deny` of a `cidr` wider than `/16` (IPv4) or `/32` (IPv6) is refused
+        (`400`) unless the same entry (list, value, tenant) has been a `shadow` one for an hour, or the body says
+        `acknowledgeUnmeasured: true`. The operator's `/antifraud/global/lists` holds to the same rule.
         Needs `antifraud:manage`.
       operationId: createAntifraudListEntry
       requestBody:
@@ -9676,6 +9680,12 @@ components:
         shadow:
           type: boolean
           description: Matched and counted, enforces nothing (the fired rule is `shadow_list:<value type>`). Defaults to `false`.
+        acknowledgeUnmeasured:
+          type: boolean
+          description: |
+            For an enforcing `deny` of a `cidr` wider than `/16` (IPv4) or `/32` (IPv6): the admin takes it that nothing measured
+            how many clients it refuses, and it is stored at once. Without it such an entry is `400` until the same entry
+            has been a `shadow` one for an hour. Ignored for any other entry. Defaults to `false`.
         userId: { $ref: '#/components/schemas/UserId' }
         callerTenantId:
           allOf: [{ $ref: '#/components/schemas/TenantId' }]

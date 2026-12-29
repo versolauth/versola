@@ -27,6 +27,7 @@ object AntifraudListServiceSpec extends UnitSpecBase:
     expiresAt = None,
     reason = Some("attack"),
     shadow = None,
+    acknowledgeUnmeasured = None,
     userId = admin,
     callerTenantId = None,
   )
@@ -216,6 +217,75 @@ object AntifraudListServiceSpec extends UnitSpecBase:
             cidr == ip,
             domain == ip,
           )
+        },
+        test("an enforcing deny of a network wider than /16 (v4) or /32 (v6) is refused and stores nothing; one as wide as that is stored") {
+          def create(cidr: String) =
+            val env = Env()
+            val wide = request.copy(valueType = AntifraudValueType.cidr, value = Some(cidr))
+            for
+              _ <- TestClock.setTime(now)
+              _ <- env.auth.checkAntifraudListEntry.succeedsWith(CheckedListEntry(cidr, None))
+              _ <- env.repository.findSame.succeedsWith(None)
+              _ <- env.storing
+              _ <- env.auth.antifraudListHits.succeedsWith(Nil)
+              result <- env.service.create(wide, AntifraudCaller.Operator).either
+            yield (result, env.repository.upsert.calls.size)
+          for
+            v4Wide <- create("10.0.0.0/15")
+            v4Edge <- create("10.1.0.0/16")
+            v6Wide <- create("2001:db8::/31")
+            v6Edge <- create("2001:db8::/32")
+          yield assertTrue(
+            v4Wide._1.left.exists { case AntifraudListError.Invalid(message) => message.contains("acknowledgeUnmeasured"); case _ => false },
+            v4Wide._2 == 0,
+            v4Edge._1.isRight,
+            v6Wide._1.isLeft && v6Wide._2 == 0,
+            v6Edge._1.isRight,
+          )
+        },
+        test("a wide deny is enforced once the same entry has been a shadow one for an hour, not sooner, and not after another tenant's") {
+          def create(same: Option[ListEntryRecord]) =
+            val env = Env()
+            val wide = request.copy(valueType = AntifraudValueType.cidr, value = Some("10.0.0.0/8"), tenantId = Some(tenantA))
+            for
+              _ <- TestClock.setTime(now)
+              _ <- env.auth.checkAntifraudListEntry.succeedsWith(CheckedListEntry("10.0.0.0/8", None))
+              _ <- env.repository.findSame.succeedsWith(same)
+              _ <- env.storing
+              _ <- env.auth.antifraudListHits.succeedsWith(Nil)
+              result <- env.service.create(wide, AntifraudCaller.Operator).either
+            yield (result.isRight, env.repository.findSame.calls)
+          def shadowed(age: Duration, shadow: Boolean = true) =
+            Some(record(Some(tenantA), value = "10.0.0.0/8", shadow = shadow).copy(valueType = AntifraudValueType.cidr, createdAt = now.minus(age)))
+          for
+            hour <- create(shadowed(1.hour))
+            sooner <- create(shadowed(59.minutes))
+            // An entry that enforces already is no measurement: only a shadow one counts what it would have refused.
+            live <- create(shadowed(2.hours, shadow = false))
+          yield assertTrue(
+            hour._1,
+            hour._2 == List((AntifraudListType.deny, AntifraudValueType.cidr, "10.0.0.0/8", Some(tenantA))),
+            !sooner._1,
+            !live._1,
+          )
+        },
+        test("a wide deny that the admin acknowledges as unmeasured is stored at once; a shadow one, an allow and a narrow one ask nothing") {
+          def create(change: NewListEntryRequest => NewListEntryRequest) =
+            val env = Env()
+            val wide = change(request.copy(valueType = AntifraudValueType.cidr, value = Some("10.0.0.0/8")))
+            for
+              _ <- TestClock.setTime(now)
+              _ <- env.auth.checkAntifraudListEntry.succeedsWith(CheckedListEntry(wide.value.getOrElse(""), None))
+              _ <- env.storing
+              _ <- env.auth.antifraudListHits.succeedsWith(Nil)
+              result <- env.service.create(wide, AntifraudCaller.Operator).either
+            yield (result.isRight, env.repository.findSame.calls.isEmpty)
+          for
+            acknowledged <- create(_.copy(acknowledgeUnmeasured = Some(true)))
+            shadow <- create(_.copy(shadow = Some(true)))
+            watch <- create(_.copy(listType = AntifraudListType.watch))
+            narrow <- create(_.copy(value = Some("10.0.0.0/24")))
+          yield assertTrue(acknowledged == (true, true), shadow == (true, true), watch == (true, true), narrow == (true, true))
         },
         test("an enforcing entry of a kind the cells count is not stored while one of them does not answer, and the refusal names it") {
           val env = Env()

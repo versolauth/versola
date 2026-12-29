@@ -53,6 +53,18 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
             )),
         )
       },
+      test("findSame answers the entry of that list, kind, value and tenant, and no other: not another tenant's, not the global one") {
+        val tenant = Some(TenantId("tenant-a"))
+        val own = entry(valueType = AntifraudValueType.cidr, value = "10.0.0.0/8", tenantId = tenant, shadow = true)
+        for
+          _ <- repository.upsert(own, "alice", at)
+          same <- repository.findSame(own.listType, AntifraudValueType.cidr, "10.0.0.0/8", tenant)
+          global <- repository.findSame(own.listType, AntifraudValueType.cidr, "10.0.0.0/8", None)
+          other <- repository.findSame(own.listType, AntifraudValueType.cidr, "10.0.0.0/8", Some(TenantId("tenant-b")))
+          value <- repository.findSame(own.listType, AntifraudValueType.cidr, "10.0.0.0/9", tenant)
+          kind <- repository.findSame(own.listType, AntifraudValueType.ip, "10.0.0.0/8", tenant)
+        yield assertTrue(same.contains(own), global.isEmpty, other.isEmpty, value.isEmpty, kind.isEmpty)
+      },
       test("find answers none for an entry that is not there") {
         for found <- repository.find(UUID.randomUUID())
         yield assertTrue(found.isEmpty)

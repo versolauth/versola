@@ -87,6 +87,19 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
     xa.connectMeasured("find-antifraud-list-entry"):
       sql"SELECT $EntryColumns FROM antifraud_list_entries WHERE id = $id".query[EntryRow].run().headOption.map(_.toRecord)
 
+  override def findSame(
+      listType: AntifraudListType,
+      valueType: AntifraudValueType,
+      value: String,
+      tenantId: Option[TenantId],
+  ): Task[Option[ListEntryRecord]] =
+    xa.connectMeasured("find-same-antifraud-list-entry"):
+      sql"""
+        SELECT $EntryColumns FROM antifraud_list_entries
+        WHERE type = ${listType.toString} AND value_type = ${valueType.toString} AND value = $value
+          AND COALESCE(tenant_id, '') = ${tenantId.map(identity[String]).getOrElse("")}
+      """.query[EntryRow].run().headOption.map(_.toRecord)
+
   override def list(filter: ListEntryFilter, limit: Int, offset: Int): Task[List[ListEntryRecord]] =
     xa.connectMeasured("list-antifraud-list-entries"):
       val listType = filter.listType.map(_.toString)

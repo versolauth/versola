@@ -20,6 +20,9 @@ trait AntifraudListRepository:
 
   def find(id: UUID): Task[Option[ListEntryRecord]]
 
+  /** The entry of that list, kind of value, value and tenant (`None`: the global one), which is what [[upsert]] would refresh. */
+  def findSame(listType: AntifraudListType, valueType: AntifraudValueType, value: String, tenantId: Option[TenantId]): Task[Option[ListEntryRecord]]
+
   /** The newest first. */
   def list(filter: ListEntryFilter, limit: Int, offset: Int): Task[List[ListEntryRecord]]
 
