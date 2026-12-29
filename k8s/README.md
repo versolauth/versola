@@ -459,7 +459,8 @@ one.
 (`client-ip = "socket"`), and behind an ingress controller that peer is the controller's pod: the rate limits, the
 antifraud address rules of auth and the audit log then see every client as one address, and a limit per address
 refuses all of them together. Set `client-ip = "forwarded"` and `client-ip-header` in `edge.conf` to the header the
-controller writes with the client's address (`X-Real-IP` with ingress-nginx), and only when edge can be reached
+controller writes with the client's address (`X-Real-IP` with ingress-nginx; `gen-env --client-ip-header=X-Real-IP`
+writes both), and only when edge can be reached
 through that controller alone: edge then believes the header.
 
 ### Cells: the issuer's address is an edge's

@@ -1673,6 +1673,17 @@ object CellSecrets:
     )
   // Pins are lists: `.next.crt` is the certificate that replaces the leaf at the next rotation (a
   // copy of the current one while none is staged), so edge accepts both across the switch.
+  // `--client-ip-header=<name>`: the edge stands behind a proxy (an ingress controller) that writes the client's address in that header,
+  // and is reachable through it alone. Without the flag the edge takes the peer of the connection, which behind a proxy is the proxy:
+  // every client is then one address to the rate limits, to auth's antifraud address rules and to the audit log. Never a default:
+  // an edge that callers reach directly would believe a header they write themselves.
+  val edgeClientIpHeader = cliArgs.get("client-ip-header").filter(_.nonEmpty)
+  edgeClientIpHeader.filterNot(_.matches("[A-Za-z0-9-]+")).foreach: name =>
+    System.err.println(s"--client-ip-header: '$name' is not a header name")
+    sys.exit(2)
+  val edgeClientIpLines = edgeClientIpHeader match
+    case Some(name) => s"""client-ip = "forwarded"\nclient-ip-header = "$name""""
+    case None => "client-ip = \"socket\"\n# client-ip-header = \"X-Real-IP\""
   val mtlsAuthPins =
     if isKubernetes then Seq("/app/mtls/auth-pin/tls.crt")
     else if isVps then Seq("/app/mtls/server.crt", "/app/mtls/server.next.crt")
@@ -2643,8 +2654,7 @@ object CellSecrets:
        |# header below, which nginx / ingress-nginx set from the client chain -- but ONLY if the
        |# edge is reachable solely through that proxy, or any caller could choose its own bucket
        |# (deploy.md, Rate limits).
-       |client-ip = "socket"
-       |# client-ip-header = "X-Real-IP"
+       |$edgeClientIpLines
        |# The number of edge pods a limit is divided by. With a headless Service the pods are
        |# counted from DNS (the chart's headless Service, whose name it puts in the environment
        |# variable VERSOLA_EDGE_HEADLESS_SERVICE); without it the `replicas` of the policy set in
