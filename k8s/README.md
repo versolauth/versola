@@ -455,6 +455,13 @@ was created without one, because the default is applied at admission; recreate i
 `spec.ingressClassName`. The Gateway API path (`ingress.gatewayAPI.enabled`) needs no class and renders without
 one.
 
+**Behind an Ingress, tell edge where the client's address is.** By default edge takes the peer of the connection
+(`client-ip = "socket"`), and behind an ingress controller that peer is the controller's pod: the rate limits, the
+antifraud address rules of auth and the audit log then see every client as one address, and a limit per address
+refuses all of them together. Set `client-ip = "forwarded"` and `client-ip-header` in `edge.conf` to the header the
+controller writes with the client's address (`X-Real-IP` with ingress-nginx), and only when edge can be reached
+through that controller alone: edge then believes the header.
+
 ### Cells: the issuer's address is an edge's
 
 A deployment of several cells (several `auth`, each with its own database; see the Cells page of the
