@@ -167,3 +167,12 @@ groups:
         annotations:
           summary: "An antifraud counter reset did not complete in {{ $labels.namespace }} ({{ $labels.what }})"
           description: "A reset of the velocity counters or the SMS budget failed at {{ $labels.what }} (delete: the stored rows, poll: an instance reading the resets). That instance keeps counting. Repeat the reset after checking the database."
+
+      - alert: AntifraudAddressUnreadable
+        expr: sum by (namespace) (increase(antifraud_address_unreadable_total[10m])) > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Antifraud cannot read the client address of requests in {{ $labels.namespace }}"
+          description: "{{ $value }} code requests in 10 minutes carried a client address that is no address (a word such as 'unknown', a host name). Such a request has no address key, so no address rule (velocity by ip, deny by ip or cidr, ASN, country) applies to it. The proxy in front writes the tenant's address header in a form that is not read: fix the proxy, or the tenant's ipHeader."

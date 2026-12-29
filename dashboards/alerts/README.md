@@ -49,6 +49,7 @@ The rules select by metric name and sum by `namespace`; they do not assume a `jo
 | `AntifraudVelocityFailed` | the velocity counters failed to flush, load or prune | 10m | warning |
 | `AntifraudEvaluationFailed` | evaluations gave no decision (by reason) | 5m | warning |
 | `AntifraudCountersResetFailed` | a counter reset did not complete | 5m | warning |
+| `AntifraudAddressUnreadable` | more than 10 code requests in 10 minutes carried a client address that is no address | 10m | warning |
 
 The file passes `promtool check rules` (15 rules, run by the reviewer of the PR that added it).
 
