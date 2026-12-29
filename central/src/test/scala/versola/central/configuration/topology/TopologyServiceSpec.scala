@@ -166,7 +166,7 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private def conflict(result: Either[Throwable | TopologyError, ?]) = result.left.exists(_.isInstanceOf[TopologyError.Conflict])
 
   def differing(result: Either[Throwable | TopologyError, ?]) = result.left.exists:
-    case TopologyError.SettingsDiffer(_) => true
+    case _: TopologyError.SettingsDiffer => true
     case _ => false
   def unavailable(result: Either[Throwable | TopologyError, ?]) = result.left.exists:
     case TopologyError.CellUnavailable(_) => true
@@ -1045,7 +1045,20 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.fingerprints.set(closed.id, Some(FakeCellFingerprints.of(Map("issuer" -> "zz"))))
           result <- env.service.updateCell(closed.copy(state = CellState.Open)).either
         yield assertTrue(
-          result == Left(TopologyError.SettingsDiffer(List("issuer"))),
+          result == Left(TopologyError.SettingsDiffer(List("issuer"), List(cell.id))),
+          env.repository.updateCell.calls.isEmpty,
+        )
+      },
+      test("a cell that agrees with the open one is refused for a closed cell that differs, and the refusal names that cell") {
+        val env = new Env
+        val opening = cell.copy(id = CellId("kz-2"), state = CellState.Closed, publicKeys = List(key2))
+        val odd = cell.copy(id = CellId("kz-4"), state = CellState.Closed, publicKeys = List(publicRsa("kz-4-key")))
+        for
+          _ <- env.stored(cells = Vector(cell, opening, odd))
+          _ <- env.fingerprints.set(odd.id, Some(FakeCellFingerprints.of(Map("passwords-secret" -> "zz"))))
+          result <- env.service.updateCell(opening.copy(state = CellState.Open)).either
+        yield assertTrue(
+          result == Left(TopologyError.SettingsDiffer(List("passwords-secret"), List(odd.id))),
           env.repository.updateCell.calls.isEmpty,
         )
       },
@@ -1387,7 +1400,9 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- env.fingerprints.set(open.id, Some(FakeCellFingerprints.of(Map("issuer" -> "other"))))
           result <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
         yield assertTrue(
-          result.left.exists { case TopologyError.SettingsDiffer(names) => names == List("issuer"); case _ => false },
+          result.left.exists {
+            case TopologyError.SettingsDiffer(names, cells) => names == List("issuer") && cells == List(open.id); case _ => false
+          },
           env.retirements.create.calls.isEmpty,
         )
       },

@@ -3281,8 +3281,8 @@ paths:
           description: There is no such cell.
         '409':
           description: >-
-            The cell is put into the state `open` and differs from another cell of its partition (`cell_settings_differ`, with
-            `settings`: the names of the fingerprints that differ).
+            The cell is put into the state `open` and differs from another cell of its partition, whatever the state of that one
+            (`cell_settings_differ`, with `settings`: the names of the fingerprints that differ, and `cells`: the cells it differs from).
           content:
             application/json:
               schema:
@@ -3402,7 +3402,7 @@ paths:
             is not finished, or a retirement is under way from it or to it, or the `heir` is being retired itself, or the id is
             of a cell that was deleted (for a registration), or, for the last cell of its partition, it still answers `moved` for refresh tokens or
             sessions of moved users (or did not answer in time) and `force` is not `true`. `lost=true` skips the directory, the moves
-            and the tokens, not the state rule. Also `{"error": "cell_settings_differ", "settings": [...]}`: the heir is not configured as the cell is
+            and the tokens, not the state rule. Also `{"error": "cell_settings_differ", "settings": [...], "cells": [...]}`: the heir is not configured as the cell is
             (the names of the fingerprints, never their values); and `{"error": "cell_holds_audit", "users": 3, "more": false, "keptUntil": "..."}` (`CellHoldsAudit`):
             users moved out of the cell inside the audit retention and the request does not say `discardAudit=true`.
         '503':
@@ -9012,6 +9012,13 @@ components:
           items:
             type: string
           description: The names of the fingerprints that differ, never their values.
+        cells:
+          type: array
+          items:
+            type: string
+          description: >-
+            For a cell put into the state `open`: the cells of its partition it differs from, a closed one included. For a deletion: the
+            heirs that differ from the cell. Absent for a move and a rebalance.
       required: [error, settings]
     CellUnavailable:
       type: object

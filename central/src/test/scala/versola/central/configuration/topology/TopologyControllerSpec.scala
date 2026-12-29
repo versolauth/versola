@@ -372,12 +372,16 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
       description = "a cell put into the open state that differs from the others is 409 cell_settings_differ, with the names and no value",
       request = json(Method.PUT, cells, cell.toJson),
       expectedStatus = Status.Conflict,
-      setup = _.topology.updateCell.failsWith(TopologyError.SettingsDiffer(List("issuer", "password-hashing"))),
+      setup = _.topology.updateCell.failsWith(TopologyError.SettingsDiffer(List("issuer", "password-hashing"), List(CellId("kz-4")))),
       verify = (response, _) =>
         response.body.asString.map(body =>
           assertTrue(
             body.fromJson[Json.Obj] == Right(
-              Json.Obj("error" -> Json.Str("cell_settings_differ"), "settings" -> Json.Arr(Json.Str("issuer"), Json.Str("password-hashing"))),
+              Json.Obj(
+                "error" -> Json.Str("cell_settings_differ"),
+                "settings" -> Json.Arr(Json.Str("issuer"), Json.Str("password-hashing")),
+                "cells" -> Json.Arr(Json.Str("kz-4")),
+              ),
             ),
           ),
         ),
@@ -573,12 +577,13 @@ object TopologyControllerSpec extends ZIOSpecDefault, ZIOStubs:
         "an heir whose settings differ from the cell's is 409 cell_settings_differ with the names, and one that did not answer is 503 cell_unavailable",
       request = Request.delete(cells.addQueryParam("cellId", "kz-1")),
       expectedStatus = Status.Conflict,
-      setup = _.topology.deleteCell.failsWith(TopologyError.SettingsDiffer(List("issuer"))),
+      setup = _.topology.deleteCell.failsWith(TopologyError.SettingsDiffer(List("issuer"), List(CellId("kz-2")))),
       verify = (response, _) =>
         response.body.asString.map(body =>
           assertTrue(body.fromJson[Json.Obj] == Right(Json.Obj(
             "error" -> Json.Str("cell_settings_differ"),
             "settings" -> Json.Arr(Json.Str("issuer")),
+            "cells" -> Json.Arr(Json.Str("kz-2")),
           ))),
         ),
     ),

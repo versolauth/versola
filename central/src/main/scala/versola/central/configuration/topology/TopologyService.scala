@@ -44,8 +44,10 @@ enum TopologyError(val message: String):
   /** The request is well formed and what is stored does not allow it: `409`. */
   case Conflict(reason: String) extends TopologyError(reason)
 
-  /** The cell is to take users and differs from another cell of its partition in the named settings: `409 cell_settings_differ`. */
-  case SettingsDiffer(settings: List[String]) extends TopologyError(s"the cell differs from others of its partition in: ${settings.mkString(", ")}")
+  /** The cell is to take users and differs from another cell of its partition in the named settings: `409 cell_settings_differ`.
+    * @param cells the cells it differs from: the one whose settings are to be looked at may be a closed one that takes no users */
+  case SettingsDiffer(settings: List[String], cells: List[CellId])
+    extends TopologyError(s"the cell differs from ${cells.mkString(", ")} in: ${settings.mkString(", ")}")
 
   /** The cell is to take users and did not say what it is configured with: `503 cell_unavailable`. */
   case CellUnavailable(cell: CellId) extends TopologyError(s"cell '$cell' did not answer what it is configured with")
@@ -500,9 +502,15 @@ object TopologyService:
       for
         partitionOf = regions.map(known => known.id -> known.partitionId).toMap
         peers = registered.filter(other => other.id != cell && partitionOf.get(other.regionId).exists(partitionOf.get(region).contains))
-        _ <- fingerprints.checkOpening(cell, peers.map(_.id)).mapError:
-          case FingerprintRefusal.Differ(settings) => TopologyError.SettingsDiffer(settings)
-          case FingerprintRefusal.Unavailable(unavailable) => TopologyError.CellUnavailable(unavailable)
+        _ <- fingerprints.checkOpening(cell, peers.map(_.id)).catchAll:
+          case FingerprintRefusal.Differ(settings) =>
+            // By the answers the check has just had: which of the peers the cell is at odds with. None when the peers differ among
+            // themselves only, and then every one of them is named.
+            ZIO.filter(peers.map(_.id))(peer => fingerprints.check(Vector(cell, peer)).fold(_.isInstanceOf[FingerprintRefusal.Differ], _ => false))
+              .flatMap(odd =>
+                ZIO.fail(TopologyError.SettingsDiffer(settings = settings, cells = (if odd.nonEmpty then odd else peers.map(_.id)).toList)),
+              )
+          case FingerprintRefusal.Unavailable(unavailable) => ZIO.fail(TopologyError.CellUnavailable(unavailable))
       yield ()
 
     /** Against the stored cells, as they are now rather than as a cache last saw them (a key registered a moment ago is not to be
@@ -625,7 +633,12 @@ object TopologyService:
           agreed.collectFirst { case (_, Left(refusal)) => refusal } match
             case Some(FingerprintRefusal.Differ(settings)) =>
               val names = agreed.collect { case (_, Left(FingerprintRefusal.Differ(names))) => names }.flatten.distinct.sorted
-              ZIO.fail(TopologyError.SettingsDiffer(if names.nonEmpty then names.toList else settings))
+              ZIO.fail(
+                TopologyError.SettingsDiffer(
+                  settings = if names.nonEmpty then names.toList else settings,
+                  cells = agreed.collect { case (heir, Left(_: FingerprintRefusal.Differ)) => heir }.toList,
+                ),
+              )
             case Some(FingerprintRefusal.Unavailable(unavailable)) => ZIO.fail(TopologyError.CellUnavailable(unavailable))
             case None => ZIO.fail(TopologyError.Invalid(s"cell '${cell.id}' has no heir"))
         now <- Clock.instant

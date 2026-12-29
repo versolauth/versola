@@ -513,7 +513,8 @@ sides name the other, and nothing in the render says so:
 A worked example, release 1 `versola` in the namespace `versola` and release 2 `versola-kz2` in the
 namespace `versola-kz2` (peers in `extraIngress` are NetworkPolicy peers; a `namespaceSelector` and a
 `podSelector` in one entry are both required, so the entry names the pods of one release and nothing else
-in its namespace; `extraIngress` is not limited by port):
+in its namespace; `extraIngress` is not limited by port). Each further cell adds an entry of its own to
+release 1's `extraIngress`: a cell that is not listed there cannot reach `central`, and its `auth` waits for it:
 
 ```yaml
 # values of release 1 (versola): central lets the further cell's auth in

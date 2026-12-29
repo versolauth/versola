@@ -310,8 +310,10 @@ object TopologyController extends AuditedController:
       case _: TopologyError.AuditHistoryKept => ("cell_holds_audit", Status.Conflict)
     val body = error match
       // the names of the settings, never their values
-      case TopologyError.SettingsDiffer(settings) =>
-        Response.json(Json.Obj("error" -> Json.Str(code), "settings" -> Json.Arr(settings.map(Json.Str(_))*)).toJson)
+      case TopologyError.SettingsDiffer(settings, cells) =>
+        Response.json(
+          Json.Obj("error" -> Json.Str(code), "settings" -> Json.Arr(settings.map(Json.Str(_))*), "cells" -> Json.Arr(cells.map(Json.Str(_))*)).toJson,
+        )
       case _: TopologyError.CellUnavailable => Response.json(Json.Obj("error" -> Json.Str(code)).toJson)
       // how many users, and until when: what the operator confirms by sending the request again with `discardAudit=true`
       case TopologyError.AuditHistoryKept(history) =>
