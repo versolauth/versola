@@ -258,6 +258,7 @@ object EdgeServiceSpec extends ZIOSpecDefault, ZIOStubs:
         dpopVerifier,
         env,
         rateLimiter,
+        AuthResourceRouter.none,
       )
 
   def spec = suite("EdgeService")(

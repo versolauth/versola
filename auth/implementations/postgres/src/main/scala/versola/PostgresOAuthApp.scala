@@ -241,6 +241,9 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       RevocationController.routes,
       ConversationController.routes,
       UserInfoController.routes,
+      // Also on the cell's internal address (and on the additional listener below): with cells an edge sends a person's account page to the
+      // cell the person is in, and the internal address is the one it knows of a cell. The resource's secret authorizes it on both.
+      AccountSettingsController.routes,
       JwksController.routes,
       MetadataController.routes,
       UserController.routes,

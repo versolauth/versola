@@ -12,6 +12,7 @@ import versola.edge.session.EdgeSessionRepository
 import versola.edge.{
   AccessLogPolicyService,
   AddressLimit,
+  AuthResourceRouter,
   CellTable,
   ClientCertificateFiles,
   ConfigurationSource,
@@ -214,9 +215,10 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       RevocationFeedPuller.live >++>
       DpopReplayGuard.shared >++>
       DpopVerifier.live >++>
+      IssuerFront.upstream >++>
+      AuthResourceRouter.live >++>
       EdgeService.live >++>
       NativeAuthClient.live >++>
-      IssuerFront.upstream >++>
       NativeStartLimit.live >++>
       NativeService.live >++>
       PartnerSurface.live >++>
