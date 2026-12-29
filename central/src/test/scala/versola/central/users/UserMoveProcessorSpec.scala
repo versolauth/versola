@@ -1310,6 +1310,26 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           directory.contains(source),
         )
       },
+      test("an arrival the target has no database for counts with the ones it does not answer: the move is abandoned at the second of them") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(45.seconds))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, Some("database_unavailable")))
+          _ <- TestClock.adjust(settings.maxBackoff)
+          _ <- f.processor.processOnce
+          second <- f.moves.find(userId)
+          forgotten <- f.fingerprints.forgottenCells
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          second.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.ArriveFailed))),
+          f.client.arrive.calls.size == 2,
+          forgotten == Vector(target, target),
+          directory.contains(source),
+        )
+      },
       test("an arrival the target does not answer makes what the cell said of its settings forgotten, each time; another failure of it does not") {
         for
           silent <-

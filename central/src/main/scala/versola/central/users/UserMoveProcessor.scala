@@ -2,6 +2,7 @@ package versola.central.users
 
 import versola.central.audit.{AuditSources, CentralAudit}
 import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
+import versola.util.http.DatabaseUnavailable
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
@@ -136,6 +137,15 @@ object UserMoveProcessor:
   /** A failure the cell's own answer says repeating cannot change ([[MoveError.permanent]]): a move before its flip is abandoned at the first one, not
     * after [[UserMoveSettings.maxAttempts]] tries with a backoff. */
   private[users] def isPermanent(failed: StepFailed): Boolean = MoveError.permanent.contains(errorCode(failed))
+
+  /** An arrival the target could not take whoever the user is: it did not answer in time, or it answered that its database cannot be reached
+    * (`503 database_unavailable`: its pool gave no connection, which is what a target whose earlier arrivals still wait on its database answers
+    * while central has given those up as not answered). Either says the cell, not the user's rows, is why the arrival failed. */
+  private[users] def unservedArrival(failed: StepFailed): Boolean =
+    failed.step == Step.Arrive && (failed.error match
+      case _: AuthClient.CellTimedOut => true
+      case AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code)) => true
+      case _ => false)
 
   /** A failure that is the cell saying it is busy, not that the step failed: `depart_busy` and `envelope_busy`. It is waited out and does not count as an
     * attempt (the way [[AuthClient.UserLeavingCell]] does not in the outbox), so that a cell that is busy for a while does not make a move fail. */
@@ -627,9 +637,10 @@ object UserMoveProcessor:
         ) *>
           cleanedUpLater(abandon(move, code, held))
       else
-        // an arrival the target did not answer: what the cell said of its settings is forgotten, so the drain asks it anew before it
-        // sends it another user, and sends none while it stays silent; and the user is not kept waiting through every attempt
-        val silentTarget = failed.step == Step.Arrive && errorCode(failed) == MoveError.CellTimeout
+        // an arrival the target did not answer, or answered that it has no database to write it to: what the cell said of its settings
+        // is forgotten, so the drain asks it anew before it sends it another user, and sends none while it stays silent; and the user
+        // is not kept waiting through every attempt
+        val silentTarget = unservedArrival(failed)
         val last = attempts >= settings.maxAttempts || (silentTarget && attempts >= settings.arrivalTimeouts)
         for
           _ <- fingerprints.forget(move.toCell).when(silentTarget)
