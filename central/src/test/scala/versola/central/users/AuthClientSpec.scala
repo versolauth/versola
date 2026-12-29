@@ -22,6 +22,7 @@ import zio.test.Assertion.*
 
 import java.io.IOException
 import java.net.ConnectException
+import java.sql.SQLTransientConnectionException
 import java.time.Instant
 import java.util.UUID
 
@@ -332,6 +333,15 @@ object AuthClientSpec extends ZIOSpecDefault:
         _ <- TestClock.adjust(5.seconds)
         exit <- arrive.join
       yield assertTrue(exit.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[PrematureChannelClosureException]))
+    },
+    test("a cell whose database cannot be reached refuses an arrival with 503 and no code: the answer of its error handler, as it is sent") {
+      val lost = SQLTransientConnectionException("pool - Connection is not available, request timed out after 30000ms")
+      val cell = Observability.handleErrors(Routes(Method.POST / trailing -> handler(ZIO.fail(lost))))
+      for
+        answer <- cell.runZIO(Request.post(URL.root / "users" / "arrivals", Body.empty))
+        client <- clientOf(answering(ZIO.succeed(answer)), timeouts)
+        exit <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit
+      yield assertTrue(answer.status == Status.ServiceUnavailable, exit == Exit.fail(AuthClient.CellRefused(503, None)))
     },
     test("the default time of a transfer is shorter than the client keeps a silent connection, so a silent cell is told by the timeout") {
       assertTrue(UserMoveSettings().transferTimeout.compareTo(Observability.clientIdleTimeout) < 0)

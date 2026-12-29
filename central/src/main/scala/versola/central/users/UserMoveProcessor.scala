@@ -2,7 +2,6 @@ package versola.central.users
 
 import versola.central.audit.{AuditSources, CentralAudit}
 import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
-import versola.util.http.DatabaseUnavailable
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
@@ -138,13 +137,15 @@ object UserMoveProcessor:
     * after [[UserMoveSettings.maxAttempts]] tries with a backoff. */
   private[users] def isPermanent(failed: StepFailed): Boolean = MoveError.permanent.contains(errorCode(failed))
 
-  /** An arrival the target could not take whoever the user is: it did not answer in time, or it answered that its database cannot be reached
-    * (`503 database_unavailable`: its pool gave no connection, which is what a target whose earlier arrivals still wait on its database answers
-    * while central has given those up as not answered). Either says the cell, not the user's rows, is why the arrival failed. */
+  /** An arrival the target could not take whoever the user is: it did not answer in time, or it answered `503` with no code. That is what a
+    * cell answers when its database cannot be reached (`database_unavailable`: the code goes to its log, the answer has no body), for one
+    * when its pool gave no connection, as a target whose earlier arrivals still wait on its database does while central has given those up as
+    * not answered; and what a proxy in front of a cell that is not there answers. Either says the cell, not the user's rows, is why the
+    * arrival failed. A `503` with a code is the cell's own word of something else (`envelope_busy`) and is not this. */
   private[users] def unservedArrival(failed: StepFailed): Boolean =
     failed.step == Step.Arrive && (failed.error match
       case _: AuthClient.CellTimedOut => true
-      case AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code)) => true
+      case AuthClient.CellRefused(503, None) => true
       case _ => false)
 
   /** A failure that is the cell saying it is busy, not that the step failed: `depart_busy` and `envelope_busy`. It is waited out and does not count as an
