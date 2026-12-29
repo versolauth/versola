@@ -18,7 +18,7 @@ import versola.oauth.authorize.AcrResolutionService
 import versola.oauth.challenge.passkey.{PasskeyRepository, WebAuthnService}
 import versola.oauth.challenge.password.PasswordService
 import versola.oauth.client.OAuthConfigurationService
-import versola.oauth.client.model.{Acr, AuthFlow, ClientId, PrimaryCredential, ScopeToken, TenantId}
+import versola.oauth.client.model.{Acr, AuthFlow, ClientId, OtpSettings, PrimaryCredential, ScopeToken, TenantId}
 import versola.oauth.client.model.{
   AuthFlow,
   AuthMethodRef,
@@ -396,6 +396,48 @@ object OtpConversationServiceSpec extends UnitSpecBase:
           _ <- request(env, answered)
           _ <- request(env, answered, initialConversation.copy(step = pendingStep))
         yield assertTrue(env.submissionLimiter.tryAcquire.calls.size == 2, env.antifraud.decisions == List(false, false))
+      },
+      test("another code asked for before the resend wait is over is answered with the same page: nothing sent, nothing counted") {
+        val env = Env()
+        val sentAt = java.time.Instant.EPOCH
+        val sent = realOtp.copy(timesRequested = 1, lastSentAt = Some(sentAt))
+        val fake = sent.copy(real = None)
+        for
+          _ <- env.configService.getOtpSettings.succeedsWith(OtpSettings(length = 6, resendAfter = 60))
+          _ <- TestClock.adjust(59.seconds)
+          early <- env.service.resendOtp(authId, initialConversation.copy(step = sent), phone, factorIndex = 0, ProofInput.NoScript)
+          // A code that was faked waits like one that went out: the page of a number that gets nothing is the same page.
+          earlyFake <- env.service.resendOtp(authId, initialConversation.copy(step = fake), phone, factorIndex = 0, ProofInput.Asked)
+        yield assertTrue(
+          early == ConversationResult.RenderStep(sent),
+          earlyFake == ConversationResult.RenderStep(fake),
+          env.submissionLimiter.statusFor.calls.isEmpty,
+          env.submissionLimiter.tryAcquire.calls.isEmpty,
+          env.antifraud.decisions.isEmpty,
+          env.otpService.sendOtp.calls.isEmpty,
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
+      },
+      test("another code asked for once the resend wait is over is sent, and a pending step, which has had no code, is not held by it") {
+        val env = Env()
+        val sent = realOtp.copy(timesRequested = 1, lastSentAt = Some(java.time.Instant.EPOCH))
+        def stubbed =
+          env.conversationRepository.consumeChallenge.succeedsWith(true) *>
+            env.submissionLimiter.statusFor.succeedsWith(LimitStatus.Allowed) *>
+            env.submissionLimiter.tryAcquire.succeedsWith(LimitStatus.Allowed) *>
+            env.configService.find.succeedsWith(None) *>
+            env.otpService.prepareOtp.succeedsWith(realOtp) *>
+            env.conversationRepository.overwrite.succeedsWith(true) *>
+            env.otpService.sendOtp.succeedsWith(())
+        for
+          _ <- stubbed
+          _ <- env.configService.getOtpSettings.succeedsWith(OtpSettings(length = 6, resendAfter = 60))
+          _ <- TestClock.adjust(60.seconds)
+          late <- env.service.resendOtp(authId, initialConversation.copy(step = sent), phone, factorIndex = 0, ProofInput.NoScript)
+          sends = env.otpService.sendOtp.calls.size
+          pendingStep = realOtp.copy(real = None, timesRequested = 0, lastSentAt = None, pendingUntil = None)
+          _ <- env.service.resendOtp(authId, initialConversation.copy(step = pendingStep), phone, factorIndex = 0, ProofInput.NoScript)
+        yield assertTrue(late.isInstanceOf[ConversationResult.RenderStep], sends == 1, env.otpService.sendOtp.calls.size == 2)
       },
       test("a ban refuses even a request that carries a right answer, and charges nothing") {
         val env = Env(decision = challenging, challengeVerifier = FakeVerifier(ChallengeResult.Passed))

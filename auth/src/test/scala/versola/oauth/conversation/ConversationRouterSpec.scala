@@ -1768,9 +1768,9 @@ object ConversationRouterSpec extends UnitSpecBase:
         val answered = ProofInput.Answered("tok", "42")
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(otpRecord))
-          _ <- env.otpConversationService.prepareInitialOtp.succeedsWith(conversationResult)
+          _ <- env.otpConversationService.resendOtp.succeedsWith(conversationResult)
           (result, _) <- env.router.submit(authId, OtpResendSubmission(answered, "test-csrf"), None, None)
-        yield assertTrue(env.otpConversationService.prepareInitialOtp.calls.map(_._5) == List(answered))
+        yield assertTrue(env.otpConversationService.resendOtp.calls.map(_._5) == List(answered))
       },
       test(
         "a resend from the pending step, plain or from script, reaches the one service method that applies the pause, with the pending conversation",
@@ -1789,10 +1789,10 @@ object ConversationRouterSpec extends UnitSpecBase:
         val pending = otpRecord.copy(step = pendingStep)
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(pending))
-          _ <- env.otpConversationService.prepareInitialOtp.succeedsWith(conversationResult)
+          _ <- env.otpConversationService.resendOtp.succeedsWith(conversationResult)
           _ <- env.router.submit(authId, OtpResendSubmission(ProofInput.NoScript, "test-csrf"), None, None)
           _ <- env.router.submit(authId, OtpResendSubmission(ProofInput.Asked, "test-csrf"), None, None)
-          calls = env.otpConversationService.prepareInitialOtp.calls
+          calls = env.otpConversationService.resendOtp.calls
         yield assertTrue(
           calls.map(_._5) == List(ProofInput.NoScript, ProofInput.Asked),
           calls.forall(_._2 == pending),
@@ -2751,9 +2751,9 @@ object ConversationRouterSpec extends UnitSpecBase:
         val env = Env()
         for
           _ <- env.otpConversationService.find.succeedsWith(Some(otpRecord))
-          _ <- env.otpConversationService.prepareInitialOtp.succeedsWith(conversationResult)
+          _ <- env.otpConversationService.resendOtp.succeedsWith(conversationResult)
           (result, _) <- env.router.submit(authId, OtpResendSubmission(ProofInput.NoScript, "test-csrf"), None, None)
-          prepareTimes = env.otpConversationService.prepareInitialOtp.times
+          prepareTimes = env.otpConversationService.resendOtp.times
         yield assertTrue(result == conversationResult, prepareTimes == 1)
       },
       test("handle password submission and finish when no further factors remain") {

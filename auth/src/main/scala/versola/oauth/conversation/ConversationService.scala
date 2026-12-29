@@ -73,6 +73,17 @@ trait ConversationService:
       proof: ProofInput,
   ): Task[ConversationResult.Render]
 
+  /** The page's ask for another code. Until `otpResendAfter` has passed since the last code went out (or was faked), nothing is
+    * sent and nothing is counted: the answer is the same page, which shows what is left of the wait. After that it is
+    * [[prepareInitialOtp]]. A step that is still pending has had no code yet and is not held here. */
+  def resendOtp(
+      authId: AuthId,
+      conversation: ConversationRecord,
+      credential: Either[Email, Phone],
+      factorIndex: Int,
+      proof: ProofInput,
+  ): Task[ConversationResult.Render]
+
   def prepareInitialPassword(
       authId: AuthId,
       conversation: ConversationRecord,
@@ -598,6 +609,26 @@ object ConversationService:
                 .onExit(_ => ZIO.unlessZIO(sentOut.get)(giveBack))
           yield rendered
       yield result2
+
+    override def resendOtp(
+        authId: AuthId,
+        conversation: ConversationRecord,
+        credential: Either[Email, Phone],
+        factorIndex: Int,
+        proof: ProofInput,
+    ): Task[ConversationResult.Render] =
+      conversation.step match
+        case otp: ConversationStep.Otp if !otp.pending =>
+          for
+            settings <- configService.getOtpSettings(conversation.clientId)
+            now <- Clock.instant
+            // In whole seconds, as the page counts what is left (see `ConversationRenderService`): the button and this agree.
+            waited = otp.lastSentAt.forall(sentAt => now.getEpochSecond - sentAt.getEpochSecond >= settings.resendAfter.toLong)
+            result <-
+              if waited then prepareInitialOtp(authId, conversation, credential, factorIndex, proof)
+              else ZIO.succeed(ConversationResult.RenderStep(otp): ConversationResult.Render)
+          yield result
+        case _ => prepareInitialOtp(authId, conversation, credential, factorIndex, proof)
 
     override def prepareInitialOtp(
         authId: AuthId,

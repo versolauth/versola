@@ -380,7 +380,7 @@ object ConversationRouter:
                 ZIO.succeed(other)
 
         case (submitted: OtpResendSubmission, ConversationRecord.Otp(otp, credential)) =>
-          conversationService.prepareInitialOtp(authId, conversation, credential, otp.factorIndex, submitted.proof)
+          conversationService.resendOtp(authId, conversation, credential, otp.factorIndex, submitted.proof)
 
         case (submitted: PasswordSubmission, ConversationRecord.Password(password)) =>
           conversationService.checkPassword(conversation, password, submitted.password, authId)
