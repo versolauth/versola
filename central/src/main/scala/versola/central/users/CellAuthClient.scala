@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicReference
   *    cell's own and go to every cell. The rule names and the status are those of the configured `auth`.
   *
   * @param configuredCell the cell id the configured `auth` has, if any
-  * @param at the client of a cell at its internal address, which sends the cell, and the cell only, a token made for it
+  * @param at the client of a cell at its service address, which sends the cell, and the cell only, a token made for it
   *   (the cell's id is the audience, #1050); one is kept for each registered cell and address, and is dropped when the cell is deleted or its address changes
   * @param registry the registered cells, as every replica has them in memory
   */
@@ -59,15 +59,15 @@ final class CellAuthClient(
       ZIO.succeed:
         if seen.get().ne(cells) then
           seen.set(cells)
-          val live = cells.map(cell => (cell.id, cell.internalUrl)).toSet
+          val live = cells.map(cell => (cell.id, cell.serviceUrl)).toSet
           clients.keySet().removeIf(key => !live.contains(key))
           ()
 
   private def clientOf(cell: CellRecord): Task[AuthClient] =
-    ZIO.fromEither(URL.decode(cell.internalUrl))
+    ZIO.fromEither(URL.decode(cell.serviceUrl))
       .mapBoth(
         error => RuntimeException(s"cell '${cell.id}' has an invalid address: ${error.getMessage}"),
-        url => clients.computeIfAbsent((cell.id, cell.internalUrl), _ => at(url, cell.id)),
+        url => clients.computeIfAbsent((cell.id, cell.serviceUrl), _ => at(url, cell.id)),
       )
 
   /** The `auth` that holds the user. */

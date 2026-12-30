@@ -89,6 +89,7 @@ object AntifraudCellLimitsRepositorySpec:
     id = CellId(id),
     regionId = region.id,
     internalUrl = "http://auth.internal:9003",
+    serviceUrl = "http://auth.internal:9007",
     mtlsUrl = None,
     trustedCertificates = Nil,
     state = CellState.Open,

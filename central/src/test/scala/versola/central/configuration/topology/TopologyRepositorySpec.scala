@@ -52,6 +52,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
     id = CellId("topology-spec-1"),
     regionId = almaty.id,
     internalUrl = "http://auth-1.internal:9003",
+    serviceUrl = "http://auth-1.internal:9007",
     mtlsUrl = Some("https://auth-1.internal:9008"),
     trustedCertificates = List("PIN-A", "PIN-B"),
     state = CellState.Open,
@@ -106,6 +107,7 @@ trait TopologyRepositorySpec extends DatabaseSpecBase[TopologyRepositorySpec.Env
         val changed = cell.copy(
           regionId = astana.id,
           internalUrl = "http://auth-1b.internal:9003",
+          serviceUrl = "http://auth-1b.internal:9007",
           mtlsUrl = None,
           trustedCertificates = List("PIN-C"),
           state = CellState.Draining,

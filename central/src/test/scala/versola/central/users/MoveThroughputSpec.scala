@@ -37,7 +37,7 @@ object MoveThroughputSpec extends ZIOSpecDefault, ZIOStubs:
   private val callsPerMove = 6
 
   private def cell(id: CellId, state: CellState) =
-    CellRecord(id, almaty.id, s"http://$id.internal:9003", None, Nil, state, 100, Nil)
+    CellRecord(id, almaty.id, s"http://$id.internal:9003", s"http://$id.internal:9007", None, Nil, state, 100, Nil)
 
   private def user(n: Int) = UserId(UUID.fromString(f"00000000-0000-0000-0000-$n%012d"))
 

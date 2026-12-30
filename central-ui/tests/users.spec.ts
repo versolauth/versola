@@ -872,7 +872,7 @@ test.describe('delete user', () => {
 test.describe('move to another cell', () => {
   const rsaKey = (kid: string) => ({ kty: 'RSA', kid, n: `${'q'.repeat(342 - kid.length)}${kid}`, e: 'AQAB' });
   const cell = (id: string, regionId: string, cellState: 'open' | 'closed' | 'draining') =>
-    ({ id, regionId, internalUrl: `http://auth-${id}.internal:9003`, mtlsUrl: null, trustedCertificates: [] as string[], state: cellState, weight: 100, publicKeys: [rsaKey(`${id}-key`)] });
+    ({ id, regionId, internalUrl: `http://auth-${id}.internal:9003`, serviceUrl: `http://auth-${id}.internal:9007`, mtlsUrl: null, trustedCertificates: [] as string[], state: cellState, weight: 100, publicKeys: [rsaKey(`${id}-key`)] });
   const move = (phase: string, extra = {}) => ({
     userId: danaId, from: 'kz-1', to: 'kz-2', phase, reason: 'admin', startedAt: '2026-11-20T10:00:00Z', updatedAt: '2026-11-20T10:00:05Z', attempts: 0, ...extra,
   });

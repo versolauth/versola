@@ -44,7 +44,7 @@ decide, and nothing else inbound.
 
 | Service | App (`PORT`) | Additional (`APORT`) | Diagnostics (`DPORT`) |
 |---|---|---|---|
-| `auth` | 8080 | 9082 (Account Settings, internal) | 8081 |
+| `auth` | 8080 | 9082 (what `central` and `edge` ask of `auth`, internal) | 8081 |
 | `central` | 28090 (8090 is `versola-proxy`'s front) | — | 28091 |
 | `edge` | 8095 | — | 8096 |
 | `versola-proxy` | 80/443 (`2821` with `--proxy external`) | — | — |

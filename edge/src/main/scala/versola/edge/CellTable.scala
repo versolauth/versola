@@ -24,7 +24,8 @@ enum EdgeCellState:
 
 /** A cell as this edge reaches it: `auth` with its own database, in one region.
   *
-  * @param internalUrl where the cell's token, PAR and userinfo calls go
+  * @param internalUrl where the cell's token, PAR and userinfo calls go: what a client or a browser asked for, forwarded
+  * @param serviceUrl where this edge's own calls to the cell go (the account page, a handoff): the cell's additional listener, which is never published
   * @param mtlsUrl the cell's mutual-TLS listener; `None` for a cell without one
   * @param trust the cell's pinned leaf certificates, the only thing its endpoints are authenticated by; `None` when it pins none
   */
@@ -33,6 +34,7 @@ final case class EdgeCell(
     regionId: String,
     partitionId: String,
     internalUrl: URL,
+    serviceUrl: URL,
     mtlsUrl: Option[URL],
     trust: Option[ClientSSLConfig],
     state: EdgeCellState,
@@ -285,6 +287,7 @@ object CellsSyncClient:
     private def toCell(cell: CellResponse): Task[EdgeCell] =
       for
         internal <- url(cell.id, "internalUrl", cell.internalUrl)
+        service <- url(cell.id, "serviceUrl", cell.serviceUrl)
         mtls <- ZIO.foreach(cell.mtlsUrl)(url(cell.id, "mtlsUrl", _))
         trust <- ZIO.attemptBlocking(pins.pinned(cell.trustedCertificates))
         state <- ZIO.fromOption(CellsSyncClient.states.get(cell.state))
@@ -294,6 +297,7 @@ object CellsSyncClient:
         regionId = cell.regionId,
         partitionId = cell.partitionId,
         internalUrl = internal,
+        serviceUrl = service,
         mtlsUrl = mtls,
         trust = trust,
         state = state,
@@ -373,6 +377,7 @@ object CellsSyncClient:
       regionId: String,
       partitionId: String,
       internalUrl: String,
+      serviceUrl: String,
       mtlsUrl: Option[String],
       trustedCertificates: List[String],
       state: String,

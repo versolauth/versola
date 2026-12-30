@@ -52,7 +52,7 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
   private def user(n: Int) = UserId(UUID.fromString(f"00000000-0000-0000-0000-$n%012d"))
 
   private def cell(id: CellId, state: CellState) =
-    CellRecord(id, region.id, s"http://$id.internal:9003", None, Nil, state, 100, Nil)
+    CellRecord(id, region.id, s"http://$id.internal:9003", s"http://$id.internal:9007", None, Nil, state, 100, Nil)
 
   private object NoAudit extends AuditEvents:
     override def record(draft: AuditDraft) = ZIO.unit
@@ -63,8 +63,8 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
       sql"INSERT INTO partitions (id) VALUES ('drain-spec-kz') ON CONFLICT DO NOTHING".update.run()
       sql"INSERT INTO regions (id, partition_id) VALUES ('drain-spec-region', 'drain-spec-kz') ON CONFLICT DO NOTHING".update.run()
       List(kz1, kz2).foreach: cell =>
-        sql"""INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
-              VALUES (${cell: String}, 'drain-spec-region', 'http://auth.internal:9003', NULL, ARRAY[]::text[], 'open', 100, '[]'::jsonb)
+        sql"""INSERT INTO cells (id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys)
+              VALUES (${cell: String}, 'drain-spec-region', 'http://auth.internal:9003', 'http://auth.internal:9007', NULL, ARRAY[]::text[], 'open', 100, '[]'::jsonb)
               ON CONFLICT DO NOTHING""".update.run()
     .unit
 

@@ -8600,7 +8600,16 @@ components:
         internalUrl:
           type: string
           format: uri
-          description: The address an edge sends the cell's token, PAR and userinfo calls to.
+          description: >-
+            The address an edge sends the cell's token, PAR and userinfo calls to: the main listener of the cell's auth, which serves
+            the OAuth and OpenID Connect surface only.
+        serviceUrl:
+          type: string
+          format: uri
+          description: >-
+            The address central and an edge make their own calls to the cell at (a user, a move, a tombstone, the antifraud lists,
+            the account page, a handoff between cells): the additional listener of the cell's auth (`APORT`). It must not be published:
+            none of these routes is served on the main listener.
         mtlsUrl:
           description: >-
             The cell's mutual-TLS listener, for the calls that present a client certificate;
@@ -8639,7 +8648,7 @@ components:
             being replaced. Central takes a call to be the cell's when its token verifies with a key listed
             here, and encrypts the secrets it answers that auth to it. No private member is accepted. Required: a
             cell with no key cannot call central.
-      required: [id, regionId, internalUrl, trustedCertificates, state, weight, publicKeys]
+      required: [id, regionId, internalUrl, serviceUrl, trustedCertificates, state, weight, publicKeys]
     TopologyResponse:
       type: object
       properties:

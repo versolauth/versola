@@ -1561,6 +1561,7 @@ function cellRecord(cell: Cell): Cell {
     state: cell.state,
     weight: cell.weight,
     internalUrl: cell.internalUrl,
+    serviceUrl: cell.serviceUrl,
     mtlsUrl: cell.mtlsUrl ?? null,
     trustedCertificates: cell.trustedCertificates,
     publicKeys: cell.publicKeys,

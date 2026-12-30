@@ -1501,8 +1501,9 @@ object CellSecrets:
 
   // ── Service URLs ──────────────────────────────────────────────────────────────
   // authUrl      – public-facing URL (JWT issuer, server metadata, browser redirects via edge).
-  // authInternalUrl – internal S2S URL used by central to call auth's admin APIs.
+  // authInternalUrl – where an edge reaches auth's main port (the OAuth/OIDC surface) from inside the deployment.
   //                   Defaults to authUrl; override in k8s / service-mesh deployments.
+  //                   Not where central calls auth: that is authAdditionalUrl (auth's APORT), further down.
   section("\n── Service URLs ──────────────────────────────────────────────────────")
   // authUrl is a public-facing string (JWT issuer, browser redirects) — it
   // never needs to be a Docker service name, even in docker-local, since
@@ -1510,10 +1511,10 @@ object CellSecrets:
   val authUrlDefault = if isDockerLocal then "http://localhost:2821" else if isVps then requiredEnv("AUTH_URL") else "http://localhost:9003"
   val authUrl = prompt(s"  Auth public URL [$authUrlDefault]: ", authUrlDefault, flag = "auth-url")
   val passkeyRpId = URI.create(authUrl).getHost
-  // authInternalUrl, unlike authUrl, IS a real network call — central uses it
-  // to reach auth's admin API server-to-server. Defaulting this to authUrl
+  // authInternalUrl, unlike authUrl, IS a real network call — an edge uses it
+  // to reach auth server-to-server. Defaulting this to authUrl
   // (as the non-docker-local branch below does) is correct when both share
-  // the host's network, but would silently break in docker-local: central's
+  // the host's network, but would silently break in docker-local: a
   // container can't reach auth via "localhost", it needs auth's Compose
   // service name.
   val authInternalDefault = if isDockerLocal then "http://auth:8080" else authUrl
@@ -1521,8 +1522,7 @@ object CellSecrets:
   // edgeInternalUrl / edgeInternalTrustPath -- versola-internal-url and
   // versola-internal-trusted-certificates in edge's own config (EdgeConfig.scala), which
   // SSOClient.scala uses only for the calls it makes as an RFC 8705 mutual-TLS client. Not
-  // authInternalUrl above: that variable is central's own S2S call to auth's admin API, an
-  // unrelated feature this must not start rerouting.
+  // authInternalUrl above: that is the plain address of auth's main port, which this must not start rerouting.
   //
   // isLocal alone gets a real TLS terminator (nginx, generated below) rather than reusing
   // authInternalUrl's plain address: SSOClient.scala fails closed without a trust anchor for
@@ -2506,7 +2506,8 @@ object CellSecrets:
        |directory-secret = ${secretField(useOpenBao, directorySecret, "DIRECTORY_SECRET")}
        |
        |auth {
-       |  url = "$authInternalUrl"
+       |  # auth's additional listener (APORT), never published: every route central calls is there, none on auth's main port.
+       |  url = "$authAdditionalUrl"
        |  # The public half of the service key of the auth at `url` (the one it calls before any cell is registered).
        |  public-keys = [${secretKeyField(useOpenBao, authServiceKey.jwk, "AUTH_SERVICE_PUBLIC_JWK")}]
        |${centralAuthCellIdLine}}

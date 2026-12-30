@@ -46,7 +46,7 @@ object CellOutageSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & E2ECo
     for
       config <- ZIO.service[E2EConfig]
       client <- ZIO.service[Client]
-    yield CellStand.Cell("front", OAuthClient(client, config.copy(authUrl = config.edgeUrl)), config.edgeUrl, config.edgeUrl)
+    yield CellStand.Cell("front", OAuthClient(client, config.copy(authUrl = config.edgeUrl)), config.edgeUrl, config.edgeUrl, config.edgeUrl)
 
   /** A sign-in started through edge with no cookie: the conversation cookie it was given, once the credential card is shown. */
   private def started(front: CellStand.Cell, client: CellStand.RegisteredClient): Task[String] =

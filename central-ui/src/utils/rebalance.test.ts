@@ -3,7 +3,7 @@ import type { CellStatus, Region } from '../types';
 import { REBALANCE_COUNT_RULE, moveRateText, placementRisks, rebalanceCountError, rebalanceRefusalText, rebalanceTargets, settingsText, timeLeftCappedText, timeLeftText } from './rebalance';
 
 const cell = (id: string, regionId: string, state: CellStatus['state'] = 'open'): CellStatus =>
-  ({ id, regionId, internalUrl: `http://${id}.internal`, trustedCertificates: [], state, weight: 100, publicKeys: [], users: 0, usersMore: false, moving: 0 });
+  ({ id, regionId, internalUrl: `http://${id}.internal`, serviceUrl: `http://${id}.internal:9007`, trustedCertificates: [], state, weight: 100, publicKeys: [], users: 0, usersMore: false, moving: 0 });
 const regions: Region[] = [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }, { id: 'tashkent', partitionId: 'uz' }];
 
 describe('rebalance input', () => {

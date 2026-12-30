@@ -281,6 +281,7 @@ object TopologyService:
     List(
       Option.when(cell.weight < 0)("weight must not be negative"),
       address("internalUrl", cell.internalUrl, httpsOnly = false),
+      address("serviceUrl", cell.serviceUrl, httpsOnly = false),
       cell.mtlsUrl.flatMap(address("mtlsUrl", _, httpsOnly = true)),
       cell.trustedCertificates.zipWithIndex.collectFirst:
         case (pem, index) if !isCertificate(pem) => s"trustedCertificates[$index] is not a PEM certificate"

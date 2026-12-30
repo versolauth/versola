@@ -484,6 +484,8 @@ export interface Cell {
   id: string;
   regionId: string;
   internalUrl: string;
+  /** The cell's additional listener: where central and an edge make their own calls to it. */
+  serviceUrl: string;
   mtlsUrl?: string | null;
   /** The leaf certificates (PEM) the cell's endpoints are pinned by. */
   trustedCertificates: string[];

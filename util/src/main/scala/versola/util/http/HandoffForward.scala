@@ -26,7 +26,7 @@ object HandoffForward:
   /** The `error` of a directive. */
   val DirectiveError = "handoff"
 
-  /** The path of the cell's intake, served on the cell's internal address only: never routed by an edge from the outside, never among the
+  /** The path of the cell's intake, served on the cell's service address only (its additional listener): never routed by an edge from the outside, never among the
     * mutual-TLS routes. */
   val Intake = "/cell/handoff"
 

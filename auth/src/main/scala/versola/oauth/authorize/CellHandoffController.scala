@@ -26,8 +26,8 @@ import scala.util.Try
   * it posts the seal the cell made, and for a submission the body the browser sent, here, and relays the answer to the browser unchanged. The
   * cookies the browser presented are forwarded with it, which is how a seal that is bound to the browser's conversation cookie is checked.
   *
-  * Served on the cell's internal address only. It is not among the routes an edge proxies from the outside and not among the mutual-TLS routes: the
-  * seal is what authorizes it, and nothing that reaches the internal address from outside the deployment is meant to.
+  * Served on the cell's service address only (the additional listener). It is not among the routes an edge proxies from the outside and not among the mutual-TLS routes: the
+  * seal is what authorizes it, and nothing outside the deployment has a route to the service address.
   *
   * What is checked, in this order, and what each refusal is ([[CellHandoff.Refused]]): the seal (signature under the key of the cell that made
   * it, audience this cell, expiry, purpose); for a conversation's steps that it is the browser the conversation was started in (the cookie digest);

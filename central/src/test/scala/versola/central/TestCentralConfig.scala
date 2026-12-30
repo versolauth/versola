@@ -133,6 +133,7 @@ object TestCentralConfig:
       id = CellId(id),
       regionId = RegionId("kz"),
       internalUrl = "http://localhost:9002",
+      serviceUrl = "http://localhost:9007",
       mtlsUrl = None,
       trustedCertificates = Nil,
       state = CellState.Open,

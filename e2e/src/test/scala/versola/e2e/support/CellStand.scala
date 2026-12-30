@@ -146,7 +146,8 @@ object CellStand:
   private val RedirectUri = "http://localhost:3000"
 
   /** @param auth the cell reached by its own address, as nothing in front of it would route */
-  final case class Cell(id: String, auth: OAuthClient, url: String, mutualTlsUrl: String)
+  /** @param serviceUrl the cell's additional listener, where central and the edge make their own calls to it */
+  final case class Cell(id: String, auth: OAuthClient, url: String, mutualTlsUrl: String, serviceUrl: String)
 
   /** The four listeners of a cell's process. */
   private final case class Ports(http: Int, diagnostics: Int, additional: Int, mutualTls: Int)
@@ -312,30 +313,40 @@ object CellStand:
       publicKey <- key.publicJwk
       firstKey <- CellIdentity.stagedAuth(config).flatMap(_.publicJwk)
       url = s"http://localhost:${DoomedPorts.http}"
+      serviceUrl = s"http://localhost:${DoomedPorts.additional}"
       mutualTlsUrl = s"https://localhost:${DoomedPorts.mutualTls}"
       _ <- ZIO.acquireRelease(freshDatabase(server, database))(_ => dropDatabase(server, database).ignore)
       put = (state: String, weight: Int) =>
         central.put(
           "/configuration/cells",
-          cell(id, url, mutualTlsUrl, pin, state = state, weight = weight, publicKey = publicKey),
+          cell(id, url, serviceUrl, mutualTlsUrl, pin, state = state, weight = weight, publicKey = publicKey),
         ).flatMap(accepted(s"the state of cell $id", _))
       putFirst = (state: String, weight: Int) =>
         central
           .put(
             "/configuration/cells",
-            cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = state, weight = weight, publicKey = firstKey),
+            cell(
+              config.authCellId,
+              config.authUrl,
+              config.authAdditionalUrl,
+              config.authMutualTlsUrl,
+              pin,
+              state = state,
+              weight = weight,
+              publicKey = firstKey,
+            ),
           )
           .flatMap(accepted(s"the state of cell ${config.authCellId}", _))
       // Registered before it starts, closed: central knows an auth by its key, and a cell it does not know cannot read the configuration.
       _ <- ZIO.acquireRelease(
         central.post(
           "/configuration/cells",
-          cell(id, url, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey),
+          cell(id, url, serviceUrl, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey),
         ).flatMap(accepted(s"cell $id", _)) *>
           edge.syncConfiguration,
       )(_ =>
         // Deleted by the spec, or not: whatever is left is taken away, and nothing to remove is not an error.
-        (central.put("/configuration/cells", cell(id, url, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey)) *>
+        (central.put("/configuration/cells", cell(id, url, serviceUrl, mutualTlsUrl, pin, state = "closed", weight = 0, publicKey = publicKey)) *>
           central.delete("/configuration/cells", "cellId" -> id, "lost" -> "true")).ignore *>
           CentralDatabase.forgetRetiredCells(List(id)).ignore *> edge.syncConfiguration.ignore,
       )
@@ -344,9 +355,10 @@ object CellStand:
     yield Doomed(
       cell = Cell(
         id,
-        OAuthClient(client, config.copy(authUrl = url, authAdditionalUrl = s"http://localhost:${DoomedPorts.additional}", authCellId = id)),
+        OAuthClient(client, config.copy(authUrl = url, authAdditionalUrl = serviceUrl, authCellId = id)),
         url,
         mutualTlsUrl,
+        serviceUrl,
       ),
       stop = launched.stop,
       takesUsers = [R, A] =>
@@ -366,11 +378,22 @@ object CellStand:
       finally connection.close()
     .unit
 
-  private def cell(id: String, internalUrl: String, mutualTlsUrl: String, pin: String, state: String, weight: Int, publicKey: Json.Obj): Json.Obj =
+  private def cell(
+      id: String,
+      internalUrl: String,
+      serviceUrl: String,
+      mutualTlsUrl: String,
+      pin: String,
+      state: String,
+      weight: Int,
+      publicKey: Json.Obj,
+  ): Json.Obj =
     Json.Obj(
       "id" -> Json.Str(id),
       "regionId" -> Json.Str(Region),
       "internalUrl" -> Json.Str(internalUrl),
+      // the additional listener: where central and the edge make their own calls to the cell
+      "serviceUrl" -> Json.Str(serviceUrl),
       "mtlsUrl" -> Json.Str(mutualTlsUrl),
       "trustedCertificates" -> Json.Arr(Json.Str(pin)),
       "state" -> Json.Str(state),
@@ -426,12 +449,30 @@ object CellStand:
       _ <- accepted("the stand's region", region, Status.Conflict)
       one <- central.post(
         "/configuration/cells",
-        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "closed", weight = 100, publicKey = firstPublicKey),
+        cell(
+          config.authCellId,
+          config.authUrl,
+          config.authAdditionalUrl,
+          config.authMutualTlsUrl,
+          pin,
+          state = "closed",
+          weight = 100,
+          publicKey = firstPublicKey,
+        ),
       )
       _ <- accepted("the first cell", one)
       _ <- opened(
         central,
-        cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey),
+        cell(
+          config.authCellId,
+          config.authUrl,
+          config.authAdditionalUrl,
+          config.authMutualTlsUrl,
+          pin,
+          state = "open",
+          weight = 100,
+          publicKey = firstPublicKey,
+        ),
       )
       _ <- edge.syncConfiguration
     yield ()
@@ -502,11 +543,21 @@ object CellStand:
       // The leaf of auth's own listener, which is what an edge pins a cell by; both cells present the same one.
       pin <- pinOf(config)
       secondUrl = s"http://localhost:$Port"
+      secondServiceUrl = s"http://localhost:$AdditionalPort"
       secondMutualTlsUrl = s"https://localhost:$MutualTlsPort"
       // Registered before the second cell starts: central knows an auth by its key, and a cell that central does not
       // know cannot read the configuration it starts with (versolauth/versola#1050).
-      firstCell = cell(config.authCellId, config.authUrl, config.authMutualTlsUrl, pin, state = "open", weight = 100, publicKey = firstPublicKey)
-      secondCell = cell(SecondCellId, secondUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey)
+      firstCell = cell(
+        config.authCellId,
+        config.authUrl,
+        config.authAdditionalUrl,
+        config.authMutualTlsUrl,
+        pin,
+        state = "open",
+        weight = 100,
+        publicKey = firstPublicKey,
+      )
+      secondCell = cell(SecondCellId, secondUrl, secondServiceUrl, secondMutualTlsUrl, pin, state = "closed", weight = 0, publicKey = secondPublicKey)
       _ <-
         if firstRegistered then registeredSecond(central, edge, secondCell)
         else registered(central, edge, first = firstCell, second = secondCell)
@@ -514,31 +565,48 @@ object CellStand:
       _ <- launched.current.flatMap(awaitReady(_, launched.log, client, SecondPorts))
       unused <- Ref.make(setups)
       // An open cell takes users with a weight of 100; a closed and a draining one take none, unless the spec says otherwise.
-      placed = (id: String, url: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
+      placed = (id: String, url: String, serviceUrl: String, mutualTlsUrl: String, key: Json.Obj, state: String, weight: Int) =>
         central
-          .put("/configuration/cells", cell(id, url, mutualTlsUrl, pin, state = state, weight = weight, publicKey = key))
+          .put("/configuration/cells", cell(id, url, serviceUrl, mutualTlsUrl, pin, state = state, weight = weight, publicKey = key))
           .flatMap(accepted(s"the state of cell $id", _))
     yield CellStand(
-      first = Cell(config.authCellId, oauth, config.authUrl, config.authMutualTlsUrl),
+      first = Cell(config.authCellId, oauth, config.authUrl, config.authMutualTlsUrl, config.authAdditionalUrl),
       second = Cell(
         SecondCellId,
         OAuthClient(
           client,
-          config.copy(authUrl = secondUrl, authAdditionalUrl = s"http://localhost:$AdditionalPort", authCellId = SecondCellId),
+          config.copy(authUrl = secondUrl, authAdditionalUrl = secondServiceUrl, authCellId = SecondCellId),
         ),
         secondUrl,
         secondMutualTlsUrl,
+        secondServiceUrl,
       ),
       passwordClient = RegisteredClient(passwordClientId, passwordClient.secret, RedirectUri),
       loginClient = RegisteredClient(loginClientId, loginClient.secret, RedirectUri),
       phoneRegistration = phoneRegistration,
       states = (firstState, secondState) =>
-        placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, firstState, if firstState == "open" then 100 else 0) *>
-          placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, secondState, if secondState == "open" then 100 else 0) *>
+        placed(
+          config.authCellId,
+          config.authUrl,
+          config.authAdditionalUrl,
+          config.authMutualTlsUrl,
+          firstPublicKey,
+          firstState,
+          if firstState == "open" then 100 else 0,
+        ) *>
+          placed(
+            SecondCellId,
+            secondUrl,
+            secondServiceUrl,
+            secondMutualTlsUrl,
+            secondPublicKey,
+            secondState,
+            if secondState == "open" then 100 else 0,
+          ) *>
           edge.syncConfiguration.unit,
       secondClosedAtFullWeight =
-        placed(config.authCellId, config.authUrl, config.authMutualTlsUrl, firstPublicKey, "open", 100) *>
-          placed(SecondCellId, secondUrl, secondMutualTlsUrl, secondPublicKey, "closed", 100) *>
+        placed(config.authCellId, config.authUrl, config.authAdditionalUrl, config.authMutualTlsUrl, firstPublicKey, "open", 100) *>
+          placed(SecondCellId, secondUrl, secondServiceUrl, secondMutualTlsUrl, secondPublicKey, "closed", 100) *>
           edge.syncConfiguration.unit,
       setups = unused,
       stopSecond = launched.stop,

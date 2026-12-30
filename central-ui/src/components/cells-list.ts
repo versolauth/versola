@@ -109,6 +109,7 @@ export class VersolaCellsList extends LitElement {
   @state() private draftState: CellState = 'closed';
   @state() private draftWeight = '100';
   @state() private draftInternalUrl = '';
+  @state() private draftServiceUrl = '';
   @state() private draftMtlsUrl = '';
   @state() private draftCertificates = '';
   @state() private draftPublicKeys = '';
@@ -490,7 +491,7 @@ export class VersolaCellsList extends LitElement {
 
   private get draftSnapshot(): string {
     return JSON.stringify([
-      this.draftId, this.draftRegionId, this.draftState, this.draftWeight, this.draftInternalUrl, this.draftMtlsUrl,
+      this.draftId, this.draftRegionId, this.draftState, this.draftWeight, this.draftInternalUrl, this.draftServiceUrl, this.draftMtlsUrl,
       this.draftCertificates, this.draftPublicKeys, this.draftPartitionId, [...this.draftSites].sort(),
     ]);
   }
@@ -512,6 +513,7 @@ export class VersolaCellsList extends LitElement {
     this.draftState = cell?.state ?? 'closed';
     this.draftWeight = String(cell?.weight ?? 100);
     this.draftInternalUrl = cell?.internalUrl ?? '';
+    this.draftServiceUrl = cell?.serviceUrl ?? '';
     this.draftMtlsUrl = cell?.mtlsUrl ?? '';
     this.draftCertificates = (cell?.trustedCertificates ?? []).join('\n');
     this.draftPublicKeys = publicKeysText(cell?.publicKeys ?? []);
@@ -539,6 +541,11 @@ export class VersolaCellsList extends LitElement {
   private get internalUrlError(): string {
     if (!this.draftInternalUrl.trim()) return this.submitted ? 'An address is required.' : '';
     return addressError(this.draftInternalUrl.trim(), false);
+  }
+
+  private get serviceUrlError(): string {
+    if (!this.draftServiceUrl.trim()) return this.submitted ? 'An address is required.' : '';
+    return addressError(this.draftServiceUrl.trim(), false);
   }
 
   private get mtlsUrlError(): string {
@@ -582,7 +589,7 @@ export class VersolaCellsList extends LitElement {
     if (mode === 'create' && (this.idError || !this.draftId.trim())) return;
     if (placement && this.weightError) return;
     if (keys && parsePublicKeys(this.draftPublicKeys).error) return;
-    if (addresses && (this.internalUrlError || !this.draftInternalUrl.trim() || this.mtlsUrlError || this.certificatesError)) return;
+    if (addresses && (this.internalUrlError || !this.draftInternalUrl.trim() || this.serviceUrlError || !this.draftServiceUrl.trim() || this.mtlsUrlError || this.certificatesError)) return;
 
     const next: Cell = {
       id: mode === 'create' ? this.draftId.trim() : existing!.id,
@@ -590,6 +597,7 @@ export class VersolaCellsList extends LitElement {
       state: placement ? this.draftState : existing!.state,
       weight: placement ? Number(this.draftWeight.trim()) : existing!.weight,
       internalUrl: addresses ? this.draftInternalUrl.trim() : existing!.internalUrl,
+      serviceUrl: addresses ? this.draftServiceUrl.trim() : existing!.serviceUrl,
       mtlsUrl: addresses ? this.draftMtlsUrl.trim() || null : existing!.mtlsUrl ?? null,
       trustedCertificates: addresses ? certificatesOf(this.draftCertificates) : existing!.trustedCertificates,
       publicKeys: keys ? parsePublicKeys(this.draftPublicKeys).keys! : existing!.publicKeys,
@@ -1292,6 +1300,7 @@ export class VersolaCellsList extends LitElement {
 
       <versola-record-card heading="Addresses" subheading="Where an edge reaches this cell's auth, and the certificates it is pinned by." ?editable=${this.canManage} .body=${html`
         ${this.row('Internal URL', html`<span class="mono">${cell.internalUrl}</span>`)}
+        ${this.row('Service URL', html`<span class="mono">${cell.serviceUrl}</span>`)}
         ${this.row('Mutual-TLS URL', cell.mtlsUrl ? html`<span class="mono">${cell.mtlsUrl}</span>` : html`<span class="muted">None</span>`)}
         ${this.row('Pinned certificates', cell.trustedCertificates.length
           ? html`<div class="tag-list">${cell.trustedCertificates.map((_, index) => html`<span class="tag">Certificate ${index + 1}</span>`)}</div>`
@@ -1371,6 +1380,8 @@ export class VersolaCellsList extends LitElement {
     return html`
       ${this.field('cell-internal-url', 'Internal URL *', this.draftInternalUrl, this.internalUrlError, value => this.draftInternalUrl = value,
         { placeholder: 'http://auth-kz-1.internal:9003', hint: 'Where an edge sends the cell\'s token, PAR and userinfo calls.', mono: true })}
+      ${this.field('cell-service-url', 'Service URL *', this.draftServiceUrl, this.serviceUrlError, value => this.draftServiceUrl = value,
+        { placeholder: 'http://auth-kz-1.internal:9007', hint: 'The cell\'s additional listener, where central and an edge make their own calls to it. Never published.', mono: true })}
       ${this.field('cell-mtls-url', 'Mutual-TLS URL (Optional)', this.draftMtlsUrl, this.mtlsUrlError, value => this.draftMtlsUrl = value,
         { placeholder: 'https://auth-kz-1.internal:9008', hint: 'The cell\'s mutual-TLS listener, for the calls that present a client certificate.', mono: true })}
       <div class="form-group">

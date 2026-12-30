@@ -37,6 +37,7 @@ object CellRetirementProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       id = cellId,
       regionId = RegionId("almaty"),
       internalUrl = "http://auth.internal:9003",
+      serviceUrl = "http://auth.internal:9007",
       mtlsUrl = None,
       trustedCertificates = Nil,
       state = state,

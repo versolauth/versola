@@ -14,7 +14,7 @@ const pem = '-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUexample\n-----END 
 /** A public RSA JWK of 2048 bits (342 base64url characters of modulus) that is none of a real key. */
 const rsaKey = (kid: string) => ({ kty: 'RSA', kid, n: `${'q'.repeat(342 - kid.length)}${kid}`, e: 'AQAB' });
 const cell = (id: string, regionId: string, state: 'open' | 'closed' | 'draining', weight: number) =>
-  ({ id, regionId, internalUrl: `http://auth-${id}.internal:9003`, mtlsUrl: null, trustedCertificates: [] as string[], state, weight, publicKeys: [rsaKey(`${id}-key`)] });
+  ({ id, regionId, internalUrl: `http://auth-${id}.internal:9003`, serviceUrl: `http://auth-${id}.internal:9007`, mtlsUrl: null, trustedCertificates: [] as string[], state, weight, publicKeys: [rsaKey(`${id}-key`)] });
 const topology = {
   partitions: [{ id: 'kz' }],
   regions: [{ id: 'almaty', partitionId: 'kz' }, { id: 'astana', partitionId: 'kz' }],
@@ -111,6 +111,7 @@ test('adds a region to the partition central has, without asking for one, then r
   await create.getByLabel('Internal URL *').fill('auth-kz-1');
   await expect(create.getByRole('alert')).toContainText('An absolute http or https URL');
   await create.getByLabel('Internal URL *').fill('http://auth-kz-1.internal:9003');
+  await create.getByLabel('Service URL *').fill('http://auth-kz-1.internal:9007');
   await create.getByLabel('Mutual-TLS URL (Optional)').fill('https://auth-kz-1.internal:9008');
   await create.getByLabel('Pinned certificates (Optional)').fill(pem);
   await create.getByRole('button', { name: 'Register cell', exact: true }).click();
@@ -124,7 +125,7 @@ test('adds a region to the partition central has, without asking for one, then r
 
   expect((await findRequest(api.requests, 'POST', '/configuration/cells')).body).toEqual({
     id: 'kz-1', regionId: 'almaty', state: 'closed', weight: 100,
-    internalUrl: 'http://auth-kz-1.internal:9003', mtlsUrl: 'https://auth-kz-1.internal:9008', trustedCertificates: [pem],
+    internalUrl: 'http://auth-kz-1.internal:9003', serviceUrl: 'http://auth-kz-1.internal:9007', mtlsUrl: 'https://auth-kz-1.internal:9008', trustedCertificates: [pem],
     publicKeys: [rsaKey('kz-1-key')],
   });
   await expect(sidePanelDialog(page, 'kz-1')).toBeVisible();
@@ -213,6 +214,7 @@ test('a refusal of central is shown in the editor, and the cell is not listed', 
   const create = panel(page, 'Register cell');
   await create.getByLabel('Cell ID *').fill('kz-9');
   await create.getByLabel('Internal URL *').fill('http://auth-kz-9.internal:9003');
+  await create.getByLabel('Service URL *').fill('http://auth-kz-9.internal:9007');
   await create.getByLabel('Public keys *').fill(JSON.stringify(rsaKey('kz-9-key')));
   await create.getByRole('button', { name: 'Register cell', exact: true }).click();
 
@@ -271,6 +273,7 @@ test('a create link opened on a fresh load still submits the region it shows', a
   await expect(create.getByLabel('Region')).toHaveValue('almaty');
   await create.getByLabel('Cell ID *').fill('kz-9');
   await create.getByLabel('Internal URL *').fill('http://auth-kz-9.internal:9003');
+  await create.getByLabel('Service URL *').fill('http://auth-kz-9.internal:9007');
   await create.getByLabel('Public keys *').fill(JSON.stringify(rsaKey('kz-9-key')));
   await create.getByRole('button', { name: 'Register cell', exact: true }).click();
 
@@ -314,6 +317,7 @@ test('a cell is registered with two keys, the first one named as the key others 
   await expect(create).toContainText('Register the cell here before its auth is started');
   await create.getByLabel('Cell ID *').fill('kz-9');
   await create.getByLabel('Internal URL *').fill('http://auth-kz-9.internal:9003');
+  await create.getByLabel('Service URL *').fill('http://auth-kz-9.internal:9007');
   // Two objects one after another are read as two keys.
   await create.getByLabel('Public keys *').fill(`${JSON.stringify(rsaKey('old'))}\n\n${JSON.stringify(rsaKey('new'))}`);
   await create.getByRole('button', { name: 'Register cell', exact: true }).click();
@@ -327,6 +331,7 @@ test('refuses a key that is not a public RSA JWK before anything is sent', async
   const create = panel(page, 'Register cell');
   await create.getByLabel('Cell ID *').fill('kz-9');
   await create.getByLabel('Internal URL *').fill('http://auth-kz-9.internal:9003');
+  await create.getByLabel('Service URL *').fill('http://auth-kz-9.internal:9007');
   const keys = create.getByLabel('Public keys *');
   const rejects = async (value: string, message: string) => {
     await keys.fill(value);

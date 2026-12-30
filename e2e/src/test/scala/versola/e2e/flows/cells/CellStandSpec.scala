@@ -101,7 +101,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
     for
       config <- ZIO.service[E2EConfig]
       client <- ZIO.service[Client]
-    yield CellStand.Cell("front", OAuthClient(client, config.copy(authUrl = config.edgeUrl)), config.edgeUrl, config.edgeUrl)
+    yield CellStand.Cell("front", OAuthClient(client, config.copy(authUrl = config.edgeUrl)), config.edgeUrl, config.edgeUrl, config.edgeUrl)
 
   private def segment(jwt: String, index: Int): Task[Json.Obj] =
     for
@@ -301,7 +301,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
   private def formEncoded(form: Map[String, String]): String =
     form.map((name, value) => s"${URLEncoder.encode(name, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}").mkString("&")
 
-  /** What an edge posts to the intake of `cell`: the seal, and for a submission the body it was made for. The cell is reached by its own address,
+  /** What an edge posts to the intake of `cell`: the seal, and for a submission the body it was made for. The cell is reached by its service address,
     * as the edge reaches it, with the conversation cookie the browser presented. */
   private def presented(
       cell: CellStand.Cell,
@@ -312,7 +312,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
   ): ZIO[Client, Throwable, Response] =
     for
       client <- ZIO.service[Client]
-      url <- ZIO.fromEither(URL.decode(s"${cell.url}/cell/handoff")).mapError(RuntimeException(_))
+      url <- ZIO.fromEither(URL.decode(s"${cell.serviceUrl}/cell/handoff")).mapError(RuntimeException(_))
       envelope = Json.Obj(
         List[(String, Json)]("seal" -> Json.Str(seal)) ++
           body.map(form => "body" -> Json.Str(Base64.getUrlEncoder.withoutPadding.encodeToString(formEncoded(form).getBytes("UTF-8"))))*,
@@ -1523,7 +1523,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(bodyAfter == bodyBefore + 2).label(s"counted as body: $bodyBefore to $bodyAfter") &&
         assertTrue(replayedAfter == replayedBefore + 2).label(s"counted as replayed: $replayedBefore to $replayedAfter")
     },
-    // The seal no longer travels through the browser, and the routes and the cookie it used are gone; the intake is on the cell's internal address only.
+    // The seal no longer travels through the browser, and the routes and the cookie it used are gone; the intake is on the cell's service address only.
     test(
       "the issuer's address does not serve the intake of a handoff or the retired routes, and a handoff cookie a browser still holds is not taken",
     ) {
@@ -1582,6 +1582,37 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         assertTrue(retired.forall((_, plain, withCookie) => plain == Status.NotFound && withCookie == Status.NotFound))
           .label(s"the retired routes are gone, with or without the old cookie: $retired") &&
         assertTrue(tookBy(s.second, taken)).label(s"and the seal that was posted at edge was not taken by anything: ${taken.status}")
+    },
+    // A cell has two addresses. The one a client and a browser are sent to serves the OAuth and OpenID Connect surface only: what central and an edge
+    // ask of a cell is on its additional listener, which is never published, so no credential is needed to be refused at the published one.
+    test("a cell's own address serves none of the routes central and an edge call: they are on its service address only") {
+      val serviceRoutes = List(
+        Method.POST -> "/cell/handoff",
+        Method.GET -> "/cell/fingerprints",
+        Method.PUT -> "/users",
+        Method.GET -> "/users/claims",
+        Method.POST -> "/users/departures",
+        Method.POST -> "/users/arrivals",
+        Method.GET -> "/users/departures/summary",
+        Method.POST -> "/cell/tombstones/import",
+        Method.POST -> "/antifraud/lists/check",
+        Method.POST -> "/service/configuration/sync",
+        Method.GET -> "/settings",
+      )
+      def asked(base: String) =
+        ZIO.serviceWithZIO[Client]: client =>
+          ZIO.foreach(serviceRoutes): (method, path) =>
+            ZIO.fromEither(URL.decode(s"$base$path")).mapError(RuntimeException(_)).flatMap: url =>
+              client.batched(Request(method = method, url = url, body = Body.fromString("{}"))).map(answer => (s"$method $path", answer.status))
+      for
+        s <- stand
+        published <- ZIO.foreach(List(s.first, s.second))(cell => asked(cell.url))
+        // The same requests at the service address find a route, and are refused for what they lack: nobody authenticated them.
+        service <- asked(s.second.serviceUrl)
+      yield assertTrue(published.flatten.forall((_, status) => status == Status.NotFound))
+        .label(s"no service route at the address clients are sent to: ${published.flatten.filterNot((_, status) => status == Status.NotFound)}") &&
+        assertTrue(service.forall((_, status) => status != Status.NotFound))
+          .label(s"each of them is a route at the service address: ${service.filter((_, status) => status == Status.NotFound)}")
     },
     // What the change exists for: the seal used to ride in a cookie capped at 3400 characters (about 2.4 KiB of request parameters), and a client whose request
     // was larger could not sign in a user of another cell. The seal now goes from cell to cell through edge, in a body. The request is pushed (RFC 9126), as
@@ -2709,6 +2740,7 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
               "id" -> Json.Str(id),
               "regionId" -> Json.Str("e2e-stand-region"),
               "internalUrl" -> Json.Str(d.cell.url),
+              "serviceUrl" -> Json.Str(d.cell.serviceUrl),
               "trustedCertificates" -> Json.Arr(),
               "state" -> Json.Str("closed"),
               "weight" -> Json.Num(0),

@@ -18,7 +18,9 @@ object AuthResourceRouterSpec extends ZIOSpecDefault:
       id = id,
       regionId = "almaty",
       partitionId = "kz",
-      internalUrl = url(s"http://auth.internal:9003/$id"),
+      // where clients are served: the account page of a cell is not asked for here, and a call that was would carry this path
+      internalUrl = url(s"http://auth.internal:9003/published/$id"),
+      serviceUrl = url(s"http://auth.internal:9007/$id"),
       mtlsUrl = None,
       trust = None,
       state = EdgeCellState.Open,
@@ -107,7 +109,9 @@ object AuthResourceRouterSpec extends ZIOSpecDefault:
         seen <- f.seen.get
       yield assertTrue(answer.isEmpty, seen.isEmpty)
     },
-    test("the call goes to the internal address of the cell the token names, with the path, query, body and credentials as they were built") {
+    test(
+      "the call goes to the service address of the cell the token names, not to the one that serves clients, with the path, query, body and credentials as they were built",
+    ) {
       for
         f <- fixture(cells(2))(page)
         answer <- f.router.send(accessToken = token(Some("kz-2")), restPath = settings, upstream = upstream, caller = browser)

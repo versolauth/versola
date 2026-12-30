@@ -15,7 +15,7 @@ import java.util.UUID
 object CellMetricsSpec extends ZIOSpecDefault, ZIOStubs:
 
   private def cell(id: String, state: CellState) =
-    CellRecord(CellId(id), RegionId("almaty"), s"http://$id.internal:9003", None, Nil, state, 100, Nil)
+    CellRecord(CellId(id), RegionId("almaty"), s"http://$id.internal:9003", s"http://$id.internal:9007", None, Nil, state, 100, Nil)
 
   private def rebalance(from: String, state: RebalanceState, requested: Int) =
     CellRebalance(

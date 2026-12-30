@@ -48,7 +48,7 @@ function backendPath(pathname: string): string {
 }
 
 type CellDto = {
-  id: string; regionId: string; internalUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
+  id: string; regionId: string; internalUrl: string; serviceUrl: string; mtlsUrl?: string | null; trustedCertificates: string[]; state: 'open' | 'closed' | 'draining'; weight: number;
   publicKeys?: Array<Record<string, unknown>>;
   /** What the topology adds to a cell: the users the directory places in it, the carried refresh tokens it reports (0 when absent; `null`: it did not answer), a blocked drain. */
   users?: number; usersMore?: boolean; usersEstimate?: number; tokens?: number | null; tokensUntil?: string;

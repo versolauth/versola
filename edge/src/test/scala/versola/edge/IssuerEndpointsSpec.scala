@@ -23,7 +23,7 @@ object IssuerEndpointsSpec extends ZIOSpecDefault:
   private def url(value: String) = URL.decode(value).toOption.get
 
   private def cell(id: String, state: EdgeCellState = EdgeCellState.Open, weight: Int = 100) =
-    EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), None, None, state, weight)
+    EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), url(s"http://auth.internal:9007/$id"), None, None, state, weight)
 
   // One open cell, so that placement has one answer; the second is reached only by what names it.
   private val topology =

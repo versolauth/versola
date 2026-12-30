@@ -69,7 +69,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
   override def getCells: Task[Vector[CellRecord]] =
     xa.connectMeasured("get-cells"):
       sql"""
-        SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+        SELECT id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys
         FROM cells ORDER BY id
       """.query[CellRecord].run()
 
@@ -120,7 +120,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
   private def keyClash(record: CellRecord)(using DbCon): Option[String] =
     sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext('cell-keys'))) AS locked".query[Int].run()
     val others = sql"""
-      SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+      SELECT id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys
       FROM cells WHERE id <> ${record.id} ORDER BY id
     """.query[CellRecord].run()
     CellKeys.clash(record, others)
@@ -134,9 +134,9 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
   private def insertCell(record: CellRecord, handoffKey: CellHandoffKey)(using DbCon): CellCreation =
     val created =
       sql"""
-        INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
-        VALUES (${record.id}, ${record.regionId}, ${record.internalUrl}, ${record.mtlsUrl}, ${record.trustedCertificates},
-                ${record.state}, ${record.weight}, ${record.publicKeys})
+        INSERT INTO cells (id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys)
+        VALUES (${record.id}, ${record.regionId}, ${record.internalUrl}, ${record.serviceUrl}, ${record.mtlsUrl},
+                ${record.trustedCertificates}, ${record.state}, ${record.weight}, ${record.publicKeys})
         ON CONFLICT (id) DO NOTHING
       """.update.run() > 0
     // Read after the insert, not before: when a retirement of this very id was in flight, the insert waited for its delete of the row and went
@@ -169,7 +169,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
     else
       sql"""
         UPDATE cells
-        SET internal_url = ${record.internalUrl}, mtls_url = ${record.mtlsUrl},
+        SET internal_url = ${record.internalUrl}, service_url = ${record.serviceUrl}, mtls_url = ${record.mtlsUrl},
             trusted_certificates = ${record.trustedCertificates}, state = ${record.state}, weight = ${record.weight},
             public_keys = ${record.publicKeys}
         WHERE id = ${record.id}
@@ -241,7 +241,7 @@ class PostgresTopologyRepository(xa: TransactorZIO) extends TopologyRepository, 
     val partitions = Step.query[PartitionRecord](sql"SELECT id FROM partitions ORDER BY id")
     val regions = Step.query[RegionRecord](sql"SELECT id, partition_id FROM regions ORDER BY id")
     val cells = Step.query[CellRecord](sql"""
-      SELECT id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys
+      SELECT id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys
       FROM cells ORDER BY id
     """)
     val edgeRegions = Step.query[(EdgeId, RegionId)](sql"SELECT id, region_id FROM edges WHERE region_id IS NOT NULL")

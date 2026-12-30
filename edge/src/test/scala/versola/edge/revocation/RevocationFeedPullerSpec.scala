@@ -402,6 +402,7 @@ object RevocationFeedPullerSpec extends UnitSpecBase:
       regionId = "almaty",
       partitionId = "kz",
       internalUrl = URL.decode(s"http://$id.internal:9003").toOption.get,
+      serviceUrl = URL.decode(s"http://$id.internal:9007").toOption.get,
       mtlsUrl = Option.when(mtls)(URL.decode(s"https://$id.mtls.example.com").toOption.get),
       trust = None,
       state = EdgeCellState.Open,

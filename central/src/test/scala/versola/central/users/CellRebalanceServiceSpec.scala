@@ -22,6 +22,7 @@ object CellRebalanceServiceSpec extends ZIOSpecDefault, ZIOStubs:
       id = CellId(id),
       regionId = RegionId(region),
       internalUrl = s"http://$id.internal:9003",
+      serviceUrl = s"http://$id.internal:9007",
       mtlsUrl = None,
       trustedCertificates = Nil,
       state = state,

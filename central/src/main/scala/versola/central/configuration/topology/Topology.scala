@@ -93,7 +93,10 @@ case class RegionRecord(
 
 /** A cell as an operator registers it: where it is, how an edge reaches its auth, and its share of new users.
   *
-  * @param internalUrl the address an edge sends the cell's token, PAR and userinfo calls to
+  * @param internalUrl the address an edge sends the cell's token, PAR and userinfo calls to: the cell's main listener, which serves the OAuth and
+  *                    OpenID Connect surface and nothing else
+  * @param serviceUrl the address central and an edge make their own calls to the cell at (a user, a move, a tombstone, the antifraud lists, the
+  *                   account page, a handoff): the cell's additional listener, which is never published
   * @param mtlsUrl the cell's mutual-TLS listener, for the calls that present a client certificate; `None` for a
   *                cell without one
   * @param trustedCertificates the leaf certificates (PEM) the cell's endpoints are pinned by; several, so that a
@@ -107,6 +110,7 @@ case class CellRecord(
     id: CellId,
     regionId: RegionId,
     internalUrl: String,
+    serviceUrl: String,
     mtlsUrl: Option[String],
     trustedCertificates: List[String],
     state: CellState,

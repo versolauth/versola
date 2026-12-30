@@ -227,25 +227,34 @@ object PostgresOAuthApp extends VersolaApp("auth"):
   override def routes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes) @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax)
 
-  // Bodies arrive as a stream, and `RequestBodyLimits.middleware` bounds every route but the arrival of a moved user.
+  // Bodies arrive as a stream, and `RequestBodyLimits.middleware` bounds every route.
   override def serverConfig: Server.Config = RequestBodyLimits.config(super.serverConfig)
 
+  /** What a client, a browser and an edge that forwards them ask of `auth`: the OAuth and OpenID Connect surface, and nothing else. */
   private def mainRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     List(
       AuthorizeEndpointController.routes,
-      // Served on the cell's internal address: the seal is what authorizes it, and no edge proxies it from outside.
-      CellHandoffController.routes,
       PushedAuthorizationController.routes,
       TokenEndpointController.routes,
       IntrospectionController.routes,
       RevocationController.routes,
       ConversationController.routes,
       UserInfoController.routes,
-      // Also on the cell's internal address (and on the additional listener below): with cells an edge sends a person's account page to the
-      // cell the person is in, and the internal address is the one it knows of a cell. The resource's secret authorizes it on both.
-      AccountSettingsController.routes,
       JwksController.routes,
       MetadataController.routes,
+      LogoutController.routes,
+      EstController.routes,
+    ).reduce(_ ++ _)
+
+  /** What the deployment's own services ask of `auth`, on the additional listener (`APORT`), which is never published: central's calls about
+    * users, their moves, the tombstones, the antifraud lists and the caches, and an edge's account page and handoff of a request between
+    * cells. Each route still authenticates its caller (central's token, the resource's secret, the seal of a handoff); the listener adds
+    * that a request from outside the deployment has no route to them at all.
+    */
+  private def serviceRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
+    List(
+      AccountSettingsController.routes,
+      CellHandoffController.routes,
       UserController.routes,
       UserMoveController.routes,
       TombstoneController.routes,
@@ -255,12 +264,13 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       AntifraudSettingsController.routes,
       AntifraudStatusController.routes,
       ServiceController.routes,
-      LogoutController.routes,
-      EstController.routes,
     ).reduce(_ ++ _)
 
   override def additionalRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] =
-    Some(AccountSettingsController.routes)
+    Some(serviceRoutes @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax))
+
+  // The arrival of a moved user, an import of tombstones and a handoff are read as a stream, each bounded by its own route.
+  override def additionalConfig: Server.Config = RequestBodyLimits.config(super.additionalConfig)
 
   /** RFC 8705 §5: the endpoints a client certificate is relevant to, served a second time on
     * the listener that demands one.

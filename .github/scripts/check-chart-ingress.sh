@@ -151,11 +151,17 @@ further_cell_publishes_no_oidc_surface() {
   render "${FURTHER_CELL[@]}" >/dev/null || fail "a further cell with no ingress failed: $(cat /tmp/chart-ingress-err.txt)"
   # The cell's intake of a sign-in that edge carries to it is in no route group at all.
   local out
-  out="$(render "${ING[@]}" --set 'ingress.hosts[0].routes={oidc,login,api,native,users,service,settings,console}')" || {
+  out="$(render "${ING[@]}" --set 'ingress.hosts[0].routes={oidc,login,api,native,console}')" || {
     fail "every auth-side group on one host failed: $(cat /tmp/chart-ingress-err.txt)"
     return 0
   }
   if grep -q 'path: /cell' <<<"$out"; then fail "a route group publishes a path under /cell"; fi
+  # What central and edge ask of auth is on its additional port, which no route group leads to.
+  if grep -Eq 'path: /(users|service|settings|antifraud)' <<<"$out"; then fail "a route group publishes a service route of auth"; fi
+  if grep -q 'number: 8082' <<<"$out"; then fail "a route group leads to auth's additional port"; fi
+  for group in users service settings; do
+    if render "${ING[@]}" --set "ingress.hosts[0].routes={$group}" >/dev/null; then fail "the route group '$group' still renders"; fi
+  done
   return 0
 }
 

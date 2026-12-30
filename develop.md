@@ -270,7 +270,9 @@ Metrics, liveness, and readiness probes are served on the diagnostics port (`DPO
 - `GET /readiness`
 
 The application API is served on the main port (`PORT`, default 8080). Services may expose a
-separate internal application surface on `APORT` (default 8082); auth uses it for Account Settings.
+separate internal application surface on `APORT` (default 8082); auth serves there, and only there, what `central` and `edge`
+ask of it (users, moves between cells, the antifraud lists, Account Settings), so its main port carries the OAuth and OpenID
+Connect surface alone and `APORT` is never published.
 Auth and central may also expose a third surface on `MPORT` (default 8083); `MBIND_HOST` sets where it
 binds, `BIND_HOST` unless set, since it is the one listener a deployment may need to reach from outside
 the host or cluster. Central's is the edge surface, described under "The edge surface" below. Auth's is RFC 8705 §5's mutual-TLS

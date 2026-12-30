@@ -55,6 +55,7 @@ object TopologyApiSpec extends CentralApiSpec:
         "id" -> Json.Str(id),
         "regionId" -> Json.Str(region),
         "internalUrl" -> Json.Str(s"http://$id.internal.example:9003"),
+        "serviceUrl" -> Json.Str(s"http://$id.internal.example:9007"),
         "trustedCertificates" -> Json.Arr(),
         "state" -> Json.Str(state),
         "weight" -> Json.Num(weight),

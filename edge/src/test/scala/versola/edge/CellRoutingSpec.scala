@@ -16,7 +16,7 @@ object CellRoutingSpec extends ZIOSpecDefault:
   private def url(value: String) = URL.decode(value).toOption.get
 
   private def cell(id: String, region: String, state: EdgeCellState = EdgeCellState.Open, weight: Int = 100, mtls: Option[String] = None) =
-    EdgeCell(id, region, "kz", url(s"http://auth.internal:9003/$id"), mtls.map(url), None, state, weight)
+    EdgeCell(id, region, "kz", url(s"http://auth.internal:9003/$id"), url(s"http://auth.internal:9007/$id"), mtls.map(url), None, state, weight)
 
   private val one = cell("kz-1", "almaty")
   private val two = cell("kz-2", "almaty")

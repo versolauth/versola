@@ -235,12 +235,10 @@ services:
     replicaCount: 1
     port: 8080 # PORT -- application traffic
     diagnosticsPort: 8081 # DPORT -- /metrics, /liveness, /readiness
-    # APORT -- VersolaApp.additionalRoutes, auth's only user. Backs
-    # AccountSettingsController (/settings/*), listed "internal" in
-    # deploy.md's port table because the VPS's nginx never proxies to it.
-    # A distinct value (not empty/0) so templates/{deployment,service}.yaml
-    # expose it as its own port -- see ingress.hosts' `settings` route
-    # group for whether/how it's actually reachable.
+    # APORT -- auth's additional listener: everything central and edge ask of auth (users, moves,
+    # tombstones, the antifraud lists, the account page, a handoff between cells). Never published:
+    # no ingress route group leads to it, and with networkPolicy.enabled only this release's pods
+    # (and networkPolicy.extraIngress) reach it. central's `auth.url` and a cell's `serviceUrl` name it.
     additionalPort: 8082
     # MPORT -- RFC 8705 §5's mutual-TLS listener (VersolaApp.mutualTlsPort). On by default, with
     # the `pki` block below; 0/unset leaves it unexposed: no container port, no Service port, no MPORT env. Auth only serves it when its
@@ -761,38 +759,9 @@ ingress:
   #                        whose native clients reach edge through the Ingress
   #   console  -> console: console.basePath
   #
-  # `users`, `service` and `settings` are not for public/browser traffic --
-  # none of the example `routes` combinations below include them, and every
-  # endpoint in all three is guarded server-side even if you do add one, so
-  # an accidental host+group typo isn't an open door:
-  #   users    -> auth:    /users, /users/* (UserController). Called by
-  #                        central over in-cluster Service DNS
-  #                        (config.auth.url), not through the Ingress in
-  #                        the normal case -- add this group only if your
-  #                        central genuinely reaches auth through a public
-  #                        URL instead. Every endpoint requires
-  #                        `authorizeInternal`: a Bearer JWT signed with
-  #                        central's own secret key, not a user session.
-  #   service  -> auth:    /service/* (ServiceController). Same
-  #                        cluster-internal caller and `authorizeInternal`
-  #                        guard as `users`, plus its own belt-and-braces:
-  #                        both endpoints 404 outright whenever `env` is
-  #                        "prod" (see ServiceController.scala's
-  #                        `env.isProd` check) -- they're config-sync/test
-  #                        tooling for non-prod environments only, so this
-  #                        group is a no-op in production even if listed.
-  #   settings -> auth:    /settings, /settings/* (AccountSettingsController),
-  #                        on auth's *additional* port
-  #                        (services.auth.additionalPort/APORT), not its
-  #                        main one -- deploy.md lists this "internal"
-  #                        because the VPS's nginx never proxies to it
-  #                        either. Guarded by `authorizeResource`: HTTP
-  #                        Basic auth against a resource secret central
-  #                        issues for auth, the same mechanism edge/central
-  #                        use for each other, not an end-user credential.
-  #                        Add it only if something outside the cluster
-  #                        needs to call it directly instead of through
-  #                        whatever already holds that secret.
+  # No group leads to auth's additional port (services.auth.additionalPort): what central and edge
+  # ask of auth (/users, /service, /antifraud, /cell, /settings) is served there only, over in-cluster
+  # Service DNS, and is never published.
   hosts: []
   #  - host: id.example.com
   #    routes: [oidc, login]

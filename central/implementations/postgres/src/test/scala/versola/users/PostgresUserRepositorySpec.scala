@@ -33,8 +33,8 @@ object PostgresUserRepositorySpec extends PostgresSpec, UserRepositorySpec:
               sql"INSERT INTO partitions (id) VALUES ('user-spec-kz') ON CONFLICT DO NOTHING".update.run()
               sql"INSERT INTO regions (id, partition_id) VALUES ('user-spec-region', 'user-spec-kz') ON CONFLICT DO NOTHING".update.run()
               cells.foreach: cell =>
-                sql"""INSERT INTO cells (id, region_id, internal_url, mtls_url, trusted_certificates, state, weight, public_keys)
-                      VALUES (${cell: String}, 'user-spec-region', 'http://auth.internal:9003', NULL, ARRAY[]::text[], 'closed', 0, '[]'::jsonb)
+                sql"""INSERT INTO cells (id, region_id, internal_url, service_url, mtls_url, trusted_certificates, state, weight, public_keys)
+                      VALUES (${cell: String}, 'user-spec-region', 'http://auth.internal:9003', 'http://auth.internal:9007', NULL, ARRAY[]::text[], 'closed', 0, '[]'::jsonb)
                       ON CONFLICT DO NOTHING""".update.run()
             .unit
 

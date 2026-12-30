@@ -26,8 +26,11 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
 
   private def url(value: String) = URL.decode(value).toOption.get
 
+  /** The port of a cell's service address here: a handoff goes there, a forwarded request to the port that serves clients. */
+  private val ServicePort = 9007
+
   private def cell(id: String, state: EdgeCellState = EdgeCellState.Open, weight: Int = 100) =
-    EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), None, None, state, weight)
+    EdgeCell(id, "almaty", "kz", url(s"http://auth.internal:9003/$id"), url(s"http://auth.internal:$ServicePort/$id"), None, None, state, weight)
 
   private val both = CellTopology(Vector(cell("kz-1"), cell("kz-2")), region = None, retired = Map.empty, unusable = Set.empty)
 
@@ -92,7 +95,11 @@ object IssuerFrontHandoffSpec extends ZIOSpecDefault:
             val target = url.path.segments.headOption.getOrElse("")
             val intake = url.path.encode.endsWith(HandoffForward.Intake)
             val nth = if intake then tries.incrementAndGet() else 0
-            connect(target, nth).filter(_ => intake).fold(client.driver.request(version, method, url, headers, body, sslConfig, proxy))(ZIO.fail(_))
+            // A handoff goes to the cell's service address and nothing else does: a call at the wrong one is no call at all here.
+            val misplaced = url.port.contains(ServicePort) != intake
+            if misplaced then ZIO.fail(IllegalStateException(s"${if intake then "a handoff" else "a forwarded request"} was sent to $url"))
+            else
+              connect(target, nth).filter(_ => intake).fold(client.driver.request(version, method, url, headers, body, sslConfig, proxy))(ZIO.fail(_))
 
           def socket[Env1 <: Any](version: Version, url: URL, headers: Headers, app: WebSocketApp[Env1])(using
               trace: Trace,

@@ -134,7 +134,7 @@ object HandoffRelay:
       request: Request,
       envelope: HandoffForward.Envelope,
   ): Request =
-    val base = target.internalUrl
+    val base = target.serviceUrl
     val url = base.copy(path = base.path ++ Path.decode(HandoffForward.Intake), queryParams = QueryParams.empty)
     val caller = ClientAddress.trustedLiteral(request, config.clientIp, config.clientIpHeader)
     val allowed = Set("user-agent", "accept", "accept-language")

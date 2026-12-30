@@ -8,8 +8,8 @@ info:
     that belongs to another cell from the cell that began it to the cell that holds the user, without the browser carrying it
     (versolauth/versola#557). It is documented here so that the two stay in step.
 
-    **Who may call.** Only an edge, on the address it has for the cell (`internalUrl`), and only after a cell answered a forwarded request with a
-    `421` directive (`error: handoff`, see `authorize.yaml`, `SessionMovedOrHandoff`). It is served on the main listener and must not be exposed
+    **Who may call.** Only an edge, on the service address it has for the cell (`serviceUrl`), and only after a cell answered a forwarded request with a
+    `421` directive (`error: handoff`, see `authorize.yaml`, `SessionMovedOrHandoff`). It is served on the additional listener (`APORT`) only, never on the main one, and must not be exposed
     by an ingress or published under the issuer's address: edge does not proxy it from outside, and it is not an mTLS route. The authority is the
     seal, not the caller: it is a compact ES256 JWS signed with the handoff key of the cell that made it (`iss`), made for this cell (`aud`), valid
     15 seconds (a leeway of 10 seconds is allowed for clocks) and accepted once (`jti`).
@@ -46,7 +46,7 @@ info:
 
 servers:
   - url: https://auth.example.internal
-    description: The address an edge has for a cell (`internalUrl`)
+    description: The service address an edge has for a cell (`serviceUrl`)
 
 paths:
   /cell/handoff:

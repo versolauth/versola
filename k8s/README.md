@@ -67,7 +67,8 @@ a cluster, so do not accept them blindly:
 
 | Prompt | Default | What to give instead |
 |---|---|---|
-| Auth internal URL | the public URL | the address central uses to reach auth from inside the cluster, such as `http://versola-auth:8080` |
+| Auth internal URL | the public URL | the address an edge uses to reach auth's main port from inside the cluster, such as `http://versola-auth:8080` |
+| Auth additional URL | `http://localhost:8082` | auth's additional port, where central and the edge make their own calls to auth, such as `http://versola-auth:8082`. Never an address that is published |
 | Postgres URL (×3, one per service) | defaults to `localhost` | each service's real JDBC URL. Verified TLS (`sslmode=verify-full`) is the default and prod refuses to start without it; mount the database's CA bundle with the service's `extraVolumes`/`extraVolumeMounts` and set `postgres.ssl-root-cert` to its path (see [deploy.md](../deploy.md#postgres-tls)) |
 | Postgres password (x3) | the placeholder `1234` | the real password of each service's role. The tool never contacts a database, so a wrong value is not caught here |
 | Admin bootstrap password | the fixed development password `Admin1234!` (the `--admin-password` flag takes the same default when you leave it out) | a password only you know. It is the first admin login on a cluster that serves users, and the default is public in this repository |
@@ -435,9 +436,6 @@ there is no catch-all group, so a path that no listed group names is simply not 
 | `api` | edge | `/resources/ /permissions/` |
 | `native` | edge | `/native/`: what a mobile app calls under FAPI 2.0 (#420). List it on any host whose native clients reach edge through the Ingress |
 | `console` | console | `console.basePath` |
-| `users` | auth | `/users`, `/users/`. Normally reached over cluster DNS, not through the Ingress |
-| `service` | auth | `/service/`: config-sync tooling for non-production environments; answers 404 when `env` is production |
-| `settings` | auth | `/settings`, on auth's additional port |
 
 **The console's host needs `login` and `api` beside `console`.** With `console.mode: direct` the console calls edge's
 routes on its own origin (`/permissions/`, `/resources/`) and signs in through `/complete` of that origin. A host that lists
@@ -550,10 +548,11 @@ networkPolicy:
 ```
 
 Egress is not restricted by the chart; if the cluster restricts it, allow the same paths there. The addresses
-are the cells' own: the `internalUrl` a cell is registered with is where central and the edge call it, and
-`central.url` of the further cell's `auth` is where it calls central, both by cluster DNS across the namespaces
-(`http://versola-kz2-auth.versola-kz2.svc:8080`, `http://versola-central.versola.svc:8090`) unless they cross a
-gateway.
+are the cells' own: the `internalUrl` a cell is registered with is where the edge sends what a client or a browser
+asked for, its `serviceUrl` (auth's additional port) is where central and the edge make their own calls to it, and
+`central.url` of the further cell's `auth` is where it calls central, all by cluster DNS across the namespaces
+(`http://versola-kz2-auth.versola-kz2.svc:8080`, `http://versola-kz2-auth.versola-kz2.svc:8082`,
+`http://versola-central.versola.svc:8090`) unless they cross a gateway.
 
 **Anything between the releases must pass the bodies the cells exchange.** A body is bounded in the services
 (zio-http's own 100 KiB, except the two routes below), and an ingress, a gateway or a mesh between them

@@ -13,7 +13,7 @@ import zio.{Chunk, Task, UIO, URLayer, ZIO, ZLayer}
   * Every other resource has one address. This one is a person's own rows, which are in the cell the person is in, so with cells registered
   * the call is sent to that cell: the one the access token of the session names in its JOSE header, and when that cell answers
   * `421 {"error":"moved","cell":"<id>"}` the one it names, as the issuer's endpoints do ([[IssuerEndpoints]]). The cell is reached at its
-  * internal address, where `auth` serves the same routes, and is authenticated by its own pins. A `421` is never passed on: a call whose
+  * service address (its additional listener, the same one the resource names with no cell registered), and is authenticated by its own pins. A `421` is never passed on: a call whose
   * cell is not known, did not answer or could not be followed is answered `503` with `Retry-After` ([[CellUnavailable]]), and so is one the cell
   * answers `503` itself, which is what it says of a person who is leaving it.
   *
@@ -98,7 +98,7 @@ object AuthResourceRouter:
       Observability.setError(code) *> count(outcome).as(CellUnavailable.response(caller))
 
     private def call(cell: EdgeCell, restPath: Path, upstream: Request, body: Chunk[Byte]): Task[(Response, Chunk[Byte])] =
-      val url: URL = cell.internalUrl.copy(path = cell.internalUrl.path ++ restPath, queryParams = upstream.url.queryParams)
+      val url: URL = cell.serviceUrl.copy(path = cell.serviceUrl.path ++ restPath, queryParams = upstream.url.queryParams)
       val client = cell.trust.fold(clients.client)(clients.client.ssl)
       Observability.asInternalCall:
         ZIO.scoped(client.request(upstream.copy(url = url, body = Body.fromChunk(body))).flatMap(response =>

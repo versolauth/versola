@@ -45,6 +45,7 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
       id = cellId(n),
       regionId = region.id,
       internalUrl = s"http://auth-$n.internal:9003",
+      serviceUrl = s"http://auth-$n.internal:9007",
       mtlsUrl = None,
       trustedCertificates = Nil,
       state = state,

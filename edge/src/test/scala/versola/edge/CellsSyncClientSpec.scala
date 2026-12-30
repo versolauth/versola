@@ -40,8 +40,14 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
   private val pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----"
   private val otherPem = "-----BEGIN CERTIFICATE-----\nBBBB\n-----END CERTIFICATE-----"
 
-  private def cell(id: String, state: String = "open", internalUrl: String = "http://auth.internal:9003", pins: String = "[]") =
-    s"""{"id":"$id","regionId":"almaty","partitionId":"kz","internalUrl":"$internalUrl","mtlsUrl":"https://$id.mtls:9443","trustedCertificates":$pins,"state":"$state","weight":70}"""
+  private def cell(
+      id: String,
+      state: String = "open",
+      internalUrl: String = "http://auth.internal:9003",
+      serviceUrl: String = "http://auth.internal:9007",
+      pins: String = "[]",
+  ) =
+    s"""{"id":"$id","regionId":"almaty","partitionId":"kz","internalUrl":"$internalUrl","serviceUrl":"$serviceUrl","mtlsUrl":"https://$id.mtls:9443","trustedCertificates":$pins,"state":"$state","weight":70}"""
 
   private def served(document: String) =
     for
@@ -70,6 +76,7 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
         topology.cells.map(c => c.id -> c.state) ==
           Vector("kz-1" -> EdgeCellState.Open, "kz-2" -> EdgeCellState.Draining, "kz-3" -> EdgeCellState.Closed),
         topology.cells.forall(c => c.weight == 70 && c.partitionId == "kz" && c.trust.isEmpty),
+        topology.cells.head.serviceUrl.encode == "http://auth.internal:9007",
         topology.cells.head.mtlsUrl.map(_.encode).contains("https://kz-1.mtls:9443"),
         topology.retired.isEmpty,
       )
@@ -90,7 +97,8 @@ object CellsSyncClientSpec extends ZIOSpecDefault:
       for
         state <- served(s"""{"cells":[${cell("kz-1", state = "paused")}],"region":null,"retired":[]}""").exit
         address <- served(s"""{"cells":[${cell("kz-1", internalUrl = "not a url")}],"region":null,"retired":[]}""").exit
-      yield assertTrue(state.isFailure, address.isFailure)
+        service <- served(s"""{"cells":[${cell("kz-1", serviceUrl = "not a url")}],"region":null,"retired":[]}""").exit
+      yield assertTrue(state.isFailure, address.isFailure, service.isFailure)
     },
     test("a cell whose pin is a leaf is kept with its trust, and one whose pin is a certificate authority or cannot be read is not used") {
       val leaf = TestCertificates.generate().certificatePem

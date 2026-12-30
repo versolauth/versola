@@ -22,7 +22,9 @@ object CellAuthClientSpec extends UnitSpecBase:
     CellRecord(
       id = CellId(id),
       regionId = RegionId("almaty"),
-      internalUrl = url,
+      // not the address central calls: a call that went here would be to the listener that serves clients and browsers
+      internalUrl = "http://published.internal:8080",
+      serviceUrl = url,
       mtlsUrl = None,
       trustedCertificates = Nil,
       state = CellState.Open,
