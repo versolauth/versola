@@ -90,8 +90,9 @@ final case class CellStand(
     * Central picks the cell for an address nobody holds by a keyed hash over EVERY registered cell, weighing a cell that takes no users as 1
     * (versolauth/versola#1052), so with `cell` the only one that takes users about one address in a hundred is still another cell's, and a cell
     * reached directly does not hand a sign-in on (only an edge's forwarded request is handed over): it answers the first step as unavailable. The
-    * answer is a property of the address, not of the time, so an address that is refused is not tried again: the next setup is tried. The address is
-    * typed on a sign-in that is not finished, so nothing is registered by it and the registration the caller makes starts a new one.
+    * answer is a property of the address, not of the time, so an address that is refused is not tried again: the same setup is tried with a new
+    * address (a setup is a client and an address nobody has used, and the stand has only so many clients). The address is typed on a sign-in
+    * that is not finished, so nothing is registered by it and the registration the caller makes starts a new one.
     *
     * @param taking what makes `cell` the cell that takes users for as long as the address is typed */
   def nextRegistrationAt(cell: CellStand.Cell, taking: [R, A] => ZIO[R, Throwable, A] => ZIO[R, Throwable, A]): Task[Flows.Setup] =
@@ -102,16 +103,15 @@ final case class CellStand(
         card <- cell.auth.getChallenge(cookie).assertStep(ConversationStep.Credential)
         typed <- cell.auth.submitEmail(cookie, setup.email.get, card.csrf)
       yield typed.response.status == Status.SeeOther
-    def next(tried: Int): Task[Flows.Setup] =
+    def next(setup: Flows.Setup, tried: Int): Task[Flows.Setup] =
       for
-        setup <- nextRegistration
         taken <- taking(typedAtCell(setup))
         chosen <-
           if taken then ZIO.succeed(setup)
           else if tried >= 20 then ZIO.fail(RuntimeException(s"${tried + 1} addresses in a row were not ${cell.id}'s"))
-          else next(tried + 1)
+          else CentralApi.email("registration").flatMap(email => next(setup.copy(email = Some(email)), tried + 1))
       yield chosen
-    next(0)
+    nextRegistration.flatMap(next(_, 0))
 
   def nextRegistrationAt(cell: CellStand.Cell): Task[Flows.Setup] = nextRegistrationAt(cell, takesUsers(cell))
 
@@ -368,6 +368,25 @@ object CellStand:
       closed = put("closed", 0) *> edge.syncConfiguration.unit,
     )
 
+  /** Removes from central's directory the users of `cell` and their moves. The identifiers go with their user (the foreign key cascades). */
+  private def forgetUsersOf(central: Database, cell: String): Task[Unit] =
+    ZIO.attemptBlocking:
+      val connection = DriverManager.getConnection(central.url, central.user, central.password).nn
+      try
+        val moves =
+          connection.prepareStatement("DELETE FROM user_moves WHERE user_id IN (SELECT user_id FROM user_directory WHERE cell_id = ?)").nn
+        try
+          moves.setString(1, cell)
+          moves.executeUpdate()
+        finally moves.close()
+        val users = connection.prepareStatement("DELETE FROM user_directory WHERE cell_id = ?").nn
+        try
+          users.setString(1, cell)
+          users.executeUpdate()
+        finally users.close()
+      finally connection.close()
+    .unit
+
   private def dropDatabase(server: Database, name: String): Task[Unit] =
     ZIO.attemptBlocking:
       val connection = DriverManager.getConnection(server.url, server.user, server.password).nn
@@ -540,6 +559,10 @@ object CellStand:
       server <- databaseOf(config.authEnvConf)
       database = s"${server.name}_cell2"
       _ <- freshDatabase(server, database)
+      // What central's directory still holds of the users of an earlier run's second cell, whose database has just been dropped: left there,
+      // a drain or a rebalance of the cell finds users the cell does not have.
+      centralDatabase <- databaseOf(config.centralEnvConf)
+      _ <- forgetUsersOf(centralDatabase, SecondCellId)
       // The leaf of auth's own listener, which is what an edge pins a cell by; both cells present the same one.
       pin <- pinOf(config)
       secondUrl = s"http://localhost:$Port"
