@@ -6,8 +6,10 @@ import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
 
+import java.net.ConnectException
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import scala.annotation.tailrec
 
 /** Background service that carries each move of a user between cells through its phases (versolauth/versola#1051, the driver of
   * #547 addendum 3.3). A move an instance has claimed is driven through its consecutive phases in the same pass, until a step fails, it has to
@@ -141,12 +143,28 @@ object UserMoveProcessor:
     * cell answers when its database cannot be reached (`database_unavailable`: the code goes to its log, the answer has no body), for one
     * when its pool gave no connection, as a target whose earlier arrivals still wait on its database does while central has given those up as
     * not answered; and what a proxy in front of a cell that is not there answers. Either says the cell, not the user's rows, is why the
-    * arrival failed. A `503` with a code is the cell's own word of something else (`envelope_busy`) and is not this. */
+    * arrival failed. A `503` with a code is the cell's own word of something else (`envelope_busy`) and is not this.
+    *
+    * So does a connection that could not be made, refused or not answered in time: on Kubernetes a cell that cannot reach its database fails its
+    * readiness and leaves the endpoints of its Service, and a call to it then does not connect. A cell that is being restarted looks the same for
+    * a few seconds, and a move it catches twice is abandoned too: the person is served where they were and the move is begun again later, which
+    * costs less than keeping them waiting through every attempt. */
   private[users] def unservedArrival(failed: StepFailed): Boolean =
     failed.step == Step.Arrive && (failed.error match
       case _: AuthClient.CellTimedOut => true
       case AuthClient.CellRefused(503, None) => true
-      case _ => false)
+      case other => notConnected(other, ConnectDepth))
+
+  /** How far down the causes of a failure a connection that was not made is looked for: a client wraps what Netty raised once or twice. */
+  private val ConnectDepth = 8
+
+  /** Whether a failure is a connection that was not made. Netty's `ConnectTimeoutException` and its refused connection are both a
+    * `ConnectException`. */
+  @tailrec
+  private def notConnected(error: Throwable, left: Int): Boolean =
+    if error == null || left == 0 then false
+    else if error.isInstanceOf[ConnectException] then true
+    else notConnected(error.getCause, left - 1)
 
   /** A failure that is the cell saying it is busy, not that the step failed: `depart_busy` and `envelope_busy`. It is waited out and does not count as an
     * attempt (the way [[AuthClient.UserLeavingCell]] does not in the outbox), so that a cell that is busy for a while does not make a move fail. */

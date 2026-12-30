@@ -1,5 +1,6 @@
 package versola.central.users
 
+import io.netty.channel.ConnectTimeoutException
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.audit.CentralAudit
 import versola.central.configuration.topology.CellId
@@ -8,6 +9,7 @@ import zio.*
 import zio.metrics.Metric
 import zio.test.*
 
+import java.net.ConnectException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeoutException
@@ -1330,6 +1332,30 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           forgotten == Vector(target, target),
           directory.contains(source),
         )
+      },
+      test("an arrival that could not connect to the target counts too, refused or timed out, also wrapped: abandoned at the second") {
+        def abandonedAfterTwo(first: Throwable, second: Throwable) =
+          for
+            f <- fixture
+            _ <- cellsAnswer(f)
+            _ <- f.client.arrive.failsWith(first)
+            _ <- begun(f)
+            _ <- f.processor.processOnce
+            _ <- f.client.arrive.failsWith(second)
+            _ <- TestClock.adjust(settings.maxBackoff)
+            _ <- f.processor.processOnce
+            move <- f.moves.find(userId)
+            forgotten <- f.fingerprints.forgottenCells
+            directory <- f.moves.cellOf(userId)
+          yield (move.map(m => (m.phase, m.error)), f.client.arrive.calls.size, forgotten, directory)
+        val abandoned = (Some((MovePhase.Failed, Some(MoveError.ArriveFailed))), 2, Vector(target, target), Some(source))
+        for
+          refused <- abandonedAfterTwo(ConnectException("Connection refused"), ConnectException("Connection refused"))
+          timedOut <- abandonedAfterTwo(
+            ConnectTimeoutException("connection timed out after 5000 ms"),
+            RuntimeException("request failed", ConnectTimeoutException("connection timed out after 5000 ms")),
+          )
+        yield assertTrue(refused == abandoned, timedOut == abandoned)
       },
       test("an arrival the target does not answer makes what the cell said of its settings forgotten, each time; another failure of it does not") {
         for

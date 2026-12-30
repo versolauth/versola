@@ -1,5 +1,6 @@
 package versola.central.users
 
+import io.netty.channel.ConnectTimeoutException
 import io.netty.handler.codec.PrematureChannelClosureException
 import versola.central.antifraud.*
 import versola.central.audit.{AuthAuditError, CentralAudit, UserAuditEventsQuery}
@@ -342,6 +343,23 @@ object AuthClientSpec extends ZIOSpecDefault:
         client <- clientOf(answering(ZIO.succeed(answer)), timeouts)
         exit <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit
       yield assertTrue(answer.status == Status.ServiceUnavailable, exit == Exit.fail(AuthClient.CellRefused(503, None)))
+    },
+    test(
+      "an arrival that cannot connect to the cell is tried four times a fifth of a second apart, a timeout like a refusal, and fails as the connection",
+    ) {
+      def arriving(failure: () => Throwable) =
+        for
+          (driver, tries) <- failingDriver(Int.MaxValue, failure)
+          client <- clientOf(driver, timeouts)
+          arrive <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit.fork
+          _ <- TestClock.adjust(1.second)
+          exit <- arrive.join
+          count <- tries.get
+        yield (exit.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[ConnectException]), count)
+      for
+        refused <- arriving(() => ConnectException("Connection refused"))
+        timedOut <- arriving(() => ConnectTimeoutException("connection timed out after 5000 ms"))
+      yield assertTrue(refused == (true, 4), timedOut == (true, 4))
     },
     test("the default time of a transfer is shorter than the client keeps a silent connection, so a silent cell is told by the timeout") {
       assertTrue(UserMoveSettings().transferTimeout.compareTo(Observability.clientIdleTimeout) < 0)
