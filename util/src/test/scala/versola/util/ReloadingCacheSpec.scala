@@ -224,7 +224,65 @@ object ReloadingCacheSpec extends ZIOSpecDefault:
     },
   ) @@ TestAspect.sequential
 
+  private def startDated(source: CacheSource[String], scope: Scope): UIO[Exit[Throwable, ReloadingCache.Dated[String]]] =
+    for
+      fiber <- ReloadingCache.makeDated[String](5.minutes, fromSnapshot = true).provideEnvironment(ZEnvironment(source, scope)).fork
+      _ <- (TestClock.adjust(500.millis) *> fiber.poll).repeatUntil(_.isDefined)
+      exit <- fiber.await
+    yield exit
+
+  private val datedSuite = suite("the time of the last confirmation")(
+    test("is the time the source was asked, and moves with each refresh that succeeds") {
+      for
+        f <- fixture
+        scope <- Scope.make
+        before <- Clock.instant
+        dated <- startDated(f.source, scope).flatMap(exit => ZIO.fromEither(exit.toEither))
+        first <- dated.confirmedAt
+        _ <- TestClock.adjust(5.minutes)
+        second <- dated.confirmedAt.repeatUntil(_ != first)
+        _ <- scope.close(Exit.unit)
+      yield assertTrue(first == before, second == first.plusSeconds(300))
+    },
+    test("stays where it was while refreshes fail, so the value ages") {
+      for
+        f <- fixture
+        scope <- Scope.make
+        dated <- startDated(f.source, scope).flatMap(exit => ZIO.fromEither(exit.toEither))
+        first <- dated.confirmedAt
+        _ <- f.up.set(false)
+        callsBefore <- f.calls.get
+        _ <- TestClock.adjust(20.minutes)
+        _ <- f.calls.get.repeatUntil(_ >= callsBefore + 3)
+        later <- dated.confirmedAt
+        value <- dated.cache.get
+        _ <- scope.close(Exit.unit)
+      yield assertTrue(later == first, value == "saved")
+    },
+    test("a start from the snapshot carries the time the snapshot was saved, not the time it was replayed") {
+      for
+        f <- fixture
+        savedAt <- Clock.instant
+        _ <- f.seed
+        _ <- TestClock.adjust(7.days)
+        _ <- f.up.set(false)
+        scope <- Scope.make
+        dated <- startDated(f.source, scope).flatMap(exit => ZIO.fromEither(exit.toEither))
+        replayed <- dated.confirmedAt
+        _ <- f.body.set("fresh") *> f.up.set(true)
+        _ <- (TestClock.adjust(1.second) *> dated.cache.get).repeatUntil(_ == "fresh")
+        live <- dated.confirmedAt
+        now <- Clock.instant
+        _ <- scope.close(Exit.unit)
+      yield assertTrue(
+        replayed == savedAt,
+        java.time.Duration.between(live, now).toSeconds < 60,
+      )
+    },
+  ) @@ TestAspect.sequential
+
   def spec = suite("ReloadingCache")(
+    datedSuite,
     fromSnapshotSuite,
     test("waits for a source that is only not up yet, well past the bounded retry") {
       for

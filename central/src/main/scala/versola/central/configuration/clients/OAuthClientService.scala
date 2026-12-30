@@ -724,7 +724,7 @@ object OAuthClientService:
     private def isEdgeFrontedNative(applicationType: ApplicationType, authMethod: AuthMethod): Boolean =
       applicationType == ApplicationType.native && authMethod == AuthMethod.tls_client_auth
 
-    /** Reads the tenant's mTLS header only when there is an `mtlsAuth` to justify it: every other registration would pay
+    /** Reads where the tenant's client certificates come from only when there is an `mtlsAuth` to justify it: every other registration would pay
       * for a lookup whose answer it has no use for. Through the repository, because bootstrap sets the header and registers a
       * client against it before any cache refresh.
       */
@@ -734,8 +734,14 @@ object OAuthClientService:
         mtlsAuth: Option[MutualTlsAuth],
     ): IO[InvalidRegistrationConfiguration | Throwable, Unit] =
       ZIO.when(mtlsAuth.nonEmpty):
-        challengeSettingsService.getMtlsCertificateHeader(tenantId).flatMap: header =>
-          ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateMtlsTermination(clientId, mtlsAuth, header))(ZIO.fail(_))
+        (challengeSettingsService.getMtlsCertificateHeader(tenantId) <*> challengeSettingsService.acceptsRelayedClientCertificates(tenantId))
+          .flatMap: (header, acceptsRelayed) =>
+            ZIO.foreachDiscard(InvalidRegistrationConfiguration.validateMtlsTermination(
+              clientId = clientId,
+              mtlsAuth = mtlsAuth,
+              mtlsCertificateHeader = header,
+              acceptsRelayedCertificates = acceptsRelayed,
+            ))(ZIO.fail(_))
       .unit
 
     /** An unparsable URI clears the column, matching how create drops undecodable URIs.

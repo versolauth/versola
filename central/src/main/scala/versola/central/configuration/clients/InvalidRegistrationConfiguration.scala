@@ -241,26 +241,30 @@ object InvalidRegistrationConfiguration:
     )
 
   /** RFC 8705 §6.5 leaves it to the deployment to hand a terminated certificate to the
-    * application, and this one does it per tenant: `auth` looks for a certificate only where
-    * that tenant's `mtlsCertificateHeader` names one. A client registering `mtlsAuth` under a
-    * tenant that names no header is a client that can never authenticate -- nothing will ever
+    * application, and this one does it per tenant, in one of two ways: `auth` looks for a
+    * certificate where that tenant's `mtlsCertificateHeader` names one, or takes the one an edge
+    * that serves the tenant relays, when the tenant accepts those. A client registering `mtlsAuth`
+    * under a tenant that has neither is a client that can never authenticate -- nothing will ever
     * look for the certificate its registration makes mandatory -- so it is refused here
     * rather than left to fail as an `invalid_client` at every token request.
     *
     * @param mtlsCertificateHeader the header of the client's own tenant, `None` both for a
     *                             tenant that configured none and for one with no settings
     *                             row at all: neither can produce a certificate.
+    * @param acceptsRelayedCertificates whether the client's tenant accepts a client certificate
+    *                             relayed by the edges that serve it.
     */
   def validateMtlsTermination(
       clientId: ClientId,
       mtlsAuth: Option[MutualTlsAuth],
       mtlsCertificateHeader: Option[String],
+      acceptsRelayedCertificates: Boolean,
   ): Option[InvalidRegistrationConfiguration] =
-    if mtlsAuth.nonEmpty && mtlsCertificateHeader.isEmpty then
+    if mtlsAuth.nonEmpty && mtlsCertificateHeader.isEmpty && !acceptsRelayedCertificates then
       Some(InvalidRegistrationConfiguration(
         clientId,
-        "mtlsAuth needs the client's tenant to set mtlsCertificateHeader - " +
-          "without it no certificate ever reaches auth for this client",
+        "mtlsAuth needs the client's tenant to set mtlsCertificateHeader, or to accept client certificates relayed by its edges - " +
+          "without either no certificate ever reaches auth for this client",
       ))
     else
       None

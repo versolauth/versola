@@ -1,5 +1,6 @@
 package versola.central.configuration.challenges
 
+import versola.central.configuration.edges.ClientCertificateRelayRepository
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
 import versola.central.configuration.roles.{RoleRecord, RoleRepository}
 import versola.central.configuration.sync.SyncEvent
@@ -82,7 +83,8 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
     val repository = stub[ChallengeSettingsRepository]
     val jwksRepository = stub[JwksRepository]
     val roleRepository = stub[RoleRepository]
-    val service = ChallengeSettingsService.Impl(cache, repository, jwksRepository, roleRepository)
+    val relays = stub[ClientCertificateRelayRepository]
+    val service = ChallengeSettingsService.Impl(cache, repository, jwksRepository, roleRepository, relays)
 
   def spec = suite("ChallengeSettingsService")(
     suite("getSettings")(
@@ -186,6 +188,57 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
         _ <- env.repository.upsert.succeedsWith(true)
         _ <- env.service.upsertSettings(settings)
       yield assertTrue(env.repository.upsert.calls == List(settings))
+    },
+    test("upsertSettings refuses a certificate header for a tenant that takes certificates from its edges, and stores nothing") {
+      val env = Env()
+      val withHeader = settings.copy(
+        mtlsCertificateHeader = Some("X-Client-Cert"),
+        mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
+      )
+      for
+        _ <- env.relays.acceptsTenant.succeedsWith(true)
+        result <- env.service.upsertSettings(withHeader).either
+      yield assertTrue(
+        result.left.toOption.exists:
+          case ChallengeSettingsService.ValidationError.Invalid(reason) => reason.contains("mtlsCertificateHeader")
+          case _ => false,
+        env.repository.upsert.calls.isEmpty,
+        env.relays.acceptsTenant.calls == List(withHeader.tenantId),
+      )
+    },
+    test("upsertSettings stores a certificate header for a tenant that does not, and asks nothing for a record with no header") {
+      val env = Env()
+      val withHeader = settings.copy(
+        mtlsCertificateHeader = Some("X-Client-Cert"),
+        mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
+      )
+      for
+        _ <- env.relays.acceptsTenant.succeedsWith(false)
+        _ <- env.repository.upsert.succeedsWith(true)
+        _ <- env.service.upsertSettings(settings)
+        askedWithoutHeader = env.relays.acceptsTenant.times
+        _ <- env.service.upsertSettings(withHeader)
+      yield assertTrue(
+        askedWithoutHeader == 0,
+        env.repository.upsert.calls == List(settings, withHeader),
+      )
+    },
+    test("patchSettings refuses a patch that sets the certificate header for a tenant that takes certificates from its edges") {
+      val env = Env()
+      val patch = noChange.copy(
+        mtlsCertificateHeader = Some(Patch.Modified("X-Client-Cert")),
+        mtlsCertificateEncoding = Some(Patch.Modified(MtlsCertificateEncoding.urlEncodedPem)),
+      )
+      for
+        _ <- env.repository.findByTenant.succeedsWith(Some(settings))
+        _ <- env.relays.acceptsTenant.succeedsWith(true)
+        result <- env.service.patchSettings(patch).either
+      yield assertTrue(
+        result.left.toOption.exists:
+          case ChallengeSettingsService.ValidationError.Invalid(reason) => reason.contains("mtlsCertificateHeader")
+          case _ => false,
+        env.repository.patch.calls.isEmpty,
+      )
     },
     test("upsertSettings refuses when the repository kept a tenant's other stored profile") {
       val env = Env()

@@ -39,7 +39,7 @@ import versola.central.configuration.clients.{
   PrimaryCredential,
   ResponseType,
 }
-import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId, EdgeId, EdgeRecord, EdgeRepository}
+import versola.central.configuration.edges.{ClientCertificateRelayRepository, EdgeGroup, EdgeGroupId, EdgeId, EdgeRecord, EdgeRepository}
 import versola.central.configuration.forms.{BackendProperty, BooleanProperty, FormId, FormRepository, NumberProperty, StringArrayProperty}
 import versola.central.configuration.jwks.{JwksKeyGeneration, JwksRecord, JwksRepository}
 import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
@@ -613,6 +613,8 @@ object BootstrapService:
         endpointId("POST", "/configuration/tenants"),
         endpointId("PUT", "/configuration/tenants"),
         endpointId("DELETE", "/configuration/tenants"),
+        // the tenant's half of the decision; the edge's half is under `edges:manage`, so that one role does not say both
+        endpointId("PUT", "/configuration/tenants/client-certificate-relay"),
       ),
     ),
     (
@@ -621,6 +623,7 @@ object BootstrapService:
       Set(
         endpointId("GET", "/configuration/edges"),
         endpointId("GET", "/configuration/edges/policies"),
+        endpointId("GET", "/configuration/edges/client-certificate-relay"),
         endpointId("GET", "/configuration/edges/rate-limits/recommended"),
         endpointId("GET", "/configuration/edge-groups"),
         endpointId("GET", "/configuration/topology"),
@@ -640,6 +643,8 @@ object BootstrapService:
         endpointId("POST", "/configuration/edges/enrollment-tokens"),
         endpointId("POST", "/configuration/edge-groups"),
         endpointId("PUT", "/configuration/edges/region"),
+        endpointId("PUT", "/configuration/edges/client-certificate-relay"),
+        endpointId("PUT", "/configuration/edges/certificates-not-before"),
         endpointId("POST", "/configuration/regions"),
         endpointId("DELETE", "/configuration/regions"),
         endpointId("POST", "/configuration/cells"),
@@ -1087,6 +1092,10 @@ object BootstrapService:
     "GET" -> "/configuration/edge-groups",
     "POST" -> "/configuration/edge-groups",
     "PUT" -> "/configuration/edges/region",
+    "GET" -> "/configuration/edges/client-certificate-relay",
+    "PUT" -> "/configuration/edges/client-certificate-relay",
+    "PUT" -> "/configuration/edges/certificates-not-before",
+    "PUT" -> "/configuration/tenants/client-certificate-relay",
     "GET" -> "/configuration/topology",
     "GET" -> "/configuration/cells/rebalances",
     "POST" -> "/configuration/regions",
@@ -1268,6 +1277,7 @@ object BootstrapService:
     * stands; a tenant without a settings row is left for `seedChallengeSettings`. */
   private[versola] def seedMtlsTermination(
       challengeSettingsRepo: ChallengeSettingsRepository,
+      relays: ClientCertificateRelayRepository,
       tenantId: TenantId,
       seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
   ): Task[Unit] =
@@ -1279,7 +1289,15 @@ object BootstrapService:
             s"bootstrap.central-admin-mtls.certificate-encoding '${seed.certificateEncoding}' is none of $encodingNames",
           ))
         stored <- challengeSettingsRepo.findByTenant(tenantId)
+        // A tenant takes its clients' certificates from its own terminator or from the edges that serve it, never both
+        // (`ClientCertificateRelayService.setTenant`), and the operator's later choice stands here too.
+        relayed <- relays.acceptsTenant(tenantId)
         _ <- stored match
+          case Some(settings) if settings.mtlsCertificateHeader.isEmpty && relayed =>
+            ZIO.logWarning(
+              s"bootstrap.central-admin-mtls names a certificate header, but tenant '$tenantId' accepts client certificates " +
+                "relayed by its edges: the header is not written",
+            )
           case Some(settings) if settings.mtlsCertificateHeader.isEmpty =>
             challengeSettingsRepo.upsert(
               settings.copy(
@@ -1341,18 +1359,23 @@ object BootstrapService:
         finally source.close()
 
   val live: ZLayer[
-    TenantRepository & PermissionRepository & OAuthScopeRepository & RoleRepository & OtpChallengeRepository & ChallengeSettingsRepository & SystemSettingsRepository & ThemeRepository & LocaleRepository & FormRepository & OAuthClientRepository & OAuthClientService & ClientCertificateService & ChallengeSettingsService & AuthorizationPresetRepository & EdgeRepository & ResourceRepository & JwksRepository & ServerMetadataRepository & UserRepository & CentralConfig & SecurityService & SecureRandom & EnvName & AuditEvents,
+    TenantRepository & PermissionRepository & OAuthScopeRepository & RoleRepository & OtpChallengeRepository & ChallengeSettingsRepository & SystemSettingsRepository & ThemeRepository & LocaleRepository & FormRepository & OAuthClientRepository & OAuthClientService & ClientCertificateService & ChallengeSettingsService & AuthorizationPresetRepository & EdgeRepository & ResourceRepository & JwksRepository & ServerMetadataRepository & UserRepository & CentralConfig & SecurityService & SecureRandom & EnvName & AuditEvents & ClientCertificateRelayRepository,
     Throwable,
     BootstrapService,
   ] =
-    ZLayer.fromFunction(Collaborators(_, _, _)) >+>
+    ZLayer.fromFunction(Collaborators(_, _, _, _)) >+>
       ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)) >++>
       ZLayer(ZIO.serviceWithZIO[BootstrapService](_.bootstrap)) >++>
       ZLayer(refreshCachesAfterBootstrap)
 
   /** The two services that register a client, and the audit log the first run is recorded in, as one dependency:
     * `ZLayer.fromFunction` takes at most 22, which [[Impl]] would otherwise exceed. */
-  private final case class Collaborators(clients: OAuthClientService, certificates: ClientCertificateService, audit: AuditEvents)
+  private final case class Collaborators(
+      clients: OAuthClientService,
+      certificates: ClientCertificateService,
+      audit: AuditEvents,
+      relays: ClientCertificateRelayRepository,
+  )
 
   /** Reloads the two caches built before bootstrap -- it registers central-admin through
     * OAuthClientService, which reads challenge settings -- so they loaded before the seed, and
@@ -1423,7 +1446,12 @@ object BootstrapService:
           _ <- seedJwks(config)
           _ <- seedChallengeSettings(tenantId, config.passkey)
           // After the settings row exists, and before the clients: registering central-admin reads the header.
-          _ <- seedMtlsTermination(challengeSettingsRepo, tenantId, config.centralAdminMtls)
+          _ <- seedMtlsTermination(
+            challengeSettingsRepo = challengeSettingsRepo,
+            relays = clientServices.relays,
+            tenantId = tenantId,
+            seed = config.centralAdminMtls,
+          )
           _ <- seedSystemSettings()
           _ <- seedTheme()
           _ <- seedLocales()

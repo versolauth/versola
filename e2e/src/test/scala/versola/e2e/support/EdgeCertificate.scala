@@ -55,6 +55,10 @@ final class EdgeCertificate private (
 
   val edgeClientCertificate: String = s"$certificatePem\n$privateKeyPem\n"
 
+  /** The certificate as the `Client-Cert` field of RFC 9440 §2.2 carries it: a byte sequence (`:` base64 `:`) of its DER encoding. */
+  def clientCertField: String =
+    s":${certificatePem.linesIterator.filterNot(_.startsWith("-----")).map(_.trim).mkString}:"
+
   /** RFC 8705 §3.1 `x5t#S256`: the base64url SHA-256 of the certificate's DER encoding, which is what auth binds a
     * token issued over this certificate to. */
   val thumbprint: String =
@@ -73,7 +77,7 @@ object EdgeCertificate:
 
   /** The CA of the nginx terminator in front of auth, which signs what a web client's edge presents there. */
   private val TerminatorCaDirectory = "edge/dev/internal-tls"
-  private val AuthListenerCaDirectory = "auth/dev/mtls"
+  val AuthListenerCaDirectory = "auth/dev/mtls"
   private val CentralListenerCaDirectory = "central/dev/mtls"
   private val RsaKeyBits = 2048
   private val ValidityDays = "2"
@@ -104,6 +108,78 @@ object EdgeCertificate:
       caDirectory: String = TerminatorCaDirectory,
       uris: List[String] = Nil,
   ): Task[EdgeCertificate] =
+    issued(commonName, caDirectory): signing =>
+      // `x509 -req` copies no extension from the request, so a URI name rides in a file of its own.
+      val extensions = Option.when(uris.nonEmpty):
+        val file = signing.directory.resolve("extensions.cnf").nn
+        Files.writeString(file, s"subjectAltName=${uris.map(name => s"URI:$name").mkString(",")}\n")
+        Seq("-extfile", file.toString)
+      openssl(
+        Seq(
+          "x509",
+          "-req",
+          "-in",
+          signing.request.toString,
+          "-CA",
+          signing.caCertificate.toString,
+          "-CAkey",
+          signing.caKey.toString,
+          "-CAcreateserial",
+          "-out",
+          signing.certificate.toString,
+          "-days",
+          ValidityDays,
+        ) ++ extensions.getOrElse(Nil)*,
+      )
+
+  /** A certificate like [[make]]'s that was valid for one day in 2020, for the cases that show an expired one is refused. `openssl x509` signs
+    * from now on only (it takes no date and no negative number of days), so this one is signed by `openssl ca`, which is told both dates. */
+  def expired(commonName: String, caDirectory: String): Task[EdgeCertificate] =
+    issued(commonName, caDirectory): signing =>
+      val database = signing.directory.resolve("index.txt").nn
+      val serial = signing.directory.resolve("serial").nn
+      val config = signing.directory.resolve("ca.cnf").nn
+      Files.writeString(database, "")
+      Files.writeString(serial, "01\n")
+      Files.writeString(
+        config,
+        s"""[ca]
+           |default_ca = signer
+           |[signer]
+           |new_certs_dir = ${signing.directory}
+           |database = $database
+           |serial = $serial
+           |default_md = sha256
+           |policy = names
+           |[names]
+           |commonName = supplied
+           |""".stripMargin,
+      )
+      openssl(
+        "ca",
+        "-batch",
+        "-notext",
+        "-config",
+        config.toString,
+        "-in",
+        signing.request.toString,
+        "-cert",
+        signing.caCertificate.toString,
+        "-keyfile",
+        signing.caKey.toString,
+        "-startdate",
+        "20200101000000Z",
+        "-enddate",
+        "20200102000000Z",
+        "-out",
+        signing.certificate.toString,
+      )
+
+  /** What a certificate is signed from, and where it is to be written. */
+  private final case class Signing(caCertificate: Path, caKey: Path, directory: Path, request: Path, certificate: Path)
+
+  /** A fresh RSA key, a request for `commonName` and the certificate `sign` makes of it with the CA in `caDirectory`. */
+  private def issued(commonName: String, caDirectory: String)(sign: Signing => Unit): Task[EdgeCertificate] =
     ZIO.attemptBlocking:
       val authority = resolveCaDirectory(caDirectory)
       val caCertificate = authority.resolve("ca.crt").nn
@@ -121,28 +197,13 @@ object EdgeCertificate:
         val certificateFile = directory.resolve("cert.pem").nn
         Files.writeString(keyFile, privateKeyPem)
         openssl("req", "-new", "-key", keyFile.toString, "-out", requestFile.toString, "-subj", s"/CN=$commonName")
-        // `x509 -req` copies no extension from the request, so a URI name rides in a file of its own.
-        val extensions = Option.when(uris.nonEmpty):
-          val file = directory.resolve("extensions.cnf").nn
-          Files.writeString(file, s"subjectAltName=${uris.map(name => s"URI:$name").mkString(",")}\n")
-          Seq("-extfile", file.toString)
-        openssl(
-          Seq(
-            "x509",
-            "-req",
-            "-in",
-            requestFile.toString,
-            "-CA",
-            caCertificate.toString,
-            "-CAkey",
-            caKey.toString,
-            "-CAcreateserial",
-            "-out",
-            certificateFile.toString,
-            "-days",
-            ValidityDays,
-          ) ++ extensions.getOrElse(Nil)*,
-        )
+        sign(Signing(
+          caCertificate = caCertificate,
+          caKey = caKey,
+          directory = directory,
+          request = requestFile,
+          certificate = certificateFile,
+        ))
         EdgeCertificate(
           privateKeyPem,
           Files.readString(certificateFile).nn,

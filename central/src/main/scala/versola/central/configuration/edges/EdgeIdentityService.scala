@@ -62,12 +62,16 @@ trait EdgeIdentityService:
 
   /** A new certificate for an edge that proved who it is on the mutual-TLS listener. `presentedSerial` is the
     * certificate it proved it with, for the log. `signingKey` is a new public JWK for the edge: when given, it replaces the
-    * edge's key once the certificate is signed (the edge switches after it has installed the certificate). */
+    * edge's key once the certificate is signed (the edge switches after it has installed the certificate).
+    * `presentedNotBefore` is when the certificate it proved it with starts to be valid: an edge whose certificates are no
+    * longer its own before some time ([[ClientCertificateRelayRepository.findBound]]) is not given a new one for an older
+    * one, or for none, and has to enrol again with a token. */
   def renew(
       edgeId: EdgeId,
       csrPem: String,
       presentedSerial: Option[String] = None,
       signingKey: Option[Json.Obj] = None,
+      presentedNotBefore: Option[Instant] = None,
   ): IO[EdgeIdentityService.Refused | Throwable, EdgeIdentityService.Identity]
 
 object EdgeIdentityService:
@@ -96,7 +100,7 @@ object EdgeIdentityService:
 
   val live: URLayer[
     EdgeService & EdgeEnrollmentTokenRepository & EdgeCertificateRepository & EdgeCertificateIssuer & SecureRandom & CentralConfig &
-      AuditEvents & PartnerRegistry,
+      AuditEvents & PartnerRegistry & ClientCertificateRelayRepository,
     EdgeIdentityService,
   ] = ZLayer.fromZIO:
     for
@@ -108,8 +112,9 @@ object EdgeIdentityService:
       config <- ZIO.service[CentralConfig]
       events <- ZIO.service[AuditEvents]
       partners <- ZIO.service[PartnerRegistry]
+      relays <- ZIO.service[ClientCertificateRelayRepository]
       throttle <- DenialThrottle.perMinute
-    yield Impl(edges, tokens, issued, issuer, random, config, events, partners, throttle)
+    yield Impl(edges, tokens, issued, issuer, random, config, events, partners, throttle, relays)
 
   class Impl(
       edges: EdgeService,
@@ -121,6 +126,7 @@ object EdgeIdentityService:
       events: AuditEvents,
       partners: PartnerRegistry,
       throttle: DenialThrottle,
+      relays: ClientCertificateRelayRepository,
   ) extends EdgeIdentityService:
     private def certificateEvent(
         kind: AuditKind,
@@ -273,8 +279,9 @@ object EdgeIdentityService:
         csrPem: String,
         presentedSerial: Option[String],
         signingKey: Option[Json.Obj],
+        presentedNotBefore: Option[Instant],
     ): IO[Refused | Throwable, Identity] =
-      renewing(edgeId, csrPem, presentedSerial, signingKey)
+      renewing(edgeId, csrPem, presentedSerial, signingKey, presentedNotBefore)
         // Counted as the audit log classifies it, for every renewal that reaches central. One that never gets here (the edge cannot reach
         // central) is seen only in the expiry gauges, when the certificate has gone on to be past the middle of its renewal window.
         .tapBoth(
@@ -289,11 +296,21 @@ object EdgeIdentityService:
         csrPem: String,
         presentedSerial: Option[String],
         signingKey: Option[Json.Obj],
+        presentedNotBefore: Option[Instant],
     ): IO[CertFailure[Refused | Throwable], Identity] =
       for
         edge <- edges.find(edgeId)
           .someOrFail(CertFailure(AuditOutcome.denied, CertReasons.EdgeUnknown, Refused(s"edge '$edgeId' is not registered"), None))
         subject = Some(subjectFor(edge).principal)
+        // A certificate that is no longer the edge's own does not buy a new one: whoever copied the key would otherwise
+        // renew past the time set against them. Fails closed when the listener saw no certificate to date.
+        floor <- relays.findBound(edgeId).mapError(CertFailure.unexpected)
+        _ <- ZIO.fail(CertFailure(
+          AuditOutcome.denied,
+          CertReasons.CertificateTooOld,
+          Refused(s"the certificate of edge '$edgeId' is older than the edge's certificates may be: enrol again"),
+          subject,
+        )).when(floor.exists(bound => presentedNotBefore.forall(_.isBefore(bound))))
         key <- ZIO.foreach(signingKey)(checkedKey(edgeId, _)).mapError(refusing(CertReasons.BadRequest, subject))
         _ <- ZIO.fromEither(CertificateSubject.matches(csrPem, subjectFor(edge)))
           .mapError(reason => CertFailure(AuditOutcome.denied, CertReasons.RequestMismatch, Refused(reason), subject))
@@ -332,7 +349,13 @@ object EdgeIdentityService:
           principal,
         )).unless(EdgeCertificate.uriNames(leaf).toSet == subject.uris.toSet)
         now <- Clock.instant
-        _ <- issued.record(edge.id, leaf.getSerialNumber.toString(16), leaf.getNotAfter.toInstant, now)
+        _ <- issued.record(
+          edgeId = edge.id,
+          serial = leaf.getSerialNumber.toString(16),
+          notBefore = leaf.getNotBefore.toInstant,
+          notAfter = leaf.getNotAfter.toInstant,
+          issuedAt = now,
+        )
           .catchAll(error => Observability.setError("edge_certificate_not_recorded", Some(s"edge '${edge.id}': $error")))
         _ <- ZIO.logInfo(
           s"issued certificate ${leaf.getSerialNumber.toString(16)} to edge '${edge.id}' (group '${edge.groupId}'), valid until ${leaf.getNotAfter.toInstant}",

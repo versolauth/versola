@@ -81,7 +81,12 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         identityService = stub[EdgeIdentityService]
         partners = stub[PartnerRegistry]
         certificates = stub[EdgeCertificateRepository]
+        relayService = stub[ClientCertificateRelayService]
         _ <- partners.getAll.succeedsWith(owner.toVector)
+        _ <- relayService.state.succeedsWith(
+          ClientCertificateRelayService.State(edges = Vector.empty, bounds = Map.empty, latestNotBefore = Map.empty, tenantIds = Set.empty),
+        )
+        _ <- relayService.retire.succeedsWith(())
         _ <- partners.findByGroup.succeedsWith(owner)
         _ <- certificates.latest.succeedsWith(Map.empty)
         topology = stub[TopologyRepository]
@@ -100,6 +105,7 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TenantRepository](tenantRepository) ++
                 ZEnvironment[TopologyRepository](topology) ++
                 ZEnvironment(TestCentralConfig.config) ++
+                ZEnvironment[ClientCertificateRelayService](relayService) ++
                 tracing,
             ),
           ),
@@ -120,6 +126,8 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       url: URL = URL.root / "configuration" / "edges" / "registry",
       token: Stub[EdgeService] => Task[String],
       tenants: Vector[TenantRecord] = Vector.empty,
+      relay: ClientCertificateRelayService.State =
+        ClientCertificateRelayService.State(edges = Vector.empty, bounds = Map.empty, latestNotBefore = Map.empty, tenantIds = Set.empty),
       expectedStatus: Status,
       setup: Stub[EdgeService] => UIO[Unit] = _ => ZIO.unit,
       verify: Response => Task[TestResult] = _ => ZIO.succeed(assertTrue(true)),
@@ -134,7 +142,9 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         identityService = stub[EdgeIdentityService]
         partners = stub[PartnerRegistry]
         certificates = stub[EdgeCertificateRepository]
+        relayService = stub[ClientCertificateRelayService]
         _ <- partners.getAll.succeedsWith(Vector.empty)
+        _ <- relayService.state.succeedsWith(relay)
         _ <- certificates.latest.succeedsWith(Map.empty)
         topology = stub[TopologyRepository]
         // The first edge is a site in a region, the others are in none.
@@ -152,6 +162,7 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TenantRepository](tenantRepository) ++
                 ZEnvironment[TopologyRepository](topology) ++
                 ZEnvironment(TestCentralConfig.config) ++
+                ZEnvironment[ClientCertificateRelayService](relayService) ++
                 tracing,
             ),
           ),
@@ -191,6 +202,8 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val publicJwk: Json.Obj =
     RSAKey.Builder(testKeyPair.publicKey).keyID(testKeyPair.keyId).build()
       .toJSONString.fromJson[Json.Obj].getOrElse(Json.Obj())
+
+  private val relayBound = java.time.Instant.parse("2026-12-30T10:00:00Z")
 
   private val edgeRecord = EdgeRecord(
     edgeId,
@@ -478,6 +491,20 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         // this is the set `EdgeCertificateTrust` checks a token's tenant against.
         TenantRecord(TenantId("tenant-d"), "Tenant D", edgeGroupId = None),
       ),
+      relay = ClientCertificateRelayService.State(
+        edges = Vector(
+          EdgeCertificateRelay(edgeId, relaysClientCertificates = true),
+          // decided about, and not permitted
+          EdgeCertificateRelay(EdgeId("edge-2"), relaysClientCertificates = false),
+          // A partner's edge is not in the registry whatever is stored for it.
+          EdgeCertificateRelay(EdgeId("edge-partner"), relaysClientCertificates = true),
+        ),
+        // of a listed edge, of a partner's edge and of an id no edge is registered under
+        bounds = Map(edgeId -> relayBound, EdgeId("edge-partner") -> relayBound, EdgeId("edge-gone") -> relayBound),
+        latestNotBefore = Map.empty,
+        // tenant-d accepts and is served by no group; tenant-c accepts and is served by another group than the first edge's
+        tenantIds = Set(TenantId("tenant-a"), TenantId("tenant-c"), TenantId("tenant-d")),
+      ),
       verify = response =>
         for
           raw <- response.body.asString
@@ -490,6 +517,19 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           body.edges(1).tenantIds == List(TenantId("tenant-c")),
           // Every edge of a group serves the group's tenants: the second site is vouched for like the first.
           body.edges(2).tenantIds.toSet == Set(TenantId("tenant-a"), TenantId("tenant-b")),
+          // The permission is the edge's own: the second site of the same group, undecided, has none.
+          body.edges.map(_.relaysClientCertificates) == List(true, false, false),
+          // Every bound goes to the cells, and a bound makes nothing an edge: the partner's edge and the id that is gone
+          // are in no entry above.
+          body.certificateBounds == List(
+            EdgeCertificateBound(EdgeId("edge-gone"), relayBound),
+            EdgeCertificateBound(EdgeId("edge-partner"), relayBound),
+            EdgeCertificateBound(edgeId, relayBound),
+          ).sortBy(_.edgeId.toString),
+          // Only the tenants an edge serves that also accept, so a tenant of another group or of none never appears.
+          body.edges.head.relayTenantIds == List(TenantId("tenant-a")),
+          body.edges(1).relayTenantIds == List(TenantId("tenant-c")),
+          body.edges(2).relayTenantIds == List(TenantId("tenant-a")),
         ),
     ),
     // An edge has no business reading its peers' identities.

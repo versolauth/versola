@@ -270,11 +270,13 @@ object EdgeSyncController extends Controller:
       (for
         edge <- authorizeRenewal(request)
         body <- request.bodyAs[RenewEdgeCertificateRequest]
+        presented = request.remoteCertificate.collect { case certificate: X509Certificate => certificate }
         identity <- ZIO.serviceWithZIO[EdgeIdentityService](_.renew(
-          edge.id,
-          body.csr,
-          request.remoteCertificate.collect { case certificate: X509Certificate => certificate.getSerialNumber.toString(16) },
-          body.signingKey,
+          edgeId = edge.id,
+          csrPem = body.csr,
+          presentedSerial = presented.map(_.getSerialNumber.toString(16)),
+          signingKey = body.signingKey,
+          presentedNotBefore = presented.map(_.getNotBefore.toInstant),
         ))
       yield Response.json(EdgeIdentityResponse(identity.chain).toJson))
         .catchAll {

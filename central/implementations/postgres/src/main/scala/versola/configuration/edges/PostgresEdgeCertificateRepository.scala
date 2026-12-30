@@ -13,11 +13,13 @@ class PostgresEdgeCertificateRepository(xa: TransactorZIO) extends EdgeCertifica
   given DbCodec[EdgeId] = DbCodec.StringCodec.biMap(EdgeId(_), identity[String])
   given DbCodec[Instant] = DbCodec.InstantCodec
 
-  override def record(edgeId: EdgeId, serial: String, notAfter: Instant, issuedAt: Instant): Task[Unit] =
+  private case class Row(edgeId: EdgeId, serial: String, notBefore: Option[Instant], notAfter: Instant, issuedAt: Instant) derives DbCodec
+
+  override def record(edgeId: EdgeId, serial: String, notBefore: Instant, notAfter: Instant, issuedAt: Instant): Task[Unit] =
     xa.connectMeasured("record-edge-certificate"):
       sql"""
-        INSERT INTO edge_certificates (edge_id, serial, not_after, issued_at)
-        VALUES ($edgeId, $serial, $notAfter, $issuedAt)
+        INSERT INTO edge_certificates (edge_id, serial, not_before, not_after, issued_at)
+        VALUES ($edgeId, $serial, $notBefore, $notAfter, $issuedAt)
         ON CONFLICT (edge_id, serial) DO NOTHING
       """.update.run()
     .unit
@@ -25,11 +27,17 @@ class PostgresEdgeCertificateRepository(xa: TransactorZIO) extends EdgeCertifica
   override def latest: Task[Map[EdgeId, EdgeCertificateRepository.Issued]] =
     xa.connectMeasured("latest-edge-certificates"):
       sql"""
-        SELECT DISTINCT ON (edge_id) edge_id, serial, not_after, issued_at
+        SELECT DISTINCT ON (edge_id) edge_id, serial, not_before, not_after, issued_at
         FROM edge_certificates
         ORDER BY edge_id, issued_at DESC, serial DESC
-      """.query[(EdgeId, String, Instant, Instant)].run()
-        .map((edgeId, serial, notAfter, issuedAt) => edgeId -> EdgeCertificateRepository.Issued(serial, notAfter, issuedAt))
+      """.query[Row].run()
+        .map: row =>
+          row.edgeId -> EdgeCertificateRepository.Issued(
+            serial = row.serial,
+            notBefore = row.notBefore,
+            notAfter = row.notAfter,
+            issuedAt = row.issuedAt,
+          )
         .toMap
 
   override def pastRenewalMidpoint(now: Instant, renewalShare: Double): Task[Long] =

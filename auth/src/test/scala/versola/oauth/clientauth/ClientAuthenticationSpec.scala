@@ -7,6 +7,7 @@ import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import org.scalamock.stubs.ZIOStubs
 import versola.audit.{AuthAuditDetails, ClientAuthFailures}
 import versola.auth.TestEnvConfig
+import versola.oauth.client.EdgeRegistrySyncClient.{RegisteredEdge, Registry}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{
   ApplicationType,
@@ -18,8 +19,9 @@ import versola.oauth.client.model.{
   MutualTlsAuth,
   OAuthClientRecord,
   SecurityProfile,
+  TenantId,
 }
-import versola.oauth.mtls.ClientCertificate
+import versola.oauth.mtls.{ClientCertificate, EdgeCertificateTrust, RelayedCaller}
 import versola.util.audit.{AuditKind, AuditOutcome}
 import versola.util.{ClientAssertion, JsonWebKeySet, JwtAudience, Secret, TestCertificates}
 import zio.*
@@ -140,6 +142,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
       guard: ClientAssertionRepository = InMemoryClientAssertionRepository.make,
       failures: ClientAuthFailures = ClientAuthFailures.noop,
       certificateSource: Option[MtlsCertificateSource] = None,
+      edgeTrust: EdgeCertificateTrust = EdgeCertificateTrust.none,
   ) =
     val configuration = stub[OAuthConfigurationService]
     configuration.find.returnsWith(ZIO.succeed(client))
@@ -153,6 +156,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
       clientAssertionService = ClientAssertionService.Impl(repository = guard, configurationService = configuration),
       config = TestEnvConfig.coreConfig,
       failures = failures,
+      edgeTrust = edgeTrust,
     )
     (configuration, authenticator)
 
@@ -400,6 +404,127 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     },
   )
 
+  // A request an edge relayed (`RelayedCaller`): the certificate is the one the edge handed over, and the tenant has to accept it.
+  private val relayedTenant = TestEnvConfig.mtlsClient(clientId).tenantId
+  private val relayedCertificate = TestCertificates.generate(subject = "CN=relayed-client")
+  private val edgeSession = TestCertificates.generate(subject = "CN=edge-1")
+
+  private def relayedFor(tenants: Set[TenantId]) =
+    RelayedCaller(edgeId = "edge-1", certificate = relayedCertificate.certificate, relayTenantIds = tenants)
+
+  /** Central lists an edge that relays for `tenants`. */
+  private def relayingFor(tenants: Set[TenantId]): EdgeCertificateTrust =
+    EdgeCertificateTrust.Impl(
+      issuers = Nil,
+      registry = ZIO.succeed(
+        Registry.of(Map(
+          "edge-1" -> RegisteredEdge(
+            tenantIds = tenants,
+            relaysClientCertificates = true,
+            relayTenantIds = tenants,
+          ),
+        )),
+      ),
+    )
+
+  private val relayedSuite = suite("a request an edge relayed")(
+    test("the certificate is the one the edge handed over, not the edge's own on the connection") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)))
+      RelayedCaller.duringForTest(relayedFor(Set(relayedTenant))):
+        auth.certificate(
+          connectionRequest(Some(edgeSession.certificate)),
+          ClientIdWithSecret(clientId, None),
+          CertificateRelevance.Authentication,
+        )
+      .map(read => assertTrue(read.map(_.thumbprint) == Some(ClientCertificate.of(relayedCertificate.certificate).thumbprint)))
+    },
+    test("and it is that one for a token's holder too") {
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)))
+      RelayedCaller.duringForTest(relayedFor(Set(relayedTenant))):
+        auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), clientId)
+      .map(read => assertTrue(read.map(_.thumbprint) == Some(ClientCertificate.of(relayedCertificate.certificate).thumbprint)))
+    },
+    // A client an edge fronts authenticates with the edge's own certificate, so a copied edge key would otherwise go on
+    // being its credential after central put the certificate out of use.
+    test("a certificate of the TLS session that central put out of use is no client's credential, and any other still is") {
+      val outOfUse = stub[EdgeCertificateTrust]
+      val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)), edgeTrust = outOfUse)
+      for
+        _ <- outOfUse.outOfUse.returnsZIO(certificate => ZIO.succeed(certificate == edgeSession.certificate))
+        refused <- auth.certificate(
+          connectionRequest(Some(edgeSession.certificate)),
+          ClientIdWithSecret(clientId, None),
+          CertificateRelevance.Authentication,
+        ).either
+        holder <- auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), clientId).either
+        other <- auth.certificate(
+          connectionRequest(Some(relayedCertificate.certificate)),
+          ClientIdWithSecret(clientId, None),
+          CertificateRelevance.Authentication,
+        )
+      yield assertTrue(
+        refused.isLeft,
+        holder.isLeft,
+        other.map(_.thumbprint) == Some(ClientCertificate.of(relayedCertificate.certificate).thumbprint),
+      )
+    },
+    test("a client of a tenant that does not accept the edge's relaying is refused, whatever it authenticates with") {
+      val otherTenants = Set(TenantId("some-other-tenant"))
+      def refused(client: OAuthClientRecord) =
+        val (_, auth) = rig(Some(client))
+        RelayedCaller.duringForTest(relayedFor(otherTenants)):
+          for
+            authentication <- auth.certificate(
+              connectionRequest(Some(edgeSession.certificate)),
+              ClientIdWithSecret(client.id, None),
+              CertificateRelevance.Authentication,
+            ).either
+            issuance <- auth.certificate(
+              connectionRequest(Some(edgeSession.certificate)),
+              ClientIdWithSecret(client.id, None),
+              CertificateRelevance.TokenIssuance,
+            ).either
+            holder <- auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), client.id).either
+          yield authentication.isLeft && issuance.isLeft && holder.isLeft
+      for
+        certificateClient <- refused(TestEnvConfig.mtlsClient(clientId))
+        // nothing would be read for these two on a direct request; relayed, they are turned away all the same
+        withSecret <- refused(secretClient)
+        withAssertion <- refused(assertionClient)
+      yield assertTrue(certificateClient, withSecret, withAssertion)
+    },
+    test("a client with a secret of a tenant that does accept it is served, and no certificate is read for it") {
+      val (_, auth) = rig(Some(secretClient))
+      RelayedCaller.duringForTest(relayedFor(Set(secretClient.tenantId))):
+        auth.certificate(
+          connectionRequest(Some(edgeSession.certificate)),
+          ClientIdWithSecret(secretClient.id, None),
+          CertificateRelevance.Authentication,
+        ).either
+      .map(read => assertTrue(read == Right(None)))
+    },
+    test("an unknown client's token holder is refused on a relayed request") {
+      val (_, auth) = rig(None)
+      RelayedCaller.duringForTest(relayedFor(Set(relayedTenant))):
+        auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), clientId).either
+      .map(read => assertTrue(read.isLeft))
+    },
+    // Central refuses to store both; a cell that somehow holds both still reads one source only.
+    test("the header of a tenant's own proxy is not read for a tenant that takes its certificates from edges") {
+      val request = connectionRequest(None).addHeader("ssl-client-cert", TestEnvConfig.escapedClientCertificatePem)
+      def read(edgeTrust: EdgeCertificateTrust) =
+        rig(
+          Some(TestEnvConfig.mtlsClient(clientId)),
+          certificateSource = Some(TestEnvConfig.nginxCertificateSource),
+          edgeTrust = edgeTrust,
+        )._2.certificate(request, ClientIdWithSecret(clientId, None), CertificateRelevance.Authentication)
+      for
+        relayedOnly <- read(relayingFor(Set(relayedTenant)))
+        anotherTenant <- read(relayingFor(Set(TenantId("some-other-tenant"))))
+      yield assertTrue(relayedOnly.isEmpty, anotherTenant.map(_.subjectDn) == Some(TestEnvConfig.clientCertificateSubjectDn))
+    },
+  )
+
   private val profileSuite = suite("public clients and the security profile")(
     test("a fapi2 tenant refuses a public client at every endpoint") {
       ZIO.foreach(AuthenticatedEndpoint.values.toList): endpoint =>
@@ -514,6 +639,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     audienceSuite,
     certificateSuite,
     certificateReadingSuite,
+    relayedSuite,
     profileSuite,
     auditSuite,
   ) @@ TestAspect.silentLogging

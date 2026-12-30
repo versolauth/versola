@@ -150,7 +150,13 @@ trait CertificateExpiryRepositorySpec extends DatabaseSpecBase[CertificateExpiry
         },
         test("the window of each is a third of its own life, and only the certificate issued last of an edge counts") {
           def issue(edge: String, serial: String, lifetimeDays: Int, remainingDays: Double) =
-            env.edgeCertificates.record(EdgeId(edge), serial, at(remainingDays), at(remainingDays).minusSeconds(lifetimeDays * day))
+            env.edgeCertificates.record(
+              edgeId = EdgeId(edge),
+              serial = serial,
+              notBefore = at(remainingDays).minusSeconds(lifetimeDays * day),
+              notAfter = at(remainingDays),
+              issuedAt = at(remainingDays).minusSeconds(lifetimeDays * day),
+            )
           for
             _ <-
               ZIO.foreachDiscard(List("expired", "late", "nearly", "fresh", "renewed", "short"))(id => env.fixtures.edge(id, EdgeGroupId("default")))
@@ -170,7 +176,8 @@ trait CertificateExpiryRepositorySpec extends DatabaseSpecBase[CertificateExpiry
           val suspended = EdgeGroupId("partner-suspended")
           val active = EdgeGroupId("partner-active")
           val onboarding = EdgeGroupId("partner-onboarding")
-          def issue(edge: String) = env.edgeCertificates.record(EdgeId(edge), "01", at(-1), at(-31))
+          def issue(edge: String) =
+            env.edgeCertificates.record(edgeId = EdgeId(edge), serial = "01", notBefore = at(-31), notAfter = at(-1), issuedAt = at(-31))
           for
             _ <- env.fixtures.tenant
             _ <- ZIO.foreachDiscard(List(suspended, active, onboarding))(env.fixtures.group(_, EdgeGroupKind.Partner))

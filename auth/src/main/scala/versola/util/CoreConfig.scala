@@ -5,8 +5,8 @@ import org.apache.commons.codec.digest.Blake3
 import versola.oauth.handoff.CellEnvelope
 import versola.user.move.UserDepartures
 import versola.util.revocation.RevocationConfig
-import zio.Duration
 import zio.http.{Method, URL}
+import zio.{Duration, durationInt}
 
 import java.nio.charset.StandardCharsets
 import java.security.PrivateKey
@@ -286,6 +286,16 @@ object CoreConfig:
     *   (`EdgeCertificateTrust`). Must be a dedicated issuer, never one that also signs clients'
     *   certificates, and these certificates must also be among [[trustedCertificates]] so that the
     *   handshake accepts them. Absent: no certificate is an edge's.
+    * @param acceptRelayedClientCertificates whether a client certificate an edge ended the TLS of and relays in a
+    *   `Client-Cert` field (RFC 9440) is believed under `/relayed` on this listener. Off unless set: RFC 9440 §4 has a
+    *   backend take the field only from a terminator it trusts, and this is where the deployment says it has one. Needs
+    *   [[edgeTrustedCertificates]], and client trust anchors that are not edge issuers.
+    * @param relayRegistryMaxAge how long central's list of edges is believed for relaying after central last confirmed
+    *   it. Past it nothing is relayed, so that an edge whose permission was withdrawn while this cell could not reach
+    *   central does not keep it indefinitely.
+    * @param intermediateCertificates PEM path to intermediate CA certificates a relayed client certificate may chain
+    *   through to [[trustedCertificates]]. A relaying edge hands over the leaf alone, so an intermediate the client
+    *   sent in its handshake has to be found here. These are not trusted: a path still has to end at an anchor.
     */
   case class MutualTlsConfig(
       certificate: String,
@@ -293,4 +303,7 @@ object CoreConfig:
       trustedCertificates: String,
       externalUrl: String,
       edgeTrustedCertificates: Option[String] = None,
+      acceptRelayedClientCertificates: Boolean = false,
+      relayRegistryMaxAge: Duration = 1.hour,
+      intermediateCertificates: Option[String] = None,
   )

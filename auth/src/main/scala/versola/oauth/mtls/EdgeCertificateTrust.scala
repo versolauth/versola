@@ -1,14 +1,16 @@
 package versola.oauth.mtls
 
+import versola.oauth.client.EdgeRegistrySyncClient.{RegisteredEdge, Registry}
 import versola.oauth.client.model.TenantId
 import versola.oauth.client.{CentralSyncTokenService, EdgeRegistrySyncClient}
 import versola.util.SequentialLayers.*
 import versola.util.{CacheSource, ConfigSnapshot, CoreConfig, EdgeIdentityNames, ReloadingCache}
 import zio.http.Client
-import zio.{Clock, Scope, UIO, ZIO, ZLayer}
+import zio.{Clock, Duration, Scope, UIO, ZIO, ZLayer, durationInt}
 
 import java.io.FileInputStream
 import java.security.cert.{CertificateFactory, X509Certificate}
+import java.time.Instant
 import java.util.Date
 import scala.jdk.CollectionConverters.*
 import scala.util.{Try, Using}
@@ -31,7 +33,9 @@ import scala.util.{Try, Using}
   *    the name alone proves nothing: the edge issuer is a separate, dedicated one;
   *  - central still knows the edge (`EdgeRegistrySyncClient`). A certificate outlives the edge it
   *    was issued to, and this is what lets deleting the edge in central cut it off at auth within
-  *    one configuration refresh instead of at expiry. An edge central does not list is a client.
+  *    one configuration refresh instead of at expiry. An edge central does not list is a client;
+  *  - it is valid now, and not older than the time central may have set for certificates that name the edge's id
+  *    (a certificate bound), which is how a copied key is put out of use before its certificate expires.
   *
   * The tenants central assigned the edge come with it, and the caller must check the token's
   * client against them.
@@ -42,6 +46,22 @@ import scala.util.{Try, Using}
 trait EdgeCertificateTrust:
   def edgeOf(certificate: X509Certificate): UIO[Option[EdgeCertificateTrust.Edge]]
 
+  /** The edge the certificate is, as one that may hand a client's certificate to this cell, or why not.
+    *
+    * More is asked than of [[edgeOf]]: the deployment has switched relaying on, central has given this edge the
+    * permission, and central confirmed its list of edges recently enough (`mutual-tls.relay-registry-max-age`). */
+  def relayerOf(certificate: X509Certificate): UIO[Either[EdgeCertificateTrust.RelayRefusal, EdgeCertificateTrust.Relayer]]
+
+  /** Whether the tenant accepts a client certificate relayed by an edge that serves it, as central last said. Such a
+    * tenant has one way in for its clients' certificates, and it is not a header of the tenant's own proxy. */
+  def acceptsRelayed(tenantId: TenantId): UIO[Boolean]
+
+  /** Whether the certificate is one this deployment's edge issuer signed for an edge id, and older than the time central
+    * set for certificates of that id. Such a certificate is nobody's credential any more: not an edge's, and not a
+    * client's either (a client an edge fronts authenticates with the edge's certificate). Asked of an id whether or not
+    * its edge is one this cell recognises: central holds a bound for a partner's edge and for a deleted edge's id too. */
+  def outOfUse(certificate: X509Certificate): UIO[Boolean]
+
   /** Reloads the edges central lists now, instead of at the next refresh interval. For the
     * non-prod `/service/configuration/sync`, which exists so that a test need not wait one out. */
   def refresh: UIO[Unit]
@@ -50,6 +70,22 @@ object EdgeCertificateTrust:
   /** @param tenantIds the tenants central assigned this edge to; it may vouch for those only. */
   case class Edge(id: String, tenantIds: Set[TenantId])
 
+  /** @param relayTenantIds the tenants the edge serves that accept a client certificate it relays. */
+  case class Relayer(edgeId: String, relayTenantIds: Set[TenantId])
+
+  /** Why a certificate is not a relaying edge's. A closed set: it is the `outcome` of a metric. */
+  enum RelayRefusal(val code: String):
+    case Disabled extends RelayRefusal("disabled")
+    case NotAnEdge extends RelayRefusal("not_an_edge")
+    case CertificateTooOld extends RelayRefusal("certificate_too_old")
+    case NotPermitted extends RelayRefusal("not_permitted")
+    case RegistryStale extends RelayRefusal("registry_stale")
+
+  /** The longest the snapshot of central's answers is behind the last confirmation (`ConfigSnapshot` saves at most this
+    * often), which is why a `relay-registry-max-age` shorter than a refresh plus this could never be met after a start
+    * from the snapshot. */
+  private val SnapshotLag: Duration = 10.minutes
+
   private val UriName = 6
   private val ClientAuthOid = "1.3.6.1.5.5.7.3.2"
   private val KeyCertSignBit = 5
@@ -57,17 +93,36 @@ object EdgeCertificateTrust:
   val live: ZLayer[Scope & CoreConfig & Client & ConfigSnapshot, Throwable, EdgeCertificateTrust] =
     ZLayer.fromZIO:
       ZIO.serviceWithZIO[CoreConfig]: config =>
+        val relaying = config.mutualTls.filter(_.acceptRelayedClientCertificates)
         config.mutualTls.flatMap(_.edgeTrustedCertificates) match
-          case None => ZIO.succeed(none)
+          case None =>
+            ZIO.fail(IllegalArgumentException(
+              "mutual-tls.accept-relayed-client-certificates needs mutual-tls.edge-trusted-certificates: " +
+                "a relayed certificate is believed only from a certificate that is an edge's",
+            )).when(relaying.isDefined).as(none)
           case Some(path) =>
             for
               issuers <- load(path)
               _ <- warnIfOneCaServesBothRoles(config.mutualTls.map(_.trustedCertificates), issuers)
+              _ <- ZIO.foreachDiscard(relaying): mtls =>
+                val shortest = config.configurationCacheRefreshInterval.plus(SnapshotLag)
+                ZIO.fail(IllegalArgumentException(
+                  s"mutual-tls.relay-registry-max-age (${mtls.relayRegistryMaxAge.toSeconds} s) is shorter than a configuration " +
+                    s"refresh plus the snapshot's lag (${shortest.toSeconds} s): nothing could ever be relayed",
+                )).when(mtls.relayRegistryMaxAge.compareTo(shortest) < 0)
               sync <- (CentralSyncTokenService.live >>> EdgeRegistrySyncClient.live).build
               registry <- ReloadingCache
-                .make[Map[String, Set[TenantId]]](config.configurationCacheRefreshInterval, fromSnapshot = true)
-                .provideSomeEnvironment[Scope](_.add[CacheSource[Map[String, Set[TenantId]]]](sync.get[EdgeRegistrySyncClient]))
-            yield Impl(issuers, registry.get, sync.get[EdgeRegistrySyncClient].getAll.flatMap(registry.set).ignoreLogged)
+                .makeDated[Registry](config.configurationCacheRefreshInterval, fromSnapshot = true)
+                .provideSomeEnvironment[Scope](_.add[CacheSource[Registry]](sync.get[EdgeRegistrySyncClient]))
+            yield Impl(
+              issuers = issuers,
+              registry = registry.cache.get,
+              reload = Clock.instant
+                .flatMap(askedAt => sync.get[EdgeRegistrySyncClient].getAll.flatMap(registry.confirm(_, askedAt)))
+                .ignoreLogged,
+              confirmedAt = registry.confirmedAt,
+              relayRegistryMaxAge = relaying.map(_.relayRegistryMaxAge),
+            )
 
   /** If the listener trusts nothing but the edge issuers, one CA serves edges and clients alike (docker-local),
     * and only the issuer of client certificates refusing `urn:versola:edge:` names keeps a client from passing for
@@ -85,6 +140,9 @@ object EdgeCertificateTrust:
   /** No certificate is an edge's. */
   val none: EdgeCertificateTrust = new EdgeCertificateTrust:
     override def edgeOf(certificate: X509Certificate): UIO[Option[Edge]] = ZIO.none
+    override def relayerOf(certificate: X509Certificate): UIO[Either[RelayRefusal, Relayer]] = ZIO.left(RelayRefusal.Disabled)
+    override def acceptsRelayed(tenantId: TenantId): UIO[Boolean] = ZIO.succeed(false)
+    override def outOfUse(certificate: X509Certificate): UIO[Boolean] = ZIO.succeed(false)
     override def refresh: UIO[Unit] = ZIO.unit
 
   /** Every certificate has to be a certificate authority that may sign certificates, so that a leaf
@@ -106,20 +164,64 @@ object EdgeCertificateTrust:
             )
       certificates
 
+  /** @param confirmedAt when central last confirmed `registry`
+    * @param relayRegistryMaxAge how long after that the registry is believed for relaying; `None`: relaying is off
+    */
   class Impl(
       issuers: List[X509Certificate],
-      registry: UIO[Map[String, Set[TenantId]]],
+      registry: UIO[Registry],
       reload: UIO[Unit] = ZIO.unit,
+      // never confirmed, unless said otherwise: nothing is relayed on the strength of a default
+      confirmedAt: UIO[Instant] = ZIO.succeed(Instant.EPOCH),
+      relayRegistryMaxAge: Option[Duration] = None,
   ) extends EdgeCertificateTrust:
     override def refresh: UIO[Unit] = reload
 
+    override def acceptsRelayed(tenantId: TenantId): UIO[Boolean] =
+      registry.map(_.edges.values.exists(_.relayTenantIds.contains(tenantId)))
+
+    override def outOfUse(certificate: X509Certificate): UIO[Boolean] =
+      edgeIdOf(certificate).filter(_ => issuers.exists(signedBy(certificate, _))) match
+        case None => ZIO.succeed(false)
+        case Some(edgeId) => registry.map(olderThanBound(certificate, edgeId, _))
+
     override def edgeOf(certificate: X509Certificate): UIO[Option[Edge]] =
-      edgeIdOf(certificate).filter(_ => isEndEntityForClientAuth(certificate)) match
-        case None => ZIO.none
-        case Some(edgeId) =>
+      Clock.instant.flatMap(recognise(certificate, _)).map(_.toOption.map((edgeId, edge) => Edge(edgeId, edge.tenantIds)))
+
+    override def relayerOf(certificate: X509Certificate): UIO[Either[RelayRefusal, Relayer]] =
+      relayRegistryMaxAge match
+        case None => ZIO.left(RelayRefusal.Disabled)
+        case Some(maxAge) =>
           Clock.instant.flatMap: now =>
-            if !issuers.exists(issuer => validAt(issuer, Date.from(now)) && signedBy(certificate, issuer)) then ZIO.none
-            else registry.map(_.get(edgeId).map(Edge(edgeId, _)))
+            recognise(certificate, now).flatMap:
+              case Left(refusal) => ZIO.left(refusal)
+              case Right((_, edge)) if !edge.relaysClientCertificates => ZIO.left(RelayRefusal.NotPermitted)
+              case Right((edgeId, edge)) =>
+                // Last of all, so that an edge that was never permitted is not reported as a stale registry.
+                confirmedAt.map: confirmed =>
+                  Either.cond(
+                    !confirmed.plus(maxAge).isBefore(now),
+                    Relayer(edgeId, edge.relayTenantIds),
+                    RelayRefusal.RegistryStale,
+                  )
+
+    /** The edge the certificate is and what central says of it. The certificate's own dates are checked on every call
+      * and not only in the handshake: a connection outlives the certificate it was opened with. */
+    private def recognise(certificate: X509Certificate, now: Instant): UIO[Either[RelayRefusal, (String, RegisteredEdge)]] =
+      val at = Date.from(now)
+      edgeIdOf(certificate).filter(_ => isEndEntityForClientAuth(certificate) && validAt(certificate, at)) match
+        case None => ZIO.left(RelayRefusal.NotAnEdge)
+        case Some(_) if !issuers.exists(issuer => validAt(issuer, at) && signedBy(certificate, issuer)) =>
+          ZIO.left(RelayRefusal.NotAnEdge)
+        case Some(edgeId) =>
+          registry.map: known =>
+            known.edges.get(edgeId) match
+              case None => Left(RelayRefusal.NotAnEdge)
+              case Some(_) if olderThanBound(certificate, edgeId, known) => Left(RelayRefusal.CertificateTooOld)
+              case Some(edge) => Right(edgeId -> edge)
+
+    private def olderThanBound(certificate: X509Certificate, edgeId: String, known: Registry): Boolean =
+      known.certificateBounds.get(edgeId).exists(certificate.getNotBefore.toInstant.isBefore)
 
   /** The edge id the certificate names, when it names exactly one edge. A certificate naming
     * several would let its holder call as any of them, the rule central applies when it accepts

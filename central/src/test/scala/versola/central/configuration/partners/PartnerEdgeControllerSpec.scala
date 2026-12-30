@@ -22,6 +22,7 @@ import versola.central.configuration.clients.{
   ResponseType,
 }
 import versola.central.configuration.edges.{
+  ClientCertificateRelayService,
   EdgeCertificate,
   EdgeCertificateRepository,
   EdgeEnrollmentTokenRepository,
@@ -232,6 +233,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
       metadata: Stub[ServerMetadataService],
       tenants: Stub[TenantRepository],
       certificates: Stub[EdgeCertificateRepository],
+      relay: Stub[ClientCertificateRelayService],
       tokens: Stub[EdgeEnrollmentTokenRepository],
       auditRepository: Stub[CentralAuditRepository],
       audit: RecordedAudit,
@@ -285,6 +287,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
           metadata = stub[ServerMetadataService],
           tenants = stub[TenantRepository],
           certificates = stub[EdgeCertificateRepository],
+          relay = stub[ClientCertificateRelayService],
           tokens = stub[EdgeEnrollmentTokenRepository],
           auditRepository = stub[CentralAuditRepository],
           audit = RecordedAudit.unsafe,
@@ -308,6 +311,7 @@ object PartnerEdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
               ZEnvironment[CentralAuditRepository](services.auditRepository) ++
               ZEnvironment[AuditEvents](services.audit) ++
               ZEnvironment[CentralConfig](config) ++
+              ZEnvironment[ClientCertificateRelayService](services.relay) ++
               tracing,
           ),
         )

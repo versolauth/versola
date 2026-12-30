@@ -116,6 +116,14 @@ trait VersolaApp(serviceName: String) extends ZIOApp:
     */
   def mutualTlsRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] = None
 
+  /** The mutual-TLS surface as it is served: [[mutualTlsRoutes]], resolved against the built dependencies.
+    *
+    * An effect for the reason [[mountedRoutes]] is: which routes a service serves over mutual TLS can be
+    * configuration, known only once `dependencies` has parsed it. Defaults to [[mutualTlsRoutes]] unchanged.
+    */
+  def mountedMutualTlsRoutes: ZIO[Dependencies, Throwable, Option[Routes[Dependencies & Tracing & EnvName, Throwable]]] =
+    ZIO.succeed(mutualTlsRoutes)
+
   /** The listener [[mutualTlsRoutes]] is served on, or `None` to not serve them at all.
     *
     * An effect over `Dependencies`, unlike the three plain `Server.Config`s above, because
@@ -326,8 +334,9 @@ trait VersolaApp(serviceName: String) extends ZIOApp:
 
       _ <- ZIO.foreachDiscard(additionalFiber)(fiber => scope.addFinalizer(fiber.interrupt.unit))
 
+      mutualTlsMounted <- mountedMutualTlsRoutes.provideEnvironment(appDependencies)
       mutualTlsSurface <- mutualTlsServerConfig.provideEnvironment(appDependencies)
-        .map(config => mutualTlsRoutes.zip(config))
+        .map(config => mutualTlsMounted.zip(config))
 
       mutualTlsFiber <- ZIO.foreach(mutualTlsSurface): (routes, config) =>
         for

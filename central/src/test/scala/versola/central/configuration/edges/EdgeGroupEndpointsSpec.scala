@@ -76,6 +76,7 @@ object EdgeGroupEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TenantRepository](stub[TenantRepository]) ++
                 ZEnvironment[TopologyRepository](stub[TopologyRepository]) ++
                 ZEnvironment(TestCentralConfig.config) ++
+                ZEnvironment[ClientCertificateRelayService](stub[ClientCertificateRelayService]) ++
                 tracing,
             ),
           ),

@@ -15,6 +15,7 @@ import versola.edge.{
   AuthResourceRouter,
   CellTable,
   ClientCertificateFiles,
+  ClientCertificateRelay,
   ConfigurationSource,
   DeclaredRateLimitService,
   EdgeCertificateHolder,
@@ -98,6 +99,7 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       NativeAuthClient &
       NativeService &
       IssuerFront.Upstream &
+      ClientCertificateRelay &
       PartnerSurface
 
   override protected def admissionTiers = Some(versola.edge.EdgeAdmission.tierOf)
@@ -137,6 +139,14 @@ object PostgresEdgeApp extends VersolaApp("edge"):
   /** The proxy alone, on the listener that reads the caller's certificate (`EdgeConfig.mutualTls`). */
   override def mutualTlsRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] =
     Some(AddressLimit[Dependencies & Tracing & EnvName, Throwable](EdgeController.resourceRoutes, AddressLimit.Listener.MutualTls))
+
+  /** With `mutual-tls.issuer-endpoints`, the issuer's endpoints for clients that present a certificate are served there too.
+    * Not under the address limit, which on this listener counts every call by certificate: as on the main listener, what is
+    * counted and refused on the issuer's endpoints is the cell's to decide, by the address this edge names. */
+  override def mountedMutualTlsRoutes: ZIO[Dependencies, Throwable, Option[Routes[Dependencies & Tracing & EnvName, Throwable]]] =
+    ZIO.serviceWith[EdgeConfig]: config =>
+      val relaying = config.mode == EdgeMode.FirstParty && config.mutualTls.exists(_.issuerEndpoints)
+      mutualTlsRoutes.map(resources => if relaying then resources ++ IssuerEndpoints.relayedRoutes else resources)
 
   /** `ClientAuth.Required`, for the reason auth's listener gives (zio-http 3.6.0 drops a connection with an
     * optional certificate the peer did not present). A caller with no certificate has nothing to prove here
@@ -216,6 +226,7 @@ object PostgresEdgeApp extends VersolaApp("edge"):
       DpopReplayGuard.shared >++>
       DpopVerifier.live >++>
       IssuerFront.upstream >++>
+      ClientCertificateRelay.live >++>
       AuthResourceRouter.live >++>
       EdgeService.live >++>
       NativeAuthClient.live >++>

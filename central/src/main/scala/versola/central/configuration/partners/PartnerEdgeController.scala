@@ -10,6 +10,7 @@ import versola.central.configuration.clients.{
   PartnerClientRules,
 }
 import versola.central.configuration.edges.{
+  ClientCertificateRelayService,
   EdgeAccessLogSyncResponse,
   EdgeCertificateRepository,
   EdgeDpopSyncResponse,
@@ -58,7 +59,7 @@ import java.time.Instant
 object PartnerEdgeController extends Controller:
   type Env = Tracing & CentralConfig & EdgeService & CellRegistry & PartnerRegistry & PartnerService & PartnerClientService & OAuthClientService &
     ResourceService & AuthorizationPresetService & JwksService & ServerMetadataService & SecurityService & TenantRepository &
-    EdgeCertificateRepository & EdgeEnrollmentTokenRepository & CentralAuditRepository & AuditEvents
+    EdgeCertificateRepository & EdgeEnrollmentTokenRepository & CentralAuditRepository & AuditEvents & ClientCertificateRelayService
 
   def routes: Routes[Env, Throwable] = Routes(
     meEndpoint,
@@ -390,6 +391,8 @@ object PartnerEdgeController extends Controller:
         _ <- Audit.target(id)
         _ <- ZIO.fail(PartnerError.Conflict("an edge cannot delete itself")).when(id == caller.edge.id)
         _ <- ownEdge(caller.partner, id)
+        // before the edge goes, and its record of certificates with it
+        _ <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.retire(id))
         _ <- ZIO.serviceWithZIO[EdgeService](_.deleteEdge(id))
       yield Response.status(Status.NoContent)
     }

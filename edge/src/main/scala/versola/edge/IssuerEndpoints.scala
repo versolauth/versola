@@ -1,7 +1,7 @@
 package versola.edge
 
-import versola.util.JWT
-import versola.util.http.{BadRequest, Controller, Forbidden, Observability, Unauthorized}
+import versola.util.http.{BadRequest, ClientIpSource, Controller, Forbidden, Observability, Unauthorized}
+import versola.util.{ClientCertField, JWT}
 import zio.http.*
 import zio.http.codec.HttpCodecError
 import zio.json.*
@@ -10,6 +10,7 @@ import zio.{Cause, Chunk, Random, UIO, ZIO}
 
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+import java.security.cert.X509Certificate
 import scala.util.Try
 
 /** The endpoints a client calls itself, on the issuer's address (versolauth/versola#547, #1044): `/token`, `/par`, `/introspect`, `/revoke`,
@@ -31,6 +32,11 @@ import scala.util.Try
   * A `421 {"error":"moved","cell":"<id>"}` is `auth`'s answer that the user is in another cell, and it is given before anything is consumed
   * or changed (a code is not marked used, a refresh token not rotated, a token not revoked): the request is sent once more, unchanged, to the
   * cell named, and never more than once. The `421` itself is never passed on.
+  *
+  * The five endpoints a client authenticates at are served a second time on edge's mutual-TLS listener ([[relayedRoutes]],
+  * `mutual-tls.issuer-endpoints`), for the clients the note above sends away: there edge ends the client's TLS and hands the
+  * certificate of that session to the cell in `Client-Cert` (RFC 9440), over a connection on which the cell knows the sender is
+  * an edge allowed to. Routing, the following of `moved` and the answer are the same; what differs is in [[Relaying]].
   */
 object IssuerEndpoints extends Controller:
   type Env = IssuerFront.Env
@@ -68,6 +74,28 @@ object IssuerEndpoints extends Controller:
     Set("authorization", "content-type", "accept", "accept-language", "user-agent", "dpop", "idempotency-key")
 
   private val FormType = "application/x-www-form-urlencoded"
+
+  type RelayedEnv = Env & ClientCertificateRelay
+
+  /** A request whose client certificate goes with it. Such a request goes only to a cell's mutual-TLS listener, under
+    * [[RelayedPrefix]], with this edge's own certificate, and is placed only among the cells that have one.
+    *
+    * @param certificate the certificate of the TLS session the request arrived over, which the handshake and
+    *   [[ClientCertificateRelay.trusts]] accepted: never anything the request itself carries
+    */
+  private[edge] final case class Relaying(certificate: X509Certificate, relay: ClientCertificateRelay)
+
+  /** Where a cell serves the endpoints for a request an edge relays. */
+  private[edge] val RelayedPrefix = "relayed"
+
+  /** What a cell answers when the fault is the sender's and not the client's (`RelayedCertificates` in auth): this edge is not
+    * allowed to relay, or the cell's knowledge of that is too old. Never passed on: the client did nothing wrong. */
+  private[edge] val RelayRefused = "relay_refused"
+
+  /** The cell did not take the relayed request for a reason that is not the client's: [[RelayRefused]], or it has no such path
+    * (a cell of an older build, or one where relaying is off). The client is asked to come back. */
+  private[edge] final class RelayRefusedByCell(cell: String)
+    extends RuntimeException(s"cell $cell does not take a client certificate relayed by this edge", null, false, false)
 
   private val total = Metric.counter("edge_issuer_endpoint_total")
 
@@ -145,14 +173,74 @@ object IssuerEndpoints extends Controller:
       Method.GET / ".well-known" / "jwks.json" -> handler((request: Request) => serve(Endpoint.Jwks, request)),
     )
 
+  /** The endpoints a client certificate matters to, for edge's mutual-TLS listener. Not the metadata and the keys, which
+    * authenticate nobody and are read at the issuer's address. */
+  def relayedRoutes: Routes[RelayedEnv, Throwable] =
+    Routes(
+      Method.POST / "token" -> handler((request: Request) => serveRelayed(Endpoint.Token, request)),
+      Method.POST / "par" -> handler((request: Request) => serveRelayed(Endpoint.Par, request)),
+      Method.POST / "introspect" -> handler((request: Request) => serveRelayed(Endpoint.Introspect, request)),
+      Method.POST / "revoke" -> handler((request: Request) => serveRelayed(Endpoint.Revoke, request)),
+      Method.GET / "userinfo" -> handler((request: Request) => serveRelayed(Endpoint.UserInfo, request)),
+      Method.POST / "userinfo" -> handler((request: Request) => serveRelayed(Endpoint.UserInfo, request)),
+    )
+
+  /** Edge's own checks of the client's certificate, before any cell is asked. They are not what the cell relies on (it checks
+    * the certificate again, against its own anchors): they keep a certificate the listener accepted for `/resources` only from
+    * travelling at all, and give a client with the wrong certificate its answer here. */
+  private def serveRelayed(endpoint: Endpoint, request: Request): ZIO[RelayedEnv, Throwable, Response] =
+    ZIO.serviceWithZIO[EdgeConfig]: config =>
+      if config.mode != EdgeMode.FirstParty || !config.mutualTls.exists(_.issuerEndpoints) then
+        Observability.setError("issuer_path_not_served") *> count(endpoint, "none", "not_served").as(Response.notFound)
+      else
+        request.remoteCertificate match
+          case Some(certificate: X509Certificate) if certificate.getEncoded.length > ClientCertField.MaxDerBytes =>
+            Observability.setError("invalid_request", Some("client_certificate_too_large")) *>
+              IssuerFront.refused("client_certificate_too_large") *> count(endpoint, "none", "certificate_refused").as(certificateTooLarge)
+          case Some(certificate: X509Certificate) =>
+            ZIO.serviceWithZIO[ClientCertificateRelay]: relay =>
+              relay.trusts(certificate).flatMap:
+                case Right(()) => forward(endpoint, config, request, Some(Relaying(certificate, relay)))
+                case Left(_) => certificateRefused(endpoint)
+          // the listener demands a certificate in the handshake, so this is a request that reached the routes some other way
+          case _ => certificateRefused(endpoint)
+
+  /** The client's certificate is not one the issuer's endpoints take: what the endpoint itself says of a client it could not
+    * authenticate (RFC 6749 §5.2), and for `/userinfo` of a token it does not accept (RFC 6750 §3). */
+  private def certificateRefused(endpoint: Endpoint): UIO[Response] =
+    val (code, answer) =
+      if endpoint == Endpoint.UserInfo then
+        "invalid_token" -> Response.status(Status.Unauthorized).addHeader(
+          Header.WWWAuthenticate.Bearer(
+            realm = "UserInfo",
+            error = Some("invalid_token"),
+            errorDescription = Some("The access token is invalid or expired"),
+          ),
+        )
+      else
+        "invalid_client" -> Response(
+          status = Status.Unauthorized,
+          headers = Headers(Header.ContentType(MediaType.application.json), Header.CacheControl.NoStore),
+          body = Body.fromString("""{"error":"invalid_client","error_description":"Client authentication failed"}"""),
+        )
+    Observability.setError(code, Some("client_certificate_untrusted")) *> IssuerFront.refused("client_certificate_untrusted") *>
+      count(endpoint, "none", "certificate_refused").as(answer)
+
+  private val certificateTooLarge: Response =
+    Response(
+      status = Status.BadRequest,
+      headers = Headers(Header.ContentType(MediaType.application.json), Header.CacheControl.NoStore),
+      body = Body.fromString("""{"error":"invalid_request","error_description":"The client certificate is too large"}"""),
+    )
+
   private def serve(endpoint: Endpoint, request: Request): ZIO[Env, Throwable, Response] =
     ZIO.serviceWithZIO[EdgeConfig]: config =>
       // A partner's edge is not in front of the operator's issuer.
       if config.mode != EdgeMode.FirstParty then
         Observability.setError("issuer_path_not_served") *> count(endpoint, "none", "not_served").as(Response.notFound)
-      else forward(endpoint, config, request)
+      else forward(endpoint, config, request, None)
 
-  private def forward(endpoint: Endpoint, config: EdgeConfig, request: Request): ZIO[Env, Throwable, Response] =
+  private def forward(endpoint: Endpoint, config: EdgeConfig, request: Request, relaying: Option[Relaying]): ZIO[Env, Throwable, Response] =
     request.body.asChunk.flatMap: body =>
       if body.length > IssuerFront.BodyLimit then
         Observability.setError("issuer_body_too_large") *> IssuerFront.refused("issuer_body_too_large") *>
@@ -164,13 +252,13 @@ object IssuerEndpoints extends Controller:
           topology <- cells.current
           roll <- Random.nextDouble
           aside <- cells.aside
-          answer <- IssuerFront.decide(topology, routing, roll, aside) match
+          answer <- IssuerFront.decide(topology = topology, routing = routing, roll = roll, aside = aside, withCertificate = relaying.isDefined) match
             case Left(error) =>
               Observability.setError(CellRoutingError.code(error), Some(error.getMessage)) *>
                 IssuerFront.refused(CellRoutingError.code(error)) *> count(endpoint, "none", "no_cell").as(CellUnavailable.endpointResponse)
             case Right(IssuerFront.Decision(cell, placed)) =>
               val source = sourceOf(routing, placed)
-              exchange(endpoint, config, cells, topology, aside, cell, placed, source, request, body)
+              exchange(endpoint, config, cells, topology, aside, cell, placed, source, request, body, relaying)
                 .catchAll(error => unreachable(endpoint, source, error))
         yield answer
 
@@ -179,6 +267,12 @@ object IssuerEndpoints extends Controller:
   private def unreachable(endpoint: Endpoint, source: String, error: Throwable): UIO[Response] =
     error match
       case Unauthorized | Forbidden | _: BadRequest | _: HttpCodecError => Observability.errorResponse(error)
+      case _: RelayRefusedByCell =>
+        Observability.setError(RelayRefused) *> IssuerFront.refused(RelayRefused) *>
+          count(endpoint, source, "relay_refused").as(CellUnavailable.endpointResponse)
+      case unavailable: ClientCertificateRelay.Unavailable =>
+        Observability.setError(unavailable.code, Some(unavailable.getMessage)) *> IssuerFront.refused(unavailable.code) *>
+          count(endpoint, source, "unreachable").as(CellUnavailable.endpointResponse)
       case _ =>
         Observability.cause.set(Some(Cause.fail(error))) *>
           Observability.setError(CellUnavailable.Code, Some(error.getClass.getSimpleName)) *>
@@ -195,22 +289,25 @@ object IssuerEndpoints extends Controller:
       source: String,
       request: Request,
       body: Chunk[Byte],
+      relaying: Option[Relaying],
   ): ZIO[IssuerFront.Upstream, Throwable, Response] =
-    attempt(config, cells, cell, request, body).flatMap: first =>
+    // a request with a certificate is placed again only among the cells that can take one
+    val candidates = if relaying.isDefined then topology.takingMutualTls else topology
+    attempt(config, cells, cell, request, body, relaying).flatMap: first =>
       cell match
         // Placed at a cell that did not serve, and nothing of the request is in any cell: placed anew, once.
         case Some(failed) if placed && endpoint.placedAgain && IssuerFront.unserved(first) =>
           Random.nextDouble.flatMap: roll =>
-            CellRouting.placeElsewhere(topology, failed.id, roll, aside) match
+            CellRouting.placeElsewhere(candidates, failed.id, roll, aside) match
               case Some(other) =>
                 cells.placementMoved(failed.id) *>
-                  attempt(config, cells, Some(other), request, body).flatMap(ZIO.fromEither(_)).flatMap:
+                  attempt(config, cells, Some(other), request, body, relaying).flatMap(ZIO.fromEither(_)).flatMap:
                     settled(endpoint, source, "placed_again", _)
               case None => ZIO.fromEither(first).flatMap(settled(endpoint, source, "relayed", _))
         case _ =>
           ZIO.fromEither(first).flatMap: answer =>
             if answer.status != Status.MisdirectedRequest then settled(endpoint, source, "relayed", answer)
-            else followed(endpoint, config, cells, topology, cell.map(_.id).toSet, source, request, body, answer)
+            else followed(endpoint, config, cells, topology, cell.map(_.id).toSet, source, request, body, answer, relaying)
 
   /** `auth` answered that the user is in another cell. The request is sent again, as it came, to the cell it names, when this edge knows that
     * cell and has not asked it for this request. A user who moved more than once since the value was issued is found by going on: the cell
@@ -228,6 +325,7 @@ object IssuerEndpoints extends Controller:
       request: Request,
       body: Chunk[Byte],
       answer: Response,
+      relaying: Option[Relaying],
   ): ZIO[IssuerFront.Upstream, Throwable, Response] =
     answer.body.asChunk.flatMap: answered =>
       IssuerFront.movedTo(answer, answered) match
@@ -237,9 +335,10 @@ object IssuerEndpoints extends Controller:
           topology.resolve(named).filterNot(known => asked.contains(known.id)) match
             case None => misdirected(endpoint, source, "moved_cell_unknown")
             case Some(target) =>
-              attempt(config, cells, Some(target), request, body).flatMap(ZIO.fromEither(_)).flatMap: next =>
+              attempt(config, cells, Some(target), request, body, relaying).flatMap(ZIO.fromEither(_)).flatMap: next =>
                 if next.status != Status.MisdirectedRequest then settled(endpoint, source, "followed", next)
-                else if IssuerFront.followsOn(asked) then followed(endpoint, config, cells, topology, asked + target.id, source, request, body, next)
+                else if IssuerFront.followsOn(asked) then
+                  followed(endpoint, config, cells, topology, asked + target.id, source, request, body, next, relaying)
                 else misdirected(endpoint, source, "moved_again")
 
   private def misdirected(endpoint: Endpoint, source: String, code: String): UIO[Response] =
@@ -262,9 +361,30 @@ object IssuerEndpoints extends Controller:
       cell: Option[EdgeCell],
       request: Request,
       body: Chunk[Byte],
+      relaying: Option[Relaying],
   ): ZIO[IssuerFront.Upstream, Nothing, Either[Throwable, Response]] =
-    send(config, cell, request, body).either.tap: result =>
-      ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(IssuerFront.unserved(result))
+    send(config, cell, request, body, relaying).either
+      // Before the cell's health is judged, and not part of it: a cell that does not take this edge's relaying serves every other
+      // request, and is not set aside for it. For this request it did not serve, so a PAR is placed again.
+      .flatMap:
+        case Right(answer) if relaying.isDefined =>
+          relayRefused(answer).map(refused => if refused then Left(RelayRefusedByCell(cell.fold("auth")(_.id))) else Right(answer))
+        case other => ZIO.succeed(other)
+      .tap: result =>
+        // nor does what this edge could not do itself (no certificate of its own, no mutual-TLS address for the cell) say anything of the cell
+        val notTheCells = result.left.exists:
+          case _: RelayRefusedByCell | _: ClientCertificateRelay.Unavailable => true
+          case _ => false
+        ZIO.foreachDiscard(cell)(target => cells.didNotServe(target.id)).when(IssuerFront.unserved(result) && !notTheCells)
+
+  /** `503` with [[RelayRefused]], or no such path at all: the answers of a cell that are about this edge and not the client. */
+  private[edge] def relayRefused(answer: Response): UIO[Boolean] =
+    if answer.status == Status.NotFound then ZIO.succeed(true)
+    else if answer.status != Status.ServiceUnavailable then ZIO.succeed(false)
+    // the body is the one `relayed` holds whole, so this reads memory
+    else answer.body.asString.map(_.fromJson[ErrorBody].toOption.exists(_.error == RelayRefused)).orElseSucceed(false)
+
+  private final case class ErrorBody(error: String) derives JsonDecoder
 
   /** The request as it goes to a cell: the same method, path, query and body, the allow-listed fields, and the caller's address as edge knows it. */
   private[edge] def outgoing(config: EdgeConfig, cell: Option[EdgeCell], request: Request, body: Chunk[Byte]): Request =
@@ -274,13 +394,36 @@ object IssuerEndpoints extends Controller:
     val kept = Headers(request.headers.iterator.filter(header => Forwarded.contains(header.headerName.toLowerCase)).toList)
     Request(method = request.method, url = url, headers = ProxyHeaders.toUpstream(kept, caller), body = Body.fromChunk(body))
 
-  private def send(config: EdgeConfig, cell: Option[EdgeCell], request: Request, body: Chunk[Byte]): ZIO[IssuerFront.Upstream, Throwable, Response] =
+  /** The request as it goes to a cell with the client's certificate: to `base` (the cell's mutual-TLS listener) under
+    * [[RelayedPrefix]], the same allow-listed fields, and exactly one `Client-Cert`, added last so that nothing before it can
+    * have put one there. The caller's address is the connection's and nothing a header names: the cell believes it because an
+    * edge says so. */
+  private[edge] def outgoingRelayed(base: URL, certificate: X509Certificate, request: Request, body: Chunk[Byte]): Request =
+    val url = base.copy(path = (base.path / RelayedPrefix) ++ request.url.path, queryParams = request.url.queryParams)
+    val caller = ClientAddress.trustedLiteral(request, ClientIpSource.Socket, "")
+    val kept = Headers(request.headers.iterator.filter(header => Forwarded.contains(header.headerName.toLowerCase)).toList)
+    val headers = ProxyHeaders.toUpstream(kept, caller).addHeader(Header.Custom(ClientCertField.Name, ClientCertField.render(certificate)))
+    Request(method = request.method, url = url, headers = headers, body = Body.fromChunk(body))
+
+  private def send(
+      config: EdgeConfig,
+      cell: Option[EdgeCell],
+      request: Request,
+      body: Chunk[Byte],
+      relaying: Option[Relaying],
+  ): ZIO[IssuerFront.Upstream, Throwable, Response] =
     ZIO.serviceWithZIO[IssuerFront.Upstream]: upstream =>
-      // A cell is authenticated by its own pins; the configured auth by those of the configuration, as edge's own calls are.
-      val client = cell.fold(upstream.configured)(_.trust.fold(upstream.client)(upstream.client.ssl))
+      val prepared = relaying match
+        // A cell is authenticated by its own pins; the configured auth by those of the configuration, as edge's own calls are.
+        case None =>
+          ZIO.succeed(cell.fold(upstream.configured)(_.trust.fold(upstream.client)(upstream.client.ssl)) -> outgoing(config, cell, request, body))
+        // With the certificate: only over the connection `ClientCertificateRelay` gives, or not at all.
+        case Some(Relaying(certificate, relay)) =>
+          relay.connection(cell).map((base, ssl) => upstream.client.ssl(ssl) -> outgoingRelayed(base, certificate, request, body))
       // The same bound as the pages have: a cell that takes a request and stays silent is not waited for, and is then set aside ([[attempt]]).
-      ZIO.scoped(client.request(outgoing(config, cell, request, body)).flatMap(response => response.body.asChunk.map(relayed(response, _))))
-        .timeoutFail(IssuerFront.CellTimedOut(cell.fold("auth")(_.id)))(IssuerFront.Deadline)
+      prepared.flatMap: (client, sent) =>
+        ZIO.scoped(client.request(sent).flatMap(response => response.body.asChunk.map(relayed(response, _))))
+          .timeoutFail(IssuerFront.CellTimedOut(cell.fold("auth")(_.id)))(IssuerFront.Deadline)
 
   private def relayed(response: Response, body: Chunk[Byte]): Response =
     // The body is held whole and sent again, so its length and trailers are not the cell's.

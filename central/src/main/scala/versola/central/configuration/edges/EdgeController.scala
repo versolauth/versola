@@ -21,7 +21,7 @@ import java.time.Instant
 object EdgeController extends AuditedController:
   type Env =
     Tracing & EdgeService & CellRegistry & EdgeGroupService & EdgeIdentityService & EdgeCertificateRepository & PartnerRegistry & ResourceService &
-      CentralConfig & TenantRepository & TopologyRepository
+      CentralConfig & TenantRepository & TopologyRepository & ClientCertificateRelayService
 
   def endpoints = List(
     getAllEdgesEndpoint,
@@ -37,6 +37,10 @@ object EdgeController extends AuditedController:
     createEdgeGroupEndpoint,
     getEdgeGroupsEndpoint,
     createEnrollmentTokenEndpoint,
+    getClientCertificateRelayEndpoint,
+    setEdgeClientCertificateRelayEndpoint,
+    setEdgeCertificateBoundEndpoint,
+    setTenantClientCertificateRelayEndpoint,
   )
 
   val getAllEdgesEndpoint =
@@ -175,6 +179,8 @@ object EdgeController extends AuditedController:
         service <- ZIO.service[EdgeService]
         edgeId <- request.url.queryZIO[EdgeId]("edgeId")
         _ <- Audit.target(edgeId)
+        // before the edge goes, and its record of certificates with it
+        _ <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.retire(edgeId))
         _ <- service.deleteEdge(edgeId)
       yield Response.status(Status.NoContent)
     }
@@ -291,15 +297,120 @@ object EdgeController extends AuditedController:
         service <- ZIO.service[EdgeService]
         edges <- service.getAllEdges
         tenants <- ZIO.serviceWithZIO[TenantRepository](_.getAll)
+        relay <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
         response = GetEdgesRegistryResponse(
-          edges = edges.filter(_.groupKind == EdgeGroupKind.FirstParty).map(edge =>
+          edges = edges.filter(_.groupKind == EdgeGroupKind.FirstParty).map: edge =>
+            val served = tenants.filter(_.edgeGroupId.contains(edge.groupId)).map(_.id).toList
             EdgeRegistryEntry(
               id = edge.id,
-              tenantIds = tenants.filter(_.edgeGroupId.contains(edge.groupId)).map(_.id).toList,
-            ),
-          ).toList,
+              tenantIds = served,
+              relaysClientCertificates = relay.edges.exists(decided => decided.edgeId == edge.id && decided.relaysClientCertificates),
+              relayTenantIds = served.filter(relay.tenantIds.contains),
+            )
+          .toList,
+          // Every bound, and not only those of the edges above: a certificate of a partner's edge, or of an id whose edge
+          // is gone, is put out of use at a cell by the same bound.
+          certificateBounds = relay.bounds.toList.sortBy(_._1).map(EdgeCertificateBound(_, _)),
         )
       yield Response.json(response.toJson)
+    }
+
+  /** Which edges may hand a client's certificate to a cell, which tenants take one, and the bounds on edges'
+    * certificates, as stored now. */
+  val getClientCertificateRelayEndpoint =
+    (Method.GET / "configuration" / "edges" / "client-certificate-relay").audited(Audit.Unrecorded) -> handler { (request: Request) =>
+      for
+        _ <- authorizeBasic(request)
+        registered <- ZIO.serviceWithZIO[EdgeService](_.getAllEdges).map(_.map(_.id))
+        state <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
+      yield Response.json(
+        ClientCertificateRelayResponse(
+          // every registered edge, and every id a bound is still held for
+          edges = (registered ++ state.bounds.keys).distinct.sorted.map(edgeId =>
+            EdgeClientCertificateRelay(
+              edgeId = edgeId,
+              registered = registered.contains(edgeId),
+              relaysClientCertificates = state.edges.exists(decided => decided.edgeId == edgeId && decided.relaysClientCertificates),
+              certificatesNotBefore = state.bounds.get(edgeId),
+              latestCertificateNotBefore = state.latestNotBefore.get(edgeId),
+            ),
+          ).toList,
+          tenantIds = state.tenantIds.toList.sorted,
+        ).toJson,
+      )
+    }
+
+  private def refusal(refused: ClientCertificateRelayService.Refused): UIO[Response] =
+    Observability.setError("client_certificate_relay_refused", Some(refused.getMessage))
+      .as(Response.text(refused.getMessage).status(Status.UnprocessableEntity))
+
+  /** Decides whether one edge may hand client certificates to cells. */
+  val setEdgeClientCertificateRelayEndpoint =
+    (Method.PUT / "configuration" / "edges" / "client-certificate-relay").audited(Audit.change(
+      "edge",
+      Audit.action("client-certificate-relay"),
+    )) -> handler { (request: Request) =>
+      (for
+        _ <- authorizeBasic(request)
+        edgeId <- request.url.queryZIO[EdgeId]("edgeId")
+        _ <- Audit.target(edgeId)
+        body <- request.bodyAs[SetEdgeClientCertificateRelayRequest]
+        // the event says which way the decision went: the audit log keeps names, not values
+        _ <- Audit.changedFields("permitted" -> body.relaysClientCertificates, "withdrawn" -> !body.relaysClientCertificates)
+        stored <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.setEdge(edgeId, body.relaysClientCertificates))
+      yield Response.status(if stored.isDefined then Status.NoContent else Status.NotFound))
+        .catchSome { case refused: ClientCertificateRelayService.Refused => refusal(refused) }
+    }
+
+  /** Sets the time before which a certificate that names the edge is nobody's any more: at the start of the certificate
+    * central last issued to it, or at the time given; or takes that time away. Exactly one of the three is asked for, so
+    * that a body that says none (a misspelt field) changes nothing. */
+  val setEdgeCertificateBoundEndpoint =
+    (Method.PUT / "configuration" / "edges" / "certificates-not-before").audited(Audit.change(
+      "edge",
+      Audit.action("certificates-not-before"),
+    )) -> handler { (request: Request) =>
+      (for
+        _ <- authorizeBasic(request)
+        edgeId <- request.url.queryZIO[EdgeId]("edgeId")
+        _ <- Audit.target(edgeId)
+        body <- request.bodyAs[SetEdgeCertificateBoundRequest]
+        relay <- ZIO.service[ClientCertificateRelayService]
+        stored = (bound: ClientCertificateRelayService.Bound) =>
+          relay.setBound(edgeId, bound).map:
+            case Some(notBefore) => Response.json(EdgeCertificateBoundResponse(notBefore).toJson)
+            case None => Response.status(Status.NotFound)
+        // the event says what was asked: the audit log keeps names, not values
+        asked = (name: String) => Audit.changedFields(name -> true)
+        response <- (body.notBefore, body.fromLatestCertificate.contains(true), body.remove.contains(true)) match
+          case (Some(at), false, false) => asked("notBefore") *> stored(ClientCertificateRelayService.Bound.At(at))
+          case (None, true, false) => asked("fromLatestCertificate") *> stored(ClientCertificateRelayService.Bound.LatestCertificate)
+          case (None, false, true) =>
+            asked("remove") *> relay.removeBound(edgeId).map(removed =>
+              Response.status(if removed.isDefined then Status.NoContent else Status.NotFound),
+            )
+          case _ =>
+            Observability.setError("invalid_request", Some("exactly one of notBefore, fromLatestCertificate and remove is given"))
+              .as(Response.text("give exactly one of notBefore, fromLatestCertificate: true and remove: true").status(Status.BadRequest))
+      yield response).catchSome { case refused: ClientCertificateRelayService.Refused => refusal(refused) }
+    }
+
+  /** Records or withdraws a tenant's consent to client certificates relayed by the edges that serve it. */
+  val setTenantClientCertificateRelayEndpoint =
+    (Method.PUT / "configuration" / "tenants" / "client-certificate-relay").audited(Audit.change(
+      "tenant",
+      Audit.action("client-certificate-relay"),
+    )) -> handler { (request: Request) =>
+      (for
+        _ <- authorizeBasic(request)
+        tenantId <- request.url.queryZIO[TenantId]("tenantId")
+        _ <- Audit.target(tenantId)
+        _ <- Audit.tenant(tenantId)
+        body <- request.bodyAs[SetTenantClientCertificateRelayRequest]
+        _ <- Audit.changedFields("accepted" -> body.accepts, "withdrawn" -> !body.accepts)
+        stored <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.setTenant(tenantId, body.accepts))
+      yield Response.status(if stored.isDefined then Status.NoContent else Status.NotFound))
+        .catchSome { case refused: ClientCertificateRelayService.Refused => refusal(refused) }
     }
 
 case class RegisterEdgeRequest(
@@ -420,13 +531,57 @@ case class GetAllEdgesResponse(
     edges: List[EdgeResponse],
 ) derives Schema, JsonCodec
 
+/** @param relaysClientCertificates whether the edge may hand a client's certificate to a cell
+  * @param relayTenantIds those of `tenantIds` that accept a client certificate the edge relays
+  */
 case class EdgeRegistryEntry(
     id: EdgeId,
     tenantIds: List[TenantId],
+    relaysClientCertificates: Boolean,
+    relayTenantIds: List[TenantId],
 ) derives JsonCodec
+
+/** A certificate that names `edgeId` and starts before `notBefore` is nobody's any more. */
+case class EdgeCertificateBound(edgeId: EdgeId, notBefore: Instant) derives JsonCodec
+
+/** @param registered whether an edge is registered under the id now; a bound outlives the edge it was set for
+  * @param certificatesNotBefore the bound, if one is set
+  * @param latestCertificateNotBefore when the certificate central last issued to the edge starts to be valid
+  */
+case class EdgeClientCertificateRelay(
+    edgeId: EdgeId,
+    registered: Boolean,
+    relaysClientCertificates: Boolean,
+    certificatesNotBefore: Option[Instant],
+    latestCertificateNotBefore: Option[Instant],
+) derives Schema, JsonCodec
+
+case class ClientCertificateRelayResponse(
+    edges: List[EdgeClientCertificateRelay],
+    tenantIds: List[TenantId],
+) derives Schema, JsonCodec
+
+case class SetEdgeClientCertificateRelayRequest(
+    relaysClientCertificates: Boolean,
+) derives Schema, JsonCodec
+
+case class SetEdgeCertificateBoundRequest(
+    notBefore: Option[Instant],
+    fromLatestCertificate: Option[Boolean],
+    remove: Option[Boolean],
+) derives Schema, JsonCodec
+
+case class EdgeCertificateBoundResponse(
+    certificatesNotBefore: Instant,
+) derives Schema, JsonCodec
+
+case class SetTenantClientCertificateRelayRequest(
+    accepts: Boolean,
+) derives Schema, JsonCodec
 
 case class GetEdgesRegistryResponse(
     edges: List[EdgeRegistryEntry],
+    certificateBounds: List[EdgeCertificateBound],
 ) derives JsonCodec
 
 case class ServiceKeyResponse(

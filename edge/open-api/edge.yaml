@@ -76,6 +76,23 @@ info:
     is as on the plain listener. Edge calls Auth's `/userinfo` for such a token over its own
     certificate, which Auth trusts to have verified the holder.
 
+    With `mutual-tls.issuer-endpoints = true` (off by default; an edge of the operator only) the
+    listener also serves the issuer's `POST /token`, `POST /par`, `POST /introspect`, `POST /revoke`
+    and `GET`/`POST /userinfo` for clients that authenticate with a certificate or hold a
+    certificate-bound token (RFC 8705), so that such a client works with several cells: this is the
+    origin `mtls_endpoint_aliases` then names. Edge ends the client's TLS, checks the certificate
+    against `mutual-tls.issuer-trusted-certificates`, and sends the request to the user's cell over
+    that cell's mutual-TLS listener with its own certificate and the client's in `Client-Cert`
+    (RFC 9440 §2.2); a `Client-Cert` the client sent is dropped. The cell authenticates the client
+    and answers as it would directly, and the answer is passed on. Edge's own answers:
+
+    - `401` `{"error":"invalid_client"}` (`/userinfo`: `WWW-Authenticate: Bearer error="invalid_token"`)
+      when the client's certificate is not one those anchors lead to;
+    - `400` `{"error":"invalid_request"}` when the certificate is larger than 8 KiB (DER);
+    - `503` `{"error":"temporarily_unavailable"}` with `Retry-After` when no cell can take the
+      request with the certificate (no cell with a mutual-TLS listener, the edge holds no
+      certificate yet, or the cell does not accept what this edge relays). A `421` is never returned.
+
     ## DPoP challenges
 
     Where edge requires a nonce, a request with no valid one is answered `401` with

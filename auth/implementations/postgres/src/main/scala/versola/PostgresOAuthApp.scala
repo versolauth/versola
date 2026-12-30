@@ -81,7 +81,7 @@ import versola.oauth.introspect.{IntrospectionController, IntrospectionService}
 import versola.oauth.jwks.{JwksController, JwksService, JwksSyncClient}
 import versola.oauth.logout.{BackChannelDispatcher, BackChannelOutbox, LogoutController, LogoutService}
 import versola.oauth.metadata.{MetadataController, MetadataSyncClient}
-import versola.oauth.mtls.EdgeCertificateTrust
+import versola.oauth.mtls.{EdgeCertificateTrust, RelayedCertificates, RelayedClientAnchors}
 import versola.oauth.revocation.{AuthRevocationRepository, PostgresAuthRevocationRepository, RevocationFeedController}
 import versola.oauth.revoke.{AccessTokenRevocationService, RevocationController, RevocationService}
 import versola.oauth.session.{PostgresSessionRepository, PostgresUserAgentRepository, SessionRepository, SessionService, UserAgentRepository}
@@ -133,6 +133,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       ClientAssertionService &
       DpopService &
       EdgeCertificateTrust &
+      ClientAnchorTrust &
       UserRepository &
       UserService &
       OAuthConfigurationService &
@@ -285,19 +286,53 @@ object PostgresOAuthApp extends VersolaApp("auth"):
     */
   override def mutualTlsRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] =
     Some(
-      // Not limited (a certificate is not a guessable secret), but the caller's address goes into the log context here too.
+      // The caller's address goes into the log context of every answer here, the refusal of the field included.
       ClientAuthThrottle.withAddress(
-        List(
-          TokenEndpointController.routes,
-          IntrospectionController.routes,
-          RevocationController.routes,
-          PushedAuthorizationController.routes,
-          UserInfoController.routes,
-          RevocationFeedController.routes,
-          EstController.reenrollmentRoutes,
-        ).reduce(_ ++ _),
+        // A certificate named in a field is believed on the relayed routes below and nowhere else on this listener.
+        // Nothing is limited (a certificate is not a guessable secret).
+        RelayedCertificates.refuseField(
+          List(
+            TokenEndpointController.routes,
+            IntrospectionController.routes,
+            RevocationController.routes,
+            PushedAuthorizationController.routes,
+            UserInfoController.routes,
+            RevocationFeedController.routes,
+            EstController.reenrollmentRoutes,
+          ).reduce(_ ++ _),
+        ),
       ),
     )
+
+  /** The five endpoints once more under `/relayed`, for an edge that ended the client's TLS and hands over the certificate
+    * the client presented (RFC 9440). Mounted only where `mutual-tls.accept-relayed-client-certificates` is set: on any
+    * other cell the paths do not exist.
+    *
+    * The gate is outside and the limit inside: a relayed request is limited by the certificate it carries, believed only
+    * after the gate has established that an edge sent it. Outermost, the address of the connection goes into the log
+    * context, so that what the gate refuses names where it came from; past the gate the address the edge names replaces it.
+    */
+  private def relayedRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
+    ClientAuthThrottle.withAddress(
+      RelayedCertificates.gate(
+        ClientAuthThrottle.relayed(
+          RelayedCertificates.relayable(
+            List(
+              TokenEndpointController.routes,
+              IntrospectionController.routes,
+              RevocationController.routes,
+              PushedAuthorizationController.routes,
+              UserInfoController.routes,
+            ).reduce(_ ++ _),
+          ).nest(RelayedCertificates.Prefix),
+        ),
+      ),
+    )
+
+  override def mountedMutualTlsRoutes: ZIO[Dependencies, Throwable, Option[Routes[Dependencies & Tracing & EnvName, Throwable]]] =
+    ZIO.serviceWith[CoreConfig]: config =>
+      val relaying = config.mutualTls.exists(_.acceptRelayedClientCertificates)
+      mutualTlsRoutes.map(direct => if relaying then direct ++ relayedRoutes else direct)
 
   /** `ClientAuth.Required`, not `Optional`, and that is not a preference.
     *
@@ -317,7 +352,9 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       ZIO.foreach(config.mutualTls): mtls =>
         // what the listener serves is what is read here, once, at start (#1001)
         CertificateMetrics.listenerFromFile("auth", CertificateMetrics.MutualTlsListener, mtls.certificate).as(
-          Server.Config.default.binding(mutualTlsBindHost, mutualTlsPort).ssl(
+          // Room for the `Client-Cert` field of a relayed request: a certificate of `ClientCertHeader.MaxDerBytes` is about
+          // 11 KiB in base64, over the 8 KiB all the headers of a request are otherwise held to.
+          Server.Config.default.binding(mutualTlsBindHost, mutualTlsPort).maxHeaderSize(MutualTlsMaxHeaderBytes).ssl(
             SSLConfig.fromFile(
               behaviour = SSLConfig.HttpBehaviour.Fail,
               certPath = mtls.certificate,
@@ -331,6 +368,8 @@ object PostgresOAuthApp extends VersolaApp("auth"):
             ),
           ),
         )
+
+  private val MutualTlsMaxHeaderBytes = 32 * 1024
 
   val repositories = PostgresHikariDataSource.transactor(serviceName = Some("auth"), migrate = runMigrations) >++> (
     DatabaseHealth.live >++>
@@ -448,6 +487,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       DpopNonceService.live >++>
       // The issuer of edges' certificates, read once: `/userinfo` takes a call over one as an edge's.
       EdgeCertificateTrust.live >++>
+      RelayedClientAnchors.live >++>
       DpopService.live >++>
       // Reads the algorithms an assertion may be signed with off the same document.
       ClientAssertionService.live >++>

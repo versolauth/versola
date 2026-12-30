@@ -148,9 +148,23 @@ object IssuerFront extends Controller:
       roll: Double,
       aside: Set[String],
   ): Either[CellRoutingError, Decision] =
-    CellRouting.route(topology, routing, roll, aside) match
+    decide(topology = topology, routing = routing, roll = roll, aside = aside, withCertificate = false)
+
+  /** @param withCertificate the request presents a certificate where it goes, so wherever it is placed (it names no cell,
+    *   or names one this deployment does not have) it is placed among the cells that take such a call
+    *   ([[CellRouting.PlacementWithMutualTls]]) and never at one that would get it without the certificate */
+  private[edge] def decide(
+      topology: CellTopology,
+      routing: CellRouting,
+      roll: Double,
+      aside: Set[String],
+      withCertificate: Boolean,
+  ): Either[CellRoutingError, Decision] =
+    val placement = if withCertificate then CellRouting.PlacementWithMutualTls else CellRouting.Placement
+    val asked = if routing == CellRouting.Placement then placement else routing
+    CellRouting.route(topology, asked, roll, aside) match
       case Left(_: CellRoutingError.Unknown | _: CellRoutingError.Malformed) =>
-        CellRouting.route(topology, CellRouting.Placement, roll, aside).map(Decision(_, placed = true))
+        CellRouting.route(topology, placement, roll, aside).map(Decision(_, placed = true))
       case other => other.map(Decision(_, placed = routing == CellRouting.Placement && topology.cells.nonEmpty))
 
   /** Whether a request that did not reach a serving cell may be sent to another one. Only what has no state in the cell

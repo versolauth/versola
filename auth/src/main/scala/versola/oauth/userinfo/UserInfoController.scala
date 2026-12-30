@@ -10,7 +10,7 @@ import versola.oauth.clientauth.ClientAuthentication
 import versola.oauth.dpop.DpopService
 import versola.oauth.jwks.JwksService
 import versola.oauth.model.AccessTokenPayload
-import versola.oauth.mtls.EdgeCertificateTrust
+import versola.oauth.mtls.{EdgeCertificateTrust, RelayedCaller}
 import versola.oauth.revoke.AccessTokenRevocationService
 import versola.oauth.userinfo.model.{UserInfoError, UserInfoResponse}
 import versola.user.move.{DepartureRefusal, DepartureResponses, UserDepartures}
@@ -87,7 +87,13 @@ object UserInfoController extends Controller:
         userId <- ZIO.fromOption(token.userId).orElseFail(UserInfoError.InvalidToken)
         _ <- Observability.setUserId(userId.toString)
 
-        trustedEdge <- trustedEdgeOf(request, token.clientId)
+        relayed <- RelayedCaller.get
+        // An edge that relays speaks for the client's connection, not for the token: the tenant has to take its word, and
+        // the holder's own proofs below are checked as for any client. Asked of every token, bound or not.
+        _ <- ZIO.foreachDiscard(relayed): caller =>
+          ZIO.serviceWithZIO[OAuthConfigurationService](_.find(token.clientId)).flatMap: client =>
+            ZIO.fail(UserInfoError.InvalidToken).unless(client.exists(found => caller.mayRelayFor(found.tenantId)))
+        trustedEdge <- if relayed.isDefined then ZIO.none else trustedEdgeOf(request, token.clientId)
         _ <- trustedEdge match
           // Edge already verified the holder at its own boundary (see `trustedEdgeOf`): the
           // two checks below are the holder's to pass, and this call is not the holder's.

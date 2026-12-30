@@ -74,6 +74,7 @@ object CentralAudit:
     val BadRequest = "bad_request"
     val Forbidden = "forbidden"
     val ChainFork = "chain_fork"
+    val CertificateTooOld = "certificate_too_old"
 
     // failure
     val CaNotConfigured = "ca_not_configured"

@@ -68,6 +68,21 @@ paths:
           proxy, in the header the client's tenant configured for forwarding it. The listener
           exists only when the deployment is configured with a `mutual-tls` block. A header that
           is present but cannot be read fails the request rather than being treated as absent.
+
+          With several cells, a deployment can instead have `edge` end the client's TLS at that
+          origin and hand the certificate to the user's cell (`mutual-tls.accept-relayed-client-certificates`
+          on the cell, `mutual-tls.issuer-endpoints` on the edge). The cell then serves this endpoint
+          a third time, under `/relayed`, to edges only: the certificate is read from the
+          `Client-Cert` field (RFC 9440 §2.2) of a request whose own TLS certificate is that of an
+          edge central permits to relay, for a client of a tenant that accepts it, and is validated
+          again against the cell's own trust anchors. On every other path of the listener a
+          request carrying `Client-Cert` or `Client-Cert-Chain` is refused with `400 invalid_request`.
+          A client never calls `/relayed` itself: it calls the origin under `mtls_endpoint_aliases`.
+          Under `/relayed` a request that is not taken for a reason on the sender's side (the edge is not permitted to
+          relay, its certificate is older than central allows, the cell has not heard from central for too long, the
+          field is missing or malformed) is answered `503` with `{"error":"relay_refused"}`, and a caller that is no edge
+          with `404`; edge answers its client `503 temporarily_unavailable` in that case. A certificate the cell's
+          anchors do not lead to fails client authentication as on the other paths.
       tags: [Token]
       security:
         - clientSecretBasic: []

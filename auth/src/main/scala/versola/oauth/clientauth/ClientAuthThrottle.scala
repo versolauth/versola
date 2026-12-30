@@ -1,6 +1,7 @@
 package versola.oauth.clientauth
 
 import versola.audit.AuditSupport
+import versola.oauth.mtls.{ClientCertificate, RelayedCaller}
 import versola.util.CoreConfig
 import versola.util.http.{
   Checkpoint,
@@ -128,8 +129,8 @@ object ClientAuthThrottle:
     Routes.fromIterable(
       routes.routes.map: route =>
         kindOf(route.routePattern.method, route.routePattern.pathCodec.render) match
-          case Kind.None => route.transform[Env](recordAddress)
-          case kind => route.transform[Env](handler => recordAddress(protect(kind)(handler))),
+          case Kind.None => route.transform[Env](recordAddress(Source.Deployment))
+          case kind => route.transform[Env](handler => recordAddress(Source.Deployment)(protect(kind, Source.Deployment)(handler))),
     )
 
   /** Sets `auth.ip` of the log context from the address the limits read ([[Settings.clientIp]]) before the handler runs, so
@@ -137,34 +138,82 @@ object ClientAuthThrottle:
     * is limited here: it is what the mutual-TLS listener gets, where [[apply]] does not go. A handler that knows a better
     * source (the conversation endpoints read the client's own `ipHeader`) sets it again, and the later value wins. */
   def withAddress[Env <: ClientAuthThrottle, Err](routes: Routes[Env, Err]): Routes[Env, Err] =
-    Routes.fromIterable(routes.routes.map(route => route.transform[Env](recordAddress)))
+    Routes.fromIterable(routes.routes.map(route => route.transform[Env](recordAddress(Source.Deployment))))
 
-  private def recordAddress[Env <: ClientAuthThrottle](
+  /** The path the relayed endpoints are served under on the mutual-TLS listener (`/relayed/token`, ...). */
+  val RelayedPrefix = "/relayed"
+
+  /** [[apply]] for the endpoints an edge relays a client's request to (`/relayed/token`, ...).
+    *
+    * The socket's address is the edge's there, the same for every client behind it: limited by it, one caller guessing
+    * secrets would lock out every client of that edge. So a failure is counted against the certificate the client
+    * presented to the edge ([[counted]]). The address the edge names in `X-Real-IP` is recorded for the log only.
+    *
+    * Goes inside the gate that establishes the caller is an edge and sets the certificate it relayed, never outside it: a
+    * request that did not pass the gate has no certificate to be counted against and is not limited here.
+    */
+  def relayed[Env <: ClientAuthThrottle, Err](routes: Routes[Env, Err]): Routes[Env, Err] =
+    Routes.fromIterable(
+      routes.routes.map: route =>
+        kindOf(route.routePattern.method, route.routePattern.pathCodec.render.stripPrefix(RelayedPrefix)) match
+          case Kind.FailedAuth => route.transform[Env](handler => recordAddress(Source.Edge)(protect(Kind.FailedAuth, Source.Edge)(handler)))
+          case _ => route.transform[Env](recordAddress(Source.Edge)),
+    )
+
+  /** Where a request's address is read from. */
+  private enum Source:
+    /** As the deployment configured for the main listener ([[Settings.clientIp]]). */
+    case Deployment
+
+    /** What the edge that relayed the request says ([[relayed]]). */
+    case Edge
+
+  /** The header an edge names the caller's address in (`ProxyHeaders` in edge). */
+  private val EdgeAddressHeader = "X-Real-IP"
+
+  private def recordAddress[Env <: ClientAuthThrottle](source: Source)(
       handler: Handler[Env, Response, Request, Response],
   ): Handler[Env, Response, Request, Response] =
     Handler.scoped[Env]:
       Handler.fromFunctionZIO[Request]: request =>
         ZIO.serviceWithZIO[ClientAuthThrottle]: throttle =>
-          ZIO.foreachDiscard(literalAddress(request, throttle.settings))(Observability.setIp) *>
+          ZIO.foreachDiscard(literalAddress(request, throttle.settings, source))(Observability.setIp) *>
             AuditSupport.noteUserAgent(request) *> handler(request)
 
   /** The address the request came from, as text an address column holds (`203.0.113.7`, `0:0:0:0:0:0:0:1`), from the same source as
     * [[address]] but not normalized to a rate-limit key: the audit log keeps the address, not the bucket it is counted in. */
-  private def literalAddress(request: Request, settings: Settings): Option[String] =
+  private def literalAddress(request: Request, settings: Settings, source: Source): Option[String] =
     val socket = request.remoteAddress.map(_.getHostAddress.takeWhile(_ != '%'))
-    settings.clientIp match
-      case ClientIpSource.Socket => socket
-      case ClientIpSource.Forwarded =>
-        request.headers.get(settings.ipHeader).map(_.trim.split(',').last.trim).filter(value => IpAddress.normalize(value).isDefined).orElse(socket)
+    def named(header: String) =
+      request.headers.get(header).map(_.trim.split(',').last.trim).filter(value => IpAddress.normalize(value).isDefined)
+    source match
+      case Source.Edge => named(EdgeAddressHeader)
+      case Source.Deployment =>
+        settings.clientIp match
+          case ClientIpSource.Socket => socket
+          case ClientIpSource.Forwarded => named(settings.ipHeader).orElse(socket)
 
-  private def address(request: Request, settings: Settings): Option[String] =
+  private def address(request: Request, settings: Settings, source: Source): Option[String] =
     val socket = request.remoteAddress.flatMap(IpAddress.normalize)
-    settings.clientIp match
-      case ClientIpSource.Socket => socket
-      case ClientIpSource.Forwarded =>
-        request.headers.get(settings.ipHeader).map(_.trim).flatMap(value => IpAddress.normalize(value.split(',').last.trim)).orElse(socket)
+    def named(header: String) =
+      request.headers.get(header).map(_.trim).flatMap(value => IpAddress.normalize(value.split(',').last.trim))
+    source match
+      case Source.Edge => named(EdgeAddressHeader)
+      case Source.Deployment =>
+        settings.clientIp match
+          case ClientIpSource.Socket => socket
+          case ClientIpSource.Forwarded => named(settings.ipHeader).orElse(socket)
 
-  private def protect[Env <: ClientAuthThrottle](kind: Kind)(
+  /** What a failure is counted against. A request an edge relayed is counted against the certificate the client
+    * presented to the edge, not against an address: an edge behind a TCP balancer sees the balancer's address for every
+    * client, and one client failing would then shut every other out. The certificate is the one the gate verified, so it
+    * cannot be chosen by whoever fails. It takes the place of the address in the key of the same policy. */
+  private def counted(request: Request, settings: Settings, source: Source): UIO[Option[String]] =
+    source match
+      case Source.Deployment => ZIO.succeed(address(request, settings, source))
+      case Source.Edge => RelayedCaller.get.map(_.map(caller => s"certificate:${ClientCertificate.of(caller.certificate).thumbprint}"))
+
+  private def protect[Env <: ClientAuthThrottle](kind: Kind, source: Source)(
       handler: Handler[Env, Response, Request, Response],
   ): Handler[Env, Response, Request, Response] =
     Handler.scoped[Env]:
@@ -173,10 +222,10 @@ object ClientAuthThrottle:
           val limiter = if kind == Kind.Entry then throttle.entry else throttle.failed
           if !limiter.active(Checkpoint.Address) then handler(request)
           else
-            address(request, throttle.settings) match
+            counted(request, throttle.settings, source).flatMap:
               case None => handler(request)
-              case Some(ip) =>
-                val keys = RateLimitKeys(ip = ip)
+              case Some(key) =>
+                val keys = RateLimitKeys(ip = key)
                 Clock.nanoTime.flatMap: now =>
                   if kind == Kind.Entry then refuseIfLimited(limiter, limiter.check(Checkpoint.Address, keys, now)) *> handler(request)
                   else
