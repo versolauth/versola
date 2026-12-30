@@ -122,6 +122,70 @@ object UserApiSpec extends CentralApiSpec:
         second <- central.post(path, Fixtures.user(phone = Some(phone)))
       yield assertTrue(second.status == Status.Conflict)
     },
+    test("an email created with capital letters is stored and found in lower case, and a second user cannot take it in another case") {
+      for
+        central <- api
+        email <- CentralApi.email("probe")
+        capitals = email.toUpperCase
+        id <- create(central, Fixtures.user(email = Some(capitals)))
+        byLower <- find(central, "email" -> email)
+        byCapitals <- find(central, "email" -> capitals)
+        second <- central.post(path, Fixtures.user(email = Some(email)))
+        third <- central.post(path, Fixtures.user(email = Some(capitals)))
+      yield assertTrue(
+        byLower.flatMap(_.str("id")) == Chunk(id),
+        byLower.flatMap(_.str("email")) == Chunk(email),
+        byCapitals.flatMap(_.str("id")) == Chunk(id),
+        second.status == Status.Conflict,
+        third.status == Status.Conflict,
+      ).label("A@x and a@x are one address and one user, however it is typed")
+    },
+    test("an email created in lower case is found by the same address typed in capitals, and a patch to it in capitals is stored in lower case") {
+      for
+        central <- api
+        email <- CentralApi.email("probe")
+        replacement <- CentralApi.email("probe-new")
+        id <- create(central, Fixtures.user(email = Some(email)))
+        byCapitals <- find(central, "email" -> email.toUpperCase)
+        patched <- central.patch(path, Json.Obj("id" -> Json.Str(id), "email" -> Json.Str(replacement.toUpperCase)))
+        record <- eventually(central, id)(_.str("email").contains(replacement))
+        other <- central.post(path, Fixtures.user(email = Some(replacement)))
+      yield assertTrue(
+        byCapitals.flatMap(_.str("id")) == Chunk(id),
+        patched.status == Status.Accepted,
+        record.flatMap(_.str("email")).contains(replacement),
+        other.status == Status.Conflict,
+      )
+    },
+    test("a phone with the trunk prefix is stored in E.164, and a phone that is no number is refused on create, patch and limits reset") {
+      for
+        central <- api
+        // 8 after the country code is the trunk prefix of the national number: the stored form drops it
+        tail <- CentralApi.phone.map(_.takeRight(7))
+        written = s"+78701$tail"
+        canonical = s"+7701$tail"
+        id <- create(central, Fixtures.user(phone = Some(written)))
+        byCanonical <- find(central, "phone" -> canonical)
+        malformed = "+12345"
+        createRefused <- central.post(path, Fixtures.user(phone = Some(malformed)))
+        patchRefused <- central.patch(path, Json.Obj("id" -> Json.Str(id), "phone" -> Json.Str(malformed)))
+        resetRefused <- central.post(
+          "/users/limits/reset",
+          Json.Obj("userId" -> Json.Str(id), "tenantId" -> Json.Str(Fixtures.suiteTenant), "phone" -> Json.Str(malformed)),
+        )
+        emailRefused <- central.post(path, Fixtures.user(email = Some("not an address")))
+        untouched <- find(central, "phone" -> canonical)
+      yield assertTrue(
+        byCanonical.flatMap(_.str("id")) == Chunk(id),
+        byCanonical.flatMap(_.str("phone")) == Chunk(canonical),
+        createRefused.status == Status.BadRequest,
+        patchRefused.status == Status.BadRequest,
+        resetRefused.status == Status.BadRequest,
+        emailRefused.status == Status.BadRequest,
+        !createRefused.body.contains(malformed),
+        untouched.flatMap(_.str("id")) == Chunk(id),
+      )
+    },
     test("a conflicting creation leaves the original user untouched") {
       for
         central <- api

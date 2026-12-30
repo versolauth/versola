@@ -662,7 +662,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         answered <- auth.submitPhoneWith(cookie, s.phone.get, csrf, Some(ip), Inline ++ answer).flatMap(inlineAnswer)
         stepAfterAnswer <- auth.getChallenge(cookie).map(_.step)
         answeredLine <- line(f.a, ip, Path, 1)
-        // The code is sent: the token is spent, and a resend is asked for a proof again, whatever it presents.
+        // The code is sent, and the wait before another (60 s) has begun: a resend is held by auth before the antifraud check is asked, so
+        // it is answered with the same page, the proof it presents is not looked at and nothing is asked for (the hold is its own case below).
         replay <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Inline ++ answer).flatMap(inlineAnswer)
       yield assertTrue(
         asked.obj("challenge").flatMap(_.str("kind")).contains("pow"),
@@ -675,8 +676,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         stepAfterAnswer.contains(ConversationStep.Otp),
         answeredLine.decision == "Challenge",
         answeredLine.outcome.contains("sent"),
-        replay.obj("challenge").isDefined,
-        replay.str("next").isEmpty,
+        replay.obj("challenge").isEmpty,
+        replay.str("next").contains("/challenge"),
       )
     },
     test("a request that cannot answer is left on the code step with nothing sent, and asks for the code there as a resend") {
@@ -737,6 +738,33 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         sentLine.outcome.contains("sent"),
         steps == 1,
       )
+    },
+    test("a resend asked for before the resend wait is over is held by auth: the same page, no code sent, no step of the limit used") {
+      for
+        f <- ZIO.service[AntifraudFixture]
+        s <- f.nextSetup
+        ip = randomIp()
+        auth = f.a.auth
+        before <- AntifraudFixture.otpRequestSteps(s.phone.get)
+        authorize <- auth.authorize(clientId = Some(s.clientId), redirectUri = Some(s.redirectUri)).assertChallengeRedirect
+        cookie = authorize.conversationCookie.get
+        csrf <- auth.getChallenge(cookie).map(_.csrf)
+        // No list names the address or the number: the code goes out with the phone, which is the one step of the limit.
+        _ <- auth.submitPhone(cookie, s.phone.get, csrf, Some(ip))
+        sentLine <- line(f.a, ip, "/challenge/phone", 0)
+        afterSend <- AntifraudFixture.otpRequestSteps(s.phone.get)
+        // The wait between two codes (otpResendAfter, 60 s) is far from over: both asks, plain and from script, are answered with the page.
+        _ <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Map.empty)
+        _ <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Inline)
+        stepAfter <- auth.getChallenge(cookie).map(_.step)
+        afterResend <- AntifraudFixture.otpRequestSteps(s.phone.get)
+      yield assertTrue(
+        before == 0,
+        sentLine.outcome.contains("sent"),
+        afterSend == 1,
+        stepAfter.contains(ConversationStep.Otp),
+        afterResend == 1,
+      ).label("a held resend sends nothing and counts nothing, whatever the page sent with it")
     },
     test("login_hint is answered the same way: the request is left on the code step, and the code is sent on the resend's solution") {
       for

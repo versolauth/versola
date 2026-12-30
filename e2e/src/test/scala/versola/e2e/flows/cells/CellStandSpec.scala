@@ -633,6 +633,31 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         .unless(user.get("move").flatMap(_.asObject).flatMap(_.str("phase")).contains("done"))
     yield user
 
+  /** The role that carries the permission edge asks for on the account page (`auth-settings:manage`). */
+  private val AccountRole = "user"
+
+  /** The sessions of the account page `auth` serves through edge, as ids, and the status: the page is what edge answers, whichever cell it asked. */
+  private def accountSessions(auth: OAuthClient, accessToken: String): Task[(Status, String, Chunk[String])] =
+    for
+      page <- auth.edgeAccountPage(Some(accessToken))
+      sessions <- if page.status == Status.Ok then page.formItems("sessions") else ZIO.succeed(Chunk.empty[Json.Obj])
+    yield (page.status, page.body, sessions.flatMap(_.str("id")))
+
+  /** A user of `cell` who holds the role of the account page, and the tokens of a sign-in at that cell with the session id of it. */
+  private def accountUserOf(
+      s: CellStand,
+      cell: CellStand.Cell,
+  ): ZIO[OAuthClient & CentralApi & CellStand & E2EConfig & Client, Throwable, (LoginUser, String, String)] =
+    for
+      auth <- ZIO.service[OAuthClient]
+      user <- loginUserOf(s, cell)
+      _ <- auth.assignUserRoles(user.userId, Set(AccountRole))
+      _ <- auth.flushUserOutbox()
+      tokens <- signInAt(cell, s.loginClient, user)
+      sid <- tokens.idToken.fold(ZIO.fail(RuntimeException("no id_token")))(segment(_, 1)).map(_.str("sid"))
+      session <- ZIO.fromOption(sid).orElseFail(RuntimeException("the id_token has no sid"))
+    yield (user, tokens.accessToken, session)
+
   /** What the topology says of a cell that was deleted. */
   private def retiredOfTopology(central: CentralApi, id: String): Task[Json.Obj] =
     central.get("/configuration/topology").flatMap(_.items("retiredCells")).flatMap: cells =>
@@ -3059,5 +3084,76 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         .label(s"cell 2 was emptied: ${emptied.toJson}") &&
         assertTrue(record.flatMap(_.str("cell")).contains(s.first.id)).label(s"the directory names cell 1 for its user: ${record.map(_.toJson)}") &&
         assertTrue(sub == user.sub).label("the user signs in at cell 1 with the password it had in cell 2")
+    },
+    test(
+      "the account page through edge is a person's own: a user of cell 2 reads theirs, a user of cell 1 theirs, and neither sees the other's session",
+    ) {
+      for
+        s <- stand
+        auth <- ZIO.service[OAuthClient]
+        (one, oneToken, oneSession) <- accountUserOf(s, s.first)
+        (two, twoToken, twoSession) <- accountUserOf(s, s.second)
+        oneCell <- cellHeader(oneToken)
+        twoCell <- cellHeader(twoToken)
+        (oneStatus, _, oneSessions) <- accountSessions(auth, oneToken)
+        (twoStatus, twoBody, twoSessions) <- accountSessions(auth, twoToken)
+      yield assertTrue(oneCell.contains(s.first.id), twoCell.contains(s.second.id)).label(s"the tokens name the cells: $oneCell $twoCell") &&
+        assertTrue(twoStatus == Status.Ok, twoSessions.contains(twoSession), !twoSessions.contains(oneSession))
+          .label(s"a resident of cell 2 reads their own page: $twoStatus ${twoSessions.mkString(",")}") &&
+        assertTrue(oneStatus == Status.Ok, oneSessions.contains(oneSession), !oneSessions.contains(twoSession))
+          .label(s"a resident of cell 1 reads their own page: $oneStatus ${oneSessions.mkString(",")}")
+    },
+    test("a user moved to the other cell while their session is live still gets their own account page through edge, never a 421") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        auth <- ZIO.service[OAuthClient]
+        (user, token, session) <- accountUserOf(s, s.first)
+        (before, _, sessionsBefore) <- accountSessions(auth, token)
+        record <- moved(central, user.userId.toString, s.second.id)
+        // The token still names cell 1, which now answers `moved` for the user: edge asks the cell it names.
+        (after, body, sessionsAfter) <- accountSessions(auth, token)
+        // And once more: the answer does not depend on which of the two reads it is.
+        (again, _, _) <- accountSessions(auth, token)
+      yield assertTrue(record.str("cell").contains(s.second.id)).label(s"the directory names cell 2: ${record.toJson}") &&
+        assertTrue(before == Status.Ok, sessionsBefore.contains(session)).label(s"the page before the move: $before") &&
+        assertTrue(after == Status.Ok, again == Status.Ok, after != Status.MisdirectedRequest)
+          .label(s"after the move the page is served, not a 421: $after $again ${body.take(200)}") &&
+        assertTrue(sessionsAfter.contains(session)).label(s"the session came with the user to cell 2: ${sessionsAfter.mkString(",")}")
+    },
+    test("the account page of a user the cell the token names does not hold is that cell's 404, passed on as it is") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        auth <- ZIO.service[OAuthClient]
+        (user, token, _) <- accountUserOf(s, s.second)
+        // Central deletes the user in the cell that holds it; the token, which edge verifies by signature, still names that cell.
+        deleted <- central.delete("/users", "id" -> user.userId.toString)
+        page <- auth.edgeAccountPage(Some(token))
+      yield assertTrue(deleted.status.isSuccess).label(s"central deleted the user: ${deleted.status} ${deleted.body}") &&
+        assertTrue(page.status == Status.NotFound && page.body.contains("user_not_found"))
+          .label(s"the cell's own answer for a person it does not hold: ${page.status} ${page.body.take(200)}")
+    },
+    test("a move to a registered cell that does not answer is refused up front, and the user is served by the cell they are in, tokens intact") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        user <- loginUserOf(s, s.first)
+        tokens <- signInAt(s.first, s.loginClient, user)
+        refused <- (s.stopSecond *>
+          central.post(
+            "/users/move",
+            Json.Obj("userId" -> Json.Str(user.userId.toString), "cell" -> Json.Str(s.second.id)),
+          )).ensuring(s.startSecond.orDie)
+        record <- central.get("/users", "id" -> user.userId.toString).flatMap(_.items("users")).map(_.headOption)
+        info <- s.first.auth.userinfo(tokens.accessToken)
+        again <- signInAt(s.first, s.loginClient, user)
+        moves <- central.get("/users/moves", "cell" -> s.first.id).flatMap(_.items("moves"))
+      yield assertTrue(refused.status == Status.ServiceUnavailable, refused.body.contains("cell_unavailable"))
+        .label(s"the move is refused while the target is silent: ${refused.status} ${refused.body}") &&
+        assertTrue(record.flatMap(_.str("cell")).contains(s.first.id)).label(s"the directory still names cell 1: ${record.map(_.toJson)}") &&
+        assertTrue(info.isInstanceOf[UserinfoResult.Success]).label(s"the access token still works at cell 1: $info") &&
+        assertTrue(again.accessToken.nonEmpty).label("the user signs in at cell 1") &&
+        assertTrue(!moves.exists(_.str("userId").contains(user.userId.toString))).label(s"no move was recorded: ${moves.map(_.toJson)}")
     },
   )

@@ -1108,6 +1108,10 @@ final class OAuthClient(client: Client, config: E2EConfig):
   def userExistsByEmail(email: String): Task[Boolean] =
     findUsers("email", email).map(_.nonEmpty)
 
+  /** GET /users?email=... — the ids of the Central users the index holds for an address, however its letters are cased. */
+  def userIdsByEmail(email: String): Task[List[String]] =
+    findUsers("email", email).map(_.map(_.id).toList)
+
   /** GET /users?phone=... — resolves the canonical Central user id for a phone credential. */
   def findUserIdByPhone(phone: String): Task[Option[java.util.UUID]] =
     findUsers("phone", phone).map(_.headOption.map(u => java.util.UUID.fromString(u.id)))
