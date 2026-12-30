@@ -498,12 +498,17 @@ object EdgeProxySpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
             "Forwarded" -> "for=198.51.100.77",
             "Proxy-Authorization" -> "Basic Zm9vOmJhcg==",
             "X-Request-Trace" -> "e2e-forged",
+            // RFC 9440 §2.4: a certificate a caller merely names is not passed on as one a terminator saw
+            "Client-Cert" -> ":AAAA:",
+            "Client-Cert-Chain" -> ":AAAA:",
           ),
         )
         seen <- stub.lastRequest
         sent = seen.map(_.headers.values.mkString(" ")).getOrElse("")
       yield assertTrue(
         seen.flatMap(_.header("x-request-trace")).contains("e2e-forged"),
+        seen.flatMap(_.header("client-cert")).isEmpty,
+        seen.flatMap(_.header("client-cert-chain")).isEmpty,
         seen.flatMap(_.header("forwarded")).isEmpty,
         seen.flatMap(_.header("x-forwarded-host")).isEmpty,
         seen.flatMap(_.header("x-forwarded-proto")).isEmpty,
