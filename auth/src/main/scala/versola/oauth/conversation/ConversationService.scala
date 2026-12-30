@@ -282,6 +282,13 @@ object RegistrationEntry:
     */
   case class Refused(reason: String) extends RegistrationEntry
 
+  /** The address is held by a user of another cell: it was nobody's when it was typed here, and was claimed there before its code was
+    * confirmed. Nothing was written.
+    *
+    * @param home the cell that holds the user
+    */
+  case class HeldElsewhere(home: RoutingKey.CellId) extends RegistrationEntry
+
 object ConversationService:
   /** What the event log names the SMS budget as when it refused a code, or, in `shadow`, would have refused one that went out. */
   private val SmsBudgetRule = "sms_budget"
@@ -1787,6 +1794,7 @@ object ConversationService:
                    else userService.register(credential, client.tenantId, flow.roleIds)).foldZIO(
           {
             case UserService.HandedRegistrationRefused(reason) => ZIO.succeed(RegistrationEntry.Refused(reason))
+            case UserService.HomeCellElsewhere(home) => ZIO.succeed(RegistrationEntry.HeldElsewhere(home))
             case UserDirectory.CellNotTaking(home) => ZIO.succeed(RegistrationEntry.NotTaking(Some(home)))
             case UserDirectory.NoCellTakesUsers => ZIO.succeed(RegistrationEntry.NotTaking(None))
             // Central did not answer the claim in time: nothing was written, and the registration is refused as for a directory that is not there.

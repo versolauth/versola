@@ -593,6 +593,7 @@ object ConversationRouter:
             conversationService.registerVerifiedUser(authId, conversation, flow, credential, handed).flatMap:
               case RegistrationEntry.Registering(updated) => continue(updated)
               case RegistrationEntry.NotTaking(home) => notTaking(authId, conversation, credential, home, handed)
+              case RegistrationEntry.HeldElsewhere(home) => heldElsewhere(authId, conversation, credential, home, handed)
               // The code was proven in another cell for an address that is held already: it does not make this person that user. The
               // conversation is left with no credit for the code, and it ends as every other refusal of a handed registration does.
               case RegistrationEntry.Refused(reason) =>
@@ -605,6 +606,36 @@ object ConversationRouter:
               case ConversationResult.ServiceUnavailable => ZIO.succeed(ConversationResult.ServiceUnavailable)
           case _ =>
             conversationService.accessDenied(authId, conversation)
+
+    /** The address is held by a user of another cell, who claimed it after it was typed here and before its code was confirmed. The sign-in
+      * starts again in that cell, as it would have had the address been held when it was typed (`Handoff.Address`): that cell sends its
+      * own code, and the code confirmed here is not carried, since it proves the address and not that this person is the user who holds
+      * it. A registration that was handed here is not handed on: it ends as every other refusal of a handed registration does.
+      */
+    private def heldElsewhere(
+        authId: AuthId,
+        conversation: ConversationRecord,
+        credential: Either[Email, Phone],
+        home: RoutingKey.CellId,
+        handed: Boolean,
+    ): Task[ConversationResult.Render] =
+      if handed then
+        Observability.setError("registration_refused", Some("the address is held by a user of another cell")) *>
+          conversationService.accessDenied(
+            authId,
+            conversation.copy(amr = Map.empty, credential = None, registrationFlow = None, registrationStep = None),
+          )
+      else
+        ZIO.succeed(
+          ConversationResult.Handoff(
+            home = home,
+            handed = ConversationResult.Handoff.Address(
+              credential = credential,
+              // The record as it is stored (see `notTaking`): kept for the person where the handoff fails.
+              conversation = conversation.copy(registrationStep = conversation.registrationStep.map(_ - 1)),
+            ),
+          ),
+        )
 
     /** The registration cannot be made here. The verified registration is handed to the cell central names, unless it was handed
       * here already, or central names this cell, or none: then it cannot be made at all, and the flow shows what it shows when
@@ -815,7 +846,7 @@ object ConversationRouter:
             case ConversationResult.WriteConflict =>
               ZIO.succeed(ConversationResult.WriteConflict)
             // Only the creation of the user (`registerVerifiedUser`), which asks the directory, answers with these; positioning the registration does not.
-            case _: RegistrationEntry.NotTaking | _: RegistrationEntry.Refused =>
+            case _: RegistrationEntry.NotTaking | _: RegistrationEntry.Refused | _: RegistrationEntry.HeldElsewhere =>
               ZIO.fail(IllegalStateException("startRegistration answered an outcome of the creation of a user"))
         case None =>
           afterAuthenticationCredential(authId, conversation.withoutIdentityState, credential, proof)

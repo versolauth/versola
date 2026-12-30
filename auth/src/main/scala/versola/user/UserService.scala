@@ -67,7 +67,8 @@ object UserService:
   /** A registration handed in by another cell would not create a user: the credential is held already. `reason` is for the error record. */
   final case class HandedRegistrationRefused(reason: String) extends RuntimeException(reason)
 
-  /** The credential is held by a user of another cell, which this cell cannot create or sign in. */
+  /** The credential is held by a user of another cell, which this cell cannot create or sign in: the address was nobody's when it was
+    * typed here and was claimed there before its code was confirmed. Nothing was written. The caller sends the sign-in to that cell. */
   final case class HomeCellElsewhere(cell: RoutingKey.CellId) extends RuntimeException(s"the user is held by cell '$cell'")
 
   def live: ZLayer[UserRepository & UserDirectory & CoreConfig & AuditEvents, Nothing, UserService] =
@@ -86,11 +87,10 @@ object UserService:
     ): IO[Throwable | DepartureRefusal, UserRecord] =
       for
         claim <- directory.claim(credential)
-        // The credential belongs to a user another cell holds: creating one here would be a second account under the
-        // same id. Handing the sign-in to that cell is versolauth/versola#547 Phase 2 step 5; until then it is refused.
-        _ <- ZIO.foreachDiscard(claim.cell.filterNot(config.cellId.contains)): home =>
-          Observability.setError("user_home_cell_elsewhere", Some(s"the credential belongs to a user of cell '$home'")) *>
-            ZIO.fail(UserService.HomeCellElsewhere(home))
+        // The credential belongs to a user another cell holds: creating one here would be a second account under the same id. An
+        // address is sent to its cell when it is typed, so this is the address that was nobody's then and was claimed in another cell
+        // before its code was confirmed here. Nothing is written, and the caller starts the sign-in again in that cell.
+        _ <- ZIO.foreachDiscard(claim.cell.filterNot(config.cellId.contains))(home => ZIO.fail(UserService.HomeCellElsewhere(home)))
         user <- userRepository.register(claim.userId, credential, tenantId, roleIds)
         _ <- registered(user)
       yield user
@@ -105,9 +105,7 @@ object UserService:
         // What is proven by a seal is that the credential was verified, not that it is nobody's: an account that exists is not
         // continued from it, here or in the directory.
         _ <- ZIO.fail(UserService.HandedRegistrationRefused("the credential is held by a user already")).unless(claim.created)
-        _ <- ZIO.foreachDiscard(claim.cell.filterNot(config.cellId.contains)): home =>
-          Observability.setError("user_home_cell_elsewhere", Some(s"the credential belongs to a user of cell '$home'")) *>
-            ZIO.fail(UserService.HomeCellElsewhere(home))
+        _ <- ZIO.foreachDiscard(claim.cell.filterNot(config.cellId.contains))(home => ZIO.fail(UserService.HomeCellElsewhere(home)))
         user <- userRepository.registerNew(claim.userId, credential, tenantId, roleIds)
           .someOrFail(UserService.HandedRegistrationRefused("the credential is held by a user of this cell already"))
         _ <- registered(user)
