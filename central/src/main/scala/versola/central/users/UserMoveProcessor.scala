@@ -2,6 +2,7 @@ package versola.central.users
 
 import versola.central.audit.{AuditSources, CentralAudit}
 import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
+import versola.util.http.DatabaseUnavailable
 import zio.json.ast.Json
 import zio.metrics.{Metric, MetricLabel}
 import zio.{Cause, Clock, Duration, Fiber, IO, Ref, Schedule, Scope, Task, UIO, URIO, ZIO, ZLayer, durationInt}
@@ -139,11 +140,11 @@ object UserMoveProcessor:
     * after [[UserMoveSettings.maxAttempts]] tries with a backoff. */
   private[users] def isPermanent(failed: StepFailed): Boolean = MoveError.permanent.contains(errorCode(failed))
 
-  /** An arrival the target could not take whoever the user is: it did not answer in time, or it answered `503` with no code. That is what a
-    * cell answers when its database cannot be reached (`database_unavailable`: the code goes to its log, the answer has no body), for one
-    * when its pool gave no connection, as a target whose earlier arrivals still wait on its database does while central has given those up as
-    * not answered; and what a proxy in front of a cell that is not there answers. Either says the cell, not the user's rows, is why the
-    * arrival failed. A `503` with a code is the cell's own word of something else (`envelope_busy`) and is not this.
+  /** An arrival the target could not take whoever the user is: it did not answer in time, or it answered `503 database_unavailable`, its own
+    * word that its database cannot be reached: for one when its pool gave no connection, as a target whose earlier arrivals still wait on its
+    * database does while central has given those up as not answered. Either says the cell, not the user's rows, is why the arrival failed. A
+    * `503` with another code is the cell's word of something else (`envelope_busy`), and one with no code is not the cell's word at all (a
+    * proxy in front of it): neither is this.
     *
     * So does a connection that could not be made, refused or not answered in time: on Kubernetes a cell that cannot reach its database fails its
     * readiness and leaves the endpoints of its Service, and a call to it then does not connect. A cell that is being restarted looks the same for
@@ -152,7 +153,7 @@ object UserMoveProcessor:
   private[users] def unservedArrival(failed: StepFailed): Boolean =
     failed.step == Step.Arrive && (failed.error match
       case _: AuthClient.CellTimedOut => true
-      case AuthClient.CellRefused(503, None) => true
+      case AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code)) => true
       case other => notConnected(other, ConnectDepth))
 
   /** How far down the causes of a failure a connection that was not made is looked for: a client wraps what Netty raised once or twice. */

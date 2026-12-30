@@ -40,4 +40,17 @@ object DatabaseUnavailableSpec extends ZIOSpecDefault:
         other.status == Status.InternalServerError,
       )
     },
+    test("the answer a client can reach says nothing of the database; the one of an internal endpoint names it, without Retry-After") {
+      for
+        public <- Observability.errorResponse(RuntimeException("query failed", state("08006")))
+        publicBody <- public.body.asString
+        internal <- Observability.internalDatabaseUnavailable(RuntimeException("query failed", state("08006")))
+        internalBody <- internal.body.asString
+      yield assertTrue(
+        publicBody.isEmpty,
+        internal.status == Status.ServiceUnavailable,
+        internalBody == """{"error":"database_unavailable"}""",
+        internal.headers.get("Retry-After").isEmpty,
+      )
+    },
   )

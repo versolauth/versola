@@ -335,14 +335,19 @@ object AuthClientSpec extends ZIOSpecDefault:
         exit <- arrive.join
       yield assertTrue(exit.causeOption.flatMap(_.failureOption).exists(_.isInstanceOf[PrematureChannelClosureException]))
     },
-    test("a cell whose database cannot be reached refuses an arrival with 503 and no code: the answer of its error handler, as it is sent") {
+    test("a cell whose database cannot be reached refuses an arrival with its code, as its internal answer is sent; a bare 503 has none") {
       val lost = SQLTransientConnectionException("pool - Connection is not available, request timed out after 30000ms")
-      val cell = Observability.handleErrors(Routes(Method.POST / trailing -> handler(ZIO.fail(lost))))
+      def refusal(answer: Response) =
+        clientOf(answering(ZIO.succeed(answer)), timeouts).flatMap(_.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit)
       for
-        answer <- cell.runZIO(Request.post(URL.root / "users" / "arrivals", Body.empty))
-        client <- clientOf(answering(ZIO.succeed(answer)), timeouts)
-        exit <- client.arrive(CellId("kz-2"), userId, CellId("kz-1"), moveId, "envelope").exit
-      yield assertTrue(answer.status == Status.ServiceUnavailable, exit == Exit.fail(AuthClient.CellRefused(503, None)))
+        answer <- Observability.internalDatabaseUnavailable(lost)
+        cell <- refusal(answer)
+        proxy <- refusal(Response.status(Status.ServiceUnavailable))
+      yield assertTrue(
+        answer.status == Status.ServiceUnavailable,
+        cell == Exit.fail(AuthClient.CellRefused(503, Some("database_unavailable"))),
+        proxy == Exit.fail(AuthClient.CellRefused(503, None)),
+      )
     },
     test(
       "an arrival that cannot connect to the cell is tried four times a fifth of a second apart, a timeout like a refusal, and fails as the connection",

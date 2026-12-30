@@ -2,7 +2,7 @@ package versola.user.move
 
 import versola.user.authorizeInternal
 import versola.util.CoreConfig
-import versola.util.http.{BadRequest, Controller, Observability}
+import versola.util.http.{BadRequest, Controller, DatabaseUnavailable, Observability}
 import zio.*
 import zio.http.{Method, Request, Response, Routes, Status, handler}
 import zio.json.*
@@ -50,6 +50,8 @@ object TombstoneController extends Controller:
   private def answered(effect: ZIO[Env, Throwable | TombstoneError, Response]): ZIO[Env, Throwable, Response] =
     effect.catchAll:
       case error: TombstoneError => ZIO.succeed(refused(error))
+      // central tells a cell that has lost its database from a proxy that answered for it by this code
+      case failure: Throwable if DatabaseUnavailable.is(failure) => Observability.internalDatabaseUnavailable(failure)
       case failure: Throwable => ZIO.fail(failure)
 
   val exportEndpoint =

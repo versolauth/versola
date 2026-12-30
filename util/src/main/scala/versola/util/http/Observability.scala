@@ -270,6 +270,15 @@ object Observability:
   def handleErrors[Env](routes: Routes[Env, Throwable]): Routes[Env, Nothing] =
     routes.handleErrorZIO(errorResponse)
 
+  /** The answer of an internal endpoint (one only this deployment's own services reach, behind the service token) to a failure that says
+    * the database cannot be reached: the `503` without `Retry-After` of [[errorResponse]], and `{"error":"database_unavailable"}`, so that
+    * the service that called can tell this process from a proxy in front of it that answered `503` for its own reasons. Not for an endpoint
+    * a client reaches: a client is not told why a request could not be served. Recorded as [[errorResponse]] records it. */
+  def internalDatabaseUnavailable(failure: Throwable): UIO[Response] =
+    Observability.cause.set(Some(Cause.fail(failure))) *>
+      setError(DatabaseUnavailable.Code)
+        .as(Response.json(s"""{"error":"${DatabaseUnavailable.Code}"}""").status(Status.ServiceUnavailable))
+
   /** What a failure of a route is answered with, and recorded as: the mapping [[handleErrors]] applies. For a handler that has to
     * answer a failure itself because the response carries something of its own (edge's proxy and a rotated session cookie). */
   def errorResponse(error: Throwable): UIO[Response] =

@@ -4,7 +4,7 @@ import versola.oauth.handoff.CellEnvelope
 import versola.user.authorizeInternal
 import versola.user.model.UserId
 import versola.util.CoreConfig
-import versola.util.http.{BadRequest, Controller, Observability}
+import versola.util.http.{BadRequest, Controller, DatabaseUnavailable, Observability}
 import zio.*
 import zio.http.{Header, Method, Request, Response, Routes, Status, handler}
 import zio.json.*
@@ -81,6 +81,8 @@ object UserMoveController extends Controller:
   private def answered(effect: ZIO[Env, Throwable | MoveError, Response]): ZIO[Env, Throwable, Response] =
     effect.catchAll:
       case error: MoveError => ZIO.succeed(refused(error))
+      // central tells a cell that has lost its database from a proxy that answered for it by this code
+      case failure: Throwable if DatabaseUnavailable.is(failure) => Observability.internalDatabaseUnavailable(failure)
       case failure: Throwable => ZIO.fail(failure)
 
   val beginEndpoint =

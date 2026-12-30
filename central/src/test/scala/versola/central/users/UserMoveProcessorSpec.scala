@@ -1319,8 +1319,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- f.client.arrive.failsWith(AuthClient.CellTimedOut(45.seconds))
           _ <- begun(f)
           _ <- f.processor.processOnce
-          // what `AuthClient` makes of a cell's answer when its database cannot be reached: `503` with no body (`AuthClientSpec`)
-          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, None))
+          // what `AuthClient` makes of a cell's answer when its database cannot be reached (`AuthClientSpec`)
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, Some("database_unavailable")))
           _ <- TestClock.adjust(settings.maxBackoff)
           _ <- f.processor.processOnce
           second <- f.moves.find(userId)
@@ -1372,7 +1372,8 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
             for
               f <- fixture
               _ <- cellsAnswer(f)
-              _ <- f.client.arrive.failsWith(AuthClient.CellRefused(500, None))
+              // a 503 that is not the cell's own word: a proxy in front of it
+              _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, None))
               _ <- begun(f)
               _ <- f.processor.processOnce
               _ <- TestClock.adjust(settings.maxBackoff)

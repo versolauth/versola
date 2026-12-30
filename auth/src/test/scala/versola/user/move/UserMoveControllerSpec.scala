@@ -11,6 +11,7 @@ import zio.http.*
 import zio.json.ast.Json
 import zio.test.*
 
+import java.sql.SQLTransientConnectionException
 import java.time.Instant
 import java.util.UUID
 
@@ -255,6 +256,23 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           response.status == Status.NoContent,
           noMove.status == Status.BadRequest,
           service.arrive.calls == List(("v1.kz-2.abc", userId, "kz-1", moveId)),
+        )
+      },
+      test("is 503 database_unavailable with no Retry-After when the database cannot be reached; another failure is a bare 500") {
+        val service = stub[UserMoves]
+        for
+          _ = service.arrive.returnsWith(ZIO.fail(SQLTransientConnectionException("pool - Connection is not available")))
+          lost <- call(post("/users/arrivals", arrived), service)
+          text <- body(lost)
+          _ = service.arrive.returnsWith(ZIO.fail(IllegalStateException("boom")))
+          broken <- call(post("/users/arrivals", arrived), service)
+          brokenText <- body(broken)
+        yield assertTrue(
+          lost.status == Status.ServiceUnavailable,
+          text == """{"error":"database_unavailable"}""",
+          lost.rawHeader("Retry-After").isEmpty,
+          broken.status == Status.InternalServerError,
+          brokenText.isEmpty,
         )
       },
       test("is 409 user_exists for a user or an identifier held here") {
