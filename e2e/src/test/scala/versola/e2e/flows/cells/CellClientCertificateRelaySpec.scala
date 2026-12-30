@@ -443,10 +443,15 @@ object CellClientCertificateRelaySpec
           introspected.status == Status.Ok,
           introspection.flatMap(_.bool("active")).contains(true),
           introspection.flatMap(_.obj("cnf")).flatMap(_.str("x5t#S256")).contains(relay.certificate.thumbprint),
-        ).label(s"RFC 8705 §3.2: the introspection names the certificate the token is bound to: ${introspected.status} ${introspection.map(_.toJson)}") &&
+        ).label(
+          s"RFC 8705 §3.2: the introspection names the certificate the token is bound to: ${introspected.status} ${introspection.map(_.toJson)}",
+        ) &&
         introspectRefused && revokeRefused &&
         assertTrue(stillActive.contains(true)).label("a revocation that was refused revoked nothing") &&
-        assertTrue(revoked.status == Status.Ok, after.contains(false)).label(s"RFC 7009 §2.2: revoked by the client itself: ${revoked.status}, active $after")
+        assertTrue(
+          revoked.status == Status.Ok,
+          after.contains(false),
+        ).label(s"RFC 7009 §2.2: revoked by the client itself: ${revoked.status}, active $after")
     },
     test("a user moved to the other cell while the tokens are live: refresh and userinfo at edge follow the user with the same certificate") {
       for
@@ -578,7 +583,9 @@ object CellClientCertificateRelaySpec
         relayed <- client.batched(tokenRequest(s"${s.first.url}/relayed/token", field, fields*))
       yield token && assertTrue(relayed.status == Status.NotFound).label(s"/relayed/token at the main listener: ${relayed.status}")
     },
-    test("a registered edge at a cell: relay_refused until central permits it and while its certificate is older than central allows, else the client is served, by a certificate the cell checks itself") {
+    test(
+      "a registered edge at a cell: relay_refused until central permits it and while its certificate is older than central allows, else the client is served, by a certificate the cell checks itself",
+    ) {
       ZIO.scoped:
         for
           s <- ZIO.service[CellStand]

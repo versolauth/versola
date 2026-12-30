@@ -73,4 +73,6 @@ object ClientCertificateRelay:
       yield (base, ClientSSLConfig.FromClientAndServerCert(trust, presented))
 
     private def present(material: PrivateClientCertificate.Material) =
-      files.present(material).mapError(error => Unavailable(EdgeCertificateUnavailable, s"the edge's certificate could not be written: ${error.getMessage}"))
+      files.present(material).mapError(error =>
+        Unavailable(EdgeCertificateUnavailable, s"the edge's certificate could not be written: ${error.getMessage}"),
+      )

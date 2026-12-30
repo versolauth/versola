@@ -117,8 +117,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Unauthorized,
       verify = (_, relay) =>
         val calls = relay.state.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     testCase(
       description = "an edge is given the permission, as the body says",
@@ -152,8 +151,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.BadRequest,
       verify = (_, relay) =>
         val calls = relay.setBound.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     testCase(
       description = "a body that says both is 400 and changes nothing",
@@ -161,8 +159,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.BadRequest,
       verify = (_, relay) =>
         val calls = relay.setBound.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     testCase(
       description = "a bound that would put the edge's own certificate out is 422 with the reason",
@@ -184,8 +181,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Unauthorized,
       verify = (_, relay) =>
         val calls = relay.setBound.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     testCase(
       description = "a bound is removed only when the body says so",
@@ -201,8 +197,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Unauthorized,
       verify = (_, relay) =>
         val calls = relay.removeBound.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     testCase(
       description = "an edge that is not registered is 404",
@@ -224,8 +219,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Unauthorized,
       verify = (_, relay) =>
         val calls = relay.setEdge.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
     // The record of the edge's certificates goes with the edge, so what rules them out is written first.
     testCase(
@@ -261,7 +255,6 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Unauthorized,
       verify = (_, relay) =>
         val calls = relay.setTenant.times
-        ZIO.succeed(assertTrue(calls == 0))
-      ,
+        ZIO.succeed(assertTrue(calls == 0)),
     ),
   )

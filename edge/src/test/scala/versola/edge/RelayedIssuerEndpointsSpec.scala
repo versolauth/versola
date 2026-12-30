@@ -321,7 +321,8 @@ object RelayedIssuerEndpointsSpec extends ZIOSpecDefault:
         yield assertTrue(response.status == Status.ServiceUnavailable, asked == List("kz-1"))
       },
       test("any other answer of the cell is the client's to see: its own 401 and its own 503") {
-        val busy = Response.json("""{"error":"temporarily_unavailable"}""").status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "30"))
+        val busy =
+          Response.json("""{"error":"temporarily_unavailable"}""").status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "30"))
         for
           _ <- rolls
           refusing <- front(cells(cell("kz-1")))(_ => Response.json("""{"error":"invalid_client"}""").status(Status.Unauthorized))

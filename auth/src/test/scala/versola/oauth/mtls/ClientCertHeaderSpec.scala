@@ -46,11 +46,11 @@ object ClientCertHeaderSpec extends ZIOSpecDefault:
     test("anything but one byte sequence is malformed") {
       val encoded = value.stripPrefix(":").stripSuffix(":")
       val malformed = List(
-        encoded, // no colons
-        s":$encoded", // one colon
-        s" $value", // leading space
-        s"$value, $value", // a list
-        s"$value;a=1", // parameters
+        encoded,                                              // no colons
+        s":$encoded",                                         // one colon
+        s" $value",                                           // leading space
+        s"$value, $value",                                    // a list
+        s"$value;a=1",                                        // parameters
         s":${encoded.replace('+', '-').replace('/', '_')}x:", // not the standard alphabet, wrong length
         "::",
         "",

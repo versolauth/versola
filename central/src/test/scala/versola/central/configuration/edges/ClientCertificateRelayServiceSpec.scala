@@ -45,7 +45,12 @@ object ClientCertificateRelayServiceSpec extends UnitSpecBase:
     /** The certificate central last issued to the edge, starting at `notBefore` (unknown: recorded by an earlier build). */
     def issued(notBefore: Option[Instant], issuedAt: Instant = bound): UIO[Unit] =
       certificates.latest.succeedsWith(Map(
-        edgeId -> EdgeCertificateRepository.Issued(serial = "ab12", notBefore = notBefore, notAfter = issuedAt.plusSeconds(86400), issuedAt = issuedAt),
+        edgeId -> EdgeCertificateRepository.Issued(
+          serial = "ab12",
+          notBefore = notBefore,
+          notAfter = issuedAt.plusSeconds(86400),
+          issuedAt = issuedAt,
+        ),
       ))
 
     def tenant(edgeGroupId: Option[EdgeGroupId]): UIO[Unit] =

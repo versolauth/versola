@@ -62,7 +62,10 @@ object RelayedCertificates:
       Handler.scoped[R]:
         Handler.fromFunctionZIO[Request]: request =>
           if ClientCertHeader.present(request.headers) then
-            AuthMetrics.clientCertificateRelayed(edge = UnknownEdge, outcome = OutsideRelayPath) *> Observability.setError("invalid_request", Some("client_cert_field_not_accepted")).as(
+            AuthMetrics.clientCertificateRelayed(
+              edge = UnknownEdge,
+              outcome = OutsideRelayPath,
+            ) *> Observability.setError("invalid_request", Some("client_cert_field_not_accepted")).as(
               json(
                 status = Status.BadRequest,
                 error = "invalid_request",
@@ -98,8 +101,7 @@ object RelayedCertificates:
                         AuthMetrics.clientCertificateRelayed(edge = relayer.edgeId, outcome = Accepted) *>
                           RelayedCaller.during(
                             RelayedCaller(edgeId = relayer.edgeId, certificate = certificate, relayTenantIds = relayer.relayTenantIds),
-                          )(handler(request))
-                )
+                          )(handler(request)))
           case _ => notAnEdge
 
   private val notAnEdge: ZIO[Any, Nothing, Response] =

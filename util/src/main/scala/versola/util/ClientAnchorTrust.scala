@@ -4,8 +4,8 @@ import zio.{Cause, Clock, Duration, Ref, Task, UIO, ZIO, durationInt}
 
 import java.io.ByteArrayInputStream
 import java.nio.file.{Files, Paths}
-import java.security.cert.{CertificateFactory, X509Certificate}
 import java.security.KeyStore
+import java.security.cert.{CertificateFactory, X509Certificate}
 import java.time.Instant
 import java.util.Date
 import javax.net.ssl.{TrustManagerFactory, X509TrustManager}
@@ -101,7 +101,7 @@ object ClientAnchorTrust:
       Material(manager = manager, edgeIssuers = edgeIssuers, intermediates = intermediatesPath.toList.flatMap(load))
 
   private class Impl(loaded: Ref[Loaded], reread: Task[Material], rereadAfter: Duration, keepUnreadableFor: Duration)
-      extends ClientAnchorTrust:
+    extends ClientAnchorTrust:
 
     /** The material in use, read again when it is older than `rereadAfter`; `Left` when nothing may be trusted.
       *
@@ -117,7 +117,8 @@ object ClientAnchorTrust:
             error =>
               val kept = held.copy(readAt = now, unreadableSince = held.unreadableSince.orElse(Some(held.readAt)))
               ZIO.logWarningCause("Couldn't re-read the client trust anchors", Cause.fail(error)) *>
-                loaded.set(kept).as(usable(kept, now)),
+                loaded.set(kept).as(usable(kept, now))
+            ,
             fresh =>
               val read = Loaded(material = fresh, readAt = now, unreadableSince = None)
               loaded.set(read).as(usable(read, now)),
