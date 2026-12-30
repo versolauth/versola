@@ -1,16 +1,19 @@
 package versola.user
 
 import versola.audit.AuditSupport.*
+import versola.audit.AuthActors
 import versola.audit.AuthAuditDetails
 import versola.audit.AuthAuditKinds
 import versola.oauth.client.model.TenantId
 import versola.role.model.RoleId
-import versola.user.model.UserRecord
+import versola.user.model.{IdentifiersChanged, Login, UserId, UserRecord}
 import versola.user.move.DepartureRefusal
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.Observability
-import versola.util.{CoreConfig, Email, Phone, RoutingKey}
+import versola.util.{CoreConfig, Email, Patch, Phone, RoutingKey}
 import zio.*
+
+import java.util.UUID
 
 trait UserService:
   /**
@@ -36,6 +39,29 @@ trait UserService:
       tenantId: TenantId,
       roleIds: Set[RoleId],
   ): IO[Throwable | UserService.HandedRegistrationRefused, UserRecord]
+
+  /** central's copy of an account's identifiers, written whole, and the account created when it is not here. The identifiers are what
+    * takes an account over, so a write that changed one is recorded (`account.updated`, by the `central` service) with the names
+    * of what changed, never the values; one that changed nothing, or was ignored behind a newer one, is not.
+    */
+  def putIdentifiers(
+      id: UserId,
+      version: UUID,
+      email: Option[Email],
+      phone: Option[Phone],
+      login: Option[Login],
+  ): IO[Throwable | DepartureRefusal, Unit]
+
+  /** A change of the identifiers central names, the others kept (versolauth/versola#1041), recorded as [[putIdentifiers]] records
+    * it. `false` when this cell has no such user: a change creates nothing.
+    */
+  def changeIdentifiers(
+      id: UserId,
+      version: UUID,
+      email: Option[Patch[Email]],
+      phone: Option[Patch[Phone]],
+      login: Option[Patch[Login]],
+  ): IO[Throwable | DepartureRefusal, Boolean]
 
 object UserService:
   /** A registration handed in by another cell would not create a user: the credential is held already. `reason` is for the error record. */
@@ -86,6 +112,41 @@ object UserService:
           .someOrFail(UserService.HandedRegistrationRefused("the credential is held by a user of this cell already"))
         _ <- registered(user)
       yield user
+
+    override def putIdentifiers(
+        id: UserId,
+        version: UUID,
+        email: Option[Email],
+        phone: Option[Phone],
+        login: Option[Login],
+    ): IO[Throwable | DepartureRefusal, Unit] =
+      userRepository.upsert(id = id, version = version, email = email, phone = phone, login = login).flatMap(identifiersChanged(id, _))
+
+    override def changeIdentifiers(
+        id: UserId,
+        version: UUID,
+        email: Option[Patch[Email]],
+        phone: Option[Patch[Phone]],
+        login: Option[Patch[Login]],
+    ): IO[Throwable | DepartureRefusal, Boolean] =
+      userRepository.patch(id = id, version = version, email = email, phone = phone, login = login).flatMap:
+        case None => ZIO.succeed(false)
+        case Some(changed) => identifiersChanged(id, changed).as(true)
+
+    private def identifiersChanged(id: UserId, changed: IdentifiersChanged): Task[Unit] =
+      ZIO.when(changed.names.nonEmpty)(
+        audit.log(
+          AuditDraft(
+            kind = AuthAuditKinds.AccountUpdated,
+            outcome = AuditOutcome.success,
+            reason = None,
+            actor = Some((AuthActors.service, Some("central"))),
+            userId = Some(id),
+            target = Some(("user", id.toString)),
+            details = AuthAuditDetails.AccountUpdated(changed.names),
+          ),
+        ),
+      ).unit
 
     private def registered(user: UserRecord) =
       audit.log(

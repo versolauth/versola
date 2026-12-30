@@ -39,7 +39,8 @@ import scala.util.control.NoStackTrace
 object UserController extends Controller:
   type Env =
     Tracing & UserRepository & CoreConfig & LogoutService & SessionService & ChallengeThrottleRepository & PasskeyRepository & PasswordService &
-      AuditEvents & AuditReportService & OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository
+      AuditEvents & AuditReportService & OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository &
+      UserService
 
   /** What an administrator did to an account, as central told auth: the actor is the administrator the call names (`actorId`) or the
     * `central` service, as noted in the request's context, the subject the user. `actor` says it is the service whatever the call names:
@@ -117,20 +118,10 @@ object UserController extends Controller:
     Method.PUT / "users" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        repo <- ZIO.service[UserRepository]
+        users <- ZIO.service[UserService]
         body <- request.body.asJsonFromCodec[UpsertUserPayload]
         _ <- present(body.id)
-        // The identifiers are what takes an account over: what changed is what the account held before the write and holds after it,
-        // which also covers a write that central's version ordering ignored. Names only, never the values.
-        before <- repo.find(body.id)
-        _ <- away(repo.upsert(body.id, body.version, body.email, body.phone, body.login))
-        after <- repo.find(body.id)
-        changed = List(
-          "email" -> (before.flatMap(_.email) != after.flatMap(_.email)),
-          "phone" -> (before.flatMap(_.phone) != after.flatMap(_.phone)),
-          "login" -> (before.flatMap(_.login) != after.flatMap(_.login)),
-        ).collect { case (name, true) => name }
-        _ <- ZIO.when(changed.nonEmpty)(audited(AuthAuditKinds.AccountUpdated, body.id, AuthAuditDetails.AccountUpdated(changed), asService))
+        _ <- away(users.putIdentifiers(id = body.id, version = body.version, email = body.email, phone = body.phone, login = body.login))
       yield Response.status(Status.NoContent)
     }
 
@@ -141,23 +132,13 @@ object UserController extends Controller:
     Method.PATCH / "users" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        repo <- ZIO.service[UserRepository]
+        users <- ZIO.service[UserService]
         body <- request.body.asJsonFromCodec[PatchUserPayload]
         _ <- present(body.id)
-        before <- repo.find(body.id)
-        response <- before match
-          case None => Observability.setError("user_not_found").as(Response.status(Status.NotFound))
-          case Some(previous) =>
-            for
-              _ <- away(repo.patch(id = body.id, version = body.version, email = body.email, phone = body.phone, login = body.login))
-              after <- repo.find(body.id)
-              changed = List(
-                "email" -> (previous.email != after.flatMap(_.email)),
-                "phone" -> (previous.phone != after.flatMap(_.phone)),
-                "login" -> (previous.login != after.flatMap(_.login)),
-              ).collect { case (name, true) => name }
-              _ <- ZIO.when(changed.nonEmpty)(audited(AuthAuditKinds.AccountUpdated, body.id, AuthAuditDetails.AccountUpdated(changed), asService))
-            yield Response.status(Status.NoContent)
+        known <- away(users.changeIdentifiers(id = body.id, version = body.version, email = body.email, phone = body.phone, login = body.login))
+        response <-
+          if known then ZIO.succeed(Response.status(Status.NoContent))
+          else Observability.setError("user_not_found").as(Response.status(Status.NotFound))
       yield response
     }
 

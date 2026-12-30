@@ -151,7 +151,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
     Observability.handleErrors(
       UserController.routes
         .provideEnvironment(
-          ZEnvironment(users) ++ ZEnvironment(config) ++
+          ZEnvironment(users) ++ ZEnvironment(config) ++ ZEnvironment[UserService](UserService.Impl(users, stub[UserDirectory], config, audit)) ++
             ZEnvironment(logout) ++ ZEnvironment(sessionsService) ++ ZEnvironment(throttle) ++ ZEnvironment(passkey) ++
             ZEnvironment(password) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++
             ZEnvironment(configuration) ++ ZEnvironment(revocation) ++ ZEnvironment[ClientAssertionRepository](
@@ -479,7 +479,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- TestClient.addRoutes(
             Observability.handleErrors(
               UserController.routes.provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment(logoutService) ++ ZEnvironment(sessionService) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                  ZEnvironment(logoutService) ++ ZEnvironment(sessionService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++ ZEnvironment(noopPasswordSvc) ++
                   ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](reports) ++ ZEnvironment(noopConfiguration) ++
                   ZEnvironment(noopRevocation) ++
@@ -540,8 +541,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         client <- ZIO.service[Client]
         tracing <- NoopTracing.layer.build
         token <- validToken(secretKey)
-        _ <- userRepo.upsert.succeedsWith(())
-        _ <- userRepo.find.succeedsWith(None)
+        _ <- userRepo.upsert.succeedsWith(IdentifiersChanged.none)
         _ <- TestClient.addRoutes(routes(tracing))
         body =
           """{"id":"00000000-0000-0000-0000-000000000001","version":"00000000-0000-0000-0000-000000000001","email":null,"phone":null,"login":null}"""
@@ -765,8 +765,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         client <- ZIO.service[Client]
         tracing <- NoopTracing.layer.build
         token <- validToken(secretKey)
-        _ <- repo.find.succeedsWith(Some(UserRecord.empty(userId)))
-        _ <- repo.patch.succeedsWith(())
+        _ <- repo.patch.succeedsWith(Some(IdentifiersChanged.none))
         _ <- TestClient.addRoutes(routes(tracing, users = repo))
         body = s"""{"id":"$userId","version":"$version","email":null,"phone":"+15551234567"}"""
         resp <- client.batched(
@@ -785,7 +784,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
         client <- ZIO.service[Client]
         tracing <- NoopTracing.layer.build
         token <- validToken(secretKey)
-        _ <- repo.find.succeedsWith(None)
+        _ <- repo.patch.succeedsWith(None)
         _ <- TestClient.addRoutes(routes(tracing, users = repo))
         body = """{"id":"00000000-0000-0000-0000-000000000009","version":"00000000-0000-0000-0000-000000000002","phone":"+15551234567"}"""
         resp <- client.batched(
@@ -793,7 +792,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
             .addHeader(Header.Authorization.Bearer(token))
             .addHeader(Header.ContentType(MediaType.application.json)),
         )
-      yield assertTrue(resp.status == Status.NotFound, repo.patch.calls.isEmpty)
+      yield assertTrue(resp.status == Status.NotFound, repo.upsert.calls.isEmpty)
     },
     test("GET /users/claims returns 204 when the user is not found") {
       val repo = stub[UserRepository]
@@ -1378,7 +1377,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1418,7 +1417,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1457,7 +1456,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1496,7 +1495,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1831,9 +1830,6 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       test("PUT /users records account.updated with the names of the identifiers that changed, never their values, and only when something changed") {
         val changing = stub[UserRepository]
         val same = stub[UserRepository]
-        val before =
-          UserRecord(UserId(passkeyUserId), Some(Email("old@example.com")), Some(Phone("+12025550001")), Some(Login("ada")), Json.Obj(), None)
-        val after = before.copy(email = Some(Email("new@example.com")), login = None)
         def put(token: String) =
           json(
             Method.PUT,
@@ -1842,11 +1838,8 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
             token,
           )
         for
-          reads <- Ref.make(0)
-          _ <- changing.upsert.succeedsWith(())
-          _ <- changing.find.returnsZIO(_ => reads.updateAndGet(_ + 1).map(n => Some(if n == 1 then before else after)))
-          _ <- same.upsert.succeedsWith(())
-          _ <- same.find.succeedsWith(Some(before))
+          _ <- changing.upsert.succeedsWith(IdentifiersChanged(email = true, phone = false, login = true))
+          _ <- same.upsert.succeedsWith(IdentifiersChanged.none)
           (resp, changed) <- audited(put, users = changing)
           (_, unchanged) <- audited(put, users = same)
         yield assertTrue(
@@ -1856,6 +1849,34 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           changed.head.actor == Some((AuthActors.service, Some("central"))),
           !changed.head.details.toJson.toString.contains("example.com"),
           unchanged.isEmpty,
+          // what changed is what the write itself answered: the account is not read before or after it
+          changing.find.calls.isEmpty,
+        )
+      },
+      test("PATCH /users records account.updated with what the change itself answered, and nothing for one that changed nothing or was ignored") {
+        val changing = stub[UserRepository]
+        val same = stub[UserRepository]
+        def patch(token: String) =
+          json(
+            Method.PATCH,
+            List("users"),
+            s"""{"id":"$passkeyUserId","version":"00000000-0000-0000-0000-000000000009","phone":"+12025550002"}""",
+            token,
+          )
+        for
+          _ <- changing.patch.succeedsWith(Some(IdentifiersChanged(email = false, phone = true, login = false)))
+          _ <- same.patch.succeedsWith(Some(IdentifiersChanged.none))
+          (resp, changed) <- audited(patch, users = changing)
+          (still, unchanged) <- audited(patch, users = same)
+        yield assertTrue(
+          resp.status == Status.NoContent,
+          still.status == Status.NoContent,
+          changed.map(_.kind) == List(AuthAuditKinds.AccountUpdated),
+          changed.head.details == AuthAuditDetails.AccountUpdated(List("phone")),
+          changed.head.actor == Some((AuthActors.service, Some("central"))),
+          !changed.head.details.toJson.toString.contains("2025550002"),
+          unchanged.isEmpty,
+          changing.find.calls.isEmpty,
         )
       },
     ),

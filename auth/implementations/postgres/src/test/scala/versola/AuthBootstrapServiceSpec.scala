@@ -4,7 +4,7 @@ import versola.auth.TestEnvConfig
 import versola.auth.model.PasswordRecord
 import versola.oauth.challenge.password.PasswordRepository
 import versola.role.model.RoleId
-import versola.user.model.UserId
+import versola.user.model.{IdentifiersChanged, UserId}
 import versola.user.{UserDirectory, UserRepository}
 import versola.util.{CoreConfig, EnvName, MAC, Phone, RoutingKey, SecureRandom, SecurityService, UnitSpecBase}
 import zio.*
@@ -26,7 +26,7 @@ object AuthBootstrapServiceSpec extends UnitSpecBase:
     val secureRandom = stub[SecureRandom]
     val directory = stub[UserDirectory]
     userRepo.findByLogin.returnsWith(ZIO.none)
-    userRepo.upsert.returnsWith(ZIO.unit)
+    userRepo.upsert.returnsWith(ZIO.succeed(IdentifiersChanged.none))
     userRepo.updateRoles.returnsWith(ZIO.unit)
     passwordRepo.list.returnsWith(ZIO.succeed(Vector.empty[PasswordRecord]))
     passwordRepo.createTemporary.returnsWith(ZIO.succeed(Nil))

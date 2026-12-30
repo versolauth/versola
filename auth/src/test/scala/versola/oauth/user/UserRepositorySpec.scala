@@ -513,11 +513,53 @@ trait UserRepositorySpec extends DatabaseSpecBase[UserRepositorySpec.Env]:
         val newer = UUID(0L, 2L)
         for
           _ <- env.userRepository.upsert(userId1, newer, Some(email1), None, None)
-          _ <- env.userRepository.patch(id = userId1, version = older, email = Some(Patch.Modified(email2)), phone = None, login = None)
+          ignored <- env.userRepository.patch(id = userId1, version = older, email = Some(Patch.Modified(email2)), phone = None, login = None)
           stale <- env.userRepository.find(userId1)
-          _ <- env.userRepository.patch(id = userId2, version = newer, email = Some(Patch.Modified(email2)), phone = None, login = None)
+          missing <- env.userRepository.patch(id = userId2, version = newer, email = Some(Patch.Modified(email2)), phone = None, login = None)
           unknown <- env.userRepository.find(userId2)
-        yield assertTrue(stale.exists(_.email.contains(email1)), unknown.isEmpty)
+        yield assertTrue(
+          stale.exists(_.email.contains(email1)),
+          unknown.isEmpty,
+          // the two are told apart: a change that was ignored changed nothing of a user who is here, an unknown user is not here
+          ignored.contains(IdentifiersChanged.none),
+          missing.isEmpty,
+        )
+      },
+      test("patch answers which identifiers it changed: one set, replaced or removed, and not one named with the value it already has") {
+        val v1 = UUID(0L, 1L)
+        val v2 = UUID(0L, 2L)
+        val v3 = UUID(0L, 3L)
+        for
+          _ <- env.userRepository.upsert(userId1, v1, Some(email1), Some(phone1), None)
+          first <- env.userRepository.patch(
+            id = userId1,
+            version = v2,
+            email = Some(Patch.Modified(email1)),
+            phone = Some(Patch.Modified(phone2)),
+            login = Some(Patch.Modified(Login("someone"))),
+          )
+          second <- env.userRepository.patch(id = userId1, version = v3, email = Some(Patch.Deleted), phone = None, login = None)
+        yield assertTrue(
+          first.contains(IdentifiersChanged(email = false, phone = true, login = true)),
+          second.contains(IdentifiersChanged(email = true, phone = false, login = false)),
+        )
+      },
+      test("upsert answers which identifiers it changed: those of a new account that it set, those it replaced, none when ignored") {
+        val v1 = UUID(0L, 1L)
+        val v2 = UUID(0L, 2L)
+        for
+          created <- env.userRepository.upsert(userId1, v2, Some(email1), None, Some(Login("someone")))
+          same <- env.userRepository.upsert(userId1, UUID(0L, 3L), Some(email1), None, Some(Login("someone")))
+          replaced <- env.userRepository.upsert(userId1, UUID(0L, 4L), Some(email2), Some(phone1), None)
+          ignored <- env.userRepository.upsert(userId1, v1, Some(email1), None, None)
+          after <- env.userRepository.find(userId1)
+        yield assertTrue(
+          created == IdentifiersChanged(email = true, phone = false, login = true),
+          same == IdentifiersChanged.none,
+          replaced == IdentifiersChanged(email = true, phone = true, login = true),
+          ignored == IdentifiersChanged.none,
+          after.exists(_.email.contains(email2)),
+        )
       },
     )
 

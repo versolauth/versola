@@ -1,11 +1,12 @@
 package versola.user
 
 import versola.audit.AuthAuditKinds
-import versola.audit.{AuthAuditDetails, AuthAuditKinds, CapturingAuditEvents}
+import versola.audit.{AuthActors, AuthAuditDetails, AuthAuditKinds, CapturingAuditEvents}
 import versola.auth.TestEnvConfig
 import versola.role.model.RoleId
 import versola.user.model.*
-import versola.util.{CoreConfig, Email, Phone, RoutingKey, UnitSpecBase}
+import versola.user.move.DepartureRefusal
+import versola.util.{CoreConfig, Email, Patch, Phone, RoutingKey, UnitSpecBase}
 import zio.*
 import zio.json.ast.Json
 import zio.test.*
@@ -27,6 +28,61 @@ object UserServiceSpec extends UnitSpecBase:
     val service = UserService.Impl(userRepository, directory, config, audit)
 
   def spec = suite("UserService")(
+    suite("the identifiers central writes")(
+      test("a write that changed some is recorded with their names, by the central service, and never with a value") {
+        val env = Env()
+        for
+          _ <- env.userRepository.upsert.succeedsWith(IdentifiersChanged(email = true, phone = false, login = true))
+          _ <- env.service.putIdentifiers(id = userId, version = UUID(0L, 1L), email = Some(email), phone = None, login = None)
+          drafts <- env.audit.recorded
+        yield assertTrue(
+          drafts.map(_.kind) == List(AuthAuditKinds.AccountUpdated),
+          drafts.head.details == AuthAuditDetails.AccountUpdated(List("email", "login")),
+          drafts.head.actor == Some((AuthActors.service, Some("central"))),
+          drafts.head.userId == Some(userId.asInstanceOf[UUID]),
+          drafts.head.target == Some(("user", userId.toString)),
+          !drafts.head.details.toJson.toString.contains(email),
+          env.userRepository.upsert.calls == List((userId, UUID(0L, 1L), Some(email), None, None)),
+        )
+      },
+      test("a write that changed nothing, or was ignored behind a newer one, is not recorded") {
+        val env = Env()
+        for
+          _ <- env.userRepository.upsert.succeedsWith(IdentifiersChanged.none)
+          _ <- env.userRepository.patch.succeedsWith(Some(IdentifiersChanged.none))
+          _ <- env.service.putIdentifiers(id = userId, version = UUID(0L, 1L), email = Some(email), phone = None, login = None)
+          known <- env.service.changeIdentifiers(id = userId, version = UUID(0L, 2L), email = None, phone = None, login = None)
+          drafts <- env.audit.recorded
+        yield assertTrue(known, drafts.isEmpty)
+      },
+      test("a change is recorded with what it changed, and one for a user who is not here says so and records nothing") {
+        val here = Env()
+        val absent = Env()
+        val change = Some(Patch.Modified(phone))
+        for
+          _ <- here.userRepository.patch.succeedsWith(Some(IdentifiersChanged(email = false, phone = true, login = false)))
+          _ <- absent.userRepository.patch.succeedsWith(None)
+          known <- here.service.changeIdentifiers(id = userId, version = UUID(0L, 1L), email = None, phone = change, login = None)
+          unknown <- absent.service.changeIdentifiers(id = userId, version = UUID(0L, 1L), email = None, phone = change, login = None)
+          recorded <- here.audit.recorded
+          nothing <- absent.audit.recorded
+        yield assertTrue(
+          known,
+          !unknown,
+          recorded.map(_.details) == List(AuthAuditDetails.AccountUpdated(List("phone"))),
+          nothing.isEmpty,
+          here.userRepository.patch.calls == List((userId, UUID(0L, 1L), None, change, None)),
+        )
+      },
+      test("a write the user's departure refuses is passed on and nothing is recorded") {
+        val env = Env()
+        for
+          _ <- env.userRepository.upsert.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.putIdentifiers(id = userId, version = UUID(0L, 1L), email = Some(email), phone = None, login = None).either
+          drafts <- env.audit.recorded
+        yield assertTrue(result == Left(DepartureRefusal.Leaving), drafts.isEmpty)
+      },
+    ),
     test("creates a user and assigns registration roles") {
       val env = Env()
       for
