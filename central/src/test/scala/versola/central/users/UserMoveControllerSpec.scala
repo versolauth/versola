@@ -81,6 +81,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
       moveId = UUID.fromString("00000000-0000-7000-8000-0000000000a1"),
       digest = None,
       liveAt = None,
+      failures = 0,
     )
 
   private val parkedId = UUID.fromString("00000000-0000-7000-8000-0000000000a1")

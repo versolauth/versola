@@ -332,6 +332,20 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         )
       },
     ),
+    suite("POST /users/arrivals (timed out)")(
+      test("is 503 arrival_timeout with no Retry-After when the write of the arrival was given up: central decides when to ask again") {
+        val service = stub[UserMoves]
+        for
+          _ = service.arrive.returnsWith(refusing(MoveError.ArrivalTimeout))
+          response <- call(post("/users/arrivals", arrived), service)
+          text <- body(response)
+        yield assertTrue(
+          response.status == Status.ServiceUnavailable,
+          text == """{"error":"arrival_timeout"}""",
+          response.header(Header.RetryAfter).isEmpty,
+        )
+      },
+    ),
     suite("POST /users/arrivals (size)")(
       test("is 413 for a request over the cap, by its declared length and by what it carries, and nothing is parsed or arrived") {
         val service = stub[UserMoves]

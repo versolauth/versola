@@ -116,6 +116,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
             moveId = moveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           ),
         )
         _ <- processor.flush()
@@ -179,6 +180,7 @@ object PostgresUserMoveOutboxSpec extends PostgresSpec, ZIOStubs:
             moveId = moveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           ),
         )
         _ <- processor.flush()

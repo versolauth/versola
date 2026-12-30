@@ -92,6 +92,7 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
       moveId = moveId,
       digest = Some("d"),
       liveAt = Some(Instant.EPOCH),
+      failures = 0,
     )
   private def refused(env: Env, to: String) = env.ready *> env.service.start(userId, CellId(to)).either
 
@@ -120,6 +121,7 @@ object UserMoveServiceSpec extends ZIOSpecDefault, ZIOStubs:
             moveId = firstMoveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           ),
         ),
       )

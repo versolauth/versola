@@ -13,14 +13,18 @@ import versola.util.postgres.{BasicCodecs, Fragments, Pipeline, Step}
 import versola.util.revocation.{Revocation as RevocationRecord, RevocationKey}
 import zio.json.*
 import zio.json.ast.Json
-import zio.{Chunk, Clock, Task, ZLayer}
+import zio.{Chunk, Clock, Duration, Task, ZIO, ZLayer}
 
+import java.sql.SQLException
 import java.time.Instant
 import java.util.UUID
+import scala.annotation.tailrec
 
 /** The rows of a user as a [[UserMoveDocument]] and back. The array columns travel as JSON arrays (`to_jsonb` on the way out,
   * rebuilt on the way in), which keeps a NULL array apart from an empty one without a codec for each element type. */
-class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, BasicCodecs:
+class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duration = PostgresUserMoveRepository.ArrivalWriteTimeout)
+  extends UserMoveRepository,
+    BasicCodecs:
 
   private given DbCodec[Instant] = DbCodec.InstantCodec
   private given DbCodec[Chunk[Byte]] = DbCodec.ByteArrayCodec.biMap(Chunk.fromArray, _.toArray)
@@ -301,14 +305,21 @@ class PostgresUserMoveRepository(xa: TransactorZIO) extends UserMoveRepository, 
     PostgresAuthRevocationRepository.upsertCarriedAll(carried, UserId(document.userId))
 
   override def write(document: UserMoveDocument, from: String, at: Instant): Task[Written] =
+    writing(document, from, at).catchSome:
+      case failure if PostgresUserMoveRepository.isStatementTimeout(failure) => ZIO.succeed(Written.TimedOut)
+
+  private def writing(document: UserMoveDocument, from: String, at: Instant): Task[Written] =
     xa.transactMeasured("write-user-from-move"):
       val userId = document.userId
+      // No statement of the arrival runs, or waits for a lock, longer than this: central gives an arrival up after a while, and a statement that went on
+      // waiting would keep its connection from the next arrival (a held database then exhausts the pool). `set_config(..., true)` is `SET LOCAL`.
+      val bounded = Step.query[String](sql"SELECT set_config('statement_timeout', ${arrivalWriteTimeout.toMillis.toString}, true)")
       // Everything the decision is made from is asked in one message, behind the lock: nothing of it depends on another answer. The clash
       // is asked whether or not the decision comes to need it; its questions are index probes.
       val presence = presenceOf(userId)
       val arrival = arrivalOf(userId)
       val held = clashes(document)
-      val found = Pipeline.run(lock(userId) :: presence :: arrival :: held)
+      val found = Pipeline.run(bounded :: lock(userId) :: presence :: arrival :: held)
       val present = found(presence).nonEmpty
       def clash = held.exists(found(_).nonEmpty)
       found(arrival).headOption match
@@ -526,5 +537,21 @@ object PostgresUserMoveRepository:
             ) keys""".query[Long].run()
       ()
 
+  /** How long one statement of an arrival's write may take, a wait for a lock included: under the time central gives an arrival by default (45 s), so
+    * that the cell has let go of the statement, and of its connection, before central asks again. */
+  val ArrivalWriteTimeout: Duration = Duration.fromSeconds(30)
+
+  private val QueryCanceled = "57014"
+  private val CauseDepth = 10
+
+  /** Whether `t`, or what caused it, is the database cancelling a statement that ran past `statement_timeout`. */
+  @tailrec
+  def isStatementTimeout(t: Throwable, depth: Int = 0): Boolean =
+    if t == null || depth >= CauseDepth then false
+    else
+      t match
+        case sql: SQLException if sql.getSQLState == QueryCanceled => true
+        case other => isStatementTimeout(other.getCause, depth + 1)
+
   def live: ZLayer[TransactorZIO, Nothing, UserMoveRepository] =
-    ZLayer.fromFunction(PostgresUserMoveRepository(_))
+    ZLayer.fromFunction((xa: TransactorZIO) => PostgresUserMoveRepository(xa))

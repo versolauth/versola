@@ -108,6 +108,10 @@ object UserMoveRepository:
   case class OwedArrival(event: ArrivalEvent, from: String, at: Instant)
 
   enum Written:
+    /** The storage gave the write up: a statement of it did not finish in the time the storage gives one (its database is slow or held, or the user's
+      * rows take that long). Nothing was written. */
+    case TimedOut
+
     /** Nothing of the user was here: the rows are in, and the arrival is `pending`. */
     case Inserted
 

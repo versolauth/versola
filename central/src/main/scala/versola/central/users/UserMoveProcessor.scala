@@ -114,6 +114,11 @@ object UserMoveProcessor:
       case (_, SourceChangedError) => MoveError.SourceChanged
       // a call that was not answered in time says nothing of the cell's answer
       case (_, _: AuthClient.CellTimedOut) => MoveError.CellTimeout
+      // the cell's own word that it has no database, and a connection that was not made: the cell is out of reach, whatever the step
+      case (_, AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code))) => MoveError.CellUnreachable
+      case (_, error) if notConnected(error, ConnectDepth) => MoveError.CellUnreachable
+      // the target's word that it gave the write of the arrival up at its own limit
+      case (Step.Arrive, AuthClient.CellRefused(503, Some(ArrivalTimeout))) => MoveError.ArriveSlow
       // only the cell's own word that it has no such user: a 404 of a proxy or of a route the cell does not have says nothing of the user
       case (Step.Depart, AuthClient.CellRefused(404, Some("user_not_found"))) => MoveError.SourceLacksUser
       case (Step.Depart, AuthClient.CellRefused(409, Some("departure_exists"))) => MoveError.DepartureExists
@@ -149,12 +154,20 @@ object UserMoveProcessor:
     * So does a connection that could not be made, refused or not answered in time: on Kubernetes a cell that cannot reach its database fails its
     * readiness and leaves the endpoints of its Service, and a call to it then does not connect. A cell that is being restarted looks the same for
     * a few seconds, and a move it catches twice is abandoned too: the person is served where they were and the move is begun again later, which
-    * costs less than keeping them waiting through every attempt. */
+    * costs less than keeping them waiting through every attempt.
+    *
+    * And so does `503 arrival_timeout`, the target's word that it gave the write of this arrival up at its own limit: the write is slow there now,
+    * or this user's data is more than the cell writes in that time. Central cannot tell the two apart, and waiting through every attempt helps
+    * neither. Unlike the others it is counted among the failures in a row of the user ([[MoveError.uncounted]]), so a user whose arrival can never be
+    * written in time stops being chosen ([[UserMove.BlockedAfter]]). */
   private[users] def unservedArrival(failed: StepFailed): Boolean =
     failed.step == Step.Arrive && (failed.error match
       case _: AuthClient.CellTimedOut => true
-      case AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code)) => true
+      case AuthClient.CellRefused(503, Some(DatabaseUnavailable.Code | ArrivalTimeout)) => true
       case other => notConnected(other, ConnectDepth))
+
+  /** The code a cell answers an arrival with when it gave the write of it up (`MoveError.ArrivalTimeout` in auth). */
+  private val ArrivalTimeout = "arrival_timeout"
 
   /** How far down the causes of a failure a connection that was not made is looked for: a client wraps what Netty raised once or twice. */
   private val ConnectDepth = 8

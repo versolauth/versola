@@ -78,6 +78,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
       // a move that is at or past `arrived` has been given the rows, and has their digest
       digest = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Kept || phase == MovePhase.Done)(digest),
       liveAt = Option.when(phase == MovePhase.Arrived || phase == MovePhase.Flipped || phase == MovePhase.Kept || phase == MovePhase.Done)(liveAt),
+      failures = 0,
     )
 
   /** The user is in the source cell and a move of it to the target is recorded at `phase`. */
@@ -1205,6 +1206,14 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           (UserMoveProcessor.Step.Complete, AuthClient.CellTimedOut(10.seconds), MoveError.CellTimeout),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(400, None), MoveError.ArriveRejected),
           (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, None), MoveError.ArriveFailed),
+          // a cell that could not be connected to, or that has no database, is a fact of the cell and not of the user, at any step
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, Some("database_unavailable")), MoveError.CellUnreachable),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(503, Some("database_unavailable")), MoveError.CellUnreachable),
+          (UserMoveProcessor.Step.Complete, ConnectException("Connection refused"), MoveError.CellUnreachable),
+          (UserMoveProcessor.Step.Depart, RuntimeException("request failed", ConnectException("Connection refused")), MoveError.CellUnreachable),
+          // the target gave the write of the arrival up: its own code at the arrival only
+          (UserMoveProcessor.Step.Arrive, AuthClient.CellRefused(503, Some("arrival_timeout")), MoveError.ArriveSlow),
+          (UserMoveProcessor.Step.Export, AuthClient.CellRefused(503, Some("arrival_timeout")), MoveError.ExportFailed),
           (UserMoveProcessor.Step.Verify, AuthClient.CellRefused(503, None), MoveError.ExportFailed),
           // at the export, the source's own `too_large` is the same fact as at the arrival; a bare 413 or a 413 of another code is not its word
           (UserMoveProcessor.Step.Export, AuthClient.CellRefused(413, Some("too_large")), MoveError.ExportTooLarge),
@@ -1327,9 +1336,28 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           forgotten <- f.fingerprints.forgottenCells
           directory <- f.moves.cellOf(userId)
         yield assertTrue(
-          second.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.ArriveFailed))),
+          second.map(m => (m.phase, m.error)).contains((MovePhase.Failed, Some(MoveError.CellUnreachable))),
           f.client.arrive.calls.size == 2,
           forgotten == Vector(target, target),
+          directory.contains(source),
+        )
+      },
+      test("an arrival the target gave the write up of counts as well: a user whose arrival cannot be written in time is abandoned at the second") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          _ <- f.client.arrive.failsWith(AuthClient.CellRefused(503, Some("arrival_timeout")))
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          first <- f.moves.find(userId)
+          _ <- TestClock.adjust(settings.maxBackoff)
+          _ <- f.processor.processOnce
+          second <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          first.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.ArriveSlow))),
+          second.map(m => (m.phase, m.error, m.failures)).contains((MovePhase.Failed, Some(MoveError.ArriveSlow), 1)),
+          f.client.arrive.calls.size == 2,
           directory.contains(source),
         )
       },
@@ -1348,7 +1376,7 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
             forgotten <- f.fingerprints.forgottenCells
             directory <- f.moves.cellOf(userId)
           yield (move.map(m => (m.phase, m.error)), f.client.arrive.calls.size, forgotten, directory)
-        val abandoned = (Some((MovePhase.Failed, Some(MoveError.ArriveFailed))), 2, Vector(target, target), Some(source))
+        val abandoned = (Some((MovePhase.Failed, Some(MoveError.CellUnreachable))), 2, Vector(target, target), Some(source))
         for
           refused <- abandonedAfterTwo(ConnectException("Connection refused"), ConnectException("Connection refused"))
           timedOut <- abandonedAfterTwo(

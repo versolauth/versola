@@ -63,7 +63,7 @@ object UserMoveController extends Controller:
         MoveError.ArrivalDiscarded =>
       Status.Conflict
     case MoveError.TooLarge => Status.RequestEntityTooLarge
-    case MoveError.NoCellKey | MoveError.DepartBusy => Status.ServiceUnavailable
+    case MoveError.NoCellKey | MoveError.DepartBusy | MoveError.ArrivalTimeout => Status.ServiceUnavailable
 
   /** How soon a request refused as `envelope_busy` is worth repeating, in seconds. */
   private val BusyRetryAfter = 1

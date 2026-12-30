@@ -81,6 +81,9 @@ enum MoveError(val code: String):
   /** A write of the user's rows did not finish in time for the move to begin: the same step is tried again. */
   case DepartBusy extends MoveError("depart_busy")
 
+  /** The arrival's write did not finish in the time this cell gives it: nothing was written, and the same step may be tried again. */
+  case ArrivalTimeout extends MoveError("arrival_timeout")
+
   /** The user is here, or was brought by a move that is done, or an identifier, a passkey or a token is held by someone else. */
   case UserExists extends MoveError("user_exists")
 
@@ -364,6 +367,7 @@ object UserMoves:
           case Written.Inserted | Written.Replaced => recordArrival(userId, moveId)
           case Written.Taken => refuse(MoveError.UserExists)
           case Written.Discarded => refuse(MoveError.ArrivalDiscarded)
+          case Written.TimedOut => refuse(MoveError.ArrivalTimeout)
       yield ()
 
     override def keep(userId: UserId, moveId: UUID): IO[Throwable | MoveError, Unit] =

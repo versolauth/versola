@@ -94,6 +94,17 @@ trait CellRebalanceRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpe
             taken <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(800), retryBefore = later(200), point = user(1))
           yield assertTrue(taken.contains(user(1)))
         },
+        test("a user given up as many times in a row as a rebalance puts up with is not offered, however long ago the last was") {
+          val r = rebalance(1, requested = 5)
+          for
+            _ <- placed(env, user(1), kz1)
+            _ <- env.rebalances.create(r)
+            _ <- ZIO.foreachDiscard(1 to UserMove.BlockedAfter): n =>
+              env.moves.start(move(user(1), to = kz3, reason = MoveReason.Drain)) *>
+                giveUp(env, user(1), MovePhase.Leaving, MoveError.DepartFailed, later(100L + n))
+            taken <- rebalanceMove(env)(r.id, kz1, kz2, drainMoveId, cap = 9, now = later(90000), retryBefore = later(89400), point = user(1))
+          yield assertTrue(taken.isEmpty)
+        },
         test("a user whose last move failed in this rebalance is not offered again by it, and is by the next one") {
           val r = rebalance(1, requested = 5)
           val next = rebalance(2, requested = 5)

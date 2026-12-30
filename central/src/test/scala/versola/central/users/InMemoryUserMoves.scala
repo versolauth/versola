@@ -50,6 +50,11 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   private def put(s: State, move: UserMove) = s.copy(moves = s.moves.updated(move.userId, move))
 
+  /** The next move of a user goes on counting the failures in a row of a failed one, unless an administrator started it. */
+  private def continued(s: State, move: UserMove): UserMove =
+    val before = s.moves.get(move.userId).filter(m => m.phase == MovePhase.Failed && move.reason != MoveReason.Admin).fold(0)(_.failures)
+    move.copy(failures = before)
+
   override def find(userId: UserId): Task[Option[UserMove]] = state.get.map(_.moves.get(userId))
 
   override def holdsWrites(userId: UserId): Task[Boolean] =
@@ -62,7 +67,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
 
   override def start(move: UserMove): Task[MoveStart] =
     write: s =>
-      if s.moves.get(move.userId).exists(_.phase.unfinished) then (MoveStart.InProgress, s) else (MoveStart.Started, put(s, move))
+      if s.moves.get(move.userId).exists(_.phase.unfinished) then (MoveStart.InProgress, s) else (MoveStart.Started, put(s, continued(s, move)))
 
   override def claimDue(now: Instant, limit: Int, lease: Duration): Task[Vector[UserMove]] =
     faults.get.flatMap(f => ZIO.fail(Crashed).when(f.dead)) *>
@@ -100,6 +105,7 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
         phase = MovePhase.Arrived,
         digest = Some(digest),
         liveAt = Some(liveAt),
+        failures = 0,
         updatedAt = now,
         attempts = 0,
         error = None,
@@ -124,7 +130,8 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
     else ZIO.succeed(false)
 
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
-    change(userId, moveId, MovePhase.Abandoning)(_.copy(phase = MovePhase.Failed, updatedAt = now))
+    change(userId, moveId, MovePhase.Abandoning): m =>
+      m.copy(phase = MovePhase.Failed, updatedAt = now, failures = m.failures + (if m.error.exists(MoveError.uncounted) then 0 else 1))
 
   override def release(userId: UserId, moveId: UUID, leasedUntil: Instant, now: Instant): Task[Boolean] =
     write: s =>
@@ -208,7 +215,8 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
     write: s =>
       val active = s.moves.values.count(m => m.fromCell == from && m.reason == MoveReason.Drain && m.phase.unfinished)
       def takable(user: UserId) =
-        s.moves.get(user).forall(m => m.phase == MovePhase.Done || (m.phase == MovePhase.Failed && !m.updatedAt.isAfter(retryBefore)))
+        s.moves.get(user).forall: m =>
+          m.phase == MovePhase.Done || (m.phase == MovePhase.Failed && !m.updatedAt.isAfter(retryBefore) && m.failures < UserMove.BlockedAfter)
       val candidate =
         if active >= cap then None
         else
@@ -232,8 +240,9 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
             moveId = moveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           )
-          (Some(user), put(s, move))
+          (Some(user), put(s, continued(s, move)))
 
   override def blockedIn(cell: CellId, limit: Int): Task[MoveBlockers] =
     ZIO.dieMessage("the blockers of a drain are not under test with this repository")

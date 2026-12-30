@@ -53,6 +53,7 @@ trait UserMoveCases:
       moveId = moveIdOf(id),
       digest = None,
       liveAt = None,
+      failures = 0,
     )
 
   /** The id a move of `id` is given in these cases: the user's, so that each case can name it. */

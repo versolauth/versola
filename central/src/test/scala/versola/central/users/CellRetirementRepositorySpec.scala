@@ -89,6 +89,7 @@ trait CellRetirementRepositorySpec extends DatabaseSpecBase[CellRetirementReposi
       moveId = idOf(99),
       digest = None,
       liveAt = None,
+      failures = 0,
     )
 
   override def testCases(env: CellRetirementRepositorySpec.Env) =

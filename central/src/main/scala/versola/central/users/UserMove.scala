@@ -71,6 +71,9 @@ object MoveReason:
   *   delivery. The source is asked again before the flip and a change is delivered again
   * @param liveAt the instant the source judged the rows live at, fixed by the first export and stored with the digest; given to every later
   *   export and to the completion, so that a row expiring meanwhile is no change. None before the first delivery
+  * @param failures the moves of the user given up in a row, this one included once it is `failed`, not counting the ones given up because a cell was
+  *   out of reach ([[MoveError.uncounted]]). The next move of the user goes on from it; a move that finishes and one an administrator starts begin at 0.
+  *   At [[UserMove.BlockedAfter]] a drain or a rebalance takes the user no more
   */
 case class UserMove(
     userId: UserId,
@@ -87,7 +90,14 @@ case class UserMove(
     moveId: UUID,
     digest: Option[String],
     liveAt: Option[Instant],
+    failures: Int,
 )
+
+object UserMove:
+  /** The moves of a user given up in a row after which a drain or a rebalance stops taking the user: whatever keeps failing is not going to pass by
+    * itself, and trying every `retry-after` for ever makes the user unavailable for a while each time. The user is then one of the cell's
+    * [[MoveBlockers]], and a move an administrator starts (`POST /users/moves`) gives the user back to the drain. */
+  val BlockedAfter = 3
 
 /** The closed set of codes a move records as its `error`: what the processor says went wrong, never what a cell answered. */
 object MoveError:
@@ -155,6 +165,18 @@ object MoveError:
     * between the claim and the creation of the user): the user and its identifiers are free again. */
   val ClaimReleased = "claim_released"
 
+  /** A cell could not be connected to, or answered that its database cannot be reached (`503 database_unavailable`): the cell is out of reach, which says
+    * nothing of the user. */
+  val CellUnreachable = "cell_unreachable"
+
+  /** The target cell answered `503 arrival_timeout` to the arrival: it did not finish writing the user's rows in the time it gives a write. Its database
+    * is slow or held, or the user's data takes that long. */
+  val ArriveSlow = "arrive_slow"
+
+  /** The codes of a move given up that are not counted among the user's failures in a row ([[UserMove.failures]]): a cell was out of reach or did not
+    * answer, or the user is not there to move. None of them says the user cannot be moved. */
+  val uncounted: Set[String] = Set(CellTimeout, CellUnavailable, CellUnreachable, UserGone, SourceLacksUser, ClaimReleased)
+
   /** The codes a move is abandoned at once for, at the first failure: the cell's answer is about the user's data, the two cells or the path between
     * them, and none of it changes by repeating the call. A user whose last move failed with one of these is what a drain or a rebalance cannot get past
     * ([[blocking]]). */
@@ -187,6 +209,8 @@ object MoveError:
       InvalidDocument,
       SourceChanged,
       KeepFailed,
+      CellUnreachable,
+      ArriveSlow,
     )
 
 /** A move as the admin API shows it. */
@@ -201,6 +225,7 @@ case class UserMoveResponse(
     updatedAt: Instant,
     attempts: Int,
     error: Option[String],
+    failures: Int,
 ) derives JsonCodec, Schema
 
 object UserMoveResponse:
@@ -216,11 +241,13 @@ object UserMoveResponse:
       updatedAt = move.updatedAt,
       attempts = move.attempts,
       error = move.error,
+      failures = move.failures,
     )
 
 case class UserMovesResponse(moves: Vector[UserMoveResponse]) derives JsonCodec
 
-/** A user a drain or a rebalance of a cell cannot move: the last move out of the cell failed for a reason that trying again does not change. */
+/** A user a drain or a rebalance of a cell cannot move: the last move out of the cell failed for a reason that trying again does not change, or was the
+  * [[UserMove.BlockedAfter]]th given up in a row. */
 case class MoveBlocker(userId: UserId, error: String) derives JsonCodec, Schema
 
 /** The users of a cell that cannot be moved out: how many, and the first of them. */

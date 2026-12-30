@@ -63,7 +63,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
-      sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
+      sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures
             FROM user_moves WHERE user_id = $userId""".query[UserMove].run().headOption
 
   override def holdsWrites(userId: UserId): Task[Boolean] =
@@ -74,15 +74,19 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   /** The row of a new move in place of a finished or abandoned one; nothing when the move of the user is unfinished. */
   private def upsert(move: UserMove)(using DbCon): Boolean =
+    // the next move of a user whose last one failed goes on counting the failures in a row; one an administrator starts counts anew, which is how a
+    // user a drain no longer takes (`UserMove.BlockedAfter`) is given back to it
+    val keepsFailures = move.reason != MoveReason.Admin
     sql"""INSERT INTO user_moves (user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before,
-                                  departed_at, move_id, digest, live_at)
+                                  departed_at, move_id, digest, live_at, failures)
           VALUES (${move.userId}, ${move.fromCell}, ${move.toCell}, ${move.phase}, ${move.startedAt}, ${move.updatedAt}, ${move.attempts},
-                  ${move.error}, ${move.reason}, ${move.notBefore}, ${move.departedAt}, ${move.moveId}, ${move.digest}, ${move.liveAt})
+                  ${move.error}, ${move.reason}, ${move.notBefore}, ${move.departedAt}, ${move.moveId}, ${move.digest}, ${move.liveAt}, ${move.failures})
           ON CONFLICT (user_id) DO UPDATE SET
             from_cell = EXCLUDED.from_cell, to_cell = EXCLUDED.to_cell, phase = EXCLUDED.phase, started_at = EXCLUDED.started_at,
             updated_at = EXCLUDED.updated_at, attempts = EXCLUDED.attempts, error = EXCLUDED.error, reason = EXCLUDED.reason,
             not_before = EXCLUDED.not_before, departed_at = EXCLUDED.departed_at, move_id = EXCLUDED.move_id, digest = EXCLUDED.digest, live_at = EXCLUDED.live_at,
-            rebalance_id = NULL, source_released_at = NULL
+            rebalance_id = NULL, source_released_at = NULL,
+            failures = CASE WHEN $keepsFailures AND user_moves.phase = 'failed' THEN user_moves.failures ELSE 0 END
           WHERE user_moves.phase IN ('done', 'failed')""".update.run() > 0
 
   /** The target's row, locked `FOR SHARE`: kept until this transaction ends, so that a retirement of the target (which locks the row `FOR UPDATE`, and
@@ -117,7 +121,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
               LIMIT $limit
               FOR UPDATE SKIP LOCKED
             )
-            RETURNING user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at"""
+            RETURNING user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures"""
         .returning[UserMove].run()
 
   override def markDeparted(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[Boolean] =
@@ -200,7 +204,10 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     xa.transactMeasured("abandoned-user-move"):
       boundLockWait()
-      val failed = sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now
+      // a move given up because a cell was out of reach says nothing of the user, and is not one of the failures in a row
+      val uncounted = MoveError.uncounted.toList.sorted
+      val failed = sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now,
+                                failures = failures + CASE WHEN error = ANY($uncounted) THEN 0 ELSE 1 END
                          WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'
                          RETURNING rebalance_id""".returning[Option[UUID]].run()
       failed.flatten.foreach(settleEnded)
@@ -289,17 +296,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     xa.connectMeasured("list-user-moves"):
       (cell, phase.map(_.code)) match
         case (None, None) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures
                 FROM user_moves ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (Some(cell), None) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures
                 FROM user_moves WHERE from_cell = $cell OR to_cell = $cell
                 ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (None, Some(code)) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures
                 FROM user_moves WHERE phase = $code ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
         case (Some(cell), Some(code)) =>
-          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at
+          sql"""SELECT user_id, from_cell, to_cell, phase, started_at, updated_at, attempts, error, reason, not_before, departed_at, move_id, digest, live_at, failures
                 FROM user_moves WHERE (from_cell = $cell OR to_cell = $cell) AND phase = $code
                 ORDER BY started_at DESC, user_id LIMIT $limit""".query[UserMove].run()
 
@@ -332,9 +339,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     xa.connectMeasured("blocked-users-of-cell"):
       // `user_moves_failed_idx` holds the failed moves by the cell they left; the join keeps the users the directory still places there
       val total = sql"""SELECT COUNT(*) FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
-                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND m.error = ANY($codes)""".query[Long].run().head
+                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND (m.error = ANY($codes) OR m.failures >= ${UserMove.BlockedAfter})""".query[
+        Long,
+      ].run().head
       val first = sql"""SELECT m.user_id, m.error FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
-                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND m.error = ANY($codes)
+                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND (m.error = ANY($codes) OR m.failures >= ${UserMove.BlockedAfter})
                         ORDER BY m.user_id LIMIT $limit""".query[Blocked].run()
       MoveBlockers(users = total, first = first.map(row => MoveBlocker(row.userId, row.error)).toVector)
 
@@ -419,7 +428,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
                             )
                             SELECT (SELECT n.user_id FROM nxt n LEFT JOIN user_moves m ON m.user_id = n.user_id
                                     WHERE m.user_id IS NULL OR m.phase = 'done'
-                                       OR (m.phase = 'failed' AND m.updated_at <= $retryBefore AND m.rebalance_id IS DISTINCT FROM $thisRebalance)
+                                       OR (m.phase = 'failed' AND m.updated_at <= $retryBefore AND m.rebalance_id IS DISTINCT FROM $thisRebalance
+                                           AND m.failures < ${UserMove.BlockedAfter})
                                     ORDER BY n.user_id LIMIT 1),
                                    (SELECT user_id FROM nxt ORDER BY user_id DESC LIMIT 1),
                                    (SELECT COUNT(*) FROM nxt)""".query[Batch].run().head
@@ -458,6 +468,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
             moveId = moveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           )
           if upsert(move) then
             rebalance.foreach: id =>

@@ -665,6 +665,17 @@ object UserMovesSpec extends UnitSpecBase:
           drafts <- second.audit.recorded
         yield assertTrue(outcome == Left(MoveError.UserExists), drafts.isEmpty)
       },
+      test("is refused with arrival_timeout when the storage gave the write up, and nothing is recorded") {
+        val first = Cell(Some(one))
+        val second = Cell(Some(two))
+        for
+          _ <- second.moves.write.succeedsWith(Written.TimedOut)
+          _ <- knowing(second)
+          result <- exported(first)
+          outcome <- arriveOf(second, result.envelope)
+          drafts <- second.audit.recorded
+        yield assertTrue(outcome == Left(MoveError.ArrivalTimeout), drafts.isEmpty)
+      },
       test("is refused with arrival_discarded when the move was abandoned here, and nothing is recorded") {
         val first = Cell(Some(one))
         val second = Cell(Some(two))

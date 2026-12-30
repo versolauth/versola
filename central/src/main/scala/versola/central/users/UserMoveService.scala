@@ -151,6 +151,7 @@ object UserMoveService:
             moveId = moveId,
             digest = None,
             liveAt = None,
+            failures = 0,
           ),
         )
         // decided again inside the transaction that records the move, under the lock of the target's row

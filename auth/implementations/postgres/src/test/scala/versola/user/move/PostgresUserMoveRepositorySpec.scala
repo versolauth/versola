@@ -221,6 +221,27 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           stillGone.isEmpty,
         )
       },
+      test("an arrival whose write waits past the limit of a statement is given up as timed out, and leaves nothing that keeps the next one") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        // the arrival lock of the user, held by another transaction: what a write that central has given up and the cell has not looks like
+        def holding(xa: TransactorZIO) =
+          xa.transact:
+            PostgresUserMoveRepository.lockArrival(userOne)
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            ()
+        for
+          xa <- ZIO.service[TransactorZIO]
+          holder <- holding(xa).fork
+          _ <- ZIO.attemptBlocking(entered.await(10, TimeUnit.SECONDS))
+          timedOut <- PostgresUserMoveRepository(xa, arrivalWriteTimeout = 300.millis).write(documentOne, "kz-1", now)
+          rows <- env.fixtures.rowsOf(userOne)
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          after <- env.moves.write(documentOne, "kz-1", now)
+        yield assertTrue(timedOut == Written.TimedOut, rows == 0, after == Written.Inserted)
+      },
       test("a password written after an import is given an id past the ones the import kept") {
         for
           xa <- ZIO.service[TransactorZIO]

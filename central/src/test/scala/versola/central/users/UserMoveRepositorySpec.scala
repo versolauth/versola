@@ -593,6 +593,94 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           !afterDone,
         )
       },
+      test("a move given up is one more failure of the user in a row, unless it was given up because a cell was out of reach or the user is gone") {
+        def givenUp(reason: MoveReason, error: String, at: Long) =
+          env.moves.start(move(
+            u1,
+            reason = reason,
+          )) *> giveUp(env, u1, MovePhase.Leaving, error, later(at)) *> env.moves.find(u1).map(_.map(_.failures))
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- env.moves.start(move(u1, reason = MoveReason.Drain))
+          begun <- env.moves.find(u1).map(_.map(_.failures))
+          _ <- giveUp(env, u1, MovePhase.Leaving, MoveError.DepartFailed, later(1))
+          one <- env.moves.find(u1).map(_.map(_.failures))
+          uncounted <- ZIO.foreach(MoveError.uncounted.toList.sorted.zipWithIndex): (error, n) =>
+            givenUp(MoveReason.Drain, error, 2L + n)
+          two <- givenUp(MoveReason.Rebalance, MoveError.ArriveSlow, 20)
+          // the next move goes on from it while it is unfinished too
+          _ <- env.moves.start(move(u1, reason = MoveReason.Drain))
+          going <- env.moves.find(u1).map(_.map(_.failures))
+        yield assertTrue(
+          begun.contains(0),
+          one.contains(1),
+          uncounted.forall(_.contains(1)),
+          two.contains(2),
+          going.contains(2),
+        )
+      },
+      test("the failures in a row begin again at 0 with a move an administrator starts, and with the move after one that finished") {
+        for
+          _ <- placed(env, u1, kz1)
+          _ <- placed(env, u2, kz1)
+          _ <- ZIO.foreachDiscard(List(u1, u2)): id =>
+            env.moves.start(move(id, reason = MoveReason.Drain)) *> giveUp(env, id, MovePhase.Leaving, MoveError.DepartFailed, later(1))
+          failed <- ZIO.foreach(List(u1, u2))(env.moves.find(_).map(_.map(_.failures)))
+          _ <- env.moves.start(move(u1))
+          byAdmin <- env.moves.find(u1).map(_.map(_.failures))
+          _ <- env.moves.start(move(u2, reason = MoveReason.Drain))
+          _ <- env.moves.advance(
+            userId = u2,
+            moveId = moveIdOf(u2),
+            from = MovePhase.Leaving,
+            to = MovePhase.Exported,
+            now = later(2),
+            notBefore = later(2),
+          )
+          _ <- env.moves.arrived(userId = u2, moveId = moveIdOf(u2), digest = "digest-1", liveAt = later(2), now = later(2), notBefore = later(2))
+          _ <- env.moves.flip(userId = u2, moveId = moveIdOf(u2), now = later(3), notBefore = later(3))
+          _ <-
+            env.moves.advance(userId = u2, moveId = moveIdOf(u2), from = MovePhase.Flipped, to = MovePhase.Done, now = later(4), notBefore = later(4))
+          done <- env.moves.find(u2).map(_.map(m => (m.phase, m.failures)))
+          _ <- env.moves.start(move(u2, from = kz2, to = kz1, reason = MoveReason.Drain))
+          afterDone <- env.moves.find(u2).map(_.map(_.failures))
+        yield assertTrue(
+          failed == List(Some(1), Some(1)),
+          byAdmin.contains(0),
+          // a finished move keeps what it began with: it is the next one that begins again
+          done.contains((MovePhase.Done, 1)),
+          afterDone.contains(0),
+        )
+      },
+      test(
+        "a user given up as many times in a row as a drain puts up with is taken by it no more and is one the cell cannot move out, until an administrator moves the user",
+      ) {
+        def round(n: Int) =
+          for
+            taken <-
+              env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(n * 1000L), retryBefore = later(n * 1000L - 600), point = zeroId)
+            _ <- ZIO.foreachDiscard(taken)(giveUpStarted(env, _, drainMoveId, MovePhase.Leaving, MoveError.DepartFailed, later(n * 1000L + 1)))
+          yield taken
+        for
+          _ <- placed(env, u1, kz1)
+          rounds <- ZIO.foreach(1 to UserMove.BlockedAfter)(round)
+          before <- env.moves.find(u1).map(_.map(_.failures))
+          blocked <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(90000), retryBefore = later(89400), point = zeroId)
+          blockers <- env.moves.blockedIn(kz1, 10)
+          _ <- env.moves.start(move(u1))
+          cleared <- env.moves.blockedIn(kz1, 10)
+          _ <- giveUp(env, u1, MovePhase.Leaving, MoveError.DepartFailed, later(90001))
+          again <- env.moves.startDrain(kz1, kz3, drainMoveId, cap = 4, now = later(99000), retryBefore = later(98400), point = zeroId)
+        yield assertTrue(
+          rounds.forall(_.contains(u1)),
+          before.contains(UserMove.BlockedAfter),
+          blocked.isEmpty,
+          // depart_failed alone blocks nothing: it is the count that does
+          blockers == MoveBlockers(users = 1L, first = Vector(MoveBlocker(u1, MoveError.DepartFailed))),
+          cleared == MoveBlockers.none,
+          again.contains(u1),
+        )
+      },
       test(
         "the users a cell cannot move out are those the directory still places there whose last move failed for a reason that repeating does not change",
       ) {
