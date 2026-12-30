@@ -1955,7 +1955,7 @@ final class OAuthClient(client: Client, config: E2EConfig):
         case OAuthClient.Authenticated.WrongKey =>
           CellIdentity.generate("e2e-not-central").flatMap(_.centralToken(config.authCellId)).asSome
         case OAuthClient.Authenticated.No => ZIO.none
-      url <- ZIO.fromEither(URL.decode(s"${config.authUrl}$path")).mapError(RuntimeException(_))
+      url <- ZIO.fromEither(URL.decode(s"${config.authAdditionalUrl}$path")).mapError(RuntimeException(_))
       request = Request(method = Method.GET, url = url)
       response <- Client.batched(token.fold(request)(t => request.addHeader(Authorization.Bearer(t)))).provide(ZLayer.succeed(client))
     yield response

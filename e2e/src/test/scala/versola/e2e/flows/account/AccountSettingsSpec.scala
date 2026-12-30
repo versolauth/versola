@@ -150,11 +150,13 @@ object AccountSettingsSpec extends E2ESpec:
     test("rejects an enrollment ticket minted for another user") {
       for
         (s, auth) <- setup(Flows.Id.LoginPassword)
+        // Another user of this auth: a user it does not hold is answered 404 before the ticket is looked at.
+        (other, _) <- setup(Flows.Id.LoginPassword)
         caller <- login(s, auth)
         ceremony <- auth.startPasskeyEnrollment(caller).flatMap(enrollment)
         credential <- TestAuthenticator.create(ceremony.publicKeyOptions, passkeyOrigin)
         result <- auth.finishPasskeyEnrollment(
-          caller.copy(userId = UUID.randomUUID()),
+          caller.copy(userId = other.userId),
           ceremony.ticket,
           credential.responseJson,
           "Foreign",
