@@ -37,7 +37,7 @@
 # is ever rebuilt.
 
 # ── jlink stage: build a minimal custom JRE ──────────────────────────────
-FROM eclipse-temurin:27_35-jdk-alpine@sha256:8b32b7f44f8752d9aaa0a58d2fb8d679aa719083f8f0c2d9bd90eb35f2fc149d AS jlink
+FROM eclipse-temurin:27-jdk-alpine@sha256:3ce6707ba035480069ff65d12265a8806d74fe9fd761987d183dd86362def451 AS jlink
 
 WORKDIR /work
 COPY scripts/target/universal/stage stage
@@ -83,6 +83,10 @@ RUN jdeps --multi-release 27 --recursive --ignore-missing-deps --print-module-de
 
 # ── runtime stage ─────────────────────────────────────────────────────────
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
+
+# Alpine publishes security fixes sooner than it rebuilds its image: take the OS packages as they are on the
+# day of the build, as Dockerfile.auth does.
+RUN apk upgrade --no-cache
 
 ARG VERSION=dev
 ENV VERSION=${VERSION}

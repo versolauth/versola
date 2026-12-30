@@ -121,18 +121,20 @@ def render(chart, release, base, values=None):
     return pods
 
 
-def versola(values=None):
-    pods = render("versola", "versola", VERSOLA_BASE, values)
-    missing = VERSOLA_PODS - set(pods)
-    assert not missing, f"versola rendered without {sorted(missing)}"
+def render_all(chart, base, expected, values):
+    """`render` for a chart installed under its own name, which must come out with every workload in `expected`."""
+    pods = render(chart, chart, base, values)
+    absent = sorted(expected.difference(pods))
+    assert not absent, f"{chart} rendered without {absent}"
     return pods
+
+
+def versola(values=None):
+    return render_all("versola", VERSOLA_BASE, VERSOLA_PODS, values)
 
 
 def loadgen(values=None):
-    pods = render("loadgen", "loadgen", LOADGEN_BASE, values)
-    missing = LOADGEN_PODS - set(pods)
-    assert not missing, f"loadgen rendered without {sorted(missing)}"
-    return pods
+    return render_all("loadgen", LOADGEN_BASE, LOADGEN_PODS, values)
 
 
 def remote_edge(values=None):

@@ -126,6 +126,38 @@ a guess about the file's contents.
 {{- end -}}
 
 {{/*
+Where a pod may run: its `nodeSelector`, `tolerations` and `affinity`, at the pod spec's own indentation.
+Expects a dict: {root: $, own: <the component's values>}. Each field is decided separately, and a component
+that sets one replaces the chart-wide `global` value instead of being merged into it. Unset on both sides
+prints nothing; callers `trim` the leading line break and wrap the call in `with`.
+*/}}
+{{- define "loadgen.placement" -}}
+{{- range $field := list "nodeSelector" "tolerations" "affinity" }}
+{{- with (index $.own $field | default (index $.root.Values.global $field)) }}
+{{ $field }}:
+  {{- toYaml . | nindent 2 }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/*
+The coordinator's own placement values, as YAML, with the standby spread added when it runs more than one
+replica and nobody set a podAntiAffinity. Expects the root context.
+
+The user's affinity, component or global, keeps its other kinds (nodeAffinity, ...) next to the spread, while
+a podAntiAffinity of theirs replaces the spread outright. Works on a deep copy: `set` on the map itself would
+write into `global.affinity` and reach every template Helm renders after the coordinator's.
+*/}}
+{{- define "loadgen.coordinatorPlacement" -}}
+{{- $coordinator := .Values.coordinator -}}
+{{- $affinity := deepCopy ($coordinator.affinity | default .Values.global.affinity | default dict) -}}
+{{- if and (gt (int $coordinator.replicaCount) 1) (not (hasKey $affinity "podAntiAffinity")) -}}
+{{- $_ := set $affinity "podAntiAffinity" (include "loadgen.coordinatorStandbySpread" . | fromYaml) -}}
+{{- end -}}
+{{- toYaml (dict "nodeSelector" $coordinator.nodeSelector "tolerations" $coordinator.tolerations "affinity" $affinity) -}}
+{{- end -}}
+
+{{/*
 Guard against pod placement set at the top level of values instead of under
 `global` or a component (versolauth/versola#404). Expects the root context.
 

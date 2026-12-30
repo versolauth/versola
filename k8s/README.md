@@ -326,10 +326,10 @@ helm upgrade --install versola k8s/versola --namespace versola --create-namespac
   --set 'ingress.hosts[0].routes={oidc,login,api}'
 ```
 
-On a first install **auth and edge come up before central is answering**, and wait for it. Both
-sync their configuration from central while building their own dependencies, and nothing orders
-the three — a Helm install schedules them at once. A service in that state is `Running` and
-`0/1` Ready, logging `Still waiting for the source of cache ...`
+Expect auth and edge to sit at `0/1` Ready for a while on a first install. Helm starts all three
+services together and nothing makes the other two wait for central, yet both of them load their
+configuration from it before they can serve. Until central answers, their pods are `Running` and log
+`Still waiting for the source of cache ...`
 ([#378](https://github.com/versolauth/versola/issues/378)).
 
 How that ends depends on the outbound pool (`HTTP_CLIENT_POOL_KIND`, below):

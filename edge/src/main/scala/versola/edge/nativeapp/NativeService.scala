@@ -3,8 +3,7 @@ package versola.edge.nativeapp
 import versola.edge.EdgeConfig
 import versola.edge.OAuthClientService
 import versola.edge.dpop.{DpopPolicyService, DpopReplayGuard, DpopVerifier}
-import versola.edge.model.ClientCredential
-import versola.edge.model.ClientId
+import versola.edge.model.{ClientCredential, ClientId}
 import versola.util.{Base64, Dpop, DpopNonce, PrivateClientCertificate, SecureRandom, SecurityService}
 import zio.http.*
 import zio.json.*
@@ -13,7 +12,6 @@ import zio.{Clock, IO, Task, URLayer, ZIO, ZLayer}
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.time.Instant
-import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
 /** FAPI 2.0 for mobile apps (#420): the four native endpoints.
@@ -115,7 +113,12 @@ object NativeService:
       native: EdgeConfig.Native,
       certificate: PrivateClientCertificate.Material,
       redirectUris: Set[String],
-  )
+  ):
+    def caller: NativeAuthClient.Caller = NativeAuthClient.Caller(id, certificate)
+
+    /** What the device signs its token and revocation proofs for: auth's mutual-TLS listener as auth names it. */
+    def deviceUri(endpoint: NativeAuthClient.Endpoint): String =
+      native.externalUrl.encode.stripSuffix("/") + "/" + endpoint.path
 
   /** What edge decides for a start: the form that is pushed to `/par`, and the values only edge
     * knows, which the blob carries on to `/native/complete`. */
@@ -166,7 +169,7 @@ object NativeService:
         _ <- spendProof(proof)
         params <- readParams(request)
         authorization <- authorizationRequest(params, client, proof)
-        answer <- authClient.par(clientId, client.certificate, authorization.pushed)
+        answer <- authClient.post(NativeAuthClient.Endpoint.PushedAuthorization, client.caller, authorization.pushed, Headers.empty)
         response <-
           if answer.status.isSuccess then startResponse(client, authorization, answer)
           else ZIO.succeed(answer.toResponse)
@@ -178,25 +181,20 @@ object NativeService:
         params <- readParams(request)
         code <- params.mandatory("code")
         blob <- openBlob(params, client)
-        proof <- verifyProof(request, deviceUri(client.native, "token"), checkOwnNonce = false)
+        proof <- verifyProof(request, client.deviceUri(NativeAuthClient.Endpoint.Token), checkOwnNonce = false)
         // Judged here rather than by auth: a code redeemed under the wrong key would be spent.
         _ <- ensure(
           constantTimeEquals(proof.jkt, blob.jkt),
           NativeError.InvalidGrant("DPoP proof is signed by a different key than the one the flow started with"),
         )
-        headers <- forwardedHeaders(request)
-        answer <- authClient.token(
-          clientId,
-          client.certificate,
-          formOf(
-            "grant_type" -> "authorization_code",
-            "code" -> code,
-            "redirect_uri" -> blob.redirectUri,
-            "code_verifier" -> blob.codeVerifier,
-          ),
-          headers,
+        grant = formOf(
+          "grant_type" -> "authorization_code",
+          "code" -> code,
+          "redirect_uri" -> blob.redirectUri,
+          "code_verifier" -> blob.codeVerifier,
         )
-      yield answer.toResponse
+        response <- relay(NativeAuthClient.Endpoint.Token, client, request, grant)
+      yield response
 
     override def refresh(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
@@ -207,18 +205,11 @@ object NativeService:
         refreshToken <- params.mandatory("refresh_token")
         scope <- params.first("scope")
         resources <- params.all("resource")
-        _ <- verifyProof(request, deviceUri(client.native, "token"), checkOwnNonce = false)
-        headers <- forwardedHeaders(request)
-        answer <- authClient.token(
-          client.id,
-          client.certificate,
-          formOf(
-            (List("grant_type" -> "refresh_token", "refresh_token" -> refreshToken) ++
-              scope.map("scope" -> _) ++ resources.map("resource" -> _))*,
-          ),
-          headers,
-        )
-      yield answer.toResponse
+        _ <- verifyProof(request, client.deviceUri(NativeAuthClient.Endpoint.Token), checkOwnNonce = false)
+        grant = List("grant_type" -> "refresh_token", "refresh_token" -> refreshToken) ++
+          scope.map("scope" -> _) ++ resources.map("resource" -> _)
+        response <- relay(NativeAuthClient.Endpoint.Token, client, request, formOf(grant*))
+      yield response
 
     override def revoke(clientId: String, request: Request): IO[NativeError | Throwable, Response] =
       for
@@ -226,15 +217,14 @@ object NativeService:
         params <- readParams(request)
         token <- params.mandatory("token")
         hint <- params.first("token_type_hint")
-        _ <- verifyProof(request, deviceUri(client.native, "revoke"), checkOwnNonce = false)
-        headers <- forwardedHeaders(request)
-        answer <- authClient.revoke(
-          client.id,
-          client.certificate,
-          formOf((List("token" -> token) ++ hint.map("token_type_hint" -> _))*),
-          headers,
-        )
-      yield answer.toResponse
+        _ <- verifyProof(request, client.deviceUri(NativeAuthClient.Endpoint.Revocation), checkOwnNonce = false)
+        revoked = List("token" -> token) ++ hint.map("token_type_hint" -> _)
+        response <- relay(NativeAuthClient.Endpoint.Revocation, client, request, formOf(revoked*))
+      yield response
+
+    /** Puts `form` to auth with the device's own proof, and gives the device auth's answer. */
+    private def relay(endpoint: NativeAuthClient.Endpoint, client: NativeClient, request: Request, form: Form): Task[Response] =
+      authClient.post(endpoint, client.caller, form, NativeAuthClient.deviceHeaders(request)).map(_.toResponse)
 
     // ---- clients -------------------------------------------------------------------------
 
@@ -307,7 +297,7 @@ object NativeService:
           .mapError(reason => RuntimeException(s"auth's /par answered an unreadable body: $reason"))
         now <- Clock.instant
         lifetime = pushed.expiresIn.min(client.native.blobTtl.toSeconds)
-        sealedBlob <- NativeBlob.seal(
+        sealedBlob <- sealerOf(client.native).seal(
           NativeBlob(
             version = NativeBlob.CurrentVersion,
             clientId = client.id,
@@ -317,8 +307,6 @@ object NativeService:
             redirectUri = authorization.redirectUri,
             expiresAt = now.getEpochSecond + lifetime,
           ),
-          sealingKey(client.native),
-          securityService,
         )
         body = StartResponse(
           clientId = client.id,
@@ -327,8 +315,8 @@ object NativeService:
           authorizationEndpoint = (config.versolaUrl / "authorize").encode,
           state = authorization.state,
           blob = sealedBlob,
-          tokenEndpoint = deviceUri(client.native, "token"),
-          revocationEndpoint = deviceUri(client.native, "revoke"),
+          tokenEndpoint = client.deviceUri(NativeAuthClient.Endpoint.Token),
+          revocationEndpoint = client.deviceUri(NativeAuthClient.Endpoint.Revocation),
         )
       yield Response.json(body.toJson).addHeader(Header.CacheControl.NoStore)
 
@@ -343,7 +331,7 @@ object NativeService:
         state <- params.mandatory("state")
         iss <- params.mandatory("iss")
         presented <- params.mandatory("blob")
-        blob <- NativeBlob.open(presented, sealingKey(client.native), securityService)
+        blob <- sealerOf(client.native).open(presented)
           .mapError(_ => refuse("blob is not one this edge issued"))
         _ <- ensure(constantTimeEquals(blob.clientId, client.id), refuse("blob was issued for another client"))
         now <- Clock.instant
@@ -401,16 +389,6 @@ object NativeService:
     private def edgeAddressOf(path: Path): String =
       config.edgeUrl.copy(path = Path.empty, queryParams = QueryParams.empty, fragment = None).encode + path.encode
 
-    /** What the device signs its token and revocation proofs for: auth's mutual-TLS listener as auth names it. */
-    private def deviceUri(native: EdgeConfig.Native, endpoint: String): String =
-      withoutTrailingSlash(native.externalUrl.encode) + "/" + endpoint
-
-    /** What auth is shown of the device's headers: its proof and its idempotency key, each as sent. */
-    private def forwardedHeaders(request: Request): IO[NativeError, Headers] =
-      ZIO.succeed(
-        Headers(request.headers.toList.filter(h => NativeAuthClient.ForwardedHeaders(h.headerName.toLowerCase))),
-      )
-
     // ---- small helpers -------------------------------------------------------------------
 
     /** The form of a request, as zio-http reads it. */
@@ -425,7 +403,8 @@ object NativeService:
     private def ensure(holds: Boolean, otherwise: => NativeError): IO[NativeError, Unit] =
       ZIO.cond(holds, (), otherwise)
 
-    private def sealingKey(native: EdgeConfig.Native): SecretKey = SecretKeySpec(native.blobKey, "AES")
+    private def sealerOf(native: EdgeConfig.Native): NativeBlob.Sealer =
+      NativeBlob.Sealer(SecretKeySpec(native.blobKey, "AES"), securityService)
 
     /** RFC 7636 §4.2 `S256`, the only method FAPI 2.0 §5.3.2.2 admits. */
     private def s256(verifier: String): String =

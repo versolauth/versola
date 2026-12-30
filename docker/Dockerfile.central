@@ -5,7 +5,7 @@
 # the already-built application onto a bare JRE. Migrations come straight from the checkout (they're
 # source files, not build output), no staging needed for those.
 #
-# Pinned by digest, not just `:25-jre` -- a floating tag would let an
+# Pinned by digest, not just `:27-jre` -- a floating tag would let an
 # upstream Temurin update silently change what a given Versola release
 # runs on, defeating the point of pinning the runtime at all. Bump this
 # deliberately when a new Java 27 patch/point release is wanted, not by
@@ -14,14 +14,19 @@
 # See Dockerfile.auth's comment on the diagnostics-tools stage below: jcmd is
 # absent from a `-jre` image entirely, and this draws it (and jdk.attach) out
 # of a full JDK's jmods once, independently pinned from the runtime image.
-FROM eclipse-temurin:27_35-jdk@sha256:473d02d477a8152a05dc42fde10b965754f1863d45e586a97763ef298965c48b AS diagnostics-tools
+FROM eclipse-temurin:27-jdk@sha256:aa7488aba88894cbf34bd8f278353741e7382aaa8e53599a21b74dde45bf5351 AS diagnostics-tools
 RUN "$JAVA_HOME/bin/jlink" \
       --module-path "$JAVA_HOME/jmods" \
       --add-modules jdk.jcmd,jdk.attach \
       --strip-debug --no-man-pages --no-header-files --compress=2 \
       --output /opt/diagnostics-jdk
 
-FROM eclipse-temurin:27_35-jre@sha256:0dd0465f90d398fa3226b56a3973f5d3c47ac323934dceebdab45ac8910bee6e
+FROM eclipse-temurin:27-jre@sha256:e75a6c838b4ae25e225bd1c3d9cec1e705a2f451ab766b14315b93882623267d
+
+# OS security fixes, and no pebble: see Dockerfile.auth.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y -o APT::Get::Always-Include-Phased-Updates=true upgrade \
+ && rm -rf /var/lib/apt/lists/* /usr/bin/pebble
 
 # See Dockerfile.auth: not merged into $JAVA_HOME, which has no jdk.jcmd of
 # its own to re-link against.

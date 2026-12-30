@@ -16,19 +16,32 @@ object ProxyPathWireSpec extends ZIOSpecDefault:
 
   private val prefix = "/api/"
 
-  /** An upstream that answers every request and keeps its request lines. */
+  /** An upstream that answers every request and keeps its request lines. Each connection is served by a fiber of its own: the client's
+    * pool opens more connections than it uses, and one that is accepted first and never written to must not hold up the one that is.
+    */
   private def recordingUpstream: ZIO[Scope, Throwable, (Int, Ref[Vector[String]])] =
     for
       socket <- ZIO.acquireRelease(ZIO.attempt(ServerSocket(0)))(socket => ZIO.attempt(socket.close()).ignore)
       lines <- Ref.make(Vector.empty[String])
-      _ <- ZIO.attemptBlocking:
-        val connection = socket.accept()
-        val requestLine = BufferedReader(InputStreamReader(connection.getInputStream, StandardCharsets.ISO_8859_1)).readLine()
-        Unsafe.unsafe(unsafe ?=> Runtime.default.unsafe.run(lines.update(_ :+ requestLine)).getOrThrow())
-        connection.getOutputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
-        connection.close()
-      .forever.ignore.forkDaemon
+      _ <- ZIO.attemptBlocking(socket.accept())
+        .flatMap(connection => answer(connection, lines).forkScoped)
+        .forever.ignore.forkDaemon
     yield (socket.getLocalPort, lines)
+
+  /** Keeps the request line of `connection` and answers; a connection closed with no request on it leaves no line. */
+  private def answer(connection: Socket, lines: Ref[Vector[String]]): UIO[Unit] =
+    val close = ZIO.attempt(connection.close()).ignore
+    val requestLine = ZIO.attemptBlockingCancelable(
+      Option(BufferedReader(InputStreamReader(connection.getInputStream, StandardCharsets.ISO_8859_1)).readLine()),
+    )(close)
+    requestLine.some
+      .flatMap: line =>
+        // Kept before the answer goes out: the test reads the lines once the request has been answered.
+        lines.update(_ :+ line) *> ZIO.attemptBlocking(
+          connection.getOutputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1)),
+        ).asSomeError
+      .ignore
+      .ensuring(close)
 
   private def send(port: Int, target: String): Task[Unit] =
     ZIO.attemptBlocking:

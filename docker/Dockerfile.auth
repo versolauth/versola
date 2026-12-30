@@ -5,11 +5,14 @@
 # the already-built application onto a bare JRE. Migrations come straight from the checkout (they're
 # source files, not build output), no staging needed for those.
 #
-# Pinned by digest, not just `:25-jre` -- a floating tag would let an
+# Pinned by digest, not just `:27-jre` -- a floating tag would let an
 # upstream Temurin update silently change what a given Versola release
 # runs on, defeating the point of pinning the runtime at all. Bump this
 # deliberately when a new Java 27 patch/point release is wanted, not by
 # surprise on a rebuild.
+#
+# Keep the plain `27-jre` form of the tag in front of the digest. Dependabot then proposes every new digest
+# weekly; it does not parse Temurin's `27_35` form, and an image pinned that way stopped getting updates.
 #
 # jcmd, for the NativeMemoryTracking diagnostic below (`jcmd 1 VM.native_memory
 # summary` under `docker exec`/`kubectl exec`): a `-jre` image is jlinked without
@@ -34,14 +37,24 @@ FROM scratch AS accp-arm64
 ADD --chmod=0644 --checksum=sha256:e03899f5cc33de706b5059a62107b5a3262dd2816d4295d998f0fb843db0c80d https://repo1.maven.org/maven2/software/amazon/cryptools/AmazonCorrettoCryptoProvider/2.5.0/AmazonCorrettoCryptoProvider-2.5.0-linux-aarch_64.jar /accp.jar
 FROM accp-${TARGETARCH} AS accp
 
-FROM eclipse-temurin:27_35-jdk@sha256:473d02d477a8152a05dc42fde10b965754f1863d45e586a97763ef298965c48b AS diagnostics-tools
+FROM eclipse-temurin:27-jdk@sha256:aa7488aba88894cbf34bd8f278353741e7382aaa8e53599a21b74dde45bf5351 AS diagnostics-tools
 RUN "$JAVA_HOME/bin/jlink" \
       --module-path "$JAVA_HOME/jmods" \
       --add-modules jdk.jcmd,jdk.attach \
       --strip-debug --no-man-pages --no-header-files --compress=2 \
       --output /opt/diagnostics-jdk
 
-FROM eclipse-temurin:27_35-jre@sha256:0dd0465f90d398fa3226b56a3973f5d3c47ac323934dceebdab45ac8910bee6e
+FROM eclipse-temurin:27-jre@sha256:e75a6c838b4ae25e225bd1c3d9cec1e705a2f451ab766b14315b93882623267d
+
+# Ubuntu publishes security fixes sooner than Temurin rebuilds its image, so the pinned digest alone ships
+# known vulnerabilities. This takes the OS packages as they are on the day of the build; only the JDK stays
+# exactly what the digest says. Phased updates are included because apt otherwise holds some of them back.
+#
+# /usr/bin/pebble is the service manager of Ubuntu's base image. Nothing here runs it, no package owns it (so
+# no upgrade can fix it), and the Go standard library compiled into it has vulnerabilities of its own.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get -y -o APT::Get::Always-Include-Phased-Updates=true upgrade \
+ && rm -rf /var/lib/apt/lists/* /usr/bin/pebble
 
 # Not merged into $JAVA_HOME: this JRE has no jdk.jcmd module of its own to
 # re-link against, so jcmd ships as the self-contained runtime `diagnostics-tools`

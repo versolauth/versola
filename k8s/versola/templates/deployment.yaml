@@ -33,18 +33,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /* Placement: the component's own value if set, otherwise global's. A replacement, not a merge. */}}
-      {{- with ($svc.nodeSelector | default $.Values.global.nodeSelector) }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with ($svc.tolerations | default $.Values.global.tolerations) }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with ($svc.affinity | default $.Values.global.affinity) }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
+      {{- with (include "versola.placement" (dict "root" $ "own" $svc) | trim) }}
+      {{- . | nindent 6 }}
       {{- end }}
       {{- with include "versola.priorityClassName" (dict "root" $ "name" $name "svc" $svc) }}
       priorityClassName: {{ . }}
