@@ -86,7 +86,15 @@ final class InMemoryUserMoves private (state: Ref[InMemoryUserMoves.State], faul
     change(userId, moveId, MovePhase.Leaving)(_.copy(departedAt = Some(now), updatedAt = now, notBefore = notBefore))
 
   override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
-    change(userId, moveId, from)(_.copy(phase = to, updatedAt = now, attempts = 0, error = None, notBefore = notBefore))
+    change(userId, moveId, from): m =>
+      m.copy(
+        phase = to,
+        updatedAt = now,
+        attempts = 0,
+        error = None,
+        notBefore = notBefore,
+        failures = if to == MovePhase.Done then 0 else m.failures,
+      )
 
   override def retry(
       userId: UserId,

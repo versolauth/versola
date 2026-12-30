@@ -283,6 +283,25 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           done.map(_.phase).contains(MovePhase.Done),
         )
       },
+      test("a call that is interrupted from inside (its connection went away under it) is a failed step: recorded, with a backoff, and tried again") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          // what the HTTP client does to a request whose connection it closes: the call ends as an interruption, not as a failure value
+          _ <- f.client.arrive.returnsZIO(_ => ZIO.interrupt)
+          _ <- begun(f)
+          _ <- f.processor.processOnce
+          waiting <- f.moves.find(userId)
+          _ <- f.client.arrive.succeedsWith(())
+          _ <- TestClock.adjust(settings.maxBackoff + 1.second)
+          _ <- f.processor.processOnce
+          done <- f.moves.find(userId)
+        yield assertTrue(
+          // not left leased with nothing written, to be found again only when the lease ran out
+          waiting.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Exported, 1, Some(MoveError.ArriveFailed))),
+          done.map(_.phase).contains(MovePhase.Done),
+        )
+      },
       test("a pass that is interrupted ends its lease: the instance that follows claims the move at once, and not when the lease runs out") {
         for
           f <- fixture

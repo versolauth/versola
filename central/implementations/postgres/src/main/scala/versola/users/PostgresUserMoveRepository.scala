@@ -132,7 +132,10 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
   override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.transactMeasured("advance-user-move"):
       boundLockWait()
-      val advanced = sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
+      // a move that ends well ends the failures in a row: the row says so itself, not only the next move of the user
+      val endsFailures = to == MovePhase.Done
+      val advanced = sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore,
+                                  failures = CASE WHEN $endsFailures THEN 0 ELSE failures END
                            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}
                            RETURNING rebalance_id""".returning[Option[UUID]].run()
       if to == MovePhase.Done || to == MovePhase.Failed then advanced.flatten.foreach(settleEnded)

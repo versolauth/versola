@@ -92,6 +92,9 @@ object UserMoveProcessor:
   /** The source's rows went on changing for longer than the move may chase them: not a failure of a call, and not retried. */
   private[users] case object SourceChangedError extends RuntimeException("the user's rows at the source kept changing")
 
+  /** A call of a step was interrupted from inside it before it ended (see `at`): a failure of the step like a call that failed. */
+  private[users] case object CallInterrupted extends RuntimeException("the call was interrupted before it ended")
+
   /** Another instance took the move over (it abandoned it, or finished the step) or the target says it discarded the arrival: this
     * instance stops, and neither retries nor records anything, because what it would write is guarded by a phase that is gone. */
   private[users] case object MoveTakenOver extends RuntimeException("the move is not at the phase this instance saw")
@@ -432,7 +435,17 @@ object UserMoveProcessor:
         case MovePhase.Done | MovePhase.Failed => ZIO.none
       run.catchAll(failed => failure(failed, held).as(None))
 
-    private def at[A](step: Step, move: UserMove)(effect: Task[A]): IO[StepFailed, A] = effect.mapError(StepFailed(step, _, move))
+    /** `effect` as a step of `move`: what it fails with is the failure of the step. So is an interruption that comes from inside it (the HTTP
+      * client ends a call by interrupting it when its connection goes away under it): it is not a failure value, and left as it is it would pass
+      * every handler of the step, be logged as a move that could not be worked on and leave the move leased with nothing recorded, to be tried
+      * again only when the lease ran out. An interruption of this fiber itself (the instance is stopping) never reaches a handler, so it is not
+      * mistaken for one. */
+    private def at[A](step: Step, move: UserMove)(effect: Task[A]): IO[StepFailed, A] =
+      effect.catchAllCause: cause =>
+        cause.failureOrCause match
+          case Left(error) => ZIO.fail(StepFailed(step, error, move))
+          case Right(inner) if inner.isInterruptedOnly => ZIO.fail(StepFailed(step, CallInterrupted, move))
+          case Right(defect) => ZIO.refailCause(defect)
 
     /** The move as it is stored now is still at `phase` with this id: an instance that lost the move to another (one abandoned it
       * while this one was about to deliver) stops before it delivers or keeps. What the target does with a discarded move id is

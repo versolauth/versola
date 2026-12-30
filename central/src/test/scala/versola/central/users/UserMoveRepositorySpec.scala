@@ -619,7 +619,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           going.contains(2),
         )
       },
-      test("the failures in a row begin again at 0 with a move an administrator starts, and with the move after one that finished") {
+      test("the failures in a row begin again at 0 with a move an administrator starts, and when a move finishes") {
         for
           _ <- placed(env, u1, kz1)
           _ <- placed(env, u2, kz1)
@@ -647,8 +647,8 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
         yield assertTrue(
           failed == List(Some(1), Some(1)),
           byAdmin.contains(0),
-          // a finished move keeps what it began with: it is the next one that begins again
-          done.contains((MovePhase.Done, 1)),
+          // a finished move says so itself: a list of moves does not show a failure against a user who was moved
+          done.contains((MovePhase.Done, 0)),
           afterDone.contains(0),
         )
       },
