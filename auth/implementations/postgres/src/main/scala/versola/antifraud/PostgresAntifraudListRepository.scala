@@ -213,9 +213,11 @@ class PostgresAntifraudListRepository(xa: TransactorZIO, previewTimeout: Duratio
       xa.transactMeasured("add-antifraud-list-hits"):
         // One statement for each group of hits, in one message with the limit. A statement updates a row once, so the hits of one entry are
         // added together first (the counts summed, the latest instant): what the hits one after the other would have left.
-        val total =
-          hits.groupMapReduce(_.id)(identity)((a, b) => ListHit(a.id, a.count + b.count, if b.lastAt.isAfter(a.lastAt) then b.lastAt else a.lastAt))
-        val updates = total.values.toList.grouped(HitsPerStatement).toList.map: group =>
+        val total = hits.groupMapReduce(_.id)(identity): (a, b) =>
+          ListHit(id = a.id, count = a.count + b.count, lastAt = if b.lastAt.isAfter(a.lastAt) then b.lastAt else a.lastAt)
+        // In the order of the ids, so that two instances that flush the same entries lock their rows in the same order, chunk by chunk, and
+        // do not wait for each other in turn.
+        val updates = total.values.toList.sortBy(_.id).grouped(HitsPerStatement).toList.map: group =>
           val rows = group.map(hit => sql"(${hit.id}::uuid, ${hit.count}::bigint, ${hit.lastAt}::timestamptz)")
           Step.update(sql"""
             UPDATE af_list_entry

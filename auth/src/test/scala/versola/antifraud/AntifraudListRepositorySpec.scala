@@ -213,6 +213,14 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
           counted <- repository.hits(List(e.id))
         yield assertTrue(counted == List(ListHit(e.id, 5, at.plusSeconds(10))))
       },
+      test("the same id twice in one call sums the counts and keeps the latest time, whichever of the two is later") {
+        val e = entry()
+        for
+          _ <- replace(List(e), 1)
+          _ <- repository.addHits(List(ListHit(e.id, 3, at.plusSeconds(10)), ListHit(e.id, 4, at)))
+          counted <- repository.hits(List(e.id))
+        yield assertTrue(counted == List(ListHit(e.id, 7, at.plusSeconds(10))))
+      },
       test("hits leaves out an entry that never matched and an id the copy does not have") {
         val hit = entry(value = "hit")
         val quiet = entry(value = "quiet")
