@@ -1,7 +1,7 @@
 package versola.edge.nativeapp
 
 import versola.edge.model.EdgeId
-import versola.edge.{ClientCertificateFiles, EdgeConfig}
+import versola.edge.{CellTable, ClientCertificateFiles, EdgeConfig}
 import versola.util.{PrivateClientCertificate, PrivateKeyUtil, Secret, TestCertificates}
 import zio.*
 import zio.http.*
@@ -149,7 +149,7 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
     for
       files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
       http <- Client.default.build.map(_.get[Client])
-    yield NativeAuthClient.Impl(http, edgeConfig(listening, pins, pathPrefix, host), files)
+    yield NativeAuthClient.Impl(http, edgeConfig(listening, pins, pathPrefix, host), files, CellTable.empty)
 
   private def secured[A](use: Listening => ZIO[Scope, Throwable, A]) = ZIO.scoped(listener.flatMap(use))
 
@@ -279,7 +279,7 @@ object NativeAuthClientHandshakeSpec extends ZIOSpecDefault:
           http <- Client.default.build.map(_.get[Client])
           files <- ClientCertificateFiles.live.build.map(_.get[ClientCertificateFiles])
           bare = edgeConfig(listening, Set.empty).copy(native = None)
-          client = NativeAuthClient.Impl(http, bare, files)
+          client = NativeAuthClient.Impl(http, bare, files, CellTable.empty)
           outcome <-
             client.post(NativeAuthClient.Endpoint.PushedAuthorization, callerWith(clientCertificate), form("scope" -> "openid"), Headers.empty).exit
         yield assertTrue(outcome.causeOption.flatMap(_.failureOption).contains(NativeAuthClient.NotConfigured))

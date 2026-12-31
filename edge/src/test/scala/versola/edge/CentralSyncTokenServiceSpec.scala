@@ -39,7 +39,7 @@ object CentralSyncTokenServiceSpec extends ZIOSpecDefault:
     com.nimbusds.jose.jwk.JWKSet(
       com.nimbusds.jose.jwk.RSAKey.Builder(keyPair.getPublic.asInstanceOf[RSAPublicKey])
         .keyID(keyId)
-        .algorithm(com.nimbusds.jose.JWSAlgorithm.RS256)
+        .algorithm(com.nimbusds.jose.JWSAlgorithm.PS256)
         .keyUse(com.nimbusds.jose.jwk.KeyUse.SIGNATURE)
         .build(),
     ),

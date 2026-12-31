@@ -33,6 +33,12 @@ trait ConfigSnapshot:
     * A 5xx answer fails with [[ConfigSnapshot.SourceFailed]] rather than being passed on: central
     * is there but cannot serve the configuration, which is a case the snapshot stands in for.
     * Any other unsuccessful answer is passed on as it is.
+    *
+    * A `304` to a request that carried `If-None-Match` is the source confirming that what the
+    * caller holds, which is the last body recorded here, is still current: the record is kept
+    * as it is and its save time moves to now, so that its age keeps bounding how long ago the
+    * source last confirmed it, which on a system where nothing changes would otherwise grow
+    * without end. Any other non-success answer confirms nothing.
     */
   def through(request: Request)(fetch: ZIO[Scope, Throwable, Response]): ZIO[Scope, Throwable, Response]
 
@@ -97,7 +103,8 @@ object ConfigSnapshot:
     for
       saved <- Ref.make(Map.empty[String, Saved])
       serving <- Ref.make(false)
-    yield Impl(repository, deriveKey(keyMaterial), keyPrefix, saved, serving)
+      gate <- Semaphore.make(1)
+    yield Impl(repository, deriveKey(keyMaterial), keyPrefix, saved, serving, gate)
 
   /** One HMAC step with a fixed label, so that the stored MACs are under a key of their own
     * rather than the raw material the service uses elsewhere.
@@ -115,6 +122,8 @@ object ConfigSnapshot:
       keyPrefix: String,
       saved: Ref[Map[String, Saved]],
       serving: Ref[Boolean],
+      // One write of a record at a time: a confirmation reads the record and writes it again, and must not land after a newer body.
+      gate: Semaphore,
   ) extends ConfigSnapshot:
 
     override def through(request: Request)(fetch: ZIO[Scope, Throwable, Response]): ZIO[Scope, Throwable, Response] =
@@ -129,6 +138,8 @@ object ConfigSnapshot:
             .catchAll(error => serving.get.flatMap(down => ZIO.fail(if down then SourceDown(recordKey, error) else error)))
             .flatMap: response =>
               if response.status.isServerError then ZIO.fail(SourceFailed(recordKey, response.status))
+              else if response.status == Status.NotModified && request.headers.get("If-None-Match").isDefined then
+                serving.set(false) *> confirm(recordKey).forkDaemon.as(response)
               else if !response.status.isSuccess then ZIO.succeed(response)
               else
                 response.body.asArray.flatMap: body =>
@@ -153,6 +164,9 @@ object ConfigSnapshot:
       * then missing until the next refresh.
       */
     private def save(recordKey: String, body: Array[Byte]): UIO[Unit] =
+      gate.withPermit(write(recordKey, body))
+
+    private def write(recordKey: String, body: Array[Byte]): UIO[Unit] =
       (for
         now <- Clock.instant.map(_.truncatedTo(ChronoUnit.MILLIS))
         digest = MessageDigest.getInstance("SHA-256").digest(body)
@@ -161,7 +175,23 @@ object ConfigSnapshot:
         _ <- ZIO.unless(confirmed):
           repository.save(Record(recordKey, body, now, mac(recordKey, now, body))) *>
             saved.update(_.updated(recordKey, Saved(digest, now)))
-      yield ()).catchAllCause(cause => ZIO.logWarningCause(s"Couldn't save the configuration snapshot of '$recordKey'", cause))
+      yield ()).catchAllCause: cause =>
+        // What is stored is no longer known to be the last body seen, so a `304` confirms nothing until the next body is saved.
+        saved.update(_ - recordKey) *> ZIO.logWarningCause(s"Couldn't save the configuration snapshot of '$recordKey'", cause)
+
+    /** The source said that the body it last gave is still current: the stored record, if it is that body, is written again with the
+      * time of now. Not more often than [[ConfirmInterval]], as for an unchanged body. Never fails the request it is part of. */
+    private def confirm(recordKey: String): UIO[Unit] =
+      gate.withPermit:
+        (for
+          now <- Clock.instant.map(_.truncatedTo(ChronoUnit.MILLIS))
+          held <- saved.get.map(_.get(recordKey))
+          _ <- ZIO.foreachDiscard(held.filterNot(known => now.isBefore(known.savedAt.plus(ConfirmInterval)))): known =>
+            load(recordKey).flatMap: record =>
+              ZIO.when(MessageDigest.isEqual(MessageDigest.getInstance("SHA-256").digest(record.body), known.digest)):
+                repository.save(Record(recordKey, record.body, now, mac(recordKey, now, record.body))) *>
+                  saved.update(_.updated(recordKey, Saved(known.digest, now)))
+        yield ()).catchAllCause(cause => ZIO.logWarningCause(s"Couldn't confirm the configuration snapshot of '$recordKey'", cause))
 
     /** Covers the key and the save time as well as the body, so that a record can be neither
       * moved to another key nor made to look younger than it is.

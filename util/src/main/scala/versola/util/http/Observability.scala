@@ -1,6 +1,7 @@
 package versola.util.http
 
 import io.opentelemetry.api.trace.{SpanKind, StatusCode}
+import versola.util.RoutingKey
 import versola.util.audit.AuditContext
 import versola.util.audit.AuditContext.withAuditContext
 import versola.util.audit.AuditUnavailableException
@@ -82,20 +83,32 @@ object Observability:
   /** Refresh tokens are bearer credentials, so only a prefix long enough to correlate log
     * lines is kept. */
   def setRefreshToken(refreshToken: String): UIO[Unit] =
-    updateAuth(_.copy(refreshToken = Some(refreshToken.take(RefreshTokenPrefixLength))))
+    updateAuth(_.copy(refreshToken = Some(refreshTokenPrefix(refreshToken))))
 
   private val RefreshTokenPrefixLength = 9
+
+  /** The part of a presented refresh token that may be written down (a log line, an audit event): the first
+    * characters of the value behind its routing key. Taken from the whole string, every token a cell issues
+    * would yield the same `v1.<cell>` and correlate nothing. */
+  def refreshTokenPrefix(presented: String): String =
+    RoutingKey.strip(presented).take(RefreshTokenPrefixLength)
 
   /** Refresh token consumed by a `refresh_token` grant, i.e. the raw value exchanged for a
     * new one. A bearer credential like [[setRefreshToken]], so only a prefix is kept. */
   def setPreviousRefreshToken(refreshToken: String): UIO[Unit] =
-    updateAuth(_.copy(previousRefreshToken = Some(refreshToken.take(RefreshTokenPrefixLength))))
+    updateAuth(_.copy(previousRefreshToken = Some(refreshTokenPrefix(refreshToken))))
 
   /** Records the outcome of a request that ended in an error, under the `error` key. `code`
     * should come from a stable, closed vocabulary (e.g. `stepErrorKey`, `ErrorCode`) so it can
     * be used for alerting/metrics without risking unbounded cardinality. */
   def setError(code: String, description: Option[String] = None): UIO[Unit] =
     logContext.update(_.annotate(error, ErrorDetails(code, description)))
+
+  /** [[setError]] for a place that only draws an outcome another place decided: the code set where the decision was made says more than the one
+    * the person is shown (`handoff_unforwarded`, `user_leaving` behind the page's `service_unavailable`), so it is kept; `code` is recorded only
+    * when nothing was. */
+  def setErrorUnlessSet(code: String): UIO[Unit] =
+    logContext.update(context => if context.get(error).isDefined then context else context.annotate(error, ErrorDetails(code, None)))
 
   /** Fills in the antifraud context of the request currently being handled; like [[updateAuth]], called mid-flow as
     * the check and the outcome become known. */
@@ -257,6 +270,15 @@ object Observability:
   def handleErrors[Env](routes: Routes[Env, Throwable]): Routes[Env, Nothing] =
     routes.handleErrorZIO(errorResponse)
 
+  /** The answer of an internal endpoint (one only this deployment's own services reach, behind the service token) to a failure that says
+    * the database cannot be reached: the `503` without `Retry-After` of [[errorResponse]], and `{"error":"database_unavailable"}`, so that
+    * the service that called can tell this process from a proxy in front of it that answered `503` for its own reasons. Not for an endpoint
+    * a client reaches: a client is not told why a request could not be served. Recorded as [[errorResponse]] records it. */
+  def internalDatabaseUnavailable(failure: Throwable): UIO[Response] =
+    Observability.cause.set(Some(Cause.fail(failure))) *>
+      setError(DatabaseUnavailable.Code)
+        .as(Response.json(s"""{"error":"${DatabaseUnavailable.Code}"}""").status(Status.ServiceUnavailable))
+
   /** What a failure of a route is answered with, and recorded as: the mapping [[handleErrors]] applies. For a handler that has to
     * answer a failure itself because the response carries something of its own (edge's proxy and a rotated session cookie). */
   def errorResponse(error: Throwable): UIO[Response] =
@@ -273,6 +295,11 @@ object Observability:
       case AuditUnavailableException =>
         setError("audit_unavailable") *>
           ZIO.succeed(Response.status(Status.ServiceUnavailable).addHeader(Header.Custom("Retry-After", "1")))
+      // The database cannot be reached: nothing is wrong with the request, and nothing can be served. No `Retry-After`, so that whatever
+      // is in front reads it as a process to send no more to ([[DatabaseUnavailable]]). The cause is recorded as for any unhandled failure.
+      case ex: Throwable if DatabaseUnavailable.is(ex) =>
+        Observability.cause.set(Some(Cause.fail(ex))) *>
+          setError(DatabaseUnavailable.Code).as(Response.status(Status.ServiceUnavailable))
       case ex: Throwable => Observability.cause.set(Some(Cause.fail(ex))).as(Response.internalServerError)
 
   private def toLog(request: Request, masking: HttpObservabilityConfig.Server): UIO[HttpRequestLog] = {
@@ -527,6 +554,13 @@ object Observability:
 
   final val defaultClientBodyReadTimeout: Duration = 30.seconds
 
+  /** How long a connection of the shared client may carry no byte in either direction before the client closes it: zio-http's own
+    * default, named here because a call that waits longer than this for an answer never sees its own timeout. It fails at this
+    * point with the connection closed, which a caller that tells "did not answer" from "refused" has to read as the former
+    * (`AuthClient`'s calls of a user move do).
+    */
+  final val clientIdleTimeout: Duration = 50.seconds
+
   /** Resolves one of those bounds from its raw value (`None` when unset). Pure, so it can be tested without the environment. */
   def clientTimeout(raw: Option[String], default: Duration): Option[Duration] =
     raw.map(_.trim.toLowerCase) match
@@ -544,6 +578,7 @@ object Observability:
       ssl = Some(clientTrust),
       connectionTimeout = clientConnectTimeout,
       bodyReadTimeout = clientBodyReadTimeout,
+      idleTimeout = Some(clientIdleTimeout),
     )
 
   def clientConfig(poolSize: Int): ZClient.Config = clientConfig(ConnectionPoolConfig.Fixed(poolSize))
@@ -794,7 +829,7 @@ object Observability:
       /** Conversation step (`credential`, `otp`, `password`, ...) the request is currently on. */
       step: Option[String],
       userId: Option[String],
-      /** Id of the device/browser (`SSO_USER_AGENT_ID` cookie), stable across sessions. */
+      /** Id of the device/browser (`__Host-SSO_USER_AGENT_ID` cookie), stable across sessions. */
       userAgentId: Option[String],
       ip: Option[String],
       /** `jti` of the access token issued by the request. */

@@ -4,15 +4,16 @@ import versola.central.audit.{Audit, AuditedController, audited}
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellRegistry
 import versola.central.configuration.{ClaimResponse, CreateScopeRequest, GetAllScopesResponse, ScopeWithClaimsResponse, UpdateScopeRequest}
-import versola.central.{CentralConfig, authorizeBasic, authorizeInternal}
+import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.{EncoderOps, JsonCodec}
 import zio.schema.*
 
 object ScopeController extends AuditedController:
-  type Env = Tracing & OAuthScopeService & ResourceService & CentralConfig & EdgeService
+  type Env = Tracing & OAuthScopeService & ResourceService & CentralConfig & EdgeService & CellRegistry
 
   def endpoints = List(
     createScopeEndpoint,
@@ -48,7 +49,7 @@ object ScopeController extends AuditedController:
     (Method.GET / "configuration" / "scopes" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
         scopeService <- ZIO.service[OAuthScopeService]
-        _ <- authorizeInternal(request)
+        _ <- authorizeAuth(request)
         scopes <- scopeService.getAllScopes
         response = scopes.map { scope =>
           ScopeWithClaimsResponse(

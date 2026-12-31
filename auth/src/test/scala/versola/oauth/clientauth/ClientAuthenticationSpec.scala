@@ -112,6 +112,11 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     override def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean] =
       ZIO.fail(RuntimeException("no connection"))
 
+    override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
+      ZIO.fail(RuntimeException("no connection"))
+
+    override def isRecorded(clientId: String, jti: String): Task[Boolean] = ZIO.fail(RuntimeException("no connection"))
+
   /** Keeps the refusals the authenticator reports, as (client, reason, method). */
   private final class Reporter(seen: Ref[List[(String, String, String)]]) extends ClientAuthFailures:
     override def failed(clientId: String, reason: String, method: String): UIO[Unit] =

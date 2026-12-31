@@ -11,6 +11,9 @@ enum ResourceValidationError:
   case InvalidStepUpConditionExpression(endpointId: ResourceEndpointId, expression: String, message: String)
   case InvalidEndpointPath(endpointId: ResourceEndpointId)
 
+  /** The id, or the `resource` address, is already taken by another resource of the tenant: the one refusal that is `409`, not `400`. */
+  case ResourceConflict
+
   /** The endpoint's `rateLimit` breaks a rule of a rate limit policy; `message` names the rule. */
   case InvalidRateLimit(endpointId: ResourceEndpointId, message: String)
 

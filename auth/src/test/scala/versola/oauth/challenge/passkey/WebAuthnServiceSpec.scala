@@ -5,6 +5,7 @@ import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, Credent
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.{ClientId, PasskeySettings}
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.UnitSpecBase
 import zio.*
 import zio.json.*
@@ -304,6 +305,63 @@ object WebAuthnServiceSpec extends UnitSpecBase:
         id <- service.credentialIdFromResponse("not-json")
       yield assertTrue(id.isEmpty)
     },
+    // versolauth/versola#1048
+    suite("userFromResponse")(
+      test("reads the user a 16-byte userHandle names") {
+        val keyPair = VirtualAuthenticator.keyPair()
+        val response = VirtualAuthenticator.assertionResponse(
+          rpId = settings.rpId,
+          origin = settings.origins.head,
+          challenge = "AAAA",
+          credentialId = "cred-1".getBytes("UTF-8"),
+          userHandle = VirtualAuthenticator.userHandle(userId),
+          pub = keyPair.getPublic.asInstanceOf[java.security.interfaces.ECPublicKey],
+          priv = keyPair.getPrivate.asInstanceOf[java.security.interfaces.ECPrivateKey],
+        )
+        for
+          service <- ZIO.service[WebAuthnService].provide(
+            ZLayer.succeed(stub[PasskeyRepository]),
+            ZLayer.succeed(stub[OAuthConfigurationService]),
+            WebAuthnService.live,
+          )
+          found <- service.userFromResponse(response)
+        yield assertTrue(found == Some(userId))
+      },
+      test("is None when the userHandle is not 16 bytes") {
+        val response =
+          """{"id":"Y3JlZC0xMjM","rawId":"Y3JlZC0xMjM","response":{"clientDataJSON":"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQUFBQSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3QifQ","authenticatorData":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAAAAA","signature":"Y3JlZC0xMjM","userHandle":"Y3JlZC0xMjM"},"type":"public-key","clientExtensionResults":{}}"""
+        for
+          service <- ZIO.service[WebAuthnService].provide(
+            ZLayer.succeed(stub[PasskeyRepository]),
+            ZLayer.succeed(stub[OAuthConfigurationService]),
+            WebAuthnService.live,
+          )
+          found <- service.userFromResponse(response)
+        yield assertTrue(found.isEmpty)
+      },
+      test("is None when the response has no userHandle") {
+        val response =
+          """{"id":"Y3JlZC0xMjM","rawId":"Y3JlZC0xMjM","response":{"clientDataJSON":"eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQUFBQSIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3QifQ","authenticatorData":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAAAAA","signature":"Y3JlZC0xMjM"},"type":"public-key","clientExtensionResults":{}}"""
+        for
+          service <- ZIO.service[WebAuthnService].provide(
+            ZLayer.succeed(stub[PasskeyRepository]),
+            ZLayer.succeed(stub[OAuthConfigurationService]),
+            WebAuthnService.live,
+          )
+          found <- service.userFromResponse(response)
+        yield assertTrue(found.isEmpty)
+      },
+      test("is None, and does not fail, for garbage") {
+        for
+          service <- ZIO.service[WebAuthnService].provide(
+            ZLayer.succeed(stub[PasskeyRepository]),
+            ZLayer.succeed(stub[OAuthConfigurationService]),
+            WebAuthnService.live,
+          )
+          found <- service.userFromResponse("not-json")
+        yield assertTrue(found.isEmpty)
+      },
+    ),
     test("finishRegistration fails if repository insert fails") {
       val repository = stub[PasskeyRepository]
       val configService = stub[OAuthConfigurationService]
@@ -665,6 +723,41 @@ object WebAuthnServiceSpec extends UnitSpecBase:
         _ <- repository.updateUsage.failsWith(new RuntimeException("db unavailable"))
         result <- service.finishAssertion(settings, ceremony.request, response).exit
       yield assert(result)(fails(isSubtype[WebAuthnError.CeremonyFailed](anything)))
+    },
+
+    // The usage of a passkey is a write of the user's rows: refused because their move began after the check, it is the typed refusal and
+    // not a failed ceremony, so that nothing is counted against the credential (versolauth/versola#1051).
+    test("finishAssertion fails with UserAway, not CeremonyFailed, when updateUsage is refused for a user who is leaving or has moved") {
+      val repository = stub[PasskeyRepository]
+      val configService = stub[OAuthConfigurationService]
+      val keyPair = VirtualAuthenticator.keyPair()
+      val pub = keyPair.getPublic.asInstanceOf[java.security.interfaces.ECPublicKey]
+      val priv = keyPair.getPrivate.asInstanceOf[java.security.interfaces.ECPrivateKey]
+      val credId = CredentialId("test-credential-7".getBytes("UTF-8"))
+      val record = passkeyRecord(credId, userId).copy(publicKey = VirtualAuthenticator.publicKeyCose(pub))
+
+      for
+        service <- ZIO.service[WebAuthnService].provide(
+          ZLayer.succeed(repository),
+          ZLayer.succeed(configService),
+          WebAuthnService.live,
+        )
+        ceremony <- service.startAssertion(settings)
+        challenge = VirtualAuthenticator.extractChallenge(ceremony.publicKeyOptions)
+        response = VirtualAuthenticator.assertionResponse(
+          rpId = settings.rpId,
+          origin = settings.origins.head,
+          challenge = challenge,
+          credentialId = credId,
+          userHandle = VirtualAuthenticator.userHandle(userId),
+          pub = pub,
+          priv = priv,
+        )
+        _ <- repository.findByCredentialId.succeedsWith(Vector(record))
+        _ <- repository.findByCredentialIdAndUser.succeedsWith(Some(record))
+        _ <- repository.updateUsage.failsWith(DepartureRefusal.Moved("kz-2"))
+        result <- service.finishAssertion(settings, ceremony.request, response).exit
+      yield assert(result)(fails(equalTo(WebAuthnError.UserAway(DepartureRefusal.Moved("kz-2")))))
     },
 
     // repository.findByCredentialIdAndUser also backs the RP's own signature-verification lookup

@@ -728,7 +728,9 @@ object RateLimiterSpec extends ZIOSpecDefault:
     pool.awaitTermination(60, TimeUnit.SECONDS)
     admitted.get
 
-  /** The same, for a stretch of wall-clock time. */
+  /** The same, for a stretch of wall-clock time. The stretch ends at a fixed instant, and a machine that stalls while the threads are started
+    * may reach it before any of them has run: every thread checks a few times whatever the clock says, so that the burst is always asked for
+    * and "nothing was admitted" cannot be the machine's doing. */
   private def hammerFor(threads: Int, millis: Long)(check: Int => RateDecision): Long =
     val admitted = new AtomicLong
     val pool = Executors.newFixedThreadPool(threads)
@@ -737,7 +739,10 @@ object RateLimiterSpec extends ZIOSpecDefault:
     (0 until threads).foreach: t =>
       pool.execute: () =>
         start.await()
-        while JavaSystem.nanoTime() < until do if check(t) == RateDecision.Allowed then admitted.incrementAndGet()
+        var checks = 0
+        while checks < 8 || JavaSystem.nanoTime() < until do
+          if check(t) == RateDecision.Allowed then admitted.incrementAndGet()
+          checks += 1
     start.countDown()
     pool.shutdown()
     pool.awaitTermination(60, TimeUnit.SECONDS)

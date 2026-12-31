@@ -136,9 +136,9 @@ ingress:
 resources:
   requests:
     cpu: 250m
-    memory: 1Gi
+    memory: 1280Mi
   limits:
-    memory: 1Gi
+    memory: 1280Mi
 
 preStopSleepSeconds: 5
 terminationGracePeriodSeconds: 30

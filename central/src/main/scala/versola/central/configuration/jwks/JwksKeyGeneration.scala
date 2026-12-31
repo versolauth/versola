@@ -48,7 +48,7 @@ object JwksKeyGeneration:
       encrypted <- securityService.encryptAes256(pkcs8, encryptionKey)
     yield Generated(
       kid = kid,
-      // RsaKeyPair publishes itself as RS256, being the shape edge assertions needed. The
+      // RsaKeyPair publishes itself as PS256, being what the services sign to one another with. The
       // `alg` is what a verifier goes by, so it is set from the algorithm asked for.
       jwk = withField(withField(publicJwk, "kid", kid), "alg", algorithm.toString),
       privateKey = Secret(encrypted),

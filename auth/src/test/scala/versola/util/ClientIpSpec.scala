@@ -27,6 +27,21 @@ object ClientIpSpec extends UnitSpecBase:
       val h = headers(XFF -> "2001:db8::bad, 2001:db8:0:1::7")
       assertTrue(ClientIp.from(h, "x-forwarded-for") == Some("2001:db8:0:1::7"))
     },
+    test("an address a proxy wrote with the port of the connection is the address") {
+      assertTrue(
+        ClientIp.from(headers("X-Real-IP" -> "203.0.113.7:41000"), "X-Real-IP") == Some("203.0.113.7"),
+        ClientIp.from(headers(XFF -> "198.51.100.99, [2001:db8::1]:443"), XFF) == Some("2001:db8::1"),
+        ClientIp.from(headers("X-Real-IP" -> "[2001:db8::1]"), "X-Real-IP") == Some("2001:db8::1"),
+      )
+    },
+    test("text that is not an address with a port is left as it is: an IPv6 address is not cut at a colon, and a name is not read") {
+      assertTrue(
+        ClientIp.from(headers("X-Real-IP" -> "2001:db8::1:443"), "X-Real-IP") == Some("2001:db8::1:443"),
+        ClientIp.from(headers("X-Real-IP" -> "unknown"), "X-Real-IP") == Some("unknown"),
+        ClientIp.from(headers("X-Real-IP" -> "host.example.com:443"), "X-Real-IP") == Some("host.example.com:443"),
+        ClientIp.from(headers("X-Real-IP" -> "[not an address]:1"), "X-Real-IP") == Some("[not an address]:1"),
+      )
+    },
     test("no header, an empty one, or empty list elements give no address") {
       assertTrue(
         ClientIp.from(Headers.empty, XFF).isEmpty,

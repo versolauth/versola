@@ -14,6 +14,9 @@ import zio.test.*
   * forwarded path, the surviving headers, and above all whether the browser's session cookie
   * stays on edge's side of the hop.
   */
+// The sign-in that edge carries from one cell to another (`X-Versola-Forward-Handoff` on what edge forwards and stripped from what a client sends, the `421`
+// directive followed once to the target cell's `/cell/handoff` and never shown to a browser, `/cell/handoff` not served at the issuer's address, in any
+// spelling of the path) is shown with two cells running, in `versola.e2e.flows.cells.CellStandSpec`.
 object EdgeProxySpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFixture & UpstreamStub & EdgeSession]:
 
   private val config = EdgeFixture.Config(
@@ -424,6 +427,26 @@ object EdgeProxySpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         seen <- stub.lastRequest
       yield assertTrue(!seen.flatMap(_.header("cookie")).exists(_.contains(EdgeApi.sessionCookieName)))
         .label("EDGE_SESSION is edge's own credential; an upstream that receives it could impersonate the browser")
+    },
+    test("the issuer's cookies do not leak to the upstream, where the issuer's address is the edge's") {
+      for
+        edgeApi <- edge
+        f <- fixture
+        stub <- upstream
+        _ <- stub.reset
+        established <- session
+        // What a browser sends when the issuer and the edge are one host: the issuer's cookies beside edge's own.
+        beside =
+          "__Host-SSO_SESSION=issuer-owned; __Host-SSO_CONVERSATION=issuer-owned; __Host-SSO_USER_AGENT_ID=issuer-owned; __Secure-SSO_HANDOFF=issuer-owned; other=keep-me"
+        auth = established.auth match
+          case EdgeAuth.Session(content) => EdgeAuth.Session(s"$content; $beside")
+          case other => other
+        _ <- edgeApi.proxy(Method.GET, f.resourceId, "/items", auth)
+        seen <- stub.lastRequest
+        cookie = seen.flatMap(_.header("cookie")).getOrElse("")
+      yield assertTrue(cookie.contains("other=keep-me")).label(s"a cookie that is nobody's in particular still reaches the upstream: '$cookie'") &&
+        assertTrue(!cookie.contains("SSO_"))
+          .label("the session at the issuer and a sign-in in progress are the issuer's; an upstream that receives them could use them there")
     },
     test("a public resource is called with the caller's own access token") {
       for

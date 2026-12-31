@@ -3,7 +3,7 @@ package versola.util
 import org.apache.commons.codec.digest.Blake3
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.params.Argon2Parameters
-import zio.{Clock, Semaphore, Task, UIO, URLayer, ZIO, ZLayer}
+import zio.{Chunk, Clock, Ref, Semaphore, Task, UIO, URLayer, ZIO, ZLayer}
 
 import java.security.interfaces.{ECPrivateKey, ECPublicKey, RSAPrivateKey, RSAPublicKey}
 import java.security.spec.ECGenParameterSpec
@@ -20,6 +20,12 @@ trait SecurityService:
   def encryptRsa(data: Array[Byte], key: PublicKey): Task[Array[Byte]]
   def decryptRsa(data: Array[Byte], key: PrivateKey): Task[Array[Byte]]
 
+  /** 32 fresh bytes for the AES-256 key of a hybrid ciphertext, drawn from the [[SecureRandom]] service like every other secret of this one.
+    * The trait cannot reach that service, so an implementer that composes hybrid encryption from the members above says where the bytes
+    * come from; one that does not is refused here, rather than drawing a key from a source nobody accounts for. */
+  protected def newSessionKeyBytes: UIO[Array[Byte]] =
+    ZIO.dieMessage("this SecurityService draws no session key: it has no SecureRandom, so it overrides newSessionKeyBytes or does not seal hybrid")
+
   /** RSA-OAEP-SHA256 caps a single [[encryptRsa]] call at `keySizeBytes - 66` bytes -- 190 for
     * the 2048-bit keys [[generateRsaKeyPair]] issues -- so anything registration lets grow
     * past that (an edge signing key's full JWK document, say) throws
@@ -27,16 +33,12 @@ trait SecurityService:
     *
     * Wraps a fresh AES-256 key with [[encryptRsa]] (32 bytes, always within the limit) and
     * encrypts the actual payload under it with [[encryptAes256]], so the RSA bound never
-    * applies to the caller's data at all. Composed from the four abstract members above, not
-    * a fifth one of its own -- an implementer that already satisfies this trait needs no
-    * change to pick this up.
+    * applies to the caller's data at all. Composed from the abstract members above and
+    * [[newSessionKeyBytes]]; [[SecurityService.Impl]] supplies the latter from its SecureRandom.
     */
   def encryptRsaHybrid(data: Array[Byte], key: PublicKey): Task[Array[Byte]] =
     for
-      sessionKeyBytes <- ZIO.attemptBlocking:
-        val bytes = new Array[Byte](32)
-        new java.security.SecureRandom().nextBytes(bytes)
-        bytes
+      sessionKeyBytes <- newSessionKeyBytes
       wrappedKey <- encryptRsa(sessionKeyBytes, key)
       encryptedPayload <- encryptAes256(data, new SecretKeySpec(sessionKeyBytes, "AES"))
     yield wrappedKey ++ encryptedPayload
@@ -59,6 +61,53 @@ trait SecurityService:
       payload <- decryptAes256(encryptedPayload, new SecretKeySpec(sessionKeyBytes, "AES"))
     yield payload
 
+  /** [[encryptRsaHybrid]] for the many values of one answer to one recipient: the session key is made and wrapped once, and every
+    * value is encrypted under it with a nonce of its own ([[encryptAes256]] draws one per call). Each result is a hybrid ciphertext
+    * like any other, wrapped key first, so [[decryptRsaHybrid]] reads it; a reader that expects many uses [[hybridOpener]] and
+    * unwraps the key once.
+    *
+    * Why: the private-key operation is the cost of this transport (about a millisecond), and a sync answer carries a secret for
+    * every client, so a cell paid it once per client on every refresh. The session key lives as long as the function that is
+    * returned: make one per answer and let it go. AES-GCM with random 96-bit nonces is good for far more messages under one key
+    * (NIST SP 800-38D: 2^32) than an answer has values.
+    */
+  def hybridSealer(key: PublicKey): Task[Array[Byte] => Task[Array[Byte]]] =
+    for
+      sessionKeyBytes <- newSessionKeyBytes
+      wrappedKey <- encryptRsa(sessionKeyBytes, key)
+      sessionKey = new SecretKeySpec(sessionKeyBytes, "AES")
+    yield (data: Array[Byte]) => encryptAes256(data, sessionKey).map(wrappedKey ++ _)
+
+  /** [[decryptRsaHybrid]] for the many values of one answer: a wrapped key that was already unwrapped is not unwrapped again, so an
+    * answer sealed with [[hybridSealer]] costs one private-key operation. Values that each carry a key of their own are read as
+    * well, each at its own cost. At most [[SecurityService.OpenerKeys]] session keys are held, for as long as the function that is
+    * returned: make one per answer and let it go.
+    */
+  def hybridOpener(key: PrivateKey): UIO[Array[Byte] => Task[Array[Byte]]] =
+    Ref.make(Map.empty[Chunk[Byte], Either[Throwable, SecretKey]]).map: unwrapped =>
+      (data: Array[Byte]) =>
+        for
+          rsaKeySize <- ZIO.attempt(key.asInstanceOf[RSAPrivateKey].getModulus.bitLength / 8)
+          _ <- ZIO.attempt {
+            if data.length <= rsaKeySize then
+              throw new IllegalArgumentException(
+                s"hybrid ciphertext of ${data.length} bytes is no longer than the $rsaKeySize-byte wrapped key",
+              )
+          }
+          (wrappedKey, encryptedPayload) = data.splitAt(rsaKeySize)
+          wrapped = Chunk.fromArray(wrappedKey)
+          known <- unwrapped.get.map(_.get(wrapped))
+          outcome <- known match
+            case Some(outcome) => ZIO.succeed(outcome)
+            case None =>
+              // A key that does not unwrap is remembered as well: an answer sealed to another key of the reader (the one before a
+              // switch) would otherwise cost a failed private-key operation for every value in it.
+              decryptRsa(wrappedKey, key).map(bytes => new SecretKeySpec(bytes, "AES"): SecretKey).either.tap: outcome =>
+                unwrapped.update(held => if held.sizeIs < SecurityService.OpenerKeys then held.updated(wrapped, outcome) else held)
+          sessionKey <- ZIO.fromEither(outcome)
+          payload <- decryptAes256(encryptedPayload, sessionKey)
+        yield payload
+
   def mac(secret: Secret, key: Array[Byte]): Task[MAC]
 
   def hashPassword(password: Secret, salt: Salt, pepper: Secret.Bytes16): Task[MAC]
@@ -69,6 +118,10 @@ trait SecurityService:
   def generateEcKeyPair: UIO[EcKeyPair]
 
 object SecurityService:
+  /** How many unwrapped session keys a [[SecurityService.hybridOpener]] holds: an answer sealed once needs one, and one per key
+    * the sender is switching between; values past that are read without being remembered. */
+  val OpenerKeys: Int = 8
+
   /** Used by services that never hash passwords (central, edge); auth passes its configured
     * `Argon2Config`.
     */
@@ -98,6 +151,8 @@ object SecurityService:
     s"${KeyIdTimestamp.format(now.atZone(ZoneOffset.UTC))}-${suffix.map(b => f"${b & 0xff}%02x").mkString}"
 
   class Impl(secureRandom: SecureRandom, hashingSemaphore: Semaphore, metrics: AdmissionMetrics = AdmissionMetrics.default) extends SecurityService:
+
+    override protected def newSessionKeyBytes: UIO[Array[Byte]] = secureRandom.nextBytes(32)
 
     private val Algorithm = "AES"
     private val Transformation = "AES/GCM/NoPadding"

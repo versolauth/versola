@@ -1,5 +1,6 @@
 package versola.central.antifraud
 
+import versola.central.configuration.topology.CellId
 import versola.central.users.UserId
 import versola.util.{JsonStringSchema, Patch}
 import zio.json.ast.Json
@@ -175,3 +176,39 @@ object VersionedAntifraudSettings:
       settings <- Json.Obj(obj.fields.filterNot((name, _) => name == "version")).as[AntifraudSettings]
       version <- obj.get("version").toRight("version is missing").flatMap(_.as[Long])
     yield VersionedAntifraudSettings(settings, version)
+
+/** What one cell applies in place of the settings, for the limits that belong to a cell: the velocity limits by address
+  * (`ip`, `asn`, `prefix`) and the SMS limits. A limit is counted in the cell, so the value is what the cell applies as it is; the
+  * settings are what every cell applies that has none of its own. A member that is absent leaves the settings' value for it, and a
+  * member that is present replaces it whole (a `smsLimits` replaces the default and every prefix of the settings). At least one
+  * member is present. The members are validated as the settings' are: central asks auth about the settings the cell would have. */
+@jsonNoExtraFields
+case class AntifraudCellLimits(
+    ip: Option[VelocityLimitDto],
+    asn: Option[VelocityLimitDto],
+    prefix: Option[VelocityLimitDto],
+    smsLimits: Option[SmsLimitsDto],
+) derives JsonCodec, Schema:
+  def isEmpty: Boolean = ip.isEmpty && asn.isEmpty && prefix.isEmpty && smsLimits.isEmpty
+
+  /** The settings a cell with these limits applies. */
+  def applyTo(settings: AntifraudSettings): AntifraudSettings =
+    settings.copy(
+      thresholds = settings.thresholds.copy(
+        ip = ip.getOrElse(settings.thresholds.ip),
+        asn = asn.getOrElse(settings.thresholds.asn),
+        prefix = prefix.getOrElse(settings.thresholds.prefix),
+      ),
+      smsLimits = smsLimits.getOrElse(settings.smsLimits),
+    )
+
+/** The override of one cell, as a read answers it and the store keeps it. */
+case class AntifraudCellOverride(cellId: CellId, limits: AntifraudCellLimits) derives JsonCodec, Schema
+
+/** Every override there is (the cells that have none are not in it). */
+case class AntifraudCellOverrides(cells: List[AntifraudCellOverride]) derives JsonCodec, Schema
+
+/** `userId` is the admin, which edge puts in from the verified token (see [[AntifraudSettingsController]]). */
+case class PutAntifraudCellLimitsRequest(cellId: CellId, limits: AntifraudCellLimits, userId: UserId) derives JsonCodec, Schema
+
+case class DeleteAntifraudCellLimitsRequest(cellId: CellId, userId: UserId) derives JsonCodec, Schema

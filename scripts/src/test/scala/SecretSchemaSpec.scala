@@ -25,11 +25,16 @@ object SecretSchemaSpec extends ZIOSpecDefault:
     "DPOP_NONCES_SECRET",
     "ANTIFRAUD_SUBJECT_SECRET",
     "JWT_PRIVATE_KEY",
-    "CENTRAL_SECRET_KEY",
+    "AUTH_SERVICE_PRIVATE_KEY",
+    "AUTH_SERVICE_KEY_ID",
+    "CENTRAL_SERVICE_PUBLIC_JWK",
   )
   private val centralKeys = Set(
-    "CENTRAL_SECRET_KEY",
+    "CENTRAL_SERVICE_PRIVATE_KEY",
+    "CENTRAL_SERVICE_KEY_ID",
+    "AUTH_SERVICE_PUBLIC_JWK",
     "CLIENT_SECRETS_SECRET",
+    "DIRECTORY_SECRET",
     "ACCOUNT_RESOURCE_SECRET",
     "CENTRAL_RESOURCE_SECRET",
     "UTILITY_CLIENT_PUBLIC_JWK",
@@ -139,6 +144,21 @@ object SecretSchemaSpec extends ZIOSpecDefault:
         val message = failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "edge", written))
         assertTrue(message.exists(_.contains("written twice: [EDGE_KEY_ID]")))
       },
+      test("a key the run's config leaves out (a further cell's bootstrap password) is expected not to be written") {
+        val written = (authKeys + "POSTGRES_PASSWORD").toList
+        val omitted = Set("ADMIN_BOOTSTRAP_PASSWORD")
+        assertTrue(failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written, omitted)).isEmpty)
+      },
+      test("a key declared omitted but written anyway is a mismatch, and so is the same run without the declaration") {
+        val written = (authKeys + "POSTGRES_PASSWORD").toList
+        val withIt =
+          failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written :+ "ADMIN_BOOTSTRAP_PASSWORD", Set("ADMIN_BOOTSTRAP_PASSWORD")))
+        val without = failureOf(SecretSchema.verifyKeys(SecretTarget.Vps, "auth", written))
+        assertTrue(
+          withIt.exists(_.contains("not in the schema: [ADMIN_BOOTSTRAP_PASSWORD]")),
+          without.exists(_.contains("not written: [ADMIN_BOOTSTRAP_PASSWORD]")),
+        )
+      },
       test("a key only vps and k8s write is a mismatch on docker-local") {
         val message = failureOf(SecretSchema.verifyKeys(SecretTarget.DockerLocal, "edge", (edgeKeys + "POSTGRES_PASSWORD").toList))
         assertTrue(message.exists(_.contains("not in the schema: [POSTGRES_PASSWORD]")))
@@ -167,6 +187,25 @@ object SecretSchemaSpec extends ZIOSpecDefault:
           SecretSchema.specs.forall(spec => spec.since >= 1 && spec.since <= SecretSchema.Revision),
         )
       },
+      test("the service keys of versolauth/versola#1050 appeared in revision 2, after the baseline") {
+        val serviceKeys = SecretSchema.specs.filter(_.group.exists(_.endsWith("-service-key")))
+        assertTrue(
+          SecretSchema.Revision >= 2,
+          serviceKeys.size == 6,
+          serviceKeys.forall(_.since == 2),
+          SecretSchema.specs.filter(_.name == "EDGE_PRIVATE_KEY").forall(_.since == 1),
+        )
+      },
+      test("the secret of central's directory of users appeared in revision 3, is central's alone and is 32 bytes") {
+        val directory = specNamed("DIRECTORY_SECRET")
+        assertTrue(
+          SecretSchema.Revision >= 3,
+          directory.since == 3,
+          directory.services == List("central"),
+          directory.size.contains(32),
+          directory.onMissing == OnMissing.GenerateOnFirstInstallOnly,
+        )
+      },
       // Added after 0.7.5, whose schema was revision 1: see the rule at SecretSchema.Revision.
       test("ANTIFRAUD_SUBJECT_SECRET is new in revision 2, and the revision has been raised for it") {
         assertTrue(
@@ -182,17 +221,24 @@ object SecretSchemaSpec extends ZIOSpecDefault:
         val holders = SecretSchema.Services.toSet + "utils"
         assertTrue(SecretSchema.specs.forall(_.services.forall(holders.contains)))
       },
-      test("groups are the three cross-service sets") {
+      test("groups are the five cross-service sets") {
         assertTrue(
+          membersOf("auth-service-key") == Set("AUTH_SERVICE_PRIVATE_KEY", "AUTH_SERVICE_KEY_ID", "AUTH_SERVICE_PUBLIC_JWK"),
+          membersOf("central-service-key") == Set("CENTRAL_SERVICE_PRIVATE_KEY", "CENTRAL_SERVICE_KEY_ID", "CENTRAL_SERVICE_PUBLIC_JWK"),
           membersOf("jwt") == Set("JWT_PRIVATE_KEY", "JWKS_JSON"),
           membersOf("edge-key") == Set("EDGE_PRIVATE_KEY", "EDGE_KEY_ID", "EDGE_PUBLIC_JWK"),
           membersOf("utils") == Set("UTILITY_CLIENT_PUBLIC_JWK", "UTILS_PRIVATE_KEY_JWK"),
-          SecretSchema.specs.flatMap(_.group).toSet == Set("jwt", "edge-key", "utils"),
+          SecretSchema.specs.flatMap(_.group).toSet == Set("jwt", "edge-key", "utils", "auth-service-key", "central-service-key"),
         )
       },
       test("values shared between services are listed once, with every service") {
         assertTrue(
-          specNamed("CENTRAL_SECRET_KEY").services == List("auth", "central"),
+          // each half of a service key is held by one service only: the private half where it signs, the public one where it verifies
+          specNamed("AUTH_SERVICE_PRIVATE_KEY").services == List("auth"),
+          specNamed("AUTH_SERVICE_PUBLIC_JWK").services == List("central"),
+          specNamed("CENTRAL_SERVICE_PRIVATE_KEY").services == List("central"),
+          specNamed("CENTRAL_SERVICE_PUBLIC_JWK").services == List("auth"),
+          !SecretSchema.specs.exists(_.name == "CENTRAL_SECRET_KEY"),
           specNamed("CLIENT_SECRETS_SECRET").services == List("auth", "central"),
           // vps: one Postgres host, one generated password for all three.
           onTarget(SecretTarget.Vps, "POSTGRES_PASSWORD").map(_.services) == List(List("auth", "central", "edge")),
@@ -228,6 +274,7 @@ object SecretSchemaSpec extends ZIOSpecDefault:
             "PASSWORDS_SECRET",
             "REFRESH_TOKENS_SECRET",
             "CLIENT_SECRETS_SECRET",
+            "DIRECTORY_SECRET",
             "CENTRAL_RESOURCE_SECRET",
             "EDGE_TOKEN_ENC_KEY",
             "JWT_PRIVATE_KEY",
@@ -235,6 +282,12 @@ object SecretSchemaSpec extends ZIOSpecDefault:
             "EDGE_PRIVATE_KEY",
             "EDGE_KEY_ID",
             "EDGE_PUBLIC_JWK",
+            "AUTH_SERVICE_PRIVATE_KEY",
+            "AUTH_SERVICE_KEY_ID",
+            "AUTH_SERVICE_PUBLIC_JWK",
+            "CENTRAL_SERVICE_PRIVATE_KEY",
+            "CENTRAL_SERVICE_KEY_ID",
+            "CENTRAL_SERVICE_PUBLIC_JWK",
             "UTILITY_CLIENT_PUBLIC_JWK",
             "UTILS_PRIVATE_KEY_JWK",
           ),
@@ -254,7 +307,6 @@ object SecretSchemaSpec extends ZIOSpecDefault:
             "EDGE_DPOP_NONCE_SALT",
             "EDGE_NATIVE_BLOB_KEY",
             "ACCESS_TOKENS_SECRET",
-            "CENTRAL_SECRET_KEY",
           ).forall(specNamed(_).onMissing == OnMissing.Generate),
           notGenerated.filter(_.onMissing == OnMissing.GenerateOnFirstInstallOnly).filter(_.name == "POSTGRES_PASSWORD")
             .map(_.targets) == List(Set(SecretTarget.Vps)),
@@ -286,6 +338,95 @@ object SecretSchemaSpec extends ZIOSpecDefault:
           SecretSchema.parseTarget("docker-local").contains(SecretTarget.DockerLocal),
           SecretSchema.parseTarget("vps").contains(SecretTarget.Vps),
           SecretSchema.parseTarget("k8s").contains(SecretTarget.K8s),
+        )
+      },
+    ),
+    suite("a further cell's secrets (CellSecrets)")(
+      // `CellFingerprints.Names` of `auth`, written out by hand (tools does not depend on auth): the secrets in it, by the environment name they travel under.
+      // The other three of its names are not secrets: password-hashing is a constant, issuer is --auth-url, mutual-tls-external-url is --mtls-domain.
+      test("the secrets central compares across cells are the ones copied") {
+        val fingerprinted = Map(
+          "passwords-secret" -> "PASSWORDS_SECRET",
+          "refresh-tokens-secret" -> "REFRESH_TOKENS_SECRET",
+          "sessions-secret" -> "SESSIONS_SECRET",
+          "session-cookie-secret" -> "SESSION_COOKIE_SECRET",
+          "user-agent-cookie-secret" -> "USER_AGENT_COOKIE_SECRET",
+          "antifraud-subject-secret" -> "ANTIFRAUD_SUBJECT_SECRET",
+        )
+        assertTrue(CellSecrets.Fingerprinted.toSet == fingerprinted.values.toSet, CellSecrets.Fingerprinted.size == 6)
+      },
+      test("every auth secret of every target is either shared with the first cell or the cell's own: a new one has to be classified") {
+        val own = Set(
+          "ACCESS_TOKENS_SECRET",
+          "AUTH_CODES_SECRET",
+          "CONVERSATION_COOKIE_SECRET",
+          "PAR_REQUESTS_SECRET",
+          "DPOP_NONCES_SECRET",
+          "AUTH_SERVICE_PRIVATE_KEY",
+          "AUTH_SERVICE_KEY_ID",
+          "POSTGRES_PASSWORD",
+          "ADMIN_BOOTSTRAP_PASSWORD",
+          // the same in every cell, but taken from the file central's key came in (--central-public-jwk-file), not from the first cell's secrets
+          "CENTRAL_SERVICE_PUBLIC_JWK",
+        )
+        val shared = CellSecrets.Names.toSet
+        assertTrue(
+          shared.intersect(own).isEmpty,
+          List(SecretTarget.DockerLocal, SecretTarget.Vps, SecretTarget.K8s).forall(target =>
+            SecretSchema.keysFor(target, "auth").diff(shared ++ own).isEmpty && shared.subsetOf(SecretSchema.keysFor(target, "auth")),
+          ),
+        )
+      },
+      test("the key pair and the database password of a cell are never taken from the first cell") {
+        assertTrue(
+          !CellSecrets.Names.exists(name => name.startsWith("AUTH_SERVICE") || name == "POSTGRES_PASSWORD" || name == "ADMIN_BOOTSTRAP_PASSWORD"),
+        )
+      },
+      test("an env file is read as KEY=value lines, the value being all after the first =") {
+        val parsed = CellSecrets.parse("# a comment\nJWT_PRIVATE_KEY=abc==\n\n  PASSWORDS_SECRET=xyz\nnot a pair\n")
+        assertTrue(parsed == Map("JWT_PRIVATE_KEY" -> "abc==", "PASSWORDS_SECRET" -> "xyz"))
+      },
+      test("what writeGeneratedSecrets writes is what is read back") {
+        val written = CellSecrets.Names.zipWithIndex.map((name, at) => name -> s"value-$at==")
+        val content = written.map((k, v) => s"$k=$v").mkString("\n") + "\nAUTH_SERVICE_KEY_ID=auth-kz-1\n"
+        assertTrue(CellSecrets.sharedFrom(content, "auth.generated-secrets.env") == written.toMap)
+      },
+      test("a file without some of them is refused, naming the keys and none of the values") {
+        val content = CellSecrets.Names.filterNot(Set("PASSWORDS_SECRET", "JWT_PRIVATE_KEY")).map(name => s"$name=very-secret-$name").mkString("\n") +
+          "\nJWT_PRIVATE_KEY=\n"
+        val message = failureOf(CellSecrets.sharedFrom(content, "first/auth.generated-secrets.env"))
+        assertTrue(
+          message.exists(_.contains("PASSWORDS_SECRET")),
+          message.exists(_.contains("JWT_PRIVATE_KEY")),
+          message.exists(!_.contains("REFRESH_TOKENS_SECRET")),
+          message.exists(!_.contains("very-secret")),
+          message.exists(_.contains("first/auth.generated-secrets.env")),
+        )
+      },
+      test("a file that cannot be read is named") {
+        val message = failureOf(CellSecrets.read("/nonexistent/auth.generated-secrets.env"))
+        assertTrue(message.exists(_.contains("cannot read --shared-secrets-from /nonexistent/auth.generated-secrets.env")))
+      },
+      test("a further cell of vps or k8s without the flag is refused with the flag named; docker-local and local are not") {
+        val vps = CellSecrets.problem(extraCell = true, hasShared = false, target = "vps")
+        val k8s = CellSecrets.problem(extraCell = true, hasShared = false, target = "k8s")
+        assertTrue(
+          vps.exists(_.contains("--shared-secrets-from")),
+          vps.exists(_.contains("cell_settings_differ")),
+          vps.exists(_.contains("PASSWORDS_SECRET")),
+          k8s.exists(_.contains("target k8s")),
+          CellSecrets.problem(extraCell = true, hasShared = false, target = "docker-local").isEmpty,
+          CellSecrets.problem(extraCell = true, hasShared = false, target = "local").isEmpty,
+          CellSecrets.required(extraCell = true, target = "vps"),
+          !CellSecrets.required(extraCell = false, target = "vps"),
+        )
+      },
+      test("with the flag a further cell is accepted, and a first cell given the flag is refused") {
+        assertTrue(
+          CellSecrets.problem(extraCell = true, hasShared = true, target = "k8s").isEmpty,
+          CellSecrets.problem(extraCell = true, hasShared = true, target = "vps").isEmpty,
+          CellSecrets.problem(extraCell = false, hasShared = true, target = "k8s").exists(_.contains("--central-public-jwk-file")),
+          CellSecrets.problem(extraCell = false, hasShared = false, target = "k8s").isEmpty,
         )
       },
     ),
@@ -324,7 +465,7 @@ object SecretSchemaSpec extends ZIOSpecDefault:
           SecretSchema.problems(List(rsa)) == Nil,
           SecretSchema.problems(List(rsa.copy(size = Some(2048)))).exists(_.contains("takes no size")),
           SecretSchema.specs.filter(_.tpe == SecretType.RsaPrivateKey).map(s => (s.name, s.size)) ==
-            List(("EDGE_PRIVATE_KEY", None)),
+            List(("AUTH_SERVICE_PRIVATE_KEY", None), ("CENTRAL_SERVICE_PRIVATE_KEY", None), ("EDGE_PRIVATE_KEY", None)),
         )
       },
       // JWT_PRIVATE_KEY is EC from gen-env but may still be RSA in an existing store, so its type

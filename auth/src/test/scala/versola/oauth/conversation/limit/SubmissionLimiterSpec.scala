@@ -134,6 +134,47 @@ object SubmissionLimiterSpec extends UnitSpecBase:
     }
 
   val spec = suite("SubmissionLimiter")(
+    suite("the key of a subject")(
+      test("every casing of one address is one subject: it is charged, read, and reset under the same key") {
+        val env = Env()
+        val spellings = List("User@Example.com", "USER@EXAMPLE.COM", "user@example.COM", "user@example.com")
+        for
+          _ <- env.configService.getSubmissionLimits.succeedsWith(limits)
+          _ <- env.configService.find.succeedsWith(Some(client))
+          now <- Clock.instant
+          bannedRecord = throttleRecord(Nil, Some(now.plusSeconds(300)), now.plusSeconds(300))
+          _ <- env.throttleRepo.reserveAttempt.succeedsWith(granted(subject, LimitStatus.Allowed, now))
+          _ <- env.throttleRepo.recordAttempt.succeedsWith(LimitStatus.Allowed)
+          _ <- env.throttleRepo.find.succeedsWith(None)
+          _ <- env.throttleRepo.findAll.succeedsWith(Nil)
+          _ <- env.throttleRepo.findAllForSubjects.succeedsWith(List(bannedRecord))
+          _ <- env.throttleRepo.delete.succeedsWith(())
+          _ <- ZIO.foreachDiscard(spellings): spelling =>
+            env.limiter.tryAcquire(clientId, spelling, ChallengeType.OtpSubmit) *>
+              env.limiter.recordLimit(clientId, spelling, ChallengeType.OtpSubmit) *>
+              env.limiter.isBanned(clientId, spelling, ChallengeType.OtpSubmit) *>
+              env.limiter.statusFor(clientId, spelling, List(ChallengeType.OtpSubmit)) *>
+              env.limiter.reset(clientId, spelling, ChallengeType.OtpSubmit)
+          // The stored record is under the key, and is found for a subject spelled otherwise.
+          banned <- env.limiter.statusForSubjects(clientId, List("USER@example.com"), ChallengeType.OtpSubmit)
+          together <- env.limiter.recordLimitAll(clientId, spellings, ChallengeType.OtpSubmit)
+        yield assertTrue(
+          env.throttleRepo.reserveAttempt.calls.map(_._2).distinct == List(subject),
+          env.throttleRepo.recordAttempt.calls.map(_._2).distinct == List(subject),
+          env.throttleRepo.find.calls.map(_._2).distinct == List(subject),
+          env.throttleRepo.findAll.calls.map(_._2).distinct == List(subject),
+          env.throttleRepo.delete.calls.map(_._2).distinct == List(subject),
+          env.throttleRepo.findAllForSubjects.calls.map(_._2) == List(List(subject)),
+          banned == LimitStatus.Banned,
+          // Four spellings of one subject are one charge, not four.
+          env.throttleRepo.recordAttempt.calls.size == spellings.size + 1,
+          together == LimitStatus.Allowed,
+        )
+      },
+      test("a phone number and a user id are counted as they are") {
+        assertTrue(SubmissionLimiter.key("+4915123456789") == "+4915123456789", SubmissionLimiter.key("user-id-2") == "user-id-2")
+      },
+    ),
     suite("isBanned")(
       test("returns Allowed and skips lookups when no windows are configured") {
         val env = Env()

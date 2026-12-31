@@ -11,7 +11,7 @@ import zio.{Task, URLayer, ZIO, ZLayer}
   * validate the RFC 8707 `resource` request parameter. The response also carries the secrets
   * of auth's own internal resource (hard-coded resourceId `"auth"`, matching central's
   * `BootstrapService.authResourceId`),
-  * encrypted with the central secret key the same way as edge's resource sync (see
+  * encrypted to this auth's key (`central.privateKey`) the same way as edge's resource sync (see
   * [[ResourceSyncClient.decryptSecret]]), so auth can authenticate that resource without a
   * separately configured static secret.
   */
@@ -45,13 +45,14 @@ object ResourceSyncClient:
         response <- ZIO.scoped:
           centralSyncTokenService.syncRequest(Request.get(RegistryURL)).flatMap(_.bodyAs[RegistryResponse])
         records = response.resources.map(r => ResourceRecord(r.resourceId, r.tenantId, r.resource, r.audience, r.internal))
-        authSecrets <- ZIO.foreach(response.authResourceSecret.toList ++ response.authResourcePreviousSecret)(decryptSecret)
+        open <- securityService.hybridOpener(config.central.privateKey)
+        authSecrets <- ZIO.foreach(response.authResourceSecret.toList ++ response.authResourcePreviousSecret)(decryptSecret(open))
       yield SyncResult(records, authSecrets)
 
-    private def decryptSecret(value: String): Task[Secret] =
+    private def decryptSecret(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[Secret] =
       for
         encrypted <- ZIO.attempt(Base64.urlDecode(value))
-        decrypted <- securityService.decryptAes256(encrypted, config.central.secretKey)
+        decrypted <- open(encrypted)
       yield Secret(decrypted)
 
     private case class RegistryEntry(

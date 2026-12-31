@@ -10,7 +10,7 @@ import java.security.spec.PKCS8EncodedKeySpec
 import java.time.Instant
 import java.util.{Base64, Date, UUID}
 
-/** What edge's `CentralSyncTokenService` presents to central: `RS256` with the edge's own signing key, naming the
+/** What edge's `CentralSyncTokenService` presents to central: `PS256` with the edge's own signing key, naming the
   * edge in the `edge_id` header, and a `jti`, which central's verifier insists on. Built with Nimbus directly, since e2e has
   * no access to the services' own `JWT` helper. */
 object EdgeToken:
@@ -30,7 +30,7 @@ object EdgeToken:
         .issueTime(Date.from(now))
         .expirationTime(Date.from(now.plusSeconds(60)))
         .build()
-      val header = JWSHeader.Builder(JWSAlgorithm.RS256)
+      val header = JWSHeader.Builder(JWSAlgorithm.PS256)
         .keyID(keyId)
         .`type`(JOSEObjectType.JWT)
         .customParam("edge_id", edgeId)

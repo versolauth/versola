@@ -16,17 +16,20 @@ import versola.oauth.conversation.model.{AuthId, ConversationRecord, Conversatio
 import versola.oauth.conversation.otp.OtpService
 import versola.oauth.conversation.otp.model.SubmitOtpResult
 import versola.oauth.model.*
+import versola.oauth.revocation.RevocationCause
 import versola.oauth.session.model.*
 import versola.oauth.session.model.PriorSession
 import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.*
-import versola.user.{UserRepository, UserService}
+import versola.user.move.DepartureRefusal
+import versola.user.{UserDirectory, UserRepository, UserService}
 import versola.util.*
 import versola.util.audit.AuditOutcome
 import zio.*
 import zio.json.ast.Json
+import zio.logging.logContext
 import zio.prelude.NonEmptyList
 import zio.test.*
 
@@ -195,6 +198,12 @@ object ConversationServiceSpec extends UnitSpecBase:
   private val requestedScope = conversationRecord.scope
 
   /** Everything `issueCode` reaches for, so consent tests can assert on what it was handed. */
+  /** The prior session is ended outright, with the revocation a sign-in of another user records. */
+  private def invalidatesAsSuperseded(prior: Option[PriorSession], id: MAC.Of[SessionId]): Boolean =
+    prior.exists:
+      case PriorSession.Invalidate(ended, revocation) => ended == id && revocation.cause == RevocationCause.Superseded
+      case _: PriorSession.MigrateTokens => false
+
   private def issueCodeStubs(env: Env, vocabulary: Map[Acr, NonEmptyList[PassedAuthFactor]] = Map.empty) =
     for
       _ <- env.configService.getAcrVocabulary.succeedsWith(vocabulary)
@@ -208,6 +217,7 @@ object ConversationServiceSpec extends UnitSpecBase:
       _ <- env.securityService.mac.succeedsWith(MAC(Array.fill(32)(1.toByte)))
       _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
       _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+      _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
       _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
       _ <- env.conversationRepository.delete.succeedsWith(true)
       _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -382,7 +392,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.succeedsWith(newUser)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(
           result == RegistrationEntry.Registering(
             pending.copy(
@@ -395,6 +405,87 @@ object ConversationServiceSpec extends UnitSpecBase:
           env.userService.register.calls.map(_._3) == List(roleIds),
         )
       },
+      test(
+        "reports the cell that takes the address when the directory refuses a registration made in a cell that takes no users, and writes nothing",
+      ) {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val taking = RoutingKey.CellId.parse("kz-2").toOption.get
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.CellNotTaking(taking))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+        yield assertTrue(result == RegistrationEntry.NotTaking(Some(taking)), env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("reports that no cell takes users when the directory says so, and writes nothing") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.NoCellTakesUsers)
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+        yield assertTrue(result == RegistrationEntry.NotTaking(None), env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("an address claimed in another cell before its code was confirmed here is an outcome that names that cell, and writes nothing") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val elsewhere = RoutingKey.CellId.parse("kz-2").toOption.get
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserService.HomeCellElsewhere(elsewhere))
+          _ <- env.userService.registerHanded.failsWith(UserService.HomeCellElsewhere(elsewhere))
+          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+          handed <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+        yield assertTrue(
+          held == RegistrationEntry.HeldElsewhere(elsewhere),
+          handed == RegistrationEntry.HeldElsewhere(elsewhere),
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
+      },
+      test("does not take another failure of the registration for a refusal: a directory that is down fails") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(RuntimeException("central is down"))
+          down <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false).either
+        yield assertTrue(down.isLeft, env.conversationRepository.overwrite.calls.isEmpty)
+      },
+      test("a directory that does not answer the claim in time refuses the registration as unavailable under directory_timeout, and writes nothing") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.register.failsWith(UserDirectory.Timeout)
+          (result, code) <- logContext.locallyWith(identity)(
+            env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+              .zip(logContext.get.map(_.get(versola.util.http.Observability.error).map(_.code))),
+          )
+        yield assertTrue(
+          result == ConversationResult.ServiceUnavailable,
+          code.contains("directory_timeout"),
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
+      },
+      test("a handed registration goes through the create-only path, and a refusal of it is reported with nothing written") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        val newUser = UserRecord(userId, Some(email), None, None, Json.Obj(), None)
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
+          _ <- env.userService.registerHanded.failsWith(UserService.HandedRegistrationRefused("held"))
+          refused <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+          _ <- env.userService.registerHanded.succeedsWith(newUser)
+          _ <- env.conversationRepository.overwrite.succeedsWith(true)
+          created <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+        yield assertTrue(
+          refused == RegistrationEntry.Refused("held"),
+          created.isInstanceOf[RegistrationEntry.Registering],
+          env.userService.register.calls.isEmpty,
+          env.userService.registerHanded.calls.size == 2,
+          env.conversationRepository.overwrite.calls.size == 1,
+        )
+      },
       test("reports a write conflict when the conversation moved on") {
         val env = Env()
         val pending = registrationConversation.copy(registrationStep = Some(1))
@@ -403,7 +494,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.succeedsWith(newUser)
           _ <- env.conversationRepository.overwrite.succeedsWith(false)
-          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email))
+          result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(result == ConversationResult.WriteConflict)
       },
     ),
@@ -618,7 +709,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           sessionCalls = env.sessionRepository.create.calls
         yield assertTrue(
           result.isInstanceOf[ConversationResult.Complete],
-          sessionCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)),
+          invalidatesAsSuperseded(sessionCalls.head._5, priorSessionIdMac),
         )
       },
       test("invalidates the prior session when its user was not recorded") {
@@ -636,7 +727,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- issueCodeStubs(env)
           result <- env.service.finish(authId, record)
           sessionCalls = env.sessionRepository.create.calls
-        yield assertTrue(sessionCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+        yield assertTrue(invalidatesAsSuperseded(sessionCalls.head._5, priorSessionIdMac))
       },
       test("completes conversation and creates session/code") {
         val env = Env()
@@ -659,6 +750,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -672,6 +764,19 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(c == code) &&
             assertTrue(s == sessionId)
           case _ => assertTrue(false)
+      },
+      test(
+        "finish answers service unavailable, for a user leaving or gone, when the session is refused because the move began after the router's check",
+      ) {
+        val env = Env()
+        val record = consentedRecord.copy(userId = Some(userId))
+        for
+          _ <- issueCodeStubs(env)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Leaving)
+          leaving <- env.service.finish(authId, record)
+          _ <- env.sessionRepository.create.failsWith(DepartureRefusal.Moved("kz-2"))
+          moved <- env.service.finish(authId, record)
+        yield assertTrue(leaving == ConversationResult.ServiceUnavailable, moved == ConversationResult.ServiceUnavailable)
       },
       test("the ID token of a hybrid flow reports the claims the conversation carries, verified ones included") {
         val env = Env()
@@ -696,6 +801,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -736,6 +842,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -749,7 +856,7 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(s == sessionId) &&
             assertTrue(createCalls.nonEmpty) &&
             assertTrue(createCalls.head._1 == sessionIdMac) &&
-            assertTrue(createCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+            assertTrue(invalidatesAsSuperseded(createCalls.head._5, priorSessionIdMac))
           case _ => assertTrue(false)
       },
       test("invalidates prior session and creates new one during re-auth") {
@@ -780,6 +887,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -793,7 +901,7 @@ object ConversationServiceSpec extends UnitSpecBase:
             assertTrue(s == sessionId) &&
             assertTrue(createCalls.nonEmpty) &&
             assertTrue(createCalls.head._1 == sessionIdMac) &&
-            assertTrue(createCalls.head._5 == Some(PriorSession.Invalidate(priorSessionIdMac)))
+            assertTrue(invalidatesAsSuperseded(createCalls.head._5, priorSessionIdMac))
           case _ => assertTrue(false)
       },
       test("reuses the cookie's user agent id when the row is still present") {
@@ -825,6 +933,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -870,6 +979,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(Some(30.minutes))
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())
@@ -963,6 +1073,19 @@ object ConversationServiceSpec extends UnitSpecBase:
           decideTimes = env.consentService.decide.times
         yield assertTrue(result.isInstanceOf[ConversationResult.Complete], decideTimes == 0)
       },
+      test(
+        "allowConsent answers service unavailable, and issues no code, when the grant is refused because the user's move began after the router's check",
+      ) {
+        val env = Env()
+        val record = conversationRecord.copy(userId = Some(userId))
+        val step = ConversationStep.Consent(requestedScope = requestedScope, allowPartial = false)
+        for
+          _ <- env.configService.get.succeedsWith(consentingClient)
+          _ = env.consentService.validateSubmission.returnsWith(Right(requestedScope))
+          _ <- env.consentService.grant.failsWith(DepartureRefusal.Leaving)
+          result <- env.service.allowConsent(authId, record, step, requestedScope)
+        yield assertTrue(result == ConversationResult.ServiceUnavailable, env.authorizationCodeRepository.create.calls.isEmpty)
+      },
       test("allowConsent stores the grant and issues a code for the granted scope") {
         val env = Env()
         val record = conversationRecord.copy(userId = Some(userId))
@@ -1034,12 +1157,11 @@ object ConversationServiceSpec extends UnitSpecBase:
 
         for
           _ <- TestClock.setTime(now)
-          _ <- env.userRepository.findByLogin.succeedsWith(Some(userRecord))
           _ <- env.submissionLimiter.acquireAll.succeedsWith(Acquisition.Granted(LimitStatus.Allowed, Nil))
           _ <- env.submissionLimiter.refund.succeedsWith(())
           _ <- env.passwordService.verifyPassword.succeedsWith(CheckPassword.Success)
           _ <- env.conversationRepository.overwrite.succeedsWith(true)
-          result <- env.service.checkLoginPassword(authId, conversationRecord, Login("testuser"), Password("secret"))
+          result <- env.service.checkLoginPassword(authId, conversationRecord, Login("testuser"), Password("secret"), Some(userRecord))
         yield result match
           case ConversationResult.StepPassed(updated) =>
             assertTrue(updated.userId.contains(userId)) &&
@@ -1103,6 +1225,7 @@ object ConversationServiceSpec extends UnitSpecBase:
           _ <- env.configService.getAcrVocabulary.succeedsWith(Map.empty)
           _ <- env.configService.getSessionTtl.succeedsWith(1.hour)
           _ <- env.configService.getUserAgentTtl.succeedsWith(180.days)
+          _ <- env.configService.accessTokenTtls.succeedsWith(Map.empty)
           _ <- env.configService.getSessionIdleTtl.succeedsWith(None)
           _ <- env.conversationRepository.delete.succeedsWith(true)
           _ <- env.authorizationCodeRepository.create.succeedsWith(())

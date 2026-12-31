@@ -37,7 +37,12 @@ object VelocityRulesSpec extends UnitSpecBase:
     )
 
   /** Makes `n` requests as a caller that counts every step does, and decides the last one. */
-  private def decide(s: Setup, n: Int, request: AntifraudContext = ctx, blockAt: Int = 50): UIO[Decision] =
+  private def decide(
+      s: Setup,
+      n: Int,
+      request: AntifraudContext = ctx,
+      blockAt: Int = 50,
+  ): UIO[Decision] =
     val counters = VelocityCounters(s.settings, AntifraudTestSettings.velocityLimits, s.tuning.thresholds)
     ZIO.foreach(1 to n)(_ => counters.recordAndSnapshot(request)).flatMap(ctxs => antifraud(s, blockAt).evaluate(ctxs.last))
 
@@ -48,6 +53,82 @@ object VelocityRulesSpec extends UnitSpecBase:
         reached <- decide(s, 3)
         over <- decide(s, 4)
       yield assertTrue(reached == Decision.allow, over == Decision(DecisionAction.Block, 50, List("velocity_phone_10m")))
+    },
+    // versolauth/versola#1052: a limit is what the cell applies, as it is; a cell that wants another has an override of it in central.
+    test("the limits by address, by AS and by range of numbers fire above the configured value, as it is, and not before") {
+      val limit = AntifraudTestSettings.limit.copy(perHour = 10, weight = 50)
+      val s = settings(AntifraudTestSettings.thresholds.copy(ip = limit, asn = limit, prefix = limit))
+      def fires(request: AntifraudContext, rule: String)(n: Int) =
+        decide(s, n, request, blockAt = 100).map(_.firedRules.contains(rule))
+      val byIp = ctx.copy(subjectHash = None, destPrefix = None)
+      val byAsn = ctx.copy(subjectHash = None, destPrefix = None, ip = None, asn = Some(64500))
+      val byPrefix = ctx.copy(subjectHash = None, ip = None)
+      for
+        ipAtLimit <- fires(byIp, "velocity_ip_1h")(10)
+        ipOver <- fires(byIp, "velocity_ip_1h")(11)
+        asnAtLimit <- fires(byAsn, "velocity_asn_1h")(10)
+        asnOver <- fires(byAsn, "velocity_asn_1h")(11)
+        prefixAtLimit <- fires(byPrefix, "velocity_prefix_1h")(10)
+        prefixOver <- fires(byPrefix, "velocity_prefix_1h")(11)
+      yield assertTrue(!ipAtLimit, ipOver, !asnAtLimit, asnOver, !prefixAtLimit, prefixOver)
+    },
+    test("a limit of 100 lets 100 through and fires above it, with nothing taken off for the other cells") {
+      val s = settings(AntifraudTestSettings.thresholds.copy(ip = AntifraudTestSettings.limit.copy(perDay = 100)))
+      val byIp = ctx.copy(subjectHash = None, destPrefix = None)
+      for
+        at100 <- decide(s, 100, byIp)
+        at101 <- decide(s, 101, byIp)
+      yield assertTrue(at100 == Decision.allow, at101.firedRules == List("velocity_ip_24h"))
+    },
+    test("a phone and a device are counted against their limit, as the address is") {
+      val s = settings(AntifraudTestSettings.thresholds.copy(
+        phone = AntifraudTestSettings.limit.copy(perHour = 10, weight = 50),
+        device = AntifraudTestSettings.limit.copy(perHour = 10, weight = 50),
+      ))
+      val byPhone = ctx.copy(ip = None, destPrefix = None)
+      val byDevice = ctx.copy(ip = None, destPrefix = None, subjectHash = None, deviceId = Some("dev"))
+      for
+        phoneAtTen <- decide(s, 10, byPhone)
+        phoneAtEleven <- decide(s, 11, byPhone)
+        deviceAtTen <- decide(s, 10, byDevice)
+        deviceAtEleven <- decide(s, 11, byDevice)
+      yield assertTrue(
+        phoneAtTen == Decision.allow,
+        phoneAtEleven.firedRules == List("velocity_phone_1h"),
+        deviceAtTen == Decision.allow,
+        deviceAtEleven.firedRules == List("velocity_device_1h"),
+      )
+    },
+    test("a limit of 0 is no limit") {
+      val s = settings(AntifraudTestSettings.thresholds.copy(ip = AntifraudTestSettings.limit.copy(perMinute = 0, perHour = 1, weight = 50)))
+      val byIp = ctx.copy(subjectHash = None, destPrefix = None)
+      for
+        one <- decide(s, 1, byIp)
+        two <- decide(s, 2, byIp)
+        many <- decide(s, 20, byIp)
+      yield assertTrue(
+        one == Decision.allow,
+        two.firedRules == List("velocity_ip_1h"),
+        // No rule is made for the window that has no limit.
+        !many.firedRules.contains("velocity_ip_1m"),
+      )
+    },
+    test("a change of the limits (an override that reaches the cell) applies to the next request, with no restart") {
+      val low = AntifraudTestSettings.thresholds.copy(ip = AntifraudTestSettings.limit.copy(perHour = 3, weight = 50))
+      val byIp = ctx.copy(subjectHash = None, destPrefix = None)
+      val tuning = AntifraudTestSettings.tuning.copy(blockAt = 50)
+      val counters = VelocityCounters(AntifraudTestSettings.velocity.copy(enabled = true), AntifraudTestSettings.velocityLimits, low)
+      val engineOf = (thresholds: VelocityRules.Thresholds) =>
+        AntifraudTestSettings.engine(
+          AntifraudTestSettings.decision.copy(enabled = true),
+          List(AntifraudTestSettings.velocityRules(AntifraudTestSettings.velocity.copy(enabled = true), tuning.copy(thresholds = thresholds))),
+          tuning.copy(thresholds = thresholds),
+        )
+      for
+        counted <- ZIO.foreach(1 to 5)(_ => counters.recordAndSnapshot(byIp))
+        tight <- engineOf(low).evaluate(counted.last)
+        loose <- engineOf(low.copy(ip = low.ip.copy(perHour = 10))).evaluate(counted.last)
+      yield assertTrue(tight.firedRules == List("velocity_ip_1h"), loose == Decision.allow)
     },
     test("a limit applies to its key and window only, and 0 is no limit") {
       val s = settings(AntifraudTestSettings.thresholds.copy(

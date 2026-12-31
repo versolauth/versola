@@ -32,6 +32,22 @@ info:
       edge's internal surface and is mounted only when the edge runs as the operator's own
       (`mode = "first-party"`, the default); a partner edge has no such surface.
 
+    ## In front of several cells
+
+    With several `auth` cells behind one issuer address, edge also serves the issuer's pages (`/authorize`, `/logout`, `/challenge/...`) and endpoints,
+    and sends each request to the cell it belongs to; these are described in `auth/open-api/`, not here. What edge adds:
+
+    * Every request it forwards to a cell carries `X-Versola-Forward-Handoff: 1`, and the value a client sent is removed (a client cannot ask for
+      it). The header is how a cell knows an edge will make the second hop.
+    * A cell answers a sign-in that belongs to another cell with `421 {"error":"handoff","cell":...,"seal":...,"replay":...,"fallback":...}`. Edge
+      then posts `{"seal","body","contentType"}` to `/cell/handoff` of that cell, taken only from the topology it holds, different from the cell that
+      answered, and usable; it sends no forward header there, so the second hop is the last. The browser is answered with what that cell answers, the
+      answer of a refusal included. A connection that was not made is tried once more after 200 ms; a request that was written is never sent again.
+      When the second hop cannot be made, edge answers the redirect in `fallback` or, with none, the `503` of an unavailable cell. The directive
+      itself never reaches a browser.
+    * `/cell/handoff` is a route of the cells, not of edge: it is not served here and must not be reachable through the issuer's address.
+    * The handoff cookie of earlier releases is not read and routes nothing; edge only keeps it from being sent on to a resource.
+
     ## Authentication of callers
 
     Edge accepts an access token issued by Auth in any of three forms, resolved in this order:

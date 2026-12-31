@@ -523,6 +523,59 @@ test.describe('credential', () => {
   const kg = { region: 'KG', dialCode: '+996', length: 9, regex: '[2-7]\\d{8}' };
   const phoneStep = (phoneRegions: unknown[]) => ({ type: 'credential', primaryCredentials: ['phone'], phoneRegions });
 
+  test('the address typed before a "temporarily unavailable" answer is in the field again, and nowhere after the next page', async ({ page }) => {
+    const emailStep = { type: 'credential', primaryCredentials: ['email'] };
+    const first = await renderForm(page, 'credential', { step: emailStep });
+    await page.getByLabel(first.t.email_placeholder, { exact: true }).fill('ada@example.com');
+    await page.getByRole('button', { name: first.t.continue }).click();
+    await expectSubmissions(first.submitted, 1);
+
+    const again = await renderForm(page, 'credential', { step: emailStep, error: 'service_unavailable' });
+    await expect(page.getByRole('alert')).toHaveText(again.t.service_unavailable);
+    await expect(page.getByLabel(again.t.email_placeholder, { exact: true })).toHaveValue('ada@example.com');
+    expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
+
+    // Taken once: the same step drawn for another reason, or later, starts empty.
+    const later = await renderForm(page, 'credential', { step: emailStep, error: 'service_unavailable' });
+    await expect(page.getByLabel(later.t.email_placeholder, { exact: true })).toHaveValue('');
+  });
+
+  test('an address is not given back to a step drawn for another reason', async ({ page }) => {
+    const emailStep = { type: 'credential', primaryCredentials: ['email'] };
+    const first = await renderForm(page, 'credential', { step: emailStep });
+    await page.getByLabel(first.t.email_placeholder, { exact: true }).fill('ada@example.com');
+    await page.getByRole('button', { name: first.t.continue }).click();
+    await expectSubmissions(first.submitted, 1);
+
+    const again = await renderForm(page, 'credential', { step: emailStep });
+    await expect(page.getByLabel(again.t.email_placeholder, { exact: true })).toHaveValue('');
+    expect(await page.evaluate(() => sessionStorage.length)).toBe(0);
+  });
+
+  test('phone: the number typed before a "temporarily unavailable" answer is shown again with its region', async ({ page }) => {
+    const first = await renderForm(page, 'credential', { step: phoneStep([kz, ru]) });
+    await page.getByLabel(first.t.phone_placeholder).fill('9012345678');
+    await page.getByRole('button', { name: first.t.continue }).click();
+    await expectSubmissions(first.submitted, 1);
+
+    const again = await renderForm(page, 'credential', { step: phoneStep([kz, ru]), error: 'service_unavailable' });
+    await expect(page.getByLabel(again.t.phone_placeholder)).toHaveValue('901 234 56 78');
+    await page.getByRole('button', { name: again.t.continue }).click();
+    await expectSubmissions(again.submitted, 1);
+    expect(again.submitted[0].fields.get('phone')).toBe('+79012345678');
+  });
+
+  test('a password is never kept with the address', async ({ page }) => {
+    const { submitted, t } = await renderForm(page, 'credential', { step: { type: 'credential', primaryCredentials: ['email'], inlinePassword: true } });
+    await page.getByLabel(t.email_placeholder, { exact: true }).fill('ada@example.com');
+    await page.getByLabel(t.password_placeholder, { exact: true }).fill(STRONG_PASSWORD);
+    await page.getByRole('button', { name: t.continue }).click();
+    await expectSubmissions(submitted, 1);
+    await expect(page.getByText('next page')).toBeVisible();
+    const kept = await page.evaluate(() => sessionStorage.getItem('versola.credential.typed'));
+    expect(JSON.parse(kept ?? 'null')).toEqual({ email: 'ada@example.com' });
+  });
+
   test('phone: one dial code is locked and a region sharing it widens what is accepted', async ({ page }) => {
     const { submitted, t } = await renderForm(page, 'credential', { step: phoneStep([kz, ru]) });
     const phone = page.getByLabel(t.phone_placeholder);
@@ -1326,6 +1379,17 @@ test.describe('terminal screens', () => {
       await expect(without.getByRole('link', { name: t.return_button })).toHaveCount(0);
     });
   }
+
+  test('service-unavailable: offers to try again at the same address only when told to, and writes no address into the page', async ({ page }) => {
+    const { t } = await renderForm(page, 'service-unavailable', { step: { type: 'service-unavailable', retry: true } });
+    const retry = page.getByRole('link', { name: t.retry_button });
+    await expect(retry).toHaveAttribute('href', '');
+    await expect(page.getByRole('link', { name: t.return_button })).toHaveCount(0);
+
+    const without = await page.context().newPage();
+    await renderForm(without, 'service-unavailable', { step: { type: 'service-unavailable' } });
+    await expect(without.getByRole('link', { name: t.retry_button })).toHaveCount(0);
+  });
 
   test('access-denied: returns to the client', async ({ page }) => {
     const { t } = await renderForm(page, 'access-denied', { step: { type: 'access-denied', redirectUri: 'https://app.example/start' } });

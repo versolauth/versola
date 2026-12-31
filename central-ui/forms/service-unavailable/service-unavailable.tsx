@@ -4,7 +4,7 @@ import { PageBrand } from '../shared/brand';
 import { LocaleSelector, createTranslations } from '../shared/locale';
 import type { BaseFormConfig } from '../shared/config';
 
-type ServiceUnavailableStep = { type: 'service-unavailable'; redirectUri?: string };
+type ServiceUnavailableStep = { type: 'service-unavailable'; redirectUri?: string; retry?: boolean };
 
 interface FormConfig extends BaseFormConfig {
   step: ServiceUnavailableStep;
@@ -31,6 +31,10 @@ function ServiceUnavailableForm(props: { config: FormConfig }) {
       </div>
       <h1>{t().title}</h1>
       <p class="service-unavailable-description">{t().description}</p>
+      {/* An empty address is this page's own: the same request is made again, and nothing of it is written into the page. */}
+      <Show when={props.config.step.retry}>
+        <a href="" class="btn btn-primary service-unavailable-return">{t().retry_button}</a>
+      </Show>
       <Show when={props.config.step.redirectUri}>
         {(redirectUri) => <a href={redirectUri()} class="btn btn-primary service-unavailable-return">{t().return_button}</a>}
       </Show>

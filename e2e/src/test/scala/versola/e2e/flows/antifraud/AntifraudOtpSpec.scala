@@ -14,7 +14,7 @@ import java.util.UUID
 /** The antifraud decision of an OTP request, over HTTP, on two auth instances sharing one database.
   *
   * The unit specs prove the rules against stubs; this proves them through the wiring: the `antifraud` config block,
-  * the velocity counters' flush and load through Postgres between instances, the lists' reload from `af_list_entry`,
+  * the velocity counters' flush and load through Postgres between instances, the copy of central's lists and settings and its reload,
   * the address read from the tenant's IP header, and whether a code goes out. Each case reads the decision and the outcome (`sent`, `faked`, `blocked`) from the
   * request's own `receive-http` line (`antifraud` key): outside production auth calls no SMS provider, so the outcome
   * is where a send is recorded, at the place it would be made.
@@ -23,9 +23,9 @@ import java.util.UUID
   * Every case has a number of its own and addresses it picked at random, so neither a rerun nor another case counts
   * against it.
   *
-  * Lists are seeded in SQL (as the repository stores them), which is quick and needs nothing but the database; two cases make
-  * theirs through central's admin API, which is how an entry reaches the lists in a deployment (`seededThroughApi`), and
-  * one changes the settings the same way, through central with `If-Match`.
+  * The lists and the settings are central's, so every case makes its entries through central's admin API, which is how an
+  * entry reaches the lists in a deployment (`seeded`), and one changes the settings the same way, through central with
+  * `If-Match`. The instances copy both from central on a poll.
   */
 object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & OAuthClient & CentralApi]:
 
@@ -81,50 +81,38 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
       ZIO.sleep(700.millis) *> attempt(instance, s, randomIp()).map(a => (n + 1, Option.when(a.refused)(a))),
     )
 
-  /** Seeds `entries` and waits until `instance` enforces them, which a deny entry of a network nobody else uses (added
-    * in the same transaction, so in the same snapshot) says: a request from it is refused by that entry. Every poll
-    * comes from another address of the network, so that the address limit does not refuse the polls before the entry
-    * is there to. A case that asks the other instance before it reloads too uses [[seededOn]] with both. */
-  private def seeded(instance: AntifraudInstance, s: Flows.Setup)(entries: ListEntry*): Task[Unit] =
+  /** Seeds `entries` through central's admin API (`POST /antifraud/global/lists`, as an operator does) and waits until
+    * `instance` enforces them: central stores them after auth validated them, and the instance copies the lists on its next
+    * poll of central and reloads. A case that asks the other instance too uses [[seededOn]] with both. */
+  private def seeded(instance: AntifraudInstance, s: Flows.Setup)(entries: ListEntry*): ZIO[CentralApi, Throwable, Unit] =
     seededOn(List(instance), s)(entries*)
 
-  /** [[seeded]] for every one of `instances`: each reloads the lists on its own clock, so the entry is enforced by one
-    * before the other has it, and a request the other answers in between meets none of them. */
-  private def seededOn(instances: List[AntifraudInstance], s: Flows.Setup)(entries: ListEntry*): Task[Unit] =
+  /** [[seeded]] for every one of `instances`: each copies and reloads the lists on its own clock, so the entry is enforced by
+    * one before the other has it, and a request the other answers in between meets none of them.
+    *
+    * A deny entry of a network nobody else uses goes last and says when: a copy that has it has every entry made before it,
+    * whereas one that falls between two of the requests would show the probe's rule with the entries after it still missing.
+    * Every poll comes from another address of the network, so that the address limit does not refuse the polls before the
+    * entry is there to. */
+  private def seededOn(instances: List[AntifraudInstance], s: Flows.Setup)(entries: ListEntry*): ZIO[CentralApi, Throwable, Unit] =
     val bits = UUID.randomUUID().getLeastSignificantBits
     val network = s"10.${(bits >>> 8) & 0xff}.${bits & 0xff}"
-    AntifraudFixture.seed(ListEntry("deny", "cidr", s"$network.0/24", expiresAt = None, shadow = false, phone = None) :: entries.toList) *>
-      ZIO.foreachDiscard(instances): instance =>
+    for
+      central <- ZIO.service[CentralApi]
+      until <- Clock.instant.map(_.plusSeconds(3600))
+      // An hour is as long as a case needs, and an entry that expires is not left on the lists of the stack; a case that
+      // names an expiry keeps its own.
+      expiring = (entry: ListEntry) => entry.copy(expiresAt = entry.expiresAt.orElse(Some(until)))
+      _ <- AntifraudFixture.seed(
+        central,
+        (entries.toList :+ ListEntry("deny", "cidr", s"$network.0/24", expiresAt = None, shadow = false, phone = None)).map(expiring),
+      )
+      _ <- ZIO.foreachDiscard(instances): instance =>
         awaited(s"${instance.name} to reload the lists", timeout = 30.seconds, every = 500.millis)(
           attempt(instance, s, s"$network.${1 + scala.util.Random.nextInt(250)}").map(a =>
             Option.when(a.decision.rules.contains("deny_list:cidr"))(()),
           ),
         )
-
-  /** The same as [[seeded]], with the entries made through central's admin API (`POST /antifraud/global/lists`, as an operator
-    * does), so that what auth enforces is what the API accepted and stored: through central, auth's validation and Postgres,
-    * and then the reload of the instances. */
-  private def seededThroughApi(instance: AntifraudInstance, s: Flows.Setup)(entries: ListEntry*): ZIO[CentralApi, Throwable, Unit] =
-    val bits = UUID.randomUUID().getLeastSignificantBits
-    val network = s"10.${(bits >>> 8) & 0xff}.${bits & 0xff}"
-    for
-      central <- ZIO.service[CentralApi]
-      _ <- AntifraudFixture.seedThroughApi(
-        central,
-        // The probe entry goes last: a reload that sees it has every entry made before it, whereas one that falls between two
-        // of the requests would show the probe's rule with the entries after it still missing.
-        entries.toList :+ ListEntry(
-          "deny",
-          "cidr",
-          s"$network.0/24",
-          expiresAt = Some(java.time.Instant.now().plusSeconds(3600)),
-          shadow = false,
-          phone = None,
-        ),
-      )
-      _ <- awaited("the lists to be reloaded", timeout = 30.seconds, every = 500.millis)(
-        attempt(instance, s, s"$network.${1 + scala.util.Random.nextInt(250)}").map(a => Option.when(a.decision.rules.contains("deny_list:cidr"))(())),
-      )
     yield ()
 
   private def velocitySuite = suite("velocity across instances")(
@@ -187,7 +175,7 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         f <- ZIO.service[AntifraudFixture]
         s <- f.nextSetup
         ip = randomIp()
-        _ <- seededThroughApi(f.a, s)(ListEntry("deny", "ip", ip, expiresAt = None, shadow = false, phone = None))
+        _ <- seeded(f.a, s)(ListEntry("deny", "ip", ip, expiresAt = None, shadow = false, phone = None))
         onA <- attempt(f.a, s, ip)
         onB <- awaited("instance B to reload the lists")(attempt(f.b, s, ip).map(a => Option.when(a.refused)(a)))
       yield assertTrue(
@@ -324,8 +312,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
 
   /** Takes the seeded entries of `valueType` (`asn`, `country`) out and waits until both instances have reloaded the lists, so that the case that follows
     * meets none. A request the entry refuses takes no step of its number's limit, so the polls can use one number. */
-  private def removed(f: AntifraudFixture, s: Flows.Setup, valueType: String): UIO[Unit] =
-    (AntifraudFixture.unseed(valueType) *> ZIO.foreachDiscard(List(f.a, f.b))(instance =>
+  private def removed(f: AntifraudFixture, s: Flows.Setup, valueType: String): URIO[CentralApi, Unit] =
+    (ZIO.serviceWithZIO[CentralApi](AntifraudFixture.unseed(_, valueType)) *> ZIO.foreachDiscard(List(f.a, f.b))(instance =>
       awaited(s"${instance.name} to drop the $valueType entry")(attempt(instance, s, hostingIp()).map(a => Option.when(!a.refused)(()))),
     )).orDie
 
@@ -445,6 +433,61 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
           onlyCountryShadows(carrier.decision),
           carrier.decision.outcome.contains("sent"),
         )).ensuring(removed(f, gone, "country"))
+      yield result
+    },
+  )
+
+  /** The SMS budget is kept in the cell's database, so the instances of a cell apply one. */
+  private def smsBudgetSuite = suite("the SMS budget of the cell")(
+    test("is one for both instances: codes sent through either count against one limit, and what the table holds is the limit") {
+      val operatorId = "00000000-0000-0000-0000-0000000e2e08"
+      val limit = 20
+      // The fixture's tenant lets a number nobody has register, so a code to any number of the range is a real one, which is what is counted.
+      def toNumber(instance: AntifraudInstance, s: Flows.Setup): Task[Option[ConversationStep]] =
+        val number = f"+49152${scala.util.Random.nextLong(100_000_000L)}%08d"
+        for
+          authorize <- instance.auth.authorize(clientId = Some(s.clientId), redirectUri = Some(s.redirectUri)).assertChallengeRedirect
+          cookie = authorize.conversationCookie.get
+          challenge <- instance.auth.getChallenge(cookie)
+          _ <- instance.auth.submitPhone(cookie, number, challenge.csrf, Some(randomIp()))
+          next <- instance.auth.getChallenge(cookie)
+        yield next.step
+      for
+        f <- ZIO.service[AntifraudFixture]
+        central <- ZIO.service[CentralApi]
+        operator = central.asAdmin(operatorId)
+        s = f.registration
+        reset = operator.post("/antifraud/counters/reset", Json.Obj("scope" -> Json.Str("budget")))
+        result <- (for
+          // Nothing counted in the range from before, in either instance's database (they share one).
+          cleared <- reset
+          put <- operator.patch(
+            "/antifraud/settings",
+            Json.Obj(
+              "smsLimits" -> Json.Obj("default" -> Json.Obj(
+                "sentPerHour" -> Json.Num(limit),
+                "minVolume" -> Json.Num(0),
+                "minConversion" -> Json.Num(0.1),
+              )),
+            ),
+          )
+          // Alternating until both have refused: each instance copies the settings on its own clock, and the codes sent before it has them
+          // are not counted. The limit is on what the database counts, whichever instance charged it.
+          asked <- ZIO.iterate((List.empty[(String, Boolean)], Set.empty[String]))((_, refusedBy) => refusedBy.size < 2)((asked, refusedBy) =>
+            val instance = if asked.size % 2 == 0 then f.a else f.b
+            if asked.size >= 400 then ZIO.fail(RuntimeException(s"both instances did not refuse within ${asked.size} requests"))
+            else
+              ZIO.sleep(100.millis) *> toNumber(instance, s).map: step =>
+                val denied = step.contains(ConversationStep.AccessDenied)
+                ((instance.name -> denied) :: asked, if denied then refusedBy + instance.name else refusedBy),
+          ).map(_._1.reverse)
+          counted <- AntifraudFixture.smsBudgetSent("4915")
+          acceptedBy = (name: String) => asked.count((who, denied) => who == name && !denied)
+        yield assertTrue(cleared.status.isSuccess, put.status.isSuccess).label(s"the limit is set: ${put.status} ${put.body}") &&
+          assertTrue(counted == limit.toLong).label(s"the database counts exactly the limit, whichever instance sent: $counted") &&
+          assertTrue(acceptedBy(f.a.name) > 0 && acceptedBy(f.b.name) > 0).label("codes went out through both instances")).ensuring(
+          operator.patch("/antifraud/settings", Json.Obj("smsLimits" -> Json.Null)).ignore *> reset.ignore,
+        )
       yield result
     },
   )
@@ -619,7 +662,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         answered <- auth.submitPhoneWith(cookie, s.phone.get, csrf, Some(ip), Inline ++ answer).flatMap(inlineAnswer)
         stepAfterAnswer <- auth.getChallenge(cookie).map(_.step)
         answeredLine <- line(f.a, ip, Path, 1)
-        // The code is sent: the token is spent, and a resend is asked for a proof again, whatever it presents.
+        // The code is sent, and the wait before another (60 s) has begun: a resend is held by auth before the antifraud check is asked, so
+        // it is answered with the same page, the proof it presents is not looked at and nothing is asked for (the hold is its own case below).
         replay <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Inline ++ answer).flatMap(inlineAnswer)
       yield assertTrue(
         asked.obj("challenge").flatMap(_.str("kind")).contains("pow"),
@@ -632,8 +676,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         stepAfterAnswer.contains(ConversationStep.Otp),
         answeredLine.decision == "Challenge",
         answeredLine.outcome.contains("sent"),
-        replay.obj("challenge").isDefined,
-        replay.str("next").isEmpty,
+        replay.obj("challenge").isEmpty,
+        replay.str("next").contains("/challenge"),
       )
     },
     test("a request that cannot answer is left on the code step with nothing sent, and asks for the code there as a resend") {
@@ -694,6 +738,33 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         sentLine.outcome.contains("sent"),
         steps == 1,
       )
+    },
+    test("a resend asked for before the resend wait is over is held by auth: the same page, no code sent, no step of the limit used") {
+      for
+        f <- ZIO.service[AntifraudFixture]
+        s <- f.nextSetup
+        ip = randomIp()
+        auth = f.a.auth
+        before <- AntifraudFixture.otpRequestSteps(s.phone.get)
+        authorize <- auth.authorize(clientId = Some(s.clientId), redirectUri = Some(s.redirectUri)).assertChallengeRedirect
+        cookie = authorize.conversationCookie.get
+        csrf <- auth.getChallenge(cookie).map(_.csrf)
+        // No list names the address or the number: the code goes out with the phone, which is the one step of the limit.
+        _ <- auth.submitPhone(cookie, s.phone.get, csrf, Some(ip))
+        sentLine <- line(f.a, ip, "/challenge/phone", 0)
+        afterSend <- AntifraudFixture.otpRequestSteps(s.phone.get)
+        // The wait between two codes (otpResendAfter, 60 s) is far from over: both asks, plain and from script, are answered with the page.
+        _ <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Map.empty)
+        _ <- auth.submitOtpResendWith(cookie, csrf, Some(ip), Inline)
+        stepAfter <- auth.getChallenge(cookie).map(_.step)
+        afterResend <- AntifraudFixture.otpRequestSteps(s.phone.get)
+      yield assertTrue(
+        before == 0,
+        sentLine.outcome.contains("sent"),
+        afterSend == 1,
+        stepAfter.contains(ConversationStep.Otp),
+        afterResend == 1,
+      ).label("a held resend sends nothing and counts nothing, whatever the page sent with it")
     },
     test("login_hint is answered the same way: the request is left on the code step, and the code is sent on the resend's solution") {
       for
@@ -884,5 +955,8 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
     },
   )
 
-  def spec = suite("Antifraud decision of an OTP request")(velocitySuite, listsSuite, settingsSuite, asnSuite, geoSuite, challengeSuite) @@
-    TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.timeout(15.minutes)
+  def spec =
+    // The budget suite is last: it sends dozens of codes, and events of that number before the list suites would bring the stand past the 100
+    // events from which central judges how much of the traffic a new enforcing entry matches.
+    suite("Antifraud decision of an OTP request")(velocitySuite, listsSuite, settingsSuite, asnSuite, geoSuite, challengeSuite, smsBudgetSuite) @@
+      TestAspect.sequential @@ TestAspect.withLiveClock @@ TestAspect.timeout(15.minutes)

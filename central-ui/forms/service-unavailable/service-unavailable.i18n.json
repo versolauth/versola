@@ -7,7 +7,8 @@
     "scheme_dark": "Dark",
     "title": "Service temporarily unavailable",
     "description": "An unexpected error occurred. Try again later.",
-    "return_button": "Return"
+    "return_button": "Return",
+    "retry_button": "Try again"
   },
   "ru": {
     "page_title": "Сервис временно недоступен",
@@ -17,6 +18,7 @@
     "scheme_dark": "Тёмная",
     "title": "Сервис временно недоступен",
     "description": "Возникла непредвиденная ошибка. Повторите попытку позже.",
-    "return_button": "Вернуться"
+    "return_button": "Вернуться",
+    "retry_button": "Повторить"
   }
 }

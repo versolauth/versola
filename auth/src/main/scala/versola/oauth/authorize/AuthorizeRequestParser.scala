@@ -341,6 +341,10 @@ object AuthorizeRequestParser:
           request.cookie(SessionCookie.name)
             .flatMap(c => SessionCookie.parse(c.content, config.security.sessionCookieSecret).toOption)
 
+        // Where the cookie says the session lives, only for a cookie that is this deployment's (it verifies).
+        sessionCell =
+          request.cookie(SessionCookie.name).filter(_ => sessionId.isDefined).flatMap(c => SessionCookie.cellOf(c.content))
+
         userAgentCookie =
           request.cookie(UserAgentCookie.name)
             .flatMap(c => UserAgentCookie.parse(c.content, config.security.userAgentCookieSecret).toOption)
@@ -392,6 +396,7 @@ object AuthorizeRequestParser:
           authorizationDetails = authorizationDetails,
           dpopJkt = dpopJkt,
           ip = ip,
+          sessionCell = sessionCell,
         )
       yield authorizeRequest
 

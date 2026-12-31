@@ -14,6 +14,7 @@ import versola.oauth.logout.LogoutService
 import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.PublicSessionId
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import zio.{IO, ZIO, ZLayer}
 
@@ -44,13 +45,14 @@ enum OtherSessions:
   case End(current: Option[PublicSessionId])
 
 trait AccountSettingsService:
+  /** Fails with a [[DepartureRefusal]], having changed nothing, when the user is leaving this cell or has left it. */
   def changePassword(
       userId: UserId,
       clientId: ClientId,
       currentPassword: String,
       newPassword: String,
       otherSessions: OtherSessions,
-  ): IO[Throwable | ChangePasswordError, Unit]
+  ): IO[Throwable | DepartureRefusal | ChangePasswordError, Unit]
 
 object AccountSettingsService:
   def live = ZLayer.fromFunction(Impl(_, _, _, _, _))
@@ -84,7 +86,7 @@ object AccountSettingsService:
         currentPassword: String,
         newPassword: String,
         otherSessions: OtherSessions,
-    ): IO[Throwable | ChangePasswordError, Unit] =
+    ): IO[Throwable | DepartureRefusal | ChangePasswordError, Unit] =
       changePasswordUnaudited(userId, clientId, currentPassword, newPassword, otherSessions).foldZIO(
         {
           case error: ChangePasswordError.TooManyAttempts => auditPasswordChange(userId, AuditOutcome.denied, Some(error.code)) *> ZIO.fail(error)
@@ -101,7 +103,7 @@ object AccountSettingsService:
         currentPassword: String,
         newPassword: String,
         otherSessions: OtherSessions,
-    ): IO[Throwable | ChangePasswordError, Unit] =
+    ): IO[Throwable | DepartureRefusal | ChangePasswordError, Unit] =
       for
         // Same budget as the login form's password step (this endpoint is otherwise an oracle for the current password), charged the same
         // way: the attempt is claimed before the password is looked at (see [[SubmissionLimiter.acquireAll]]), so parallel guesses are cut
@@ -130,6 +132,7 @@ object AccountSettingsService:
               PasswordChangeEffect.EndOtherSessions(current, RevocationTerms.widest(RevocationCause.PasswordChanged, ttls))
         ended <- passwordService.setPassword(userId, Password(newPassword), change).mapError:
           case _: PasswordReuseError => ChangePasswordError.PasswordReused
+          case refusal: DepartureRefusal => refusal
           case error: Throwable => error
         // The password is changed and the sessions are ended and recorded: telling their relying parties is
         // best effort, queued, and no failure to do so undoes any of it.

@@ -3,11 +3,12 @@ package versola.audit
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.audit.AuditEventRepositorySpec.*
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
 import java.time.Instant
+import java.util.UUID
 import scala.util.chaining.*
 
 /** Runs [[AuditEventRepositorySpec]] against `auth_audit_event`, and adds what only this storage promises: the trigger that refuses an
@@ -45,6 +46,18 @@ object PostgresAuditEventRepositorySpec extends PostgresSpec, AuditEventReposito
     yield ()
 
   override def implementationCases(env: Env) =
+    summaryCases ++ storageCases(env)
+
+  private def summaryCases =
+    List(
+      test("the summary of a user is its statement timeout and its seven reads in one message, and the commit") {
+        val counting = PostgresAuditEventRepository(RoundTrips.shared, PostgresAuditEventRepository.partitions)
+        for counted <- RoundTrips.counted(counting.userSummary(UUID.randomUUID(), Instant.EPOCH, Instant.parse("2100-01-01T00:00:00Z")))
+        yield assertTrue(counted._1 == 2, counted._2.byKind.isEmpty, counted._2.sessions == AuditReadRepository.SessionCount(0, 0))
+      },
+    )
+
+  private def storageCases(env: Env) =
     val repository = env.repository
     List(
       test("a partition is a table named for its day") {

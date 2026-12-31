@@ -50,7 +50,8 @@ object OAuthClientsSyncClient:
     override def getAll: Task[Map[ClientId, OAuthClient]] =
       for
         response <- fetch
-        clients <- ZIO.foreach(response.clients)(credentialed)
+        open <- opener
+        clients <- ZIO.foreach(response.clients)(credentialed(_, open))
       yield clients.flatten.map(x => x.id -> x).toMap
 
     override def getPermissions: Task[Map[ClientId, Set[PermissionId]]] =
@@ -63,9 +64,22 @@ object OAuthClientsSyncClient:
       * it cannot authenticate with is a record it can only fail on -- and failing at the
       * login that needs it says far less than never offering it.
       */
-    private def credentialed(client: SyncOAuthClientRecord): Task[Option[OAuthClient]] =
+    /** What reads the secrets of one answer: central seals them under one session key, so it is unwrapped once for the answer and not
+      * for every value. With the first of this edge's keys that reads the value, as a secret central encrypted just before the key
+      * was replaced is for the key before. */
+    private def opener: Task[Array[Byte] => Task[Array[Byte]]] =
       for
-        supplied <- ZIO.foreach(client.edgeClientCertificate)(decryptCertificate)
+        keys <- centralSyncTokenService.decryptionKeys(config.privateKey)
+        openers <- ZIO.foreach(keys)(key => securityService.hybridOpener(key).map(key -> _))
+      yield (encrypted: Array[Byte]) =>
+        CentralSyncTokenService.firstDecrypting(keys)(key =>
+          openers.collectFirst { case (held, open) if held.eq(key) => open(encrypted) }
+            .getOrElse(ZIO.fail(IllegalStateException("this edge holds no key to decrypt with"))),
+        )
+
+    private def credentialed(client: SyncOAuthClientRecord, open: Array[Byte] => Task[Array[Byte]]): Task[Option[OAuthClient]] =
+      for
+        supplied <- ZIO.foreach(client.edgeClientCertificate)(decryptCertificate(open))
         // A client enrolled to have this edge generate the key (#463) has no certificate sent: the
         // edge makes its own. One it cannot get is a client it cannot act for, dropped with the
         // reason like any other without a credential -- the rest of the snapshot is unaffected.
@@ -77,8 +91,8 @@ object OAuthClientsSyncClient:
             ).map(_.flatten)
           case Some(_) => ZIO.none
         certificate = supplied.orElse(enrolled)
-        signing <- ZIO.foreach(client.edgeSigningKey)(decryptSigningKey)
-        secret <- ZIO.foreach(client.secret)(decryptSecret)
+        signing <- ZIO.foreach(client.edgeSigningKey)(decryptSigningKey(open))
+        secret <- ZIO.foreach(client.secret)(decryptSecret(open))
         // The strongest credential central sent wins, and for an mTLS client that is the only
         // one auth accepts at all: a certificate registration makes `mtlsAuth` the method, and
         // an assertion or a secret from such a client is refused. Between the other two the key
@@ -108,9 +122,9 @@ object OAuthClientsSyncClient:
       * two disagree about what was stored, and continuing would serve every other client from
       * a snapshot whose provenance is in doubt.
       */
-    private def decryptSigningKey(value: String): Task[PrivateJsonWebKey.Signing] =
+    private def decryptSigningKey(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[PrivateJsonWebKey.Signing] =
       for
-        decrypted <- decryptSecret(value)
+        decrypted <- decryptSecret(open)(value)
         document <- ZIO.fromEither(String(decrypted, StandardCharsets.UTF_8).fromJson[Json.Obj])
           .mapError(error => RuntimeException(s"edge signing key is not a JSON object: $error"))
         signing <- ZIO.fromEither(PrivateJsonWebKey(document).signing)
@@ -123,22 +137,21 @@ object OAuthClientsSyncClient:
       * signing key: registration validated this PEM, so one that will not parse here means
       * central and this edge disagree about what was stored.
       */
-    private def decryptCertificate(value: String): Task[PrivateClientCertificate.Material] =
+    private def decryptCertificate(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[PrivateClientCertificate.Material] =
       for
-        decrypted <- decryptSecret(value)
+        decrypted <- decryptSecret(open)(value)
         material <- ZIO
           .fromEither(PrivateClientCertificate(String(decrypted, StandardCharsets.UTF_8)).material)
           .mapError(reason => RuntimeException(s"edge client certificate $reason"))
       yield material
 
-    private def decryptSecret(value: String): Task[Secret] =
+    private def decryptSecret(open: Array[Byte] => Task[Array[Byte]])(value: String): Task[Secret] =
       for
         encrypted <- ZIO.attempt(Base64.urlDecode(value))
         // Hybrid, matching ClientController's transportEncrypt: a generated client secret
         // fits in one RSA-OAEP block, but edgeSigningKey's stored JWK document does not, and
         // this decrypts both.
-        keys <- centralSyncTokenService.decryptionKeys(config.privateKey)
-        decrypted <- CentralSyncTokenService.firstDecrypting(keys)(securityService.decryptRsaHybrid(encrypted, _))
+        decrypted <- open(encrypted)
       yield Secret(decrypted)
 
     private case class SyncOAuthClientRecord(

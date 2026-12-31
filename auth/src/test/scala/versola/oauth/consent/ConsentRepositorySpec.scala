@@ -3,6 +3,7 @@ package versola.oauth.consent
 import versola.oauth.client.model.{ClientId, ScopeToken}
 import versola.oauth.consent.model.ConsentRecord
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.DatabaseSpecBase
 import zio.*
 import zio.test.*
@@ -101,7 +102,15 @@ trait ConsentRepositorySpec extends DatabaseSpecBase[ConsentRepositorySpec.Env]:
           found <- env.repository.find(userId1, clientId1)
         yield assertTrue(found.contains(empty))
       },
-    )
+    ) ++ fenceTests(env)
+
+  /** A grant is a row of the user that travels with them: recording and removing one are behind the departure of the user (versolauth/versola#1051). */
+  private def fenceTests(env: ConsentRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    def cases(label: String)(write: IO[Throwable | DepartureRefusal, Any], arrange: IO[Throwable | DepartureRefusal, Any] = ZIO.unit) =
+      FencedWrites.cases(label, env.departures, userId1)(arrange, write, repo.find(userId1, clientId1))
+    cases("upsert")(repo.upsert(record1)) ++
+      cases("delete")(repo.delete(userId1, clientId1), arrange = repo.upsert(record1))
 
 object ConsentRepositorySpec:
-  case class Env(repository: ConsentRepository)
+  case class Env(repository: ConsentRepository, departures: DepartureFixtures)

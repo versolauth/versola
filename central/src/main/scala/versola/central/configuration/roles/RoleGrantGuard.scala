@@ -5,10 +5,16 @@ import versola.central.configuration.clients.{ClientId, OAuthClientService}
 import versola.central.configuration.permissions.{Permission, PermissionService}
 import versola.central.configuration.resources.{ResourceEndpointId, ResourceId, ResourceService}
 import versola.central.configuration.tenants.TenantId
-import versola.central.configuration.{CreatePermissionRequest, CreateResourceEndpointRequest, CreateRoleRequest, UpdatePermissionRequest, UpdateRoleRequest}
-import versola.central.users.{UpdateUserRolesRequest, UserId, UserService}
-import versola.util.http.Observability
+import versola.central.configuration.{
+  CreatePermissionRequest,
+  CreateResourceEndpointRequest,
+  CreateRoleRequest,
+  UpdatePermissionRequest,
+  UpdateRoleRequest,
+}
+import versola.central.users.{UpdateUserRolesRequest, UserId, UserMoving, UserService}
 import versola.util.audit.AuditContext
+import versola.util.http.Observability
 import zio.http.{Response, Status}
 import zio.{IO, UIO, ZIO}
 
@@ -116,14 +122,14 @@ object RoleGrantGuard:
 
   /** The routes' answer to a refused change: `403` with the reason, recorded as the request's error (the audit log records it as
     * denied). Used as `.catchSome(RoleGrantGuard.refused)` on the handler. */
-  val refused: PartialFunction[Throwable, UIO[Response]] =
+  val refused: PartialFunction[Any, UIO[Response]] =
     case denied: Denied =>
       Observability.setError("role_grant_refused", Some(denied.message.take(500))).as(Response.text(denied.message).status(Status.Forbidden))
 
   private val unknown = Denied("the caller is neither a client nor a user, so what they hold cannot be checked")
 
   /** Runs `check` for the caller behind the request, who is a user or a client; with no actor in the request's context it is refused. */
-  private def forCaller(check: Caller => ZIO[Env, Throwable, Unit]): ZIO[Env, Throwable, Unit] =
+  private def forCaller[E >: Throwable](check: Caller => ZIO[Env, E, Unit]): ZIO[Env, E, Unit] =
     AuditContext.current.flatMap: state =>
       state.actor match
         case Some((kind, Some(id))) if kind == CentralAudit.Actors.Admin =>
@@ -134,7 +140,10 @@ object RoleGrantGuard:
                 tenantId <- ZIO.fromOption(state.tenantId.map(TenantId(_))).orElseFail(
                   Denied("the tenant of the caller's token is unknown, so what they hold cannot be checked"),
                 )
-                roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenantId))
+                // A caller who is being moved between cells: their roles are in a cell that does not answer for them now
+                roleIds <- ZIO.serviceWithZIO[UserService](_.getRoles(userId, tenantId)).mapError:
+                  case UserMoving => Denied("the caller's account is being moved between cells, so what they hold cannot be checked")
+                  case error: Throwable => error
                 held <- ZIO.serviceWithZIO[RoleService](_.getActivePermissionsForRoles(tenantId, roleIds.toSet))
                 _ <- check(Caller(Some(userId), tenantId, held))
               yield (),
@@ -153,7 +162,7 @@ object RoleGrantGuard:
   private def describe(permissions: Set[Permission]): String = permissions.toList.sorted.mkString(", ")
 
   /** The ceiling, for a caller that is held to it. */
-  private def ceiling(caller: Caller)(check: => ZIO[Env, Throwable, Unit]): ZIO[Env, Throwable, Unit] =
+  private def ceiling[E >: Throwable](caller: Caller)(check: => ZIO[Env, E, Unit]): ZIO[Env, E, Unit] =
     if caller.escalates then ZIO.unit else check
 
   /** `PATCH /users/roles`. */
@@ -325,8 +334,9 @@ object RoleGrantGuard:
   /** `POST /users/password/reset`, `POST /users/password/set`, `PATCH /users`, `DELETE /users/passkeys`, and the two that lock an
     * account out or help guess into it, `DELETE /users` and `POST /users/limits/reset`: the user the change is made to holds no
     * admin-plane permission, in any tenant, that the caller lacks. A failure to read the user's roles is the call's: nothing is
-    * written. The user's roles are read in the tenants that have defined roles, a few at a time. */
-  def checkUserCredentials(userId: UserId): ZIO[Env, Throwable, Unit] = forCaller: caller =>
+    * written, and that includes a user who is being moved between cells (`UserMoving`, the route's `409`). The user's roles are
+    * read in the tenants that have defined roles, a few at a time. */
+  def checkUserCredentials(userId: UserId): ZIO[Env, UserMoving | Throwable, Unit] = forCaller[UserMoving | Throwable]: caller =>
     if caller.userId.contains(userId) then ZIO.unit
     else
       ceiling(caller):
@@ -389,7 +399,9 @@ object RoleGrantGuard:
       val undefined = roles.collect { case (id, None) if added.contains(id) => id }
       val beyond = roles.flatMap((id, role) => role.map(r => id -> missing(held, r.permissions))).filter(_._2.nonEmpty)
       val reasons =
-        undefined.map(id => s"role '$id' is not defined, so what it would grant cannot be checked") ++ Option.when(beyond.nonEmpty)(describeBeyond(beyond))
+        undefined.map(id => s"role '$id' is not defined, so what it would grant cannot be checked") ++ Option.when(beyond.nonEmpty)(
+          describeBeyond(beyond),
+        )
       ZIO.fail(Denied(s"$rule; ${reasons.mkString("; ")}")).when(reasons.nonEmpty).unit
 
   private def describeBeyond(beyond: List[(RoleId, Set[Permission])]): String =

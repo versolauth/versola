@@ -105,7 +105,10 @@ mockapi_installs_and_becomes_ready() {
 # The check #381 did by hand: a selector matching no node must leave the pod
 # Pending with a FailedScheduling event, not land it somewhere anyway.
 unmatched_selector_leaves_pod_pending() {
-  helm uninstall -n "$NS_LOADGEN" loadgen >/dev/null
+  # The pod of the release before must be gone before the next one is read: still ending, it is listed first, Running and bound.
+  # `helm uninstall --wait` is not enough: it waits for the Deployment, not for the pods its ReplicaSet leaves behind.
+  helm uninstall -n "$NS_LOADGEN" --wait --timeout 2m loadgen >/dev/null
+  kubectl wait -n "$NS_LOADGEN" --for=delete pod -l app.kubernetes.io/component=mockapi --timeout=2m >/dev/null
   install_loadgen --set "global.nodeSelector.${LABEL_KEY//./\\.}=absent" >"$TMP/out" 2>&1 || {
     fail "helm install failed: $(tail -5 "$TMP/out")"
     return
@@ -136,7 +139,7 @@ matched_selector_schedules_pod() {
 # otherwise.
 tolerations_admit_pod_to_tainted_node() {
   kubectl taint node "$NODE" "${TAINT_KEY}=reserved:NoSchedule" --overwrite >/dev/null
-  helm uninstall -n "$NS_LOADGEN" loadgen >/dev/null
+  helm uninstall -n "$NS_LOADGEN" --wait --timeout 2m loadgen >/dev/null
   install_loadgen >"$TMP/out" 2>&1 || { fail "helm install failed: $(tail -5 "$TMP/out")"; return; }
   wait_for "[ -n \"\$(kubectl get events -n $NS_LOADGEN --field-selector reason=FailedScheduling -o name)\" ]" 90 \
     || fail "an untolerating pod was not refused by the tainted node"

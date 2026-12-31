@@ -85,6 +85,31 @@ object EmailRegistrationSpec extends E2ESpec:
             .zip(registers(auth, s, newEmail("example.test")))
       yield assertTrue(!tagged, plain)
     },
+    test("one user per address whatever its letter case: a sign-in typed in another case finds the user, and registers no second one") {
+      for
+        (s, auth) <- setup(Flows.Id.EmailOtp)
+        lower = newEmail("example.test")
+        capitals = lower.toUpperCase
+        // Registered in lower case and signed in with capitals, then registered with capitals and signed in with lower case.
+        first <- registers(auth, s, lower)
+        firstAgain <- registers(auth, s, capitals)
+        usersOfFirst <- auth.userIdsByEmail(lower)
+        otherLower = newEmail("example.test")
+        otherCapitals = otherLower.toUpperCase
+        second <- registers(auth, s, otherCapitals)
+        secondAgain <- registers(auth, s, otherLower)
+        usersOfSecond <- auth.userIdsByEmail(otherLower)
+        usersOfSecondByCapitals <- auth.userIdsByEmail(otherCapitals)
+      yield assertTrue(
+        first,
+        firstAgain,
+        usersOfFirst.size == 1,
+        second,
+        secondAgain,
+        usersOfSecond.size == 1,
+        usersOfSecondByCapitals == usersOfSecond,
+      ).label("a second sign-in is a sign-in of the same user, whichever case the address is typed in")
+    },
     test("central refuses a domain entry that is not a domain") {
       for
         (_, auth) <- setup(Flows.Id.EmailOtp)

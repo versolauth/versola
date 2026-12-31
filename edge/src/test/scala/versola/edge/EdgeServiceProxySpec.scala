@@ -262,6 +262,7 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
         verifier: DpopVerifier = dpopVerifier,
         sessions: session.EdgeSessionRepository = sessionRepository,
         config: EdgeConfig = edgeConfig,
+        authResource: AuthResourceRouter = AuthResourceRouter.none,
     ): EdgeService =
       EdgeService.Impl(
         clientService,
@@ -280,6 +281,7 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
         verifier,
         EnvName.Test("test"),
         rateLimiter,
+        authResource,
       )
 
   /** Real crypto, except that opening an AES-GCM value fails with `failure`: the one way to make
@@ -456,6 +458,54 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
       sent = upstream.map(_.headers).getOrElse(Headers.empty)
       valuesOf = (name: String) => sent.iterator.filter(_.headerName.equalsIgnoreCase(name)).map(_.renderedValue).toList
     yield (valuesOf("X-Forwarded-For"), valuesOf("X-Real-IP"))
+
+  /** A router that answers for the cells and records what it was asked. */
+  private final class RecordingRouter(asked: Ref[List[(String, Path, Request)]], answer: Option[Response]) extends AuthResourceRouter:
+    def calls: UIO[List[(String, Path, Request)]] = asked.get
+    override def send(accessToken: String, restPath: Path, upstream: Request, caller: Request): Task[Option[Response]] =
+      asked.update(_ :+ (accessToken, restPath, upstream)).as(answer)
+
+  private def proxiedThrough(resource: ResourceId, answer: Option[Response]) =
+    val env = new Env
+    for
+      _ <- env.setupDefaults()
+      capture <- captureUpstream()
+      client <- ZIO.service[Client]
+      security <- ZIO.service[SecurityService]
+      _ <- env.withResources(usersResourceNamed(resource, usersEndpoint()))
+      token <- env.signToken()
+      asked <- Ref.make(List.empty[(String, Path, Request)])
+      router = RecordingRouter(asked, answer)
+      service = env.buildService(client, security, authResource = router)
+      response <- service.proxy(resource, Path.decode("/users"), Request.get(URL.empty / "users").addCookie(sessionCookie(token)))
+      text <- response.body.asString
+      calls <- router.calls
+      upstream <- capture.get
+    yield (response.status, text, calls, upstream, token)
+
+  private def authResourceSuite =
+    suite("the resource that is auth itself (the account page)")(
+      test(
+        "with cells it is answered by the person's cell: the session's token and the built request go to the router, and not to the resource's address",
+      ) {
+        for (status, text, calls, upstream, token) <- proxiedThrough(AuthResourceRouter.Resource, Some(Response.text("from the cell")))
+        yield assertTrue(
+          status == Status.Ok,
+          text == "from the cell",
+          calls.map(call => (call._1, call._2.encode)) == List((token, "/users")),
+          calls.forall(_._3.header(Header.Authorization).isDefined),
+          upstream.isEmpty,
+        )
+      },
+      test("without cells (the router has no answer) it goes to the resource's address as before") {
+        for (status, text, calls, upstream, _) <- proxiedThrough(AuthResourceRouter.Resource, None)
+        yield assertTrue(status == Status.Ok, text == "ok", calls.size == 1, upstream.isDefined)
+      },
+      test("any other resource is never sent to a cell") {
+        for (status, _, calls, upstream, _) <- proxiedThrough(ResourceId("users-api"), Some(Response.text("from the cell")))
+        yield assertTrue(status == Status.Ok, calls.isEmpty, upstream.isDefined)
+      },
+    )
 
   private def clientAddressSuite =
     suite("the caller's address as a rule reads it (request.clientIp)")(
@@ -2950,6 +3000,7 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     clientAddressSuite,
+    authResourceSuite,
     // Mirrors "returns 500 when an allow expression cannot be evaluated at all", but for the
     // inject-rule evaluator: a rule that cannot be evaluated is a configuration error, so
     // it fails the whole request with 500 rather than silently omitting the header.
@@ -3163,6 +3214,28 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(
         upstream.exists(_.cookies.exists(c => c.name == "other" && c.content == "keep-me")),
         upstream.exists(_.cookies.forall(_.name != EdgeSessionCookie.name)),
+      )
+    },
+    test("keeps the issuer's cookies from the upstream: its session, its device id and a sign-in in progress") {
+      val env = new Env
+      for
+        _ <- env.setupDefaults()
+        capture <- captureUpstream()
+        client <- ZIO.service[Client]
+        security <- ZIO.service[SecurityService]
+        _ <- env.withResources(usersResource(usersEndpoint()))
+        token <- env.signToken()
+        request = IssuerFront.IssuerCookies.toList.sorted
+          .foldLeft(Request.get(URL.empty / "users").addCookie(sessionCookie(token)))((request, name) =>
+            request.addCookie(Cookie.Request(name, "v1.kz-1.issuer-owned")),
+          )
+          .addCookie(Cookie.Request("other", "keep-me"))
+        service = env.buildService(client, security)
+        _ <- service.proxy(ResourceId("users-api"), Path.decode("/users"), request)
+        upstream <- capture.get
+      yield assertTrue(
+        IssuerFront.IssuerCookies == Set("__Host-SSO_CONVERSATION", "__Host-SSO_SESSION", "__Host-SSO_USER_AGENT_ID", "__Secure-SSO_HANDOFF"),
+        upstream.exists(_.cookies.map(_.name).toList == List("other")),
       )
     },
     test("preserves original query params on the upstream URL") {
@@ -4742,7 +4815,9 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
     },
     // A partner's console client has no `offline_access`, so its sessions have no refresh token (by decision): a console session belongs to
     // the edge it was signed in on, and another edge of the group sends the person to sign in, at once and without asking auth.
-    test("a console session bound to another certificate whose row has no refresh token is no session, with the clearing cookie, and auth is not asked") {
+    test(
+      "a console session bound to another certificate whose row has no refresh token is no session, with the clearing cookie, and auth is not asked",
+    ) {
       val env = new Env
       for
         _ <- env.setupDefaults()

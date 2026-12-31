@@ -4,6 +4,7 @@ import io.opentelemetry.api
 import org.scalamock.stubs.ZIOStubs
 import versola.central.TestAdminAuth
 import versola.central.configuration.resources.ResourceService
+import versola.central.configuration.topology.CellId
 import versola.central.users.UserId
 import versola.util.Patch
 import versola.util.http.Observability
@@ -76,6 +77,11 @@ object AntifraudSettingsControllerSpec extends ZIOSpecDefault, ZIOStubs:
     Request(method = Method.PATCH, url = base, body = Body.fromString(body)).addHeader(Header.ContentType(mediaType))
   private def delete(body: String) = Request.delete(base).withBody(Body.fromString(body))
   private val putBody = s"""{"settings":${settings.toJson}}"""
+
+  private val cells = base / "cells"
+  private val cellLimits =
+    AntifraudCellLimits(ip = Some(limit), asn = None, prefix = None, smsLimits = Some(SmsLimitsDto(SmsLimitDto(50, 0, 0.1), Map.empty)))
+  private val putCells = s"""{"cellId":"kz-1","limits":${cellLimits.toJson}}"""
 
   def spec = suite("central AntifraudSettingsController")(
     test("without the central credentials every endpoint is 401 and the service is not called") {
@@ -339,4 +345,79 @@ object AntifraudSettingsControllerSpec extends ZIOSpecDefault, ZIOStubs:
         text <- invalid.body.asString
       yield assertTrue(invalid.status == Status.BadRequest, text.contains("blockAt must be between"))
     },
+    suite("the limits of a cell")(
+      test("without the central credentials none of the three is served, and the service is not called") {
+        val service = stub[AntifraudSettingsService]
+        for
+          statuses <- ZIO.foreach(
+            List(
+              Request.get(cells),
+              Request.put(cells, Body.fromString(putCells)),
+              Request.delete(cells).withBody(Body.fromString("""{"cellId":"kz-1"}""")),
+            ),
+          )(r => asAdmin(r, admin).flatMap(run(_, service, authorized = false)).map(_.status))
+        yield assertTrue(
+          statuses.forall(_ == Status.Unauthorized),
+          service.cellLimits.calls.isEmpty,
+          service.putCellLimits.calls.isEmpty,
+          service.deleteCellLimits.calls.isEmpty,
+        )
+      },
+      test("a get lists the overrides there are") {
+        val service = stub[AntifraudSettingsService]
+        val overrides = AntifraudCellOverrides(List(AntifraudCellOverride(CellId("kz-1"), cellLimits)))
+        for
+          _ <- service.cellLimits.succeedsWith(overrides)
+          response <- runAs(Request.get(cells), service)
+          body <- response.body.asString
+        yield assertTrue(response.status == Status.Ok, body.fromJson[AntifraudCellOverrides] == Right(overrides))
+      },
+      test("a put is handed to the service with the userId edge added, whatever the client sent, and answers what was stored") {
+        val service = stub[AntifraudSettingsService]
+        val stored = AntifraudCellOverride(CellId("kz-1"), cellLimits)
+        for
+          _ <- service.putCellLimits.succeedsWith(stored)
+          response <- runAs(Request.put(cells, Body.fromString(putCells.dropRight(1) + s""","userId":"$attacker"}""")), service)
+          body <- response.body.asString
+        yield assertTrue(
+          response.status == Status.Ok,
+          body.fromJson[AntifraudCellOverride] == Right(stored),
+          service.putCellLimits.calls == List(PutAntifraudCellLimitsRequest(CellId("kz-1"), cellLimits, admin)),
+        )
+      },
+      test("a put with a member that is not a limit of a cell, a cell id that is no id, or no userId is 400 and reaches nothing") {
+        val service = stub[AntifraudSettingsService]
+        for
+          other <- runAs(Request.put(cells, Body.fromString("""{"cellId":"kz-1","limits":{"blockAt":3}}""")), service)
+          badId <- runAs(Request.put(cells, Body.fromString(s"""{"cellId":"Kz 1","limits":${cellLimits.toJson}}""")), service)
+          anonymous <- run(Request.put(cells, Body.fromString(putCells)), service)
+        yield assertTrue(
+          other.status == Status.BadRequest,
+          badId.status == Status.BadRequest,
+          anonymous.status == Status.BadRequest,
+          service.putCellLimits.calls.isEmpty,
+        )
+      },
+      test("what auth refused is 400 with its reason") {
+        val service = stub[AntifraudSettingsService]
+        for
+          _ <- service.putCellLimits.failsWith(AntifraudListError.Invalid("default counts must be 0 or at least 20"))
+          response <- runAs(Request.put(cells, Body.fromString(putCells)), service)
+          text <- response.body.asString
+        yield assertTrue(response.status == Status.BadRequest, text.contains("at least 20"))
+      },
+      test("a delete is 204, and 404 where the cell has no override") {
+        val service = stub[AntifraudSettingsService]
+        for
+          _ <- service.deleteCellLimits.succeedsWith(())
+          removed <- runAs(Request.delete(cells).withBody(Body.fromString("""{"cellId":"kz-1"}""")), service)
+          _ <- service.deleteCellLimits.failsWith(AntifraudListError.NotFound)
+          missing <- runAs(Request.delete(cells).withBody(Body.fromString("""{"cellId":"kz-2"}""")), service)
+        yield assertTrue(
+          removed.status == Status.NoContent,
+          missing.status == Status.NotFound,
+          service.deleteCellLimits.calls.map(_.cellId) == List(CellId("kz-1"), CellId("kz-2")),
+        )
+      },
+    ),
   ).provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging

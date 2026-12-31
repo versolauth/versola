@@ -61,6 +61,24 @@ export type AuditSummary = {
   adminActions: AdminAction[];
 };
 
+/** Why a cell's events are not in the report (a closed set of central's). */
+export type MissingReason = 'unavailable' | 'endpoint_missing' | 'unreadable' | 'cell_deleted';
+
+/** A cell the report is read from: the one that holds the user, and each one they left inside the retention (the audit log stays in the cell). */
+export type ReportedCell = {
+  /** Absent for an installation with no cell. */
+  cell: string | null;
+  current: boolean;
+  /** When the user left the cell; only for a former one. */
+  leftAt: string | null;
+  /** The span the cell answers for. */
+  from: string;
+  until: string;
+  missing: MissingReason | null;
+  /** Its events are in the report and its summary is not. */
+  summaryMissing: boolean;
+};
+
 export type UserAuditReport = {
   userId: string;
   window: { from: string; to: string; retentionFrom: string };
@@ -72,6 +90,10 @@ export type UserAuditReport = {
   partial: string[];
   /** The administrators' changes in the summary were cut at their bound. */
   truncated: boolean;
+  /** The cells the report is read from, the one that holds the user first. Empty for a central that does not send them. */
+  cells: ReportedCell[];
+  /** The user left more cells than one report reads, and the oldest are not in it. */
+  olderCellsOmitted: boolean;
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -174,7 +196,83 @@ export function parseUserAuditReport(value: unknown): UserAuditReport {
     nextCursor: text(value.nextCursor) ?? null,
     partial: list(value.partial).filter((name): name is string => typeof name === 'string'),
     truncated: value.truncated === true,
+    cells: list(value.cells).filter(isRecord).map(parseReportedCell),
+    olderCellsOmitted: value.olderCellsOmitted === true,
   };
+}
+
+const MISSING_REASONS: readonly MissingReason[] = ['unavailable', 'endpoint_missing', 'unreadable', 'cell_deleted'];
+
+function parseReportedCell(value: Record<string, unknown>): ReportedCell {
+  const missing = MISSING_REASONS.find(reason => reason === value.missing) ?? null;
+  return {
+    cell: text(value.cell) ?? null,
+    current: value.current === true,
+    leftAt: text(value.leftAt) ?? null,
+    from: required(value.from, 'the start of a cell\'s span'),
+    until: required(value.until, 'the end of a cell\'s span'),
+    missing,
+    summaryMissing: value.summaryMissing === true,
+  };
+}
+
+// ── the cells of a report ───────────────────────────────────────────────
+
+export type CellNotice = { title: string; lines: string[] };
+export type ProblemNotice = CellNotice & { /** Asking again may help: a cell was only not answering. */ retry: boolean };
+
+const cellName = (cell: ReportedCell): string => (cell.cell ? `cell ${cell.cell}` : 'the cell');
+
+/** Whether the report holds history of a cell the user left. */
+export const hasFormerCells = (report: UserAuditReport | null): boolean => Boolean(report?.cells.some(cell => !cell.current));
+
+/** Where the history of a user that moved comes from, oldest first: nothing when they never left a cell. `time` writes an instant. */
+export function historyNotice(report: UserAuditReport | null, time: (at: string) => string): CellNotice | null {
+  if (!report || !hasFormerCells(report)) return null;
+  const former = report.cells.filter(cell => !cell.current && cell.leftAt).slice().reverse();
+  const current = report.cells.find(cell => cell.current);
+  return {
+    title: 'This user moved between cells',
+    lines: [
+      ...former.map(cell => `Until ${time(cell.leftAt as string)}: ${cellName(cell)}.`),
+      ...(current ? [`${former.length ? `Since ${time(current.from)}` : 'Now'}: ${cellName(current)}.`] : []),
+    ],
+  };
+}
+
+const MISSING_TEXT: Record<MissingReason, (cell: string, until: string) => string> = {
+  unavailable: (cell, until) => `${cell} did not answer, so the events before ${until} are missing. It may be back shortly.`,
+  endpoint_missing: (cell, until) => `${cell} runs a release that cannot serve its audit history, so the events before ${until} are missing.`,
+  unreadable: (cell, until) => `${cell} answered with something the console cannot read, so the events before ${until} are missing.`,
+  cell_deleted: (cell, until) => `${cell} was deleted, so the events before ${until} are gone for good.`,
+};
+
+/** What of the history of the cells a user left is not in the report, and why; the cell that holds the user is the sign-in banner's. */
+export function problemNotice(report: UserAuditReport | null, time: (at: string) => string): ProblemNotice | null {
+  if (!report) return null;
+  const former = report.cells.filter(cell => !cell.current);
+  const lines = [
+    ...former.filter(cell => cell.missing).map(cell => {
+      const name = cellName(cell);
+      return MISSING_TEXT[cell.missing as MissingReason](name.charAt(0).toUpperCase() + name.slice(1), time(cell.leftAt ?? cell.until));
+    }),
+    ...former.filter(cell => cell.summaryMissing && !cell.missing).map(cell => `The totals above leave out ${cellName(cell)}.`),
+    ...(report.olderCellsOmitted ? ['The user moved through more cells than one report reads: what happened in the oldest of them is not included.'] : []),
+  ];
+  if (lines.length === 0) return null;
+  return {
+    title: 'Part of the history is missing',
+    lines,
+    retry: former.some(cell => cell.missing === 'unavailable' || cell.missing === 'unreadable') || former.some(cell => cell.summaryMissing),
+  };
+}
+
+/** What the sign-in banner says when the cell that holds the user did not answer: with the history of the cells they left, it is not only the administrators' actions. */
+export function currentMissingText(report: UserAuditReport | null): string {
+  const answered = report?.cells.some(cell => !cell.current && !cell.missing);
+  return answered
+    ? 'The cell that holds this user did not answer, so what happened since they moved there is missing. Administrator actions and the history before the move are shown.'
+    : 'The authentication service did not answer, so only administrator actions are shown.';
 }
 
 // ── words ───────────────────────────────────────────────────────────────
@@ -214,6 +312,7 @@ const SESSION_CAUSES: Record<string, string> = {
   rp_logout: 'sign out',
   user_revoked: 'signed out by the user',
   admin_revoked: 'signed out by an administrator',
+  superseded: 'replaced by a new sign-in',
   user_agent_forgotten: 'device forgotten',
   user_deleted: 'user deleted',
 };
@@ -233,6 +332,12 @@ const ACCOUNT_TITLES: Record<string, string> = {
   'account.deleted': 'Account deleted',
   'account.updated': 'Identifiers updated',
   'account.roles_updated': 'Roles updated',
+};
+
+/** The effects of a move between cells; `details.cell` is the other cell: the one the user went to, or came from. */
+const MOVE_TITLES: Record<string, { title: string; direction: string }> = {
+  'user.moved_out': { title: 'Moved to another cell', direction: 'to' },
+  'user.moved_in': { title: 'Moved in from another cell', direction: 'from' },
 };
 
 const ADMIN_TITLES: Record<string, string> = {
@@ -293,6 +398,10 @@ export function describeEvent(event: Pick<AuditEvent, 'kind' | 'outcome' | 'reas
     case 'session.ended':
       return { title: 'Session ended', subtitle: SESSION_CAUSES[asText(details.cause) ?? ''] ?? humanize(asText(details.cause) ?? '') };
     default:
+  }
+  if (MOVE_TITLES[kind]) {
+    const cell = asText(details.cell);
+    return { title: MOVE_TITLES[kind].title, subtitle: cell ? `${MOVE_TITLES[kind].direction} ${cell}` : '' };
   }
   if (ACCOUNT_TITLES[kind]) {
     return { title: ACCOUNT_TITLES[kind], subtitle: subtitle(asText(details.via) ? `via ${humanize(asText(details.via)!)}` : undefined) };

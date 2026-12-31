@@ -3,6 +3,7 @@ package versola.configuration.clients
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.json.JsonBDbCodec
+import versola.PostgresErrors
 import versola.central.configuration.clients.{AuthorizationPreset, AuthorizationPresetRepository, ClientId, PresetId, ResponseType}
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.tenants.TenantId
@@ -10,8 +11,6 @@ import versola.util.RedirectUri
 import versola.util.postgres.BasicCodecs
 import zio.json.{JsonCodec, JsonDecoder, JsonEncoder}
 import zio.{Task, ZLayer}
-
-import java.sql.SQLException
 
 class PostgresAuthorizationPresetRepository(
     xa: TransactorZIO,
@@ -59,7 +58,7 @@ class PostgresAuthorizationPresetRepository(
           """.update
     .unit
       .mapError {
-        case e if PostgresAuthorizationPresetRepository.isUniqueViolation(e) =>
+        case e if PostgresErrors.isUniqueViolation(e) =>
           versola.central.configuration.clients.PresetValidationError.DuplicatePresetId
         case e => e
       }
@@ -74,11 +73,5 @@ class PostgresAuthorizationPresetRepository(
         .query[AuthorizationPreset].run()
 
 object PostgresAuthorizationPresetRepository:
-  private val UniqueViolationSqlState = "23505"
-
-  private[clients] def isUniqueViolation(t: Throwable): Boolean = t match
-    case sql: SQLException => sql.getSQLState == UniqueViolationSqlState
-    case _ => Option(t.getCause).exists(isUniqueViolation)
-
   def live: ZLayer[TransactorZIO, Throwable, AuthorizationPresetRepository] =
     ZLayer.fromFunction(PostgresAuthorizationPresetRepository(_))

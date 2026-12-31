@@ -179,6 +179,69 @@ final class VelocityCounters(
         keys <- keysOf(ctx)
       yield keys.foreach((keyType, key) => record(keyType, key, at))
 
+  /** Takes back one request of `key` that was counted at about `at` and turned out not to count (see [[unrecord]]): from the minute
+    * of `at`, or from the one before it when the clock has moved on since the request was counted. A key that was forgotten or
+    * evicted in between has nothing to take. */
+  def unrecord(keyType: VelocityKey, key: String, at: Instant): Unit =
+    val entry = table(keyType).get(normalize(key))
+    if entry != null then
+      val minute = minuteOf(at)
+      if !entry.take(minute) then entry.take(minute - 1)
+      ()
+
+  /** Takes back what [[record]] counted for a step that was counted before it was decided and is not to count after all: a
+    * request that was refused, or a code that was not sent. No-op while the counters are off. */
+  def unrecord(ctx: AntifraudContext): UIO[Unit] =
+    if !settings.enabled then ZIO.unit
+    else
+      for
+        at <- Clock.instant
+        keys <- keysOf(ctx)
+      yield keys.foreach((keyType, key) => unrecord(keyType, key, at))
+
+  /** Counts the step against its keys and puts the counts in the context for [[VelocityRules]], each key counted and read in one
+    * step. This is how a limit holds against requests made at the same moment: every one of them reads a count of its own (the
+    * n-th to be counted reads n), so exactly as many as the limit read a count within it. Reading first and counting after
+    * ([[snapshot]] and [[record]]) lets a burst read the same count and pass together.
+    *
+    * What turns out not to count is taken back with [[unrecord]]: a request that was refused, a code that was not sent. With
+    * `recorded` the request is one that was decided before and is made again: its source is in the counts already and is only
+    * read, and its destination (the phone), which is counted for the code that is about to go, is counted. No-op while the
+    * counters are off. */
+  def reserve(ctx: AntifraudContext, recorded: Boolean): UIO[AntifraudContext] =
+    if !settings.enabled then ZIO.succeed(ctx)
+    else
+      for
+        at <- Clock.instant
+        keys <- keysOf(ctx)
+      yield
+        val limits = thresholds()
+        val counts = keys.flatMap: (keyType, key) =>
+          val windows = VelocityWindow.values.toList.filter(limits.of(keyType).of(_) > 0)
+          countAndRead(keyType, key, at, windows, add = !recorded || keyType == VelocityKey.phone)
+            .map((window, count) => VelocityRules.signal(keyType, window) -> count.toString)
+        ctx.copy(signals = ctx.signals ++ counts)
+
+  /** [[record]] (with `add`) and [[count]] of each of `windows`, as one step for the key: under the key's own lock, which only
+    * this takes, so two of these on one key never read the same count. */
+  private def countAndRead(keyType: VelocityKey, key: String, at: Instant, windows: List[VelocityWindow], add: Boolean): List[(VelocityWindow, Int)] =
+    val k = normalize(key)
+    val map = table(keyType)
+    val now = minuteOf(at)
+    val existing = map.get(k)
+    val entry = if existing != null || !add then existing else admit(keyType, map, k, now)
+    def read(local: (Long, Long) => Long): List[(VelocityWindow, Int)] =
+      windows.map: window =>
+        val from = now - window.minutes + 1
+        window -> math.min(local(from, now) + remote.count(keyType, k, from, now), Int.MaxValue.toLong).toInt
+    if entry == null then
+      if add then untrackedCount.incrementAndGet()
+      read((_, _) => 0L)
+    else
+      entry.synchronized:
+        if add then entry.add(now, 1, stripeOfThread)
+        read(entry.count)
+
   /** Puts the counts of the step's keys in the context for [[VelocityRules]], this request counted in them as if it
     * were recorded (so a limit of N is exceeded by the N+1st), without recording it. No-op while the counters are off.
     *
@@ -405,6 +468,17 @@ object VelocityCounters:
         i += 1
       sum
 
+    /** Takes one request out of `minute`, from whichever stripe has one; false when none has. */
+    def take(minute: Long): Boolean =
+      var taken = false
+      var i = 0
+      while !taken && i < stripes do
+        val part = parts.get(i)
+        taken = part != null && part.take(minute)
+        i += 1
+      if taken && minute < dirtySince.get then dirtySince.accumulateAndGet(minute, math.min)
+      taken
+
     /** Totals per minute over all stripes. */
     def minutes(from: Long, to: Long): List[(Long, Int)] =
       val totals = mutable.TreeMap.empty[Long, Long]
@@ -455,6 +529,13 @@ object VelocityCounters:
         System.arraycopy(data, at, data, at + 1, size - at)
         data(at) = pack(minute, n)
         size += 1
+
+    /** One less in `minute`, if it has any. */
+    def take(minute: Long): Boolean = synchronized:
+      val i = lastAtOrBefore(minute)
+      val has = i >= 0 && minuteOf(data(i)) == minute && countOf(data(i)) > 0
+      if has then data(i) = pack(minute, countOf(data(i)) - 1)
+      has
 
     private def saturate(have: Int, n: Int): Int = math.min(have.toLong + n, Int.MaxValue.toLong).toInt
 

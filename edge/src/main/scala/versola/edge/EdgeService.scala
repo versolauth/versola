@@ -242,11 +242,11 @@ object EdgeService:
   ) derives JsonCodec
 
   def live: ZLayer[
-    OAuthClientService & ResourceService & CelEvaluator & SecureRandom & LoginRepository & SSOClient & SecurityService & Client & EdgeConfig & session.EdgeSessionRepository & TokenRevocationService & JwksService & PermissionService & DpopVerifier & EnvName & RateLimiter,
+    OAuthClientService & ResourceService & CelEvaluator & SecureRandom & LoginRepository & SSOClient & SecurityService & Client & EdgeConfig & session.EdgeSessionRepository & TokenRevocationService & JwksService & PermissionService & DpopVerifier & EnvName & RateLimiter & AuthResourceRouter,
     Nothing,
     EdgeService,
   ] =
-    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))
+    ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _))
 
   class Impl(
       clientService: OAuthClientService,
@@ -265,6 +265,7 @@ object EdgeService:
       dpopVerifier: DpopVerifier,
       env: EnvName,
       rateLimiter: RateLimiter,
+      authResource: AuthResourceRouter,
   ) extends EdgeService:
 
     private val loginTtl = 10.minutes
@@ -839,7 +840,14 @@ object EdgeService:
           else if endpoint.fetchUserInfo then ProxyMetrics.AuthCall.UserInfo
           else ProxyMetrics.AuthCall.None
         _ <- ProxyMetrics.beforeUpstream(resourceId, authCall, dispatched - started)
-        response <- versola.util.http.Observability.asInternalCall(ZIO.scoped(httpClient.request(upstream).flatMap(_.collect)))
+        // The account page is the person's own rows, which are in their cell: with cells it goes there, and to the resource's address otherwise.
+        ownCell <-
+          if resourceId == AuthResourceRouter.Resource then
+            authResource.send(accessToken = served.session.accessToken, restPath = restPath, upstream = upstream, caller = request)
+          else ZIO.none
+        response <- ownCell match
+          case Some(answer) => ZIO.succeed(answer)
+          case None => Observability.asInternalCall(ZIO.scoped(httpClient.request(upstream).flatMap(_.collect)))
       // The session's own cookie, when this request rotated it, is added to whatever `proxy` answers with.
       yield response.updateHeaders(ProxyHeaders.toCaller).removeHeader(Header.SetCookie)
 
@@ -1624,8 +1632,9 @@ object EdgeService:
         .addPath(restPath)
         .setQueryParams(request.url.queryParams)
 
+      // Neither edge's own session nor the issuer's cookies are an upstream's to see (`IssuerFront.IssuerCookies`).
       val forwardedCookies = request.cookies
-        .filter(_.name != EdgeSessionCookie.name)
+        .filter(cookie => cookie.name != EdgeSessionCookie.name && !IssuerFront.IssuerCookies.contains(cookie.name))
         .map(_.toRequest)
 
       // The caller's address as text, as the deployment declares it (`client-ip`): not the /64 key of an IPv6 rate limit, not the proxy's own

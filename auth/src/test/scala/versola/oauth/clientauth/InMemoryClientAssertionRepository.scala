@@ -17,6 +17,15 @@ final class InMemoryClientAssertionRepository private (recorded: Ref[Set[(String
   /** What has been recorded so far, for assertions on the guard itself. */
   val entries: Task[Set[(String, String)]] = recorded.get
 
+  override def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean] =
+    recorded.modify: seen =>
+      jtis.find(jti => !seen.contains((clientId, jti))) match
+        case Some(jti) => (true, seen + ((clientId, jti)))
+        case None => (false, seen)
+
+  override def isRecorded(clientId: String, jti: String): Task[Boolean] =
+    recorded.get.map(_.contains((clientId, jti)))
+
 object InMemoryClientAssertionRepository:
 
   /** Builds one without an effect, for fixtures that are plain values. */
