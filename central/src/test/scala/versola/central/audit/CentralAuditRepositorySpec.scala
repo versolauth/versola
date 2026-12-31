@@ -213,6 +213,14 @@ trait CentralAuditRepositorySpec extends DatabaseSpecBase[CentralAuditRepository
           val all = (first ++ second ++ third).map(_.id.toString.takeRight(1))
           assertTrue(all == List("5", "4", "3", "2", "1", "6"), fourth.isEmpty)
       },
+      test("a batch larger than one statement holds is written whole, once each, and the same batch again adds nothing") {
+        val batch = (1 to 2500).toList.map(n => event(n))
+        for
+          _ <- env.repository.insertBatch(batch)
+          _ <- env.repository.insertBatch(batch)
+          read <- env.repository.userEvents(user, wide._1, wide._2, None, 5000)
+        yield assertTrue(read.size == 2500, read.map(_.id).toSet == batch.map(_.id).toSet)
+      },
       test("nothing written is an empty batch, and an empty window is an empty page") {
         for
           _ <- env.repository.insertBatch(Nil)

@@ -157,6 +157,19 @@ object PostgresAuditInsertSpec extends PostgresSpec:
         audited <- count(xa, Table)
       yield assertTrue(audited == 2L)
     },
+    test("more events than one statement holds are written whole, in statements of a bounded size, and a retry of them adds nothing") {
+      val events = List.fill(2500)(event())
+      for
+        xa <- ZIO.service[TransactorZIO]
+        _ <- inTransaction(xa)(AuditInsert.insertBatch(events, table = Table))
+        _ <- inTransaction(xa)(AuditInsert.insertBatch(events, table = Table))
+        stored <- rows(xa)
+      yield assertTrue(
+        AuditInsert.steps(events, table = Table).size == 3,
+        stored.size == 2500,
+        stored.map(_.id).toSet == events.map(_.id).toSet,
+      )
+    },
     test("an empty list writes nothing") {
       for
         xa <- ZIO.service[TransactorZIO]

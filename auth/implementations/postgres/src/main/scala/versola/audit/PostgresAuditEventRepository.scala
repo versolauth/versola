@@ -46,8 +46,8 @@ class PostgresAuditEventRepository(
     if events.isEmpty then ZIO.unit
     else
       xa.transactMeasured("insert-audit-events"):
-        timed()
-        AuditInsert.insertBatch(events, table = PostgresAuditEventRepository.Table)
+        // The timeout and the rows are one message ([[Pipeline]]), the timeout first so that it bounds the insert.
+        Pipeline.run(Step.update(timeout) :: AuditInsert.steps(events, table = PostgresAuditEventRepository.Table))
       .unit
 
   override def maintainPartitions(from: LocalDate, days: Int, keepFrom: LocalDate): Task[PartitionReport] =

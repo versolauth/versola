@@ -5,7 +5,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.audit.{CentralAudit, CentralAuditRepository}
 import versola.util.audit.*
 import versola.util.partitions.{PartitionReport, TableOwnership}
-import versola.util.postgres.{AuditInsert, BasicCodecs, DailyPartitions}
+import versola.util.postgres.{AuditInsert, BasicCodecs, DailyPartitions, Pipeline, Step}
 import zio.json.ast.Json
 import zio.json.{DecoderOps, EncoderOps}
 import zio.{Task, ZEnvironment, ZIO, ZLayer, durationInt}
@@ -28,15 +28,15 @@ class PostgresAuditEventRepository(xa: TransactorZIO) extends CentralAuditReposi
     label = Some("audit-events"),
   )
 
-  private def timed()(using DbCon): Unit =
-    sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${StatementTimeoutMillis}ms'")}".update.run()
+  private def timed: Step[Int] =
+    Step.update(sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${StatementTimeoutMillis}ms'")}")
 
   override def insertBatch(events: List[AuditEvent]): Task[Unit] =
     if events.isEmpty then ZIO.unit
     else
       xa.transactMeasured("insert-audit-events"):
-        timed()
-        AuditInsert.insertBatch(events, CentralAudit.Table)
+        // The timeout and the rows are one message ([[Pipeline]]), the timeout first so that it bounds the insert.
+        Pipeline.run(timed :: AuditInsert.steps(events, CentralAudit.Table))
       .unit
 
   override def maintainPartitions(from: LocalDate, days: Int, keepFrom: LocalDate): Task[PartitionReport] =
