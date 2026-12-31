@@ -159,7 +159,20 @@ trait PasskeyRepositorySpec extends DatabaseSpecBase[PasskeyRepositorySpec.Env]:
     def cases(label: String)(write: IO[Throwable | DepartureRefusal, Any], arrange: IO[Throwable | DepartureRefusal, Any] = ZIO.unit) =
       FencedWrites.cases(label, env.departures, userId1)(arrange, write, repo.listByUser(userId1))
     val inserted = repo.insert(record(credId1, userId1))
-    cases("insert")(repo.insert(record(credId1, userId1))) ++
+    // A write that would fail on its own (the credential is taken) is told as the departure when the user is leaving: what failed is not what
+    // the caller must hear, since the write should not have been attempted.
+    val failing = List(
+      test("insert of a credential that is taken: refused, not the insert's own failure, while the user is leaving, and nothing is written") {
+        for
+          _ <- inserted
+          before <- repo.listByUser(userId1)
+          _ <- env.departures.leaving(userId1)
+          result <- repo.insert(record(credId1, userId1)).either
+          after <- repo.listByUser(userId1)
+        yield assertTrue(result == Left(DepartureRefusal.Leaving), before.size == 1, after.size == 1)
+      },
+    )
+    failing ++ cases("insert")(repo.insert(record(credId1, userId1))) ++
       cases("updateUsage")(repo.updateUsage(credId1, userId1, 5L, baseInstant), arrange = inserted) ++
       cases("rename")(repo.rename(credId1, userId1, Some(PasskeyName("Renamed"))), arrange = inserted) ++
       cases("deleteByUser")(repo.deleteByUser(credId1, userId1), arrange = inserted)

@@ -32,6 +32,19 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySpec, PostgresMoveStand:
 
+  private val Wait = 10.seconds
+
+  /** A writer of the user's rows as far as the fence is concerned: it holds the SHARED side, with no departure read, so that it can sit there
+    * while the user is `leaving` (a writer that finds that is refused and lets go at once). */
+  private def holdingSharedFence(xa: TransactorZIO, entered: CountDownLatch, release: CountDownLatch) =
+    xa.transact:
+      sql"SELECT 1 FROM pg_advisory_xact_lock_shared(${UserWriteFence.LockNamespace}, hashtext(${userOne.toString}))".query[Int].run()
+      entered.countDown()
+      release.await(Wait.toSeconds, TimeUnit.SECONDS)
+      ()
+
+  private def stillRunning(fiber: Fiber[?, ?]) = ZIO.sleep(500.millis) *> fiber.poll.map(_.isEmpty)
+
   /** What only this storage promises: the sequence that gives `user_passwords` its ids is moved past the ids a user arrives with, or the
     * next password written in this cell would be given one of them. */
   override def implementationCases(env: Env) =
@@ -262,6 +275,67 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           after <- env.moves.write(documentOne, "kz-1", now)
         yield assertTrue(timedOut == Written.TimedOut, rows == 0, after == Written.Inserted)
       },
+      test("a completion waits for a writer that holds the user's fence, and finishes with the move when it has let go") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val roomy = 64 * 1024 * 1024
+        for
+          _ <- TestClock.setTime(now)
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.fixtures.seed(liveOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          holder <- holdingSharedFence(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          completing <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now, knowsAll, roomy).fork
+          waiting <- stillRunning(completing)
+          during <- env.fixtures.rowsOf(userOne)
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          result <- completing.join
+          after <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(waiting, during > 0, result.isInstanceOf[UserMoveRepository.Completed.Moved], after == 0)
+      } @@ TestAspect.withLiveClock,
+      test("the discarding of an arrival waits for a writer that holds the user's fence, and removes the rows when it has let go") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          written <- env.moves.write(documentOne, "kz-1", now)
+          holder <- holdingSharedFence(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          discarding <- env.moves.discard(UserId(userOne), moveOne, "kz-1", now).fork
+          waiting <- stillRunning(discarding)
+          during <- env.fixtures.rowsOf(userOne)
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          result <- discarding.join
+          after <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(written == Written.Inserted, waiting, during > 0, result.contains("kz-1"), after == 0)
+      } @@ TestAspect.withLiveClock,
+      test("a completion that waits for the user's fence past the lock timeout fails with it, and leaves the rows and the departure as they were") {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val roomy = 64 * 1024 * 1024
+        for
+          _ <- TestClock.setTime(now)
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.fixtures.seed(liveOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          before <- env.fixtures.rowsOf(userOne)
+          holder <- holdingSharedFence(xa, entered, release).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          failed <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now, knowsAll, roomy).either
+          _ <- ZIO.succeed(release.countDown())
+          _ <- holder.join
+          after <- env.fixtures.rowsOf(userOne)
+          departure <- env.departures.find(UserId(userOne))
+        yield assertTrue(
+          failed.left.exists(UserWriteFence.isLockTimeout(_)),
+          before > 0,
+          after == before,
+          departure.map(_.state).contains(DepartureState.Leaving),
+        )
+      } @@ TestAspect.withLiveClock,
       test("a password written after an import is given an id past the ones the import kept") {
         for
           xa <- ZIO.service[TransactorZIO]

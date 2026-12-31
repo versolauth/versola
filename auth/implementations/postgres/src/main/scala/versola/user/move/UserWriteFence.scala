@@ -126,6 +126,11 @@ object UserWriteFence extends BasicCodecs:
     * depend on anything the transaction reads first: a lock of another key, the one write the transaction exists for, a read the body needs.
     * Each step is a statement as it would be run alone, after the fence, in the same snapshot rules. A step that fails is reported as the
     * refusal when the user turns out to be leaving or moved, and as its own failure otherwise.
+    *
+    * What makes this safe is that a transaction that deletes a user's rows (`PostgresUserMoveRepository.complete` and `discard`) holds the
+    * user's fence exclusively: the steps of a writer that is about to be refused never run beside such a deletion, so their row locks cannot
+    * be waited for in a cycle with it. The `lock_timeout` that [[lockExclusivelySteps]] sets (`SET LOCAL`) then also bounds the row-lock
+    * waits of the rest of that transaction; a 55P03 fails the call, and central repeats it.
     */
   def transactWith[A](xa: TransactorZIO, operation: String)(userId: UUID)(steps: Step[?]*)(body: (DbTx, FencedUser) ?=> Results => A)(using
       Trace,

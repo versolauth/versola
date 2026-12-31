@@ -400,7 +400,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
     xa.transactMeasured("discard-user-arrival"):
       val arrival = arrivalOf(userId)
       val presence = presenceOf(userId)
-      val found = Pipeline.run(List(lock(userId), arrival, presence))
+      // The arrival lock first, then the user's fence exclusively (see [[UserWriteFence]]): a transaction that deletes a user's rows holds the
+      // user's fence, so the steps of a writer that is about to be refused (a pending arrival reads as `leaving`) never run beside the
+      // deletion below. This order is the only one in which the two are taken together: no transaction takes the fence and then the arrival
+      // lock. `lock_timeout` then bounds the row-lock waits of the rest of this transaction; a 55P03 fails the call and central repeats it.
+      val found = Pipeline.run(lock(userId) :: UserWriteFence.lockExclusivelySteps(userId) ++ List(arrival, presence))
       found(arrival).headOption match
         case Some((arrived, source, ArrivalState.Pending)) if arrived == moveId =>
           Pipeline.run(
@@ -468,6 +472,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
     Clock.instant.flatMap: now =>
       // One snapshot for the digest and the deletion: a row changed in between is a failure to retry, not a row lost unseen.
       xa.repeatableRead.transactMeasured("complete-user-departure"):
+        // The user's fence, exclusively (see [[UserWriteFence]]): a transaction that deletes a user's rows holds the user's fence, so the steps of a
+        // writer that is about to be refused (they are sent with its fence, and run before the refusal is seen) never run beside this deletion, and
+        // the two cannot wait for each other's row locks. The `lock_timeout` it sets bounds the row-lock waits of the rest of this transaction too;
+        // a 55P03 fails the call, and central repeats it. The snapshot of this transaction is taken before the lock is granted, which loses
+        // nothing: the departure is `leaving` and committed, so no writer of this user can commit a row any more.
         // The lock and the rows are one message ([[Pipeline]]): the rows are read by statements that start after the lock is held, in the
         // snapshot the transaction took with the first of them, so they are the rows the check below is made on. A completion that finds
         // nothing to complete has read them for nothing, which is an index probe of each table for a call that is rare.
@@ -475,7 +484,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
           sql"SELECT to_cell, state, move_id FROM user_departures WHERE user_id = $userId FOR UPDATE",
         )
         val (rowQueries, rowsOf) = readSteps(userId, moveId, Some(liveAt))
-        val read = Pipeline.run(departure :: rowQueries)
+        val read = Pipeline.run(UserWriteFence.lockExclusivelySteps(userId) ++ (departure :: rowQueries))
         read(departure).headOption match
           case None => Completed.NotLeaving
           // Another move's completion is not this one's.
