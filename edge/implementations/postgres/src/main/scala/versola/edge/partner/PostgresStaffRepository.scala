@@ -2,7 +2,7 @@ package versola.edge.partner
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Task, URLayer, ZLayer}
 
 import java.time.Instant
@@ -38,12 +38,15 @@ class PostgresStaffRepository(xa: TransactorZIO) extends StaffRepository, BasicC
 
   override def claimConfigAdmin(kind: IdentifierKind, identifierHash: String, now: Instant): Task[Boolean] =
     xa.transactMeasured("claim-partner-config-admin"):
-      sql"""
+      // The insert and the read are one message ([[Pipeline]]); the read is a statement of its own after the insert and so sees the row it wrote.
+      val claim = Step.update(sql"""
         INSERT INTO partner_staff_config_admins (identifier_kind, identifier_hash, applied_at, admitted_at)
         VALUES ($kind, $identifierHash, $now, NULL) ON CONFLICT DO NOTHING
-      """.update.run()
-      sql"SELECT admitted_at IS NULL FROM partner_staff_config_admins WHERE identifier_kind = $kind AND identifier_hash = $identifierHash"
-        .query[Boolean].run().headOption.getOrElse(false)
+      """)
+      val unadmitted = Step.query[Boolean](
+        sql"SELECT admitted_at IS NULL FROM partner_staff_config_admins WHERE identifier_kind = $kind AND identifier_hash = $identifierHash",
+      )
+      Pipeline.run(List(claim, unadmitted))(unadmitted).headOption.getOrElse(false)
 
   override def findInvite(kind: IdentifierKind, identifierHash: String): Task[Option[StaffInvite]] =
     xa.connectMeasured("find-partner-staff-invite"):
@@ -77,18 +80,20 @@ class PostgresStaffRepository(xa: TransactorZIO) extends StaffRepository, BasicC
       """.query[(IdentifierKind, String, StaffLevel, String)].run().headOption
       taken.map: (kind, identifierHash, level, invitedBy) =>
         val admitted = member.copy(level = level, addedBy = invitedBy)
-        sql"""
+        // what the invite named is known now, so the three that follow are one message ([[Pipeline]]); the read is a statement of its own after the insert
+        val insert = Step.update(sql"""
           INSERT INTO partner_staff (subject, level, display, added_by, added_at)
           VALUES (${admitted.subject}, ${admitted.level}, ${admitted.display}, ${admitted.addedBy}, ${admitted.addedAt})
           ON CONFLICT (subject) DO NOTHING
-        """.update.run()
-        sql"""
+        """)
+        val applied = Step.update(sql"""
           UPDATE partner_staff_config_admins SET admitted_at = ${admitted.addedAt}
           WHERE identifier_kind = $kind AND identifier_hash = $identifierHash AND admitted_at IS NULL
-        """.update.run()
+        """)
         // a member who was there already (two invites for one person, taken at once) stays as they are: what is returned is the stored row
-        sql"SELECT subject, level, display, added_by, added_at FROM partner_staff WHERE subject = ${admitted.subject}"
-          .query[StaffMember].run().headOption.getOrElse(admitted)
+        val stored =
+          Step.query[StaffMember](sql"SELECT subject, level, display, added_by, added_at FROM partner_staff WHERE subject = ${admitted.subject}")
+        Pipeline.run(List(insert, applied, stored))(stored).headOption.getOrElse(admitted)
 
   override def removeInvite(id: UUID): Task[Boolean] =
     xa.connectMeasured("remove-partner-staff-invite")(sql"DELETE FROM partner_staff_invites WHERE id = $id".update.run()).map(_ > 0)
@@ -97,11 +102,16 @@ class PostgresStaffRepository(xa: TransactorZIO) extends StaffRepository, BasicC
     * finds the first one's result and is refused if it would leave nobody. */
   private def guarded(name: String, subject: String, demotes: StaffLevel => Boolean)(change: DbTx ?=> Unit): Task[Change] =
     xa.transactMeasured(name):
-      sql"SELECT pg_advisory_xact_lock($AdminLock)::text".query[String].run()
-      sql"SELECT level FROM partner_staff WHERE subject = $subject".query[StaffLevel].run().headOption match
+      // The lock and the two reads are one message ([[Pipeline]]), each read a statement of its own after the lock, which is what lets it see the result of
+      // the change that held it; the count is not used for a member that is not there.
+      val locked = Step.run(sql"SELECT pg_advisory_xact_lock($AdminLock)::text")
+      val levelRow = Step.query[StaffLevel](sql"SELECT level FROM partner_staff WHERE subject = $subject")
+      val othersRow = Step.query[Long](sql"SELECT count(*) FROM partner_staff WHERE level = 'admin' AND subject <> $subject")
+      val found = Pipeline.run(List(locked, levelRow, othersRow))
+      found(levelRow).headOption match
         case None => Change.Missing
         case Some(level) =>
-          val others = sql"SELECT count(*) FROM partner_staff WHERE level = 'admin' AND subject <> $subject".query[Long].run().head
+          val others = found(othersRow).head
           if level == StaffLevel.admin && demotes(level) && others == 0 then Change.LastAdmin
           else
             change
