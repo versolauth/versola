@@ -22,7 +22,9 @@ object ThemeResources:
 
   // Read once; a build without a file fails loudly rather than serving a half-drawn page.
   private lazy val dataUris: Map[String, String] =
-    pictures.map(name => name -> s"data:image/avif;base64,${Base64.getEncoder.encodeToString(ClasspathResource.bytes(s"versola/theme-images/$name"))}").toMap
+    pictures.map(name =>
+      name -> s"data:image/avif;base64,${Base64.getEncoder.encodeToString(ClasspathResource.bytes(s"versola/theme-images/$name"))}",
+    ).toMap
 
   // Only names on the list are looked up, so a stylesheet cannot reach another resource of the classpath.
   private val PictureReference = """url\(\s*(["']?)versola:([a-z0-9.-]+)\1\s*\)""".r

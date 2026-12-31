@@ -21,7 +21,8 @@ object ThemeTemplatesSpec extends ZIOSpecDefault:
           !template.css.contains("base64"),
           !template.css.contains("<"),
           template.css.count(_ == '{') == template.css.count(_ == '}'),
-        )))
+        ),
+      ))
     },
     test("each renders to a page that is the foundation, then its CSS, with its four pictures inside and nothing left to fetch") {
       TestResult.allSuccesses(ThemeTemplates.all.map: template =>
