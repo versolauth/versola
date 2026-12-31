@@ -61,6 +61,7 @@ object MoveThroughputSpec extends ZIOSpecDefault, ZIOStubs:
     for
       _ <- client.depart.returnsZIO(_ => ZIO.sleep(call))
       _ <- client.exportDeparture.returnsZIO(_ => ZIO.sleep(call).as(envelope))
+      _ <- client.departureDigest.returnsZIO(_ => ZIO.sleep(call).as(envelope.digest))
       _ <- if failArrival then client.arrive.returnsZIO(_ => ZIO.sleep(call) *> ZIO.fail(AuthClient.CellRefused(503, None)))
       else client.arrive.returnsZIO(_ => ZIO.sleep(call))
       _ <- client.keepArrival.returnsZIO(_ => ZIO.sleep(call))
@@ -76,6 +77,7 @@ object MoveThroughputSpec extends ZIOSpecDefault, ZIOStubs:
       processorFiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       drainFiber <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
       lastStarted <- Ref.make(Map.empty[CellId, UserId])
+      transfers <- TransferBudget.make(settings)
     yield Instance(
       client = client,
       processor = UserMoveProcessor.Live(
@@ -86,6 +88,7 @@ object MoveThroughputSpec extends ZIOSpecDefault, ZIOStubs:
         audit = NoAudit,
         signals = signals,
         fiberRef = processorFiber,
+        transfers = transfers,
       ),
       drain = CellDrain.Live(settings, topology, moves, rebalances, fingerprints, random, signals, drainFiber, lastStarted),
       signals = signals,

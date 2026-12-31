@@ -207,6 +207,28 @@ object UserMovesSpec extends UnitSpecBase:
         yield assertTrue(result == Left(MoveError.NotACell), cell.departures.begin.calls.isEmpty)
       },
     ),
+    suite("digestOf")(
+      test("answers the digest the export at that instant answers, reads the rows as of it, and seals nothing") {
+        val first = Cell(Some(one))
+        for
+          result <- exported(first)
+          digest <- first.service.flatMap(_.digestOf(userId, result.liveAt))
+        yield assertTrue(
+          digest == result.digest,
+          digest == UserMoveDocument.digest(documentOne),
+          first.moves.read.calls == List((userId, moveOne, result.liveAt), (userId, moveOne, result.liveAt)),
+        )
+      },
+      test("is refused for a user who is not leaving, and reads no rows") {
+        val first = Cell(Some(one))
+        for
+          _ <- first.departures.find.succeedsWith(None)
+          none <- first.service.flatMap(_.digestOf(userId, now)).either
+          _ <- first.departures.find.succeedsWith(Some(departure("kz-2", DepartureState.Moved)))
+          moved <- first.service.flatMap(_.digestOf(userId, now)).either
+        yield assertTrue(none == Left(MoveError.NotLeaving), moved == Left(MoveError.NotLeaving), first.moves.read.calls.isEmpty)
+      },
+    ),
     suite("exportUser")(
       test(
         "seals the rows of a leaving user for the cell the departure names, with the digest of what it sealed, and that cell opens them as they were",

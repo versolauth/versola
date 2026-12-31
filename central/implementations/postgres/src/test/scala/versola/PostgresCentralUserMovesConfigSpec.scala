@@ -75,6 +75,12 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
         set.userMoves.maxAttempts == UserMoveSettings().maxAttempts,
       )
     },
+    test("the bytes of users' exports an instance holds at a time is a key of the moves, 32 MiB unless set") {
+      for
+        defaults <- load("")
+        set <- load("""user-moves { transfer-memory-bytes = 16777216 }""")
+      yield assertTrue(defaults.userMoves.transferMemoryBytes == 32L * 1024 * 1024, set.userMoves.transferMemoryBytes == 16L * 1024 * 1024)
+    },
     test("the dead events of the user outbox are kept for a time, and cleaned up on a schedule, both with defaults and both keys of the block") {
       for
         defaults <- load("")
