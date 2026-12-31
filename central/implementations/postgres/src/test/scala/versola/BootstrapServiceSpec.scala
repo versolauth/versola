@@ -434,6 +434,26 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       val missing = granted.filterNot(id => registered.exists((method, path) => endpointId(method, path) == id))
       assertTrue(granted.nonEmpty, missing.isEmpty)
     },
+    test("the console saves a tenant's security settings and reads the theme variables through the edge: both routes are registered and granted") {
+      val prod = BootstrapService.centralEndpoints(EnvName.Prod)
+      def holders(method: String, path: String) =
+        BootstrapService.permissionCatalog.collect {
+          case (permission, _, endpoints) if endpoints.contains(endpointId(method, path)) => permission.toString
+        }.toSet
+      assertTrue(
+        prod.contains("PATCH" -> "/configuration/challenges/challenge-settings"),
+        holders("PATCH", "/configuration/challenges/challenge-settings") == holders("PUT", "/configuration/challenges/challenge-settings"),
+        holders("PATCH", "/configuration/challenges/challenge-settings").nonEmpty,
+        prod.contains("GET" -> "/configuration/themes/variables"),
+        holders("GET", "/configuration/themes/variables") == holders("GET", "/configuration/themes/presets"),
+        holders("GET", "/configuration/themes/variables").nonEmpty,
+      )
+    },
+    test("every endpoint a permission grants is registered as an endpoint of the central resource or of auth's") {
+      val registered = (BootstrapService.centralEndpoints(EnvName.Test("test")).map(endpointId) ++ BootstrapService.accountEndpointIds).toSet
+      val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet
+      assertTrue(granted.nonEmpty, (granted -- registered).isEmpty)
+    },
     test("registers central's service endpoints outside production only") {
       val nonProd = BootstrapService.centralEndpoints(EnvName.Test("local"))
       val prod = BootstrapService.centralEndpoints(EnvName.Prod)
@@ -774,13 +794,12 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
     },
     test("every route central serves for an administrator is in the endpoint catalogue and in some permission, but the known gaps") {
       // Routes served and documented that no permission names yet: a gap that predates this check. A route added without a catalogue entry
-      // fails here, and so does one of these that is catalogued, so that the list only shrinks.
+      // fails here, and so does one of these that is catalogued, so that the list only shrinks. The edge proxies to central only what the
+      // catalogue names, so a route listed here answers 404 from the console: none of these is called by it.
       val knownGaps = Set(
         "POST" -> "/configuration/clients/est/enrollment-tokens",
         "POST" -> "/configuration/clients/est/extend",
         "POST" -> "/configuration/clients/est/revoke",
-        "GET" -> "/configuration/themes/variables",
-        "PATCH" -> "/configuration/challenges/challenge-settings",
         "POST" -> "/users/password/set",
       )
       val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet
