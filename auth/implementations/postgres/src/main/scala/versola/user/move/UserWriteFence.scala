@@ -126,6 +126,11 @@ object UserWriteFence extends BasicCodecs:
     * depend on anything the transaction reads first: a lock of another key, the one write the transaction exists for, a read the body needs.
     * Each step is a statement as it would be run alone, after the fence, in the same snapshot rules. A step that fails is reported as the
     * refusal when the user turns out to be leaving or moved, and as its own failure otherwise.
+    *
+    * What makes this safe is that a transaction that deletes a user's rows (`PostgresUserMoveRepository.complete` and `discard`) holds the
+    * user's fence exclusively: the steps of a writer that is about to be refused never run beside such a deletion, so their row locks cannot
+    * be waited for in a cycle with it. The `lock_timeout` that [[lockExclusivelySteps]] sets (`SET LOCAL`) then also bounds the row-lock
+    * waits of the rest of that transaction; a 55P03 fails the call, and central repeats it.
     */
   def transactWith[A](xa: TransactorZIO, operation: String)(userId: UUID)(steps: Step[?]*)(body: (DbTx, FencedUser) ?=> Results => A)(using
       Trace,
@@ -176,9 +181,16 @@ object UserWriteFence extends BasicCodecs:
   /** The exclusive side, for the start of a move: in the caller's transaction, the lock of the user, taken after a `lock_timeout` so that
     * a writer that does not finish does not hold a move up for ever. `set_config(..., true)` is `SET LOCAL`, with the value as a parameter. */
   def lockExclusively(userId: UUID)(using DbTx): Unit =
-    sql"SELECT set_config('lock_timeout', $BeginLockTimeout, true)".query[String].run()
-    sql"SELECT 1 FROM pg_advisory_xact_lock($LockNamespace, hashtext(${userId.toString}))".query[Int].run()
+    Pipeline.run(lockExclusivelySteps(userId))
     ()
+
+  /** [[lockExclusively]] as steps, one message of two statements (the lock starts when `lock_timeout` is set), for a caller that sends the
+    * statement it locks for in the same message. */
+  def lockExclusivelySteps(userId: UUID): List[Step[?]] =
+    List(
+      Step.run(sql"SELECT set_config('lock_timeout', $BeginLockTimeout, true)"),
+      Step.run(sql"SELECT 1 FROM pg_advisory_xact_lock($LockNamespace, hashtext(${userId.toString}))"),
+    )
 
   /** Whether `t`, or what caused it, is the database giving up waiting for a lock. */
   def isLockTimeout(t: Throwable, depth: Int = 0): Boolean =

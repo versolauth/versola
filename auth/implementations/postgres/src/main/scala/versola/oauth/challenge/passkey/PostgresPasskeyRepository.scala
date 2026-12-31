@@ -6,7 +6,7 @@ import com.augustnagro.magnum.pg.SqlArrayCodec
 import versola.auth.model.{AuthenticatorTransport, CredentialDeviceType, CredentialId, PasskeyName, PasskeyRecord}
 import versola.user.model.UserId
 import versola.user.move.{DepartureRefusal, UserWriteFence}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Step}
 import zio.{IO, Task, ZLayer}
 
 import java.time.Instant
@@ -30,8 +30,8 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
   given DbCodec[PasskeyRecord] = DbCodec.derived[PasskeyRecord]
 
   override def insert(record: PasskeyRecord): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "insert-passkey")(record.userId):
-      sql"""
+    // The write travels with the fence in one message ([[UserWriteFence.transactWith]]); a duplicate credential still fails as the insert's own error.
+    val insert = Step.update(sql"""
         INSERT INTO passkeys (
           id, user_id, public_key, signature_counter, device_type,
           backed_up, backup_eligible, transports, attestation_object, client_data_json,
@@ -42,8 +42,8 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
           ${record.transports}, ${record.attestationObject}, ${record.clientDataJson},
           ${record.aaguid}, ${record.name}, ${record.lastUsedAt}, ${record.createdAt}, ${record.updatedAt}
         )
-      """.update.run()
-    .unit
+      """)
+    UserWriteFence.transactWith(xa, "insert-passkey")(record.userId)(insert)(_ => ()).unit
 
   override def findByCredentialIdAndUser(id: CredentialId, userId: UserId): Task[Option[PasskeyRecord]] =
     xa.connectMeasured("find-passkey-by-credential-and-user"):
@@ -74,26 +74,24 @@ class PostgresPasskeyRepository(xa: TransactorZIO) extends PasskeyRepository, Ba
         .run()
 
   override def updateUsage(id: CredentialId, userId: UserId, signatureCounter: Long, lastUsedAt: Instant): IO[Throwable | DepartureRefusal, Boolean] =
-    UserWriteFence.transactMeasured(xa, "update-passkey-usage")(userId):
-      sql"""
+    val update = Step.update(sql"""
       UPDATE passkeys
       SET signature_counter = $signatureCounter, last_used_at = $lastUsedAt, updated_at = $lastUsedAt
       WHERE id = $id AND user_id = $userId AND (signature_counter < $signatureCounter OR ($signatureCounter = 0 AND signature_counter = 0))
-    """.update.run() > 0
+    """)
+    UserWriteFence.transactWith(xa, "update-passkey-usage")(userId)(update)(_(update) > 0)
 
   override def rename(id: CredentialId, userId: UserId, name: Option[PasskeyName]): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "rename-passkey")(userId):
-      sql"""
+    val update = Step.update(sql"""
         UPDATE passkeys
         SET name = $name
         WHERE id = $id AND user_id = $userId
-      """.update.run()
-    .unit
+      """)
+    UserWriteFence.transactWith(xa, "rename-passkey")(userId)(update)(_ => ()).unit
 
   override def deleteByUser(id: CredentialId, userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "delete-passkey-by-user")(userId):
-      sql"DELETE FROM passkeys WHERE id = $id AND user_id = $userId".update.run()
-    .unit
+    val delete = Step.update(sql"DELETE FROM passkeys WHERE id = $id AND user_id = $userId")
+    UserWriteFence.transactWith(xa, "delete-passkey-by-user")(userId)(delete)(_ => ()).unit
 
 object PostgresPasskeyRepository:
   def live: ZLayer[TransactorZIO, Throwable, PasskeyRepository] =

@@ -2,7 +2,7 @@ package versola.oauth.dpop
 
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.test.*
 import zio.{Clock, Duration, Scope, ZIO, ZLayer, durationInt}
 
@@ -25,6 +25,12 @@ object PostgresDpopProofRepositorySpec extends PostgresSpec, DpopProofRepository
       env: DpopProofRepositorySpec.Env,
   ): List[Spec[DpopProofRepositorySpec.Env & Scope, Any]] =
     super.testCases(env) ++ List(
+      test("the eviction of a slot is its lock timeout and its truncate in one message, and the commit") {
+        for
+          now <- Clock.instant
+          counted <- RoundTrips.counted(PostgresDpopProofRepository(RoundTrips.shared).evictStaleSlot(now, 5.seconds))
+        yield assertTrue(counted._1 == 2)
+      },
       // `UNLOGGED` is a property of each partition and is not inherited from the parent, so a
       // partition added without the keyword is logged again -- with nothing to show for it but
       // WAL for rows that expire inside the minute. Nothing else fails when that happens,

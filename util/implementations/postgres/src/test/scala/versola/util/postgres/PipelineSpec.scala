@@ -97,6 +97,18 @@ object PipelineSpec extends PostgresSpec:
         (results(low), results(high))
       }.map((first, second) => assertTrue(first == Vector(7), second == Vector(79999)))
     },
+    test("the parameters of one message are at most 65535: steps that total exactly that are one message, and one parameter more is two") {
+      // A message is one round trip, and the commit is one more.
+      def withParameters(count: Int) =
+        Step.query[Int](sql"SELECT 1 WHERE 0 IN (${Fragments.joined((1 to count).map(value => sql"$value"), sql", ")})")
+      def trips(steps: Step[?]*) =
+        RoundTrips.counted(RoundTrips.shared.transact { Pipeline.run(steps); () }).map(_._1)
+      for
+        whole <- trips(withParameters(65535))
+        together <- trips(withParameters(65534), withParameters(1))
+        split <- trips(withParameters(65534), withParameters(2))
+      yield assertTrue(whole == 2, together == 2, split == 3)
+    },
     test("a setting made by a step holds for the steps after it in the message: a statement timeout stops a later statement") {
       inTransaction {
         try

@@ -3,7 +3,7 @@ package versola.oauth.clientauth
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import org.apache.commons.codec.digest.Blake3
-import versola.util.postgres.{BasicCodecs, Fragments}
+import versola.util.postgres.{BasicCodecs, Fragments, Pipeline, Step}
 import zio.{Clock, Duration, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
@@ -94,8 +94,14 @@ class PostgresClientAssertionRepository(xa: TransactorZIO) extends ClientAsserti
         .minus(MaxClockSkew.multipliedBy(2)),
     )
     xa.transactMeasured("evict-client-assertion-slot"):
-      sql"SET LOCAL lock_timeout = ${SqlLiteral(EvictionLockTimeout.toMillis.toString)}".update.run()
-      sql"TRUNCATE TABLE ${SqlLiteral(s"client_assertions_$slot")}".update.run()
+      // The limit and the truncate are one message ([[Pipeline]]): the truncate waits for its lock under the limit.
+      Pipeline.run(
+        List(
+          Step.run(sql"SET LOCAL lock_timeout = ${SqlLiteral(EvictionLockTimeout.toMillis.toString)}"),
+          Step.run(sql"TRUNCATE TABLE ${SqlLiteral(s"client_assertions_$slot")}"),
+        ),
+      )
+      ()
     .unit
 
 object PostgresClientAssertionRepository:

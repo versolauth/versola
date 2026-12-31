@@ -2,7 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
@@ -53,6 +53,18 @@ object PostgresAntifraudListRepositorySpec extends PostgresSpec, AntifraudListRe
 
   override def implementationCases(env: Env) =
     List(
+      test(
+        "the copy of the list is the lock with the limit in one message, the write in another, and the commit; a read is one message and the commit",
+      ) {
+        val counting = PostgresAntifraudListRepository(RoundTrips.shared)
+        val entries = (1 to 3).toList.map(n => entry(value = s"dev-$n"))
+        for
+          seen <- counting.version
+          replaced <- RoundTrips.counted(counting.replaceAll(entries, version = 4L, at = at, notBefore = at, seen = seen))
+          read <- RoundTrips.counted(counting.version)
+          loaded <- RoundTrips.counted(counting.loadActive(at))
+        yield assertTrue(replaced == (3, true), read == (2, 4L), loaded._1 == 2, loaded._2.size == 3)
+      },
       test("every method is under the statement timeout: a lock held on its tables fails it instead of hanging") {
         for
           xa <- ZIO.service[TransactorZIO]
