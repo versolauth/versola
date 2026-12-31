@@ -2,7 +2,7 @@ package versola.central.configuration.themes
 
 import versola.central.configuration.tenants.TenantId
 import versola.util.theme.VariableValue.{Pair, Single}
-import versola.util.theme.{Background, BrandColor, Mode, Shape, Surface, ThemeCss, ThemeOverrides, ThemePresets, ThemeTokens, VariableValue}
+import versola.util.theme.{Background, BrandColor, Mode, Surface, ThemeCss, ThemeOverrides, ThemePresets, ThemeTemplates, ThemeTokens, VariableValue}
 import versola.util.{ReloadingCache, UnitSpecBase}
 import zio.*
 import zio.test.*
@@ -182,7 +182,7 @@ object ThemeServiceSpec extends UnitSpecBase:
         for rendered <- env.service.render(RenderThemeRequest(Some(tokens), css = Some("CUSTOM-CSS"), overrides = None))
         yield
           val after = ThemeCss.baseStylesheet.length
-          val values = rendered.css.indexOf("--brand:#ff6b4a", after)
+          val values = rendered.css.indexOf("--brand:#9a4a34", after)
           val own = rendered.css.indexOf("--rs:8px;", after)
           assertTrue(
             values >= 0,
@@ -210,9 +210,9 @@ object ThemeServiceSpec extends UnitSpecBase:
         yield assertTrue(
           rendered.css.startsWith(ThemeCss.baseStylesheet),
           !rendered.css.contains("STORED-DEFAULT-CSS"),
-          rendered.css.indexOf("--brand:#ff6b4a", ThemeCss.baseStylesheet.length) >= 0,
-          rendered.css.indexOf("--brand:#ff6b4a", ThemeCss.baseStylesheet.length) < rendered.css.indexOf("CUSTOM-CSS"),
-          rendered.generated.contains("--brand:#ff6b4a"),
+          rendered.css.indexOf("--brand:#9a4a34", ThemeCss.baseStylesheet.length) >= 0,
+          rendered.css.indexOf("--brand:#9a4a34", ThemeCss.baseStylesheet.length) < rendered.css.indexOf("CUSTOM-CSS"),
+          rendered.generated.contains("--brand:#9a4a34"),
           !rendered.generated.contains(ThemeCss.baseStylesheet),
         )
       },
@@ -226,7 +226,7 @@ object ThemeServiceSpec extends UnitSpecBase:
             variables = None,
           )
         for rendered <- env.service.render(RenderThemeRequest(Some(tokens), css = None, overrides = None))
-        yield assertTrue(rendered.generated.contains("--brand:#112233"), rendered.generated.contains("--rs:32px"))
+        yield assertTrue(rendered.generated.contains("--brand:#112233"), rendered.generated.contains("--rs:24px"))
       },
       test("renders the background of the tokens, so the live preview shows what the forms will") {
         val env = Env(Vector(ThemeRecord(ThemeService.DefaultThemeId, "D", None, tokens = None)))
@@ -268,22 +268,16 @@ object ThemeServiceSpec extends UnitSpecBase:
         for rendered <- env.service.render(RenderThemeRequest(Some(tokens), css = None, Some(own)))
         yield assertTrue(rendered.css.endsWith(ThemeCss.generatePartial(base, own)))
       },
-      test("renders a ready-made base with its material, and a client's shape but not its brand colour on it") {
+      test("renders a ready-made look as the foundation, then its CSS, with what it names written in") {
         val env = Env()
-        val tokens = ThemeTokens(base = "gold", overrides = None, variables = None)
-        val brand = ThemeOverrides(BrandColor.parse("#112233").toOption, None, None, None, None)
-        for
-          plain <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), overrides = None))
-          branded <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), Some(brand)))
-          shaped <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), Some(brand.copy(shape = Some(Shape.sharp)))))
+        val gold = ThemeTemplates.all.find(_.id == "gold").get.css
+        for rendered <- env.service.render(RenderThemeRequest(None, Some(gold), overrides = None))
         yield assertTrue(
-          plain.css.contains(ThemeCss.material(tokens)),
-          plain.css.endsWith("CUSTOM-CSS"),
-          !plain.generated.contains("data:image"),
-          branded.css == plain.css,
-          shaped.css.startsWith(plain.css),
-          shaped.css.contains("--rf:4px;"),
-          !shaped.css.contains("#112233"),
+          rendered.css.startsWith(ThemeCss.baseStylesheet),
+          rendered.css.contains("--accent: #d8b56b;"),
+          rendered.css.contains("data:image/avif;base64,"),
+          !rendered.css.contains("versola:"),
+          rendered.generated == "",
         )
       },
       test("an empty overrides object renders exactly what no overrides renders") {
@@ -301,16 +295,11 @@ object ThemeServiceSpec extends UnitSpecBase:
         for rendered <- env.service.render(RenderThemeRequest(None, Some("STYLESHEET{}"), overrides = None))
         yield assertTrue(rendered.css == "STYLESHEET{}", rendered.generated == "")
       },
-      test("a theme with CSS only takes the overrides on top, measured against the default preset as auth does") {
+      test("a theme with CSS only has nothing to override, so a client's overrides leave it as it is") {
         val env = Env()
         val own = ThemeOverrides(BrandColor.parse("#112233").toOption, None, None, None, None)
-        val base = ThemePresets.find(ThemePresets.DefaultId).map(_.tokens).get
         for rendered <- env.service.render(RenderThemeRequest(None, Some("STYLESHEET{}"), Some(own)))
-        yield assertTrue(
-          rendered.css == "STYLESHEET{}\n" + ThemeCss.generatePartial(base, own),
-          !rendered.css.contains(ThemeCss.baseStylesheet),
-          rendered.generated == "",
-        )
+        yield assertTrue(rendered.css == "STYLESHEET{}")
       },
       test("neither tokens nor CSS is the foundation, as for a theme auth does not find") {
         val env = Env()

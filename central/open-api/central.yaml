@@ -2397,12 +2397,15 @@ paths:
   /configuration/themes/presets:
     get:
       tags: [Themes]
-      summary: List the built-in themes a theme can be based on
-      description: The list is fixed by the `central` build; it is not stored and cannot be changed through the API.
+      summary: List what a theme can start from
+      description: |
+        `presets` are the built-in themes a theme can name as the base of its `tokens`. `templates` are ready-made
+        stylesheets: a theme made from one stores a copy of its `css`, has no `tokens` and is edited as CSS. Both lists are
+        fixed by the `central` build; they are not stored and cannot be changed through the API.
       operationId: getThemePresets
       responses:
         '200':
-          description: The built-in themes, each with the value of every token.
+          description: The built-in themes, each with the value of every token, and the ready-made stylesheets.
           content:
             application/json:
               schema:
@@ -5609,7 +5612,7 @@ components:
             What this client changes in the theme it uses (`theme`), laid over it on the client's
             sign-in pages: a partner app with its own brand colour, corners, page or colour scheme.
             Each value left out is the theme's own. An empty object, or leaving it out, changes
-            nothing. Over a theme stored with CSS only, the overrides apply on top of it.
+            nothing. They do not apply while the client uses a theme that is CSS only.
             Only a client owned by a partner (one that asks for consent) has them: a
             non-empty value on a first-party client is refused with 400.
         estEnrollment:
@@ -5763,7 +5766,7 @@ components:
             What this client changes in the theme it uses (`theme`), laid over it on the client's
             sign-in pages: a partner app with its own brand colour, corners, page or colour scheme.
             Each value left out is the theme's own. An empty object, or leaving it out, changes
-            nothing. Over a theme stored with CSS only, the overrides apply on top of it.
+            nothing. They do not apply while the client uses a theme that is CSS only.
             Only a client owned by a partner (one that asks for consent) has them: a
             non-empty value on a first-party client is refused with 400.
         partnerId:
@@ -7915,8 +7918,7 @@ components:
       required: [id, css]
       description: |
         A theme is a built-in base theme with overrides (`tokens`) and optional custom CSS (`css`, may be empty).
-        `auth` lays the current default stylesheet, then the CSS generated from the tokens (with the stylesheet of the
-        base when it is a ready-made one), then `css`, so a custom rule
+        `auth` lays the current default stylesheet, then the CSS generated from the tokens, then `css`, so a custom rule
         wins over the generated value it targets. A theme stored before tokens existed has `css` and no `tokens`: its
         `css` is then the whole stylesheet, until the theme is saved with tokens.
     ThemeTokens:
@@ -7982,13 +7984,24 @@ components:
             type: string
         tokens:
           $ref: '#/components/schemas/ResolvedThemeTokens'
-        material:
-          type: boolean
-          description: |
-            A ready-made theme (`gold`, `marble`, ...) with a stylesheet and pictures of its own, for the light and the dark
-            scheme. It keeps its colours and its page: of the overrides, a theme's or a client's, only `shape` and
-            `mode` apply on it, the others are ignored.
-      required: [id, title, tokens, material]
+      required: [id, title, tokens]
+    ThemeTemplate:
+      type: object
+      properties:
+        id:
+          type: string
+          example: gold
+        title:
+          type: object
+          description: The name by language (`en`, `ru`).
+          additionalProperties:
+            type: string
+        css:
+          type: string
+          description: >-
+            The stylesheet to copy into a theme's `css`. It takes the foundation in with `@import "versola:base.css";` and names
+            its pictures as `url("versola:<file>")`; `auth` writes both into the page when it is rendered.
+      required: [id, title, css]
     ResolvedThemeTokens:
       type: object
       description: Every token, with its value.
@@ -8087,14 +8100,19 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ThemePreset'
-      required: [presets]
+        templates:
+          type: array
+          items:
+            $ref: '#/components/schemas/ThemeTemplate'
+      required: [presets, templates]
     RenderThemeRequest:
       type: object
       description: |
         What to render: a theme with tokens (`tokens` present: the foundation stylesheet, what the tokens set, then `css`) or a
-        theme stored with CSS only (`tokens` absent: `css` alone is the stylesheet, as it replaces the foundation; with no `css` either,
-        the foundation). `overrides` are a client's own, laid after all of that exactly as the authorization server does for
-        that client, so the result is the client's effective stylesheet.
+        theme stored with CSS only (`tokens` absent: `css` alone is the stylesheet, which can take the foundation in with
+        `@import "versola:base.css";`; with no `css` either, the foundation). `overrides` are a client's own, laid after a theme
+        with tokens exactly as the authorization server does for that client, so the result is the client's effective
+        stylesheet. They do not apply to a theme with CSS only.
       properties:
         tokens:
           $ref: '#/components/schemas/ThemeTokens'

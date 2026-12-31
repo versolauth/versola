@@ -51,7 +51,7 @@ import type {
   Tenant,
   Topology,
   ThemeOverrides,
-  ThemePreset,
+  ThemePreset, ThemeTemplate,
   ThemeRecord,
   ThemeTokens,
 } from '../types';
@@ -1787,11 +1787,11 @@ export async function updateTheme(theme: ThemeRecord): Promise<void> {
   });
 }
 
-// The built-in themes a theme can be based on; a failure fails the screen's load and is shown
-// as its error; there is no reduced editor.
-export async function fetchThemePresets(): Promise<ThemePreset[]> {
-  const response = await request<{ presets: ThemePreset[] }>('/configuration/themes/presets');
-  return response.presets;
+// What a theme can start from: the built-in themes it can be based on, and the ready-made looks (none from an older central).
+// A failure fails the screen's load and is shown as its error; there is no reduced editor.
+export async function fetchThemePresets(): Promise<{ presets: ThemePreset[]; templates: ThemeTemplate[] }> {
+  const response = await request<{ presets: ThemePreset[]; templates?: ThemeTemplate[] }>('/configuration/themes/presets');
+  return { presets: response.presets, templates: response.templates ?? [] };
 }
 
 // The tokens a theme may set one by one: groups, kinds, descriptions and defaults, defined in central. An older central
@@ -1806,8 +1806,8 @@ export async function fetchThemeVariables(): Promise<ThemeVariableCatalog> {
 
 // The stylesheet central would serve for a theme with these tokens and this CSS: the preview shows
 // exactly what users get, because nobody but central builds it. `tokens` null is a theme stored with CSS only (its CSS alone is
-// the stylesheet); `overrides` are a client's own, laid over the theme as auth does, so the answer is that client's
-// effective stylesheet. Empty overrides are not sent.
+// the stylesheet, and overrides do not apply to it); `overrides` are a client's own, laid over the theme as auth does, so the answer
+// is that client's effective stylesheet. Empty overrides are not sent.
 export async function renderTheme(
   tokens: ThemeTokens | null,
   css: string,

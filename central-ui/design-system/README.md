@@ -370,12 +370,15 @@ with edits asks (`confirmDiscardDraft`). Forms: tabs `Texts` (ONE JSON editor fo
 lacks with `+N`; problems are listed under it in an `aria-live` region and the typed text is kept; a Language
 switch in the preview toolbar picks the language the preview shows), `Style`, `Script`,
 `Properties` (custom forms only: a built-in form's states come from central) and `Versions`; the tab is
-`?edit=<tab>`. Themes: Base theme (first the ready-made themes, `material` in what central serves: cards with a close-up of the
-material in the scheme the preview shows, `src/assets/materials/<id>-<scheme>.avif`, 480x192; then the plain ones, a
-wrapping row of pills, each with its brand colour as a dot, the selected one filled and no thumbnail, since the preview shows
-the result; under them a one-line hint of what the chosen one sets; a ready-made theme has colours and a page of its own, so
-Look offers only Shape and Colour scheme on it, here and in a client's Appearance; a built-in theme is never "dark" or "light", the
-Colour scheme control and the preview's Light/Dark are the only place the scheme shows), Look (each overridden token with
+`?edit=<tab>`. Themes: a theme is one of two things. **CSS alone**: a ready-made look (`templates` in what
+central serves) is a stylesheet copied into the theme; its CSS is then the only thing to edit (one CSS card, no Look, no
+Advanced), a client's Appearance offers nothing over it, and saving sends no `tokens`. A stylesheet of the operator's own
+stored without tokens is the same kind. **A base theme** with values, described below. The first card starts either: cards of
+the looks with a close-up of the material in the scheme the preview shows (`src/assets/materials/<id>-<scheme>.avif`,
+480x192), then a wrapping row of pills, one per base theme, each with its brand colour as a dot, the selected one filled and
+no thumbnail, since the preview shows the result; under them a one-line hint. Going from one kind to the other asks first
+when it would lose something written by hand (`src/utils/materials.ts` tells a look by its CSS). For a base theme: a built-in theme is never "dark" or "light", the
+Colour scheme control and the preview's Light/Dark are the only place the scheme shows. Look (each overridden token with
 an `Overridden` badge and Reset, `Clear overrides`) and an Advanced card after Look: Token overrides (rows of one token each; the
 token list, its nine groups, kinds, descriptions and defaults come from central, `GET /configuration/themes/variables`,
 and the select is grouped by them with the description and default under it; a colour that is a pair has Light and Dark
@@ -383,8 +386,8 @@ inputs and a "Same for both" toggle, a length is a number in px, a shadow, weigh
 by `src/utils/theme-variables.ts`) and Custom CSS (the last resort: collapsed behind "Add custom CSS" while empty, open when
 the theme has CSS; a `versola-code-editor` (css), the hint that most things are tokens above and that its rules win, with
 contrast and small screens the author's, and the variables a rule may target; the preview includes both, the unsaved bar
-names "token overrides" and "custom CSS"). A theme stored with CSS and no values opens in the same editor on the
-Versola base with the CSS card open; the list shows it as "Versola + custom CSS". "Used by" is computed in
+names "token overrides" and "custom CSS"). The list shows a look by its
+name and picture (`Edited CSS` once it was changed), another stylesheet as "Own CSS". "Used by" is computed in
 the console from the tenant's clients (central has no usage endpoint). Lists are tables with a kind filter and
 no counters: forms say `en ru +1` or `Missing: ru, kk`, themes say `Overrides: brand, shape +1`. Reference:
 `forms-list.ts`, `form-record.ts`, `themes-list.ts`, `theme-record.ts`.

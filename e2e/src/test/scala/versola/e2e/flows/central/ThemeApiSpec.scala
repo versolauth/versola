@@ -130,13 +130,35 @@ object ThemeApiSpec extends CentralApiSpec:
           ),
         )
         css <- rendered.stringAt("css")
-        values = css.indexOf("--brand:#ff6b4a")
+        values = css.indexOf("--brand:#9a4a34")
       yield assertTrue(
         rendered.status == Status.Ok,
         css.contains("--btn:light-dark(#112233,#ddeeff);"),
         css.contains("--ink:#222222;"),
         values >= 0,
         values < css.indexOf("--btn:light-dark("),
+      )
+    },
+    test("a ready-made look is stored as CSS without tokens, and its page has the foundation and the pictures written in") {
+      for
+        central <- api
+        id <- CentralApi.id("probe-theme")
+        templates <- central.get(path + "/presets").flatMap(_.items("templates"))
+        css = templates.find(_.str("id").contains("gold")).flatMap(_.str("css")).getOrElse("")
+        created <- central.post(path, Json.Obj("id" -> Json.Str(id), "css" -> Json.Str(css)))
+        saved <- eventually(
+          central.get(path, "tenantId" -> Fixtures.suiteTenant).flatMap(_.items("themes")).map(_.find(_.str("id").contains(id))),
+        )(_.isDefined)
+        rendered <- central.post(path + "/css", Json.Obj("css" -> Json.Str(css), "overrides" -> Json.Obj("brand" -> Json.Str("#112233"))))
+        page <- rendered.stringAt("css")
+      yield assertTrue(
+        created.status == Status.Created,
+        saved.flatMap(_.str("css")).contains(css),
+        saved.flatMap(_.obj("tokens")).isEmpty,
+        page.contains("--accent: #d8b56b"),
+        page.contains("data:image/avif;base64,"),
+        !page.contains("versola:"),
+        !page.contains("#112233"),
       )
     },
     test("GET /configuration/themes/variables lists the tokens with kind, pair, group and a description in each language") {
@@ -167,7 +189,7 @@ object ThemeApiSpec extends CentralApiSpec:
           ),
         )
         css <- rendered.stringAt("css")
-        values = css.indexOf("--brand:#ff6b4a")
+        values = css.indexOf("--brand:#9a4a34")
         overrides = css.indexOf("--rs:8px;")
       yield assertTrue(
         rendered.status == Status.Ok,

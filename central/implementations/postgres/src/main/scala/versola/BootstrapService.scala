@@ -1300,20 +1300,15 @@ object BootstrapService:
     */
   /** `default` is a visual theme: the built-in `versola` base, no overrides, no CSS of its own. The foundation stylesheet
     * every token theme is composed on is not stored in it (it is a resource of `util`, see `ThemeCss.baseStylesheet`).
-    * A stylesheet `default` row is what earlier versions seeded from `common.css` at every start, so it is converted
-    * and nothing is lost; a token row is the administrator's and is left alone.
+    * An existing row is the administrator's, with tokens or with CSS only, and is left alone. The stylesheet earlier versions
+    * seeded from `common.css` at every start was converted once, by V1057.
     */
   private[versola] def seedDefaultTheme(themeRepo: ThemeRepository): Task[Unit] =
     val tokens = Some(ThemeTokens(base = ThemePresets.DefaultId, overrides = None, variables = None))
     for
       _ <- ZIO.logInfo("Seeding default theme...")
       themes <- themeRepo.getAll
-      _ <- themes.find(_.id == defaultThemeId) match
-        case None => themeRepo.create(ThemeRecord(defaultThemeId, "", None, tokens))
-        case Some(theme) if theme.tokens.isEmpty =>
-          ZIO.logInfo("Converting the default theme from a stylesheet to a visual theme (base versola)") *>
-            themeRepo.update(ThemeRecord(defaultThemeId, "", theme.tenantId, tokens))
-        case Some(_) => ZIO.unit
+      _ <- themeRepo.create(ThemeRecord(defaultThemeId, "", None, tokens)).unless(themes.exists(_.id == defaultThemeId))
     yield ()
 
   private[versola] val utilityClientPermissions: Set[Permission] = Set(

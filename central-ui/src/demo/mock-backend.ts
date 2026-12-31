@@ -194,7 +194,8 @@ type FormLocaleDto = { code: string; name: string };
 type ThemeOverridesDto = { brand?: string; shape?: string; surface?: string; mode?: string; background?: string };
 type ThemeTokensDto = { base: string; overrides?: ThemeOverridesDto; variables?: Record<string, string | { light: string; dark: string }> };
 type ThemeDto = { id: string; css: string; tenantId: string | null; tokens?: ThemeTokensDto | null };
-type ThemePresetDto = { id: string; title: Record<string, string>; tokens: { brand: string; shape: string; surface: string; mode: string; background: string }; material?: boolean };
+type ThemePresetDto = { id: string; title: Record<string, string>; tokens: { brand: string; shape: string; surface: string; mode: string; background: string } };
+type ThemeTemplateDto = { id: string; title: Record<string, string>; css: string };
 type SystemSettingsDto = { passwordRegex: string; passwordHistorySize: number; passwordNumDifferent: number };
 type SmtpDeliverySettings = { host: string; port: number; username: string; from: string; subject: string; startTls: boolean; enabled: boolean };
 type OtpProviderDeliverySettings = { method: string; url: string; username?: string | null; body: Record<string, string>; enabled: boolean };
@@ -527,6 +528,7 @@ export type MockConfigState = {
   themes: ThemeDto[];
   // The built-in themes; null stands for a central that has none.
   themePresets: ThemePresetDto[] | null;
+  themeTemplates: ThemeTemplateDto[];
   // The tokens a theme may set one by one (central's list); null stands for a central that has none.
   themeVariables: ThemeVariableCatalog | null;
   // When set, central refuses to render a stylesheet with this message (a 500), to see how a preview shows it.
@@ -676,6 +678,7 @@ const defaultState: MockConfigState = {
   formLocales: [],
   themes: [],
   themePresets: [],
+  themeTemplates: [],
   themeVariables: themeVariableCatalog as ThemeVariableCatalog,
   themeRenderError: null,
   systemSettings: {
@@ -734,6 +737,7 @@ function mergeState(overrides: Partial<MockConfigState> = {}): MockConfigState {
     formPreviews: clone(overrides.formPreviews === undefined ? defaultState.formPreviews : overrides.formPreviews),
     formLocales: clone(overrides.formLocales ?? defaultState.formLocales),
     themes: clone(overrides.themes ?? defaultState.themes),
+    themeTemplates: clone(overrides.themeTemplates ?? defaultState.themeTemplates),
     themePresets: clone(overrides.themePresets === undefined ? defaultState.themePresets : overrides.themePresets),
     themeVariables: clone(overrides.themeVariables === undefined ? defaultState.themeVariables : overrides.themeVariables),
     themeRenderError: overrides.themeRenderError ?? null,
@@ -2223,7 +2227,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         await route.fulfill({ status: 404, body: '' });
         return;
       }
-      await route.fulfill(json({ presets: state.themePresets }));
+      await route.fulfill(json({ presets: state.themePresets, templates: state.themeTemplates }));
       return;
     }
 
@@ -2237,7 +2241,8 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
     }
 
     // What central renders: for a theme with tokens the base stylesheet, a line naming the tokens, then the theme's custom CSS; for a
-    // theme stored with CSS only (no tokens) its CSS alone; then, when the request carries a client's overrides, a line naming them.
+    // theme that is CSS alone (no tokens) that CSS, with the foundation where it imports it; then, for a theme with tokens, a line
+    // naming a client's overrides the request carries.
     if (pathname === '/configuration/themes/css' && method === 'POST') {
       const payload = body as { tokens?: ThemeTokensDto; css?: string; overrides?: ThemeOverridesDto };
       if (state.themeRenderError !== null) {
@@ -2248,7 +2253,7 @@ export async function setupConfigApiMocks(page: Page, overrides: Partial<MockCon
         ? `/* client overrides ${JSON.stringify(payload.overrides)} */`
         : '';
       if (!payload.tokens) {
-        await route.fulfill(json({ css: [payload.css ?? '', overridden].filter(Boolean).join('\n'), generated: '' }));
+        await route.fulfill(json({ css: (payload.css || baseStylesheetMock).replace('@import "versola:base.css";', baseStylesheetMock), generated: '' }));
         return;
       }
       const base = (state.themePresets ?? []).find(preset => preset.id === payload.tokens!.base);

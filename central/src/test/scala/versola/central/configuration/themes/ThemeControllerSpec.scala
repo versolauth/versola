@@ -11,7 +11,7 @@ import versola.central.{CentralConfig, TestAdminAuth}
 import versola.util.JWT
 import versola.util.http.Observability
 import versola.util.theme.VariableValue.Single
-import versola.util.theme.{BrandColor, Mode, ThemeOverrides, ThemePresets, ThemeTokens, ThemeVariableCatalog, ThemeVariables}
+import versola.util.theme.{BrandColor, Mode, ThemeOverrides, ThemePresets, ThemeTemplates, ThemeTokens, ThemeVariableCatalog, ThemeVariables}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -214,12 +214,15 @@ object ThemeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         ),
     ),
     controllerTestCase(
-      description = "GET /configuration/themes/presets lists the built-in themes",
+      description = "GET /configuration/themes/presets lists the built-in themes and the ready-made stylesheets",
       request = Request.get(URL.root / "configuration" / "themes" / "presets"),
       expectedStatus = Status.Ok,
       verify = (response, _) =>
         for body <- response.body.asString
-        yield assertTrue(body.fromJson[GetThemePresetsResponse] == Right(GetThemePresetsResponse(ThemePresets.all))),
+        yield assertTrue(body.fromJson[GetThemePresetsResponse] == Right(GetThemePresetsResponse(
+          presets = ThemePresets.all,
+          templates = ThemeTemplates.all,
+        ))),
     ),
     controllerTestCase(
       description = "GET /configuration/themes/variables lists the tokens a theme may set, grouped and described in each language",

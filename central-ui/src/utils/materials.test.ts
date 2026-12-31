@@ -1,29 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import type { ThemePreset } from '../types';
-import { applicableOverrides, materialPicture } from './materials';
+import { isTemplateCss, materialPicture, templateOf } from './materials';
 
-const preset = (material?: boolean): ThemePreset => ({
-  id: 'x', title: { en: 'X' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' }, material,
-});
-const all = { brand: '#112233', shape: 'sharp', surface: 'soft', mode: 'dark', background: 'flat' } as const;
+const look = (id: string) => ({ id, title: { en: id }, css: `@import "versola:base.css";\nbody{background:url("versola:${id}-desk-dark.avif")}` });
+const looks = [look('marble'), look('gold')];
 
-describe('ready-made themes', () => {
-  it('take only the shape and the colour scheme of the overrides', () => {
-    expect(applicableOverrides(preset(true), all)).toEqual({ shape: 'sharp', mode: 'dark' });
-    expect(applicableOverrides(preset(true), { brand: '#112233' })).toEqual({});
+describe('ready-made looks', () => {
+  it('are told by their CSS, and still by the pictures it names once it is edited', () => {
+    expect(templateOf(`${looks[1].css}\n`, looks)?.id).toBe('gold');
+    expect(isTemplateCss(`${looks[1].css}\n`, looks)).toBe(true);
+    const edited = `${looks[1].css}\n.card{border-radius:0}`;
+    expect(templateOf(edited, looks)?.id).toBe('gold');
+    expect(isTemplateCss(edited, looks)).toBe(false);
   });
 
-  it('a plain theme, one from a central without the flag and an unknown one take them all', () => {
-    expect(applicableOverrides(preset(false), all)).toEqual(all);
-    expect(applicableOverrides(preset(), all)).toEqual(all);
-    expect(applicableOverrides(undefined, all)).toEqual(all);
-  });
-
-  it('have a picture in each scheme', () => {
-    for (const id of ['marble', 'gold', 'sapphire', 'silk', 'titanium', 'emerald']) {
-      expect(materialPicture(id, 'light'), id).toBeTruthy();
-      expect(materialPicture(id, 'dark'), id).toBeTruthy();
+  it('are not claimed for a stylesheet of the operator\'s own', () => {
+    for (const css of ['', 'body{color:red}', '@import "versola:base.css";body{}', 'a{background:url("versola:copper-desk-dark.avif")}']) {
+      expect(templateOf(css, looks)).toBeUndefined();
+      expect(isTemplateCss(css, looks)).toBe(false);
     }
-    expect(materialPicture('versola', 'light')).toBeUndefined();
+  });
+
+  it('have a picture for each scheme', () => {
+    for (const id of ['marble', 'gold', 'sapphire', 'silk', 'titanium', 'emerald'])
+      for (const scheme of ['light', 'dark'] as const) expect(materialPicture(id, scheme), `${id} ${scheme}`).toBeTruthy();
+    expect(materialPicture('copper', 'dark')).toBeUndefined();
   });
 });

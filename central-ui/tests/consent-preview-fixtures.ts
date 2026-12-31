@@ -43,7 +43,7 @@ export const consentPreviews = {
 
 export const previewPresets = [
   { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'fintech', title: { en: 'Fintech' }, tokens: { brand: '#5b5bd6', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
+  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#2c4a94', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
 ];
 
 export const previewThemes = [

@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 import { renderForm } from './form-harness';
 
-// The tokens of the theming API change what the real login forms paint: the defaults are the look the forms always had, a
+// The tokens of the theming API change what the real login forms paint: the defaults are the look of the default theme, a
 // single value moves both colour schemes, and a { light, dark } pair (written light-dark(a,b)) moves each its own way.
 const credential = { step: { type: 'credential', primaryCredentials: ['email'] } };
 // The otp form's secondary button is the passkey the page offers in place of the code.
@@ -11,28 +11,28 @@ const style = (page: Page, selector: string, property: string) =>
   page.locator(selector).first().evaluate((element, name) => getComputedStyle(element).getPropertyValue(name), property);
 const rgb = (r: number, g: number, b: number) => `rgb(${r}, ${g}, ${b})`;
 
-test.describe('defaults are the look the forms had before the tokens', () => {
-  test('light: the main button is ink on white, the secondary has the line border, the card is 460px wide', async ({ page }) => {
+test.describe('the defaults', () => {
+  test('light: the main button is the brand, the card is 460px wide, a focused field takes the focus colour', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.emulateMedia({ colorScheme: 'light' });
     await renderForm(page, 'credential', credential);
 
-    expect(await style(page, '.btn-primary', 'background-color')).toBe(rgb(28, 27, 25));
+    expect(await style(page, '.btn-primary', 'background-color')).toBe(rgb(21, 94, 117));
     expect(await style(page, '.btn-primary', 'color')).toBe(rgb(255, 255, 255));
-    expect(await style(page, 'h1', 'font-weight')).toBe('750');
+    expect(await style(page, 'h1', 'font-weight')).toBe('650');
     expect(await style(page, '.container', 'width')).toBe('460px');
     expect(await style(page, '.container', 'padding-left')).toBe('40px');
-    expect(await style(page, '.input-field', 'border-top-color')).toBe('rgba(0, 0, 0, 0)');
+    expect(await style(page, '.input-field', 'border-top-color')).toBe(rgb(145, 141, 133));
     await page.locator('.input-field').first().focus();
     // The border is transitioned, so it is read once it has settled.
-    await expect.poll(() => style(page, '.input-field', 'border-top-color')).toBe(rgb(28, 27, 25));
+    await expect.poll(() => style(page, '.input-field', 'border-top-color')).toBe(rgb(21, 94, 117));
   });
 
-  test('dark: the main button is light ink on the dark card', async ({ page }) => {
+  test('dark: the main button is a pale tint of the brand on the dark card', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await renderForm(page, 'credential', credential);
 
-    expect(await style(page, '.btn-primary', 'background-color')).toBe(rgb(243, 242, 240));
+    expect(await style(page, '.btn-primary', 'background-color')).toMatch(/^oklab\(0\.8[89]/);
     expect(await style(page, '.btn-primary', 'color')).toBe(rgb(28, 27, 25));
   });
 
@@ -41,7 +41,7 @@ test.describe('defaults are the look the forms had before the tokens', () => {
     await renderForm(page, 'otp', otp);
 
     await expect(page.locator('.btn-secondary').first()).toBeVisible();
-    expect(await style(page, '.btn-secondary', 'border-top-color')).toBe(rgb(230, 226, 216));
+    expect(await style(page, '.btn-secondary', 'border-top-color')).toBe(rgb(228, 226, 220));
     expect(await style(page, '.btn-secondary', 'color')).toBe(rgb(28, 27, 25));
   });
 });

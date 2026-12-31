@@ -2119,7 +2119,7 @@ test('registering a client that asks for consent picks the partner OTP template'
 // A partner app's own appearance, laid over the theme it uses.
 const appearancePresets = [
   { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'fintech', title: { en: 'Fintech' }, tokens: { brand: '#5b5bd6', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
+  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#2c4a94', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
 ];
 const appearanceThemes = [
   { id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } },
@@ -2151,23 +2151,6 @@ test('shows the appearance of an app for a client with a consent flow', async ({
   await expect(appearanceBlock(page)).toBeVisible();
 });
 
-test('on a ready-made theme an app can change only the shape and the scheme', async ({ page }) => {
-  const app = { ...partnerClient, theme: 'vip', themeOverrides: { brand: '#112233', shape: 'sharp' } };
-  await loadAdminApp(page, { path: clientsPath, state: {
-    ...appearanceState(app),
-    themes: [...appearanceThemes, { id: 'vip', css: '', tenantId: null, tokens: { base: 'gold' } }],
-    themePresets: [...appearancePresets, { id: 'gold', title: { en: 'Gold' }, tokens: { brand: '#d8b56b', shape: 'round', surface: 'neutral', mode: 'auto', background: 'flat' }, material: true }],
-  } });
-
-  await openClientPage(page, 'acme-app');
-  await openEditSection(page, 'Branding and logout');
-  const block = appearanceBlock(page);
-  await expect(block).toContainText('1 value differs from the theme');
-  await expect(block).toContainText('ready-made');
-  await expect(block.getByRole('group', { name: 'Shape' })).toBeVisible();
-  await expect(block.getByRole('group', { name: 'Brand colour' })).toHaveCount(0);
-});
-
 test('shows the values of the theme the app uses as inherited, and sends only what the operator sets', async ({ page }) => {
   const api = await loadAdminApp(page, { path: clientsPath, state: appearanceState({ ...partnerClient, theme: 'money' }) });
 
@@ -2179,12 +2162,12 @@ test('shows the values of the theme the app uses as inherited, and sends only wh
   await expect(block.getByText('This app uses the theme as it is.')).toBeVisible();
   await expect(block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Sharp' })).toHaveAttribute('aria-pressed', 'true');
   await expect(block.getByRole('group', { name: 'Page background' }).getByRole('button', { name: 'Neutral' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(block.getByLabel('Brand colour, #rrggbb')).toHaveAttribute('placeholder', '#5b5bd6');
+  await expect(block.getByLabel('Brand colour, #rrggbb')).toHaveAttribute('placeholder', '#2c4a94');
   await expect(block.getByText('Overridden', { exact: false })).toHaveCount(0);
 
   await block.getByLabel('Brand colour, #rrggbb').fill('112233');
   await block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Round' }).click();
-  await expect(block.getByTitle('Overridden · base: #5b5bd6')).toBeVisible();
+  await expect(block.getByTitle('Overridden · base: #2c4a94')).toBeVisible();
   await expect(block.getByTitle('Overridden · base: sharp')).toBeVisible();
   await saveEdit(page);
 
@@ -2237,35 +2220,21 @@ test('resets one override, and clears all of them with an empty object', async (
   await expect(page.getByText('Same as the theme')).toBeVisible();
 });
 
-test('says that overrides apply on top of a theme that has only custom CSS, and sends nothing when none was set', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: clientsPath, state: appearanceState({ ...partnerClient, theme: 'css-only' }) });
-
-  await openClientPage(page, 'acme-app');
-  await openEditSection(page, 'Branding and logout');
-  await expect(appearanceBlock(page).getByText('The theme is only custom CSS')).toBeVisible();
-  // Its values are not known, so none is claimed: no preset's values stand in for them.
-  await expect(appearanceBlock(page).getByLabel('Brand colour, #rrggbb')).toHaveAttribute('placeholder', '#rrggbb');
-  await expect(appearanceBlock(page).getByText('Set by the theme\'s CSS')).toHaveCount(5);
-  await expect(appearanceBlock(page).locator('.seg-btn[aria-pressed="true"], .bg-card[aria-pressed="true"]')).toHaveCount(0);
-
-  await saveEdit(page);
-  expect((await findClientWrite(api.requests, 'PUT')).body).not.toHaveProperty('themeOverrides');
-});
-
-test('over a theme that has only custom CSS, a choice equal to the default theme is still saved as an override', async ({ page }) => {
-  const api = await loadAdminApp(page, { path: clientsPath, state: appearanceState({ ...partnerClient, theme: 'css-only' }) });
+test('offers nothing to override over a theme that is CSS alone, and keeps what was set for another theme', async ({ page }) => {
+  const api = await loadAdminApp(page, { path: clientsPath, state: appearanceState({ ...partnerClient, theme: 'css-only', themeOverrides: { brand: '#112233' } }) });
 
   await openClientPage(page, 'acme-app');
   await openEditSection(page, 'Branding and logout');
   const block = appearanceBlock(page);
-  // Soft is the default theme's shape: over a token theme that would be no override, over a CSS-only theme it is one.
-  await block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Soft' }).click();
-  await block.getByLabel('Brand colour, #rrggbb').fill('155e75');
-  await expect(block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Soft' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(block.getByText('2 values differ')).toBeVisible();
+  await expect(block.getByText('This theme\'s look is its CSS, the same for every app that uses it.')).toContainText('The values set for this app earlier are not applied');
+  await expect(block.locator('versola-theme-token-controls')).toHaveCount(0);
   await saveEdit(page);
+  expect((await findClientWrite(api.requests, 'PUT')).body).not.toHaveProperty('themeOverrides');
 
-  expect((await findClientWrite(api.requests, 'PUT')).body.themeOverrides).toEqual({ brand: '#155e75', shape: 'soft' });
+  // Under a theme with values they apply again.
+  await openEditSection(page, 'Branding and logout');
+  await page.getByLabel('Forms Theme').selectOption('money');
+  await expect(block.getByText('1 value differs from the theme, for this app only.')).toBeVisible();
 });
 
 test('does not save while the brand colour of the appearance is not a #rrggbb colour', async ({ page }) => {

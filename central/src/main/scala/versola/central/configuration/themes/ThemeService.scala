@@ -3,7 +3,7 @@ package versola.central.configuration.themes
 import versola.central.CentralConfig
 import versola.central.configuration.tenants.TenantId
 import versola.util.ReloadingCache
-import versola.util.theme.{ThemeCss, ThemePresets, ThemeVariables, VariableValue}
+import versola.util.theme.{ThemeCss, ThemePresets, ThemeTokens, ThemeVariables, VariableValue}
 import zio.{Schedule, Scope, Task, ZIO, ZLayer}
 
 import java.sql.SQLException
@@ -51,41 +51,23 @@ object ThemeService:
       }
 
     override def createTheme(theme: ThemeRecord): Task[Unit] =
-      validated(theme) *> repository.create(theme)
+      validated(theme.tokens) *> repository.create(theme)
 
     override def updateTheme(theme: ThemeRecord): Task[Unit] =
-      validated(theme) *> repository.update(theme)
+      validated(theme.tokens) *> repository.update(theme)
 
-    // The order auth's `themeCss` uses: the theme's stylesheet, then the client's overrides on top. A theme with CSS only
-    // (no tokens) has its own CSS in place of the foundation, and the default preset stands in as the base the overrides
-    // are measured against; with no CSS either, it is the foundation, as for a theme auth does not find.
+    // Auth serves the same `ThemeCss.page`; here tokens it would quietly pass over are refused, so the console can say why.
     override def render(request: RenderThemeRequest): Task[RenderThemeResponse] =
-      for
-        themed <- request.tokens match
-          case Some(tokens) =>
-            val variables = tokens.variables.getOrElse(Map.empty[String, VariableValue])
-            for
-              resolved <- ZIO.fromEither(ThemePresets.resolve(tokens)).mapError(IllegalArgumentException(_))
-              _ <- ZIO.fromEither(ThemeVariables.validate(variables)).mapError(IllegalArgumentException(_))
-            yield (
-              ThemeCss.compose(ThemeCss.baseStylesheet, resolved, ThemeCss.material(tokens), variables, request.css.getOrElse("")),
-              Seq(ThemeCss.generate(resolved), ThemeVariables.render(variables)).filter(_.nonEmpty).mkString("\n"),
-              Some(resolved),
-            )
-          case None =>
-            val stylesheet = request.css.filter(_.nonEmpty).getOrElse(ThemeCss.baseStylesheet)
-            ZIO.succeed((stylesheet, "", ThemePresets.find(ThemePresets.DefaultId).map(_.tokens)))
-        (css, generated, base) = themed
-        own = request.overrides.map(ThemePresets.applicable(request.tokens.fold(ThemePresets.DefaultId)(_.base), _))
-        partial = (own.filterNot(_.isEmpty), base) match
-          case (Some(own), Some(resolved)) => ThemeCss.generatePartial(resolved, own)
-          case _ => ""
-      yield RenderThemeResponse(css = Seq(css, partial).filter(_.nonEmpty).mkString("\n"), generated = generated)
+      validated(request.tokens).as:
+        RenderThemeResponse(
+          css = ThemeCss.page(tokens = request.tokens, css = request.css.getOrElse(""), overrides = request.overrides),
+          generated = ThemeCss.tokenBlock(request.tokens),
+        )
 
     // The tokens are written into a stylesheet, so a base that is not built in, a variable that is not in the theming API
     // and a value that could leave its declaration are refused here.
-    private def validated(theme: ThemeRecord): Task[Unit] =
-      theme.tokens match
+    private def validated(tokens: Option[ThemeTokens]): Task[Unit] =
+      tokens match
         case None => ZIO.unit
         case Some(tokens) =>
           ZIO.fromEither(ThemePresets.resolve(tokens)).mapError(IllegalArgumentException(_)).unit *>

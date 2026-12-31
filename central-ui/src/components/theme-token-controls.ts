@@ -6,7 +6,7 @@ import type { ResolvedThemeTokens, ThemeBackground, ThemeMode, ThemeOverrides, T
 
 const HEX = /^#?[0-9a-fA-F]{6}$/;
 // Colours to start from; any #rrggbb can be typed.
-const SWATCHES = ['#ff6b4a', '#e5484d', '#b4348a', '#5b5bd6', '#2563eb', '#0e9f8e', '#2f9e63', '#f5c518', '#14130f'];
+const SWATCHES = ['#155e75', '#2c4a94', '#1f3a5f', '#2d6555', '#6d2f52', '#8c2f39', '#9a4a34', '#85602a', '#1b1a17'];
 const SHAPES: Array<[ThemeShape, string]> = [['round', 'Round'], ['soft', 'Soft'], ['sharp', 'Sharp']];
 const SURFACES: Array<[ThemeSurface, string, string]> = [
   ['bold', 'Bold', 'A deep shade of the brand colour behind the card'],
@@ -40,13 +40,7 @@ export interface OverridesChange {
 export class VersolaThemeTokenControls extends LitElement {
   /** What the tokens are without any override: the values shown as inherited. */
   @property({ attribute: false }) base?: ResolvedThemeTokens;
-  /** The base is a theme that has only CSS, whose values are not known here (`base` is then not used). Nothing is shown as
-   *  inherited, and every choice is written as an override even when it matches some preset: an override equal to
-   *  a value that CSS may not have would otherwise be dropped. */
-  @property({ type: Boolean }) cssOnly = false;
   @property({ attribute: false }) overrides: ThemeOverrides = {};
-  /** The base is a ready-made theme with colours and a page of its own: only the shape and the colour scheme are offered. */
-  @property({ type: Boolean }) material = false;
   /** Said on a token that is not overridden, e.g. where it comes from. Nothing when empty. */
   @property({ type: String }) inheritedNote = '';
   /** Each token is a row divided from the next by a line (the theme editor's Look card). */
@@ -110,13 +104,13 @@ export class VersolaThemeTokenControls extends LitElement {
       .bg-card:hover { border-color: var(--text-secondary); }
       .bg-card.sel { border-color: var(--text-primary); background: var(--surface-inset); }
       .bg-card b { display: block; font-size: var(--text-sm); margin-top: 0.3125rem; }
-      .bg-swatch { --pg: color-mix(in oklab, var(--b) 10%, #060707); --lin: 45%; --hor: 46%; --glow-x: 55%; display: grid; place-items: center; height: 3.25rem; border-radius: 6px; overflow: hidden; background: var(--pg); }
-      .bg-swatch[data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 9%, #f6f4ef); --lin: 34%; --hor: 36%; --glow-x: 30%; }
-      .bg-swatch[data-surface='soft'] { --pg: color-mix(in oklab, var(--b) 7%, #0e0e0d); --lin: 34%; --hor: 34%; --glow-x: 16%; }
-      .bg-swatch[data-surface='soft'][data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 14%, #f7f4ee); --lin: 34%; --hor: 36%; --glow-x: 16%; }
-      .bg-swatch[data-surface='neutral'] { --pg: #0b0b0a; --lin: 16%; --hor: 14%; --glow-x: 0%; }
-      .bg-swatch[data-surface='neutral'][data-scheme='light'] { --pg: #ecebe7; --lin: 14%; --hor: 18%; --glow-x: 0%; }
-      .bg-swatch[data-bg='glow'] { background: radial-gradient(75% 70% at 50% 40%, color-mix(in oklab, var(--b) var(--glow-x), transparent), transparent 75%), var(--pg); }
+      .bg-swatch { --pg: color-mix(in oklab, var(--b) 9%, #0a0a0b); --lin: 45%; --hor: 46%; --glow-x: 44%; display: grid; place-items: center; height: 3.25rem; border-radius: 6px; overflow: hidden; background: var(--pg); }
+      .bg-swatch[data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 5%, #f5f4f1); --lin: 34%; --hor: 36%; --glow-x: 22%; }
+      .bg-swatch[data-surface='soft'] { --pg: color-mix(in oklab, var(--b) 7%, #0c0c0c); --lin: 34%; --hor: 34%; --glow-x: 16%; }
+      .bg-swatch[data-surface='soft'][data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 9%, #f6f5f1); --lin: 34%; --hor: 36%; --glow-x: 16%; }
+      .bg-swatch[data-surface='neutral'] { --pg: #0b0b0b; --lin: 8%; --hor: 7%; --glow-x: 0%; }
+      .bg-swatch[data-surface='neutral'][data-scheme='light'] { --pg: #f1f0ed; --lin: 14%; --hor: 18%; --glow-x: 0%; }
+      .bg-swatch[data-bg='glow'] { background: radial-gradient(120% 78% at 50% -8%, color-mix(in oklab, var(--b) var(--glow-x), transparent), transparent 78%), var(--pg); }
       .bg-swatch[data-bg='linear'] { background: linear-gradient(160deg, color-mix(in oklab, var(--b) var(--lin), var(--pg)) 0%, var(--pg) 65%); }
       .bg-swatch[data-bg='horizon'] { background: radial-gradient(130% 60% at 50% 110%, color-mix(in oklab, var(--b) var(--hor), transparent), transparent 72%), var(--pg); }
       .bg-sheet { display: block; width: 46%; height: 64%; background: #fffdf9; border-radius: 4px; box-shadow: 0 2px 6px rgba(0,0,0,0.3); }
@@ -129,15 +123,14 @@ export class VersolaThemeTokenControls extends LitElement {
     return this.brandText.trim() !== '' && !HEX.test(this.brandText.trim());
   }
 
-  /** The value each token shows; `undefined` for one the theme's CSS sets and the operator has not overridden. */
+  /** The value each token shows: the base's, with the overrides laid over it. */
   private get resolved(): Partial<ResolvedThemeTokens> {
-    const base = this.cssOnly ? undefined : this.base;
     return {
-      brand: this.overrides.brand ?? base?.brand,
-      shape: this.overrides.shape ?? base?.shape,
-      surface: this.overrides.surface ?? base?.surface,
-      background: this.overrides.background ?? base?.background,
-      mode: this.overrides.mode ?? base?.mode,
+      brand: this.overrides.brand ?? this.base?.brand,
+      shape: this.overrides.shape ?? this.base?.shape,
+      surface: this.overrides.surface ?? this.base?.surface,
+      background: this.overrides.background ?? this.base?.background,
+      mode: this.overrides.mode ?? this.base?.mode,
     };
   }
 
@@ -151,9 +144,8 @@ export class VersolaThemeTokenControls extends LitElement {
 
   private setOverride<K extends keyof ThemeOverrides>(key: K, value: ThemeOverrides[K] | undefined) {
     const next = { ...this.overrides };
-    // A value equal to the base's is not an override: the theme then follows the base when it changes. Not so over
-    // a CSS-only theme, whose own values are unknown: the choice is the only record of what the operator wants.
-    if (value === undefined || (!this.cssOnly && value === this.base?.[key])) delete next[key];
+    // A value equal to the base's is not an override: the theme then follows the base when it changes.
+    if (value === undefined || value === this.base?.[key]) delete next[key];
     else next[key] = value;
     this.emit(next);
   }
@@ -167,23 +159,25 @@ export class VersolaThemeTokenControls extends LitElement {
    *  Reset; while it is not overridden, where it comes from. */
   private groupTitle(key: keyof ThemeOverrides, label: string, baseValue: string | undefined) {
     const own = this.overrides[key] !== undefined;
-    const note = this.cssOnly ? 'Set by the theme\'s CSS' : this.inheritedNote;
-    const title = own ? (this.cssOnly ? 'Overridden' : `Overridden · base: ${baseValue}`) : '';
+    const note = this.inheritedNote;
+    const title = own ? `Overridden · base: ${baseValue}` : '';
     return html`
       <div class="group-title" title=${title || nothing}>
         <div class="field-label">${own ? html`<span class="dot-overridden" role="img" aria-label="Overridden"></span>` : nothing}${label}</div>
         ${own
-          ? html`<button class="reset" aria-label=${`Reset ${key} to ${this.cssOnly ? 'the theme\'s CSS' : 'the base'}`} @click=${() => this.reset(key)}>Reset</button>`
+          ? html`<button class="reset" aria-label=${`Reset ${key} to the base`} @click=${() => this.reset(key)}>Reset</button>`
           : note ? html`<span class="note-inherited">${note}</span>` : nothing}
       </div>`;
   }
 
-  /** The brand colour, the page and what is drawn over it: a plain theme's, not a ready-made one's. */
-  private renderColours(resolved: Partial<ResolvedThemeTokens>, base: ResolvedThemeTokens | undefined) {
+  render() {
+    if (!this.base) return nothing;
+    const resolved = this.resolved;
+    const base = this.base;
     return html`
       <div class="group">
         ${this.groupTitle('brand', 'Brand colour', base?.brand)}
-        <div class="hint">The accent: ticks, links, focus rings and the page tint. Text on it is chosen to stay readable.</div>
+        <div class="hint">The main button, ticks, focus rings and the page tint. Text on it is chosen to stay readable.</div>
         <div class="swatches" role="group" aria-label="Brand colour">
           ${SWATCHES.map(c => html`
             <button class="swatch ${resolved.brand === c ? 'sel' : ''}" style=${`background:${c}`} aria-label=${c} aria-pressed=${resolved.brand === c ? 'true' : 'false'}
@@ -231,15 +225,6 @@ export class VersolaThemeTokenControls extends LitElement {
         </div>
         <div class="hint" style="margin-top: 0.5rem">${BACKGROUNDS.find(b => b[0] === resolved.background)?.[2]}</div>
       </div>
-    `;
-  }
-
-  render() {
-    if (!this.base && !this.cssOnly) return nothing;
-    const resolved = this.resolved;
-    const base = this.base;
-    return html`
-      ${this.material ? nothing : this.renderColours(resolved, base)}
 
       <div class="group">
         ${this.groupTitle('shape', 'Shape', base?.shape)}

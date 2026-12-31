@@ -801,12 +801,17 @@ export interface ThemePreset {
   id: string;
   title: Record<string, string>;
   tokens: ResolvedThemeTokens;
-  /** A ready-made theme drawn with its own pictures (gold, marble): it takes only the shape and the colour scheme. */
-  material?: boolean;
 }
 
-// A theme is a built-in base with overrides (`tokens`) and optional custom CSS (`css`), which is laid after the CSS
-// generated from the tokens. A theme stored before tokens existed has `css` and no `tokens`.
+// A ready-made look: a stylesheet that is copied into a theme's own CSS. The theme then has no tokens and no link to it.
+export interface ThemeTemplate {
+  id: string;
+  title: Record<string, string>;
+  css: string;
+}
+
+// A theme is either a built-in base with overrides (`tokens`) and optional custom CSS (`css`), which is laid after the CSS
+// generated from the tokens, or CSS alone (no `tokens`): then the CSS is the whole look and nothing else changes it.
 export interface ThemeRecord {
   id: string;
   css: string;

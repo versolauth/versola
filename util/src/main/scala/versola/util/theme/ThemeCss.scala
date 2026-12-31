@@ -50,8 +50,8 @@ object ThemeCss:
     val own = luminance(colour)
     if contrast(own, 1.0) >= contrast(own, inkLuminance) then White else Ink
 
-  // The card the brand colour is drawn on: white, or the dark card, which common.css makes by mixing 7% of the brand into
-  // #1f1f20 (`--sheet`). The brand lightens it, so the check is made against the lightest card the brand can give.
+  // The card the brand colour is drawn on: white, or the dark card, which common.css makes by mixing 5% of the brand into
+  // #18181a (`--sheet`). The brand lightens it, so the check is made against the lightest card the brand can give.
   private val lightCard = 1.0
 
   private def srgbToLinear(value: Int): Double =
@@ -84,12 +84,12 @@ object ThemeCss:
       linearToSrgb(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s),
     )
 
-  /** Luminance of the dark card for a brand: `color-mix(in oklab, brand 7%, #1f1f20)`, as common.css writes it. */
+  /** Luminance of the dark card for a brand: `color-mix(in oklab, brand 5%, #18181a)`, as common.css writes it. */
   private[theme] def darkCardLuminance(colour: BrandColor): Double =
     def part(from: Int) = Integer.parseInt(colour.value.substring(from, from + 2), 16)
     val (bl, ba, bb) = toOklab(part(1), part(3), part(5))
-    val (gl, ga, gb) = toOklab(0x1f, 0x1f, 0x20)
-    val (r, g, b) = fromOklab(bl * 0.07 + gl * 0.93, ba * 0.07 + ga * 0.93, bb * 0.07 + gb * 0.93)
+    val (gl, ga, gb) = toOklab(0x18, 0x18, 0x1a)
+    val (r, g, b) = fromOklab(bl * 0.05 + gl * 0.95, ba * 0.05 + ga * 0.95, bb * 0.05 + gb * 0.95)
     luminance(r, g, b)
 
   // WCAG asks 3:1 of a focus indicator and of a ticked box against what surrounds it.
@@ -123,12 +123,12 @@ object ThemeCss:
   private def surface(surface: Surface): String = surface match
     case Surface.bold => ""
     case Surface.soft =>
-      "--page-light:color-mix(in oklab,var(--brand) 14%,#f7f4ee);" +
-        "--page-dark:color-mix(in oklab,var(--brand) 7%,#0e0e0d);" +
+      "--page-light:color-mix(in oklab,var(--brand) 9%,#f6f5f1);" +
+        "--page-dark:color-mix(in oklab,var(--brand) 7%,#0c0c0c);" +
         "--glow-light:color-mix(in oklab,var(--brand) 16%,transparent);" +
         "--glow-dark:color-mix(in oklab,var(--brand) 16%,transparent);"
     case Surface.neutral =>
-      "--page-light:#ecebe7;--page-dark:#0b0b0a;--glow-light:transparent;--glow-dark:transparent;"
+      "--page-light:#f1f0ed;--page-dark:#0b0b0b;--glow-light:transparent;--glow-dark:transparent;"
 
   private val SupportsLightDark = "@supports (color: light-dark(#000, #fff))"
 
@@ -142,10 +142,10 @@ object ThemeCss:
   private[theme] def tint(background: Background, surface: Surface): (Int, Int) = (background, surface) match
     case (Background.linear, Surface.bold) => (34, 45)
     case (Background.linear, Surface.soft) => (34, 34)
-    case (Background.linear, Surface.neutral) => (14, 16)
+    case (Background.linear, Surface.neutral) => (14, 8)
     case (Background.horizon, Surface.bold) => (36, 46)
     case (Background.horizon, Surface.soft) => (36, 34)
-    case (Background.horizon, Surface.neutral) => (18, 14)
+    case (Background.horizon, Surface.neutral) => (18, 7)
     case (Background.glow | Background.flat, _) => (0, 0)
 
   // `--page-bg` is the one variable `body` paints (common.css). The default is the glow; a preset replaces only this
@@ -156,7 +156,7 @@ object ThemeCss:
     background match
       case Background.glow =>
         // The formula is common.css's; `--glow` is the halo of the scheme in force.
-        ("--page-bg:radial-gradient(75% 70% at 50% 40%,var(--glow),transparent 75%),var(--page);", "")
+        ("--page-bg:radial-gradient(120% 78% at 50% -8%,var(--glow),transparent 78%),var(--page);", "")
       case Background.flat => ("--page-bg:var(--page);", "")
       case Background.linear =>
         (
@@ -196,10 +196,10 @@ object ThemeCss:
   // Bold page variables as common.css defines them. `generate` leaves them out (the default stylesheet has them); a
   // partial block must write them, or an override of `bold` could not undo the soft or neutral surface under it.
   private val boldSurface =
-    "--page-light:color-mix(in oklab,var(--brand) 9%,#f6f4ef);" +
-      "--page-dark:color-mix(in oklab,var(--brand) 10%,#060707);" +
-      "--glow-light:color-mix(in oklab,var(--brand) 30%,transparent);" +
-      "--glow-dark:color-mix(in oklab,var(--brand) 55%,transparent);"
+    "--page-light:color-mix(in oklab,var(--brand) 5%,#f5f4f1);" +
+      "--page-dark:color-mix(in oklab,var(--brand) 9%,#0a0a0b);" +
+      "--glow-light:color-mix(in oklab,var(--brand) 22%,transparent);" +
+      "--glow-dark:color-mix(in oklab,var(--brand) 44%,transparent);"
 
   /** The block a client adds on top of the theme it uses: only the variables its overrides change, empty when it
     * overrides nothing. A brand override needs no page variables: the soft and the bold page derive from
@@ -235,23 +235,29 @@ object ThemeCss:
       s"/* client overrides on ${base.brand.value}, ${base.shape}, ${base.surface} page, ${base.background} background, ${base.mode} scheme */\n" +
         s":root{$brand$shape$page$plainBackground$mode}$supported"
 
-  /** What a material base adds after [[generate]]: its stylesheet, then the shape and the colour scheme the theme overrides,
-    * which the stylesheet would otherwise undo. Empty when the base is not a material.
+  /** The whole stylesheet of a page.
+    *
+    * A theme with tokens is the foundation (see [[baseStylesheet]]), what the tokens set, the variables it sets one by one,
+    * its own CSS, then what the client overrides; each later part wins where it sets the same thing. A base this build does
+    * not know (a newer central) adds nothing, so the page has the default look rather than a broken one.
+    *
+    * A theme without tokens is its CSS alone, which imports the foundation if it builds on it (see [[ThemeResources]]). It has
+    * no value a client could override, so overrides do not apply to it. With no CSS either, it is the foundation.
     */
-  def material(tokens: ThemeTokens): String =
-    ThemePresets.find(tokens.base).filter(_.material).fold(""): preset =>
-      val own = ThemePresets.applicable(tokens.base, tokens.overrides.getOrElse(ThemeOverrides.empty))
-      Seq(ThemePresets.stylesheet(preset.id).trim, generatePartial(preset.tokens, own)).filter(_.nonEmpty).mkString("\n")
+  def page(tokens: Option[ThemeTokens], css: String, overrides: Option[ThemeOverrides]): String =
+    val sheets = tokens match
+      case None => Seq(if css.isEmpty then baseStylesheet else css)
+      case Some(own) =>
+        val base = ThemePresets.resolve(own).toOption.orElse(ThemePresets.default)
+        val changed = base.zip(overrides).fold("")(generatePartial)
+        Seq(baseStylesheet, tokenBlock(tokens), css, changed)
+    ThemeResources.inline(sheets.filter(_.nonEmpty).mkString("\n"))
 
-  /** The stylesheet of a theme built from tokens: the current default, then what the five values set, then the material of
-    * the base (see [[material]]), then the variables the theme sets one by one, then the theme's own CSS, which may be
-    * empty. Each later part wins over the earlier ones where it sets the same thing.
-    */
-  def compose(
-      defaultCss: String,
-      tokens: ResolvedTokens,
-      material: String,
-      variables: Map[String, VariableValue],
-      customCss: String,
-  ): String =
-    Seq(defaultCss, generate(tokens), material, ThemeVariables.render(variables), customCss).filter(_.nonEmpty).mkString("\n")
+  /** Only what the theme's tokens and variables add to the foundation; empty for a theme without tokens. */
+  def tokenBlock(tokens: Option[ThemeTokens]): String =
+    val block =
+      for
+        own <- tokens
+        resolved <- ThemePresets.resolve(own).toOption
+      yield Seq(generate(resolved), ThemeVariables.render(own.variables.getOrElse(Map.empty[String, VariableValue])))
+    block.getOrElse(Seq.empty).filter(_.nonEmpty).mkString("\n")

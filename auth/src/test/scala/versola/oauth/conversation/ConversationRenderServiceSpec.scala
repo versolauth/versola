@@ -15,7 +15,7 @@ import versola.oauth.session.model.{ClientEntry, PublicSessionId, SessionId, Ses
 import versola.user.model.UserId
 import versola.util.*
 import versola.util.http.Observability
-import versola.util.theme.{Background, BrandColor, Mode, Shape, Surface, ThemeCss, ThemeOverrides, ThemeTokens}
+import versola.util.theme.{Background, BrandColor, Mode, Surface, ThemeCss, ThemeOverrides, ThemeTemplates, ThemeTokens}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -265,7 +265,9 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
     val env = Env()
     for
       _ <- env.configuration.find.succeedsWith(client)
-      _ = env.configuration.getTheme.returns(id => ZIO.succeed(if id == "default" then Some(defaultTheme) else Some(theme)))
+      _ = env.configuration.getTheme.returns(id =>
+        ZIO.succeed(if id == "default" then Some(defaultTheme) else Some(theme.copy(tokens = defaultTheme.tokens))),
+      )
       _ <- env.configuration.getForm.succeedsWith(Some(formRecord.copy(id = formId)))
       _ <- env.configuration.getLocales.succeedsWith(locales)
       _ <- env.configuration.getTenantLogo.succeedsWith(None)
@@ -559,10 +561,10 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           rendered(tokenTheme).map: body =>
             assertTrue(
               body.contains(base),
-              body.contains("--brand:#ff6b4a;"),
+              body.contains("--brand:#9a4a34;"),
               body.contains(".custom { top: 0; }"),
-              body.indexOf(base) < body.indexOf("--brand:#ff6b4a;"),
-              body.indexOf("--brand:#ff6b4a;") < body.indexOf(".custom { top: 0; }"),
+              body.indexOf(base) < body.indexOf("--brand:#9a4a34;"),
+              body.indexOf("--brand:#9a4a34;") < body.indexOf(".custom { top: 0; }"),
               !body.contains(".body { color: red; }"),
             )
         },
@@ -575,7 +577,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
               variables = None,
             )),
           )
-          rendered(tokenTheme).map(body => assertTrue(body.contains("--brand:#5b5bd6;"), body.contains("color-scheme:dark;")))
+          rendered(tokenTheme).map(body => assertTrue(body.contains("--brand:#2c4a94;"), body.contains("color-scheme:dark;")))
         },
         test("applies its overrides over the base") {
           val tokens =
@@ -586,17 +588,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
               variables = None,
             )
           rendered(theme.copy(css = "", tokens = Some(tokens))).map: body =>
-            assertTrue(body.contains("--brand:#112233;"), !body.contains("--brand:#ff6b4a;"))
-        },
-        test("wears the material of a ready-made base, with its own CSS after it") {
-          val tokens = ThemeTokens(base = "marble", overrides = None, variables = None)
-          rendered(theme.copy(css = ".custom { top: 0; }", tokens = Some(tokens))).map: body =>
-            assertTrue(
-              body.contains("data:image/avif;base64,"),
-              body.contains(ThemeCss.material(tokens)),
-              body.indexOf("data:image/avif;base64,") < body.indexOf(".custom { top: 0; }"),
-              styleBlocksAreBalanced(body),
-            )
+            assertTrue(body.contains("--brand:#112233;"), !body.contains("--brand:#9a4a34;"))
         },
         test("falls back to the base stylesheet when its base is not one this service knows") {
           rendered(theme.copy(css = "", tokens = Some(ThemeTokens(base = "from-the-future", overrides = None, variables = None)))).map: body =>
@@ -616,38 +608,39 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
             assertTrue(styleBlocksAreBalanced(body), body.contains("\\3c /style>"))
         },
       ),
+      suite("a theme with CSS only")(
+        test("is its CSS alone") {
+          rendered(theme).map(body => assertTrue(body.contains(".body { color: red; }"), !body.contains(base)))
+        },
+        test("made from a ready-made look is the base stylesheet, then its CSS with the pictures inside") {
+          val gold = theme.copy(css = ThemeTemplates.all.find(_.id == "gold").get.css, tokens = None)
+          rendered(gold).map: body =>
+            assertTrue(
+              body.contains(base),
+              body.indexOf(base) < body.indexOf("--accent: #d8b56b;"),
+              body.contains("data:image/avif;base64,"),
+              !body.contains("versola:"),
+              styleBlocksAreBalanced(body),
+            )
+        },
+      ),
       suite("a client's theme overrides")(
         test("come after the theme's own CSS, so they win over it") {
           rendered(fintechTheme, withOverrides).map: body =>
             assertTrue(
-              body.contains("--brand:#5b5bd6;"),
+              body.contains("--brand:#2c4a94;"),
               body.contains("--brand:#112233;"),
               body.indexOf(".custom { top: 0; }") < body.indexOf("--brand:#112233;"),
-              body.indexOf("--brand:#5b5bd6;") < body.indexOf("--brand:#112233;"),
+              body.indexOf("--brand:#2c4a94;") < body.indexOf("--brand:#112233;"),
               // bold is written out, to undo the neutral page of the theme under it
-              body.indexOf("--page-light:#ecebe7;") < body.lastIndexOf("--page-light:color-mix(in oklab,var(--brand) 9%"),
+              body.indexOf("--page-light:#f1f0ed;") < body.lastIndexOf("--page-light:color-mix(in oklab,var(--brand) 5%"),
             )
         },
-        test("go after the CSS of a theme with CSS only") {
-          rendered(theme, withOverrides).map: body =>
-            assertTrue(
-              body.contains(".body { color: red; }"),
-              body.indexOf(".body { color: red; }") < body.indexOf("--brand:#112233;"),
-            )
-        },
-        test("go on top of a theme with CSS only, with nothing else changed in it") {
+        test("do not apply to a theme with CSS only: it has no value to override") {
           for
             plain <- rendered(theme)
             over <- rendered(theme, withOverrides)
-            // everything up to the end of the theme's own CSS is the page it was, and its CSS is written once
-            end = plain.indexOf(".body { color: red; }") + ".body { color: red; }".length
-          yield assertTrue(
-            end > ".body { color: red; }".length,
-            over.take(end) == plain.take(end),
-            over.sliding(".body { color: red; }".length).count(_ == ".body { color: red; }") == 1,
-            !plain.contains("--brand:#112233;"),
-            over.contains("--brand:#112233;"),
-          )
+          yield assertTrue(over == plain, plain.contains(".body { color: red; }"))
         },
         test("write the background they choose after the theme's, the glow included") {
           val flat = clientRecord.copy(themeOverrides = Some(ThemeOverrides(None, None, None, None, Some(Background.flat))))
@@ -658,20 +651,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           yield assertTrue(
             // fintech is built on linear
             onFlat.indexOf("--page-bg:linear-gradient(") < onFlat.indexOf("--page-bg:var(--page);"),
-            onGlow.indexOf("--page-bg:linear-gradient(") < onGlow.indexOf("--page-bg:radial-gradient(75% 70% at 50% 40%,var(--glow)"),
-          )
-        },
-        test("change only the shape and the scheme of a ready-made theme") {
-          val marble = theme.copy(css = "", tokens = Some(ThemeTokens(base = "marble", overrides = None, variables = None)))
-          val sharp = ThemeOverrides(BrandColor.parse("#112233").toOption, Some(Shape.sharp), Some(Surface.soft), None, None)
-          for
-            plain <- rendered(marble)
-            branded <- rendered(marble, clientRecord.copy(themeOverrides = Some(sharp.copy(shape = None))))
-            shaped <- rendered(marble, clientRecord.copy(themeOverrides = Some(sharp)))
-          yield assertTrue(
-            branded == plain,
-            shaped.lastIndexOf("--rf:4px;") > shaped.indexOf("data:image/avif"),
-            !shaped.contains("--brand:#112233;"),
+            onGlow.indexOf("--page-bg:linear-gradient(") < onGlow.indexOf("--page-bg:radial-gradient(120% 78% at 50% -8%,var(--glow)"),
           )
         },
         test("leave the page exactly as it was when empty or absent") {

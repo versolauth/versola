@@ -33,6 +33,7 @@ describe('theme summary', () => {
     expect(unsavedNames(saved, saved)).toEqual([]);
     expect(unsavedNames(saved, { base: 'studio', overrides: { brand: '#222222', shape: 'sharp' as const }, variables: { '--rs': '8px' }, css: 'x{}' }))
       .toEqual(['base theme', 'brand colour', 'shape', 'token overrides', 'custom CSS']);
+    expect(unsavedNames({ ...saved, base: '', overrides: {} }, { ...saved, base: '', overrides: {}, css: 'x{}' })).toEqual(['CSS']);
     expect(unsavedNames({ ...saved, variables: { '--rs': '8px' } }, { ...saved, variables: { '--rs': ' 8px ' } })).toEqual([]);
   });
 
@@ -44,7 +45,7 @@ describe('theme summary', () => {
   });
 
   it('says what a built-in theme sets: colour, shape, page and background, never a colour scheme', () => {
-    expect(presetHint({ id: 'x', title: {}, tokens: { brand: '#ff6b4a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } })).toBe('Brand #ff6b4a, round corners, bold page, glow background.');
-    expect(presetHint({ id: 'x', title: {}, tokens: { brand: '#14130f', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' } })).not.toMatch(/dark|light/i);
+    expect(presetHint({ brand: '#ff6b4a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' })).toBe('Brand #ff6b4a, round corners, bold page, glow background.');
+    expect(presetHint({ brand: '#14130f', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' })).not.toMatch(/dark|light/i);
   });
 });

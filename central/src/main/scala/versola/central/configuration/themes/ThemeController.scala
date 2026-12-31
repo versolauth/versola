@@ -6,7 +6,7 @@ import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.topology.CellRegistry
 import versola.central.{CentralConfig, authorizeAuth, authorizeBasic}
-import versola.util.theme.{ThemePresets, ThemeVariables}
+import versola.util.theme.{ThemePresets, ThemeTemplates, ThemeVariables}
 import zio.ZIO
 import zio.http.{Method, Request, Response, Status, handler}
 import zio.json.EncoderOps
@@ -35,11 +35,11 @@ object ThemeController extends AuditedController:
       yield Response.json(GetAllThemesResponse(themes).toJson)
     }
 
-  /** The built-in themes a theme can be based on. */
+  /** What a theme can start from: the built-in themes it can be based on, and the ready-made stylesheets it can copy. */
   val getThemePresetsEndpoint =
     (Method.GET / "configuration" / "themes" / "presets").audited(Audit.Unrecorded) -> handler { (request: Request) =>
       for _ <- authorizeBasic(request)
-      yield Response.json(GetThemePresetsResponse(ThemePresets.all).toJson)
+      yield Response.json(GetThemePresetsResponse(presets = ThemePresets.all, templates = ThemeTemplates.all).toJson)
     }
 
   /** The tokens a theme may set one by one: the groups, and for each its kind, whether it takes a light and a dark value, a

@@ -7,8 +7,6 @@ object ThemeCssSpec extends ZIOSpecDefault:
   private def colour(raw: String): BrandColor =
     BrandColor.parse(raw).getOrElse(throw new IllegalArgumentException(raw))
 
-  private val materialIds = Vector("marble", "gold", "sapphire", "silk", "titanium", "emerald")
-
   private def resolved(
       raw: String,
       shape: Shape = Shape.soft,
@@ -52,11 +50,11 @@ object ThemeCssSpec extends ZIOSpecDefault:
             if unit <= 0.03928 then unit / 12.92 else math.pow((unit + 0.055) / 1.055, 2.4)
           0.2126 * part(1) + 0.7152 * part(3) + 0.0722 * part(5)
         def ratio(a: Double, b: Double) = (math.max(a, b) + 0.05) / (math.min(a, b) + 0.05)
-        // The dark card as common.css makes it: 7% of the brand mixed into #1f1f20 (sRGB here, an independent check of the oklab mix).
+        // The dark card as common.css makes it: 5% of the brand mixed into #18181a (sRGB here, an independent check of the oklab mix).
         def darkCard(brand: BrandColor) =
           def mixed(from: Int) =
             val own = Integer.parseInt(brand.value.substring(from, from + 2), 16)
-            (own * 0.07 + 0x1f * 0.93).round.toInt
+            (own * 0.05 + 0x18 * 0.95).round.toInt
           lum(f"#${mixed(1)}%02x${mixed(3)}%02x${mixed(5)}%02x")
         val weak =
           for
@@ -100,9 +98,9 @@ object ThemeCssSpec extends ZIOSpecDefault:
         val soft = ThemeCss.generate(resolved("#f5c518", surface = Surface.soft))
         val neutral = ThemeCss.generate(resolved("#5b5bd6", surface = Surface.neutral))
         assertTrue(
-          soft.contains("--page-light:color-mix(in oklab,var(--brand) 14%,#f7f4ee);"),
+          soft.contains("--page-light:color-mix(in oklab,var(--brand) 9%,#f6f5f1);"),
           soft.contains("--glow-light:color-mix(in oklab,var(--brand) 16%,transparent);"),
-          neutral.contains("--page-light:#ecebe7;--page-dark:#0b0b0a;--glow-light:transparent;--glow-dark:transparent;"),
+          neutral.contains("--page-light:#f1f0ed;--page-dark:#0b0b0b;--glow-light:transparent;--glow-dark:transparent;"),
         )
       },
       test("a fixed scheme is written as color-scheme") {
@@ -168,7 +166,7 @@ object ThemeCssSpec extends ZIOSpecDefault:
         val css =
           ThemeCss.generatePartial(base, ThemeOverrides(surface = Some(Surface.bold), brand = None, shape = None, mode = None, background = None))
         assertTrue(
-          css.contains("--page-light:color-mix(in oklab,var(--brand) 9%,#f6f4ef);"),
+          css.contains("--page-light:color-mix(in oklab,var(--brand) 5%,#f5f4f1);"),
           css.contains("--page-dark:"),
           css.contains("--glow-light:"),
           css.contains("--glow-dark:"),
@@ -179,7 +177,7 @@ object ThemeCssSpec extends ZIOSpecDefault:
           ThemeCss.generatePartial(base, ThemeOverrides(surface = Some(Surface.soft), brand = None, shape = None, mode = None, background = None))
         val neutral =
           ThemeCss.generatePartial(base, ThemeOverrides(surface = Some(Surface.neutral), brand = None, shape = None, mode = None, background = None))
-        assertTrue(soft.contains("--page-light:color-mix(in oklab,var(--brand) 14%"), neutral.contains("--page-light:#ecebe7;"))
+        assertTrue(soft.contains("--page-light:color-mix(in oklab,var(--brand) 9%"), neutral.contains("--page-light:#f1f0ed;"))
       },
       test("auto mode is written, so it undoes a forced scheme under it") {
         val css =
@@ -222,48 +220,51 @@ object ThemeCssSpec extends ZIOSpecDefault:
         assertTrue(ThemeCss.baseStylesheet.nonEmpty, ThemeCss.baseStylesheet.contains(":root"), ThemeCss.baseStylesheet.contains("--glow"))
       },
     ),
-    suite("compose")(
-      test("puts the default first, then the tokens, then the theme's own CSS") {
-        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map.empty[String, VariableValue], "CUSTOM")
-        assertTrue(css.indexOf("DEFAULT") < css.indexOf("--brand"), css.indexOf("--brand") < css.indexOf("CUSTOM"))
-      },
-      test("a custom rule for a variable the tokens set comes after the generated one, so it wins the cascade") {
-        val tokens = resolved("#155e75")
-        val css = ThemeCss.compose(ThemeCss.baseStylesheet, tokens, "", Map.empty[String, VariableValue], ":root { --brand: #ff0000; --rs: 8px; }")
-        val generated = ThemeCss.generate(tokens)
-        val custom = css.indexOf(":root { --brand: #ff0000;")
+    suite("page")(
+      test("a theme with tokens is the foundation, the five values, the token overrides, its own CSS, then what the client overrides") {
+        val tokens = ThemeTokens(base = "versola", overrides = None, variables = Some(Map("--rs" -> VariableValue.Single("8px"))))
+        val client = ThemeOverrides.empty.copy(brand = BrandColor.parse("#112233").toOption)
+        val css = ThemeCss.page(tokens = Some(tokens), css = ".custom{}", overrides = Some(client))
+        val values = css.indexOf(ThemeCss.generate(resolved("#155e75")))
+        val variables = css.indexOf("--rs:8px;")
+        val own = css.indexOf(".custom{}")
         assertTrue(
           css.startsWith(ThemeCss.baseStylesheet),
-          css.indexOf(generated) >= ThemeCss.baseStylesheet.length,
-          css.indexOf(generated) + generated.length <= custom,
-          css.endsWith(":root { --brand: #ff0000; --rs: 8px; }"),
+          values >= ThemeCss.baseStylesheet.length,
+          values < variables,
+          variables < own,
+          own < css.indexOf("--brand:#112233;"),
         )
       },
-      test("the cascade is the default, the five values, the token overrides, then the custom CSS") {
-        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map("--rs" -> VariableValue.Single("8px")), "CUSTOM")
-        val values = css.indexOf("--brand:#155e75")
-        val overrides = css.indexOf("--rs:8px;")
-        assertTrue(
-          css.indexOf("DEFAULT") < values,
-          values < overrides,
-          overrides < css.indexOf("CUSTOM"),
-          // the generated block sets --rs too, and the override is the later declaration
-          css.indexOf("--rs:24px;") < overrides,
-        )
+      test("adds nothing for what a theme does not set") {
+        val css = ThemeCss.page(tokens = Some(ThemeTokens(base = "versola", overrides = None, variables = None)), css = "", overrides = None)
+        assertTrue(!css.contains("token overrides */"), !css.contains("client overrides"), !css.endsWith("\n"))
       },
-      test("writes no block when no token is overridden") {
-        assertTrue(ThemeCss.compose("D", resolved("#155e75"), "", Map.empty[String, VariableValue], "").indexOf("token overrides") == -1)
+      test("a base this build does not know gives the default look, with the theme's CSS and the client's overrides on it") {
+        val tokens = ThemeTokens(base = "from-the-future", overrides = None, variables = None)
+        val client = ThemeOverrides.empty.copy(shape = Some(Shape.sharp))
+        val css = ThemeCss.page(tokens = Some(tokens), css = ".custom{}", overrides = Some(client))
+        assertTrue(css.startsWith(s"${ThemeCss.baseStylesheet}\n.custom{}\n"), css.contains("--rf:4px;"))
       },
-      test("leaves out an empty custom CSS") {
-        assertTrue(!ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map.empty[String, VariableValue], "").endsWith("\n"))
+      test("a theme without tokens is its CSS alone, and a client's overrides do not apply to it") {
+        val client = ThemeOverrides.empty.copy(brand = BrandColor.parse("#112233").toOption, shape = Some(Shape.sharp), mode = Some(Mode.dark))
+        assertTrue(ThemeCss.page(tokens = None, css = "STYLESHEET{}", overrides = Some(client)) == "STYLESHEET{}")
+      },
+      test("neither tokens nor CSS is the foundation") {
+        assertTrue(ThemeCss.page(tokens = None, css = "", overrides = None) == ThemeCss.baseStylesheet)
+      },
+      test("writes in what the CSS names, for a theme of either kind") {
+        val named = """.x{background:url("versola:gold-desk-dark.avif")}"""
+        val alone = ThemeCss.page(tokens = None, css = named, overrides = None)
+        val based = ThemeCss.page(tokens = Some(ThemeTokens(base = "versola", overrides = None, variables = None)), css = named, overrides = None)
+        assertTrue(alone.contains("data:image/avif;base64,"), based.contains("data:image/avif;base64,"), !alone.contains("versola:"))
       },
     ),
     suite("ThemePresets")(
       test("lists the built-in themes, each once, with the default among them") {
         assertTrue(
           ThemePresets.all.map(_.id) ==
-            Vector("versola", "studio", "fintech", "wellness", "editorial", "sunny", "berry") ++ materialIds,
-          ThemePresets.all.filter(_.material).map(_.id) == materialIds,
+            Vector("versola", "studio", "fintech", "wellness", "editorial", "sunny", "berry"),
           ThemePresets.find(ThemePresets.DefaultId).isDefined,
           ThemePresets.all.forall(p => p.title.contains("en") && p.title.contains("ru")),
         )
@@ -272,15 +273,15 @@ object ThemeCssSpec extends ZIOSpecDefault:
         // versolauth/versola-website src/lib/theme-presets.ts is a port of this list: a change here is a change there.
         val expected = Vector(
           ("versola", "#155e75", Shape.soft, Surface.bold, Background.glow),
-          ("studio", "#ff6b4a", Shape.round, Surface.bold, Background.glow),
-          ("fintech", "#5b5bd6", Shape.soft, Surface.neutral, Background.linear),
-          ("wellness", "#0e9f8e", Shape.round, Surface.soft, Background.horizon),
-          ("editorial", "#14130f", Shape.sharp, Surface.neutral, Background.flat),
-          ("sunny", "#f5c518", Shape.soft, Surface.bold, Background.glow),
-          ("berry", "#b4348a", Shape.round, Surface.bold, Background.glow),
+          ("studio", "#9a4a34", Shape.soft, Surface.bold, Background.glow),
+          ("fintech", "#2c4a94", Shape.soft, Surface.neutral, Background.linear),
+          ("wellness", "#2d6555", Shape.round, Surface.soft, Background.horizon),
+          ("editorial", "#1b1a17", Shape.sharp, Surface.neutral, Background.flat),
+          ("sunny", "#85602a", Shape.soft, Surface.bold, Background.glow),
+          ("berry", "#6d2f52", Shape.round, Surface.bold, Background.glow),
         )
         assertTrue(
-          ThemePresets.all.filterNot(_.material).map(p => (p.id, p.tokens.brand.value, p.tokens.shape, p.tokens.surface, p.tokens.background)) == expected,
+          ThemePresets.all.map(p => (p.id, p.tokens.brand.value, p.tokens.shape, p.tokens.surface, p.tokens.background)) == expected,
           ThemePresets.all.forall(_.tokens.mode == Mode.auto),
         )
       },
@@ -301,8 +302,8 @@ object ThemeCssSpec extends ZIOSpecDefault:
           variables = None,
         )
         assertTrue(
-          ThemePresets.resolve(tokens) == Right(ResolvedTokens(colour("#112233"), Shape.round, Surface.bold, Mode.dark, Background.glow)),
-          ThemePresets.resolve(ThemeTokens(base = "studio", overrides = None, variables = None)).map(_.brand) == Right(colour("#ff6b4a")),
+          ThemePresets.resolve(tokens) == Right(ResolvedTokens(colour("#112233"), Shape.soft, Surface.bold, Mode.dark, Background.glow)),
+          ThemePresets.resolve(ThemeTokens(base = "studio", overrides = None, variables = None)).map(_.brand) == Right(colour("#9a4a34")),
         )
       },
       test("refuses a base that is not built in, without echoing it") {
@@ -311,69 +312,6 @@ object ThemeCssSpec extends ZIOSpecDefault:
           ThemePresets.resolve(ThemeTokens(base = "nope", overrides = None, variables = None)).isLeft,
           hostile.isLeft,
           hostile.left.exists(!_.contains("script")),
-        )
-      },
-    ),
-    suite("material themes")(
-      test("each has a stylesheet with its four pictures inside: no file is left to fetch, and nothing the page would escape") {
-        TestResult.allSuccesses(materialIds.map: id =>
-          val css = ThemePresets.stylesheet(id)
-          assertTrue(
-            "url\\(\"data:image/avif;base64,[A-Za-z0-9+/=]+\"\\)".r.findAllIn(css).size == 4,
-            "url\\(".r.findAllIn(css).size == 4,
-            !css.contains("<"),
-            css.count(_ == '{') == css.count(_ == '}'),
-          ))
-      },
-      test("the accent of each is the one its stylesheet declares, so the console shows the colour the page has") {
-        TestResult.allSuccesses(ThemePresets.all.filter(_.material).map(preset =>
-          assertTrue(ThemePresets.stylesheet(preset.id).contains(s"--accent:${preset.tokens.brand.value};"))))
-      },
-      test("any other theme has none") {
-        assertTrue(
-          ThemePresets.stylesheet("versola") == "",
-          ThemeCss.material(ThemeTokens(base = "versola", overrides = None, variables = None)) == "",
-        )
-      },
-      test("comes after the five values and before the token overrides and the custom CSS") {
-        val tokens = ThemeTokens(base = "marble", overrides = None, variables = None)
-        val material = ThemeCss.material(tokens)
-        val css = ThemeCss.compose(
-          "DEFAULT",
-          ThemePresets.resolve(tokens).toOption.get,
-          material,
-          Map("--ink" -> VariableValue.Single("#112233")),
-          "CUSTOM",
-        )
-        val at = css.indexOf(material)
-        assertTrue(
-          material.startsWith("/* Built-in theme"),
-          css.indexOf("/* theme tokens") < at,
-          at + material.length <= css.indexOf("/* token overrides */"),
-          css.indexOf("/* token overrides */") < css.indexOf("CUSTOM"),
-        )
-      },
-      test("takes a shape and a colour scheme, laid after its stylesheet, and no colour or page of a plain theme") {
-        val tokens = ThemeTokens(
-          base = "gold",
-          overrides = Some(ThemeOverrides(
-            brand = BrandColor.parse("#ff0000").toOption,
-            shape = Some(Shape.sharp),
-            surface = Some(Surface.bold),
-            mode = Some(Mode.dark),
-            background = Some(Background.linear),
-          )),
-          variables = None,
-        )
-        val css = ThemeCss.material(tokens)
-        assertTrue(
-          css.lastIndexOf("--rf:4px;") > css.indexOf("--rf:16px;"),
-          css.endsWith("color-scheme:dark;--scheme-locked:1;}"),
-          !css.contains("#ff0000"),
-          !css.contains("--page-tint"),
-          ThemePresets.resolve(tokens) == Right(
-            ResolvedTokens(colour("#d8b56b"), Shape.sharp, Surface.neutral, Mode.dark, Background.flat),
-          ),
         )
       },
     ),

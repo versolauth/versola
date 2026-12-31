@@ -225,18 +225,14 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         updates == 0,
       )
     },
-    test("converts a stylesheet default (tokens NULL) to the visual theme, keeping its tenant") {
+    test("leaves a default with CSS only alone: the administrator may have picked a ready-made look for it") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector(ThemeRecord("default", ":root{--brand:red}", None, tokens = None)))
-        _ <- themes.update.succeedsWith(())
         _ <- BootstrapService.seedDefaultTheme(themes)
-        updated = themes.update.calls
         creates = themes.create.times
-      yield assertTrue(
-        updated == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
-        creates == 0,
-      )
+        updates = themes.update.times
+      yield assertTrue(creates == 0, updates == 0)
     },
     test("leaves a token default alone: the administrator may have changed its base or overrides") {
       val themes = stub[ThemeRepository]

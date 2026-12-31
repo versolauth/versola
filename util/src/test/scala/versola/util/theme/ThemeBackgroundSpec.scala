@@ -59,29 +59,29 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
     (max(x, y) + 0.05) / (min(x, y) + 0.05)
 
   // The page colours and the ink above the card, per surface and scheme, as common.css and ThemeCss.surface write them
-  // (a test below pins the common.css ones). The dark card is `color-mix(in oklab, brand 7%, #1f1f20)`.
+  // (a test below pins the common.css ones). The dark card is `color-mix(in oklab, brand 5%, #18181a)`.
   private final case class Page(colour: Rgb, ink: Rgb, card: Rgb)
 
   private def page(brand: Rgb, surface: Surface, dark: Boolean): Page =
-    val card = if dark then mix(brand, 0.07, rgb("#1f1f20")) else rgb("#ffffff")
+    val card = if dark then mix(brand, 0.05, rgb("#18181a")) else rgb("#ffffff")
     (surface, dark) match
-      case (Surface.bold, false) => Page(mix(brand, 0.09, rgb("#f6f4ef")), rgb("#1c1b19"), card)
-      case (Surface.bold, true) => Page(mix(brand, 0.10, rgb("#060707")), rgb("#f3f2f0"), card)
-      case (Surface.soft, false) => Page(mix(brand, 0.14, rgb("#f7f4ee")), rgb("#1c1b19"), card)
-      case (Surface.soft, true) => Page(mix(brand, 0.07, rgb("#0e0e0d")), rgb("#f3f2f0"), card)
-      case (Surface.neutral, false) => Page(rgb("#ecebe7"), rgb("#1c1b19"), card)
-      case (Surface.neutral, true) => Page(rgb("#0b0b0a"), rgb("#f3f2f0"), card)
+      case (Surface.bold, false) => Page(mix(brand, 0.05, rgb("#f5f4f1")), rgb("#1c1b19"), card)
+      case (Surface.bold, true) => Page(mix(brand, 0.09, rgb("#0a0a0b")), rgb("#f3f2f0"), card)
+      case (Surface.soft, false) => Page(mix(brand, 0.09, rgb("#f6f5f1")), rgb("#1c1b19"), card)
+      case (Surface.soft, true) => Page(mix(brand, 0.07, rgb("#0c0c0c")), rgb("#f3f2f0"), card)
+      case (Surface.neutral, false) => Page(rgb("#f1f0ed"), rgb("#1c1b19"), card)
+      case (Surface.neutral, true) => Page(rgb("#0b0b0b"), rgb("#f3f2f0"), card)
 
   // The glow's strength per scheme (`--glow-light` and `--glow-dark`, as common.css and ThemeCss.surface write them).
   private def glowShare(surface: Surface, dark: Boolean): Double = (surface, dark) match
-    case (Surface.bold, false) => 0.30
-    case (Surface.bold, true) => 0.55
+    case (Surface.bold, false) => 0.22
+    case (Surface.bold, true) => 0.44
     case (Surface.soft, _) => 0.16
     case (Surface.neutral, _) => 0.0
 
-  // A material has a page of its own, drawn by its stylesheet, so the tints never apply to it.
-  private val plain = ThemePresets.all.filterNot(_.material)
-  private val brands = plain.map(preset => preset.id -> rgb(preset.tokens.brand.value))
+  // The built-in brands, and vivid ones a tenant may set, which are harder on the text and on the card.
+  private val vivid = Vector("#ff6b4a", "#5b5bd6", "#0e9f8e", "#f5c518", "#b4348a")
+  private val brands = ThemePresets.all.map(preset => preset.id -> rgb(preset.tokens.brand.value)) ++ vivid.map(brand => brand -> rgb(brand))
   private val cases =
     for
       (id, brand) <- brands
@@ -150,7 +150,7 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
         val base = ResolvedTokens(ThemePresets.all.head.tokens.brand, Shape.soft, Surface.soft, Mode.auto, Background.horizon)
         def partial(background: Background) = ThemeCss.generatePartial(base, ThemeOverrides(None, None, None, None, Some(background)))
         assertTrue(
-          partial(Background.glow).contains("--page-bg:radial-gradient(75% 70% at 50% 40%,var(--glow),transparent 75%),var(--page);"),
+          partial(Background.glow).contains("--page-bg:radial-gradient(120% 78% at 50% -8%,var(--glow),transparent 78%),var(--page);"),
           partial(Background.flat).contains("--page-bg:var(--page);"),
           partial(Background.linear).contains("@supports (color: light-dark(#000, #fff)){:root{--page-tint:"),
           partial(Background.horizon).contains("--page-bg:radial-gradient(130% 60% at 50% 110%"),
@@ -179,7 +179,7 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
     suite("the built-in presets")(
       test("every preset has a background; the default is the glow, so it stays what common.css paints") {
         assertTrue(
-          plain.map(preset => preset.id -> preset.tokens.background) == Vector(
+          ThemePresets.all.map(preset => preset.id -> preset.tokens.background) == Vector(
             "versola" -> Background.glow,
             "studio" -> Background.glow,
             "fintech" -> Background.linear,
@@ -193,13 +193,13 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
       test("the page colours this spec checks are the ones common.css defines") {
         val css = ThemeCss.baseStylesheet
         assertTrue(
-          css.contains("--page-light: color-mix(in oklab, var(--brand) 9%, #f6f4ef);"),
-          css.contains("--page-dark: color-mix(in oklab, var(--brand) 10%, #060707);"),
-          css.contains("--glow-light: color-mix(in oklab, var(--brand) 30%, transparent);"),
-          css.contains("--glow-dark: color-mix(in oklab, var(--brand) 55%, transparent);"),
+          css.contains("--page-light: color-mix(in oklab, var(--brand) 5%, #f5f4f1);"),
+          css.contains("--page-dark: color-mix(in oklab, var(--brand) 9%, #0a0a0b);"),
+          css.contains("--glow-light: color-mix(in oklab, var(--brand) 22%, transparent);"),
+          css.contains("--glow-dark: color-mix(in oklab, var(--brand) 44%, transparent);"),
           css.contains("--page-ink: light-dark(#1c1b19, #f3f2f0);"),
-          css.contains("--sheet: light-dark(#ffffff, color-mix(in oklab, var(--brand) 7%, #1f1f20));"),
-          css.contains("--page-bg: radial-gradient(75% 70% at 50% 40%, var(--glow), transparent 75%), var(--page);"),
+          css.contains("--sheet: light-dark(#ffffff, color-mix(in oklab, var(--brand) 5%, #18181a));"),
+          css.contains("--page-bg: radial-gradient(120% 78% at 50% -8%, var(--glow), transparent 78%), var(--page);"),
           css.contains("background: var(--page-bg);"),
         )
       },
@@ -225,10 +225,10 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
         assertTrue(weak.isEmpty)
       },
       test("the text above the card keeps 4.5:1 on the glow where the wordmark sits (top centre, up to 30% of the height)") {
-        // `radial-gradient(75% 70% at 50% 40%, glow, transparent 75%)`: alpha falls linearly from the centre to 75% of the radius.
+        // `radial-gradient(120% 78% at 50% -8%, glow, transparent 78%)`: alpha falls linearly from the centre to 78% of the radius.
         def glowAt(height: Double, brand: Rgb, surface: Surface, dark: Boolean): Rgb =
-          val distance = math.abs(height - 0.40) / 0.70
-          val alpha = glowShare(surface, dark) * max(0.0, 1 - distance / 0.75)
+          val distance = (height + 0.08) / 0.78
+          val alpha = glowShare(surface, dark) * max(0.0, 1 - distance / 0.78)
           over(brand, alpha, page(brand, surface, dark).colour)
         val weak =
           for
