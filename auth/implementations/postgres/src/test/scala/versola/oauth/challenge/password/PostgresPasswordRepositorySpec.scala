@@ -4,11 +4,12 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.oauth.challenge.password.model.PasswordChangeEffect
 import versola.oauth.revocation.PostgresAuthRevocationRepository
+import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.PostgresSessionRepository
 import versola.user.move.PostgresDepartureFixtures
 import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.test.*
-import zio.{Clock, ZIO, ZLayer}
+import zio.{Clock, ZIO, ZLayer, durationInt}
 
 import java.util.UUID
 
@@ -80,5 +81,24 @@ object PostgresPasswordRepositorySpec extends PostgresSpec, PasswordRepositorySp
           stored.count(_.expiresAt.isEmpty) == 1,
           stored.count(_.expiresAt.isDefined) == 1,
         )
+      },
+      test("a change that refuses earlier tokens or ends every session is in the message of the write: still two messages and the commit") {
+        val counting = PostgresPasswordRepository(RoundTrips.shared)
+        val terms = RevocationTerms(RevocationCause.Logout, ttl = 10.minutes, tenantId = None, ttlByClient = Map.empty)
+        def create(n: Int, expectedHead: Option[Long], change: PasswordChangeEffect) =
+          RoundTrips.counted(counting.create(
+            userId1,
+            pass(n),
+            salt(n),
+            historySize = 3,
+            numDifferent = 1,
+            expectedHead = expectedHead,
+            change = change,
+          ))
+        for
+          refused <- create(1, None, PasswordChangeEffect.RefuseEarlierTokens(terms))
+          head <- env.repository.list(userId1).map(_.map(_.id).maxOption)
+          ended <- create(2, head, PasswordChangeEffect.EndAllSessions(terms))
+        yield assertTrue(refused._1 == 3, ended._1 == 3, ended._2.isEmpty)
       },
     )

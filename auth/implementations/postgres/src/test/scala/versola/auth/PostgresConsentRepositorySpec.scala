@@ -4,7 +4,8 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.oauth.consent.{ConsentRepositorySpec, PostgresConsentRepository}
 import versola.user.move.PostgresDepartureFixtures
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
+import zio.test.*
 import zio.{ZIO, ZLayer}
 
 object PostgresConsentRepositorySpec extends PostgresSpec, ConsentRepositorySpec:
@@ -14,6 +15,18 @@ object PostgresConsentRepositorySpec extends PostgresSpec, ConsentRepositorySpec
       for
         xa <- ZIO.service[TransactorZIO]
       yield ConsentRepositorySpec.Env(PostgresConsentRepository(xa), PostgresDepartureFixtures(xa))
+
+  override def implementationCases(env: ConsentRepositorySpec.Env) =
+    List(
+      test("a consent is stored in one message with the fence, and the commit; so is its deletion") {
+        val counting = PostgresConsentRepository(RoundTrips.shared)
+        for
+          stored <- RoundTrips.counted(counting.upsert(record1))
+          deleted <- RoundTrips.counted(counting.delete(userId1, clientId1))
+          found <- env.repository.find(userId1, clientId1)
+        yield assertTrue(stored._1 == 2, deleted._1 == 2, found.isEmpty)
+      },
+    )
 
   override def beforeEach(env: ConsentRepositorySpec.Env) =
     for

@@ -96,11 +96,14 @@ object PostgresAuthRevocationRepository:
     * change. */
   def upsertUser(now: Instant, terms: RevocationTerms)(using DbCon, FencedUser): Int =
     val userId = UserWriteFence.fenced
-    upsertForUser(
-      Revocation(key = RevocationKey.Sub(userId.toString), expiresAt = now.plus(terms.ttl), issuedBefore = Some(now)),
-      terms.cause,
-      terms.tenantId,
-    )
+    upsertForUser(userBound(userId, now, terms), terms.cause, terms.tenantId)
+
+  /** [[upsertUser]] as a step, for a transaction of the user that sends it in one message with its other writes. */
+  def upsertUserStep(userId: UserId, now: Instant, terms: RevocationTerms): Step[Int] =
+    upsertStepForUser(userBound(userId, now, terms), terms.cause, terms.tenantId, userId)
+
+  private def userBound(userId: UserId, now: Instant, terms: RevocationTerms): Revocation =
+    Revocation(key = RevocationKey.Sub(userId.toString), expiresAt = now.plus(terms.ttl), issuedBefore = Some(now))
 
   /** Writes a revocation on the caller's connection, so that a repository method which ends a
     * session or a refresh family records it in the same transaction as the ending: the two commit

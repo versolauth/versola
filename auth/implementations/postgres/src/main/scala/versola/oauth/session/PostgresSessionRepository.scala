@@ -258,18 +258,17 @@ class PostgresSessionRepository(xa: TransactorZIO)
     */
   override def invalidateByUserId(userId: UserId, revocation: RevocationTerms): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "invalidate-sessions-by-user")(userId):
-        endAllSessions(now, revocation)
+      val (steps, ended) = endAllSteps(userId, now, revocation)
+      UserWriteFence.transactWith(xa, "invalidate-sessions-by-user")(userId)(steps*)(_(ended).toList)
 
-  /** The statements of [[invalidateByUserId]] on the caller's connection, so that a change which has to sign the
-    * user out everywhere (an administrator's password reset) runs them in its own transaction: the change and
-    * the sessions ending commit together or not at all. Returns the sessions ended. */
-  private[versola] def endAllSessions(now: Instant, revocation: RevocationTerms)(using DbCon, FencedUser): List[SessionRecord] =
-    val userId = UserWriteFence.fenced
+  /** The statements of [[invalidateByUserId]], so that a change which has to sign the user out everywhere (an administrator's password
+    * reset) sends them in its own transaction, in one message with its other writes: the change and the sessions ending commit together
+    * or not at all. The step that reads is the one that gives the sessions ended. */
+  private[versola] def endAllSteps(userId: UserId, now: Instant, revocation: RevocationTerms): (List[Step[?]], Step[Vector[SessionRecord]]) =
     // Bounded at this call's own `now`, the instant the sessions end: a token the user obtains by
     // logging in again afterwards is issued after it and keeps working.
-    PostgresAuthRevocationRepository.upsertUser(now, revocation)
-    sql"""
+    val bound = PostgresAuthRevocationRepository.upsertUserStep(userId, now, revocation)
+    val ended = Step.query[SessionRecord](sql"""
       WITH expired AS (
         UPDATE sso_sessions
         SET expires_at = $now
@@ -281,7 +280,8 @@ class PostgresSessionRepository(xa: TransactorZIO)
         WHERE user_id = $userId AND expires_at > $now
       )
       SELECT user_id, clients, user_agent_id, created_at, amr, public_id, expires_at FROM expired
-    """.query[SessionRecord].run().toList
+    """)
+    (List(bound, ended), ended)
 
   override def revokeRefreshTokensByUserAndClient(
       userId: UserId,
@@ -355,26 +355,37 @@ class PostgresSessionRepository(xa: TransactorZIO)
       revocation: RevocationTerms,
   )(using DbCon, FencedUser): List[SessionRecord] =
     val userId = UserWriteFence.fenced
-    val ended = sql"""
+    // The sessions ended and the families to lock are two reads of what the call is about, neither depending on the other: one message,
+    // the update first as it was.
+    val endedStep = Step.query[SessionRecord](sql"""
       UPDATE sso_sessions
       SET expires_at = $now
       WHERE user_id = $userId AND public_id <> $keep AND expires_at > $now
       RETURNING user_id, clients, user_agent_id, created_at, amr, public_id, expires_at
-    """.query[SessionRecord].run().toList
+    """)
     // Locked first, as in `revokeRefreshTokensByUserAndClient`: this is the intruder's own refresh being
-    // raced, and a rotation that commits after the update's snapshot would leave its successor live. The locks and
-    // the update behind them are one message ([[Pipeline]]).
-    val families = sql"""
+    // raced, and a rotation that commits after the update's snapshot would leave its successor live.
+    val familiesStep = Step.query[RefreshTokenFamilyId](sql"""
       SELECT DISTINCT family_id FROM refresh_tokens
       WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
-    """.query[RefreshTokenFamilyId].run().toList.sortBy(identity[String])
+    """)
+    val found = Pipeline.run(List(endedStep, familiesStep))
+    val ended = found(endedStep).toList
+    val families = found(familiesStep).toList.sortBy(identity[String])
+    // The locks, the update behind them and the records of the sessions ended (known now) are one message ([[Pipeline]]).
+    val records = ended.map: record =>
+      PostgresAuthRevocationRepository.upsertStepForUser(
+        sessionRevocation(record.publicId, record.clients, now, revocation),
+        revocation.cause,
+        revocation.tenantId,
+        userId,
+      )
     Pipeline.run(
-      families.map(lockFamilyByIdStep) :+ Step.update(sql"""
+      families.map(lockFamilyByIdStep) ++ (Step.update(sql"""
         UPDATE refresh_tokens SET expires_at = $now
         WHERE user_id = $userId AND public_session_id <> $keep AND expires_at > $now
-      """),
+      """) :: records),
     )
-    revokeSessions(ended, now, revocation)
     ended
 
   override def findRefreshTokensByUserId(userId: UserId): Task[List[RefreshTokenRecord]] =
@@ -863,55 +874,46 @@ class PostgresSessionRepository(xa: TransactorZIO)
             WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
           """.query[Int].run().nonEmpty
       else
-        UserWriteFence.transactMeasured(xa, "renew-bound-refresh-token")(userId):
-          // A sender-constrained token is not rotated: a copy of it is inert without the private
-          // key, so there is no chain to advance and no predecessor to retire. Its expiry is
-          // fixed at issuance and is not written here -- extending it on every use was the
-          // single largest source of WAL for a bound grant, and never HOT.
-          //
-          // `scope` is carried only when this refresh narrowed the grant: this row is the
-          // grant's only record, so a narrowing that is not persisted here is one the next
-          // refresh silently undoes. A refresh that named no scope leaves the stored value
-          // already correct, so nothing is written at all.
-          //
-          // Both branches still test `rotated_at IS NULL AND expires_at > now`: revocation works
-          // by setting `expires_at` to now, so the row the caller read a moment ago may have been
-          // revoked since. The writing branch gets that from its WHERE clause (a concurrent
-          // revocation holds the row lock, and the UPDATE re-evaluates the predicate after it).
-          // The read-only branch repeats the check as a plain SELECT, deliberately not
-          // FOR SHARE/FOR UPDATE, which would dirty the page and WAL-log a lock. What remains is
-          // the instant between this read and the response, which no check can close and which
-          // only affects an access token that is short-lived and denied by family on revocation.
-          //
-          // `cnf` is carried only when this refresh re-bound the grant to another certificate (a
-          // client registered by an edge-group name, RFC 8705 §7.1). It is written by the same
-          // statement, under the same predicate, so a grant revoked since the read is not re-bound.
-          // Not compared with the thumbprint the caller read: two edges of a group refreshing at once
-          // both authenticate the client, the later write stands, and failing the earlier one would
-          // end a session for a race neither edge can avoid.
-          (scope, cnf) match
-            case (Some(narrowed), Some(rebound)) =>
-              sql"""
+        // What the refresh writes is one update; it is sent in the message of the fence ([[UserWriteFence.transactWith]]).
+        val assignment: Option[Frag] = (scope, cnf) match
+          case (Some(narrowed), Some(rebound)) => Some(sql"scope = $narrowed, cnf = $rebound")
+          case (Some(narrowed), None) => Some(sql"scope = $narrowed")
+          case (None, Some(rebound)) => Some(sql"cnf = $rebound")
+          case (None, None) => None // unreachable: a refresh that changes nothing is the read above
+        assignment match
+          case None => ZIO.succeed(false)
+          case Some(set) =>
+            // A sender-constrained token is not rotated: a copy of it is inert without the private
+            // key, so there is no chain to advance and no predecessor to retire. Its expiry is
+            // fixed at issuance and is not written here -- extending it on every use was the
+            // single largest source of WAL for a bound grant, and never HOT.
+            //
+            // `scope` is carried only when this refresh narrowed the grant: this row is the
+            // grant's only record, so a narrowing that is not persisted here is one the next
+            // refresh silently undoes. A refresh that named no scope leaves the stored value
+            // already correct, so nothing is written at all.
+            //
+            // Both branches still test `rotated_at IS NULL AND expires_at > now`: revocation works
+            // by setting `expires_at` to now, so the row the caller read a moment ago may have been
+            // revoked since. The writing branch gets that from its WHERE clause (a concurrent
+            // revocation holds the row lock, and the UPDATE re-evaluates the predicate after it).
+            // The read-only branch repeats the check as a plain SELECT, deliberately not
+            // FOR SHARE/FOR UPDATE, which would dirty the page and WAL-log a lock. What remains is
+            // the instant between this read and the response, which no check can close and which
+            // only affects an access token that is short-lived and denied by family on revocation.
+            //
+            // `cnf` is carried only when this refresh re-bound the grant to another certificate (a
+            // client registered by an edge-group name, RFC 8705 §7.1). It is written by the same
+            // statement, under the same predicate, so a grant revoked since the read is not re-bound.
+            // Not compared with the thumbprint the caller read: two edges of a group refreshing at once
+            // both authenticate the client, the later write stands, and failing the earlier one would
+            // end a session for a race neither edge can avoid.
+            val renew = Step.update(sql"""
               UPDATE refresh_tokens
-              SET scope = $narrowed, cnf = $rebound
+              SET $set
               WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
-            """.update.run() > 0
-
-            case (Some(narrowed), None) =>
-              sql"""
-              UPDATE refresh_tokens
-              SET scope = $narrowed
-              WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
-            """.update.run() > 0
-
-            case (None, Some(rebound)) =>
-              sql"""
-              UPDATE refresh_tokens
-              SET cnf = $rebound
-              WHERE id = $token AND rotated_at IS NULL AND expires_at > $now
-            """.update.run() > 0
-
-            case (None, None) => false // unreachable: a refresh that changes nothing is the read above
+            """)
+            UserWriteFence.transactWith(xa, "renew-bound-refresh-token")(userId)(renew)(_(renew) > 0)
 
   override def deleteByFamily(
       familyId: RefreshTokenFamilyId,
