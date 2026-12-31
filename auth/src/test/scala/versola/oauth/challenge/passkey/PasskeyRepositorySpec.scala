@@ -151,6 +151,13 @@ trait PasskeyRepositorySpec extends DatabaseSpecBase[PasskeyRepositorySpec.Env]:
           found <- env.repository.findByCredentialIdAndUser(credId1, userId1)
         yield assertTrue(found.isDefined)
       },
+      test("a credential that is already stored is not inserted again: the second insert fails and writes nothing") {
+        for
+          _ <- env.repository.insert(record(credId1, userId1))
+          again <- env.repository.insert(record(credId1, userId1)).either
+          rows <- env.repository.listByUser(userId1)
+        yield assertTrue(again.isLeft, rows.size == 1)
+      },
     ) ++ fenceTests(env)
 
   /** A passkey is a row of the user that travels with them: adding, using, renaming and removing one are behind the departure of the user (versolauth/versola#1051). */

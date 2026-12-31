@@ -6,6 +6,8 @@ import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
+import java.time.Instant
+
 object PostgresAntifraudCounterResetRepositorySpec extends PostgresSpec, AntifraudCounterResetRepositorySpec:
 
   import AntifraudCounterResetRepositorySpec.*
@@ -33,7 +35,7 @@ object PostgresAntifraudCounterResetRepositorySpec extends PostgresSpec, Antifra
       test("a reset is the limit, the lock and the insert in one message, and the commit") {
         val counting = PostgresAntifraudCounterResetRepository(RoundTrips.shared)
         for
-          counted <- RoundTrips.counted(counting.record(whole, "alice", java.time.Instant.parse("2026-10-23T10:00:00Z")))
+          counted <- RoundTrips.counted(counting.record(whole, "alice", Instant.parse("2026-10-23T10:00:00Z")))
         yield assertTrue(counted == (2, 1L))
       },
       test("it is under the statement timeout") {

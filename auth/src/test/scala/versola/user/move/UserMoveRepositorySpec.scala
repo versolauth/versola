@@ -15,6 +15,7 @@ import zio.json.ast.Json
 import zio.test.*
 import zio.{Chunk, Clock, Duration, Task, ZIO, durationInt}
 
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.util.UUID
 
@@ -150,7 +151,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
       test("a user whose tokens and sessions fill several statements of the arrival is read, written and read again with the same content") {
         val template = liveOne.refreshTokens.find(_.rotatedAt.isEmpty).get
         val sessionTemplate = liveOne.sessions.head
-        def id(n: Int) = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array())
+        def id(n: Int) = Chunk.fromArray(ByteBuffer.allocate(32).putInt(n).array())
         def bigToken(n: Int) =
           template.copy(
             id = id(n),
@@ -158,7 +159,7 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             sessionId = id(n + 1000000),
             publicSessionId = s"kz-1.session-mid-$n",
             rotatedAt = Option.when(n % 5 != 0)(now.minusSeconds(30)),
-            idempotencyKey = Option.when(n % 5 != 0)(Chunk.fromArray(java.nio.ByteBuffer.allocate(16).putInt(n).array())),
+            idempotencyKey = Option.when(n % 5 != 0)(Chunk.fromArray(ByteBuffer.allocate(16).putInt(n).array())),
             expiresAt = tokenExpiry,
           )
         def bigSession(n: Int) = sessionTemplate.copy(id = id(n + 2000000), publicId = s"kz-1.mid-session-$n")

@@ -19,7 +19,6 @@ class PostgresAntifraudSettingsRepository(xa: TransactorZIO, statementTimeout: D
   private given DbCodec[Instant] = DbCodec.InstantCodec
   private given DbCodec[Tuning] = jsonBCodec[Tuning](using Tuning.storedDecoder, JsonEncoder[Tuning])
 
-  /** `SET LOCAL` lasts for the transaction, so a read is made in one as well. */
   /** The first statement of the message of a method ([[Pipeline]]): the limit holds for the statements that follow it in the same round trip. */
   private def timed(): Step[Unit] = Step.run(sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}")
 

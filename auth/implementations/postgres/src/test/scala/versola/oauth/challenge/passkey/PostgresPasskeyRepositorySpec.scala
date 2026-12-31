@@ -16,13 +16,6 @@ object PostgresPasskeyRepositorySpec extends PostgresSpec, PasskeyRepositorySpec
 
   override def implementationCases(env: PasskeyRepositorySpec.Env) =
     List(
-      test("a duplicate credential still fails as the insert's own error when the insert travels with the fence, and writes nothing") {
-        for
-          _ <- env.repository.insert(record(credId1, userId1))
-          again <- env.repository.insert(record(credId1, userId1)).either
-          rows <- env.repository.listByUser(userId1)
-        yield assertTrue(again.left.exists(_.isInstanceOf[java.sql.SQLException]), rows.size == 1)
-      },
       test("a passkey is written, used, renamed and deleted each in one message with the fence, and the commit") {
         val counting = PostgresPasskeyRepository(RoundTrips.shared)
         for
