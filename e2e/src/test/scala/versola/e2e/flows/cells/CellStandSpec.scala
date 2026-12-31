@@ -3035,8 +3035,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           gone <- central.get("/users", "id" -> lost.userId.toString).flatMap(_.items("users"))
           // Ordered again: nothing changes, and the answer is the same kind.
           again <- central.post("/configuration/cells/retired/release", Json.Obj("cellId" -> Json.Str(id)))
-          // The address is free: typed at cell 1 it registers, as a user the directory did not have.
-          anew <- register(s.first, lost.setup, email)
+          // The address is free: it registers, as a user the directory did not have. Typed at the issuer's address, because central names a cell
+          // for an address nobody holds by a hash over every registered cell: about one address in a hundred is cell 2's although it takes no
+          // users, and a cell reached directly does not hand a sign-in on.
+          entry <- front
+          anew <- register(entry, lost.setup, email)
           sub <- subject(anew.tokens.accessToken)
           found <- central.get("/users", "email" -> email).flatMap(_.items("users"))
         yield assertTrue(deleted.status == Status.NoContent).label(s"the cell is deleted as lost: ${deleted.status} ${deleted.body}") &&

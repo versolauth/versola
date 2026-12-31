@@ -110,8 +110,10 @@ object TopologyApiSpec extends CentralApiSpec:
           regionInUse <- central.delete("/configuration/regions", "regionId" -> ids.region)
           deletedWhileDraining <- central.delete("/configuration/cells", "cellId" -> ids.cell)
           closed <- central.put("/configuration/cells", cell(ids.cell, ids.region, ids.key, state = "closed", weight = 0))
-          // the cell of this case has an address nothing answers at, so it cannot say what it still answers for
+          // The cell of this case has an address nothing answers at. Alone in its partition it cannot say what it still answers for (409); with
+          // another cell registered, which would be its heir, it cannot be asked what it is configured with (503). Either way it is kept.
           unanswered <- central.delete("/configuration/cells", "cellId" -> ids.cell)
+          afterRefusal <- cells(central)
           deleted <- central.delete("/configuration/cells", "cellId" -> ids.cell, "force" -> "true")
           regionDeleted <- central.delete("/configuration/regions", "regionId" -> ids.region)
           afterDelete <- cells(central)
@@ -125,8 +127,12 @@ object TopologyApiSpec extends CentralApiSpec:
             .label("an update changes the state") &&
           assertTrue(regionInUse.status == Status.Conflict).label("a region with a cell in it is not deleted") &&
           assertTrue(deletedWhileDraining.status == Status.Conflict).label("a draining cell still holds users") &&
-          assertTrue(closed.status == Status.NoContent, unanswered.status == Status.Conflict)
-            .label("a closed cell that does not say whether it still answers for refresh tokens of moved users is kept") &&
+          assertTrue(
+            closed.status == Status.NoContent,
+            unanswered.status == Status.Conflict || unanswered.status == Status.ServiceUnavailable,
+            afterRefusal.exists(_.str("id").contains(ids.cell)),
+          )
+            .label(s"a closed cell that does not answer is kept: ${unanswered.status} ${unanswered.body}") &&
           assertTrue(deleted.status == Status.NoContent).label("and deleted once the operator says so with force") &&
           assertTrue(regionDeleted.status == Status.NoContent).label("and then its region") &&
           assertTrue(!afterDelete.exists(_.str("id").contains(ids.cell)))).ensuring(cleanup(central, ids))

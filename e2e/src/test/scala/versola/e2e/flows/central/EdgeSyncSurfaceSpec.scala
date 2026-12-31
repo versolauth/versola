@@ -157,13 +157,17 @@ object EdgeSyncSurfaceSpec extends CentralApiSpec:
   /** The ids in the named array of a sync document, read as the edge would. Central serves
     * these from caches a Postgres notification refreshes after the write, so the reads below
     * poll until the edge's own row has arrived -- what is awaited is the write landing, and
-    * the other tenant's row is then judged on the same snapshot. A refusal reads as no ids,
-    * so the assertion then reports the missing own row rather than a parse error. */
+    * the other tenant's row is then judged on the same snapshot. A read that never shows the
+    * own row fails with what central answered: its status, and the body of a refusal (a
+    * served document holds sealed secrets, so of that only the number of ids is said). */
   private def syncIds(central: CentralApi, edge: SecondEdge, resource: String, items: String, id: String)(own: String): Task[Set[String]] =
     val read = onSurface(central, edge).get(s"/edge/sync/$resource").flatMap: result =>
-      if result.status == Status.Ok then result.items(items).map(_.flatMap(_.str(id)).toSet)
-      else ZIO.succeed(Set.empty[String])
-    eventually(read)(_.contains(own))
+      if result.status == Status.Ok then result.items(items).map(found => Right(found.flatMap(_.str(id)).toSet))
+      else ZIO.succeed(Left(s"${result.status} ${result.body.take(300)}"))
+    eventually(read)(_.exists(_.contains(own))).flatMap:
+      case Right(ids) if ids.contains(own) => ZIO.succeed(ids)
+      case Right(ids) => ZIO.fail(RuntimeException(s"/edge/sync/$resource never served the edge's own $id: 200 with ${ids.size} of them"))
+      case Left(refusal) => ZIO.fail(RuntimeException(s"/edge/sync/$resource was refused: $refusal"))
 
   def spec = suite("Central API: the edge-facing surface")(
     test("a second edge reads only the tenant its group serves, on every sync resource") {
