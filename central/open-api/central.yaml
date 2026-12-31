@@ -4469,7 +4469,12 @@ paths:
         the cells where the counters are cleared all the same. Each auth hashes
         a phone, clears the memory of every instance for the velocity counters (they pick the reset up within
         `antifraud.tuning.refresh-interval`) and the stored rows, deletes the SMS budget in the cell's database (one budget for the
-        cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together. Needs `antifraud:operate`.
+        cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together.
+
+        The SMS budget is kept by range of numbers, not by number or address, so a reset of one phone or address clears its velocity
+        counters only: with `scope: all` the budget of the range is left as it is (a number whose range has spent its budget still
+        gets no code), and with `scope: budget` the call is refused with `400`. The budget of a range is reset with `valueType: prefix`
+        (the leading digits, without the `+`) or without a value. Needs `antifraud:operate`.
       operationId: resetAntifraudCounters
       requestBody:
         required: true
