@@ -44,7 +44,7 @@ describe('theme summary', () => {
   });
 
   it('says what a built-in theme sets: colour, shape, page and background, never a colour scheme', () => {
-    expect(presetHint({ brand: '#ff6b4a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' })).toBe('Brand #ff6b4a, round corners, bold page, glow background.');
-    expect(presetHint({ brand: '#14130f', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' })).not.toMatch(/dark|light/i);
+    expect(presetHint({ id: 'x', title: {}, tokens: { brand: '#ff6b4a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } })).toBe('Brand #ff6b4a, round corners, bold page, glow background.');
+    expect(presetHint({ id: 'x', title: {}, tokens: { brand: '#14130f', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' } })).not.toMatch(/dark|light/i);
   });
 });

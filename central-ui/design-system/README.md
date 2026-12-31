@@ -369,8 +369,11 @@ with edits asks (`confirmDiscardDraft`). Forms: tabs `Texts` (ONE JSON editor fo
 lacks with `+N`; problems are listed under it in an `aria-live` region and the typed text is kept; a Language
 switch in the preview toolbar picks the language the preview shows), `Style`, `Script`,
 `Properties` (custom forms only: a built-in form's states come from central) and `Versions`; the tab is
-`?edit=<tab>`. Themes: Base theme (a wrapping row of pills, each with its brand colour as a dot, the selected one filled, and a
-one-line hint of what it sets: no thumbnails, the preview shows the result; a built-in theme is never "dark" or "light", the
+`?edit=<tab>`. Themes: Base theme (first the ready-made themes, `material` in what central serves: cards with a close-up of the
+material in the scheme the preview shows, `src/assets/materials/<id>-<scheme>.avif`, 480x192; then the plain ones, a
+wrapping row of pills, each with its brand colour as a dot, the selected one filled and no thumbnail, since the preview shows
+the result; under them a one-line hint of what the chosen one sets; a ready-made theme has colours and a page of its own, so
+Look offers only Shape and Colour scheme on it, here and in a client's Appearance; a built-in theme is never "dark" or "light", the
 Colour scheme control and the preview's Light/Dark are the only place the scheme shows), Look (each overridden token with
 an `Overridden` badge and Reset, `Clear overrides`) and an Advanced card after Look: Token overrides (rows of one token each; the
 token list, its nine groups, kinds, descriptions and defaults come from central, `GET /configuration/themes/variables`,

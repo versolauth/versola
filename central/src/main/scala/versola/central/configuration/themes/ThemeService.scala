@@ -68,7 +68,7 @@ object ThemeService:
               resolved <- ZIO.fromEither(ThemePresets.resolve(tokens)).mapError(IllegalArgumentException(_))
               _ <- ZIO.fromEither(ThemeVariables.validate(variables)).mapError(IllegalArgumentException(_))
             yield (
-              ThemeCss.compose(ThemeCss.baseStylesheet, resolved, variables, request.css.getOrElse("")),
+              ThemeCss.compose(ThemeCss.baseStylesheet, resolved, ThemeCss.material(tokens), variables, request.css.getOrElse("")),
               Seq(ThemeCss.generate(resolved), ThemeVariables.render(variables)).filter(_.nonEmpty).mkString("\n"),
               Some(resolved),
             )
@@ -76,7 +76,8 @@ object ThemeService:
             val stylesheet = request.css.filter(_.nonEmpty).getOrElse(ThemeCss.baseStylesheet)
             ZIO.succeed((stylesheet, "", ThemePresets.find(ThemePresets.DefaultId).map(_.tokens)))
         (css, generated, base) = themed
-        partial = (request.overrides.filterNot(_.isEmpty), base) match
+        own = request.overrides.map(ThemePresets.applicable(request.tokens.fold(ThemePresets.DefaultId)(_.base), _))
+        partial = (own.filterNot(_.isEmpty), base) match
           case (Some(own), Some(resolved)) => ThemeCss.generatePartial(resolved, own)
           case _ => ""
       yield RenderThemeResponse(css = Seq(css, partial).filter(_.nonEmpty).mkString("\n"), generated = generated)

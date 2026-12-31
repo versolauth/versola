@@ -6990,7 +6990,8 @@ components:
       required: [id, css]
       description: |
         A theme is a built-in base theme with overrides (`tokens`) and optional custom CSS (`css`, may be empty).
-        `auth` lays the current default stylesheet, then the CSS generated from the tokens, then `css`, so a custom rule
+        `auth` lays the current default stylesheet, then the CSS generated from the tokens (with the stylesheet of the
+        base when it is a ready-made one), then `css`, so a custom rule
         wins over the generated value it targets. A theme stored before tokens existed has `css` and no `tokens`: its
         `css` is then the whole stylesheet, until the theme is saved with tokens.
     ThemeTokens:
@@ -7056,7 +7057,13 @@ components:
             type: string
         tokens:
           $ref: '#/components/schemas/ResolvedThemeTokens'
-      required: [id, title, tokens]
+        material:
+          type: boolean
+          description: |
+            A ready-made theme (`gold`, `marble`, ...) with a stylesheet and pictures of its own, for the light and the dark
+            scheme. It keeps its colours and its page: of the overrides, a theme's or a client's, only `shape` and
+            `mode` apply on it, the others are ignored.
+      required: [id, title, tokens, material]
     ResolvedThemeTokens:
       type: object
       description: Every token, with its value.

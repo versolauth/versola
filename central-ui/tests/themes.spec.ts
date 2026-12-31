@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { findRequest, loadAdminApp } from './fixtures';
-import { ftClients, ftPath, ftState, ftThemes } from './forms-themes-fixtures';
+import { ftClients, ftMaterials, ftPath, ftPresets, ftState, ftThemes } from './forms-themes-fixtures';
 import { baseStylesheetMock, setupConfigApiMocks, type MockConfigState } from './mocks';
 import tokenCatalog from '../src/utils/theme-variables.json' with { type: 'json' };
 
@@ -843,6 +843,17 @@ test.describe('preview', () => {
     await expect.poll(() => srcdoc(page)).not.toContain('color-scheme:dark');
   });
 
+  test('Desktop is shown whole, scaled to the room the preview has', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await loadAdminApp(page, { path: recordPath('shop-brand'), state });
+    await group(page, 'Preview width').getByRole('button', { name: 'Desktop' }).click();
+
+    const frame = page.locator('iframe.preview-iframe');
+    const pane = (await page.locator('versola-preview-pane').boundingBox())!;
+    await expect.poll(async () => (await frame.boundingBox())!.width).toBeLessThanOrEqual(pane.width);
+    expect(await frame.evaluate((el: HTMLIFrameElement) => el.style.width)).toBe('1000px');
+  });
+
   test('starts in the scheme of the operator\'s device', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'light' });
     await loadAdminApp(page, { path: recordPath('default'), state });
@@ -1110,6 +1121,72 @@ test.describe('base theme picker', () => {
     await page.getByRole('button', { name: 'Sunny', exact: true }).click();
 
     expect(await created(page, api)).toEqual({ id: 'sunny-web', css: '', tenantId: null, tokens: { base: 'sunny' } });
+  });
+});
+
+test.describe('ready-made themes', () => {
+  const withMaterials = { ...state, themePresets: [...ftPresets, ...ftMaterials] };
+  const names = ['Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald'];
+  const pictures = (page: Page) => group(page, 'Ready-made').locator('.material-picture');
+
+  test('come first, as cards with a picture that follows the preview\'s scheme; the plain ones stay pills', async ({ page }) => {
+    await page.emulateMedia({ colorScheme: 'light' });
+    await loadAdminApp(page, { path: recordPath('shop-brand'), state: withMaterials });
+
+    await expect(group(page, 'Ready-made').getByRole('button')).toHaveText(names);
+    await expect(group(page, 'Base theme').getByRole('button')).toHaveText(presetIds);
+    const look = () => pictures(page).evaluateAll(all => all.map(el => getComputedStyle(el).backgroundImage));
+    const light = await look();
+    expect(new Set(light).size).toBe(6);
+    expect(light).not.toContain('none');
+    await group(page, 'Preview scheme').getByRole('button', { name: 'Dark' }).click();
+    await expect.poll(async () => (await look()).some(picture => light.includes(picture))).toBe(false);
+  });
+
+  test('a theme built on one takes only a shape and a scheme: other overrides do not come along and are not offered', async ({ page }) => {
+    const api = await loadAdminApp(page, { path: recordPath('shop-brand'), state: withMaterials });
+    await expect(group(page, 'Brand colour')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Marble', exact: true }).click();
+
+    await expect(page.getByRole('button', { name: 'Marble', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#preset-hint')).toContainText('Marble: a finished look');
+    for (const hidden of ['Brand colour', 'Page background', 'Background style']) await expect(group(page, hidden)).toHaveCount(0);
+    await group(page, 'Shape').getByRole('button', { name: 'Sharp' }).click();
+    await group(page, 'Colour scheme').getByRole('button', { name: 'Dark' }).click();
+    await page.getByRole('button', { name: 'Save theme' }).click();
+
+    await expect(page.getByText('Theme saved')).toBeVisible();
+    expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body)
+      .toEqual({ id: 'shop-brand', css: '', tokens: { base: 'marble', overrides: { shape: 'sharp', mode: 'dark' } } });
+  });
+
+  test('going back to a plain base offers the colours again', async ({ page }) => {
+    await loadAdminApp(page, { path: recordPath('shop-brand'), state: withMaterials });
+    await page.getByRole('button', { name: 'Gold', exact: true }).click();
+    await page.getByRole('button', { name: 'Fintech', exact: true }).click();
+
+    await expect(group(page, 'Brand colour')).toBeVisible();
+    await expect(page.getByText('No overrides: this theme is the base theme.')).toBeVisible();
+  });
+
+  test('the list names the ready-made base and shows its picture, not a colour code', async ({ page }) => {
+    const themes = [...ftThemes, { id: 'vip', css: '', tenantId: null, tokens: { base: 'gold' } }];
+    await loadAdminApp(page, { path: listPath, state: { ...withMaterials, themes } });
+    const row = page.getByRole('row').filter({ hasText: 'vip' });
+
+    await expect(row).toContainText('Gold');
+    await expect(row).not.toContainText('#d8b56b');
+    await expect(row.locator('versola-theme-thumb .th')).toHaveCSS('background-image', /url\(/);
+  });
+
+  test('never scroll the page sideways', async ({ page }) => {
+    for (const width of [1440, 1024, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      await loadAdminApp(page, { path: recordPath('shop-brand'), state: withMaterials });
+      await expect(group(page, 'Ready-made').getByRole('button')).toHaveCount(6);
+      expect(await noSideScroll(page), `${width}px`).toBe(true);
+    }
   });
 });
 

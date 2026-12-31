@@ -7,6 +7,8 @@ object ThemeCssSpec extends ZIOSpecDefault:
   private def colour(raw: String): BrandColor =
     BrandColor.parse(raw).getOrElse(throw new IllegalArgumentException(raw))
 
+  private val materialIds = Vector("marble", "gold", "sapphire", "silk", "titanium", "emerald")
+
   private def resolved(
       raw: String,
       shape: Shape = Shape.soft,
@@ -222,12 +224,12 @@ object ThemeCssSpec extends ZIOSpecDefault:
     ),
     suite("compose")(
       test("puts the default first, then the tokens, then the theme's own CSS") {
-        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), Map.empty[String, VariableValue], "CUSTOM")
+        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map.empty[String, VariableValue], "CUSTOM")
         assertTrue(css.indexOf("DEFAULT") < css.indexOf("--brand"), css.indexOf("--brand") < css.indexOf("CUSTOM"))
       },
       test("a custom rule for a variable the tokens set comes after the generated one, so it wins the cascade") {
         val tokens = resolved("#155e75")
-        val css = ThemeCss.compose(ThemeCss.baseStylesheet, tokens, Map.empty[String, VariableValue], ":root { --brand: #ff0000; --rs: 8px; }")
+        val css = ThemeCss.compose(ThemeCss.baseStylesheet, tokens, "", Map.empty[String, VariableValue], ":root { --brand: #ff0000; --rs: 8px; }")
         val generated = ThemeCss.generate(tokens)
         val custom = css.indexOf(":root { --brand: #ff0000;")
         assertTrue(
@@ -238,7 +240,7 @@ object ThemeCssSpec extends ZIOSpecDefault:
         )
       },
       test("the cascade is the default, the five values, the token overrides, then the custom CSS") {
-        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), Map("--rs" -> VariableValue.Single("8px")), "CUSTOM")
+        val css = ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map("--rs" -> VariableValue.Single("8px")), "CUSTOM")
         val values = css.indexOf("--brand:#155e75")
         val overrides = css.indexOf("--rs:8px;")
         assertTrue(
@@ -250,16 +252,18 @@ object ThemeCssSpec extends ZIOSpecDefault:
         )
       },
       test("writes no block when no token is overridden") {
-        assertTrue(ThemeCss.compose("D", resolved("#155e75"), Map.empty[String, VariableValue], "").indexOf("token overrides") == -1)
+        assertTrue(ThemeCss.compose("D", resolved("#155e75"), "", Map.empty[String, VariableValue], "").indexOf("token overrides") == -1)
       },
       test("leaves out an empty custom CSS") {
-        assertTrue(!ThemeCss.compose("DEFAULT", resolved("#155e75"), Map.empty[String, VariableValue], "").endsWith("\n"))
+        assertTrue(!ThemeCss.compose("DEFAULT", resolved("#155e75"), "", Map.empty[String, VariableValue], "").endsWith("\n"))
       },
     ),
     suite("ThemePresets")(
       test("lists the built-in themes, each once, with the default among them") {
         assertTrue(
-          ThemePresets.all.map(_.id) == Vector("versola", "studio", "fintech", "wellness", "editorial", "sunny", "berry"),
+          ThemePresets.all.map(_.id) ==
+            Vector("versola", "studio", "fintech", "wellness", "editorial", "sunny", "berry") ++ materialIds,
+          ThemePresets.all.filter(_.material).map(_.id) == materialIds,
           ThemePresets.find(ThemePresets.DefaultId).isDefined,
           ThemePresets.all.forall(p => p.title.contains("en") && p.title.contains("ru")),
         )
@@ -276,8 +280,7 @@ object ThemeCssSpec extends ZIOSpecDefault:
           ("berry", "#b4348a", Shape.round, Surface.bold, Background.glow),
         )
         assertTrue(
-          ThemePresets.all.size == 7,
-          ThemePresets.all.map(p => (p.id, p.tokens.brand.value, p.tokens.shape, p.tokens.surface, p.tokens.background)) == expected,
+          ThemePresets.all.filterNot(_.material).map(p => (p.id, p.tokens.brand.value, p.tokens.shape, p.tokens.surface, p.tokens.background)) == expected,
           ThemePresets.all.forall(_.tokens.mode == Mode.auto),
         )
       },
@@ -308,6 +311,69 @@ object ThemeCssSpec extends ZIOSpecDefault:
           ThemePresets.resolve(ThemeTokens(base = "nope", overrides = None, variables = None)).isLeft,
           hostile.isLeft,
           hostile.left.exists(!_.contains("script")),
+        )
+      },
+    ),
+    suite("material themes")(
+      test("each has a stylesheet with its four pictures inside: no file is left to fetch, and nothing the page would escape") {
+        TestResult.allSuccesses(materialIds.map: id =>
+          val css = ThemePresets.stylesheet(id)
+          assertTrue(
+            "url\\(\"data:image/avif;base64,[A-Za-z0-9+/=]+\"\\)".r.findAllIn(css).size == 4,
+            "url\\(".r.findAllIn(css).size == 4,
+            !css.contains("<"),
+            css.count(_ == '{') == css.count(_ == '}'),
+          ))
+      },
+      test("the accent of each is the one its stylesheet declares, so the console shows the colour the page has") {
+        TestResult.allSuccesses(ThemePresets.all.filter(_.material).map(preset =>
+          assertTrue(ThemePresets.stylesheet(preset.id).contains(s"--accent:${preset.tokens.brand.value};"))))
+      },
+      test("any other theme has none") {
+        assertTrue(
+          ThemePresets.stylesheet("versola") == "",
+          ThemeCss.material(ThemeTokens(base = "versola", overrides = None, variables = None)) == "",
+        )
+      },
+      test("comes after the five values and before the token overrides and the custom CSS") {
+        val tokens = ThemeTokens(base = "marble", overrides = None, variables = None)
+        val material = ThemeCss.material(tokens)
+        val css = ThemeCss.compose(
+          "DEFAULT",
+          ThemePresets.resolve(tokens).toOption.get,
+          material,
+          Map("--ink" -> VariableValue.Single("#112233")),
+          "CUSTOM",
+        )
+        val at = css.indexOf(material)
+        assertTrue(
+          material.startsWith("/* Built-in theme"),
+          css.indexOf("/* theme tokens") < at,
+          at + material.length <= css.indexOf("/* token overrides */"),
+          css.indexOf("/* token overrides */") < css.indexOf("CUSTOM"),
+        )
+      },
+      test("takes a shape and a colour scheme, laid after its stylesheet, and no colour or page of a plain theme") {
+        val tokens = ThemeTokens(
+          base = "gold",
+          overrides = Some(ThemeOverrides(
+            brand = BrandColor.parse("#ff0000").toOption,
+            shape = Some(Shape.sharp),
+            surface = Some(Surface.bold),
+            mode = Some(Mode.dark),
+            background = Some(Background.linear),
+          )),
+          variables = None,
+        )
+        val css = ThemeCss.material(tokens)
+        assertTrue(
+          css.lastIndexOf("--rf:4px;") > css.indexOf("--rf:16px;"),
+          css.endsWith("color-scheme:dark;--scheme-locked:1;}"),
+          !css.contains("#ff0000"),
+          !css.contains("--page-tint"),
+          ThemePresets.resolve(tokens) == Right(
+            ResolvedTokens(colour("#d8b56b"), Shape.sharp, Surface.neutral, Mode.dark, Background.flat),
+          ),
         )
       },
     ),

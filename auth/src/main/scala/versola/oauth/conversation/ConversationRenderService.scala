@@ -692,27 +692,33 @@ object ConversationRenderService:
     // A client may carry overrides of its own (a partner app with its brand colour): they are one more rule after all
     // of the above, so they win over the theme. A theme stored with CSS only has no tokens to read the base from, so the
     // default preset stands in for it, and the overrides apply on top of its CSS; CSS that sets its own variables to
-    // literals is not moved by --brand, as it would not be by any token.
+    // literals is not moved by --brand, as it would not be by any token. On a material base only the overrides that fit it
+    // apply (see `ThemePresets.applicable`).
     private def themeCss(themeId: String, overrides: Option[ThemeOverrides] = None): UIO[String] =
-      themeBase(themeId).map: (css, resolved) =>
-        val partial = (overrides.filterNot(_.isEmpty), resolved) match
+      themeBase(themeId).map: (css, base, resolved) =>
+        val partial = (overrides.map(ThemePresets.applicable(base, _)).filterNot(_.isEmpty), resolved) match
           case (Some(own), Some(base)) => ThemeCss.generatePartial(base, own)
           case _ => ""
         Seq(css, partial).filter(_.nonEmpty).mkString("\n")
 
-    private def themeBase(themeId: String): UIO[(String, Option[ResolvedTokens])] =
+    /** The theme's stylesheet, the id of its built-in base and the base's values with the theme's overrides over them. */
+    private def themeBase(themeId: String): UIO[(String, String, Option[ResolvedTokens])] =
       val versola = ThemePresets.find(ThemePresets.DefaultId).map(_.tokens)
-      configuration.getTheme(themeId).flatMap {
-        case Some(theme) if theme.tokens.isDefined =>
-          defaultCss.map: default =>
-            theme.tokens.flatMap(ThemePresets.resolve(_).toOption) match
-              case Some(resolved) =>
-                val variables = theme.tokens.flatMap(_.variables).getOrElse(Map.empty[String, VariableValue])
-                (ThemeCss.compose(default, resolved, variables, theme.css), Some(resolved))
-              case None => (Seq(default, theme.css).filter(_.nonEmpty).mkString("\n"), versola)
-        case Some(theme) if theme.css.nonEmpty => ZIO.succeed((theme.css, versola))
-        case _ => defaultCss.map((_, versola))
-      }
+      configuration.getTheme(themeId).flatMap: found =>
+        found.flatMap(theme => theme.tokens.map((theme, _))) match
+          case Some((theme, tokens)) =>
+            defaultCss.map: default =>
+              ThemePresets.resolve(tokens).toOption match
+                case Some(resolved) =>
+                  val variables = tokens.variables.getOrElse(Map.empty[String, VariableValue])
+                  (
+                    ThemeCss.compose(default, resolved, ThemeCss.material(tokens), variables, theme.css),
+                    tokens.base,
+                    Some(resolved),
+                  )
+                case None => (Seq(default, theme.css).filter(_.nonEmpty).mkString("\n"), ThemePresets.DefaultId, versola)
+          case None =>
+            found.map(_.css).filter(_.nonEmpty).fold(defaultCss)(ZIO.succeed(_)).map((_, ThemePresets.DefaultId, versola))
 
     private def defaultCss: UIO[String] =
       ZIO.succeed(ThemeCss.baseStylesheet)

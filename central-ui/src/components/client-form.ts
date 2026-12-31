@@ -52,6 +52,7 @@ import {
 } from '../utils/validators';
 import { fetchServerMetadata } from '../utils/central-api';
 import { estStateSummary } from '../utils/est-state';
+import { applicableOverrides } from '../utils/materials';
 import './theme-token-controls';
 import type { OverridesChange, VersolaThemeTokenControls } from './theme-token-controls';
 
@@ -4974,17 +4975,17 @@ export class VersolaClientForm extends LitElement {
 
   /** The tokens of the theme the client uses, which its own overrides are laid over. A theme stored with CSS and no
    *  tokens has none to read: the block then shows nothing as inherited and writes every choice as an override. */
-  private get themeBase(): { tokens?: ResolvedThemeTokens; cssOnly: boolean } | null {
+  private get themeBase(): { tokens?: ResolvedThemeTokens; cssOnly: boolean; preset?: ThemePreset } | null {
     const record = this.availableThemes.find(t => t.id === (this.formData.theme || 'default'));
-    const preset = (id: string) => this.availableThemePresets.find(p => p.id === id)?.tokens;
+    const preset = (id: string) => this.availableThemePresets.find(p => p.id === id);
     const own = record?.tokens ? preset(record.tokens.base) : undefined;
     if (record?.tokens && own) {
-      return { tokens: { ...own, ...definedOverrides(record.tokens.overrides) }, cssOnly: false };
+      return { tokens: { ...own.tokens, ...applicableOverrides(own, definedOverrides(record.tokens.overrides)) }, cssOnly: false, preset: own };
     }
     // The values of a CSS-only theme are not known, so none are claimed; a theme not found yet falls back to the default preset.
     if (record && !record.tokens) return { cssOnly: true };
     const fallback = preset('versola');
-    return fallback ? { tokens: fallback, cssOnly: false } : null;
+    return fallback ? { tokens: fallback.tokens, cssOnly: false, preset: fallback } : null;
   }
 
   /** What central is asked to render for the preview: the theme the client uses (a theme stored with CSS only has no tokens), and a
@@ -5021,7 +5022,7 @@ export class VersolaClientForm extends LitElement {
   private renderAppearance() {
     const base = this.themeBase;
     if (!base) return '';
-    const overrides: ThemeOverrides = this.formData.themeOverrides ?? {};
+    const overrides = applicableOverrides(base.preset, this.formData.themeOverrides ?? {});
     const count = Object.keys(overrides).length;
     return html`
       <section class="appearance" aria-labelledby="client-appearance-title">
@@ -5034,6 +5035,7 @@ export class VersolaClientForm extends LitElement {
             ? 'This app uses the theme as it is.'
             : `${count} ${count === 1 ? 'value differs' : 'values differ'} from the theme, for this app only.`}
           ${base.cssOnly ? ' The theme is only custom CSS: what is set here is applied on top of it, and its own values are not shown.' : ''}
+          ${base.preset?.material ? ' The theme is a ready-made one with its own colours and page: only the shape and the colour scheme can differ.' : ''}
         </div>
         <versola-client-consent-preview
           .form=${this.consentPreviewForm} .scenario=${this.consentPreviewScenario}
@@ -5042,7 +5044,7 @@ export class VersolaClientForm extends LitElement {
           @scheme-change=${(e: CustomEvent<'light' | 'dark'>) => { this.previewScheme = e.detail; }}
           .clientName=${this.formData.clientName ?? {}} .logoUri=${this.formData.logoUri ?? ''} .locales=${this.locales}></versola-client-consent-preview>
         <versola-theme-token-controls inheritedNote="From the theme"
-          .base=${base.tokens} ?cssOnly=${base.cssOnly} .scheme=${this.previewScheme} .overrides=${overrides}
+          .base=${base.tokens} ?cssOnly=${base.cssOnly} ?material=${base.preset?.material ?? false} .scheme=${this.previewScheme} .overrides=${overrides}
           @overrides-change=${(e: CustomEvent<OverridesChange>) => this.setThemeOverrides(e.detail)}></versola-theme-token-controls>
       </section>
     `;

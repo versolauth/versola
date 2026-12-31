@@ -45,6 +45,8 @@ export class VersolaThemeTokenControls extends LitElement {
    *  a value that CSS may not have would otherwise be dropped. */
   @property({ type: Boolean }) cssOnly = false;
   @property({ attribute: false }) overrides: ThemeOverrides = {};
+  /** The base is a ready-made theme with colours and a page of its own: only the shape and the colour scheme are offered. */
+  @property({ type: Boolean }) material = false;
   /** Said on a token that is not overridden, e.g. where it comes from. Nothing when empty. */
   @property({ type: String }) inheritedNote = '';
   /** Each token is a row divided from the next by a line (the theme editor's Look card). */
@@ -176,10 +178,8 @@ export class VersolaThemeTokenControls extends LitElement {
       </div>`;
   }
 
-  render() {
-    if (!this.base && !this.cssOnly) return nothing;
-    const resolved = this.resolved;
-    const base = this.base;
+  /** The brand colour, the page and what is drawn over it: a plain theme's, not a ready-made one's. */
+  private renderColours(resolved: Partial<ResolvedThemeTokens>, base: ResolvedThemeTokens | undefined) {
     return html`
       <div class="group">
         ${this.groupTitle('brand', 'Brand colour', base?.brand)}
@@ -231,6 +231,15 @@ export class VersolaThemeTokenControls extends LitElement {
         </div>
         <div class="hint" style="margin-top: 0.5rem">${BACKGROUNDS.find(b => b[0] === resolved.background)?.[2]}</div>
       </div>
+    `;
+  }
+
+  render() {
+    if (!this.base && !this.cssOnly) return nothing;
+    const resolved = this.resolved;
+    const base = this.base;
+    return html`
+      ${this.material ? nothing : this.renderColours(resolved, base)}
 
       <div class="group">
         ${this.groupTitle('shape', 'Shape', base?.shape)}

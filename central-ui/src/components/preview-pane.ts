@@ -1,4 +1,4 @@
-import { LitElement, html, css } from 'lit';
+import { LitElement, html, css, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 
@@ -201,7 +201,10 @@ export class VersolaPreviewPane extends LitElement {
     `;
   }
 
-  updated() {
+  updated(changed: PropertyValues) {
+    // The pane keeps its size when another page width is chosen, so the observer says nothing: measure again.
+    const stage = this.renderRoot.querySelector<HTMLElement>('.stage');
+    if (stage && changed.has('logicalWidth')) this.measure(stage);
     // The iframe is the host's: size and scale it here so the host never repeats the arithmetic.
     const height = this.narrow ? BAND_HEIGHT / this.scale : this.logicalHeight;
     for (const frame of this.querySelectorAll<HTMLElement>(':scope > iframe')) {

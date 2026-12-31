@@ -196,6 +196,8 @@ export class VersolaThemesList extends LitElement {
       { id: 'look', label: 'Look', cell: record => {
         const tokens = resolveTokens(record, this.presets);
         if (!tokens) return html`<span class="muted">${record.tokens ? 'Base theme not found' : 'Set by its CSS'}</span>`;
+        const base = this.presets.find(preset => preset.id === record.tokens!.base)!;
+        if (base.material) return themeThumb(tokens, { small: true, material: base.id });
         return html`<span style="display:inline-flex;align-items:center;gap:var(--spacing-sm)">${themeThumb(tokens, { small: true })}<span style=${`width:0.75rem;height:0.75rem;border-radius:50%;flex:none;background:${tokens.brand}`}></span><code style="font-family:var(--font-mono);font-size:var(--text-sm)">${tokens.brand}</code></span>`;
       } },
       { id: 'used', label: 'Used by', cell: record => {

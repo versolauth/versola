@@ -13,7 +13,7 @@ import versola.oauth.model.{AuthorizationCode, CodeChallenge, CodeChallengeMetho
 import versola.oauth.session.model.{ClientEntry, PublicSessionId, SessionId, SessionInfo, SessionRecord, UserAgentDetails, UserAgentId}
 import versola.user.model.UserId
 import versola.util.*
-import versola.util.theme.{Background, BrandColor, Mode, Surface, ThemeCss, ThemeOverrides, ThemeTokens}
+import versola.util.theme.{Background, BrandColor, Mode, Shape, Surface, ThemeCss, ThemeOverrides, ThemeTokens}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -585,6 +585,16 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           rendered(theme.copy(css = "", tokens = Some(tokens))).map: body =>
             assertTrue(body.contains("--brand:#112233;"), !body.contains("--brand:#ff6b4a;"))
         },
+        test("wears the material of a ready-made base, with its own CSS after it") {
+          val tokens = ThemeTokens(base = "marble", overrides = None, variables = None)
+          rendered(theme.copy(css = ".custom { top: 0; }", tokens = Some(tokens))).map: body =>
+            assertTrue(
+              body.contains("data:image/avif;base64,"),
+              body.contains(ThemeCss.material(tokens)),
+              body.indexOf("data:image/avif;base64,") < body.indexOf(".custom { top: 0; }"),
+              styleBlocksAreBalanced(body),
+            )
+        },
         test("falls back to the base stylesheet when its base is not one this service knows") {
           rendered(theme.copy(css = "", tokens = Some(ThemeTokens(base = "from-the-future", overrides = None, variables = None)))).map: body =>
             assertTrue(body.contains(base), !body.contains("--brand:#112233;"))
@@ -646,6 +656,19 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
             // fintech is built on linear
             onFlat.indexOf("--page-bg:linear-gradient(") < onFlat.indexOf("--page-bg:var(--page);"),
             onGlow.indexOf("--page-bg:linear-gradient(") < onGlow.indexOf("--page-bg:radial-gradient(75% 70% at 50% 40%,var(--glow)"),
+          )
+        },
+        test("change only the shape and the scheme of a ready-made theme") {
+          val marble = theme.copy(css = "", tokens = Some(ThemeTokens(base = "marble", overrides = None, variables = None)))
+          val sharp = ThemeOverrides(BrandColor.parse("#112233").toOption, Some(Shape.sharp), Some(Surface.soft), None, None)
+          for
+            plain <- rendered(marble)
+            branded <- rendered(marble, clientRecord.copy(themeOverrides = Some(sharp.copy(shape = None))))
+            shaped <- rendered(marble, clientRecord.copy(themeOverrides = Some(sharp)))
+          yield assertTrue(
+            branded == plain,
+            shaped.lastIndexOf("--rf:4px;") > shaped.indexOf("data:image/avif"),
+            !shaped.contains("--brand:#112233;"),
           )
         },
         test("leave the page exactly as it was when empty or absent") {

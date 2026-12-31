@@ -106,6 +106,16 @@ export const ftPresets = [
   { id: 'berry', title: { en: 'Berry', ru: 'Ягодный' }, tokens: { brand: '#b4348a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
 ];
 
+/** The ready-made themes, which central serves after the plain ones. */
+export const ftMaterials = ([
+  ['marble', 'Marble', '#2b2b2c', 'round'],
+  ['gold', 'Gold', '#d8b56b', 'round'],
+  ['sapphire', 'Sapphire', '#1f4fa8', 'soft'],
+  ['silk', 'Silk', '#8f2f4b', 'soft'],
+  ['titanium', 'Titanium', '#2f6fd6', 'soft'],
+  ['emerald', 'Emerald', '#0b5a43', 'soft'],
+] as const).map(([id, en, brand, shape]) => ({ id, title: { en }, tokens: { brand, shape, surface: 'neutral', mode: 'auto', background: 'flat' }, material: true }));
+
 export const ftThemes = [
   { id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } },
   { id: 'shop-brand', css: '', tenantId: ftTenant, tokens: { base: 'versola', overrides: { brand: '#e5484d', surface: 'soft', background: 'horizon' } } },

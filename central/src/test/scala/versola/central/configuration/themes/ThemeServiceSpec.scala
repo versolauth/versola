@@ -2,7 +2,7 @@ package versola.central.configuration.themes
 
 import versola.central.configuration.tenants.TenantId
 import versola.util.theme.VariableValue.{Pair, Single}
-import versola.util.theme.{Background, BrandColor, Mode, Surface, ThemeCss, ThemeOverrides, ThemePresets, ThemeTokens, VariableValue}
+import versola.util.theme.{Background, BrandColor, Mode, Shape, Surface, ThemeCss, ThemeOverrides, ThemePresets, ThemeTokens, VariableValue}
 import versola.util.{ReloadingCache, UnitSpecBase}
 import zio.*
 import zio.test.*
@@ -267,6 +267,24 @@ object ThemeServiceSpec extends UnitSpecBase:
         val base = ThemePresets.resolve(tokens).toOption.get
         for rendered <- env.service.render(RenderThemeRequest(Some(tokens), css = None, Some(own)))
         yield assertTrue(rendered.css.endsWith(ThemeCss.generatePartial(base, own)))
+      },
+      test("renders a ready-made base with its material, and a client's shape but not its brand colour on it") {
+        val env = Env()
+        val tokens = ThemeTokens(base = "gold", overrides = None, variables = None)
+        val brand = ThemeOverrides(BrandColor.parse("#112233").toOption, None, None, None, None)
+        for
+          plain <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), overrides = None))
+          branded <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), Some(brand)))
+          shaped <- env.service.render(RenderThemeRequest(Some(tokens), Some("CUSTOM-CSS"), Some(brand.copy(shape = Some(Shape.sharp)))))
+        yield assertTrue(
+          plain.css.contains(ThemeCss.material(tokens)),
+          plain.css.endsWith("CUSTOM-CSS"),
+          !plain.generated.contains("data:image"),
+          branded.css == plain.css,
+          shaped.css.startsWith(plain.css),
+          shaped.css.contains("--rf:4px;"),
+          !shaped.css.contains("#112233"),
+        )
       },
       test("an empty overrides object renders exactly what no overrides renders") {
         val env = Env()

@@ -597,6 +597,8 @@ export interface ThemePreset {
   id: string;
   title: Record<string, string>;
   tokens: ResolvedThemeTokens;
+  /** A ready-made theme drawn with its own pictures (gold, marble): it takes only the shape and the colour scheme. */
+  material?: boolean;
 }
 
 // A theme is a built-in base with overrides (`tokens`) and optional custom CSS (`css`), which is laid after the CSS

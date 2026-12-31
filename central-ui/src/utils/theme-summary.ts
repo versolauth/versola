@@ -1,4 +1,5 @@
 import type { OAuthClient, ResolvedThemeTokens, ThemeOverrides, ThemePreset, ThemeRecord } from '../types';
+import { applicableOverrides } from './materials';
 import { sameValue, type VariableValue } from './theme-variables';
 
 const ORDER: Array<keyof ThemeOverrides> = ['brand', 'surface', 'background', 'shape', 'mode'];
@@ -24,13 +25,14 @@ export function overridesText(overrides: ThemeOverrides | null | undefined): str
 /** What a visual theme looks like: its base's values with its own overrides laid over them. */
 export function resolveTokens(theme: ThemeRecord, presets: ThemePreset[]): ResolvedThemeTokens | undefined {
   if (!theme.tokens) return undefined;
-  const base = presets.find(preset => preset.id === theme.tokens!.base)?.tokens;
-  return base ? { ...base, ...(theme.tokens.overrides ?? {}) } : undefined;
+  const base = presets.find(preset => preset.id === theme.tokens!.base);
+  return base ? { ...base.tokens, ...applicableOverrides(base, theme.tokens.overrides ?? {}) } : undefined;
 }
 
 /** What a built-in theme sets, for the line under the picker: `Brand #155e75, soft corners, bold page, glow background`.
  *  A built-in theme has no colour scheme of its own: the scheme is the visitor's (Auto) or the theme's Colour scheme control. */
-export function presetHint(tokens: ResolvedThemeTokens): string {
+export function presetHint({ tokens, material }: ThemePreset): string {
+  if (material) return 'a finished look with a light and a dark version. The colours, the page and the buttons are its own; the shape and the colour scheme can be changed.';
   const corners = { round: 'round', soft: 'soft', sharp: 'sharp' }[tokens.shape] ?? tokens.shape;
   return `Brand ${tokens.brand}, ${corners} corners, ${tokens.surface} page, ${tokens.background} background.`;
 }

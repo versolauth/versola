@@ -235,9 +235,23 @@ object ThemeCss:
       s"/* client overrides on ${base.brand.value}, ${base.shape}, ${base.surface} page, ${base.background} background, ${base.mode} scheme */\n" +
         s":root{$brand$shape$page$plainBackground$mode}$supported"
 
-  /** The stylesheet of a theme built from tokens: the current default, then what the five values set, then the
-    * variables the theme sets one by one, then the theme's own CSS, which may be empty. Each later part wins over the
-    * earlier ones where it sets the same thing.
+  /** What a material base adds after [[generate]]: its stylesheet, then the shape and the colour scheme the theme overrides,
+    * which the stylesheet would otherwise undo. Empty when the base is not a material.
     */
-  def compose(defaultCss: String, tokens: ResolvedTokens, variables: Map[String, VariableValue], customCss: String): String =
-    Seq(defaultCss, generate(tokens), ThemeVariables.render(variables), customCss).filter(_.nonEmpty).mkString("\n")
+  def material(tokens: ThemeTokens): String =
+    ThemePresets.find(tokens.base).filter(_.material).fold(""): preset =>
+      val own = ThemePresets.applicable(tokens.base, tokens.overrides.getOrElse(ThemeOverrides.empty))
+      Seq(ThemePresets.stylesheet(preset.id).trim, generatePartial(preset.tokens, own)).filter(_.nonEmpty).mkString("\n")
+
+  /** The stylesheet of a theme built from tokens: the current default, then what the five values set, then the material of
+    * the base (see [[material]]), then the variables the theme sets one by one, then the theme's own CSS, which may be
+    * empty. Each later part wins over the earlier ones where it sets the same thing.
+    */
+  def compose(
+      defaultCss: String,
+      tokens: ResolvedTokens,
+      material: String,
+      variables: Map[String, VariableValue],
+      customCss: String,
+  ): String =
+    Seq(defaultCss, generate(tokens), material, ThemeVariables.render(variables), customCss).filter(_.nonEmpty).mkString("\n")

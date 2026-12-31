@@ -79,7 +79,9 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
     case (Surface.soft, _) => 0.16
     case (Surface.neutral, _) => 0.0
 
-  private val brands = ThemePresets.all.map(preset => preset.id -> rgb(preset.tokens.brand.value))
+  // A material has a page of its own, drawn by its stylesheet, so the tints never apply to it.
+  private val plain = ThemePresets.all.filterNot(_.material)
+  private val brands = plain.map(preset => preset.id -> rgb(preset.tokens.brand.value))
   private val cases =
     for
       (id, brand) <- brands
@@ -177,7 +179,7 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
     suite("the built-in presets")(
       test("every preset has a background; the default is the glow, so it stays what common.css paints") {
         assertTrue(
-          ThemePresets.all.map(preset => preset.id -> preset.tokens.background) == Vector(
+          plain.map(preset => preset.id -> preset.tokens.background) == Vector(
             "versola" -> Background.glow,
             "studio" -> Background.glow,
             "fintech" -> Background.linear,

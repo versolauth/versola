@@ -272,7 +272,7 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
       },
       test("is placed after the five values and before the custom CSS") {
         val tokens = ResolvedTokens(BrandColor.parse("#155e75").toOption.get, Shape.soft, Surface.bold, Mode.auto, Background.glow)
-        val css = ThemeCss.compose("/* base */", tokens, Map("--btn" -> Pair("#112233", "#ddeeff")), ".x{top:0}")
+        val css = ThemeCss.compose("/* base */", tokens, "", Map("--btn" -> Pair("#112233", "#ddeeff")), ".x{top:0}")
         assertTrue(
           css.indexOf("--brand:#155e75") < css.indexOf("--btn:light-dark(#112233,#ddeeff)"),
           css.indexOf("--btn:light-dark") < css.indexOf(".x{top:0}"),

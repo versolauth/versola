@@ -8,6 +8,7 @@ import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { confirmDiscardDraft } from '../utils/draft-guard';
 import { dispatchRecordRoute } from '../utils/record-route';
 import { buildPreviewSrcdoc, localeNamesOf, PREVIEW_SANDBOX } from '../utils/preview';
+import { applicableOverrides, materialPicture } from '../utils/materials';
 import { joinNames, overrideKeys, presetHint, tokenLongName, unsavedNames, type ThemeEditState } from '../utils/theme-summary';
 import { PAGE_BG_VARIABLE, describe, groupTitle, isHexColour, pixels, trimmed, valueProblem, variableByName, type ThemeVariable, type ThemeVariableCatalog, type VariableValue } from '../utils/theme-variables';
 import { pickScenario, renderScenarioControl } from './preview-scenarios';
@@ -192,6 +193,61 @@ export class VersolaThemeRecord extends LitElement {
         gap: 0.5rem;
         min-height: 2rem;
         padding-left: 0.625rem;
+      }
+
+      /* The ready-made themes: a close-up of the material in the scheme the preview shows, its name under it. */
+      .group-label {
+        margin: 0 0 var(--spacing-sm);
+        font-size: var(--text-sm);
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+
+      .materials {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr));
+        gap: var(--spacing-sm);
+        margin-bottom: var(--spacing-md);
+      }
+
+      .material {
+        padding: 0.375rem;
+        font: inherit;
+        font-size: var(--text-sm);
+        font-weight: 600;
+        text-align: left;
+        color: var(--text-primary);
+        background: transparent;
+        border: 1px solid var(--border-default);
+        border-radius: var(--radius-md);
+        cursor: pointer;
+      }
+
+      .material:hover:not(:disabled) {
+        border-color: var(--text-secondary);
+      }
+
+      .material:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+
+      .material:disabled {
+        cursor: default;
+      }
+
+      .material[aria-pressed='true'] {
+        border-color: var(--text-primary);
+        box-shadow: inset 0 0 0 1px var(--text-primary);
+        background: var(--surface-inset);
+      }
+
+      .material-picture {
+        display: block;
+        height: 3.5rem;
+        margin-bottom: 0.3125rem;
+        border-radius: 6px;
+        background: var(--surface-inset) center / cover;
       }
 
       .dot {
@@ -429,7 +485,7 @@ export class VersolaThemeRecord extends LitElement {
       this.cssOpen = this.editCss.trim() !== '';
       this.variableRows = Object.entries(this.theme.tokens?.variables ?? {}).map(([name, value]) => this.rowOf(name, value));
       this.base = this.theme.tokens?.base ?? this.presets.find(p => p.id === 'versola')?.id ?? this.presets[0]?.id ?? '';
-      this.overrides = { ...(this.theme.tokens?.overrides ?? {}) };
+      this.overrides = { ...applicableOverrides(this.basePreset, this.theme.tokens?.overrides ?? {}) };
       this.brandInvalid = false;
       this.submitted = false;
       this.error = '';
@@ -527,7 +583,9 @@ export class VersolaThemeRecord extends LitElement {
     // As in setOverride: an override equal to the new base's value is no override, so the theme follows that base.
     const values = this.basePreset?.tokens;
     if (values) {
-      const next: ThemeOverrides = { ...this.overrides };
+      // A ready-made theme has colours and a page of its own, so those overrides do not come along.
+      const next: ThemeOverrides = { ...applicableOverrides(this.basePreset, this.overrides) };
+      if (this.basePreset?.material) this.brandInvalid = false;
       for (const key of Object.keys(next) as Array<keyof ThemeOverrides>) if (next[key] === values[key]) delete next[key];
       this.overrides = next;
     }
@@ -701,20 +759,35 @@ export class VersolaThemeRecord extends LitElement {
 
   private renderBase(): TemplateResult {
     const base = this.basePreset;
+    const materials = this.presets.filter(p => p.material);
+    const plain = this.presets.filter(p => !p.material);
+    const pressed = (id: string) => (this.base === id ? 'true' : 'false');
     return html`
       <section class="card record-card" aria-label="Base theme">
         <div class="record-card-head"><div><h2>Base theme</h2>
-          <div class="record-card-sub">Start from a built-in look; the preview shows it. What you change below is kept as overrides, so switching the base keeps them.</div></div></div>
+          <div class="record-card-sub">Start from a built-in look; the preview shows it. What you change below is kept as overrides, so switching the base keeps them.${materials.length > 0 ? ' A ready-made theme keeps only the shape and the colour scheme.' : ''}</div></div></div>
         <div class="card-body">
+          ${materials.length > 0 ? html`
+            <h3 class="group-label" id="materials-label">Ready-made</h3>
+            <div class="materials" role="group" aria-labelledby="materials-label">
+              ${materials.map(p => {
+                const picture = materialPicture(p.id, this.shownScheme);
+                return html`
+                <button type="button" class="material" aria-pressed=${pressed(p.id)} ?disabled=${!this.canManage} @click=${() => this.pickBase(p.id)}>
+                  <span class="material-picture" style=${picture ? `background-image:url("${picture}")` : `background:${p.tokens.brand}`} aria-hidden="true"></span>${p.title.en ?? p.id}
+                </button>`;
+              })}
+            </div>
+            <h3 class="group-label">In your brand colour</h3>` : nothing}
           <div class="seg-control presets" role="group" aria-label="Base theme">
-            ${this.presets.map(p => html`
-              <button type="button" class="seg-btn ${this.base === p.id ? 'seg-active' : ''}" aria-pressed=${this.base === p.id ? 'true' : 'false'}
+            ${plain.map(p => html`
+              <button type="button" class="seg-btn ${this.base === p.id ? 'seg-active' : ''}" aria-pressed=${pressed(p.id)}
                 ?disabled=${!this.canManage} @click=${() => this.pickBase(p.id)}>
                 <span class="dot" style=${`background:${p.tokens.brand}`} aria-hidden="true"></span>${p.title.en ?? p.id}
               </button>`)}
           </div>
           ${this.withoutTokens ? html`<p class="preset-hint" id="without-tokens">This theme was stored with CSS only, before themes had values. It opens on Versola here; saving keeps the CSS and stores these values with it. Until then clients get the CSS alone.</p>` : nothing}
-          ${base ? html`<p class="preset-hint" id="preset-hint">${base.title.en ?? base.id}: ${presetHint(base.tokens)}</p>` : nothing}
+          ${base ? html`<p class="preset-hint" id="preset-hint">${base.title.en ?? base.id}: ${presetHint(base)}</p>` : nothing}
         </div>
       </section>`;
   }
@@ -732,7 +805,7 @@ export class VersolaThemeRecord extends LitElement {
           ${names.length > 0 && this.canManage ? html`<div class="head-actions"><button type="button" class="btn btn-secondary btn-sm" @click=${() => this.clearOverrides()}>Clear overrides</button></div>` : nothing}
         </div>
         <div class="card-body">
-          <versola-theme-token-controls ruled .base=${base} .overrides=${this.overrides} .scheme=${this.shownScheme}
+          <versola-theme-token-controls ruled ?material=${this.basePreset?.material ?? false} .base=${base} .overrides=${this.overrides} .scheme=${this.shownScheme}
             @overrides-change=${(e: CustomEvent<OverridesChange>) => this.onOverridesChange(e.detail)}></versola-theme-token-controls>
         </div>
       </section>`;

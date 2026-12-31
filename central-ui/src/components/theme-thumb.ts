@@ -1,5 +1,6 @@
-import { LitElement, css, html, type TemplateResult } from 'lit';
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
+import { materialPicture } from '../utils/materials';
 import type { ThemeShape, ThemeSurface } from '../types';
 
 /**
@@ -16,6 +17,8 @@ export class VersolaThemeThumb extends LitElement {
   @property({ type: String }) shape: ThemeShape | string = 'soft';
   @property({ type: String }) surface: ThemeSurface | string = 'bold';
   @property({ type: Boolean, reflect: true }) small = false;
+  /** The picture of a ready-made theme, which is then its page. */
+  @property({ type: String }) picture = '';
 
   static styles = css`
     :host { display: block; }
@@ -41,14 +44,15 @@ export class VersolaThemeThumb extends LitElement {
 
   render() {
     return html`
-      <span class="th" style=${`--b:${this.brand}`} data-surface=${this.surface} data-shape=${this.shape} aria-hidden="true">
+      <span class="th" style=${`--b:${this.brand}${this.picture ? `;background:url("${this.picture}") center/cover` : ''}`} data-surface=${this.surface} data-shape=${this.shape} aria-hidden="true">
         <i class="th-sheet"><i class="th-dot"></i><i class="th-line"></i><i class="th-field"></i><i class="th-field"></i><i class="th-btn"></i></i>
       </span>`;
   }
 }
 
-export function themeThumb(tokens: { brand: string; shape: ThemeShape | string; surface: ThemeSurface | string }, options: { small?: boolean } = {}): TemplateResult {
-  return html`<versola-theme-thumb brand=${tokens.brand} shape=${tokens.shape} surface=${tokens.surface} ?small=${options.small ?? false}></versola-theme-thumb>`;
+export function themeThumb(tokens: { brand: string; shape: ThemeShape | string; surface: ThemeSurface | string }, options: { small?: boolean; material?: string } = {}): TemplateResult {
+  return html`<versola-theme-thumb brand=${tokens.brand} shape=${tokens.shape} surface=${tokens.surface} ?small=${options.small ?? false}
+    picture=${(options.material && materialPicture(options.material, 'light')) || nothing}></versola-theme-thumb>`;
 }
 
 declare global {

@@ -2151,6 +2151,23 @@ test('shows the appearance of an app for a client with a consent flow', async ({
   await expect(appearanceBlock(page)).toBeVisible();
 });
 
+test('on a ready-made theme an app can change only the shape and the scheme', async ({ page }) => {
+  const app = { ...partnerClient, theme: 'vip', themeOverrides: { brand: '#112233', shape: 'sharp' } };
+  await loadAdminApp(page, { path: clientsPath, state: {
+    ...appearanceState(app),
+    themes: [...appearanceThemes, { id: 'vip', css: '', tenantId: null, tokens: { base: 'gold' } }],
+    themePresets: [...appearancePresets, { id: 'gold', title: { en: 'Gold' }, tokens: { brand: '#d8b56b', shape: 'round', surface: 'neutral', mode: 'auto', background: 'flat' }, material: true }],
+  } });
+
+  await openClientPage(page, 'acme-app');
+  await openEditSection(page, 'Branding and logout');
+  const block = appearanceBlock(page);
+  await expect(block).toContainText('1 value differs from the theme');
+  await expect(block).toContainText('ready-made');
+  await expect(block.getByRole('group', { name: 'Shape' })).toBeVisible();
+  await expect(block.getByRole('group', { name: 'Brand colour' })).toHaveCount(0);
+});
+
 test('shows the values of the theme the app uses as inherited, and sends only what the operator sets', async ({ page }) => {
   const api = await loadAdminApp(page, { path: clientsPath, state: appearanceState({ ...partnerClient, theme: 'money' }) });
 
