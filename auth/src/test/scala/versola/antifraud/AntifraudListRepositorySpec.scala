@@ -563,6 +563,41 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
           version <- repository.version
         yield assertTrue(wrote, active.map(_.id).toSet == Set(renewed.id, other.id), version == 2L)
       },
+      test("an id named twice in a whole copy is written once, as its last entry says") {
+        val first = entry(value = "first")
+        val last = first.copy(value = "last")
+        for
+          wrote <- replace(List(first, last), 1)
+          active <- repository.loadActive(at)
+        yield assertTrue(wrote, active.map(e => (e.id, e.value)) == List((first.id, "last")))
+      },
+      test("an id named twice in a delta is written once, as its last entry says") {
+        val first = entry(value = "first")
+        val last = first.copy(value = "last")
+        for
+          _ <- replace(Nil, 1)
+          wrote <- repository.applyChanges(List(first, last), Nil, from = 1, to = 2)
+          active <- repository.loadActive(at)
+        yield assertTrue(wrote, active.map(e => (e.id, e.value)) == List((first.id, "last")))
+      },
+      test("two ids that hold the same value in a whole copy fail it, and leave the copy as it was") {
+        val kept = entry(value = "kept")
+        for
+          _ <- replace(List(kept), 1)
+          failed <- replace(List(entry(value = "same"), entry(value = "same")), 2).either
+          active <- repository.loadActive(at)
+          version <- repository.version
+        yield assertTrue(failed.isLeft, active.map(_.id) == List(kept.id), version == 1L)
+      },
+      test("two ids that hold the same value in a delta fail it, and leave the copy as it was") {
+        val kept = entry(value = "kept")
+        for
+          _ <- replace(List(kept), 1)
+          failed <- repository.applyChanges(List(entry(value = "same"), entry(value = "same")), Nil, from = 1, to = 2).either
+          active <- repository.loadActive(at)
+          version <- repository.version
+        yield assertTrue(failed.isLeft, active.map(_.id) == List(kept.id), version == 1L)
+      },
       test("a row is written only when a copied field differs, by a whole copy and by a delta") {
         val staying = entry(value = "staying")
         val other = entry(value = "other")

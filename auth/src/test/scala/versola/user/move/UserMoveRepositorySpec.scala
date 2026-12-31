@@ -446,6 +446,24 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           imported.passwords.map(_.id) != documentOne.passwords.map(_.id),
         )
       },
+      test("a replaced write keeps the user's own password ids: they are being replaced, so they are not another user's") {
+        for
+          _ <- TestClock.setTime(now)
+          first <- env.moves.write(documentOne, "kz-1", now)
+          again <- env.moves.write(documentOne, "kz-1", now)
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          first == Written.Inserted,
+          again == Written.Replaced,
+          imported.passwords.map(_.id) == documentOne.passwords.map(_.id),
+        )
+      },
+      test("a document with no passwords is written, with no password row") {
+        for
+          written <- env.moves.write(documentOne.copy(passwords = Nil), "kz-1", now)
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(written == Written.Inserted, imported.passwords.isEmpty, imported.roles == documentOne.roles)
+      },
       test("a user who moves back to a cell they left is served again there: the departure and the tombstones of their tokens are gone") {
         for
           _ <- TestClock.setTime(now)
