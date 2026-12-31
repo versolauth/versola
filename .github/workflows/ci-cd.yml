@@ -282,8 +282,8 @@ jobs:
   # job waits for both (see their `needs:`/`if:`), so a failing unit spec still blocks a manual test_tag publish.
   build:
     runs-on: ubuntu-latest
-    # A normal run takes ~15 minutes. Without a bound a hung e2e step holds the job for the 6-hour default.
-    timeout-minutes: 45
+    # A normal run takes ~40 minutes (about 32 of them are the e2e step). Without a bound a hung e2e step holds the job for the 6-hour default.
+    timeout-minutes: 60
     services:
       postgres:
         image: postgres:18
