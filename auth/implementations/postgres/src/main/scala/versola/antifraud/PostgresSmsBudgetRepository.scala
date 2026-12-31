@@ -16,6 +16,9 @@ class PostgresSmsBudgetRepository(xa: TransactorZIO, statementTimeout: Duration 
 
   private val timeout = s"${statementTimeout.toMillis}ms"
 
+  /** The first statement of the message of a method that is not a charge ([[Pipeline]]): `set_config(..., true)` is `SET LOCAL`. */
+  private def limit: Step[Unit] = Step.run(sql"SELECT set_config('statement_timeout', $timeout, true)")
+
   override def charge(range: SmsRange, at: Instant, keep: SmsCounts => Boolean): Task[SmsCharge] =
     val minute = minuteOf(at)
     // The hour is every minute after `minute - 60`, with none cut off at the other end: a minute written by an instance whose clock is a little
@@ -79,18 +82,19 @@ class PostgresSmsBudgetRepository(xa: TransactorZIO, statementTimeout: Duration 
 
   override def forget(prefix: Option[String]): Task[Unit] =
     xa.transactMeasured("forget-sms-budget"):
-      sql"SELECT set_config('statement_timeout', $timeout, true)".query[String].run()
-      prefix match
-        case None => sql"DELETE FROM af_sms_budget".update.run()
+      val delete = prefix match
+        case None => Step.update(sql"DELETE FROM af_sms_budget")
         // `prefix` is digits (the caller checks): a range that starts with it or that it starts with.
-        case Some(digits) => sql"DELETE FROM af_sms_budget WHERE starts_with(prefix, $digits) OR starts_with($digits, prefix)".update.run()
+        case Some(digits) => Step.update(sql"DELETE FROM af_sms_budget WHERE starts_with(prefix, $digits) OR starts_with($digits, prefix)")
+      // The limit and the deletion are one message.
+      Pipeline.run(List(limit, delete))
       ()
 
   override def prune(minute: Long, batch: Int): Task[Int] =
     xa.transactMeasured("prune-sms-budget"):
-      sql"SELECT set_config('statement_timeout', $timeout, true)".query[String].run()
-      // One instance at a time; the others have nothing to do, the rows are going anyway.
-      val locked = sql"SELECT pg_try_advisory_xact_lock($PruneLock)".query[Boolean].run().head
+      // One instance at a time; the others have nothing to do, the rows are going anyway. The limit and the lock are one message.
+      val tryLock = Step.query[Boolean](sql"SELECT pg_try_advisory_xact_lock($PruneLock)")
+      val locked = Pipeline.run(List(limit, tryLock))(tryLock).head
       if !locked then 0
       else sql"DELETE FROM af_sms_budget WHERE ctid IN (SELECT ctid FROM af_sms_budget WHERE minute <= $minute LIMIT $batch)".update.run()
 

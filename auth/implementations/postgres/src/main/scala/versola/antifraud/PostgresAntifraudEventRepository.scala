@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.{PgCodec, SqlArrayCodec}
 import versola.util.partitions.TableOwnership
-import versola.util.postgres.{BasicCodecs, DailyPartitions}
+import versola.util.postgres.{BasicCodecs, DailyPartitions, Fragments, Pipeline, Step}
 import zio.{Duration, Task, ZIO, ZLayer, durationInt}
 
 import java.time.{Instant, LocalDate, ZoneOffset}
@@ -44,25 +44,30 @@ class PostgresAntifraudEventRepository(
     label = Some("antifraud"),
   )
 
-  private def timed()(using DbCon): Unit =
-    sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}".update.run()
+  /** The first statement of the message of a method ([[Pipeline]]): the limit holds for the statements that follow it in the same round trip. */
+  private def timed(): Step[Unit] = Step.run(sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}")
+
+  private def timedRun[A](step: Step[A])(using DbCon): A = Pipeline.run(List(timed(), step))(step)
 
   override def insertBatch(events: List[AntifraudEvent]): Task[Unit] =
     if events.isEmpty then ZIO.unit
     else
       xa.transactMeasured("insert-antifraud-events"):
-        timed()
-        batchUpdate(events): event =>
-          sql"""
-            INSERT INTO af_event (id, at, tenant_id, client_id, conversation_id, action, outcome, channel,
-                                  subject_hash, dest_prefix, user_agent, decision, score, rules, would_action, asn, asn_class, country)
-            VALUES (
+        // Several rows to a statement, and every statement in one message with the limit: a flush is one round trip whatever it holds.
+        val inserts = events.grouped(InsertRows).toList.map: group =>
+          val rows = group.map: event =>
+            sql"""(
               ${event.id}, ${event.at}, ${event.tenantId.map(identity[String])}, ${event.clientId: String},
               ${event.conversationId}, ${event.action.toString}, ${event.outcome.toString},
               ${event.channel.toString}, ${event.subjectHash}, ${event.destPrefix}, ${event.userAgent},
               ${event.decision}, ${event.score}, ${event.rules}, ${event.wouldAction}, ${event.asn}, ${event.asnClass}, ${event.country}
-            )
-          """.update
+            )"""
+          Step.update(sql"""
+            INSERT INTO af_event (id, at, tenant_id, client_id, conversation_id, action, outcome, channel,
+                                  subject_hash, dest_prefix, user_agent, decision, score, rules, would_action, asn, asn_class, country)
+            VALUES ${Fragments.joined(rows, sql", ")}
+          """)
+        Pipeline.run(timed() :: inserts)
       .unit
 
   override def pruneEvents(before: Instant): Task[Unit] =
@@ -74,12 +79,11 @@ class PostgresAntifraudEventRepository(
     val limit = before.atOffset(ZoneOffset.UTC)
     val batch =
       xa.transactMeasured("prune-antifraud-events"):
-        timed()
-        sql"""
+        timedRun(Step.update(sql"""
           DELETE FROM af_event
           WHERE at >= $dayStart AND at < $limit
             AND id IN (SELECT id FROM af_event WHERE at >= $dayStart AND at < $limit LIMIT $pruneBatch)
-        """.update.run()
+        """))
     def loop(step: Task[Int], remaining: Int): Task[Unit] =
       step.flatMap(deleted => if deleted >= pruneBatch && remaining > 1 then loop(step, remaining - 1) else ZIO.unit)
     // The default partition holds the rows of days that had no partition when they were written, of any age: the day the limit
@@ -88,20 +92,25 @@ class PostgresAntifraudEventRepository(
 
   override def rollupStats(from: Instant, to: Instant, prefixLength: Int, interval: Duration): Task[Boolean] =
     xa.transactMeasured("rollup-antifraud-stats"):
-      timed()
-      val locked = sql"SELECT pg_try_advisory_xact_lock($RollupLock)".query[Boolean].run().head
+      // The limit, the lock and the read of the marker are one message: the read starts after the lock was tried, so it sees what the instance
+      // that held the lock committed. It is asked whether or not the lock was got (an instance that did not get it discards the answer).
       // Under the lock, so that two instances cannot both find the marker old. Half an interval, not a whole one: the
       // instances sleep one interval each from their own start, so the next run of the one that ran last is a little over
       // an interval after its marker, and a whole interval would skip it half the time. The database's clock is the one
       // that is compared, so the instances' clocks need not agree.
       val halfInterval = SqlLiteral(s"${interval.toMillis / 2} * interval '1 millisecond'")
-      val fresh = locked && sql"SELECT EXISTS (SELECT 1 FROM af_rollup_state WHERE id = 1 AND last_run > clock_timestamp() - $halfInterval)"
-        .query[Boolean].run().head
+      val tryLock = Step.query[Boolean](sql"SELECT pg_try_advisory_xact_lock($RollupLock)")
+      val markerFresh = Step.query[Boolean](
+        sql"SELECT EXISTS (SELECT 1 FROM af_rollup_state WHERE id = 1 AND last_run > clock_timestamp() - $halfInterval)",
+      )
+      val checked = Pipeline.run(List(timed(), tryLock, markerFresh))
+      val locked = checked(tryLock).head
+      val fresh = locked && checked(markerFresh).head
       if !locked || fresh then false
       else
         val fromAt = from.atOffset(ZoneOffset.UTC)
         val toAt = to.atOffset(ZoneOffset.UTC)
-        sql"""
+        val rollup = Step.update(sql"""
           INSERT INTO af_dest_stats (tenant_id, dest_prefix, minute, requests, sent, suppressed, throttled,
                                      provider_errors, verified, wrong_codes, fake_verifies)
           SELECT COALESCE(tenant_id, ''), left(dest_prefix, $prefixLength), date_trunc('minute', at),
@@ -128,17 +137,17 @@ class PostgresAntifraudEventRepository(
             IS DISTINCT FROM
                 (EXCLUDED.requests, EXCLUDED.sent, EXCLUDED.suppressed, EXCLUDED.throttled,
                  EXCLUDED.provider_errors, EXCLUDED.verified, EXCLUDED.wrong_codes, EXCLUDED.fake_verifies)
-        """.update.run()
-        sql"""
+        """)
+        val marker = Step.update(sql"""
           INSERT INTO af_rollup_state (id, last_run) VALUES (1, clock_timestamp())
           ON CONFLICT (id) DO UPDATE SET last_run = EXCLUDED.last_run
-        """.update.run()
+        """)
+        Pipeline.run(List(rollup, marker))
         true
 
   override def pruneStats(before: Instant): Task[Unit] =
     xa.transactMeasured("prune-antifraud-stats"):
-      timed()
-      sql"DELETE FROM af_dest_stats WHERE minute < ${before.atOffset(ZoneOffset.UTC)}".update.run()
+      timedRun(Step.update(sql"DELETE FROM af_dest_stats WHERE minute < ${before.atOffset(ZoneOffset.UTC)}"))
     .unit
 
   override def maintainPartitions(from: LocalDate, days: Int, keepFrom: LocalDate): Task[Long] =
@@ -153,6 +162,9 @@ object PostgresAntifraudEventRepository:
     ZLayer.fromFunction(PostgresAntifraudEventRepository(_))
 
   private val RollupLock = 7430002L
+
+  /** The most events of one statement of a flush: 18 parameters each. */
+  private val InsertRows = 1000
 
   /** What makes a request of `af_dest_stats.requests`. A challenge is a step of a request, not a request: the code that follows it is the
     * one counted. The preview of a prefix longer than the statistics keep counts the event log with this same condition, so that its

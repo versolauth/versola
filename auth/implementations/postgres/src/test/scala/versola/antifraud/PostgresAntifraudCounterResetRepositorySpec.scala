@@ -2,7 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
@@ -30,6 +30,12 @@ object PostgresAntifraudCounterResetRepositorySpec extends PostgresSpec, Antifra
 
   override def implementationCases(env: Env) =
     List(
+      test("a reset is the limit, the lock and the insert in one message, and the commit") {
+        val counting = PostgresAntifraudCounterResetRepository(RoundTrips.shared)
+        for
+          counted <- RoundTrips.counted(counting.record(whole, "alice", java.time.Instant.parse("2026-10-23T10:00:00Z")))
+        yield assertTrue(counted == (2, 1L))
+      },
       test("it is under the statement timeout") {
         for
           xa <- ZIO.service[TransactorZIO]
