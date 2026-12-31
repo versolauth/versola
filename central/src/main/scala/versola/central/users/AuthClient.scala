@@ -171,6 +171,10 @@ trait AuthClient:
     * for every later export, so that a row that expires meanwhile is no change. */
   def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[AuthClient.DepartureExport]
 
+  /** The digest an export of the user by `cell` at `liveAt` would answer, without the rows: what tells whether they are still the ones
+    * that were delivered, at the cost of a few bytes and not of the user's whole export. */
+  def departureDigest(cell: CellId, userId: UserId, liveAt: Instant): Task[String]
+
   /** `cell` opens `envelope` (sealed by `from`, for it) and takes the user in, as the arrival of the move `moveId`. A repeat of the
     * same move while the arrival is pending replaces what it holds: that is how the rows are delivered again after the source
     * changed. */
@@ -308,6 +312,9 @@ object AuthClient:
   private case class TombstoneImportPayload(envelope: String, retirementId: UUID, from: CellId, after: Option[String]) derives JsonCodec
 
   private case class DepartPayload(userId: UserId, to: CellId, moveId: UUID) derives JsonCodec
+
+  /** `GET /users/departures/digest`. */
+  private case class DepartureDigest(digest: String) derives JsonCodec
 
   private case class CompletePayload(userId: UserId, moveId: UUID, digest: String, liveAt: Instant) derives JsonCodec
 
@@ -694,6 +701,12 @@ object AuthClient:
       moveCall(Request.get(liveAt.fold(url)(at => url.addQueryParam("liveAt", at.toString))), timeouts.transfer): response =>
         response.body.asString.flatMap: body =>
           ZIO.fromEither(body.fromJson[DepartureExport]).mapError(msg => new RuntimeException(s"Auth response decode failed: $msg"))
+
+    override def departureDigest(cell: CellId, userId: UserId, liveAt: Instant): Task[String] =
+      val url = (departuresUrl / "digest").addQueryParam("userId", userId.toString).addQueryParam("liveAt", liveAt.toString)
+      moveCall(Request.get(url), timeouts.call): response =>
+        response.body.asString.flatMap: body =>
+          ZIO.fromEither(body.fromJson[DepartureDigest]).mapBoth(msg => new RuntimeException(s"Auth response decode failed: $msg"), _.digest)
 
     override def arrive(cell: CellId, userId: UserId, from: CellId, moveId: UUID, envelope: String): Task[Unit] =
       moveCall(

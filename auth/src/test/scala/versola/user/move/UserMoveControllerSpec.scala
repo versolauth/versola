@@ -68,6 +68,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         val requests = List(
           post("/users/departures", begun),
           Request.get(URL.decode(s"/users/departures/export?userId=$userId").toOption.get),
+          Request.get(URL.decode(s"/users/departures/digest?userId=$userId&liveAt=2026-11-28T10:00:00Z").toOption.get),
           post("/users/departures/complete", s"""{"userId":"$userId","moveId":"$move","digest":"d"}"""),
           Request.delete(URL.decode(s"/users/departures?userId=$userId&moveId=$move").toOption.get),
           Request.get(URL.decode("/users/departures/summary").toOption.get),
@@ -83,6 +84,7 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
           wrong.forall(_.status == Status.Unauthorized),
           service.begin.calls.isEmpty,
           service.exportUser.calls.isEmpty,
+          service.digestOf.calls.isEmpty,
           service.complete.calls.isEmpty,
           service.cancel.calls.isEmpty,
           service.arrive.calls.isEmpty,
@@ -136,6 +138,35 @@ object UserMoveControllerSpec extends ZIOSpecDefault, ZIOStubs:
         for
           response <- call(post("/users/departures", s"""{"userId":"not-a-uuid","to":"kz-2","moveId":"$move"}"""), service)
         yield assertTrue(response.status == Status.BadRequest, service.begin.calls.isEmpty)
+      },
+    ),
+    suite("GET /users/departures/digest")(
+      test("is 200 with the digest alone, of the export at the instant asked for") {
+        val service = stub[UserMoves]
+        for
+          _ = service.digestOf.returnsWith(ZIO.succeed("dig"))
+          response <- call(Request.get(URL.decode(s"/users/departures/digest?userId=$userId&liveAt=2026-11-28T10:00:00Z").toOption.get), service)
+          text <- body(response)
+        yield assertTrue(
+          response.status == Status.Ok,
+          text == """{"digest":"dig"}""",
+          service.digestOf.calls == List((userId, liveAt)),
+          service.exportUser.calls.isEmpty,
+        )
+      },
+      test("is 400 without the instant, and asks nothing: the digest of an export is of the rows as one instant judged them") {
+        val service = stub[UserMoves]
+        for
+          response <- call(Request.get(URL.decode(s"/users/departures/digest?userId=$userId").toOption.get), service)
+        yield assertTrue(response.status == Status.BadRequest, service.digestOf.calls.isEmpty)
+      },
+      test("is 409 for a user who is not leaving, as the export is") {
+        val service = stub[UserMoves]
+        for
+          _ = service.digestOf.returnsWith(refusing(MoveError.NotLeaving))
+          response <- call(Request.get(URL.decode(s"/users/departures/digest?userId=$userId&liveAt=2026-11-28T10:00:00Z").toOption.get), service)
+          text <- body(response)
+        yield assertTrue(response.status == Status.Conflict, text == """{"error":"not_leaving"}""")
       },
     ),
     suite("GET /users/departures/export")(

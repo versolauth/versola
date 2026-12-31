@@ -32,6 +32,9 @@ object UserMoveController extends Controller:
   /** `{"envelope": "<sealed for the cell the departure names>", "digest": "...", "liveAt": "<instant>"}`: what the export answers. */
   final case class ExportBody(envelope: String, digest: String, liveAt: Instant) derives JsonCodec
 
+  /** `{digest}`: what the digest of an export answers. */
+  final case class DigestBody(digest: String) derives JsonCodec
+
   /** `{envelope, userId, from, moveId}`: what central asks an arrival with; the envelope is bound to all three. */
   final case class ArrivalRequest(envelope: String, userId: UserId, from: String, moveId: UUID) derives JsonCodec
 
@@ -44,6 +47,7 @@ object UserMoveController extends Controller:
   def routes: Routes[Env, Throwable] = Routes(
     beginEndpoint,
     exportEndpoint,
+    digestEndpoint,
     completeEndpoint,
     cancelEndpoint,
     summaryEndpoint,
@@ -104,6 +108,18 @@ object UserMoveController extends Controller:
           liveAt <- request.url.queryZIO[Option[Instant]]("liveAt")
           exported <- ZIO.serviceWithZIO[UserMoves](_.exportUser(userId, liveAt))
         yield Response.json(ExportBody(envelope = exported.envelope, digest = exported.digest, liveAt = exported.liveAt).toJson)
+    }
+
+  /** What an export at `liveAt` would answer as its digest, with nothing sealed and no rows in the answer: central asks it before the flip. */
+  val digestEndpoint =
+    Method.GET / "users" / "departures" / "digest" -> handler { (request: Request) =>
+      answered:
+        for
+          _ <- authorizeInternal(request)
+          userId <- request.url.queryZIO[UserId]("userId")
+          liveAt <- request.url.queryZIO[Instant]("liveAt")
+          digest <- ZIO.serviceWithZIO[UserMoves](_.digestOf(userId, liveAt))
+        yield Response.json(DigestBody(digest).toJson)
     }
 
   val completeEndpoint =

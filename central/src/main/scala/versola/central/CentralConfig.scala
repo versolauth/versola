@@ -59,7 +59,7 @@ case class CentralConfig(
     publicUrls: Option[CentralConfig.PublicUrlsConfig] = None,
     /** How the moves of users between cells are driven (`user-moves { parallel, batch-size, poll-interval, max-attempts, retry-after,
       * parked-for, max-redeliveries, lease, max-backoff, tombstone-batch, former-cells-every, former-cells-batch, cell-status-ttl, call-timeout,
-      * transfer-timeout }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
+      * transfer-timeout, transfer-memory-bytes }`); absent, or any key absent, is the default of [[UserMoveSettings]]. */
     userMoves: UserMoveSettings = UserMoveSettings(),
     /** How the handoff keys of the cells are rotated (`handoff-keys { rotate-every, publish-for, keep-for, check-every }`); absent, or any key
       * absent, is the default of [[HandoffKeySettings]]. A value outside its limits is refused at start ([[CentralConfig.validated]]). */

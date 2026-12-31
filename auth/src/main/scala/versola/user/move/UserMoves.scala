@@ -35,6 +35,10 @@ trait UserMoves:
     * it fixed for every later one. */
   def exportUser(userId: UserId, liveAt: Option[Instant]): IO[Throwable | MoveError, UserMoves.Exported]
 
+  /** The digest an export of the user at `liveAt` would answer, and nothing sealed: what central compares before it flips, where it needs to
+    * know only whether the rows are still the ones it delivered. Refused as an export is. */
+  def digestOf(userId: UserId, liveAt: Instant): IO[Throwable | MoveError, String]
+
   /** The departure of the move becomes `moved` and the user's rows are deleted; `digest` is the one of the last export, and
     * when the rows are no longer what it says the move is still completed (it is past its flip) and the loss is reported. A repeat
     * is accepted. */
@@ -238,8 +242,21 @@ object UserMoves:
 
     override def exportUser(userId: UserId, liveAt: Option[Instant]): IO[Throwable | MoveError, Exported] =
       for
-        _ <- Observability.setUserId(userId.toString)
         at <- liveAt.fold(Clock.instant)(ZIO.succeed(_))
+        (to, document) <- shaped(userId, at)
+        digest <- ZIO.attempt(UserMoveDocument.digest(document))
+        text <- envelope.seal(to, CellEnvelope.Purpose.UserMove, UserMoveDocument.encode(document)).catchSome:
+          case CellEnvelope.NoKey(_) => refuse(MoveError.NoCellKey)
+          case CellEnvelope.NotACell => refuse(MoveError.NotACell)
+      yield Exported(envelope = text, digest = digest, liveAt = at)
+
+    override def digestOf(userId: UserId, liveAt: Instant): IO[Throwable | MoveError, String] =
+      shaped(userId, liveAt).flatMap((_, document) => ZIO.attempt(UserMoveDocument.digest(document)))
+
+    /** The document an export of the `leaving` user holds, the rows judged at `at`, and the cell it is for. */
+    private def shaped(userId: UserId, at: Instant): IO[Throwable | MoveError, (RoutingKey.CellId, UserMoveDocument)] =
+      for
+        _ <- Observability.setUserId(userId.toString)
         departure <- departures.find(userId).someOrElseZIO(refuse(MoveError.NotLeaving))
         _ <- refuse(MoveError.NotLeaving).unless(departure.state == DepartureState.Leaving)
         to <- ZIO.fromEither(RoutingKey.CellId.parse(departure.toCell)).orElse(refuse(MoveError.InvalidCell))
@@ -247,12 +264,7 @@ object UserMoves:
         shape <- knowledge(read.document)
         // What cannot be used here is left out, and so are the oldest tokens when the document is over the cap: a user can always be moved.
         shaped <- ZIO.fromOption(MoveShape.shape(read, shape, MaxDocumentBytes)).orElse(refuse(MoveError.TooLarge))
-        document = shaped.document
-        digest <- ZIO.attempt(UserMoveDocument.digest(document))
-        text <- envelope.seal(to, CellEnvelope.Purpose.UserMove, UserMoveDocument.encode(document)).catchSome:
-          case CellEnvelope.NoKey(_) => refuse(MoveError.NoCellKey)
-          case CellEnvelope.NotACell => refuse(MoveError.NotACell)
-      yield Exported(envelope = text, digest = digest, liveAt = at)
+      yield (to, shaped.document)
 
     override def complete(userId: UserId, moveId: UUID, digest: String, liveAt: Instant): IO[Throwable | MoveError, Unit] =
       for
