@@ -23,7 +23,7 @@ import versola.central.configuration.permissions.Permission
 import versola.central.configuration.scopes.ScopeToken
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.{PatchClientRedirectUris, PatchClientScope, PatchPermissions}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import versola.util.theme.ThemeOverrides
 import versola.util.{Dpop, JsonWebKeySet, Patch, RedirectUri, Secret}
 import zio.http.URL
@@ -111,13 +111,18 @@ class PostgresOAuthClientRepository(
       // keys that point at the row do not wait on), so two creations of one partner run one after the other and the second counts
       // the first. The decision is made here, not in the database: the lock and the count are all SQL does.
       client.partnerId.foreach: partnerId =>
-        val limits = sql"SELECT limits FROM partners WHERE id = $partnerId FOR NO KEY UPDATE".query[PartnerLimits].run().headOption
-        limits.foreach: limits =>
-          val console = sql"SELECT console_client_id FROM partners WHERE id = $partnerId".query[ClientId].run().head
-          if client.id != console then
-            val existing =
-              sql"SELECT COUNT(*) FROM oauth_clients WHERE partner_id = $partnerId AND id <> $console".query[Long].run().head
-            if existing >= limits.maxClients then throw PartnerClientLimitReached(partnerId, limits.maxClients)
+        // The lock, the console client and the count are one message ([[Pipeline]]), each statement after the lock taking its own snapshot; the count
+        // is made in the database from the console client's id, which is the partner's row read in the same message. For a partner that is not there
+        // the two reads are not used.
+        val limitsRow = Step.query[PartnerLimits](sql"SELECT limits FROM partners WHERE id = $partnerId FOR NO KEY UPDATE")
+        val consoleRow = Step.query[ClientId](sql"SELECT console_client_id FROM partners WHERE id = $partnerId")
+        val countRow = Step.query[Long](sql"""
+          SELECT COUNT(*) FROM oauth_clients
+          WHERE partner_id = $partnerId AND id <> (SELECT console_client_id FROM partners WHERE id = $partnerId)""")
+        val found = Pipeline.run(List(limitsRow, consoleRow, countRow))
+        found(limitsRow).headOption.foreach: limits =>
+          if client.id != found(consoleRow).head && found(countRow).head >= limits.maxClients then
+            throw PartnerClientLimitReached(partnerId, limits.maxClients)
       sql"""
         INSERT INTO oauth_clients (id, tenant_id, client_name, redirect_uris, scope, secret, previous_secret, access_token_ttl, refresh_token_ttl, permissions, theme, auth_flow, otp_template_id, front_channel_logout_uri, front_channel_logout_session_required, back_channel_logout_uri, logo_uri, policy_uri, tos_uri, consent_flow, dpop_bound_access_tokens, dpop_signing_algs, dpop_min_rsa_key_size, auth_method, mtls_auth, certificate_bound_access_tokens, jwks, require_signed_request_object, require_pushed_authorization_requests, edge_signing_key, edge_client_certificate, template, created_at, application_type, theme_overrides, partner_id, approval)
         VALUES (${client.id}, ${client.tenantId}, ${client.clientName}, ${client.redirectUris}, ${client.scope},
@@ -231,15 +236,23 @@ class PostgresOAuthClientRepository(
     xa.transactMeasured("delete-client"):
       // A client id is global: one registered later under the same id (first-party or another partner's) would be in the audience of a
       // resource the deleted client was in, and have the limits that were set for it. The id leaves them in the same transaction.
-      val resources = sql"SELECT resource_id FROM resources WHERE $clientId = ANY(audience)".query[String].run()
-      resources.foreach: resourceId =>
-        val limits = sql"SELECT audience_rate_limits FROM resources WHERE resource_id = $resourceId".query[Json.Arr].run().head
-        val kept = Json.Arr(limits.elements.filterNot(entry => entry.asObject.flatMap(_.get("clientId")).contains(Json.Str(clientId: String))))
-        sql"""
-          UPDATE resources SET audience = array_remove(audience, $clientId), audience_rate_limits = ${kept.toJson}::jsonb
-          WHERE resource_id = $resourceId
-        """.update.run()
-      sql"""DELETE FROM oauth_clients WHERE id = $clientId""".update.run()
+      // One statement for all the resources that name the client, and one message with the delete ([[Pipeline]]): an entry of the limits is kept unless it is
+      // an object whose `clientId` is this client's, in the order it was stored (the ordinality).
+      Pipeline.run(
+        List(
+          Step.update(sql"""
+            UPDATE resources SET
+              audience = array_remove(audience, $clientId),
+              audience_rate_limits = COALESCE(
+                (SELECT jsonb_agg(entry.value ORDER BY entry.position)
+                 FROM jsonb_array_elements(resources.audience_rate_limits) WITH ORDINALITY AS entry(value, position)
+                 WHERE entry.value -> 'clientId' IS DISTINCT FROM to_jsonb(${clientId: String}::text)),
+                '[]'::jsonb)
+            WHERE $clientId = ANY(audience)
+          """),
+          Step.update(sql"""DELETE FROM oauth_clients WHERE id = $clientId"""),
+        ),
+      )
     .unit
 
 object PostgresOAuthClientRepository:

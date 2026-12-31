@@ -75,6 +75,12 @@ trait ClientEstRepositorySpec extends DatabaseSpecBase[ClientEstRepositorySpec.E
           listed.head.latestNotAfter == Some(t0.plusSeconds(200)),
         )
       },
+      test("an enrolment of a client that has no enrolment row fails and records no certificate") {
+        for
+          refused <- repository.recordEnrollment(NewEstCertificate(clientId, "zz", "9", t0.plusSeconds(100), t0), t0).exit
+          found <- repository.findCertificate("zz")
+        yield assertTrue(refused.isFailure, found.isEmpty)
+      },
       test("a renewal is not recorded for a generation that is over, or a chain that has ended unless it is extended by itself") {
         for
           _ <- repository.enable(clientId, t0)

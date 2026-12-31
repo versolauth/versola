@@ -90,6 +90,25 @@ trait AuthorizationPresetRepositorySpec extends DatabaseSpecBase[AuthorizationPr
           allPresets === Vector(newPreset2, newPreset1, preset3),
         )
       },
+      test("replace takes more presets than one statement holds, each once, and a client's other presets are not touched") {
+        val many = (0 until 2500).toList.map(n => preset1.copy(id = PresetId(f"preset-$n%05d"), description = s"preset $n"))
+        for
+          _ <- env.repository.replace(clientId2, List(preset3))
+          _ <- env.repository.replace(clientId, many)
+          allPresets <- env.repository.getAll
+        yield assertTrue(
+          allPresets.size == 2501,
+          allPresets.filter(_.clientId == clientId).map(_.id) == many.map(_.id),
+          allPresets.contains(preset3),
+        )
+      },
+      test("replace refuses an id that appears twice, and the client keeps the presets it had") {
+        for
+          _ <- env.repository.replace(clientId, List(preset1))
+          refused <- env.repository.replace(clientId, List(preset2, preset2.copy(description = "again"))).either
+          allPresets <- env.repository.getAll
+        yield assertTrue(refused == Left(PresetValidationError.DuplicatePresetId), allPresets === Vector(preset1))
+      },
       test("replace with empty list deletes all presets for client") {
         for
           _ <- env.repository.replace(clientId, List(preset1, preset2))

@@ -96,6 +96,7 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
       test("deleting a client takes its id out of the audience of every resource, and out of the limits set for it, and no other's") {
         val deleted = clientId
         val kept = ClientId("other-app")
+        val third = ClientId("third-app")
         val limit = DeclaredRateLimit(
           limits = List(RateLimitWindow(limit = 60, windowSeconds = 60)),
           burst = 10,
@@ -109,10 +110,14 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
           env.resources.createResource(tenantId, id, ResourceUri(s"https://$id.example.com"), audience, Vector.empty, None, None, Nil)
         for
           _ <- env.repository.createClient(client)
-          _ <- create(resourceA, List(deleted, kept))
+          _ <- create(resourceA, List(deleted, kept, third))
           _ <- create(resourceB, List(deleted))
           _ <- create(resourceC, List(kept))
-          _ <- env.resources.updateAudienceRateLimits(resourceA, List(AudienceRateLimit(deleted, limit), AudienceRateLimit(kept, limit)))
+          _ <- env.resources.updateAudienceRateLimits(
+            resourceA,
+            List(AudienceRateLimit(kept, limit), AudienceRateLimit(deleted, limit), AudienceRateLimit(third, limit.copy(burst = 3))),
+          )
+          _ <- env.resources.updateAudienceRateLimits(resourceB, List(AudienceRateLimit(deleted, limit)))
           _ <- env.repository.deleteClient(deleted)
           a <- env.resources.findResource(resourceA)
           b <- env.resources.findResource(resourceB)
@@ -120,9 +125,11 @@ trait OAuthClientRepositorySpec extends DatabaseSpecBase[OAuthClientRepositorySp
           gone <- env.repository.find(deleted)
         yield assertTrue(
           gone.isEmpty,
-          a.map(_.audience) == Some(List(kept)),
-          a.map(_.audienceRateLimits.map(_.clientId)) == Some(List(kept)),
+          a.map(_.audience) == Some(List(kept, third)),
+          a.map(_.audienceRateLimits.map(_.clientId)) == Some(List(kept, third)),
+          a.map(_.audienceRateLimits.map(_.rateLimit.burst)) == Some(List(10, 3)),
           b.map(_.audience) == Some(Nil),
+          b.map(_.audienceRateLimits) == Some(Nil),
           c.map(_.audience) == Some(List(kept)),
         )
       },
