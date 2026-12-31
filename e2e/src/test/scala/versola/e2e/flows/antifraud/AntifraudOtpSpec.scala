@@ -298,8 +298,16 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
     },
   )
 
-  /** An address of the hosting network of the fixture's ASN database, one of 250 so that no count of an address is shared. */
-  private def hostingIp(): String = s"${AsnDatabase.HostingNetwork}.${1 + scala.util.Random.nextInt(250)}"
+  /** An address of the hosting network of the fixture's ASN database, one of many so that no count of an address is shared. */
+  private def hostingIp(): String = s"${AsnDatabase.HostingNetwork}.${1 + scala.util.Random.nextInt(AsnDatabase.HostingEnd - 1)}"
+
+  /** An address of the AS that a case denies: nothing else of the suite sends from it (see [[AsnDatabase]]). */
+  private def deniedAsnIp(): String =
+    s"${AsnDatabase.HostingNetwork}.${AsnDatabase.HostingEnd + scala.util.Random.nextInt(AsnDatabase.DeniedAsnEnd - AsnDatabase.HostingEnd)}"
+
+  /** An address of the country that a case denies, in no AS. */
+  private def deniedCountryIp(): String =
+    s"${AsnDatabase.HostingNetwork}.${AsnDatabase.DeniedAsnEnd + scala.util.Random.nextInt(256 - AsnDatabase.DeniedAsnEnd)}"
 
   /** An address in the fixture's country database in no AS, in the country of the suite's numbers. */
   private def homeIp(): String = s"${GeoDatabase.HomeNetwork}.${1 + scala.util.Random.nextInt(250)}"
@@ -312,9 +320,9 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
 
   /** Takes the seeded entries of `valueType` (`asn`, `country`) out and waits until both instances have reloaded the lists, so that the case that follows
     * meets none. A request the entry refuses takes no step of its number's limit, so the polls can use one number. */
-  private def removed(f: AntifraudFixture, s: Flows.Setup, valueType: String): URIO[CentralApi, Unit] =
+  private def removed(f: AntifraudFixture, s: Flows.Setup, valueType: String, ip: () => String): URIO[CentralApi, Unit] =
     (ZIO.serviceWithZIO[CentralApi](AntifraudFixture.unseed(_, valueType)) *> ZIO.foreachDiscard(List(f.a, f.b))(instance =>
-      awaited(s"${instance.name} to drop the $valueType entry")(attempt(instance, s, hostingIp()).map(a => Option.when(!a.refused)(()))),
+      awaited(s"${instance.name} to drop the $valueType entry")(attempt(instance, s, ip()).map(a => Option.when(!a.refused)(()))),
     )).orDie
 
   private def asnSuite = suite("the ASN of the address")(
@@ -340,7 +348,7 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         carrier.decision.asnClass.contains("other"),
       )
     },
-    test("a deny entry for the hosting AS refuses a request from it on the other instance too, and leaves the carrier's alone") {
+    test("a deny entry for an AS refuses a request from it on the other instance too, and leaves the carrier's alone") {
       for
         f <- ZIO.service[AntifraudFixture]
         s <- f.nextSetup
@@ -349,9 +357,9 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         gone <- f.nextSetup
         result <- (for
           until <- Clock.instant.map(_.plusSeconds(120))
-          _ <- seeded(f.a, probe)(ListEntry("deny", "asn", AsnDatabase.HostingAsn.toString, expiresAt = Some(until), shadow = false, phone = None))
-          denied <- attempt(f.a, s, hostingIp())
-          onB <- awaited("instance B to reload the lists")(attempt(f.b, s, hostingIp()).map(a => Option.when(a.refused)(a)))
+          _ <- seeded(f.a, probe)(ListEntry("deny", "asn", AsnDatabase.DeniedAsn.toString, expiresAt = Some(until), shadow = false, phone = None))
+          denied <- attempt(f.a, s, deniedAsnIp())
+          onB <- awaited("instance B to reload the lists")(attempt(f.b, s, deniedAsnIp()).map(a => Option.when(a.refused)(a)))
           carrier <- attempt(f.a, s, carrierIp())
         yield assertTrue(
           denied.refused,
@@ -363,7 +371,7 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
           carrier.decision.decision == "Allow",
           onlyCountryShadows(carrier.decision),
           carrier.decision.outcome.contains("sent"),
-        )).ensuring(removed(f, gone, "asn"))
+        )).ensuring(removed(f, gone, "asn", deniedAsnIp))
       yield result
     },
     test("the event log has the AS and its class of each step, and none for an address that is in no AS") {
@@ -408,7 +416,7 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         rows.size == 3,
       )
     },
-    test("a deny entry for the country of the hosting range refuses a request from it on the other instance too, and leaves the carrier's alone") {
+    test("a deny entry for the country of a range refuses a request from it on the other instance too, and leaves the carrier's alone") {
       for
         f <- ZIO.service[AntifraudFixture]
         s <- f.nextSetup
@@ -417,22 +425,22 @@ object AntifraudOtpSpec extends ZIOSpec[AntifraudFixture & E2EConfig & Client & 
         gone <- f.nextSetup
         result <- (for
           until <- Clock.instant.map(_.plusSeconds(120))
-          _ <- seeded(f.a, probe)(ListEntry("deny", "country", GeoDatabase.HostingCountry, expiresAt = Some(until), shadow = false, phone = None))
-          denied <- attempt(f.a, s, hostingIp())
-          onB <- awaited("instance B to reload the lists")(attempt(f.b, s, hostingIp()).map(a => Option.when(a.refused)(a)))
+          _ <- seeded(f.a, probe)(ListEntry("deny", "country", GeoDatabase.DeniedCountry, expiresAt = Some(until), shadow = false, phone = None))
+          denied <- attempt(f.a, s, deniedCountryIp())
+          onB <- awaited("instance B to reload the lists")(attempt(f.b, s, deniedCountryIp()).map(a => Option.when(a.refused)(a)))
           carrier <- attempt(f.a, s, carrierIp())
         yield assertTrue(
           denied.refused,
           denied.decision.decision == "Block",
           denied.decision.rules.contains("deny_list:country"),
           denied.decision.outcome.contains("blocked"),
-          denied.decision.country.contains(GeoDatabase.HostingCountry),
+          denied.decision.country.contains(GeoDatabase.DeniedCountry),
           onB.decision.rules.contains("deny_list:country"),
           carrier.answeredWithCodeStep,
           carrier.decision.decision == "Allow",
           onlyCountryShadows(carrier.decision),
           carrier.decision.outcome.contains("sent"),
-        )).ensuring(removed(f, gone, "country"))
+        )).ensuring(removed(f, gone, "country", deniedCountryIp))
       yield result
     },
   )

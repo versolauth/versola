@@ -11,6 +11,7 @@ import java.sql.{Connection, DriverManager, Timestamp}
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import scala.util.Random as ScalaRandom
 
 /** One of the auth instances an antifraud spec starts: the way to talk to it (`auth`, which reaches it by its own
   * `authUrl`) and what it has written to its log.
@@ -181,30 +182,46 @@ object AntifraudFixture:
   private case class Started(process: Process, log: Path, instance: AntifraudInstance)
 
   /** The ASN database of the instances, in the iptoasn format: a hosting network (AS 64512, `Example Hosting GmbH`) and a
-    * carrier's (AS 64513, `Example Mobile`), in the documentation ranges `198.51.100.0/24` and `203.0.113.0/24`, which no
-    * real address of the suite's other cases is in. */
+    * carrier's (AS 64513, `Example Mobile`), in the documentation ranges `198.51.100.0/25` and `203.0.113.0/24`, which no
+    * real address of the suite's other cases is in, and the network of an AS that a case denies (`198.51.100.128/26`).
+    *
+    * Central refuses a deny entry that would have matched more than a twentieth of the last day's events, so the AS a case
+    * denies is one nothing else of the suite sends from, and another one in every run: the requests of an earlier run on the
+    * same stack are then no share of it. */
   object AsnDatabase:
     val HostingAsn = 64512
     val CarrierAsn = 64513
+    val DeniedAsn: Int = 64600 + ScalaRandom.nextInt(900)
     val HostingNetwork = "198.51.100"
     val CarrierNetwork = "203.0.113"
+
+    /** The last number of an address of the hosting AS is below this, the denied AS has the 64 from it on, and the denied
+      * country ([[GeoDatabase.DeniedCountry]]) the 64 after those. */
+    val HostingEnd = 128
+    val DeniedAsnEnd = 192
     val contents: String =
-      s"$HostingNetwork.0\t$HostingNetwork.255\t$HostingAsn\tDE\tExample Hosting GmbH\n" +
+      s"$HostingNetwork.0\t$HostingNetwork.${HostingEnd - 1}\t$HostingAsn\tDE\tExample Hosting GmbH\n" +
+        s"$HostingNetwork.$HostingEnd\t$HostingNetwork.${DeniedAsnEnd - 1}\t$DeniedAsn\tDE\tExample Transit\n" +
         s"$CarrierNetwork.0\t$CarrierNetwork.255\t$CarrierAsn\tKZ\tExample Mobile\n"
 
   /** The country database of the instances, in DB-IP's CSV format: the ranges of the ASN database, the hosting one in `NL` and the
     * carrier's in `UZ`, which are not the countries the ASN database registers the two networks in (`DE`, `KZ`), so that a
     * country that shows is the one this file gave, and a range in no AS (`192.0.2.0/24`, a documentation range) in `DE`, the
-    * country of the suite's phone numbers and of its tenant's `phoneRegions`: an address at home. Nothing else is in it, so
-    * any other address has none. */
+    * country of the suite's phone numbers and of its tenant's `phoneRegions`: an address at home. The country a case denies has
+    * a range in no AS (`198.51.100.192/26`) and is another one in every run, for the reason [[AsnDatabase]] gives. Nothing else
+    * is in it, so any other address has none. */
   object GeoDatabase:
     val HostingCountry = "NL"
     val CarrierCountry = "UZ"
     val HomeCountry = "DE"
     val HomeNetwork = "192.0.2"
+    private val deniable =
+      Vector("AT", "BE", "CH", "CZ", "DK", "EE", "FI", "HR", "HU", "IE", "IS", "LT", "LU", "LV", "MT", "NO", "PT", "SE", "SI", "SK")
+    val DeniedCountry: String = deniable(ScalaRandom.nextInt(deniable.size))
     val contents: String =
       s"$HomeNetwork.0,$HomeNetwork.255,$HomeCountry\n" +
-        s"${AsnDatabase.HostingNetwork}.0,${AsnDatabase.HostingNetwork}.255,$HostingCountry\n" +
+        s"${AsnDatabase.HostingNetwork}.0,${AsnDatabase.HostingNetwork}.${AsnDatabase.HostingEnd - 1},$HostingCountry\n" +
+        s"${AsnDatabase.HostingNetwork}.${AsnDatabase.DeniedAsnEnd},${AsnDatabase.HostingNetwork}.255,$DeniedCountry\n" +
         s"${AsnDatabase.CarrierNetwork}.0,${AsnDatabase.CarrierNetwork}.255,$CarrierCountry\n"
 
   private val geoFile: ZIO[Scope, Throwable, Path] =
