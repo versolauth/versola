@@ -50,6 +50,26 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           taken <- RoundTrips.counted(counting.write(documentOne.copy(roles = Nil), "kz-1", now))
         yield assertTrue(taken == (2, Written.Taken))
       },
+      test("the arrival of a user is two messages and the commit, whether the user is new or is replaced: the decision, then every row") {
+        val counting = PostgresUserMoveRepository(RoundTrips.shared)
+        for
+          _ <- TestClock.setTime(now)
+          inserted <- RoundTrips.counted(counting.write(documentOne, "kz-1", now))
+          replaced <- RoundTrips.counted(counting.write(documentOne, "kz-1", now))
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(inserted == (3, Written.Inserted), replaced == (3, Written.Replaced), rows > 0)
+      },
+      test("the completion of a move is two messages and the commit: the lock with the rows, then the tombstones, the deletion and the new state") {
+        val counting = PostgresUserMoveRepository(RoundTrips.shared)
+        val roomy = 64 * 1024 * 1024
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(liveOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          counted <- RoundTrips.counted(counting.complete(UserId(userOne), moveOne, digestOf(liveOne), now, knowsAll, roomy))
+          rows <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(counted._1 == 3, counted._2.isInstanceOf[UserMoveRepository.Completed.Moved], rows == 0)
+      },
       test("keeping an arrival is its lock and its update in one message, and discarding one is a message that reads and one that writes") {
         val counting = PostgresUserMoveRepository(RoundTrips.shared)
         for

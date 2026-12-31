@@ -158,20 +158,20 @@ object PostgresAuthRevocationRepository:
       ()
 
   /** [[upsertCarried]] for the revocations of a move document, in as few statements as it takes: several rows to a statement. The keys are
-    * distinct (the document is refused otherwise), as one statement may not touch a row twice. */
-  def upsertCarriedAll(revocations: List[Carried], userId: UserId)(using DbCon): Unit =
+    * distinct (the document is refused otherwise), as one statement may not touch a row twice. The statements are returned, for a transaction that
+    * sends them in one message with its other writes ([[Pipeline]]). */
+  def upsertCarriedSteps(revocations: List[Carried], userId: UserId): List[Step[Int]] =
     val user: Option[UUID] = Some(userId)
-    revocations.grouped(UpsertRows).foreach: group =>
+    revocations.grouped(UpsertRows).toList.map: group =>
       val rows = group.map: carried =>
         val tenant: Option[String] = carried.tenantId.map(identity[String])
         sql"(${carried.revocation.key.encoded}, NOW(), ${carried.revocation.expiresAt}, ${carried.revocation.issuedBefore}, ${carried.cause}, $tenant, $user)"
-      sql"$UpsertInsert VALUES ${Fragments.joined(rows, sql", ")} $UpsertOnConflict".update.run()
-    ()
+      Step.update(sql"$UpsertInsert VALUES ${Fragments.joined(rows, sql", ")} $UpsertOnConflict")
 
   /** A revocation of a move document, with the cause text its old cell stored and the tenant that limits the feed an edge pulls. */
   final case class Carried(revocation: Revocation, cause: String, tenantId: Option[TenantId])
 
-  /** The most rows of one statement of [[upsertCarriedAll]]: 7 values each, far below the limit of a statement's parameters. */
+  /** The most rows of one statement of [[upsertCarriedSteps]]: 7 values each, far below the limit of a statement's parameters. */
   private val UpsertRows = 500
 
   private val UpsertInsert: Frag =

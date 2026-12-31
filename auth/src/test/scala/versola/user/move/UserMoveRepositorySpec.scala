@@ -147,6 +147,41 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
           arrival == Some((moveOne, "kz-1", "pending")),
         )
       },
+      test("a user whose tokens and sessions fill several statements of the arrival is read, written and read again with the same content") {
+        val template = liveOne.refreshTokens.find(_.rotatedAt.isEmpty).get
+        val sessionTemplate = liveOne.sessions.head
+        def id(n: Int) = Chunk.fromArray(java.nio.ByteBuffer.allocate(32).putInt(n).array())
+        def bigToken(n: Int) =
+          template.copy(
+            id = id(n),
+            familyId = s"family-mid-${n / 5}",
+            sessionId = id(n + 1000000),
+            publicSessionId = s"kz-1.session-mid-$n",
+            rotatedAt = Option.when(n % 5 != 0)(now.minusSeconds(30)),
+            idempotencyKey = Option.when(n % 5 != 0)(Chunk.fromArray(java.nio.ByteBuffer.allocate(16).putInt(n).array())),
+            expiresAt = tokenExpiry,
+          )
+        def bigSession(n: Int) = sessionTemplate.copy(id = id(n + 2000000), publicId = s"kz-1.mid-session-$n")
+        // 700 tokens are three statements of 300, 650 sessions two of 500: each kind crosses the size of its statement.
+        val big = liveOne.copy(refreshTokens = (0 until 700).toList.map(bigToken), sessions = (0 until 650).toList.map(bigSession))
+        for
+          _ <- TestClock.setTime(now)
+          _ <- env.fixtures.seed(big)
+          exported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+          _ <- env.fixtures.seedArrival(userOne, moveOne, "kz-1", "pending", now)
+          _ <- env.moves.discard(userId = UserId(userOne), moveId = moveOne, from = "kz-1", at = now)
+          gone <- env.fixtures.rowsOf(userOne)
+          _ <- env.fixtures.seedArrival(userOne, moveTwo, "kz-3", "kept", now.minusSeconds(60))
+          written <- env.moves.write(exported, "kz-1", now)
+          imported <- readNow(env, UserId(userOne), moveOne).someOrFail("no document")
+        yield assertTrue(
+          gone == 0,
+          exported.refreshTokens.size == 700,
+          exported.sessions.size == 650,
+          written == Written.Inserted,
+          sorted(imported) == sorted(exported),
+        )
+      },
       test("a user with five thousand refresh tokens, in a thousand families, is written whole: every row as it was, in the one step") {
         val template = liveOne.refreshTokens.find(_.rotatedAt.isEmpty).get
         def bigToken(n: Int) =
