@@ -65,7 +65,11 @@ object TenantApiSpec extends CentralApiSpec:
       for
         central <- api
         id <- CentralApi.id("e2e-tenant")
-        admin <- central.tenantAdminId
+        // A user of this case alone. Every tenant the suites create names the stand's administrator, and central delivers one event of a user at
+        // a time, in order: the role of that user in this tenant would wait behind the roles of every tenant created beside it.
+        login <- CentralApi.login("tenant-admin")
+        admin <- central.post("/users", Json.Obj("login" -> Json.Str(login))).flatMap(_.stringAt("id"))
+        _ <- central.flushUserOutbox
         created <- central.post(path, Fixtures.tenant(id).add("adminUserId", Json.Str(admin)))
         _ <- central.flushUserOutbox
         roles <-
@@ -73,7 +77,9 @@ object TenantApiSpec extends CentralApiSpec:
         unknown <- central.post(path, Fixtures.tenant(s"$id-x").add("adminUserId", Json.Str("018f0f2a-1c7b-7000-8000-00000000dead")))
         _ <- central.delete(path, "tenantId" -> id)
       yield assertTrue(created.status == Status.Created, roles.contains("oauth-admin"), unknown.status == Status.BadRequest)
-        .label("the chosen user holds oauth-admin in the new tenant, and an unknown user creates no tenant")
+        .label(
+          s"the chosen user holds oauth-admin in the new tenant, and an unknown user creates no tenant: ${created.status} roles $roles ${unknown.status}",
+        )
     },
     test("a tenant is listed with the profile it was created on and the key its tokens are signed with") {
       for
