@@ -66,7 +66,11 @@ object UserAdministrationSpec extends UnitSpecBase:
         for
           _ <- env.assertions.isRecorded.succeedsWith(false)
           ended <- env.service.endSessions(userId = userId, sessionId = Some(sessionId), superseded = true)
-        yield assertTrue(ended == SessionsEnded.NotHandedOver, env.logout.invalidateSession.calls.isEmpty, env.logout.invalidateAllSessions.calls.isEmpty)
+        yield assertTrue(
+          ended == SessionsEnded.NotHandedOver,
+          env.logout.invalidateSession.calls.isEmpty,
+          env.logout.invalidateAllSessions.calls.isEmpty,
+        )
       },
       test("an administrator's own action asks nothing of the handed sessions, and a session that is not the user's is not found") {
         val env = Env()

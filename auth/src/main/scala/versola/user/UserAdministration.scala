@@ -130,7 +130,11 @@ object UserAdministration:
         )
       yield ()
 
-    override def endSessions(userId: UserId, sessionId: Option[PublicSessionId], superseded: Boolean): IO[Throwable | DepartureRefusal, SessionsEnded] =
+    override def endSessions(
+        userId: UserId,
+        sessionId: Option[PublicSessionId],
+        superseded: Boolean,
+    ): IO[Throwable | DepartureRefusal, SessionsEnded] =
       sessionId match
         case None => logout.invalidateAllSessions(userId, RevocationCause.AdminRevoked).as(SessionsEnded.Ended)
         case Some(publicId) =>
