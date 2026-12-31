@@ -19,6 +19,7 @@ import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.SessionRecord
 import versola.user.UserRepository
 import versola.user.model.UserId
+import versola.user.move.DepartureRefusal
 import versola.util.{CoreConfig, Email, EnvName, MAC, Phone, Salt, Secret, SecureRandom, SecurityService, TemporaryPasswordTtl}
 import zio.prelude.EqualOps
 import zio.{Clock, IO, Task, UIO, ZIO, ZLayer}
@@ -38,12 +39,22 @@ trait PasswordService:
   def hasPassword(userId: UserId): Task[Boolean]
 
   /** Stores `password` as the user's current one, and applies `change` in the same transaction. Returns the
-    * sessions it ended, which is none unless `change` is [[PasswordChangeEffect.EndOtherSessions]]. */
-  def setPassword(userId: UserId, password: Password, change: PasswordChangeEffect): IO[Throwable | PasswordReuseError, List[SessionRecord]]
+    * sessions it ended, which is none unless `change` is [[PasswordChangeEffect.EndOtherSessions]]. Fails with a [[DepartureRefusal]],
+    * having stored nothing, when the user is leaving this cell or has left it. */
+  def setPassword(
+      userId: UserId,
+      password: Password,
+      change: PasswordChangeEffect,
+  ): IO[Throwable | DepartureRefusal | PasswordReuseError, List[SessionRecord]]
 
   /** Stores a temporary password and applies `change` in the same transaction, as [[PasswordRepository.createTemporary]]
     * does. Returns the sessions it ended. */
-  def setTemporaryPassword(userId: UserId, password: Password, expiresAt: Instant, change: PasswordChangeEffect): Task[List[SessionRecord]]
+  def setTemporaryPassword(
+      userId: UserId,
+      password: Password,
+      expiresAt: Instant,
+      change: PasswordChangeEffect,
+  ): IO[Throwable | DepartureRefusal, List[SessionRecord]]
 
   /** Issues a temporary password and delivers it over the requested channel.
     * Returns the plaintext only for [[DeliveryChannel.show]], which is rejected
@@ -60,7 +71,7 @@ trait PasswordService:
       userId: UserId,
       expiresInSeconds: Option[Long],
       channel: Option[DeliveryChannel],
-  ): Task[PasswordReset]
+  ): IO[Throwable | DepartureRefusal, PasswordReset]
 
 /** The outcome of [[PasswordService.resetPassword]]: the plaintext when the channel was `show`, and the sessions the
   * reset ended. */
@@ -127,7 +138,7 @@ object PasswordService:
         userId: UserId,
         password: Password,
         change: PasswordChangeEffect,
-    ): IO[Throwable | PasswordReuseError, List[SessionRecord]] =
+    ): IO[Throwable | DepartureRefusal | PasswordReuseError, List[SessionRecord]] =
       setPassword(userId, password, change, attemptsLeft = SetPasswordAttempts)
 
     /** The reuse check reads the history outside the repository's transaction, because it needs the hashing
@@ -138,7 +149,7 @@ object PasswordService:
         password: Password,
         change: PasswordChangeEffect,
         attemptsLeft: Int,
-    ): IO[Throwable | PasswordReuseError, List[SessionRecord]] =
+    ): IO[Throwable | DepartureRefusal | PasswordReuseError, List[SessionRecord]] =
       for
         settings <- configuration.getPasswordHistorySettings
         permanents <- passwordRepository.list(userId).map(_.filter(_.expiresAt.isEmpty))
@@ -166,6 +177,7 @@ object PasswordService:
             case PasswordHistoryChanged if attemptsLeft > 1 => setPassword(userId, password, change, attemptsLeft - 1)
             case PasswordHistoryChanged => ZIO.fail(IllegalStateException(s"The password history of $userId kept changing"))
             case error: PasswordReuseError => ZIO.fail(error)
+            case refusal: DepartureRefusal => ZIO.fail(refusal)
             case error: Throwable => ZIO.fail(error)
       yield ended
 
@@ -174,7 +186,7 @@ object PasswordService:
         password: Password,
         expiresAt: Instant,
         change: PasswordChangeEffect,
-    ): Task[List[SessionRecord]] =
+    ): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
       for
         salt <- secureRandom.nextBytes(16).map(Salt(_))
         hash <- securityService.hashPassword(Secret.fromString(password), salt, config.security.passwordsSecret)
@@ -185,7 +197,7 @@ object PasswordService:
         userId: UserId,
         expiresInSeconds: Option[Long],
         channel: Option[DeliveryChannel],
-    ): Task[PasswordReset] =
+    ): IO[Throwable | DepartureRefusal, PasswordReset] =
       val reveal = channel.contains(DeliveryChannel.show)
       for
         _ <- ZIO.fail(PasswordRevealForbidden(userId)).when(reveal && env.isProd)

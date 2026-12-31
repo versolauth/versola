@@ -5,7 +5,7 @@ import versola.central.configuration.partners.PartnerId
 import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.{PatchAudience, ResourceUri}
 import versola.util.CacheSource
-import zio.Task
+import zio.{IO, Task}
 
 trait ResourceRepository extends CacheSource[Vector[ResourceRecord]]:
 
@@ -15,6 +15,7 @@ trait ResourceRepository extends CacheSource[Vector[ResourceRecord]]:
       resourceId: ResourceId,
   ): Task[Option[ResourceRecord]]
 
+  /** The resource and the limits it sets for its audience are written together, or not at all. */
   def createResource(
       tenantId: TenantId,
       resourceId: ResourceId,
@@ -23,7 +24,8 @@ trait ResourceRepository extends CacheSource[Vector[ResourceRecord]]:
       endpoints: Vector[ResourceEndpointRecord],
       secret: Option[Array[Byte]],
       partnerId: Option[PartnerId],
-  ): Task[Unit]
+      audienceRateLimits: List[AudienceRateLimit],
+  ): IO[ResourceConflict | Throwable, Unit]
 
   def updateResource(
       resourceId: ResourceId,
@@ -31,7 +33,7 @@ trait ResourceRepository extends CacheSource[Vector[ResourceRecord]]:
       audiencePatch: PatchAudience,
       addEndpoints: Vector[ResourceEndpointRecord],
       deleteEndpoints: Set[ResourceEndpointId],
-  ): Task[Unit]
+  ): IO[ResourceConflict | Throwable, Unit]
 
   /** Replaces the limits the resource sets for its audience clients (an empty list removes them). */
   def updateAudienceRateLimits(resourceId: ResourceId, limits: List[AudienceRateLimit]): Task[Unit]

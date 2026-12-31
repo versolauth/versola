@@ -724,6 +724,175 @@ unit="s", line=steps((None, GREEN), (0.015, RED)),
     runtime(b)
 
 
+def handoff_keys(b: Board) -> None:
+    """The sign-in handoff keys of the cells (#557): central makes a signing key for every cell and replaces it on a schedule, and each cell's
+    auth signs a sign-in it hands to another cell with it. Four panels, each answering one question of the operator; the alerts of the same
+    signals are in dashboards/alerts/versola-handoff-keys.rules.yaml. Central's gauges are set by every replica (hence `max`)."""
+    central = 'namespace="$namespace", app_kubernetes_io_component="central"'
+    auth = 'namespace="$namespace", app_kubernetes_io_component="auth"'
+    b.row("Cells — sign-in handoff keys")
+    b.ts("Handoff key age against rotate-every", [
+        (f"max(central_handoff_key_age_seconds{{{central}}})", "oldest signing key"),
+        ("vector($rotate_every_days * 86400)", "rotate-every"),
+    ], unit="s", minimum=0, w=6, h=8,
+        desc="Question: is central replacing the keys on schedule? The age of the oldest key a cell signs with. It climbs to rotate-every (set the "
+             "variable at the top to central's handoff-keys.rotate-every, 30 days by default) plus publish-for (15 minutes by default), which is when "
+             "the next key takes over, then drops. Action: if the line passes the rotate-every line by more than an hour, rotation is failing: see "
+             "the alert HandoffKeyRotationFailing and the warnings of central that name the cell; the key in use goes on signing meanwhile.")
+    b.ts("Cells without a handoff key", [(f"max(central_handoff_cells_without_key{{{central}}})", "cells without a key")], minimum=0, w=6, h=8,
+         desc="Question: can every cell hand a sign-in over? Registered cells that have no handoff key in force. Healthy is 0. Action: above 0 for 10 "
+              "minutes raises HandoffCellWithoutKey. Open Cells in the console, open the cell named No key and use Replace key; every cell has the "
+              "new key within one cells-refresh-interval (15 seconds by default).")
+    b.ts("Instances that cannot sign a handoff", [
+        (f"count(auth_handoff_key_usable{{{auth}}} == 0) or vector(0)", "cannot sign"),
+        (f"count(auth_handoff_key_usable{{{auth}}}) or vector(0)", "cells' instances"),
+    ], minimum=0, w=6, h=8,
+        desc="Question: is any auth of a cell unable to sign? Instances that publish auth_handoff_key_usable 0 (no key, a key it has not confirmed "
+             "with central for longer than the signable-for time, a key past its not-after time, or an answer it could not decrypt), next to the "
+             "instances that publish it at all (cells only). Action: a nonzero 'cannot sign' for 5 minutes raises HandoffInstanceCannotSign. Read "
+             "its warnings: could not read the cells from central (central is not reached or its cells sync fails), or could not read the handoff key central published for this cell (it cannot decrypt it).")
+    b.ts("Refused handoffs by reason", [(f"sum by (reason) (rate(auth_handoff_refused_total{{{auth}}}[$__rate_interval]))", "{{reason}}")],
+         unit="ops", stack=True, w=6, h=8,
+         desc="Question: why are seals handed to a cell being refused? Seals refused by this cell, by reason (forged, expired, replayed, elsewhere, "
+              "another_browser, malformed, and the others of the closed set). Empty is healthy. Action: a few forged right after a key was "
+              "replaced on request are expected. A steady rate of forged (alert HandoffSealsForged) is a forged seal or a cell signing with a key "
+              "central has not published: compare with the previous panel. Expired in numbers is clock skew between cells beyond 10 seconds, or an edge that held the seal too long.")
+
+
+def cells(b: Board) -> None:
+    """The cells of a deployment (#547, #557): the moves of users between them, the retirement of a cell, and what edge does when it cannot send a request to a
+    cell. Each panel answers one question of the operator and says what to do; the alerts of the same signals are in dashboards/alerts/versola-cells.rules.yaml.
+    Central's gauges are set by every replica (hence `max`), edge's per pod. Nothing here measures a user directory that cannot be read
+    (`directory_unavailable` is a code in the request's log line, not a metric): it is not drawn rather than drawn wrongly."""
+    central = 'namespace="$namespace", app_kubernetes_io_component="central"'
+    auth = 'namespace="$namespace", app_kubernetes_io_component="auth"'
+    edge = 'namespace="$namespace", app_kubernetes_io_component="edge"'
+    b.row("Cells — moves, retirement and routing")
+    b.ts("User moves by phase", [(f"max by (phase) (central_user_moves{{{central}}})", "{{phase}}")], minimum=0, stack=True, w=8, h=8,
+         desc="Question: are users moving through, and is one stuck? Moves that are not finished, by phase (leaving, exported, arrived, flipped, abandoning), as central last "
+              "counted them; a drain or a rebalance fills it and it empties as the moves finish. Healthy: empty, or small and changing. Action: a move that stays "
+              "at flipped for 30 minutes raises UserMoveParked (the source cell does not answer; open GET /users/moves and read `error`); a total that does not change while "
+              "central_user_moves_finished_total stands still raises UserMovesStalled.")
+    b.ts("User moves finished by outcome", [(f"sum by (outcome) (rate(central_user_moves_finished_total{{{central}}}[$__rate_interval]))", "{{outcome}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: do the moves end well? Moves finished per second, done (the user is in the target cell) or failed (abandoned after the attempts were used; the user "
+              "stays in the source cell). Healthy: done only. Action: failed raises UserMovesFailing; GET /users/moves lists the failed moves with the closed code in `error` "
+              "(a cell that does not answer is cell_unavailable or cell_timeout: restore it; arrive_too_large, export_too_large and invalid_document are the user's own data).")
+    b.ts("Users left to move out of cells", [(f"max by (cell) (central_cell_users_remaining{{{central}}})", "{{cell}}")], minimum=0, w=8, h=8,
+         desc="Question: is a drain or a rebalance emptying its cell, and how long is left? For each cell that is draining, the users the directory still places in it, counted up to "
+              "10000 (a larger cell stays at 10000 until fewer are left: its progress is User moves finished by outcome); for each cell a rebalance is moving users out of, the "
+              "users it has not moved yet. A line that falls is healthy: its slope is the rate, and the time left is the value over the "
+              "slope (the cell's page in the console says it, from the same data). A cell has a line only while it is draining or rebalancing, and ends at 0. Action: a cell with "
+              "users left and no move out of it finished for 30 minutes raises CellDrainStalled: GET /configuration/topology gives `drainBlocked` of the cell (no_open_cell, settings_differ, "
+              "cell_unavailable) and `moveBlockers` (users whose move cannot succeed); GET /users/moves with the cell gives the phase and `error` of the oldest moves. A drain "
+              "that is slower than wanted is raised with user-moves.parallel (12 by default, 32 at most), not by starting more drains.")
+    b.ts("Cells by state", [(f"max by (state) (central_cells{{{central}}})", "{{state}}")], minimum=0, stack=True, w=8, h=8,
+         desc="Question: how many cells are open, closed and draining? The cells registered in each state, as central counts them. Healthy: the open cells are the ones that take "
+              "sign-ins, and draining is empty except while a cell is being emptied. Action: a cell that stays draining while no move out of it finishes is "
+              "CellDrainStalled; no open cell at all is EdgeIssuerRefusing (no sign-in can start).")
+    b.ts("Moves that broke an invariant, rows left behind", [
+        (f"sum(rate(central_user_move_redelivered_total{{{central}}}[$__rate_interval]))", "rows changed after the departure (central)"),
+        (f"sum(rate(auth_moved_out_changed_total{{{auth}}}[$__rate_interval]))", "completed with changed rows (cell)"),
+        (f"sum by (kind) (rate(auth_move_rows_left_out_total{{{auth}}}[$__rate_interval]))", "rows left out: {{kind}}"),
+        (f"sum by (state) (rate(auth_user_write_refused_total{{{auth}}}[$__rate_interval]))", "write stopped inside the transaction: {{state}}"),
+    ], unit="ops", w=8, h=8,
+         desc="Question: did anything reach a user's rows while they were moving, or fail to travel with them? The first two lines must stay at 0: a source cell's rows of a "
+              "leaving user changed after the departure (UserMoveRedelivered, critical) or a move completed with rows that changed after the export (UserMovedWithChangedRows). "
+              "Rows left out (by kind) are rows that could not be used in the target or were over the document's cap: expected in small numbers. Writes stopped inside the "
+              "transaction (by state, leaving or moved) are the guard doing its job when a move began between a request's two checks. Action: a rate on the first two lines "
+              "means a write path does not check the departure; read the error lines of central that name the user and both cells.")
+    b.ts("Cell retirements", [
+        (f"max by (state) (central_cell_retirements{{{central}}})", "{{state}}"),
+        (f"sum(rate(central_cell_retirement_tombstones_total{{{central}}}[$__rate_interval])) * 60", "tombstones copied / min"),
+    ], minimum=0, w=8, h=8,
+         desc="Question: is a retirement of a cell making progress? Retirements by state (running, failed) and the tombstones copied to the heir per minute while one runs. "
+              "Healthy: running with a copy rate above 0, then none. Action: failed for 15 minutes raises CellRetirementStalled (GET /configuration/topology shows the cell's "
+              "retirement with the closed error code of the last attempt); running for an hour without a copy raises CellRetirementNotProgressing. A retirement that is not "
+              "needed is cancelled with DELETE /configuration/cells/retirements.")
+    b.ts("Directory claims released", [(f"sum(increase(central_user_claims_released_total{{{central}}}[$__rate_interval]))", "claims released")], minimum=0, w=8, h=8,
+         desc="Question: is the directory naming cells that hold no user? Claims central released because the cell the directory named had no user behind them (a registration that "
+              "claimed an address and never created the user). Expected: rare, and only for claims older than an hour. Action: a steady count means registrations fail in a "
+              "cell between the claim and the user: read the audit events user.claim_released for the cell, then that cell's auth log. Each one is also audited.")
+    b.ts("Cells edge leaves out", [
+        (f"max by (cell) (edge_cell_set_aside{{{edge}}})", "set aside: {{cell}}"),
+        (f"max(edge_cells_unusable{{{edge}}})", "left out for their pins (count)"),
+        (f"sum by (cell) (rate(edge_cell_placements_moved_total{{{edge}}}[$__rate_interval]))", "placements moved away from {{cell}} / s"),
+    ], minimum=0, w=8, h=8,
+         desc="Question: can edge reach every cell, and does it use all that are registered? Set aside is 1 for a cell an edge could not reach lately (30 seconds after the last "
+              "failure); new sign-ins go to other cells, and the users the cell holds get a page with Retry-After. Left out for their pins counts registered cells edge does not use "
+              "because a pinned certificate is a certificate authority or cannot be read. Placements moved away counts new sign-ins edge sent to another cell after the first did "
+              "not serve. Healthy: all 0. Action: set aside for 5 minutes raises EdgeCellSetAside (check the cell's auth, the ingress or mesh in front of it, and "
+              "networkPolicy.extraIngress between releases); left out for its pins raises EdgeCellsUnusable (replace the pin with the cell's leaf certificate in the console).")
+    b.ts("Sign-in pages edge refused", [(f"sum by (code) (rate(edge_issuer_refused_total{{{edge}}}[$__rate_interval]))", "{{code}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: is edge turning sign-ins away itself? Pages of the sign-in that edge answered with 503 or 413 instead of sending them to a cell, by closed code: "
+              "cell_none_open (every registered cell is closed, draining or weightless), cell_unusable (every registered cell is left out for its pins), cell_unreachable "
+              "(the cell it belongs to did not answer), issuer_body_too_large (413, a body over 100 KiB). Healthy: empty. Action: cell_none_open or cell_unusable for 5 minutes "
+              "raises EdgeIssuerRefusing (critical: nobody can start a sign-in): open a cell or fix the pin; cell_unreachable is one cell down, see the previous panel.")
+    handoff_forwarded(b, auth, edge)
+
+
+def handoff_forwarded(b: Board, auth: str, edge: str) -> None:
+    """The handoff of a sign-in to another cell, which edge forwards server-side (#557, design-edge-handoff.md): the first cell answers edge with a directive,
+    edge posts the seal and the original request to the cell of the user and relays its answer. Nothing a browser carries is involved. Alerts: the group
+    versola-handoff of dashboards/alerts/versola-cells.rules.yaml. The outcomes of the hop are the closed set of HandoffRelay.Outcome; `purpose` and `kind` are
+    CellHandoff.Purpose (address, submission, registration, authorize, sso)."""
+    b.ts("Handoffs taken by purpose", [(f"sum by (purpose) (rate(auth_handoff_taken_total{{{auth}}}[$__rate_interval]))", "{{purpose}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: are sign-ins moving between cells, and which kind? Seals a cell took, by purpose (address: the typed address belongs to another cell; submission: "
+              "a credential submitted; registration; authorize and sso: a session held by another cell). Empty is healthy for a deployment with one cell or with users who stay "
+              "in their cell. Action: none while it is steady. If the line stops while users still arrive in the wrong cell, read the two panels below (failed hops at edge, "
+              "refused seals): the sign-ins are being lost between them.")
+    b.ts("Handoffs that did not come through edge", [(f"sum by (purpose) (rate(auth_handoff_unforwarded_total{{{auth}}}[$__rate_interval]))", "{{purpose}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: does a request reach a cell without edge? A cell had to hand a sign-in over and the request did not carry edge's mark: nothing was sent, the person saw "
+              "the step as unavailable. Healthy: empty. Action: any value raises HandoffUnforwarded. Either a route leads to auth past edge (an ingress, a load balancer or a "
+              "client talking to the cell's auth directly): keep only edge's routes to auth's public port; or the edge in front of the cell is older than the cell: upgrade edge "
+              "first, then the cells.")
+    b.ts("Handoff refusals by reason", [(f"sum by (reason) (rate(auth_handoff_refused_total{{{auth}}}[$__rate_interval]))", "{{reason}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: why does a cell not take the seals it is handed? Seals refused, by closed reason: forged, expired, replayed, elsewhere, not_a_cell, another_browser, "
+              "body, purpose, malformed, too_large. Healthy: empty, or a few replayed (a person who submitted twice). Action: forged in numbers raises HandoffSealsForged (see the "
+              "handoff keys row above); more refused than taken for 10 minutes raises HandoffRefusedOutnumberTaken. expired: clocks that differ between cells or a seal held too "
+              "long, check NTP; another_browser: the conversation cookie did not reach the cell, check what sits between edge and it; body: the replayed body is not the sealed "
+              "one; elsewhere or not_a_cell: edge sent the seal to the wrong cell, compare edge's topology with the cells' ids; purpose or malformed: auth versions differ; too_large: "
+              "a request over the bound, see the seal-size panel.")
+    b.ts("Sign-ins that could not be handed over", [
+        (f"sum by (purpose) (rate(auth_handoff_budget_total{{{auth}}}[$__rate_interval]))", "over the bound: {{purpose}}"),
+        (f"sum by (purpose) (rate(auth_handoff_cell_unknown_total{{{auth}}}[$__rate_interval]))", "session of an unknown cell: {{purpose}}"),
+    ], unit="ops", stack=True, w=8, h=8,
+         desc="Question: is a sign-in kept in its cell for a reason other than a missing edge? over the bound: a conversation was handed over 5 times and the sixth was "
+              "refused, the person saw the step as unavailable. session of an unknown cell: the browser's session names a cell central does not list, so the request went on "
+              "as a sign-in without the session. Healthy: both empty. Action: over the bound above 5 in 15 minutes raises HandoffBudgetExhausted (a script walking addresses "
+              "through one sign-in, or a client's page submitting in a loop: read auth's log for handoff_budget). An unknown cell is expected for as long as sessions last "
+              "after a cell was deleted, people sign in again; with no cell deleted it is an auth that does not read the cells from central, see the handoff keys row above.")
+    b.ts("Edge handoff hops by outcome", [(f"sum by (outcome) (rate(edge_issuer_handoff_total{{{edge}}}[$__rate_interval]))", "{{outcome}}")],
+         unit="ops", stack=True, w=8, h=8,
+         desc="Question: does the hop edge makes to the cell of the user succeed? Hops by closed outcome. relayed: the cell answered and its answer was passed on. refused: the "
+              "cell did not take the seal (read the refusals panel). retried: a first connection failed and was made again, counted besides the outcome of the hop. Healthy: relayed "
+              "only. Action: unreachable or failed raises EdgeHandoffTargetUnavailable (the cell is down, slow or cut off: EdgeCellSetAside, then its ingress and network policy); "
+              "target_unknown or target_unusable raises EdgeHandoffTargetNotUsable (a cell edge has not read yet, or a pin: EdgeCellsUnusable); not_forwarded, directive_invalid, "
+              "target_same, second_directive or too_large raises EdgeHandoffRefusedByProtocol (versions of edge and auth, the directory, an oversized request).")
+    b.ts("Edge handoff hop latency", [
+        (f"histogram_quantile(0.5, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p50"),
+        (f"histogram_quantile(0.95, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p95"),
+        (f"histogram_quantile(0.99, sum by (le) (rate(edge_issuer_handoff_seconds_bucket{{{edge}}}[$__rate_interval])))", "p99"),
+    ], unit="s", minimum=0, w=8, h=8,
+         desc="Question: how long does a person wait for the second cell? The time from edge receiving the directive to the cell's answer, over all outcomes, from a histogram "
+              "with bounds from 5 ms to the deadline of 10 s (a quantile is interpolated inside a bucket, so read it to the bucket). Healthy: p99 well under a second. "
+              "Action: a p99 that climbs to the deadline is a slow cell, and the failed outcome of the panel to the left follows: look at that cell's auth latency and its "
+              "database, not at edge. A p50 that climbs for every cell is the network or edge itself.")
+    b.ts("Size of a handoff seal", [
+        (f"histogram_quantile(0.5, sum by (le, kind) (rate(auth_handoff_seal_chars_bucket{{{auth}}}[$__rate_interval])))", "p50 {{kind}}"),
+        (f"histogram_quantile(0.99, sum by (le, kind) (rate(auth_handoff_seal_chars_bucket{{{auth}}}[$__rate_interval])))", "p99 {{kind}}"),
+    ], unit="none", minimum=0, w=8, h=8, line=steps((None, GREEN), (128000, YELLOW), (262144, RED)),
+         desc="Question: how near do the requests of the clients come to the bound of a seal? Characters of the seals a cell made to hand a sign-in over, by purpose (kind). The "
+              "parameters of a request are held to 128 KiB, so a typical seal is a few thousand characters; the dashed lines are 128000 (yellow) and the cap of 262144 (red), "
+              "the last bound of the histogram. Healthy: p99 a few thousand. Action: a p99 near 128000 is a client sending very large authorization requests (claims, "
+              "authorization_details, resource): find it in the auth log and have it send a smaller one before a seal passes the cap and is refused as too_large "
+              "(EdgeHandoffRefusedByProtocol, the too_large reason of the refusals panel).")
+
+
 def add_central(b: Board, phase: str) -> None:
     b.use("central")
     sync = ', route=~".*/sync"'
@@ -746,6 +915,9 @@ def add_central(b: Board, phase: str) -> None:
          desc="Admin changes by endpoint. A burst here is a deployment or a bulk edit -- expect syncs and cache reloads in auth/edge shortly after.")
     b.ts("Config changes by result", [(f"sum by (status_class) ({b.req_rate(writes)})", "{{status_class}}")], unit="reqps", stack=True,
          desc="Writes that took effect (2xx) vs refused (4xx: validation, permissions) vs failed (5xx).")
+
+    handoff_keys(b)
+    cells(b)
 
     b.row("central — Change notifications")
     b.ts("Notification listener connected", [(f"min by (pod) (db_notification_listener_connected{{{s}}})", "{{pod}}")], minimum=0, maximum=1,
@@ -1051,11 +1223,8 @@ def build_antifraud() -> Board:
     b.row("auth — SMS budget")
     b.ts("Refused / s by reason and mode", [(f"sum by (reason, mode) ({r('antifraud_sms_budget_refused_total')})", "{{reason}} ({{mode}})")], unit="ops", stack=True, minimum=0,
          desc="Codes the SMS budget closed a range to: `cap` (sentPerHour reached), `conversion` (too few codes verified: entered, or passed by passkey). `shadow` means the code went out all the same and the number is what enforcing would refuse; `enforce` is a refusal that happened. Empty while the budget is off (the default).")
-    b.ts("Ranges not tracked / evicted per s", [
-        (r("antifraud_sms_budget_full_total"), "not tracked (table full)"),
-        (r("antifraud_sms_budget_evicted_total"), "evicted"),
-    ], unit="ops", minimum=0,
-         desc="`not tracked`: a code to a new range went out unchecked because the table of ranges was full: the budget no longer protects that tenant, and it is a sign of an attack or a table too small. `evicted`: a range was dropped to make room. Empty is healthy.")
+    b.ts("SMS budget writes that failed per s", [(f"sum by (what) ({r('antifraud_sms_budget_failed_total')})", "{{what}}")], unit="ops", minimum=0,
+         desc="The writes of the SMS budget (kept in the cell's database) that do not fail the request they are made on: `verify` (a verified code that was not counted, so a range looks less converted than it is), `release` (a code that was not given back, so a range looks fuller than it is) and `prune` (rows past the hour not deleted). Empty is healthy. While it is not, check the cell's database; a code to send that cannot be counted fails the sign-in step and shows as errors on that endpoint, not here.")
 
     # -- event pipeline ---------------------------------------------------------------------
     ev = "antifraud_events_"
@@ -1105,6 +1274,15 @@ def build_antifraud() -> Board:
     b.ts("Tuning age", [(f"time() - max by (pod) (antifraud_tuning_refreshed_timestamp_seconds{{{s}}})", "{{pod}}")], unit="s", minimum=0, line=steps((None, GREEN), (600, RED)),
          desc="Seconds since the tuned settings (mode, thresholds, weights) were last read successfully. A few seconds is healthy (the refresh interval). The dashed line is the alert at 10 minutes: a pod that old ignores a switch from shadow to enforce.")
 
+    b.ts("Policy copy age", [(f"time() - max by (pod) (antifraud_policy_synced_timestamp_seconds{{{s}}})", "{{pod}}")], unit="s", minimum=0, line=steps((None, GREEN), (600, RED)),
+         desc="Is every auth instance enforcing the antifraud policy central has right now, and if not, which one is behind and for how long? Seconds since each instance last copied central's antifraud settings and lists; a few seconds is healthy. "
+              "The dashed line is the alert AntifraudPolicyCopyStale (10 minutes). Action: an instance over the line is not learning of changes, so a list entry or a settings change made in central is NOT enforced on it until it catches up; "
+              "check that it reaches central (network, central's health, the sync token) and read the failures panel beside this one. An instance that has never copied has no value and is missing from this panel, not drawn as zero; "
+              "if an instance you expect is absent, treat it as behind. Same expression as the alert, per instance instead of the oldest in the namespace.")
+    b.ts("Policy copy failures / s", [(f"sum by (pod) ({r('antifraud_policy_sync_failed_total')})", "{{pod}}")], unit="ops", minimum=0, overrides=RED_SERIES,
+         desc="Failed attempts to copy the antifraud policy from central, per instance. Empty is healthy. A failing instance keeps enforcing the copy it has, so nothing breaks at once, but changes made in central stop arriving; "
+              "check that the instance reaches central (network, central's health, the sync token). An instance that has never copied appears here and not in the age panel beside it.")
+
     # -- detectors and resets ---------------------------------------------------------------
     b.row("auth — Detectors and resets")
     b.ts("Proposals created / s by kind", [(f"sum by (kind) ({r('antifraud_proposals_created_total')})", "{{kind}}")], unit="ops", minimum=0,
@@ -1144,6 +1322,11 @@ def build() -> Board:
     b = Board(
         "versola", "Versola",
         "Whole-system health: auth, central and edge on one page. Read the Overview matrix first; open a service's rows only for the part that is not green.",
+        extra_vars=[{
+            # central's handoff-keys.rotate-every in days: the line the age of the handoff keys is read against; a deployment that sets another value sets it here
+            "name": "rotate_every_days", "label": "Handoff keys rotate every (days)", "type": "textbox", "query": "30",
+            "current": {"text": "30", "value": "30", "selected": False}, "options": [{"text": "30", "value": "30", "selected": True}], "hide": 0,
+        }],
     )
     services = (add_auth, add_central, add_edge)
     b.phase = "overview"

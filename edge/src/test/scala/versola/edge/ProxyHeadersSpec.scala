@@ -51,6 +51,13 @@ object ProxyHeadersSpec extends ZIOSpecDefault:
       val result = ProxyHeaders.toUpstream(headers((forwarding.map((n, v) => n.toUpperCase -> v) ++ forwarding)*), None)
       assertTrue(result.isEmpty)
     },
+    test("drops the control fields of the issuer's pages a caller sent, whatever the case of their names: only an edge says it will act on them") {
+      val result = ProxyHeaders.toUpstream(
+        headers("X-Versola-Forward-Handoff" -> "1", "x-versola-follow-moved" -> "1", "X-VERSOLA-FORWARD-HANDOFF" -> "1", "X-Kept" -> "3"),
+        None,
+      )
+      assertTrue(names(result) == Set("x-kept"))
+    },
     test("drops the fields `Connection` names, and `Connection`, and keeps the others") {
       val result = ProxyHeaders.toUpstream(
         headers("Connection" -> "close, X-Secret", "connection" -> " X-Other ", "X-Secret" -> "1", "x-other" -> "2", "X-Kept" -> "3"),
@@ -85,6 +92,10 @@ object ProxyHeadersSpec extends ZIOSpecDefault:
     test("drops the connection-specific and forwarding fields of what the resource answered") {
       val result = ProxyHeaders.toCaller(headers((connectionSpecific ++ forwarding ++ endToEnd)*))
       assertTrue(names(result) == endToEnd.map(_._1.toLowerCase).toSet)
+    },
+    test("drops the control fields of the issuer's pages from what the resource answered") {
+      val result = ProxyHeaders.toCaller(headers("X-Versola-Forward-Handoff" -> "1", "X-Versola-Follow-Moved" -> "1", "X-Kept" -> "2"))
+      assertTrue(names(result) == Set("x-kept"))
     },
     test("drops what the resource's `Connection` names") {
       val result = ProxyHeaders.toCaller(headers("Connection" -> "close, X-Hop", "X-Hop" -> "1", "X-Kept" -> "2"))

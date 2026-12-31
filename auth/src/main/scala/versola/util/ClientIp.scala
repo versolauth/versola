@@ -16,3 +16,15 @@ object ClientIp:
   def from(headers: Headers, ipHeader: String): Option[String] =
     // A header may arrive as several lines, and each line may be a list: read them all, in order.
     headers.toList.filter(_.headerName.equalsIgnoreCase(ipHeader)).flatMap(_.renderedValue.split(',')).map(_.trim).filter(_.nonEmpty).lastOption
+      .map(withoutPort)
+
+  private val V4WithPort = """(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}""".r
+  private val BracketedV6 = """\[([0-9A-Fa-f:.]+)\](?::\d{1,5})?""".r
+
+  /** Some proxies write the address with the port of the connection (`203.0.113.7:41000`, `[2001:db8::1]:443`), which is not an
+    * address to anything that reads one: the address rules would not apply to a request behind such a proxy. Text of any other
+    * shape is left as it is. */
+  private[util] def withoutPort(value: String): String = value match
+    case V4WithPort(address) => address
+    case BracketedV6(address) => address
+    case other => other

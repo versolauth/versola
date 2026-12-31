@@ -26,7 +26,9 @@ object UserRoleApiSpec extends CentralApiSpec:
       userId: String,
       tenantId: String = Fixtures.suiteTenant,
   )(condition: Set[String] => Boolean): Task[Set[String]] =
-    assigned(central, userId, tenantId)
+    // A grant reaches auth through central's user outbox, one event of a user per pass: the outbox is drained before every read, so that
+    // the wait is for the grant and not for the dispatcher's clock on a busy machine.
+    (central.flushUserOutbox *> assigned(central, userId, tenantId))
       .repeat(Schedule.spaced(100.millis) *> Schedule.recurUntil[Set[String]](condition))
       .timeout(10.seconds)
       .map(_.getOrElse(Set.empty))

@@ -40,6 +40,9 @@ case class NewListEntryRequest(
     expiresAt: Option[Instant],
     reason: Option[String],
     shadow: Option[Boolean],
+    /** For an enforcing `deny` of a IPv4 network wider than [[AntifraudListService.WideV4]]: the admin
+      * takes it that nothing measured how many clients it refuses. Without it such an entry waits an hour as a shadow one. */
+    acknowledgeUnmeasured: Option[Boolean],
     userId: UserId,
     callerTenantId: Option[TenantId],
 ) derives JsonCodec, Schema

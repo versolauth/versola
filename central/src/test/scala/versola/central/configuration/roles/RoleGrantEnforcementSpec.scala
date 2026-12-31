@@ -6,13 +6,21 @@ import versola.central.audit.{AuditHook, AuditReportService, TestAuditHook}
 import versola.central.configuration.*
 import versola.central.configuration.clients.{ClientId, OAuthClientRecord, OAuthClientService}
 import versola.central.configuration.edges.EdgeService
-import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionController, PermissionService}
-import versola.central.configuration.resources.{ResourceController, ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRecord, ResourceService}
+import versola.central.configuration.permissions.{Permission, PermissionController, PermissionRecord, PermissionService}
+import versola.central.configuration.resources.{
+  ResourceController,
+  ResourceEndpointId,
+  ResourceEndpointRecord,
+  ResourceId,
+  ResourceRecord,
+  ResourceService,
+}
 import versola.central.configuration.tenants.TenantId
-import versola.central.users.{UpdateUserRolesRequest, UserController, UserId, UserService}
+import versola.central.configuration.topology.CellRegistry
+import versola.central.users.{UpdateUserRolesRequest, UserController, UserId, UserMoving, UserService}
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig, TestClients}
-import versola.util.{EnvName, SecurityService}
 import versola.util.http.Observability
+import versola.util.{EnvName, SecurityService}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -47,13 +55,18 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
   private val admin = RoleId("oauth-admin")
   private val ghost = RoleId("ghost")
   private val customer = RoleId("customer")
+
   /** A role that holds `access:escalate` and what the administrator holds: `access:escalate` opens no endpoint. */
   private val operator = RoleId("operator")
   private val ordersRead = Permission("orders:read")
+
   /** Tenants that have defined roles besides the two of the requests, and one that has not. */
   private val third = TenantId("tenant-c")
   private val tenantWithoutRoles = TenantId("tenant-d")
   private val brokenUser = UserId(UUID.fromString("018f0f2a-1c7b-7000-8000-0000000000c3"))
+
+  /** A user in the middle of a move between cells: neither cell answers for their roles. */
+  private val movingUser = UserId(UUID.fromString("018f0f2a-1c7b-7000-8000-0000000000c4"))
 
   /** What the administrator holds: `users:read` and `users:manage`, through their `support` role. */
   private val held = Set(usersRead, usersManage)
@@ -206,7 +219,11 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
 
   /** The call of a client credentials token: its subject is the client. */
   private def asClient(url: URL, client: String): URL =
-    url.addQueryParams(List(AuditHook.ActorIdParam -> client, AuditHook.ActorClientParam -> client, AuditHook.ActorTenantParam -> clientTenant.toString))
+    url.addQueryParams(List(
+      AuditHook.ActorIdParam -> client,
+      AuditHook.ActorClientParam -> client,
+      AuditHook.ActorTenantParam -> clientTenant.toString,
+    ))
 
   private def run(
       request: Request,
@@ -232,7 +249,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
               ZEnvironment[OAuthClientService](clientService) ++ ZEnvironment[PermissionService](permissionService) ++
               ZEnvironment[EdgeService](stub[EdgeService]) ++ ZEnvironment[CentralConfig](TestCentralConfig.config) ++
               ZEnvironment[EnvName](EnvName.Test("test")) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++ tracing ++
-              ZEnvironment[SecurityService](stub[SecurityService]) ++ TestAuditHook.silent,
+              ZEnvironment[SecurityService](stub[SecurityService]) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ TestAuditHook.silent,
           ),
         ),
       )
@@ -241,6 +258,7 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       // the roles of the administrator are the ones of their token's tenant; those of a user whose credentials change are asked in each tenant
       _ <- users.getRoles.returnsZIO: (user, t) =>
         if user == brokenUser then ZIO.fail(new RuntimeException("auth is down"))
+        else if user == movingUser then ZIO.fail(UserMoving)
         else if user == actorId && t == actorTenant then ZIO.succeed(List(support))
         else ZIO.succeed(targetRoles.getOrElse((user, t), Nil))
       _ <- users.updateRoles.succeedsWith(())
@@ -260,7 +278,9 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       _ <- clientService.findClientFresh.returnsZIO(id => ZIO.succeed(clients.get(id)))
       // what a permission opens: asked for the permissions held, in the tenant of the token (of the client's record)
       _ <- permissionService.getEndpointsForPermissions.returnsZIO((t, held) =>
-        ZIO.succeed(if t == actorTenant || t == clientTenant then permissionRecords.values.filter(r => held.contains(r.id)).flatMap(_.endpointIds).toSet else Set.empty),
+        ZIO.succeed(if t == actorTenant || t == clientTenant then
+          permissionRecords.values.filter(r => held.contains(r.id)).flatMap(_.endpointIds).toSet
+        else Set.empty),
       )
       _ <- permissionService.findPermission.returnsZIO((t, p) => ZIO.succeed(if t == tenant then permissionRecords.get(p) else None))
       _ <- permissionService.createPermission.succeedsWith(())
@@ -427,6 +447,10 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       test("a role nobody has defined is given by a caller that may escalate") {
         for r <- run(patchRoles(otherUser, add = Set(ghost)), userHolds = held + escalate)
         yield assertTrue(r.response.status == Status.Accepted)
+      },
+      test("an administrator who is being moved between cells is refused, since what they hold cannot be read, and nothing is written") {
+        for r <- run(patchRoles(otherUser, add = Set(viewer), url = asActor(URL.empty / "users" / "roles", id = Some(movingUser))))
+        yield assertTrue(r.response.status == Status.Forbidden, r.body.contains("being moved"), r.users.updateRoles.calls.isEmpty)
       },
       test("an administrator whose tenant edge did not name is refused, since what they hold cannot be known") {
         for r <- run(patchRoles(otherUser, add = Set(viewer), url = asActor(URL.empty / "users" / "roles", tenantId = None)))
@@ -766,7 +790,12 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           suite(name)(
             test("a user who holds a permission of the admin API that the caller lacks is refused, and nothing is written") {
               for r <- run(request(otherUser), targetRoles = Map((otherUser, tenant) -> List(admin)))
-              yield assertTrue(r.response.status == Status.Forbidden, wrote(r) == 0, r.body.contains("access:manage"), !r.body.contains("users:manage"))
+              yield assertTrue(
+                r.response.status == Status.Forbidden,
+                wrote(r) == 0,
+                r.body.contains("access:manage"),
+                !r.body.contains("users:manage"),
+              )
             },
             test("a user who holds only what the caller holds, or only permissions of other resources, is allowed") {
               for
@@ -801,16 +830,29 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
                 wrote(broken) == 0,
               )
             },
+            test("a user who is being moved between cells answers 409 like any change of them, and nothing is written") {
+              for moving <- run(request(movingUser))
+              yield assertTrue(moving.response.status == Status.Conflict, wrote(moving) == 0)
+            },
             test("a client is held to its own permissions; one that may escalate is not") {
               def as(client: String) =
                 request(otherUser).updateURL(
                   _.removeQueryParams(List(AuditHook.ActorIdParam, AuditHook.ActorTenantParam))
-                    .addQueryParams(List(AuditHook.ActorIdParam -> client, AuditHook.ActorClientParam -> client, AuditHook.ActorTenantParam -> clientTenant.toString)),
+                    .addQueryParams(List(
+                      AuditHook.ActorIdParam -> client,
+                      AuditHook.ActorClientParam -> client,
+                      AuditHook.ActorTenantParam -> clientTenant.toString,
+                    )),
                 )
               for
                 limited <- run(as(limitedClient), targetRoles = Map((otherUser, tenant) -> List(admin)))
                 escalating <- run(as(escalatingClient), targetRoles = Map((otherUser, tenant) -> List(admin)))
-              yield assertTrue(limited.response.status == Status.Forbidden, wrote(limited) == 0, escalating.response.status.isSuccess, wrote(escalating) == 1)
+              yield assertTrue(
+                limited.response.status == Status.Forbidden,
+                wrote(limited) == 0,
+                escalating.response.status.isSuccess,
+                wrote(escalating) == 1,
+              )
             },
           ),
       ),
@@ -842,7 +884,9 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
           r.users.getRoles.calls.filter(_._1 == otherUser) == List((otherUser, tenant)),
         )
       },
-      test("a deployment that does not know the endpoints of central cannot tell who is an administrator: the call is refused, and an escalator's is not") {
+      test(
+        "a deployment that does not know the endpoints of central cannot tell who is an administrator: the call is refused, and an escalator's is not",
+      ) {
         for
           refused <- run(resetPassword(otherUser), centralEndpoints = Set.empty)
           escalating <- run(resetPassword(otherUser), userHolds = Set(escalate), centralEndpoints = Set.empty)
@@ -856,7 +900,11 @@ object RoleGrantEnforcementSpec extends ZIOSpecDefault, ZIOStubs:
       },
       test("a route of `users:manage` that is not a credential does not ask for the roles of the user") {
         for r <- run(
-            Request(method = Method.PATCH, url = asActor(URL.empty / "users" / "claims"), body = Body.fromString(s"""{"id":"$otherUser","claims":{"name":"x"}}""")).addHeader(json),
+            Request(
+              method = Method.PATCH,
+              url = asActor(URL.empty / "users" / "claims"),
+              body = Body.fromString(s"""{"id":"$otherUser","claims":{"name":"x"}}"""),
+            ).addHeader(json),
             targetRoles = Map((otherUser, tenant) -> List(admin)),
           )
         yield assertTrue(r.response.status == Status.Accepted, r.users.getRoles.calls.isEmpty)

@@ -2,6 +2,7 @@ package versola.configuration.partners
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
+import versola.PostgresErrors
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.edges.EdgeGroupId
 import versola.central.configuration.partners.{
@@ -20,7 +21,6 @@ import versola.util.http.RateLimitPolicies
 import versola.util.postgres.BasicCodecs
 import zio.{IO, Task, ZLayer}
 
-import java.sql.SQLException
 import java.time.Instant
 
 class PostgresPartnerRepository(xa: TransactorZIO) extends PartnerRepository, BasicCodecs:
@@ -62,7 +62,7 @@ class PostgresPartnerRepository(xa: TransactorZIO) extends PartnerRepository, Ba
       """.update.run()
     .unit
       .mapError {
-        case e if PostgresPartnerRepository.isUniqueViolation(e) => PartnerAlreadyExists(record.id)
+        case e if PostgresErrors.isUniqueViolation(e) => PartnerAlreadyExists(record.id)
         case e: Throwable => e
       }
 
@@ -125,9 +125,3 @@ class PostgresPartnerRepository(xa: TransactorZIO) extends PartnerRepository, Ba
 object PostgresPartnerRepository:
   def live: ZLayer[TransactorZIO, Nothing, PartnerRepository] =
     ZLayer.fromFunction(PostgresPartnerRepository(_))
-
-  private val UniqueViolationSqlState = "23505"
-
-  private def isUniqueViolation(t: Throwable): Boolean = t match
-    case sql: SQLException => sql.getSQLState == UniqueViolationSqlState
-    case _ => Option(t.getCause).exists(isUniqueViolation)

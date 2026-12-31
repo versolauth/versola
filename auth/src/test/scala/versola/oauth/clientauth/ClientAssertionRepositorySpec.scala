@@ -23,6 +23,53 @@ trait ClientAssertionRepositorySpec extends DatabaseSpecBase[ClientAssertionRepo
         for fresh <- env.repository.recordIfAbsent("client-1", "jti-1", exp)
         yield assertTrue(fresh)
       },
+      test("finds a recorded pair, and neither a pair never recorded nor the same jti under another client") {
+        for
+          before <- env.repository.isRecorded("client-1", "jti-1")
+          _ <- env.repository.recordIfAbsent("client-1", "jti-1", exp)
+          found <- env.repository.isRecorded("client-1", "jti-1")
+          otherJti <- env.repository.isRecorded("client-1", "jti-2")
+          otherClient <- env.repository.isRecorded("client-2", "jti-1")
+        yield assertTrue(!before, found, !otherJti, !otherClient)
+      },
+      test("finds a pair whatever expiry it was recorded with") {
+        for
+          _ <- ZIO.foreachDiscard(0 until 12)(n => env.repository.recordIfAbsent("client-1", s"jti-$n", exp.plusSeconds(n * 120L)))
+          found <- ZIO.foreach(0 until 12)(n => env.repository.isRecorded("client-1", s"jti-$n"))
+        yield assertTrue(found.forall(identity))
+      },
+      test("recordFirstAbsent records the first of the names that is not recorded, in order, and reports false once every one is") {
+        val names = List("slot-1", "slot-2", "slot-3")
+        for
+          one <- env.repository.recordFirstAbsent("client-1", names, exp)
+          two <- env.repository.recordFirstAbsent("client-1", names, exp)
+          three <- env.repository.recordFirstAbsent("client-1", names, exp)
+          fourth <- env.repository.recordFirstAbsent("client-1", names, exp)
+          recorded <- ZIO.foreach(names)(env.repository.isRecorded("client-1", _))
+          other <- ZIO.foreach(names)(env.repository.isRecorded("client-2", _))
+          otherClient <- env.repository.recordFirstAbsent("client-2", names, exp)
+        yield assertTrue(one, two, three, !fourth, recorded.forall(identity), other.forall(!_), otherClient)
+      },
+      test("recordFirstAbsent leaves a name recorded by recordIfAbsent alone and takes the next one") {
+        val names = List("slot-1", "slot-2")
+        for
+          _ <- env.repository.recordIfAbsent("client-1", "slot-1", exp)
+          taken <- env.repository.recordFirstAbsent("client-1", names, exp)
+          second <- env.repository.recordIfAbsent("client-1", "slot-2", exp)
+          none <- env.repository.recordFirstAbsent("client-1", names, exp)
+        yield assertTrue(taken, !second, !none)
+      },
+      test("concurrent recordFirstAbsent calls take one name each, up to the number of names, and the rest are refused") {
+        val names = List("slot-1", "slot-2", "slot-3", "slot-4", "slot-5")
+        for
+          results <- ZIO.collectAllPar(List.fill(12)(env.repository.recordFirstAbsent("client-1", names, exp)))
+          recorded <- ZIO.foreach(names)(env.repository.isRecorded("client-1", _))
+        yield assertTrue(results.count(identity) == 5, recorded.forall(identity))
+      },
+      test("recordFirstAbsent of no names records nothing and reports false") {
+        for taken <- env.repository.recordFirstAbsent("client-1", Nil, exp)
+        yield assertTrue(!taken)
+      },
       test("reports a replay for the same pair recorded twice") {
         for
           first <- env.repository.recordIfAbsent("client-1", "jti-1", exp)

@@ -15,6 +15,8 @@ final case class E2EConfig(
     centralUrl: String,
     /** Edge's public listener, which proxies the Account Settings resource back to auth. */
     edgeUrl: String,
+    /** Edge's diagnostics listener (`DPORT`), which serves its `/metrics`. */
+    edgeDiagnosticsUrl: String,
     adminLogin: String,
     adminPassword: String,
     adminNewPassword: String,
@@ -62,6 +64,10 @@ final case class E2EConfig(
       * (`edge/dev/mtls`). */
     edgeMutualTlsUrl: String = "https://localhost:8083",
     edgeMutualTlsTrustedCertificates: String = "../edge/dev/mtls/ca.crt",
+    /** The `cell-id` the staged `auth` runs with (`scripts/gen-env.scala`'s `local` target), which
+      * it writes at the front of the codes, refresh tokens and `request_uri`s it issues and in
+      * the `cell` JOSE header parameter of its access tokens. */
+    authCellId: String,
 )
 
 object E2EConfig:
@@ -75,6 +81,7 @@ object E2EConfig:
       authDiagnosticsUrl <- env("AUTH_DIAGNOSTICS_URL", "http://localhost:9004")
       centralUrl <- env("CENTRAL_URL", "http://localhost:9001")
       edgeUrl <- env("EDGE_URL", "http://localhost:9005")
+      edgeDiagnosticsUrl <- env("EDGE_DIAGNOSTICS_URL", "http://localhost:9006")
       adminLogin <- env("E2E_LOGIN", "admin")
       adminPassword <- env("E2E_PASSWORD", "Admin1234!")
       adminNewPassword <- env("E2E_NEW_PASSWORD", "Admin5678!")
@@ -109,12 +116,15 @@ object E2EConfig:
       centralMutualTlsServerCertificate <- env("CENTRAL_MTLS_SERVER_CERT", "../central/dev/mtls/server.crt")
       edgeMutualTlsUrl <- env("EDGE_MTLS_URL", "https://localhost:8083")
       edgeMutualTlsTrustedCertificates <- env("EDGE_MTLS_CA", "../edge/dev/mtls/ca.crt")
+      // Default matches scripts/gen-env.scala's `local` target.
+      authCellId <- env("AUTH_CELL_ID", "local-1")
     yield E2EConfig(
       authUrl,
       authAdditionalUrl,
       authDiagnosticsUrl,
       centralUrl,
       edgeUrl,
+      edgeDiagnosticsUrl,
       adminLogin,
       adminPassword,
       adminNewPassword,
@@ -139,6 +149,7 @@ object E2EConfig:
       centralMutualTlsServerCertificate,
       edgeMutualTlsUrl,
       edgeMutualTlsTrustedCertificates,
+      authCellId,
     )
 
   private def env(name: String, default: String): Task[String] =

@@ -159,9 +159,11 @@ spec:
     rotationPolicy: Always
   issuerRef:
     {{- include "versola.pki.issuerRef" (dict "root" $ "role" "server") | nindent 4 }}
+# A release that runs neither (a further cell) renders neither: nothing mounts them.
 # (4) central's mutual-TLS listener certificate (#554), a leaf like auth's because edge pins it, and
 # the certificate an edge presents there. The URI name is what central checks against the edge the
 # token names; its subject is for people reading it.
+{{- if .Values.services.central.enabled }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -192,6 +194,8 @@ spec:
     rotationPolicy: Always
   issuerRef:
     {{- include "versola.pki.issuerRef" (dict "root" $ "role" "server") | nindent 4 }}
+{{- end }}
+{{- if .Values.services.edge.enabled }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -215,6 +219,7 @@ spec:
     rotationPolicy: Always
   issuerRef:
     {{- include "versola.pki.issuerRef" (dict "root" $ "role" "edge") | nindent 4 }}
+{{- end }}
 # (3) one certificate per edge-fronted client, for `pki.certSync` to carry into central.
 {{- range .Values.pki.clients }}
 ---

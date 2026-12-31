@@ -43,7 +43,7 @@ object SmtpDeliverySettings:
     if settings.host.trim.isEmpty then Some("smtp.host must not be empty")
     else if settings.port < 1 || settings.port > 65535 then Some("smtp.port must be between 1 and 65535")
     else if settings.username.trim.isEmpty then Some("smtp.username must not be empty")
-    else if Email.from(settings.from).isLeft then Some("smtp.from must be an email address")
+    else if Email.verbatim(settings.from).isLeft then Some("smtp.from must be an email address")
     else if settings.subject.trim.isEmpty then Some("smtp.subject must not be empty")
     // The subject becomes a mail header and the host a connection target: a line break in either
     // is a header of its own, so none of the control characters gets as far as auth.

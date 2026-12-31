@@ -15,6 +15,7 @@ import versola.oauth.session.model.{
   UserAgentId,
 }
 import versola.user.model.UserId
+import versola.user.move.{DepartureFixtures, DepartureRefusal, FencedWrites}
 import versola.util.revocation.{RevocationCursor, RevocationKey, RevocationRepository}
 import versola.util.{DatabaseSpecBase, MAC, Salt, Secret}
 import zio.*
@@ -75,7 +76,7 @@ trait PasswordRepositorySpec extends DatabaseSpecBase[PasswordRepositorySpec.Env
       userId: UserId,
       agent: UserAgentId,
       n: Int,
-  ): ZIO[Any, Throwable | RefreshAlreadyExchanged, Seeded] =
+  ): ZIO[Any, Throwable | RefreshAlreadyExchanged | DepartureRefusal, Seeded] =
     val seeded = Seeded(MAC(Array.fill(32)(n.toByte)), PublicSessionId(s"public-session-$n"), MAC(Array.fill(32)((100 + n).toByte)))
     for
       now <- Clock.instant
@@ -423,7 +424,51 @@ trait PasswordRepositorySpec extends DatabaseSpecBase[PasswordRepositorySpec.Env
           entries <- recorded(env)
         yield assertTrue(currentAfter.isDefined, otherAfter.isDefined, token.isDefined, entries.isEmpty)
       },
-    )
+    ) ++ fenceTests(env)
+
+  /** A password is a row of the user, and what a change does to the user's sessions and tokens is written with it (versolauth/versola#1051). */
+  private def fenceTests(env: PasswordRepositorySpec.Env): List[Spec[Any, Any]] =
+    val repo = env.repository
+    def cases(label: String)(
+        write: IO[Any, Any],
+        arrange: IO[Any, Any] = ZIO.unit,
+        snapshot: Task[Any] = repo.list(userId1),
+    ) = FencedWrites.cases(label, env.departures, userId1)(arrange, write, snapshot)
+    val expiresAt = baseInstant.plusSeconds(3600)
+    val sessionSeeded = seedSession(env, userId1, userAgentId1, 1)
+    val sessionState = repo.list(userId1).zip(recorded(env)).zip(env.sessions.findSession(MAC(Array.fill(32)(1.toByte))))
+    cases("create")(repo.create(
+      userId1,
+      pass(1),
+      salt(1),
+      historySize = 5,
+      numDifferent = 1,
+      expectedHead = None,
+      change = PasswordChangeEffect.Untouched,
+    )) ++
+      cases("createTemporary")(repo.createTemporary(userId1, pass(1), salt(1), expiresAt, PasswordChangeEffect.Untouched)) ++
+      cases("createTemporary that ends every session of the user")(
+        repo.createTemporary(userId1, pass(1), salt(1), expiresAt, PasswordChangeEffect.EndAllSessions(terms)),
+        arrange = sessionSeeded,
+        snapshot = sessionState,
+      ) ++
+      cases("create that ends the other sessions of the user")(
+        repo.create(
+          userId1,
+          pass(2),
+          salt(2),
+          historySize = 5,
+          numDifferent = 1,
+          expectedHead = None,
+          change = PasswordChangeEffect.EndOtherSessions(PublicSessionId("public-session-other"), terms),
+        ),
+        arrange = sessionSeeded,
+        snapshot = sessionState,
+      ) ++
+      cases("deleteTemporary")(
+        repo.deleteTemporary(userId1),
+        arrange = repo.createTemporary(userId1, pass(1), salt(1), expiresAt, PasswordChangeEffect.Untouched),
+      )
 
 object PasswordRepositorySpec:
-  case class Env(repository: PasswordRepository, sessions: SessionRepository, revocations: RevocationRepository)
+  case class Env(repository: PasswordRepository, sessions: SessionRepository, revocations: RevocationRepository, departures: DepartureFixtures)

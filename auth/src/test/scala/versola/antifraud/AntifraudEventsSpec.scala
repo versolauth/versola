@@ -60,9 +60,13 @@ object AntifraudEventsSpec extends UnitSpecBase:
   /** The service's role owns the table. */
   private val owned = TableOwnership(owner = "auth", role = "auth", mayAlter = true)
 
-  private case class Env(repository: Stub[AntifraudEventRepository], configService: Stub[OAuthConfigurationService])
+  private case class Env(
+      repository: Stub[AntifraudEventRepository],
+      configService: Stub[OAuthConfigurationService],
+      budget: InMemorySmsBudgetRepository,
+  )
 
-  private def env: Env = Env(stub[AntifraudEventRepository], stub[OAuthConfigurationService])
+  private def env: Env = Env(stub[AntifraudEventRepository], stub[OAuthConfigurationService], InMemorySmsBudgetRepository())
 
   private def build(
       e: Env,
@@ -87,6 +91,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
       events <- AntifraudEvents.liveWith(sizing).build.map(_.get[AntifraudEvents])
     yield events).provideSome[Scope](
       ZLayer.succeed[AntifraudEventRepository](e.repository),
+      ZLayer.succeed[SmsBudgetRepository](e.budget),
       ZLayer.succeed(settings),
       ZLayer.succeed(config),
       ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -300,6 +305,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
           _ <- e.repository.pruneStats.succeedsWith(())
           events <- AntifraudEvents.liveWith(smallSizing).build.map(_.get[AntifraudEvents]).provideSome[Scope](
             ZLayer.succeed[AntifraudEventRepository](e.repository),
+            ZLayer.succeed[SmsBudgetRepository](e.budget),
             ZLayer.succeed(small),
             ZLayer.succeed(TestEnvConfig.coreConfig),
             ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -360,6 +366,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             _ <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -396,6 +403,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             _ <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -504,6 +512,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             events <- AntifraudEvents.liveWith(smallSizing).build.map(_.get[AntifraudEvents]).provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -541,6 +550,89 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- events.releaseSms(clientId, phone, t0)
             afterRelease <- events.allowSms(clientId, phone, t0, charge = false).map(_ != SmsBudget.Decision.Refused)
           yield assertTrue(first, second, !third, !readOnly, otherRange, afterRelease)
+      },
+      test("instances of a cell over one database apply one budget, and a new instance starts with what the budget holds") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 3, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            one <- build(e, small, tuning = limited)
+            other <- build(e, small, tuning = limited)
+            _ <- one.allowSms(clientId, phone, t0, charge = true)
+            _ <- other.allowSms(clientId, phone, t0, charge = true)
+            _ <- one.allowSms(clientId, phone, t0, charge = true)
+            fourth <- other.allowSms(clientId, phone, t0, charge = true)
+            restarted <- build(e, small, tuning = limited)
+            afterRestart <- restarted.allowSms(clientId, phone, t0, charge = false)
+          yield assertTrue(fourth == SmsBudget.Decision.Refused, afterRestart == SmsBudget.Decision.Refused)
+      },
+      test("where the database cannot be asked a code is not allowed: the step fails, whether it charges or only checks, and nothing is counted") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 3, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ = e.budget.failing = true
+            charged <- events.allowSms(clientId, phone, t0, charge = true).exit
+            checked <- events.allowSms(clientId, phone, t0, charge = false).exit
+            _ = e.budget.failing = false
+            counts <- e.budget.counts(SmsRange("default", "4915"), t0)
+          yield assertTrue(charged.isFailure, checked.isFailure, counts.sent == 0)
+      },
+      test("a verification or a give-back that cannot be written does not fail its request: it is counted, and the budget keeps the safer count") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 2, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        val failed = Metric.counter("antifraud_sms_budget_failed_total")
+        def count(what: String) = failed.tagged(Set(MetricLabel("what", what))).value.map(_.count)
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            verifyBefore <- count("verify")
+            releaseBefore <- count("release")
+            _ = e.budget.failing = true
+            _ <- events.releaseSms(clientId, phone, t0)
+            _ <- events.record(event(outcome = AntifraudOutcome.verified).copy(destPrefix = Some("4915"), tenantId = Some(TenantId("default"))))
+            _ = e.budget.failing = false
+            verifyAfter <- count("verify")
+            releaseAfter <- count("release")
+            closed <- events.allowSms(clientId, phone, t0, charge = false)
+          yield assertTrue(verifyAfter == verifyBefore + 1, releaseAfter == releaseBefore + 1, closed == SmsBudget.Decision.Refused)
+      },
+      test("what is past the hour is deleted every ten minutes, and the hour is kept") {
+        val e = env
+        val limited = AntifraudTestSettings.tuning.copy(smsLimits =
+          SmsLimits(default = SmsLimit(sentPerHour = 100, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty),
+        )
+        ZIO.scoped:
+          for
+            _ <- TestClock.setTime(t0)
+            _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(e, small, tuning = limited)
+            _ <- events.allowSms(clientId, phone, t0, charge = true)
+            before = e.budget.size
+            _ <- TestClock.adjust(10.minutes)
+            keptInTheHour = e.budget.size
+            _ <- TestClock.adjust(70.minutes)
+          yield assertTrue(before == 1, keptInTheHour == 1, e.budget.size == 0)
       },
       test("the conversion is only looked at where registration is closed for the number; the hourly limit applies everywhere") {
         val germany = PhoneRegion(region = "DE", dialCode = "+49", length = 11, regex = ".*", registration = true)
@@ -622,6 +714,7 @@ object AntifraudEventsSpec extends UnitSpecBase:
             _ <- e.repository.pruneStats.succeedsWith(())
             events <- AntifraudEvents.liveWith(smallSizing).build.provideSome[Scope](
               ZLayer.succeed[AntifraudEventRepository](e.repository),
+              ZLayer.succeed[SmsBudgetRepository](e.budget),
               ZLayer.succeed(small),
               ZLayer.succeed(TestEnvConfig.coreConfig),
               ZLayer.succeed[OAuthConfigurationService](e.configService),
@@ -715,9 +808,10 @@ object AntifraudEventsSpec extends UnitSpecBase:
           yield assertTrue(shadowed == Decision(DecisionAction.Allow, 0, List(Antifraud.ErrorRule), DecisionAction.Challenge))
       },
       test("a number whose range the budget would close is allowed in shadow, counted as refused, and the code is counted as sent") {
-        val e = env
         val limited = SmsLimits(default = SmsLimit(sentPerHour = 2, minVolume = 0, minConversion = 0.1), byPrefix = Map.empty)
+        // Each run has a database of its own: the budget is the database's, and a run's sends would be in the next one's hour.
         def run(mode: TuningMode) =
+          val e = env
           ZIO.scoped:
             for
               _ <- e.configService.find.succeedsWith(Some(TestEnvConfig.mtlsClient(clientId)))
@@ -779,11 +873,23 @@ object AntifraudEventsSpec extends UnitSpecBase:
             warm.toSet.size == 2,
           )
       },
-      test("never repeats a constant once there is a sample: the ring forgets what is older than its last 256") {
+      test("never repeats a constant once there is a sample, and draws from the latest sends only") {
         val latency = SendLatency()
         (1 to 300).foreach(i => latency.add(Duration.fromMillis(i.toLong)))
         val seen = (0 until 256).flatMap(i => latency.sample(i)).map(_.toMillis).toSet
-        assertTrue(latency.sample(0).isDefined, SendLatency().sample(0).isEmpty, seen == (45L to 300L).toSet)
+        assertTrue(latency.sample(0).isDefined, SendLatency().sample(0).isEmpty, seen == (285L to 300L).toSet)
+      },
+      test("follows the provider at once: after 256 fast sends, 16 slow ones are all a fake send is timed by") {
+        val latency = SendLatency()
+        (1 to 256).foreach(_ => latency.add(Duration.fromMillis(15)))
+        (1 to 16).foreach(_ => latency.add(Duration.fromMillis(300)))
+        val picks = (Int.MinValue to Int.MaxValue by 99991).flatMap(latency.sample).map(_.toMillis).toSet
+        assertTrue(picks == Set(300L))
+      },
+      test("before 16 sends were timed a sample is one of those there are") {
+        val latency = SendLatency()
+        (1 to 3).foreach(i => latency.add(Duration.fromMillis(i.toLong)))
+        assertTrue((0 until 64).flatMap(i => latency.sample(i)).map(_.toMillis).toSet == Set(1L, 2L, 3L))
       },
     ),
     suite("the ring of send durations")(
@@ -937,6 +1043,49 @@ object AntifraudEventsSpec extends UnitSpecBase:
       },
     ),
     suite("velocity in the decision")(
+      test("of 60 requests for one number made at the same moment, a limit of 20 lets 20 through") {
+        val e = env
+        val tuned = AntifraudTestSettings.tuning.copy(
+          blockAt = 50,
+          thresholds = AntifraudTestSettings.thresholds.copy(phone = AntifraudTestSettings.limit.copy(perHour = 20, weight = 60)),
+        )
+        val vsettings = AntifraudTestSettings.velocity.copy(enabled = true)
+        val velocity = VelocityCounters(vsettings, AntifraudTestSettings.velocityLimits, tuned.thresholds)
+        val engine = AntifraudTestSettings.engine(
+          AntifraudTestSettings.decision.copy(enabled = true, timeout = 1.second, failureAction = DecisionAction.Challenge),
+          List(AntifraudTestSettings.velocityRules(vsettings, tuned)),
+          tuned,
+        )
+        val client = TestEnvConfig.mtlsClient(clientId)
+        ZIO.scoped:
+          for
+            _ <- e.configService.find.succeedsWith(Some(client))
+            _ <- e.configService.getPhoneRegions.succeedsWith(Nil)
+            _ <- e.repository.insertBatch.succeedsWith(())
+            events <- build(
+              e,
+              small.copy(decision = AntifraudTestSettings.decision.copy(enabled = true), velocity = vsettings),
+              antifraud = engine,
+              velocity = velocity,
+              tuning = tuned,
+            )
+            // Each is decided before any is sent, as a burst is: the send is what takes time.
+            decisions <- ZIO.foreachPar(1 to 60)(_ => events.decideOtpRequest(clientId, None, Right(phone), repeated = false)).withParallelism(16)
+            refused = decisions.count(_.action == DecisionAction.Block)
+            _ <- ZIO.foreachDiscard(1 to refused)(_ => events.otpNotSent(Right(phone)))
+            hash <- events.subjectHash(Right(phone))
+            now <- Clock.instant
+            next <- events.decideOtpRequest(clientId, None, Right(phone), repeated = false)
+            _ <- events.otpNotSent(Right(phone))
+          yield assertTrue(
+            decisions.count(_.action == DecisionAction.Allow) == 20,
+            refused == 40,
+            // What is left counted is the codes that went, and a refused request does not weigh on its range either.
+            velocity.count(VelocityKey.phone, hash, VelocityWindow.OneHour, now) == 20,
+            velocity.count(VelocityKey.prefix, s"${identity[String](client.tenantId)}/491512", VelocityWindow.OneHour, now) == 20,
+            next.action == DecisionAction.Block,
+          )
+      } @@ TestAspect.nonFlaky(20),
       test("a sent code is counted against the number, and the limit fires on the request over it") {
         val e = env
         val tuned = AntifraudTestSettings.tuning.copy(
@@ -976,7 +1125,9 @@ object AntifraudEventsSpec extends UnitSpecBase:
             fourth.action == DecisionAction.Block,
           )
       },
-      test("a request that is challenged, faked or refused is not counted against the number; its source is, and a sent code is") {
+      test(
+        "a request holds the number's count while it is decided; one that sends no code gives it back, its source stays counted, and a sent code is",
+      ) {
         val e = env
         val tuned = AntifraudTestSettings.tuning.copy(
           thresholds = AntifraudTestSettings.thresholds.copy(
@@ -1011,21 +1162,47 @@ object AntifraudEventsSpec extends UnitSpecBase:
             decisions <- ZIO.foreach(1 to 5)(_ => events.decideOtpRequest(clientId, None, Right(phone), repeated = false))
             hash <- events.subjectHash(Right(phone))
             now <- Clock.instant
-            afterChallenges = velocity.count(VelocityKey.phone, hash, VelocityWindow.OneMinute, now)
+            held = velocity.count(VelocityKey.phone, hash, VelocityWindow.OneMinute, now)
             range = velocity.count(VelocityKey.prefix, s"${identity[String](client.tenantId)}/491512", VelocityWindow.OneMinute, now)
-            _ <- events.otpRequested(authId, clientId, None, Right(phone), AntifraudOutcome.faked, decisions.headOption)
-            _ <- events.otpRequested(authId, clientId, None, Right(phone), AntifraudOutcome.blocked, decisions.headOption)
-            _ <- events.otpRequested(authId, clientId, None, Right(phone), AntifraudOutcome.throttled, decisions.headOption)
-            afterOthers = velocity.count(VelocityKey.phone, hash, VelocityWindow.OneMinute, now)
+            // Three of the five sent nothing (faked, blocked, throttled): the caller gives their hold back.
+            _ <- events.otpRequested(
+              authId,
+              clientId,
+              None,
+              Right(phone),
+              AntifraudOutcome.faked,
+              decisions.headOption,
+            ) *> events.otpNotSent(Right(phone))
+            _ <- events.otpRequested(
+              authId,
+              clientId,
+              None,
+              Right(phone),
+              AntifraudOutcome.blocked,
+              decisions.headOption,
+            ) *> events.otpNotSent(Right(phone))
+            _ <- events.otpRequested(
+              authId,
+              clientId,
+              None,
+              Right(phone),
+              AntifraudOutcome.throttled,
+              decisions.headOption,
+            ) *> events.otpNotSent(Right(phone))
             _ <- events.otpRequested(authId, clientId, None, Right(phone), AntifraudOutcome.sent, decisions.headOption)
             _ <- events.otpRequested(authId, clientId, None, Right(phone), AntifraudOutcome.sent, decisions.headOption)
             afterSends = velocity.count(VelocityKey.phone, hash, VelocityWindow.OneMinute, now)
+            rangeAfter = velocity.count(VelocityKey.prefix, s"${identity[String](client.tenantId)}/491512", VelocityWindow.OneMinute, now)
+            // The count has a floor: a give-back too many takes it to zero and no further.
+            _ <- ZIO.foreachDiscard(1 to 5)(_ => events.otpNotSent(Right(phone)))
+            floor = velocity.count(VelocityKey.phone, hash, VelocityWindow.OneMinute, now)
           yield assertTrue(
             decisions.forall(_.action == DecisionAction.Challenge),
-            afterChallenges == 0,
+            held == 5,
             range == 5,
-            afterOthers == 0,
             afterSends == 2,
+            rangeAfter == 5,
+            floor == 0,
           )
       },
       test("the mail domain of an address is in the signals, so an email_domain entry can match") {

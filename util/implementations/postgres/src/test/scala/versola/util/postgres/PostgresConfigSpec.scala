@@ -45,6 +45,7 @@ object PostgresConfigSpec extends ZIOSpecDefault:
     connectionTimeout = 30.seconds,
     maxLifetime = 30.minutes,
     leakDetectionThreshold = Duration.Zero,
+    socketTimeout = None,
     poolMetricsInterval = None,
   )
 
@@ -99,9 +100,38 @@ object PostgresConfigSpec extends ZIOSpecDefault:
         for config <- TypesafeConfigProvider.fromHoconString(withPoolMetrics).kebabCase.load(postgresConfig)
         yield assertTrue(config.poolMetricsInterval.contains(10.seconds))
       },
+      test("leaves socket-timeout to the default when it is absent, and reads it when set") {
+        val withSocketTimeout =
+          fullHocon.stripSuffix("}") ++
+            """|  socket-timeout = "45 seconds"
+               |}""".stripMargin
+        for
+          absent <- TypesafeConfigProvider.fromHoconString(fullHocon).kebabCase.load(postgresConfig)
+          set <- TypesafeConfigProvider.fromHoconString(withSocketTimeout).kebabCase.load(postgresConfig)
+        yield assertTrue(absent.socketTimeout.isEmpty, set.socketTimeout.contains(45.seconds))
+      },
       test("does not leak the raw password through toString (regression for #64)") {
         for config <- TypesafeConfigProvider.fromHoconString(fullHocon).kebabCase.load(postgresConfig)
         yield assertTrue(!config.toString.contains("1234"))
+      },
+    ),
+    suite("PostgresHikariDataSource.driverProperties")(
+      test("a pooled connection keeps the TLS policy and is bounded: keep-alive on, the default socket timeout in seconds") {
+        val properties = PostgresHikariDataSource.driverProperties(validConfig)
+        assertTrue(
+          properties.getProperty("sslmode") == PostgresTls.DefaultSslMode,
+          properties.getProperty("tcpKeepAlive") == "true",
+          properties.getProperty("socketTimeout") == PostgresHikariDataSource.DefaultSocketTimeout.toSeconds.toString,
+        )
+      },
+      test("the configured socket timeout is used, and 0 turns the bound off") {
+        def of(timeout: Duration) = PostgresHikariDataSource.driverProperties(validConfig.copy(socketTimeout = Some(timeout)))
+        assertTrue(of(45.seconds).getProperty("socketTimeout") == "45", of(Duration.Zero).getProperty("socketTimeout") == "0")
+      },
+      test("what the URL sets is left to the URL") {
+        val url = validConfig.url + "?socketTimeout=7&tcpKeepAlive=false"
+        val properties = PostgresHikariDataSource.driverProperties(validConfig.copy(url = url, socketTimeout = Some(45.seconds)))
+        assertTrue(!properties.containsKey("socketTimeout"), !properties.containsKey("tcpKeepAlive"))
       },
     ),
     suite("PostgresHikariDataSource.validate")(
@@ -143,6 +173,13 @@ object PostgresConfigSpec extends ZIOSpecDefault:
         assertTrue(
           PostgresHikariDataSource
             .validate(validConfig.copy(maxLifetime = Duration.Zero, leakDetectionThreshold = 60.seconds)) == Right(()),
+        )
+      },
+      test("rejects a socketTimeout between 0 (exclusive) and 1 second, and accepts 0 and a second or more") {
+        assertTrue(
+          PostgresHikariDataSource.validate(validConfig.copy(socketTimeout = Some(500.millis))).isLeft,
+          PostgresHikariDataSource.validate(validConfig.copy(socketTimeout = Some(Duration.Zero))) == Right(()),
+          PostgresHikariDataSource.validate(validConfig.copy(socketTimeout = Some(1.second))) == Right(()),
         )
       },
       test("rejects a poolMetricsInterval below 1 second") {

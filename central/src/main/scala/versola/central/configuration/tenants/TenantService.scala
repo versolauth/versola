@@ -9,7 +9,7 @@ import versola.central.configuration.challenges.{
   PasskeySettings,
   SubmissionLimits,
 }
-import versola.central.configuration.edges.EdgeId
+import versola.central.configuration.edges.{EdgeGroupId, EdgeGroupKind, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
 import versola.central.configuration.permissions.PermissionRepository
 import versola.central.configuration.roles.{BuiltInAccess, RoleRepository}
@@ -46,8 +46,8 @@ trait TenantService:
 
 object TenantService:
   def live: ZLayer[
-    TenantRepository & ChallengeSettingsService & JwksRepository & PermissionRepository & RoleRepository & BuiltInAccess & Scope &
-      CentralConfig,
+    TenantRepository & EdgeGroupRepository & ChallengeSettingsService & JwksRepository & PermissionRepository & RoleRepository & BuiltInAccess &
+      Scope & CentralConfig,
     Throwable,
     TenantService,
   ] =
@@ -56,11 +56,12 @@ object TenantService:
         ReloadingCache.make[Vector[TenantRecord]](config.configurationCacheRefreshInterval),
       )
     )
-      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _))
+      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _))
 
   class Impl(
       cache: ReloadingCache[Vector[TenantRecord]],
       tenantRepository: TenantRepository,
+      edgeGroupRepository: EdgeGroupRepository,
       challengeSettingsService: ChallengeSettingsService,
       jwksRepository: JwksRepository,
       permissionRepository: PermissionRepository,
@@ -108,7 +109,8 @@ object TenantService:
             s"tenant '${request.id}' already exists with securityProfile ${current.securityProfile}, " +
               "which cannot be changed after the tenant is created",
           ))
-        _ <- tenantRepository.createTenant(request.id, request.description, request.edgeId.map(EdgeId(_)))
+        _ <- servedByOperator(request.edgeGroupId)
+        _ <- tenantRepository.createTenant(id = request.id, description = request.description, edgeGroupId = request.edgeGroupId)
         // A tenant that has settings exists: calling this again does not touch what an administrator changed there, neither the
         // settings nor the roles and permissions. A creation that failed before its settings were written has none, and a call
         // finishes it.
@@ -132,7 +134,19 @@ object TenantService:
     override def updateTenant(
         request: UpdateTenantRequest,
     ): Task[Unit] =
-      tenantRepository.updateTenant(request.id, request.description, request.edgeId.map(EdgeId(_)))
+      servedByOperator(request.edgeGroupId) *>
+        tenantRepository.updateTenant(id = request.id, description = request.description, edgeGroupId = request.edgeGroupId)
+
+    /** A tenant is served by one of the operator's own groups of edges (#557). A partner's group is refused: its edges
+      * read nothing of a tenant from central, so naming it would leave the tenant served by no edge while saying
+      * otherwise. */
+    private def servedByOperator(edgeGroupId: Option[EdgeGroupId]): Task[Unit] =
+      ZIO.foreachDiscard(edgeGroupId): id =>
+        edgeGroupRepository.find(id).flatMap:
+          case None => ZIO.fail(BadRequest(s"edge group '$id' does not exist"))
+          case Some(group) if group.kind != EdgeGroupKind.FirstParty =>
+            ZIO.fail(BadRequest(s"edge group '$id' is a partner's: a tenant is served by one of the operator's own groups"))
+          case Some(_) => ZIO.unit
 
     override def sync(): Task[Unit] =
       for

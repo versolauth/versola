@@ -4,20 +4,21 @@ import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.TestClients
 import versola.central.audit.{AuditHook, TestAuditHook}
-import versola.central.configuration.clients.OAuthClientService
-import versola.central.configuration.permissions.PermissionService
-import versola.central.configuration.roles.RoleService
-import versola.central.users.UserService
 import versola.central.configuration.*
 import versola.central.configuration.clients.ClientId
+import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeGroup
 import versola.central.configuration.edges.EdgeGroupKind
 import versola.central.configuration.edges.{EdgeId, EdgeRecord, EdgeService}
+import versola.central.configuration.permissions.PermissionService
+import versola.central.configuration.roles.RoleService
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellRegistry
+import versola.central.users.UserService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, Observability, RateLimitWindow}
-import versola.util.{Base64Url, JWT, RsaKeyPair, Secret, SecurityService}
+import versola.util.{Base64, Base64Url, JWT, RsaKeyPair, Secret, SecureRandom, SecurityService}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -179,17 +180,8 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val tracingLayer: ULayer[Tracing] =
     ZLayer.make[Tracing](Tracing.live(logAnnotated = false), OpenTelemetry.contextZIO, ZLayer.succeed(api.OpenTelemetry.noop().getTracer("test")))
 
-  private val securityLayer: ULayer[SecurityService] =
-    ZLayer.succeed(new SecurityService:
-      override def encryptAes256(data: Array[Byte], key: javax.crypto.SecretKey) = ZIO.succeed(data)
-      override def decryptAes256(data: Array[Byte], key: javax.crypto.SecretKey) = ZIO.succeed(data)
-      override def encryptRsa(data: Array[Byte], key: java.security.PublicKey) = ZIO.dieMessage("Unused in test")
-      override def decryptRsa(data: Array[Byte], key: java.security.PrivateKey) = ZIO.dieMessage("Unused in test")
-      override def mac(secret: versola.util.Secret, key: Array[Byte]) = ZIO.dieMessage("Unused in test")
-      override def hashPassword(password: versola.util.Secret, salt: versola.util.Salt, pepper: versola.util.Secret.Bytes16) =
-        ZIO.dieMessage("Unused in test")
-      override def generateRsaKeyPair = ZIO.dieMessage("Unused in test")
-      override def generateEcKeyPair = ZIO.dieMessage("Unused in test"))
+  /** The real one: the secrets of a sync answer are encrypted to a key, and the tests open them with the private half. */
+  private val securityLayer: ULayer[SecurityService] = ZLayer.make[SecurityService](SecureRandom.live, SecurityService.live)
 
   private def controllerTestCase(
       description: String,
@@ -211,7 +203,9 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             (ResourceController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
                 ZEnvironment[OAuthClientService](clients) ++ ZEnvironment[PermissionService](permissions) ++
                 TestAuditHook.silent,
             ),
@@ -232,6 +226,10 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
         verifyResult <- verify(response, service)
       yield assertTrue(response.status == expectedStatus) && verifyResult
     }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging
+
+  /** What `auth` does with a secret of the registry: opens it with the private half of the key it asked with. */
+  private def opened(value: String, security: SecurityService, key: RsaKeyPair): Task[Array[Byte]] =
+    ZIO.attempt(Base64.urlDecode(value)).flatMap(security.decryptRsaHybrid(_, key.privateKey))
 
   private def decodeJsonBody[A: JsonDecoder](response: Response): Task[A] =
     response.body.asString
@@ -424,6 +422,28 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (_, service) => ZIO.succeed(assertTrue(service.updateResource.calls == List(updateRequestBody))),
     ),
     controllerTestCase(
+      description = "create a resource whose id or address another resource already has is 409, not 500",
+      request = Request(
+        method = Method.POST,
+        url = URL.empty / "configuration" / "resources",
+        body = Body.fromString(createRequestBody.toJson),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.createResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.createResource.calls == List(createRequestBody))),
+    ),
+    controllerTestCase(
+      description = "change a resource to an address another resource of the tenant already has is 409, not 500",
+      request = Request(
+        method = Method.PUT,
+        url = URL.empty / "configuration" / "resources",
+        body = Body.fromString(updateRequestBody.toJson),
+      ).addHeader(Header.ContentType(MediaType.application.json)),
+      expectedStatus = Status.Conflict,
+      setup = service => service.updateResource.succeedsWith(Left(ResourceValidationError.ResourceConflict)),
+      verify = (_, service) => ZIO.succeed(assertTrue(service.updateResource.calls == List(updateRequestBody))),
+    ),
+    controllerTestCase(
       description = "delete resource",
       request = Request(
         method = Method.DELETE,
@@ -470,7 +490,7 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.Conflict,
       setup = service => service.rotateSecret.failsWith(ResourceService.SecretRotationInProgress),
     ),
-    test("registry scopes resources to the edge in an edge-issued internal token") {
+    test("registry is auth's: an edge-issued internal token is refused, and no resource is read for it") {
       for
         client <- ZIO.service[Client]
         service = stub[ResourceService]
@@ -480,7 +500,7 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
         token <- JWT.serialize(
           JWT.Claims("edge", "edge", List("central"), Json.Obj()),
           1.minute,
-          JWT.Signature.Asymmetric(JWT.Algorithm.RS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
+          JWT.Signature.Asymmetric(JWT.Algorithm.PS256, edgeKeyPair.keyId, edgeKeyPair.privateKey),
           headers = Map("edge_id" -> edgeId.toString),
         )
         _ <- edgeService.find.succeedsWith(Some(edgeRecord))
@@ -489,7 +509,9 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
                 ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
@@ -498,13 +520,8 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Request.get(URL.empty / "configuration" / "resources" / "registry")
             .addHeader(Header.Authorization.Bearer(token)),
         )
-        payload <- decodeJsonBody[GetResourcesRegistryResponse](response)
-      yield assertTrue(
-        response.status == Status.Ok,
-        service.getResourcesForSync.calls == List(Some(edgeId)),
-        payload.resources.map(_.resourceId) == resourceRecords.map(_.resourceId),
-      )
-    }.provideSomeLayer(TestClient.layer),
+      yield assertTrue(response.status == Status.Unauthorized, service.getResourcesForSync.calls.isEmpty)
+    }.provideSomeLayer(TestClient.layer) @@ TestAspect.silentLogging,
     test("registry exposes the auth resource secret only") {
       for
         client <- ZIO.service[Client]
@@ -515,7 +532,7 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
         token <- JWT.serialize(
           JWT.Claims("auth", "auth", List("central"), Json.Obj()),
           1.minute,
-          JWT.Signature.Symmetric(config.secretKey),
+          TestCentralConfig.authSignature,
         )
         _ <- service.getResourcesForSync.succeedsWith(Vector(
           resourceRecords.head.copy(secret = Some(previousSyncSecret)),
@@ -525,7 +542,9 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
                 ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
@@ -535,9 +554,15 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
             .addHeader(Header.Authorization.Bearer(token)),
         )
         payload <- decodeJsonBody[GetResourcesRegistryResponse](response)
+        authSecret <-
+          ZIO.foreach(payload.authResourceSecret)(opened(_, security.get[SecurityService], TestCentralConfig.authKeyPair)).map(_.map(_.toList))
+        foreignAttempt <-
+          ZIO.foreach(payload.authResourceSecret.toList)(opened(_, security.get[SecurityService], TestCentralConfig.foreignKeyPair).either)
       yield assertTrue(
         response.status == Status.Ok,
-        payload.authResourceSecret.contains(Base64Url.encode(syncSecret)),
+        authSecret.contains(syncSecret.toList),
+        // encrypted to the caller's key: no other key opens it
+        foreignAttempt.forall(_.isLeft),
         payload.authResourcePreviousSecret.isEmpty,
       )
     }.provideSomeLayer(TestClient.layer),
@@ -553,7 +578,7 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
         token <- JWT.serialize(
           JWT.Claims("auth", "auth", List("central"), Json.Obj()),
           1.minute,
-          JWT.Signature.Symmetric(config.secretKey),
+          TestCentralConfig.authSignature,
         )
         _ <- service.getResourcesForSync.succeedsWith(Vector(
           resourceRecords.head.copy(
@@ -566,7 +591,9 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             ResourceController.routes.provideEnvironment(
               ZEnvironment[ResourceService](service) ++ ZEnvironment[CentralConfig](config) ++ tracing ++ security ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](stub[RoleService]) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[RoleService](
+                  stub[RoleService],
+                ) ++ ZEnvironment[UserService](stub[UserService]) ++
                 ZEnvironment[OAuthClientService](stub[OAuthClientService]) ++ ZEnvironment[PermissionService](stub[PermissionService]),
             ),
           ),
@@ -576,10 +603,17 @@ object ResourceControllerSpec extends ZIOSpecDefault, ZIOStubs:
             .addHeader(Header.Authorization.Bearer(token)),
         )
         payload <- decodeJsonBody[GetResourcesRegistryResponse](response)
+        authSecret <-
+          ZIO.foreach(payload.authResourceSecret)(opened(_, security.get[SecurityService], TestCentralConfig.authKeyPair)).map(_.map(_.toList))
+        authPrevious <- ZIO.foreach(payload.authResourcePreviousSecret)(opened(
+          _,
+          security.get[SecurityService],
+          TestCentralConfig.authKeyPair,
+        )).map(_.map(_.toList))
       yield assertTrue(
         response.status == Status.Ok,
-        payload.authResourceSecret.contains(Base64Url.encode(syncSecret)),
-        payload.authResourcePreviousSecret.contains(Base64Url.encode(previousSyncSecret)),
+        authSecret.contains(syncSecret.toList),
+        authPrevious.contains(previousSyncSecret.toList),
       )
     }.provideSomeLayer(TestClient.layer),
   )

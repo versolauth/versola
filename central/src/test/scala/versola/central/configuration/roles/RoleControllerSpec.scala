@@ -1,16 +1,17 @@
 package versola.central.configuration.roles
 
-import versola.central.configuration.permissions.PermissionService
-import versola.central.configuration.clients.OAuthClientService
-import versola.central.TestClients
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.TestClients
 import versola.central.audit.{AuditHook, TestAuditHook}
 import versola.central.configuration.*
+import versola.central.configuration.clients.OAuthClientService
 import versola.central.configuration.edges.EdgeService
 import versola.central.configuration.permissions.Permission
+import versola.central.configuration.permissions.PermissionService
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellRegistry
 import versola.central.users.UserService
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
@@ -97,7 +98,9 @@ object RoleControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             (RoleController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[RoleService](service) ++ tracing ++ ZEnvironment[CentralConfig](config) ++
-                ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](resourceService) ++
+                ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[EdgeService](edgeService) ++ ZEnvironment[ResourceService](
+                  resourceService,
+                ) ++
                 ZEnvironment[UserService](stub[UserService]) ++ ZEnvironment[OAuthClientService](clients) ++
                 ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,
             ),

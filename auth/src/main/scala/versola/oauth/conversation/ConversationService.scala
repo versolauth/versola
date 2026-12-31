@@ -40,15 +40,17 @@ import versola.oauth.conversation.model.{AuthId, CodeAlternative, ConversationRe
 import versola.oauth.conversation.otp.OtpService
 import versola.oauth.conversation.otp.model.SubmitOtpResult
 import versola.oauth.model.{AuthorizationCode, AuthorizationCodeRecord, UserAgentData}
+import versola.oauth.revocation.{RevocationCause, RevocationTerms}
 import versola.oauth.session.model.{ClientEntry, PriorSession, PublicSessionId, SessionId, SessionRecord, UserAgentDetails, UserAgentId}
 import versola.oauth.session.{SessionRepository, UserAgentRepository}
 import versola.oauth.token.AuthorizationCodeRepository
 import versola.oauth.userinfo.UserInfoService
 import versola.user.model.{Login, UserId, UserRecord}
-import versola.user.{UserRepository, UserService}
+import versola.user.move.DepartureRefusal
+import versola.user.{UserDirectory, UserRepository, UserService}
 import versola.util.audit.{AuditDraft, AuditEvents, AuditOutcome}
 import versola.util.http.Observability
-import versola.util.{AuthPropertyGenerator, Base64, CoreConfig, Email, MAC, Phone, Secret, SecureRandom, SecurityService}
+import versola.util.{AuthPropertyGenerator, Base64, CoreConfig, Email, MAC, Phone, RoutingKey, Secret, SecureRandom, SecurityService}
 import zio.*
 import zio.prelude.NonEmptyList
 
@@ -64,6 +66,17 @@ trait ConversationService:
     * plain send.
     */
   def prepareInitialOtp(
+      authId: AuthId,
+      conversation: ConversationRecord,
+      credential: Either[Email, Phone],
+      factorIndex: Int,
+      proof: ProofInput,
+  ): Task[ConversationResult.Render]
+
+  /** The page's ask for another code. Until `otpResendAfter` has passed since the last code went out (or was faked), nothing is
+    * sent and nothing is counted: the answer is the same page, which shows what is left of the wait. After that it is
+    * [[prepareInitialOtp]]. A step that is still pending has had no code yet and is not held here. */
+  def resendOtp(
       authId: AuthId,
       conversation: ConversationRecord,
       credential: Either[Email, Phone],
@@ -99,7 +112,7 @@ trait ConversationService:
   ): Task[ConversationResult]
 
   /** Authenticate a login+password submission from the combined credential form.
-    * Looks up the user by login, verifies the password, and advances the conversation.
+    * Verifies the password of `found`, the user the caller read by `login` (none when there is no such user), and advances the conversation.
     * On failure re-renders the Credential step with `loginFailed = true`.
     */
   def checkLoginPassword(
@@ -107,6 +120,7 @@ trait ConversationService:
       conversation: ConversationRecord,
       login: Login,
       password: Password,
+      found: Option[UserRecord],
   ): Task[ConversationResult]
 
   /** Sets a new permanent password after the user authenticated with a temporary one.
@@ -234,13 +248,17 @@ trait ConversationService:
 
   /** Create the account after the entry credential has been verified and before account-bound
     * setup such as password or passkey enrollment.
+    *
+    * @param handed the verification was made by another cell and sealed to this one: the account may only be created, and a credential
+    *   that is held already is [[RegistrationEntry.Refused]] with nothing written
     */
   def registerVerifiedUser(
       authId: AuthId,
       conversation: ConversationRecord,
       flow: RegistrationFlow,
       credential: Either[Email, Phone],
-  ): Task[RegistrationEntry | ConversationResult.WriteConflict.type]
+      handed: Boolean,
+  ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type]
 
   /** Overwrite the conversation step to AccessDenied and return the render result. */
   def accessDenied(authId: AuthId, conversation: ConversationRecord): Task[ConversationResult.Render]
@@ -252,38 +270,85 @@ object RegistrationEntry:
   /** The user is positioned on the first registration step. */
   case class Registering(conversation: ConversationRecord) extends RegistrationEntry
 
+  /** The directory refused the registration because this cell does not take users and nobody holds the address.
+    *
+    * @param home the cell that takes it; `None` when no cell takes users
+    */
+  case class NotTaking(home: Option[RoutingKey.CellId]) extends RegistrationEntry
+
+  /** A registration handed in by another cell would not have created a user: the credential is held already. Nothing was written.
+    *
+    * @param reason for the error record, never a credential
+    */
+  case class Refused(reason: String) extends RegistrationEntry
+
+  /** The address is held by a user of another cell: it was nobody's when it was typed here, and was claimed there before its code was
+    * confirmed. Nothing was written.
+    *
+    * @param home the cell that holds the user
+    */
+  case class HeldElsewhere(home: RoutingKey.CellId) extends RegistrationEntry
+
 object ConversationService:
-  /** What the event log names the SMS budget as when, in `shadow`, it would have refused a code that went out. */
+  /** What the event log names the SMS budget as when it refused a code, or, in `shadow`, would have refused one that went out. */
   private val SmsBudgetRule = "sms_budget"
+
+  /** What the event log names the tenant's own limit on requests for a code as, so that a refusal by it can be told from one by
+    * the budget: both are `throttled`. It is not a decision of the antifraud engine, so the event carries no action for it. */
+  private val TenantLimitRule = "tenant_otp_request"
 
   /** Built from the services by name: `ZLayer.fromFunction` takes at most 22 arguments, and the constructor has more. */
   def live =
     ZLayer.fromZIO:
       for
-      otpService <- ZIO.service[OtpService]
-      passwordService <- ZIO.service[PasswordService]
-      conversationRepository <- ZIO.service[ConversationRepository]
-      userRepository <- ZIO.service[UserRepository]
-      authorizationCodeRepository <- ZIO.service[AuthorizationCodeRepository]
-      sessionRepository <- ZIO.service[SessionRepository]
-      authPropertyGenerator <- ZIO.service[AuthPropertyGenerator]
-      securityService <- ZIO.service[SecurityService]
-      userInfoService <- ZIO.service[UserInfoService]
-      config <- ZIO.service[CoreConfig]
-      submissionLimiter <- ZIO.service[SubmissionLimiter]
-      webAuthnService <- ZIO.service[WebAuthnService]
-      passkeyRepository <- ZIO.service[PasskeyRepository]
-      configService <- ZIO.service[OAuthConfigurationService]
-      acrResolutionService <- ZIO.service[AcrResolutionService]
-      userAgentRepository <- ZIO.service[UserAgentRepository]
-      secureRandom <- ZIO.service[SecureRandom]
-      userService <- ZIO.service[UserService]
-      consentService <- ZIO.service[ConsentService]
-      antifraudEvents <- ZIO.service[AntifraudEvents]
-      challengeVerifier <- ZIO.service[ChallengeVerifier]
-      codeAlternatives <- ZIO.service[CodeAlternativeService]
-      audit <- ZIO.service[AuditEvents]
-      yield Impl(otpService, passwordService, conversationRepository, userRepository, authorizationCodeRepository, sessionRepository, authPropertyGenerator, securityService, userInfoService, config, submissionLimiter, webAuthnService, passkeyRepository, configService, acrResolutionService, userAgentRepository, secureRandom, userService, consentService, antifraudEvents, challengeVerifier, codeAlternatives, audit)
+        otpService <- ZIO.service[OtpService]
+        passwordService <- ZIO.service[PasswordService]
+        conversationRepository <- ZIO.service[ConversationRepository]
+        userRepository <- ZIO.service[UserRepository]
+        authorizationCodeRepository <- ZIO.service[AuthorizationCodeRepository]
+        sessionRepository <- ZIO.service[SessionRepository]
+        authPropertyGenerator <- ZIO.service[AuthPropertyGenerator]
+        securityService <- ZIO.service[SecurityService]
+        userInfoService <- ZIO.service[UserInfoService]
+        config <- ZIO.service[CoreConfig]
+        submissionLimiter <- ZIO.service[SubmissionLimiter]
+        webAuthnService <- ZIO.service[WebAuthnService]
+        passkeyRepository <- ZIO.service[PasskeyRepository]
+        configService <- ZIO.service[OAuthConfigurationService]
+        acrResolutionService <- ZIO.service[AcrResolutionService]
+        userAgentRepository <- ZIO.service[UserAgentRepository]
+        secureRandom <- ZIO.service[SecureRandom]
+        userService <- ZIO.service[UserService]
+        consentService <- ZIO.service[ConsentService]
+        antifraudEvents <- ZIO.service[AntifraudEvents]
+        challengeVerifier <- ZIO.service[ChallengeVerifier]
+        codeAlternatives <- ZIO.service[CodeAlternativeService]
+        audit <- ZIO.service[AuditEvents]
+      yield Impl(
+        otpService,
+        passwordService,
+        conversationRepository,
+        userRepository,
+        authorizationCodeRepository,
+        sessionRepository,
+        authPropertyGenerator,
+        securityService,
+        userInfoService,
+        config,
+        submissionLimiter,
+        webAuthnService,
+        passkeyRepository,
+        configService,
+        acrResolutionService,
+        userAgentRepository,
+        secureRandom,
+        userService,
+        consentService,
+        antifraudEvents,
+        challengeVerifier,
+        codeAlternatives,
+        audit,
+      )
 
   class Impl(
       otpService: OtpService,
@@ -311,6 +376,17 @@ object ConversationService:
       audit: AuditEvents,
   ) extends ConversationService:
     export conversationRepository.find
+
+    /** A write of the user's rows that the repository refused because the user's move began after the router's check (versolauth/versola#1051):
+      * the step is the one that check renders, "service unavailable", and the user, leaving or gone, is the one nothing is written for.
+      * (A step that has taken the conversation off the shelf before it writes, as the sign-in's last one does, leaves it gone: the
+      * person starts the sign-in again.) */
+    private def renderAway[A <: ConversationResult](
+        effect: IO[Throwable | DepartureRefusal, A],
+    ): Task[A | ConversationResult.ServiceUnavailable.type] =
+      effect.catchAll:
+        case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+        case failure: Throwable => ZIO.fail(failure)
 
     /** Step-up conversations (an existing session re-verified toward a target ACR) throttle under
       * their own challenge types, so their attempts stay out of the regular sign-in budget.
@@ -456,6 +532,8 @@ object ConversationService:
         credential: Either[Email, Phone],
         factorIndex: Int,
         decision: Decision,
+        // Set once a real code has gone out: the destination's count, held since the decision, then stands (see `decideAndSend`).
+        codeSent: Ref[Boolean],
         // A `Block` whose answer is the code page, nothing sent, because the person has a way past the code (see
         // [[CodeAlternativeService]]): a fake send for a refused request, so that the page cannot be told from the page of
         // a request that was let through.
@@ -489,10 +567,13 @@ object ConversationService:
               case Left(_) => ZIO.succeed(SmsBudget.Decision.Allowed)
             allowed = budget != SmsBudget.Decision.Refused
             // In shadow a closed range sends the code all the same, and the event says what the budget would have done.
-            recorded =
-              if budget == SmsBudget.Decision.WouldRefuse then
+            // A refusal says what refused, as the shadow of one does: without the rule a closed range reads like the tenant's limit.
+            recorded = budget match
+              case SmsBudget.Decision.WouldRefuse =>
                 decision.copy(wouldAction = DecisionAction.Block, firedRules = decision.firedRules :+ SmsBudgetRule)
-              else decision
+              case SmsBudget.Decision.Refused =>
+                decision.copy(action = DecisionAction.Block, wouldAction = DecisionAction.Block, firedRules = decision.firedRules :+ SmsBudgetRule)
+              case SmsBudget.Decision.Allowed => decision
             sentOut <- Ref.make(false)
             giveBack = ZIO.foreachDiscard(credential.toOption.filter(_ => charged))(phone =>
               antifraudEvents.releaseSms(conversation.clientId, phone, chargedAt),
@@ -521,7 +602,7 @@ object ConversationService:
                       // The flag goes up in the same uninterruptible step in which the send is known to have
                       // succeeded, so an interruption cannot fall between the two and give back a code that went.
                       ZIO.uninterruptibleMask(sending =>
-                        sending(sendTimed(sentStep, credential, authId, conversation)) <* sentOut.set(true),
+                        sending(sendTimed(sentStep, credential, authId, conversation)) <* sentOut.set(true) <* codeSent.set(!sentStep.isFake),
                       )
                         .tapBoth(
                           _ => otpRequested(authId, conversation, credential, AntifraudOutcome.provider_error, Some(recorded)),
@@ -535,6 +616,26 @@ object ConversationService:
                 .onExit(_ => ZIO.unlessZIO(sentOut.get)(giveBack))
           yield rendered
       yield result2
+
+    override def resendOtp(
+        authId: AuthId,
+        conversation: ConversationRecord,
+        credential: Either[Email, Phone],
+        factorIndex: Int,
+        proof: ProofInput,
+    ): Task[ConversationResult.Render] =
+      conversation.step match
+        case otp: ConversationStep.Otp if !otp.pending =>
+          for
+            settings <- configService.getOtpSettings(conversation.clientId)
+            now <- Clock.instant
+            // In whole seconds, as the page counts what is left (see `ConversationRenderService`): the button and this agree.
+            waited = otp.lastSentAt.forall(sentAt => now.getEpochSecond - sentAt.getEpochSecond >= settings.resendAfter.toLong)
+            result <-
+              if waited then prepareInitialOtp(authId, conversation, credential, factorIndex, proof)
+              else ZIO.succeed(ConversationResult.RenderStep(otp): ConversationResult.Render)
+          yield result
+        case _ => prepareInitialOtp(authId, conversation, credential, factorIndex, proof)
 
     override def prepareInitialOtp(
         authId: AuthId,
@@ -606,7 +707,13 @@ object ConversationService:
           case denied => ZIO.succeed(denied)
         result <- requestStatus match
           case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
-            otpRequested(authId, conversation, credential, AntifraudOutcome.throttled) *>
+            otpRequested(
+              authId,
+              conversation,
+              credential,
+              AntifraudOutcome.throttled,
+              Some(Decision(action = DecisionAction.Allow, score = 0, firedRules = List(TenantLimitRule))),
+            ) *>
               accessDenied(authId, conversation)
           case LimitStatus.Allowed => decideAndSend(authId, conversation, credential, factorIndex, proof, verdict, paid, waited)
       yield result
@@ -638,10 +745,32 @@ object ConversationService:
         waited: Boolean,
     ): Task[ConversationResult.Render] =
       val solved = verdict.contains(ChallengeResult.Passed)
+      // The decision counts the destination before it judges (see `AntifraudEvents.decideOtpRequest`). From there to the send nothing may
+      // leave that count standing for a code that did not go out: a refusal, a challenge, a fake, an error and an interruption all give
+      // it back, which is why the stretch is entered uninterruptibly and the return is the exit of what follows.
+      ZIO.uninterruptibleMask: restore =>
+        for
+          codeSent <- Ref.make(false)
+          // A request that was paid for is the one already counted, made again; a wrong or forged answer is not, or any
+          // request could opt out of the counters by attaching one.
+          decision <- antifraudEvents.decideOtpRequest(conversation.clientId, conversation.userAgent, credential, repeated = paid)
+          result <- restore(judged(authId, conversation, credential, factorIndex, proof, verdict, waited, solved, decision, codeSent))
+            .onExit(_ => ZIO.unlessZIO(codeSent.get)(antifraudEvents.otpNotSent(credential)))
+        yield result
+
+    private def judged(
+        authId: AuthId,
+        conversation: ConversationRecord,
+        credential: Either[Email, Phone],
+        factorIndex: Int,
+        proof: ProofInput,
+        verdict: Option[ChallengeResult],
+        waited: Boolean,
+        solved: Boolean,
+        decision: Decision,
+        codeSent: Ref[Boolean],
+    ): Task[ConversationResult.Render] =
       for
-        // A request that was paid for is the one already counted, made again; a wrong or forged answer is not, or any
-        // request could opt out of the counters by attaching one.
-        decision <- antifraudEvents.decideOtpRequest(conversation.clientId, conversation.userAgent, credential, repeated = paid)
         result <-
           if decision.action == DecisionAction.Block then
             // Where the code page offers a passkey, a refused send is answered as a send: the code page, nothing sent, as
@@ -658,12 +787,12 @@ object ConversationService:
               codeAlternatives.available(conversation).flatMap:
                 case Nil =>
                   otpRequested(authId, conversation, credential, AntifraudOutcome.blocked, Some(decision)) *> accessDenied(authId, conversation)
-                case _ => sendInitialOtp(authId, conversation, credential, factorIndex, decision, withheld = true)
+                case _ => sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent, withheld = true)
           else if decision.action != DecisionAction.Challenge then
-            sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+            sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           else if solved then
             challengeStep(authId, conversation, credential, AntifraudOutcome.challenge_passed, decision, level = None) *>
-              sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+              sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           // A challenge paid by waiting: the code goes out, as the ask of a request that did the work would have sent it.
           else if waited then
             challengeStep(
@@ -675,8 +804,8 @@ object ConversationService:
               level = None,
               kind = ChallengeVerifier.PauseKind,
             ) *>
-              sendInitialOtp(authId, conversation, credential, factorIndex, decision)
-          else challenge(authId, conversation, credential, factorIndex, decision, proof, verdict)
+              sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
+          else challenge(authId, conversation, credential, factorIndex, decision, proof, verdict, codeSent)
       yield result
 
     private def pending(conversation: ConversationRecord): Boolean =
@@ -772,6 +901,7 @@ object ConversationService:
         decision: Decision,
         proof: ProofInput,
         verdict: Option[ChallengeResult],
+        codeSent: Ref[Boolean],
     ): Task[ConversationResult.Render] =
       // The conversation's count, which `settle` got when the answer was wrong; an answer that came after a right one
       // (or a request that gave none) goes by what the conversation has.
@@ -785,7 +915,7 @@ object ConversationService:
       for
         _ <- ZIO.when(wrongNow)(challengeStep(authId, conversation, credential, AntifraudOutcome.challenge_failed, decision, level = None))
         result <-
-          if !challengeVerifier.enabled then sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+          if !challengeVerifier.enabled then sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
           else if attempts >= challengeVerifier.maxAttempts then refuse
           else if proof == ProofInput.NoScript then leavePending(authId, conversation, credential, factorIndex, decision)
           else
@@ -793,7 +923,7 @@ object ConversationService:
               case Some(challenge) =>
                 challengeStep(authId, conversation, credential, AntifraudOutcome.challenged, decision, Some(challenge.level))
                   .as(ConversationResult.Challenged(challenge): ConversationResult.Render)
-              case None => sendInitialOtp(authId, conversation, credential, factorIndex, decision)
+              case None => sendInitialOtp(authId, conversation, credential, factorIndex, decision, codeSent)
       yield result
 
     override def prepareInitialPassword(
@@ -881,7 +1011,7 @@ object ConversationService:
 
             case SubmitOtpResult.Success =>
               // A right code spends none of the budget.
-              submissionLimiter.refund(charges) *> Clock.instant.flatMap: now =>
+              submissionLimiter.refund(charges) *> renderAway(Clock.instant.flatMap: now =>
                 val otpType = conversation.authFlow.otpType
                 val otpMethods = Set(AuthMethodRef.otp) ++ Option.when(otpType == OtpType.sms)(AuthMethodRef.sms)
                 for
@@ -901,7 +1031,7 @@ object ConversationService:
                       otpChecked(authId, conversation, AntifraudOutcome.verified)
                         .as(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
                     else Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
-                yield result
+                yield result)
 
     override def preparePasswordStep(
         authId: AuthId,
@@ -1002,10 +1132,11 @@ object ConversationService:
         conversation: ConversationRecord,
         login: Login,
         password: Password,
+        found: Option[UserRecord],
     ): Task[ConversationResult] =
       conversation.step match
         case cred: ConversationStep.Credential if !cred.passkeyOnly =>
-          userRepository.findByLogin(login).flatMap:
+          found match
             case None =>
               // The password is hashed all the same: the time of the answer must not say that the login does not exist.
               passwordService.verifyUnknownUser(password) *>
@@ -1016,7 +1147,11 @@ object ConversationService:
               val userSubject = user.id.toString
               Observability.setUserId(userSubject) *>
                 // The attempt is charged before the password is looked at, as in `checkPassword`.
-                submissionLimiter.acquireAll(conversation.clientId, List(login, userSubject), throttleType(conversation, ChallengeType.PasswordSubmit)).flatMap:
+                submissionLimiter.acquireAll(
+                  conversation.clientId,
+                  List(login, userSubject),
+                  throttleType(conversation, ChallengeType.PasswordSubmit),
+                ).flatMap:
                   case Acquisition.Denied(LimitStatus.RateLimited(_)) =>
                     auditStep(authId, conversation, "password", AuditOutcome.denied, Some("throttled"), Some(user.id)) *>
                       renderStep(authId, conversation, cred.copy(loginFailed = true))
@@ -1074,7 +1209,7 @@ object ConversationService:
       )
       renderStep(authId, conversation, setPasswordStep)
 
-    private def createUserAgent(data: UserAgentData, ttl: Duration): Task[UserAgentId] =
+    private def createUserAgent(data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, UserAgentId] =
       for
         newId <- secureRandom.nextUUIDv7.map(UserAgentId(_))
         _ <- userAgentRepository.create(newId, data, ttl)
@@ -1144,8 +1279,10 @@ object ConversationService:
                 Observability.setError("invalid_consent", Some(reason)) *>
                   renderStep(authId, conversation, consentStep.copy(invalidGrant = true))
               case Right(grantedScope) =>
-                consentService.grant(userId, client, grantedScope) *>
-                  issueCode(authId, conversation.copy(grantedScope = Some(grantedScope)), userId)
+                renderAway(
+                  consentService.grant(userId, client, grantedScope) *>
+                    issueCode(authId, conversation.copy(grantedScope = Some(grantedScope)), userId),
+                )
 
     private def issueCode(
         authId: AuthId,
@@ -1205,26 +1342,28 @@ object ConversationService:
         // If the cookie's user-agent row is gone (e.g. expired and swept by the cleanup
         // job), touch returns false: fall back to creating a fresh row instead of
         // referencing a dangling id, which would violate sso_sessions' FK on user_agents.
-        userAgentId <- conversation.userAgentCookie match
+        // The device is a row that travels with the user, so it is written under the fence, after the conversation is taken (below).
+        resolveUserAgent = conversation.userAgentCookie match
           case Some(cookie) =>
             userAgentRepository.touch(cookie.id, userAgentData, userAgentTtl).flatMap:
               case true => ZIO.succeed(cookie.id)
               case false => createUserAgent(userAgentData, userAgentTtl)
           case None =>
             createUserAgent(userAgentData, userAgentTtl)
-        session = SessionRecord(
-          userId = userId,
-          clients = List(ClientEntry(conversation.clientId, now)),
-          userAgentId = userAgentId,
-          createdAt = now,
-          amr = conversation.amr,
-          publicId = publicSessionId,
-          expiresAt = now.plusSeconds(sessionTtl.toSeconds),
-        )
         codeMac <- securityService.mac(Secret(code), config.security.authCodesSecret)
         claimed <- conversationRepository.delete(authId, conversation.version)
         result <- if claimed then
-          for
+          renderAway(for
+            userAgentId <- resolveUserAgent
+            session = SessionRecord(
+              userId = userId,
+              clients = List(ClientEntry(conversation.clientId, now)),
+              userAgentId = userAgentId,
+              createdAt = now,
+              amr = conversation.amr,
+              publicId = publicSessionId,
+              expiresAt = now.plusSeconds(sessionTtl.toSeconds),
+            )
             _ <- Observability.setSessionId(publicSessionId)
             _ <- Observability.setUserAgentId(userAgentId.toString)
             _ <- authorizationCodeRepository.create(codeMac, record, 1.minute)
@@ -1238,12 +1377,11 @@ object ConversationService:
             // user's login (an account switch, which the credential card allows) must not do. The
             // previous user's tokens are expired instead.
             // The prior session's user was recorded when /authorize looked that session up.
-            priorSession = conversation.priorSessionId.map: prior =>
+            // Another user's session ends for good, and the access tokens issued under it with it (see [[PriorSession.Invalidate]]).
+            priorSession <- ZIO.foreach(conversation.priorSessionId): prior =>
               val sameUser = conversation.priorSessionUserId.contains(userId)
-              if conversation.hasOfflineAccess && sameUser then
-                PriorSession.MigrateTokens(prior, amr, now, conversation.targetAcr)
-              else
-                PriorSession.Invalidate(prior)
+              if conversation.hasOfflineAccess && sameUser then ZIO.succeed(PriorSession.MigrateTokens(prior, amr, now, conversation.targetAcr))
+              else configService.accessTokenTtls.map(ttls => PriorSession.Invalidate(prior, RevocationTerms.widest(RevocationCause.Superseded, ttls)))
             _ <- sessionRepository.create(sessionIdMac, session, sessionTtl, sessionIdleTtl, priorSession)
             _ <- audit.log(
               AuditDraft(
@@ -1276,7 +1414,7 @@ object ConversationService:
             idTokenData = idTokenData,
             userAgentId = userAgentId,
             userAgentData = userAgentData,
-          ): ConversationResult.Render
+          ): ConversationResult.Render)
         else
           Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
       yield result
@@ -1444,7 +1582,11 @@ object ConversationService:
           if malformedSubjects.isEmpty then
             failed
           else
-            submissionLimiter.statusForSubjects(conversation.clientId, malformedSubjects, throttleType(conversation, ChallengeType.PasskeyAssertion)).flatMap:
+            submissionLimiter.statusForSubjects(
+              conversation.clientId,
+              malformedSubjects,
+              throttleType(conversation, ChallengeType.PasskeyAssertion),
+            ).flatMap:
               case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
                 accessDenied(authId, conversation)
               case LimitStatus.Allowed =>
@@ -1452,7 +1594,8 @@ object ConversationService:
                   failed
         case Some(credSubject) =>
           val banSubjects = ipSubjectOpt.toList :+ credSubject
-          val resetBoth = resetIp.zipPar(submissionLimiter.reset(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))
+          val resetBoth =
+            resetIp.zipPar(submissionLimiter.reset(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))
           submissionLimiter.statusForSubjects(conversation.clientId, banSubjects, throttleType(conversation, ChallengeType.PasskeyAssertion)).flatMap:
             case LimitStatus.Banned | LimitStatus.RateLimited(_) =>
               auditStep(authId, conversation, "passkey", AuditOutcome.denied, Some("throttled")) *>
@@ -1466,10 +1609,19 @@ object ConversationService:
                     accessDenied(authId, conversation)
                 case Some(settings) =>
                   webAuthnService.finishAssertion(settings, request, response).foldZIO(
-                    { _ =>
-                      auditStep(authId, conversation, "passkey", AuditOutcome.failure, Some("invalid_assertion")) *>
-                        (recordIp.zipPar(submissionLimiter.recordLimit(conversation.clientId, credSubject, throttleType(conversation, ChallengeType.PasskeyAssertion)))) *>
-                        failed
+                    {
+                      // The passkey's user is leaving this cell or has left it, and the usage was not written: not a failed assertion, so no
+                      // failure is counted against the credential.
+                      case WebAuthnError.UserAway(_) =>
+                        Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+                      case _ =>
+                        auditStep(authId, conversation, "passkey", AuditOutcome.failure, Some("invalid_assertion")) *>
+                          (recordIp.zipPar(submissionLimiter.recordLimit(
+                            conversation.clientId,
+                            credSubject,
+                            throttleType(conversation, ChallengeType.PasskeyAssertion),
+                          ))) *>
+                          failed
                     },
                     outcome =>
                       Observability.setUserId(outcome.userId.toString) *>
@@ -1511,7 +1663,7 @@ object ConversationService:
                                 accessDenied(authId, conversation)
                             else
                               (if strictUser then resetBoth else ZIO.unit) *>
-                                Clock.instant.flatMap: now =>
+                                Clock.instant.flatMap { now =>
                                   val keyType = passkeyOpt.fold(AuthMethodRef.swk)(pk =>
                                     if pk.deviceType == CredentialDeviceType.SingleDevice then AuthMethodRef.hwk
                                     else AuthMethodRef.swk,
@@ -1527,9 +1679,11 @@ object ConversationService:
                                     amr = conversation.amr + (PassedAuthFactor.passkey -> PassedFactorRecord(now, passkeyMethods)),
                                   )
                                   auditStep(authId, conversation, "passkey", AuditOutcome.success, userId = Some(outcome.userId)) *>
-                                    conversationRepository.overwrite(authId, updated).flatMap:
-                                    case true => ZIO.succeed(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
-                                    case false => Observability.setError("write_conflict").as(ConversationResult.WriteConflict),
+                                    conversationRepository.overwrite(authId, updated).flatMap {
+                                      case true => ZIO.succeed(ConversationResult.StepPassed(updated.copy(version = updated.version + 1)))
+                                      case false => Observability.setError("write_conflict").as(ConversationResult.WriteConflict)
+                                    }
+                                },
                   )
 
     override def offerPasskeyEnroll(authId: AuthId, conversation: ConversationRecord): Task[ConversationResult.Render] =
@@ -1580,9 +1734,13 @@ object ConversationService:
           Observability.setError("illegal_state", Some("missing user id")) *> accessDenied(authId, conversation)
         case Some(userId) =>
           webAuthnService.finishRegistration(conversation.clientId, userId, enrollStep.request, response, Some(name)).foldZIO(
-            error =>
-              ZIO.logWarning(s"Passkey enrollment failed for user $userId: ${error.getMessage}") *>
-                renderStep(authId, conversation, enrollStep.copy(enrollFailed = true)),
+            {
+              // The user's move began after the router's check: not a failed enrollment, and nothing was written.
+              case WebAuthnError.UserAway(_) => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+              case error =>
+                ZIO.logWarning(s"Passkey enrollment failed for user $userId: ${error.getMessage}") *>
+                  renderStep(authId, conversation, enrollStep.copy(enrollFailed = true))
+            },
             record =>
               audit.log(
                 AuditDraft(
@@ -1628,21 +1786,36 @@ object ConversationService:
         conversation: ConversationRecord,
         flow: RegistrationFlow,
         credential: Either[Email, Phone],
-    ): Task[RegistrationEntry | ConversationResult.WriteConflict.type] =
+        handed: Boolean,
+    ): Task[RegistrationEntry | ConversationResult.WriteConflict.type | ConversationResult.ServiceUnavailable.type] =
       for
         client <- configService.get(conversation.clientId)
-        user <- userService.register(credential, client.tenantId, flow.roleIds)
-        updated = conversation.copy(
-          userId = Some(user.id),
-          userEmail = user.email,
-          userPhone = user.phone,
-          userLogin = user.login,
-          userClaims = Some(user.claims),
+        result <- (if handed then userService.registerHanded(credential, client.tenantId, flow.roleIds)
+                   else userService.register(credential, client.tenantId, flow.roleIds)).foldZIO(
+          {
+            case UserService.HandedRegistrationRefused(reason) => ZIO.succeed(RegistrationEntry.Refused(reason))
+            case UserService.HomeCellElsewhere(home) => ZIO.succeed(RegistrationEntry.HeldElsewhere(home))
+            case UserDirectory.CellNotTaking(home) => ZIO.succeed(RegistrationEntry.NotTaking(Some(home)))
+            case UserDirectory.NoCellTakesUsers => ZIO.succeed(RegistrationEntry.NotTaking(None))
+            // Central did not answer the claim in time: nothing was written, and the registration is refused as for a directory that is not there.
+            case UserDirectory.Timeout => Observability.setError("directory_timeout").as(ConversationResult.ServiceUnavailable)
+            // The credential is held by a user whose move has begun: nothing was written for it.
+            case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
+            case failure: Throwable => ZIO.fail(failure)
+          },
+          user =>
+            val updated = conversation.copy(
+              userId = Some(user.id),
+              userEmail = user.email,
+              userPhone = user.phone,
+              userLogin = user.login,
+              userClaims = Some(user.claims),
+            )
+            conversationRepository.overwrite(authId, updated).map:
+              case true => RegistrationEntry.Registering(updated.copy(version = updated.version + 1))
+              case false => ConversationResult.WriteConflict,
         )
-        written <- conversationRepository.overwrite(authId, updated)
-      yield
-        if written then RegistrationEntry.Registering(updated.copy(version = updated.version + 1))
-        else ConversationResult.WriteConflict
+      yield result
 
     override def setNewPassword(
         conversation: ConversationRecord,
@@ -1667,7 +1840,11 @@ object ConversationService:
               passwordService.setPassword(userId, newPassword, PasswordChangeEffect.Untouched).foldZIO(
                 {
                   case _: versola.oauth.challenge.password.model.PasswordReuseError =>
-                    submissionLimiter.recordLimitAll(conversation.clientId, subjects, throttleType(conversation, ChallengeType.PasswordSubmit)).flatMap:
+                    submissionLimiter.recordLimitAll(
+                      conversation.clientId,
+                      subjects,
+                      throttleType(conversation, ChallengeType.PasswordSubmit),
+                    ).flatMap:
                       case LimitStatus.Banned => accessDenied(authId, conversation)
                       case LimitStatus.RateLimited(_) =>
                         renderStep(
@@ -1688,6 +1865,8 @@ object ConversationService:
                             passwordReused = true,
                           ),
                         )
+                  // The user's move began after the router's check: nothing was stored.
+                  case _: DepartureRefusal => Observability.setError("user_leaving").as(ConversationResult.ServiceUnavailable)
                   case ex: Throwable => ZIO.fail(ex)
                 },
                 _ =>

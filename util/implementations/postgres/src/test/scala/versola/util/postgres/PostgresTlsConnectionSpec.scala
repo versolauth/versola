@@ -35,6 +35,7 @@ object PostgresTlsConnectionSpec extends ZIOSpecDefault:
       connectionTimeout = 5.seconds,
       maxLifetime = Duration.Zero,
       leakDetectionThreshold = Duration.Zero,
+      socketTimeout = None,
       poolMetricsInterval = None,
     )
 

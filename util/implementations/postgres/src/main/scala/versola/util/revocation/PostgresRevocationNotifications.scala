@@ -11,7 +11,8 @@ class PostgresRevocationNotifications(listener: PostgresNotificationListener) ex
 
   override def notifications: Stream[Throwable, RevocationEvent] =
     listener.notifications.mapConcat:
-      case NotificationEvent.Resubscribed =>
+      // A drop is a gap in the feed like a reconnect: the same catch-up from the table closes it.
+      case NotificationEvent.Resubscribed | NotificationEvent.Dropped =>
         List(RevocationEvent.Resubscribed)
       case NotificationEvent.Received(notification) =>
         PostgresRevocationNotifications.parseNotification(notification.getParameter)

@@ -12,6 +12,7 @@ import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.roles.{RoleId, RoleRecord, RoleRepository, RoleService}
 import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.topology.CellRegistry
 import versola.central.users.{UserId, UserService}
 import versola.central.{CentralConfig, TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
@@ -30,7 +31,6 @@ import javax.crypto.spec.SecretKeySpec
 object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
   private val config = TestCentralConfig.config
   private val tenantId = TenantId("tenant-a")
-  private val secretKey = SecretKeySpec(Array.fill(32)(7.toByte), "AES")
 
   private val template =
     OtpTemplateRecord("default", tenantId, Map("en" -> "Code: {{code}}"), purpose = OtpTemplatePurpose.otp, channel = OtpTemplateChannel.sms)
@@ -83,9 +83,9 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
     Runtime.default.unsafe
       .run(
         JWT.serialize(
-          JWT.Claims("a", "b", List("c"), Json.Obj()),
+          JWT.Claims("auth", "auth", List("central"), Json.Obj()),
           1.minute,
-          JWT.Signature.Symmetric(secretKey),
+          TestCentralConfig.authSignature,
         ),
       )
       .getOrThrowFiberFailure()
@@ -131,7 +131,9 @@ object OtpChallengeControllerSpec extends ZIOSpecDefault, ZIOStubs:
             (OtpChallengeController.routes @@ TestAuditHook.middleware).provideEnvironment(
               ZEnvironment[OtpChallengeService](service) ++
                 ZEnvironment[ChallengeSettingsService](challengeSettingsService) ++
-                tracing ++ ZEnvironment[CentralConfig](config) ++ ZEnvironment[EdgeService](edgeService) ++
+                tracing ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++ ZEnvironment[CentralConfig](config) ++ ZEnvironment[EdgeService](
+                  edgeService,
+                ) ++
                 ZEnvironment[ResourceService](resourceService) ++ ZEnvironment[RoleRepository](roleRepository) ++
                 ZEnvironment[RoleService](roleServiceStub) ++ ZEnvironment[UserService](usersStub) ++
                 ZEnvironment[OAuthClientService](clientsStub) ++ ZEnvironment[PermissionService](stub[PermissionService]) ++ TestAuditHook.silent,

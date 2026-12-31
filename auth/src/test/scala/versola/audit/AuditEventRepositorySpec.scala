@@ -58,6 +58,18 @@ trait AuditEventRepositorySpec extends DatabaseSpecBase[AuditEventRepositorySpec
           read <- eventsOf(user1, wholeDay._1, wholeDay._2)
         yield assertTrue(read == List(sparse, full))
       },
+      test("an event written twice under the same id and time is stored once, and the second write changes nothing") {
+        for
+          _ <- repository.maintainPartitions(from = today, days = 1, keepFrom = today.minusDays(30))
+          first = event(utc(today.atTime(10, 0)), user = Some(user1)).copy(reason = Some("first"))
+          again = first.copy(reason = Some("second"), ip = Some("203.0.113.9"))
+          _ <- repository.insertBatch(List(first))
+          _ <- repository.insertBatch(List(again))
+          _ <- repository.insertBatch(List(first, first))
+          read <- eventsOf(user1, wholeDay._1, wholeDay._2)
+          rows <- f.countEvents
+        yield assertTrue(rows == 1L, read == List(first))
+      },
       test("an empty batch writes nothing") {
         for
           _ <- repository.insertBatch(Nil)

@@ -6,7 +6,7 @@ import zio.config.magnolia.DeriveConfig
 
 /** Configuration for the PostgreSQL HikariCP connection pool.
   *
-  * Every field except `notifications-url` and `pool-metrics-interval` is required (no defaults) —
+  * Every field except `notifications-url`, `socket-timeout` and `pool-metrics-interval` is required (no defaults) —
   * every service must set them explicitly in its `postgres { }` config block so that the
   * connection budget is coordinated with `max_connections` across all service instances.
   *
@@ -42,6 +42,13 @@ import zio.config.magnolia.DeriveConfig
   * @param leakDetectionThreshold
   *   Amount of time a connection can be out of the pool before a leak warning is
   *   logged (HikariCP `leakDetectionThreshold`). Set to `0 seconds` to disable.
+  * @param socketTimeout
+  *   How long a connection of the pool waits for the database to answer a statement before the connection is given up as
+  *   dead (pgjdbc `socketTimeout`). Absent means [[PostgresHikariDataSource.DefaultSocketTimeout]]; `0 seconds` turns the
+  *   bound off; a `socketTimeout` in the URL wins. It has to be above the longest statement the process runs: a statement
+  *   that takes longer is cut off with its connection. Without the bound a connection that went silent (a network that drops
+  *   packets, a database host that froze) holds its caller for as long as the operating system keeps retransmitting, which
+  *   is many minutes, with whatever the transaction had locked.
   * @param poolMetricsInterval
   *   How often the pool's own readings — size, busy, idle, threads waiting, connection-acquisition
   *   wait time, connection timeouts — are published to the `db_client_connection_*` metrics of
@@ -68,6 +75,7 @@ case class PostgresConfig(
     connectionTimeout: Duration,
     maxLifetime: Duration,
     leakDetectionThreshold: Duration,
+    socketTimeout: Option[Duration],
     poolMetricsInterval: Option[Duration],
 )
 

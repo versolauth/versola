@@ -5,6 +5,8 @@ import org.scalamock.stubs.{Stub, ZIOStubs}
 import versola.central.configuration.partners.PartnerRegistry
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantRepository
+import versola.central.configuration.topology.CellRegistry
+import versola.central.configuration.topology.TopologyRepository
 import versola.central.{TestAdminAuth, TestCentralConfig}
 import versola.util.RsaKeyPair
 import versola.util.http.Observability
@@ -65,13 +67,14 @@ object EdgeGroupEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- TestClient.addRoutes(
           Observability.handleErrors(
             EdgeController.routes.provideEnvironment(
-              ZEnvironment[EdgeService](stubs.edges) ++
+              ZEnvironment[EdgeService](stubs.edges) ++ ZEnvironment[CellRegistry](TestCentralConfig.noCells) ++
                 ZEnvironment[EdgeGroupService](stubs.groups) ++
                 ZEnvironment[EdgeIdentityService](stubs.identity) ++
                 ZEnvironment[EdgeCertificateRepository](stub[EdgeCertificateRepository]) ++
                 ZEnvironment[PartnerRegistry](stub[PartnerRegistry]) ++
                 ZEnvironment[ResourceService](stubs.resources) ++
                 ZEnvironment[TenantRepository](stub[TenantRepository]) ++
+                ZEnvironment[TopologyRepository](stub[TopologyRepository]) ++
                 ZEnvironment(TestCentralConfig.config) ++
                 tracing,
             ),
@@ -182,6 +185,16 @@ object EdgeGroupEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
           EdgeIdentityService.IssuedToken("TOKEN", java.time.Instant.parse("2026-10-21T18:00:00Z")),
         ),
       verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.identity.issueEnrollmentToken.calls == List((edgeId, 6.hours)))),
+    ),
+    testCase(
+      description = "a validity that is not a number of hours is 400, not the default, and no token is issued",
+      request = Request.post(
+        (URL.root / "configuration" / "edges" / "enrollment-tokens").addQueryParam("edgeId", edgeId.toString).addQueryParam("validityHours", "soon"),
+        Body.empty,
+      ),
+      expectedStatus = Status.BadRequest,
+      setup = _ => ZIO.unit,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.identity.issueEnrollmentToken.calls.isEmpty)),
     ),
     testCase(
       description = "a token for an edge that is not registered is 404",

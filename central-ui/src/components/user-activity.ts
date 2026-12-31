@@ -12,12 +12,15 @@ import {
   adminActionEvent,
   attentionEvents,
   currentCursor,
+  currentMissingText,
   describeEvent,
   describeUserAgent,
+  historyNotice,
   pageRangeLabel,
   parseActivityParams,
   popCursor,
   presetWindow,
+  problemNotice,
   pushCursor,
   serializeActivityParams,
   summaryCards,
@@ -95,6 +98,9 @@ export class VersolaUserActivity extends LitElement {
       .icon-button.copy-link { min-width: 2.25rem; min-height: 2.25rem; border: 1.5px solid var(--border-input); border-radius: var(--radius-pill); color: var(--text-primary); }
       .icon-button.copy-link:hover { border-color: var(--text-primary); color: var(--text-primary); }
       versola-activity-range { position: absolute; top: calc(100% + 0.5rem); left: 0; z-index: var(--z-dropdown); }
+
+      ul.cell-lines { margin: 0.25rem 0 0; padding-left: 1.25rem; font-size: var(--text-sm); color: var(--text-secondary); }
+      ul.cell-lines li + li { margin-top: 0.125rem; }
 
       .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--spacing-md); margin-bottom: var(--spacing-lg); }
       .stat {
@@ -501,6 +507,20 @@ export class VersolaUserActivity extends LitElement {
       </div>`;
   }
 
+  /** Where the history of a user that moved comes from, and what of it is missing. */
+  private renderCells(report: UserAuditReport | null) {
+    const time = (at: string) => this.when(at);
+    const history = historyNotice(report, time);
+    const problem = problemNotice(report, time);
+    return html`
+      ${history ? html`<div class="banner info" role="status" aria-label="Cells of this user"><div class="banner-text"><div class="banner-title">${history.title}</div>
+        <div>The activity of a cell stays in that cell, so this history is read from each of them.</div>
+        <ul class="cell-lines">${history.lines.map(line => html`<li>${line}</li>`)}</ul></div></div>` : nothing}
+      ${problem ? html`<div class="banner warn" role="status" aria-label="Missing history"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}${problem.title}</div>
+        <ul class="cell-lines">${problem.lines.map(line => html`<li>${line}</li>`)}</ul></div>
+        ${problem.retry ? html`<button type="button" class="btn btn-secondary btn-sm" @click=${() => this.refresh()}>Try again</button>` : nothing}</div>` : nothing}`;
+  }
+
   private renderSkeletons() {
     return html`
       <div class="stats" aria-hidden="true">
@@ -531,8 +551,9 @@ export class VersolaUserActivity extends LitElement {
       ${this.rangeProblem && !this.rangeOpen ? html`<div class="banner warn" role="alert"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}That period was not accepted</div><div>${this.rangeProblem}</div></div>
         <button type="button" class="btn btn-secondary btn-sm" @click=${() => { this.rangeProblem = ''; }}>Dismiss</button></div>` : nothing}
       ${partial ? html`<div class="banner warn" role="status"><div class="banner-text"><div class="banner-title">${statusIcon('alert')}Sign-in history is unavailable right now</div>
-        <div>The authentication service did not answer, so only administrator actions are shown.</div></div>
+        <div>${currentMissingText(first ?? report)}</div></div>
         <button type="button" class="btn btn-secondary btn-sm" @click=${() => this.refresh()}>Try again</button></div>` : nothing}
+      ${this.renderCells(first ?? report)}
 
       ${!first && this.loadState === 'loading' ? this.renderSkeletons() : nothing}
       ${showSummary ? html`

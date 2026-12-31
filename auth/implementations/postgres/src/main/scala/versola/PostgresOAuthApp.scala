@@ -12,6 +12,8 @@ import versola.antifraud.{
   AntifraudListController,
   AntifraudListRepository,
   AntifraudLists,
+  AntifraudPolicySource,
+  AntifraudPolicySync,
   AntifraudProposalRepository,
   AntifraudSettingsController,
   AntifraudSettingsRepository,
@@ -24,13 +26,16 @@ import versola.antifraud.{
   PostgresAntifraudListRepository,
   PostgresAntifraudProposalRepository,
   PostgresAntifraudSettingsRepository,
+  PostgresSmsBudgetRepository,
   PostgresVelocityRepository,
   PowChallengeVerifier,
+  SmsBudgetRepository,
   VelocityCounters,
   VelocityRepository,
   VelocityRules,
 }
 import versola.audit.{AuditReadRepository, AuditReportService, AuthAudit, AuthAuditTenants, ClientAuthFailures, PostgresAuditEventRepository}
+import versola.cell.CellFingerprintController
 import versola.cleanup.PostgresCleanupManager
 import versola.oauth.account.{AccountSettingsController, AccountSettingsService}
 import versola.oauth.authorize.{
@@ -39,6 +44,7 @@ import versola.oauth.authorize.{
   AuthorizeEndpointController,
   AuthorizeEndpointService,
   AuthorizeRequestParser,
+  CellHandoffController,
   PushedAuthorizationController,
   PushedAuthorizationRepository,
   PushedAuthorizationService,
@@ -70,6 +76,7 @@ import versola.oauth.conversation.{
 import versola.oauth.delivery.DeliveryChannels
 import versola.oauth.dpop.{DpopNonceService, DpopProofRepository, DpopService, PostgresDpopProofRepository}
 import versola.oauth.est.{EstCentralClient, EstController, EstService}
+import versola.oauth.handoff.{CellEnvelope, CellHandoff, CellRegistry, CellSyncClient}
 import versola.oauth.introspect.{IntrospectionController, IntrospectionService}
 import versola.oauth.jwks.{JwksController, JwksService, JwksSyncClient}
 import versola.oauth.logout.{BackChannelDispatcher, BackChannelOutbox, LogoutController, LogoutService}
@@ -81,21 +88,33 @@ import versola.oauth.session.{PostgresSessionRepository, PostgresUserAgentReposi
 import versola.oauth.token.{AuthorizationCodeRepository, OAuthTokenService, TokenEndpointController}
 import versola.oauth.userinfo.{UserInfoController, UserInfoService}
 import versola.oauth.{PostgresAuthorizationCodeRepository, PostgresPushedAuthorizationRepository}
-import versola.user.{PostgresUserRepository, UserController, UserRegistrationSyncClient, UserRepository, UserService}
+import versola.user.move.{
+  PostgresDepartureNotifications,
+  PostgresUserDepartureRepository,
+  PostgresUserMoveRepository,
+  TombstoneController,
+  Tombstones,
+  UserDepartureRepository,
+  UserDepartures,
+  UserMoveController,
+  UserMoveRepository,
+  UserMoves,
+}
+import versola.user.{PostgresUserRepository, UserController, UserDirectory, UserRepository, UserService}
 import versola.util.*
 import versola.util.SequentialLayers.*
 import versola.util.audit.{AuditEventRepository, AuditEvents, AuditTenants}
 import versola.util.http.VersolaApp
 import versola.util.net.{AsnResolver, AsnSettings, GeoResolver, GeoSettings}
-import versola.util.postgres.{PostgresConfig, PostgresConfigSnapshotRepository, PostgresHikariDataSource, PostgresWalMetrics}
+import versola.util.postgres.{DatabaseHealth, PostgresConfig, PostgresConfigSnapshotRepository, PostgresHikariDataSource, PostgresWalMetrics}
 import versola.util.revocation.{PostgresRevocationNotifications, RevocationCache}
 import zio.*
 import zio.config.magnolia.{DeriveConfig, deriveConfig}
 import zio.http.*
-import zio.http.Server.RequestStreaming
 import zio.telemetry.opentelemetry.tracing.Tracing
 
 import java.security.PrivateKey
+import java.security.interfaces.RSAPrivateKey
 import java.util.UUID
 import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
@@ -107,6 +126,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
 
   type Dependencies =
     CoreConfig &
+      DatabaseHealth &
       DpopProofRepository &
       DpopNonceService &
       ClientAssertionRepository &
@@ -144,6 +164,15 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       AuthorizeEndpointService &
       AuthorizationResponseService &
       ConversationRouter &
+      CellSyncClient &
+      CellRegistry &
+      CellEnvelope &
+      CellHandoff &
+      UserDepartureRepository &
+      UserMoveRepository &
+      UserDepartures &
+      UserMoves &
+      Tombstones &
       ConversationService &
       AntifraudEvents &
       AntifraudCounters &
@@ -156,6 +185,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       AntifraudLists &
       AntifraudProposalRepository &
       AntifraudSettingsRepository &
+      SmsBudgetRepository &
       AntifraudTuning &
       AntifraudTuningStore &
       AntifraudEvents.Settings &
@@ -174,7 +204,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       ChallengeThrottleRepository &
       LogoutService &
       SessionService &
-      UserRegistrationSyncClient &
+      UserDirectory &
       EstCentralClient &
       EstService &
       AuditEvents &
@@ -191,9 +221,16 @@ object PostgresOAuthApp extends VersolaApp("auth"):
   override protected def internalPeers =
     ZIO.serviceWith[CoreConfig](config => Set(versola.util.http.OutboundGuard.peerOf(config.central.url)))
 
-  override def routes: Routes[Dependencies & Tracing & EnvName, Throwable] =
-    ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes)
+  // A cell without its database can serve no request: it leaves the rotation until the database answers again.
+  override def serving: URIO[Dependencies, Boolean] = ZIO.serviceWithZIO[DatabaseHealth](_.healthy)
 
+  override def routes: Routes[Dependencies & Tracing & EnvName, Throwable] =
+    ClientAuthThrottle[Dependencies & Tracing & EnvName, Throwable](mainRoutes) @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax)
+
+  // Bodies arrive as a stream, and `RequestBodyLimits.middleware` bounds every route.
+  override def serverConfig: Server.Config = RequestBodyLimits.config(super.serverConfig)
+
+  /** What a client, a browser and an edge that forwards them ask of `auth`: the OAuth and OpenID Connect surface, and nothing else. */
   private def mainRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
     List(
       AuthorizeEndpointController.routes,
@@ -205,18 +242,35 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       UserInfoController.routes,
       JwksController.routes,
       MetadataController.routes,
+      LogoutController.routes,
+      EstController.routes,
+    ).reduce(_ ++ _)
+
+  /** What the deployment's own services ask of `auth`, on the additional listener (`APORT`), which is never published: central's calls about
+    * users, their moves, the tombstones, the antifraud lists and the caches, and an edge's account page and handoff of a request between
+    * cells. Each route still authenticates its caller (central's token, the resource's secret, the seal of a handoff); the listener adds
+    * that a request from outside the deployment has no route to them at all.
+    */
+  private def serviceRoutes: Routes[Dependencies & Tracing & EnvName, Throwable] =
+    List(
+      AccountSettingsController.routes,
+      CellHandoffController.routes,
       UserController.routes,
+      UserMoveController.routes,
+      TombstoneController.routes,
+      CellFingerprintController.routes,
       AntifraudListController.routes,
       AntifraudCountersController.routes,
       AntifraudSettingsController.routes,
       AntifraudStatusController.routes,
       ServiceController.routes,
-      LogoutController.routes,
-      EstController.routes,
     ).reduce(_ ++ _)
 
   override def additionalRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] =
-    Some(AccountSettingsController.routes)
+    Some(serviceRoutes @@ RequestBodyLimits.middleware(RequestBodyLimits.DefaultMax))
+
+  // The arrival of a moved user, an import of tombstones and a handoff are read as a stream, each bounded by its own route.
+  override def additionalConfig: Server.Config = RequestBodyLimits.config(super.additionalConfig)
 
   /** RFC 8705 §5: the endpoints a client certificate is relevant to, served a second time on
     * the listener that demands one.
@@ -279,8 +333,11 @@ object PostgresOAuthApp extends VersolaApp("auth"):
         )
 
   val repositories = PostgresHikariDataSource.transactor(serviceName = Some("auth"), migrate = runMigrations) >++> (
-    PostgresWalMetrics.live() >++>
+    DatabaseHealth.live >++>
+      PostgresWalMetrics.live() >++>
       PostgresUserRepository.live >++>
+      PostgresUserDepartureRepository.live >++>
+      PostgresUserMoveRepository.live >++>
       PostgresConversationRepository.live >++>
       PostgresConsentRepository.live >++>
       PostgresAuthorizationCodeRepository.live >++>
@@ -298,6 +355,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       PostgresAntifraudListRepository.live >++>
       PostgresAntifraudProposalRepository.live >++>
       PostgresAntifraudSettingsRepository.live >++>
+      PostgresSmsBudgetRepository.live >++>
       PostgresCleanupManager.live
   )
 
@@ -355,14 +413,14 @@ object PostgresOAuthApp extends VersolaApp("auth"):
         _.load(Config.Nested("antifraud", Config.Nested("detectors", deriveConfig[AntifraudDetectors.Settings]))),
       )
 
-  /** Keyed off the auth-central transport secret, see [[ConfigSnapshot]]. */
+  /** Keyed off this auth's own private key, see [[ConfigSnapshot]] and [[CoreConfig.CentralSyncConfig.snapshotKey]]. */
   private val configSnapshot: ZLayer[TransactorZIO & CoreConfig, Nothing, ConfigSnapshot] =
     (PostgresConfigSnapshotRepository.live("auth_config_snapshots") ++ ZLayer.service[CoreConfig]) >>>
       ZLayer.fromZIO:
         for
           repository <- ZIO.service[ConfigSnapshot.Repository]
           config <- ZIO.service[CoreConfig]
-          snapshot <- ConfigSnapshot.make(repository, config.central.secretKey.getEncoded)
+          snapshot <- ConfigSnapshot.make(repository, config.central.snapshotKey)
         yield snapshot
 
   val dependencies: ZLayer[Scope & EnvName & ConfigProvider & Tracing & Client, Throwable, Dependencies] =
@@ -401,6 +459,11 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       MetadataSyncClient.live >++>
       JwksService.live >++>
       AuthPropertyGenerator.live >++>
+      // What every request about one user asks first: is the user leaving this cell, or gone from it.
+      // Told when a departure or a tombstone is written, over LISTEN/NOTIFY like the revocation list below, so that it is read from memory.
+      PostgresDepartureNotifications.live >++>
+      ZLayer.fromFunction((config: CoreConfig) => config.departuresOrDefault) >++>
+      UserDepartures.live >++>
       SessionService.live >++>
       BackChannelDispatcher.live >++>
       BackChannelOutbox.live >++>
@@ -424,6 +487,8 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       SmsOtpProvider.live >++>
       OtpService.live >++>
       PasswordService.live >++>
+      // Before the administrator's bootstrap, which asks it where the administrator lives.
+      UserDirectory.live >++>
       AuthBootstrapService.live >++>
       WebAuthnService.live >++>
       UserInfoService.live >++>
@@ -432,17 +497,23 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       LogoutService.live >++>
       AccountSettingsService.live >++>
       AcrResolutionService.live >++>
-      UserRegistrationSyncClient.live >++>
       EstCentralClient.live >++>
       EstService.live >++>
       UserService.live >++>
       ConsentService.live >++>
       antifraudSettings >++>
       antifraudListSettings >++>
-      AntifraudLists.live >++>
       antifraudTuningSettings >++>
+      // Before the lists and the tuning are first read: they read this cell's copy of central's policy, which this makes current.
+      AntifraudPolicySource.live >++>
+      AntifraudPolicySync.live >++>
+      AntifraudLists.live >++>
       AntifraudTuningStore.live >++>
       VelocityCounters.live >++>
+      // The cells' keys a handoff is sealed for and opened with, and the weights a limit by address is shared out by; an
+      // auth that is no cell never reads them.
+      CellSyncClient.live >++>
+      CellRegistry.live >++>
       Antifraud.live >++>
       // The database the ASN of a request's address is looked up in: read from `antifraud.asn.file`, refreshed in the
       // background, nothing at all while the block is absent.
@@ -456,6 +527,11 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       PowChallengeVerifier.live >++>
       CodeAlternativeService.live >++>
       ConversationService.live >++>
+      // Sealing for another cell, and opening what another cell sealed: a handoff and a moved user are both made with it.
+      CellEnvelope.live >++>
+      CellHandoff.live >++>
+      UserMoves.live >++>
+      Tombstones.live >++>
       ConversationRouter.live >++>
       AuthorizationResponseService.live >++>
       AuthorizeEndpointService.live >++>
@@ -474,13 +550,21 @@ object PostgresOAuthApp extends VersolaApp("auth"):
     .mapOrFail(SecretConfig.fixedLength(Secret.Bytes32))
     .map(bytes => SecretKeySpec(bytes, "AES"))
 
+  /** `central.private-key`: read as an edge reads its `private-key`, RSA only, whereas `jwt.private-key` may be EC. */
+  given DeriveConfig[RSAPrivateKey] = DeriveConfig[String]
+    .mapOrFail(CoreConfig.CentralSyncConfig.decodePrivateKey(_).left.map(message => Config.Error.InvalidData(message = message)))
+
+  /** `central.public-key-jwk`: central's public RSA JWK, as the JSON text of the key. */
+  given DeriveConfig[JWT.PublicKeys] = DeriveConfig[String]
+    .mapOrFail(CoreConfig.CentralSyncConfig.decodePublicKey(_).left.map(message => Config.Error.InvalidData(message = message)))
+
   given DeriveConfig[URL] = DeriveConfig[String]
-    .mapOrFail(URL.decode(_).left.map(ex => zio.Config.Error.InvalidData(message = ex.getMessage)))
+    .mapOrFail(URL.decode(_).left.map(ex => Config.Error.InvalidData(message = ex.getMessage)))
 
   given DeriveConfig[Method] = DeriveConfig[String].map(Method.fromString)
 
   given DeriveConfig[Email] = DeriveConfig[String]
-    .mapOrFail(Email.from(_).left.map(message => zio.Config.Error.InvalidData(message = message)))
+    .mapOrFail(Email.verbatim(_).left.map(message => Config.Error.InvalidData(message = message)))
 
   given DeriveConfig[PrivateKey] = DeriveConfig[String]
     .mapOrFail(SecretConfig.signingPrivateKey)

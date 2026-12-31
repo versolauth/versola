@@ -78,6 +78,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
             Vector(endpointRecord(usersListEndpointId, allow = allow, inject = inject)),
             None,
             None,
+            Nil,
           )
           found <- env.resourceRepository.findResource(resourceId)
           all <- env.resourceRepository.getAll
@@ -96,7 +97,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
         val limited = endpointRecord(usersListEndpointId).copy(rateLimit = Some(limit))
         val plain = endpointRecord(usersDeleteEndpointId, method = "DELETE")
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector(limited, plain), None, None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector(limited, plain), None, None, Nil)
           found <- env.resourceRepository.findResource(resourceId)
           _ <- env.resourceRepository.updateResource(
             resourceId,
@@ -120,7 +121,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
         )
         val client = audience.head
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, Nil)
           fresh <- env.resourceRepository.findResource(resourceId)
           _ <- env.resourceRepository.updateAudienceRateLimits(resourceId, List(AudienceRateLimit(client, limit)))
           set <- env.resourceRepository.findResource(resourceId)
@@ -137,7 +138,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
       test("create resource with secret") {
         val secret = Array.fill(32)(9.toByte)
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, Some(secret), None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, Some(secret), None, Nil)
           found <- env.resourceRepository.findResource(resourceId)
         yield assertTrue(found.map(_.secret.map(_.toVector)) == Some(Some(secret.toVector)))
       },
@@ -145,7 +146,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
         val initial = Array.fill(32)(3.toByte)
         val replacement = Array.fill(32)(4.toByte)
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, Nil)
           initialized <- env.resourceRepository.initializeSecret(resourceId, initial)
           initializedAgain <- env.resourceRepository.initializeSecret(resourceId, replacement)
           found <- env.resourceRepository.findResource(resourceId)
@@ -160,7 +161,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
         val secret1 = Array.fill(32)(1.toByte)
         val secret2 = Array.fill(32)(2.toByte)
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, Some(secret1), None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, Some(secret1), None, Nil)
           _ <- env.resourceRepository.rotateSecret(resourceId, secret2)
           afterRotate <- env.resourceRepository.findResource(resourceId)
           _ <- env.resourceRepository.deletePreviousSecret(resourceId)
@@ -181,6 +182,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
             Vector(endpointRecord(usersListEndpointId), endpointRecord(usersDeleteEndpointId, method = "DELETE")),
             None,
             None,
+            Nil,
           )
           _ <- env.resourceRepository.updateResource(
             resourceId = resourceId,
@@ -219,7 +221,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
       },
       test("audience patches add and remove without submitting the whole list") {
         for
-          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None)
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, Nil)
           _ <- env.resourceRepository.updateResource(
             resourceId = resourceId,
             resourcePatch = None,
@@ -252,6 +254,62 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
           afterRemove.map(_.audience) == Some(audience :+ ClientId("provisioner")),
         )
       },
+      test("create a resource whose address the tenant already has, or whose id exists, is a conflict and changes nothing") {
+        val other = ResourceId("orders-api")
+        val limit = AudienceRateLimit(
+          audience.head,
+          DeclaredRateLimit(
+            limits = List(RateLimitWindow(limit = 600, windowSeconds = 60)),
+            burst = 50,
+            by = DeclaredRateLimitBy.None,
+            mode = GuardMode.Enforce,
+          ),
+        )
+        for
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, Nil)
+          sameAddress <- env.resourceRepository
+            .createResource(tenantId, other, resourceUri, audience, Vector.empty, None, None, List(limit))
+            .either
+          sameId <- env.resourceRepository
+            .createResource(tenantId, resourceId, ResourceUri("https://elsewhere.example.com"), audience, Vector.empty, None, None, Nil)
+            .either
+          all <- env.resourceRepository.getAll
+        yield assertTrue(
+          sameAddress == Left(ResourceConflict(other)),
+          sameId == Left(ResourceConflict(resourceId)),
+          all == Vector(resourceRecord(resourceId)),
+        )
+      },
+      test("create a resource writes the limits it sets for its audience with the resource") {
+        val limit = AudienceRateLimit(
+          audience.head,
+          DeclaredRateLimit(
+            limits = List(RateLimitWindow(limit = 600, windowSeconds = 60)),
+            burst = 50,
+            by = DeclaredRateLimitBy.None,
+            mode = GuardMode.Enforce,
+          ),
+        )
+        for
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, List(limit))
+          found <- env.resourceRepository.findResource(resourceId)
+        yield assertTrue(found.map(_.audienceRateLimits) == Some(List(limit)))
+      },
+      test("change a resource to an address another resource of the tenant has is a conflict and leaves the resource as it was") {
+        val other = ResourceId("orders-api")
+        val otherUri = ResourceUri("https://orders.example.com")
+        for
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience, Vector.empty, None, None, Nil)
+          _ <- env.resourceRepository.createResource(tenantId, other, otherUri, audience, Vector.empty, None, None, Nil)
+          result <- env.resourceRepository
+            .updateResource(other, Some(resourceUri), PatchAudience(Set.empty, Set.empty), Vector.empty, Set.empty)
+            .either
+          found <- env.resourceRepository.findResource(other)
+        yield assertTrue(
+          result == Left(ResourceConflict(other)),
+          found.map(_.resource) == Some(otherUri),
+        )
+      },
       test("delete resource") {
         for
           _ <- env.resourceRepository.createResource(
@@ -262,6 +320,7 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
             Vector(endpointRecord(usersListEndpointId)),
             None,
             None,
+            Nil,
           )
           _ <- env.resourceRepository.deleteResource(resourceId)
           found <- env.resourceRepository.findResource(resourceId)

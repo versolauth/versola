@@ -159,6 +159,40 @@ object AntifraudListApiSpec extends CentralApiSpec:
         records.exists(_.str("action").contains("create")),
       )
     },
+    test(
+      "an enforcing deny of a network wider than /16 is 400 unless it says acknowledgeUnmeasured, a /16 and a shadow one are not, and nothing is stored by the refusal",
+    ) {
+      // The benchmarking range (RFC 2544): no address any other case or the stack itself uses, so an entry of it refuses nobody.
+      val wide = "198.18.0.0/15"
+      val narrow = "198.19.0.0/16"
+      def remove(central: CentralApi, created: ApiResult) =
+        created.obj.flatMap(json =>
+          ZIO.foreachDiscard(json.str("id"))(id => central.asAdmin(adminId).deleteWithBody(lists, Json.Obj("id" -> Json.Str(id))).ignore),
+        ).ignore
+      for
+        central <- api
+        admin_ = central.asAdmin(adminId)
+        now <- Clock.instant
+        // A network this wide has to expire, which auth asks for before central asks whether anything measured it.
+        soon = Map[String, Json]("expiresAt" -> Json.Str(now.plusSeconds(3600).toString))
+        acknowledged = soon + ("acknowledgeUnmeasured" -> Json.Bool(true))
+        refused <- admin_.post(lists, entry("cidr", wide, extra = soon))
+        notTrue <- admin_.post(lists, entry("cidr", wide, extra = soon + ("acknowledgeUnmeasured" -> Json.Bool(false))))
+        found <- admin_.get(lists, "global" -> "true", "valueType" -> "cidr", "limit" -> "500").flatMap(_.items("entries"))
+        accepted <- admin_.post(lists, entry("cidr", wide, extra = acknowledged))
+        slash16 <- admin_.post(lists, entry("cidr", narrow, extra = soon))
+        shadow <- admin_.post(lists, entry("cidr", wide, extra = soon + ("shadow" -> Json.Bool(true))))
+        _ <- ZIO.foreachDiscard(List(accepted, slash16, shadow))(remove(central, _))
+      yield assertTrue(
+        refused.status == Status.BadRequest,
+        notTrue.status == Status.BadRequest,
+        refused.body.contains("acknowledgeUnmeasured"),
+        !found.exists(_.str("value").exists(_.startsWith("198.18."))),
+        accepted.status == Status.Created,
+        slash16.status == Status.Created,
+        shadow.status.isSuccess,
+      )
+    },
     test("a phone is stored as its keyed hash, never as the number, and adding it again refreshes the one entry") {
       for
         central <- api

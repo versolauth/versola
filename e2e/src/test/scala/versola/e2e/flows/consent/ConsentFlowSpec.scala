@@ -315,9 +315,11 @@ object ConsentFlowSpec extends E2ESpec:
         (s, auth) <- freshConsentSetup()
         (_, cookie, _, _) <- authenticateToConsent(auth, s)
         result <- auth.submitConsent(cookie, Set("openid", "email"), "stale-csrf")
+        body <- result.response.body.asString
         step <- auth.getChallenge(cookie)
-      yield assertTrue(result.response.status.code == 400)
-        .label("a stale csrf token must be rejected with 400") &&
+      // the submit finds its conversation gone, as for any step: the answer is the expired page and not a bare refusal
+      yield assertTrue(result.response.status.code == 200, body.contains("conversation-expired"))
+        .label(s"a stale csrf token must be answered with the expired page: ${result.response.status} ${body.take(60)}") &&
         assertTrue(step.step.contains(ConversationStep.Consent))
           .label("the conversation must stay on the consent step")
     },

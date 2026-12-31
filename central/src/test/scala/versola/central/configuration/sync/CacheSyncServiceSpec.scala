@@ -16,6 +16,7 @@ import versola.central.configuration.scopes.OAuthScopeService
 import versola.central.configuration.system.SystemSettingsService
 import versola.central.configuration.tenants.{TenantId, TenantService}
 import versola.central.configuration.themes.ThemeService
+import versola.central.configuration.topology.CellRegistry
 import versola.util.UnitSpecBase
 import zio.*
 import zio.stream.ZStream
@@ -44,6 +45,7 @@ object CacheSyncServiceSpec extends UnitSpecBase:
     val themeService = stub[ThemeService]
     val serverMetadataService = stub[ServerMetadataService]
     val partnerRegistry = stub[PartnerRegistry]
+    val cellRegistry = stub[CellRegistry]
     val service = CacheSyncService.Impl(
       repository,
       tenantService,
@@ -64,6 +66,7 @@ object CacheSyncServiceSpec extends UnitSpecBase:
       themeService,
       serverMetadataService,
       partnerRegistry,
+      cellRegistry,
     )
 
   def spec = suite("CacheSyncService")(
@@ -115,6 +118,13 @@ object CacheSyncServiceSpec extends UnitSpecBase:
         _ <- (() => env.edgeService.sync()).succeedsWith(())
         _ <- env.service.sync()
       yield assertTrue((() => env.edgeService.sync()).calls.nonEmpty)
+    },
+    test("routes CellsUpdated to CellRegistry.sync") {
+      val env = Env(SyncEvent.CellsUpdated)
+      for
+        _ <- (() => env.cellRegistry.sync()).succeedsWith(())
+        _ <- env.service.sync()
+      yield assertTrue((() => env.cellRegistry.sync()).calls.nonEmpty)
     },
     test("routes JwksUpdated to JwksService.sync") {
       val env = Env(SyncEvent.JwksUpdated)

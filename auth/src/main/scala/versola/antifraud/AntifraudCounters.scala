@@ -53,7 +53,9 @@ final class InvalidCounterReset(message: String) extends RuntimeException(messag
   * request forgets at once. A request that is counted while the reset is applied is counted as before it, or not at all: nothing
   * is lost beyond the few seconds it takes.
   *
-  * The SMS budget is keyed by tenant and range of numbers: only a reset of a prefix (or of the whole budget) reopens ranges,
+  * The SMS budget is in the database of the cell and is one for all its instances, so a reset deletes it there once, in the request,
+  * and no instance has anything to forget on its poll (a failure of that delete fails the request, and nothing is recorded). It is
+  * keyed by tenant and range of numbers: only a reset of a prefix (or of the whole budget) reopens ranges,
   * those that contain it or are contained by it, of every tenant. A reset of a phone number or an address touches the
   * velocity counters of that key and leaves the budget alone: a support case for one number must not lift a closure an
   * attack caused, and a request for the budget of a phone alone is refused, since it has none.
@@ -111,6 +113,7 @@ object AntifraudCounters:
     override def reset(scope: CounterScope, valueType: Option[CounterValueType], value: Option[String], actor: String): Task[Long] =
       for
         resolved <- resolve(scope, valueType, value)
+        _ <- forgetBudget(scope, resolved)
         now <- Clock.instant
         generation <- repository.record(resolved, actor, now)
         reset = CounterReset(generation, scope, resolved.valueType, resolved.valueHash, resolved.destPrefix, actor, now)
@@ -145,6 +148,15 @@ object AntifraudCounters:
             ZIO.succeed(CounterReset.Resolved(scope, Some(CounterValueType.prefix), Some(v), Some(v)))
           else invalid(s"a prefix is 1 to ${AntifraudEvents.destPrefixLength} digits, without the +")
 
+    /** The SMS budget lives in the cell's database: the one instance that takes the request deletes it. Neither an address nor a phone
+      * has a budget of its own: only the range, by its prefix, is reset. */
+    private def forgetBudget(scope: CounterScope, resolved: CounterReset.Resolved): Task[Unit] =
+      val prefix = resolved.valueType match
+        case None => Some(None)
+        case Some(CounterValueType.ip) | Some(CounterValueType.phone) => None
+        case Some(CounterValueType.prefix) => Some(resolved.destPrefix)
+      ZIO.foreachDiscard(prefix.filter(_ => scope.budgetToo))(events.resetBudget)
+
     private def velocityTarget(reset: CounterReset): VelocityTarget =
       (reset.valueType, reset.valueHash) match
         case (Some(CounterValueType.phone), Some(hash)) => VelocityTarget.Key(VelocityKey.phone, hash)
@@ -156,13 +168,7 @@ object AntifraudCounters:
       * failure of the database is counted and logged, and does not stop the memory from being cleared. */
     private def apply(reset: CounterReset, everyRow: Boolean): UIO[Unit] =
       val target = velocityTarget(reset)
-      val budgetPrefix = reset.valueType match
-        case None => Some(None)
-        // Neither an address nor a phone has a budget of its own: only the range, by its prefix, is reset.
-        case Some(CounterValueType.ip) | Some(CounterValueType.phone) => None
-        case Some(CounterValueType.prefix) => Some(reset.destPrefix)
-      ZIO.when(reset.scope.velocityToo)(ZIO.succeed(counters.forget(target)) *> deleteRows(target, everyRow)) *>
-        ZIO.foreachDiscard(budgetPrefix.filter(_ => reset.scope.budgetToo))(events.resetBudget)
+      ZIO.when(reset.scope.velocityToo)(ZIO.succeed(counters.forget(target)) *> deleteRows(target, everyRow)).unit
 
     private def deleteRows(target: VelocityTarget, everyRow: Boolean): UIO[Unit] =
       velocityRepository.forget(target, Option.unless(everyRow)(counters.instanceId)).unit.catchAllCause: cause =>

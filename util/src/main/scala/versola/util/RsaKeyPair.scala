@@ -15,7 +15,7 @@ case class RsaKeyPair(
   def toPublicJwk: Json.Obj =
     val jwk = new RSAKey.Builder(publicKey)
       .keyID(keyId)
-      .algorithm(JWSAlgorithm.RS256)
+      .algorithm(JWSAlgorithm.PS256)
       .keyUse(KeyUse.SIGNATURE)
       .build()
 

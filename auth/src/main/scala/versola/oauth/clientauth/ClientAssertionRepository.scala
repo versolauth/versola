@@ -21,3 +21,17 @@ trait ClientAssertionRepository:
     *   false if it was already recorded -- a replay.
     */
   def recordIfAbsent(clientId: String, jti: String, expiresAt: Instant): Task[Boolean]
+
+  /** Atomically records the first of `jtis`, in the order given, that is not recorded yet, as [[recordIfAbsent]] would: a bounded number
+    * of marks of one kind (`CellHandoff.HandoffSlots`) taken in one call, the cap being the number of `jtis`. `expiresAt` is the one of
+    * every record, as for [[recordIfAbsent]].
+    *
+    * @return true if one was recorded; false if every one of `jtis` was recorded already, and nothing is written.
+    */
+  def recordFirstAbsent(clientId: String, jtis: List[String], expiresAt: Instant): Task[Boolean]
+
+  /** Whether the pair is recorded: for a record that is a mark to be found later and not a guard against a second presentation
+    * (`CellHandoff.HandedSessions`). A record is found until the `expiresAt` it was recorded with at least, and for no longer than
+    * the storage keeps what has expired, so the answer is not an exact expiry and is not to be used as one.
+    */
+  def isRecorded(clientId: String, jti: String): Task[Boolean]
