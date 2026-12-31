@@ -41,7 +41,7 @@ object PostgresCentralUserMovesConfigSpec extends ZIOSpecDefault:
       for config <- load("")
       yield assertTrue(
         config.userMoves == UserMoveSettings(),
-        config.userMoves.parallel == 12,
+        config.userMoves.parallel == 8,
         config.userMoves.batchSize == 64,
         config.userMoves.pollInterval == 1.second,
         config.userMoves.maxAttempts == 5,

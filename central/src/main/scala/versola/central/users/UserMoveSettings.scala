@@ -47,7 +47,7 @@ case class UserMoveSettings(
     maxAttempts: Int = 5,
     arrivalTimeouts: Int = 2,
     maxRedeliveries: Int = 3,
-    parallel: Int = 12,
+    parallel: Int = 8,
     retryAfter: Duration = Duration.fromSeconds(600),
     pollInterval: Duration = Duration.fromSeconds(1),
     batchSize: Int = 64,

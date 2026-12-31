@@ -137,7 +137,8 @@ trait UserMoveRepository:
   def involvesUnfinished(cell: CellId): Task[Boolean]
 
   /** Starts, if the pacing and the candidates allow, a move named `moveId` with reason `Drain` of one user of `from` to `to`: at most `cap`
-    * moves with that reason that leave `from` are unfinished at a time, even when several instances call this. The user is one the
+    * moves with that reason that leave `from` are unfinished at a time, even when several instances call this; a move that is `abandoning`
+    * whose source serves the user again ([[sourceReleased]]) is not counted, since only the target has something left to do for it. The user is one the
     * directory places in `from` that has no move, a `done` one, or one that failed at or before `retryBefore`, the first one in the order of the id
     * from `point` on, and from the start of the cell's ids when there is none from there on: the caller names the user it started last, so that a walk
     * bounded by [[UserMoveRepository.CandidateBounds]] batches does not stay among users that cannot be taken (failed ones the retry time has not

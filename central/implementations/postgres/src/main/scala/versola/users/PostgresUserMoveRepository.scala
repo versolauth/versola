@@ -409,8 +409,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     val wanted = rebalance.forall: id =>
       sql"SELECT requested, started, state FROM cell_rebalances WHERE id = $id FOR UPDATE".query[RebalanceProgress].run().headOption
         .exists(row => row.state == "running" && row.started < row.requested)
+    // a move that is abandoned and whose source serves the user again costs the source nothing more: what is left of it is the target forgetting the
+    // arrival, and a target that does not answer must not hold the cell's slots until it does
     val active = sql"""SELECT COUNT(*) FROM user_moves
-                       WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')"""
+                       WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')
+                         AND NOT (phase = 'abandoning' AND source_released_at IS NOT NULL)"""
       .query[Long].run().head
     // the target is looked at here without a lock, so that a target that is gone is refused before a search of the cell; the row is locked only once a user
     // is found (below), so that the search, which reads up to `rounds` batches, does not hold it against a change of the cell
