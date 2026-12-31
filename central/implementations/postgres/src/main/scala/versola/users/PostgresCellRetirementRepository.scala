@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.topology.{CellId, CellState}
 import versola.central.users.{CellRetirement, CellRetirementRepository, RetirementStart, RetirementState}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZLayer}
 
 import java.time.Instant
@@ -22,21 +22,27 @@ class PostgresCellRetirementRepository(xa: TransactorZIO) extends CellRetirement
 
   override def create(retirement: CellRetirement): Task[RetirementStart] =
     xa.transactMeasured("create-cell-retirement"):
-      def count(query: Frag): Long = query.query[Long].run().head
+      def count(query: Frag): Step[Vector[Long]] = Step.query[Long](query)
       // The rows of both cells first, in the order of their ids (`retireCell` takes them the same way): what is read below stays true until
-      // this commits, so that two retirements, A to B and B to C, started together cannot both be recorded.
-      List(retirement.cellId, retirement.heir).distinct.sortBy(_.toString).foreach(cell =>
-        sql"SELECT id FROM cells WHERE id = $cell FOR UPDATE".query[String].run(),
+      // this commits, so that two retirements, A to B and B to C, started together cannot both be recorded. The locks and the reads are one message
+      // ([[Pipeline]]), each read a statement of its own that begins after the locks are held; a read that an earlier answer makes unnecessary is
+      // sent all the same and not looked at.
+      val locks = List(retirement.cellId, retirement.heir).distinct.sortBy(_.toString).map(cell =>
+        Step.run(sql"SELECT id FROM cells WHERE id = $cell FOR UPDATE"),
       )
-      if count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.cellId}") == 0 ||
-        count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.heir}") == 0
-      then RetirementStart.Gone
+      val cellRows = count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.cellId}")
+      val heirRows = count(sql"SELECT COUNT(*) FROM cells WHERE id = ${retirement.heir}")
       // read under the lock: a cell opened again since the caller looked is not handed over
-      else if sql"SELECT state FROM cells WHERE id = ${retirement.cellId}".query[CellState].run().headOption.exists(_ != CellState.Closed) then
-        RetirementStart.NotClosed
-      else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.cellId}") > 0 then RetirementStart.CellRetiring
-      else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.heir}") > 0 then RetirementStart.HeirRetiring
-      else if count(sql"SELECT COUNT(*) FROM cell_retirements WHERE heir = ${retirement.cellId}") > 0 then RetirementStart.CellIsHeir
+      val state = Step.query[CellState](sql"SELECT state FROM cells WHERE id = ${retirement.cellId}")
+      val cellRetiring = count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.cellId}")
+      val heirRetiring = count(sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = ${retirement.heir}")
+      val cellIsHeir = count(sql"SELECT COUNT(*) FROM cell_retirements WHERE heir = ${retirement.cellId}")
+      val found = Pipeline.run(locks ++ List(cellRows, heirRows, state, cellRetiring, heirRetiring, cellIsHeir))
+      if found(cellRows).head == 0 || found(heirRows).head == 0 then RetirementStart.Gone
+      else if found(state).headOption.exists(_ != CellState.Closed) then RetirementStart.NotClosed
+      else if found(cellRetiring).head > 0 then RetirementStart.CellRetiring
+      else if found(heirRetiring).head > 0 then RetirementStart.HeirRetiring
+      else if found(cellIsHeir).head > 0 then RetirementStart.CellIsHeir
       else
         // the unique index on the cell is the last guard: a second retirement of the same cell is not inserted
         val inserted =
