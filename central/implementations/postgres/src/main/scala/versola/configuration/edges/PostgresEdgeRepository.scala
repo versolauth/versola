@@ -5,7 +5,7 @@ import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.{EdgeGroupId, EdgeGroupKind, EdgeId, EdgeRecord, EdgeRepository, PolicyPatchError, PolicySectionMeta}
 import versola.central.configuration.partners.{PartnerEdgeLimitReached, PartnerId, PartnerLimits}
 import versola.util.http.{AccessLogPolicy, OverloadPolicy, RateLimitPolicies}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.json.ast.Json
 import zio.{IO, Task, ZLayer}
 
@@ -51,11 +51,15 @@ class PostgresEdgeRepository(xa: TransactorZIO) extends EdgeRepository, BasicCod
     xa.transactMeasured("create-edge"):
       // The edges of a partner's group are counted against the partner's limit under the partner's row lock (`FOR NO KEY UPDATE`), so
       // two creations run one after the other and the second counts the first. The decision is made here, not in the database.
-      val owner = sql"SELECT id FROM partners WHERE group_id = $groupId FOR NO KEY UPDATE".query[PartnerId].run().headOption
-      owner.foreach: partnerId =>
-        val limits = sql"SELECT limits FROM partners WHERE id = $partnerId".query[PartnerLimits].run().head
-        val existing = sql"SELECT COUNT(*) FROM edges WHERE group_id = $groupId".query[Long].run().head
-        if existing >= limits.maxEdges then throw PartnerEdgeLimitReached(partnerId, limits.maxEdges)
+      // The lock, the limits and the count are one message ([[Pipeline]]), each statement after the lock taking its own snapshot; for a group no partner owns
+      // the other two are not used.
+      val owner = Step.query[PartnerId](sql"SELECT id FROM partners WHERE group_id = $groupId FOR NO KEY UPDATE")
+      val limitsRow = Step.query[PartnerLimits](sql"SELECT limits FROM partners WHERE group_id = $groupId")
+      val countRow = Step.query[Long](sql"SELECT COUNT(*) FROM edges WHERE group_id = $groupId")
+      val found = Pipeline.run(List(owner, limitsRow, countRow))
+      found(owner).headOption.foreach: partnerId =>
+        val limits = found(limitsRow).head
+        if found(countRow).head >= limits.maxEdges then throw PartnerEdgeLimitReached(partnerId, limits.maxEdges)
       sql"""
         INSERT INTO edges (id, public_key_jwk, old_public_key_jwk, require_dpop_nonce, group_id, public_url)
         VALUES ($id, $publicKeyJwk, NULL, $requireDpopNonce, $groupId, $publicUrl)

@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.PostgresErrors
 import versola.central.configuration.forms.{BackendProperty, FormId, FormRecord, FormRepository}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.durationInt
 import zio.json.*
 import zio.{Schedule, Task, ZLayer}
@@ -47,13 +47,16 @@ class PostgresFormRepository(xa: TransactorZIO) extends FormRepository, BasicCod
           .run()
           .head
       val makeActive = activate || isEmpty
-      if makeActive then
-        sql"""UPDATE forms SET active = false WHERE id = $id""".update.run()
-      sql"""INSERT INTO forms (id, version, active, style, js_source, js_compiled, localizations, properties)
-            VALUES ($id, $nextVersion, $makeActive, $style, $jsSource, $jsCompiled, $localizations, $properties)""".update.run()
-      sql"""DELETE FROM forms WHERE id = $id AND active = false AND version NOT IN (
+      // the version is read first, the rest follows in one message ([[Pipeline]]): the prune is a statement of its own after the insert, so it counts the new version
+      Pipeline.run(
+        Option.when(makeActive)(Step.update(sql"""UPDATE forms SET active = false WHERE id = $id""")).toList ++ List(
+          Step.update(sql"""INSERT INTO forms (id, version, active, style, js_source, js_compiled, localizations, properties)
+            VALUES ($id, $nextVersion, $makeActive, $style, $jsSource, $jsCompiled, $localizations, $properties)"""),
+          Step.update(sql"""DELETE FROM forms WHERE id = $id AND active = false AND version NOT IN (
               SELECT version FROM forms WHERE id = $id ORDER BY version DESC LIMIT $MaxVersions
-            )""".update.run()
+            )"""),
+        ),
+      )
       ()
     .retry(
       Schedule.recurWhile[Throwable](PostgresErrors.isUniqueViolation) && Schedule.recurs(10) && Schedule.exponential(10.millis).jittered,
@@ -61,8 +64,12 @@ class PostgresFormRepository(xa: TransactorZIO) extends FormRepository, BasicCod
 
   override def setActiveVersion(id: FormId, version: Int): Task[Unit] =
     xa.transactMeasured("set-active-form-version"):
-      sql"""UPDATE forms SET active = false WHERE id = $id""".update.run()
-      sql"""UPDATE forms SET active = true WHERE id = $id AND version = $version""".update.run()
+      Pipeline.run(
+        List(
+          Step.update(sql"""UPDATE forms SET active = false WHERE id = $id"""),
+          Step.update(sql"""UPDATE forms SET active = true WHERE id = $id AND version = $version"""),
+        ),
+      )
     .unit
 
 object PostgresFormRepository:

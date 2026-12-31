@@ -135,6 +135,32 @@ trait ResourceRepositorySpec extends DatabaseSpecBase[ResourceRepositorySpec.Env
           cleared.map(_.audienceRateLimits) == Some(Nil),
         )
       },
+      test("a resource created with limits for its audience stores them in the order given, and one created without has none") {
+        val limit = DeclaredRateLimit(
+          limits = List(RateLimitWindow(limit = 600, windowSeconds = 60)),
+          burst = 50,
+          by = DeclaredRateLimitBy.Subject,
+          mode = GuardMode.Enforce,
+        )
+        val second = ClientId("second-client")
+        val limits = List(AudienceRateLimit(audience.head, limit), AudienceRateLimit(second, limit.copy(burst = 7)))
+        val other = ResourceId("res-without-limits")
+        for
+          _ <- env.resourceRepository.createResource(tenantId, resourceId, resourceUri, audience :+ second, Vector.empty, None, None, limits)
+          _ <- env.resourceRepository.createResource(
+            tenantId,
+            other,
+            ResourceUri("https://other.example.com"),
+            audience,
+            Vector.empty,
+            None,
+            None,
+            Nil,
+          )
+          withLimits <- env.resourceRepository.findResource(resourceId)
+          without <- env.resourceRepository.findResource(other)
+        yield assertTrue(withLimits.map(_.audienceRateLimits) == Some(limits), without.map(_.audienceRateLimits) == Some(Nil))
+      },
       test("create resource with secret") {
         val secret = Array.fill(32)(9.toByte)
         for
