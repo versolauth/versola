@@ -3159,6 +3159,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EnrollmentTokenResponse'
+        '400':
+          description: "`edgeId` is missing, or `validityHours` is not a whole number."
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':

@@ -357,7 +357,8 @@ object UserController extends Controller:
         actorId <- request.queryZIO[Option[UserId]]("actorId")
         _ <- actedBy(actorId)
         // Why one session ends: an administrator's action, unless central says a sign-in in another cell replaced it.
-        superseded = request.url.queryParams.getAll("cause").headOption.contains(RevocationCause.Superseded.code)
+        cause <- request.queryZIO[Option[String]]("cause")
+        superseded = cause.contains(RevocationCause.Superseded.code)
         // Central says so on the word of the cell where that sign-in finished. It is taken only for a session this cell itself
         // handed a sign-in over from (`CellHandoff.HandedSessions`): otherwise a cell could have any session ended by naming it.
         handedOver <- ZIO

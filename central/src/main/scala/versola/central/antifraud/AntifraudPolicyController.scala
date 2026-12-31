@@ -37,11 +37,9 @@ object AntifraudPolicyController extends AuditedController:
     (Method.GET / "antifraud" / "policy" / "lists" / "sync").audited(Audit.Internal) -> handler { (request: Request) =>
       for
         _ <- authorizeAuth(request)
-        since = request.url.queryParams.getAll("since").headOption
-        digest = request.url.queryParams.getAll("digest").headOption
-        response <- since.map(_.toLongOption) match
-          case Some(None) =>
-            Observability.setError("invalid_since").as(Response.text("since is the version of the copy, a whole number").status(Status.BadRequest))
-          case parsed => ZIO.serviceWithZIO[AntifraudListService](_.lists(parsed.flatten, digest)).map(lists => Response.json(lists.toJson))
-      yield response
+        // `since` is the version of the copy the cell holds, a whole number: anything else is 400.
+        since <- request.url.queryZIO[Option[Long]]("since").tapError(_ => Observability.setError("invalid_since"))
+        digest <- request.url.queryZIO[Option[String]]("digest")
+        lists <- ZIO.serviceWithZIO[AntifraudListService](_.lists(since, digest))
+      yield Response.json(lists.toJson)
     }

@@ -187,6 +187,16 @@ object EdgeGroupEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.identity.issueEnrollmentToken.calls == List((edgeId, 6.hours)))),
     ),
     testCase(
+      description = "a validity that is not a number of hours is 400, not the default, and no token is issued",
+      request = Request.post(
+        (URL.root / "configuration" / "edges" / "enrollment-tokens").addQueryParam("edgeId", edgeId.toString).addQueryParam("validityHours", "soon"),
+        Body.empty,
+      ),
+      expectedStatus = Status.BadRequest,
+      setup = _ => ZIO.unit,
+      verify = (_, stubs) => ZIO.succeed(assertTrue(stubs.identity.issueEnrollmentToken.calls.isEmpty)),
+    ),
+    testCase(
       description = "a token for an edge that is not registered is 404",
       request = Request.post(
         (URL.root / "configuration" / "edges" / "enrollment-tokens").addQueryParam("edgeId", edgeId.toString),

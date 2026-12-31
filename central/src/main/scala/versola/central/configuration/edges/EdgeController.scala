@@ -117,7 +117,7 @@ object EdgeController extends AuditedController:
         _ <- authorizeBasic(request)
         edgeId <- request.url.queryZIO[EdgeId]("edgeId")
         _ <- Audit.target(edgeId)
-        hours <- ZIO.succeed(request.url.queryParams.getAll("validityHours").headOption.flatMap(_.toLongOption))
+        hours <- request.url.queryZIO[Option[Long]]("validityHours")
         validity = hours.fold(EdgeIdentityService.TokenValidity)(h => Duration.fromSeconds(h * 3600L))
         response <- ZIO.serviceWithZIO[EdgeIdentityService](_.issueEnrollmentToken(edgeId, validity)).map: issued =>
           Response.json(EnrollmentTokenResponse(token = issued.token, expiresAt = issued.expiresAt).toJson).status(Status.Created)
