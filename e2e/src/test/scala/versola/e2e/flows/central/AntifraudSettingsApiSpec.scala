@@ -24,6 +24,12 @@ object AntifraudSettingsApiSpec extends CentralApiSpec:
   private def settingsOf(read: ApiResult): Task[Json.Obj] =
     read.obj.map(json => Json.Obj(json.fields.filterNot(_._1 == "version")))
 
+  /** A version the settings are not at: the one before the current, or 1 for settings nobody has written, which read as version 0. No case here
+    * writes them, so on a new database the current version IS 0 and a literal 0 would be accepted. */
+  private def otherVersion(read: ApiResult): Task[Int] =
+    read.obj.map(_.int("version")).someOrFail(RuntimeException(s"the read has no version: ${read.body}")).map: current =>
+      if current >= 1 then current - 1 else 1
+
   private def body(settings: Json.Obj, extra: (String, Json)*) =
     Json.Obj(Chunk("settings" -> settings) ++ extra)
 
@@ -37,7 +43,8 @@ object AntifraudSettingsApiSpec extends CentralApiSpec:
         again <- central.get(settings)
       yield assertTrue(
         read.status == Status.Ok,
-        json.int("version").exists(_ >= 1),
+        // settings nobody has written are the built-in ones at version 0
+        json.int("version").exists(_ >= 0),
         etag.contains(s"\"${json.int("version").getOrElse(-1)}\""),
         json.has("challengeAt"),
         json.has("thresholds"),
@@ -45,17 +52,18 @@ object AntifraudSettingsApiSpec extends CentralApiSpec:
         again.response.headers.get("ETag") == etag,
       )
     },
-    test("a change on a version the row has left is 412 with the current version, for PUT and PATCH, and nothing changes") {
+    test("a change on a version the settings are not at is 412 with the current version, for PUT and PATCH, and nothing changes") {
       for
         central <- api
         operator = central.asAdmin(adminId)
         read <- central.get(settings)
         version = read.response.headers.get("ETag")
         current <- settingsOf(read)
-        stale <- operator.withHeader("If-Match", "\"0\"").put(settings, body(current))
-        stalePatch <- operator.withHeader("If-Match", "\"0\"").patch(settings, Json.Obj("blockAt" -> Json.Num(1)))
-        stalePatchInBody <- operator.patch(settings, Json.Obj("blockAt" -> Json.Num(1), "version" -> Json.Num(0)))
-        staleInBody <- operator.put(settings, body(current, "version" -> Json.Num(0)))
+        other <- otherVersion(read)
+        stale <- operator.withHeader("If-Match", s"\"$other\"").put(settings, body(current))
+        stalePatch <- operator.withHeader("If-Match", s"\"$other\"").patch(settings, Json.Obj("blockAt" -> Json.Num(1)))
+        stalePatchInBody <- operator.patch(settings, Json.Obj("blockAt" -> Json.Num(1), "version" -> Json.Num(other)))
+        staleInBody <- operator.put(settings, body(current, "version" -> Json.Num(other)))
         after <- central.get(settings)
       yield assertTrue(
         stale.status == Status.PreconditionFailed,
@@ -72,14 +80,15 @@ object AntifraudSettingsApiSpec extends CentralApiSpec:
         central <- api
         operator = central.asAdmin(adminId)
         read <- central.get(settings)
-        version = read.response.headers.get("ETag").getOrElse("\"1\"")
+        version <- ZIO.fromOption(read.response.headers.get("ETag")).orElseFail(RuntimeException(s"the read has no ETag: ${read.status}"))
         current <- settingsOf(read)
+        other <- otherVersion(read)
         wildcard <- operator.withHeader("If-Match", "*").put(settings, body(current))
         patchWildcard <- operator.withHeader("If-Match", "*").patch(settings, Json.Obj("blockAt" -> Json.Num(1)))
         patchInvalid <- operator.patch(settings, Json.Obj("blockAt" -> Json.Num(-1)))
         weak <- operator.withHeader("If-Match", s"W/$version").put(settings, body(current))
         differs <- operator.withHeader("If-Match", version).put(settings, body(current, "version" -> Json.Num(999)))
-        resetStale <- operator.withHeader("If-Match", "\"0\"").delete(settings)
+        resetStale <- operator.withHeader("If-Match", s"\"$other\"").delete(settings)
         after <- central.get(settings)
       yield assertTrue(
         wildcard.status == Status.BadRequest,
