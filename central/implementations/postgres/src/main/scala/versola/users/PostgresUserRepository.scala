@@ -300,12 +300,10 @@ class PostgresUserRepository(xa: TransactorZIO, secureRandom: SecureRandom) exte
 
   override def deleteEvent(id: UUID): Task[Unit] =
     xa.transactMeasured("delete-event"):
-      // One statement: the delete and the promotion of the first event the user has left, which is found without the deleted row (the statement still sees it)
-      // and for the user the delete names. A writer that queued an event while this ran is promoted if it was committed before the statement began, and
-      // otherwise waits for its own time, as the comment of [[promoteSuccessor]] allows.
-      sql"""WITH gone AS (DELETE FROM user_outbox WHERE id = $id RETURNING user_id)
-            UPDATE user_outbox SET next_attempt_at = LEAST(next_attempt_at, NOW())
-            WHERE id = (SELECT o.id FROM user_outbox o WHERE o.user_id IN (SELECT user_id FROM gone) AND o.id <> $id ORDER BY o.id LIMIT 1)""".update.run()
+      // Two statements on purpose: the successor is looked for after the delete is done, so an event queued while the delete waited is promoted too.
+      sql"DELETE FROM user_outbox WHERE id = $id RETURNING user_id".query[UserId].run().headOption.foreach(userId =>
+        Pipeline.run(List(promoteSuccessor(userId))),
+      )
     .unit
 
   override def rescheduleEvent(id: UUID, delay: Duration): Task[Unit] =
