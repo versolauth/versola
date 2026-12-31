@@ -33,8 +33,9 @@ final class AuditTestTable(schema: String, table: String):
   def count(xa: TransactorZIO, name: String): Task[Long] =
     inTransaction(xa)(sql"SELECT COUNT(*) FROM ${SqlLiteral(name)}".query[Long].run().head)
 
-  /** Every INSERT statement into the copy sleeps `millis` first (a statement trigger, as a slow disk or a slow trigger would): the
-    * driver sends a batch as one statement per row inside one transaction, so a batch of `n` rows takes `n * millis`. */
+  /** Every row inserted into the copy costs `millis` (a row trigger, as a slow disk or a slow trigger would), however many rows a statement
+    * carries: a batch of `n` rows takes `n * millis`. A statement trigger would have modelled the batch as it was once sent, a statement a row, and
+    * would make a statement of many rows cost as little as one. */
   def slowInserts(xa: TransactorZIO, millis: Int): Task[Unit] =
     xa.connect:
       val name = SqlLiteral(schema)
@@ -44,7 +45,7 @@ final class AuditTestTable(schema: String, table: String):
       """.update.run()
       sql"""
         CREATE TRIGGER slow_insert AFTER INSERT ON $name.$relation
-        FOR EACH STATEMENT EXECUTE FUNCTION $name.slow_insert()
+        FOR EACH ROW EXECUTE FUNCTION $name.slow_insert()
       """.update.run()
       ()
     .unit
