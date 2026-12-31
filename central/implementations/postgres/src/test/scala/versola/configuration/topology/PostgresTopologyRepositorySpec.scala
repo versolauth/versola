@@ -54,7 +54,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first", created))
           // The attempt that gets the lock reads the keys and gives its answer to `due` while it holds it, and does not return from it until the other attempt is
-          // waiting for that lock (the database says so), so the other cannot have read the keys before this one's key is there. The wait is bounded, and so
+          // waiting for that lock (the database says so: the lock is a statement of a message that holds the bound on the wait and the read of the keys too), so the other cannot have read the keys before this one's key is there. The wait is bounded, and so
           // is the lock timeout of the other attempt: nothing here hangs.
           first = AtomicBoolean(true)
           otherIsWaiting = CountDownLatch(1)
@@ -62,7 +62,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
             if first.getAndSet(false) then otherIsWaiting.await(10, TimeUnit.SECONDS)
             keys.size == 1
           waiting = xa.connect:
-            sql"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT id FROM cells WHERE id = % FOR UPDATE'"
+            sql"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT id FROM cells WHERE id = % FOR UPDATE%'"
               .query[Int].run().head
           release = waiting.repeat(Schedule.recurUntil[Int](_ > 0) && Schedule.spaced(20.millis)).timeout(10.seconds) *>
             ZIO.succeed(otherIsWaiting.countDown())
