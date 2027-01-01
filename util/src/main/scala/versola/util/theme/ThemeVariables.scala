@@ -177,7 +177,7 @@ object ThemeVariables:
       "brand",
       "Colour of the logo and wordmark above the card",
       "Цвет логотипа и названия над карточкой",
-      "var(--ink)",
+      "light-dark(color-mix(in oklab, var(--deep-brand) 22%, #14120f), #f5f2ec)",
       "#161c1c",
       "#f5f2ec",
     ),
@@ -300,7 +300,7 @@ object ThemeVariables:
       "fields",
       "Fill of a field under the pointer",
       "Заливка поля под курсором",
-      "light-dark(color-mix(in oklab, var(--brand) 5%, #faf6ef), color-mix(in oklab, var(--deep-brand) 17%, #12110f))",
+      "color-mix(in oklab, var(--field) 97%, var(--ink))",
       "#eeece6",
       "#141919",
     ),
@@ -554,11 +554,28 @@ object ThemeVariables:
         case VariableValue.Single(text) => variable.name -> text.trim
         case VariableValue.Pair(light, dark) => variable.name -> s"light-dark(${light.trim},${dark.trim})"
 
+  // None for a fill that is not a plain hex colour: only the browser knows what it comes to.
+  private def textOn(fill: VariableValue): Option[String] = fill match
+    case VariableValue.Single(colour) => textOn(colour)
+    case VariableValue.Pair(light, dark) =>
+      for
+        onLight <- textOn(light)
+        onDark <- textOn(dark)
+      yield s"light-dark($onLight,$onDark)"
+
+  private def textOn(colour: String): Option[String] =
+    BrandColor.parse(colour.trim).toOption.map(ThemeCss.onBrand)
+
   /** One `:root` block, empty when nothing is set. A phone has no card, so the texts would lie on the page whatever `--sheet`
     * says; a theme that sets its card colour chose its text for it, so there the card colour is drawn under the form too.
+    * A theme that sets the button's fill and not its text gets the text that reads on that fill: the default text is
+    * chosen for the brand, which the fill no longer is.
     */
   def render(variables: Map[String, VariableValue]): String =
     val own = sanitized(variables)
-    val declarations = if own.exists(_._1 == "--sheet") then own :+ ("--sheet-phone" -> "var(--sheet)") else own
+    val names = own.map(_._1).toSet
+    val phoneCard = if names("--sheet") then ThemeCss.PhoneCard else ""
+    val buttonText = variables.get("--btn").filter(_ => names("--btn") && !names("--on-btn")).flatMap(textOn).map("--on-btn" -> _)
+    val declarations = own ++ buttonText
     if declarations.isEmpty then ""
-    else s"/* token overrides */\n:root{${declarations.map((name, value) => s"$name:$value;").mkString}}"
+    else s"/* token overrides */\n:root{${declarations.map((name, value) => s"$name:$value;").mkString}$phoneCard}"

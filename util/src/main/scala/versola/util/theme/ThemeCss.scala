@@ -211,12 +211,24 @@ object ThemeCss:
     */
   def page(tokens: Option[ThemeTokens], css: String, overrides: Option[ThemeOverrides]): String =
     val sheets = tokens match
-      case None => Seq(if css.isEmpty then baseStylesheet else css)
+      case None if css.isEmpty => Seq(baseStylesheet)
+      case None => Seq(css, if ThemeResources.hasFoundation(css) then phoneCard(css) else "")
       case Some(own) =>
         val base = ThemePresets.resolve(own).toOption.orElse(ThemePresets.default)
         val changed = base.zip(overrides).fold("")(generatePartial)
-        Seq(baseStylesheet, tokenBlock(tokens), css, changed)
+        // The foundation is there already: a second one after the tokens would undo them.
+        Seq(baseStylesheet, tokenBlock(tokens), ThemeResources.withoutFoundation(css), phoneCard(css), changed)
     ThemeResources.inline(sheets.filter(_.nonEmpty).mkString("\n"))
+
+  private val SetsCard = """--sheet\s*:""".r
+  private val SetsPhoneCard = """--sheet-phone\s*:""".r
+
+  // A card colour set in the CSS counts like one set as a variable (see [[ThemeVariables.render]]): its text was chosen for it.
+  private def phoneCard(css: String): String =
+    if SetsCard.findFirstIn(css).isDefined && SetsPhoneCard.findFirstIn(css).isEmpty then s":root{$PhoneCard}" else ""
+
+  /** Draws the card under the form on a phone, where there is none otherwise: its colour, and the room it needs under the logo. */
+  private[theme] val PhoneCard = "--sheet-phone:var(--sheet);--sheet-phone-gap:20px;"
 
   /** Only what the theme's tokens and variables add to the foundation; empty for a theme without tokens. */
   def tokenBlock(tokens: Option[ThemeTokens]): String =

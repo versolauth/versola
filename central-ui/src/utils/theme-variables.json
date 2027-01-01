@@ -146,7 +146,7 @@
         "en" : "Colour of the logo and wordmark above the card",
         "ru" : "Цвет логотипа и названия над карточкой"
       },
-      "default" : "var(--ink)",
+      "default" : "light-dark(color-mix(in oklab, var(--deep-brand) 22%, #14120f), #f5f2ec)",
       "start" : {
         "light" : "#161c1c",
         "dark" : "#f5f2ec"
@@ -365,7 +365,7 @@
         "en" : "Fill of a field under the pointer",
         "ru" : "Заливка поля под курсором"
       },
-      "default" : "light-dark(color-mix(in oklab, var(--brand) 5%, #faf6ef), color-mix(in oklab, var(--deep-brand) 17%, #12110f))",
+      "default" : "color-mix(in oklab, var(--field) 97%, var(--ink))",
       "start" : {
         "light" : "#eeece6",
         "dark" : "#141919"

@@ -275,6 +275,29 @@ object ThemeCssSpec extends ZIOSpecDefault:
         val based = ThemeCss.page(tokens = Some(ThemeTokens(base = "versola", overrides = None, variables = None)), css = named, overrides = None)
         assertTrue(alone.contains("data:image/avif;base64,"), based.contains("data:image/avif;base64,"), !alone.contains("versola:"))
       },
+      test("CSS that imports the foundation does not undo the tokens of the theme it is on") {
+        val tokens = ThemeTokens(base = "studio", overrides = None, variables = None)
+        val css = ThemeCss.page(tokens = Some(tokens), css = """@import "versola:base.css";""" + "\n.x{top:0}", overrides = None)
+        assertTrue(
+          css.startsWith(ThemeCss.baseStylesheet),
+          css.indexOf("--brand: #0f4450;", ThemeCss.baseStylesheet.length) == -1,
+          !css.contains("@import"),
+          css.endsWith(".x{top:0}"),
+        )
+      },
+      test("a card colour set in the CSS is drawn under the form on a phone too, unless the CSS decides that itself") {
+        val based = Some(ThemeTokens(base = "versola", overrides = None, variables = None))
+        val own = ":root{--sheet:#101418;--ink:#f5f5f5}"
+        val phone = ":root{--sheet-phone:var(--sheet);--sheet-phone-gap:20px;}"
+        val withFoundation = """@import "versola:base.css";""" + own
+        assertTrue(
+          ThemeCss.page(tokens = based, css = own, overrides = None).endsWith(phone),
+          ThemeCss.page(tokens = None, css = withFoundation, overrides = None).endsWith(phone),
+          ThemeCss.page(tokens = None, css = own, overrides = None) == own,
+          !ThemeCss.page(tokens = based, css = s"$own:root{--sheet-phone:transparent}", overrides = None).contains(phone),
+          !ThemeCss.page(tokens = based, css = ".x{--sheet-line:red}", overrides = None).contains(phone),
+        )
+      },
     ),
     suite("ThemePresets")(
       test("lists the built-in themes, each once, with the default among them") {

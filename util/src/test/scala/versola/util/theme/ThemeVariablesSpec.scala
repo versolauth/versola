@@ -33,6 +33,7 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
     "--grain",
     "--page-bg",
     "--sheet-phone",
+    "--sheet-phone-gap",
     "--raised",
     "--satin",
     "--btn-shadow",
@@ -120,11 +121,19 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
         )
       },
     ),
-    suite("the card on a phone")(
+    suite("what a token brings with it")(
       test("a theme that sets the card colour has it drawn under the form there too; any other has none") {
         assertTrue(
-          ThemeVariables.render(Map("--sheet" -> Single("#112233"))).contains("--sheet:#112233;--sheet-phone:var(--sheet);"),
+          ThemeVariables.render(Map("--sheet" -> Single("#112233"))).contains("--sheet:#112233;--sheet-phone:var(--sheet);--sheet-phone-gap:20px;"),
           !ThemeVariables.render(Map("--ink" -> Single("#112233"))).contains("--sheet-phone"),
+        )
+      },
+      test("a theme that sets the button's fill alone gets the text that reads on it, unless the fill is not a plain colour") {
+        assertTrue(
+          ThemeVariables.render(Map("--btn" -> Single("#111111"))).contains("--on-btn:#ffffff;"),
+          ThemeVariables.render(Map("--btn" -> Pair("#111111", "#f5c518"))).contains("--on-btn:light-dark(#ffffff,#1c1b19);"),
+          ThemeVariables.render(Map("--btn" -> Single("#111111"), "--on-btn" -> Single("#eeeeee"))).contains("--on-btn:#eeeeee;}"),
+          !ThemeVariables.render(Map("--btn" -> Single("rgb(1,2,3)"))).contains("--on-btn"),
           ThemeVariables.render(Map("--sheet" -> Single("url(x)"))) == "",
         )
       },
@@ -226,10 +235,12 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
       },
       test("renders a pair as light-dark(), and a single value as it is, so a theme is written in the order of the list") {
         val css = ThemeVariables.render(Map("--rs" -> Single(" 8px "), "--btn" -> Pair("#112233", "#ddeeff"), "--ink" -> Single("#000000")))
-        assertTrue(css == "/* token overrides */\n:root{--rs:8px;--ink:#000000;--btn:light-dark(#112233,#ddeeff);}")
+        assertTrue(
+          css == "/* token overrides */\n:root{--rs:8px;--ink:#000000;--btn:light-dark(#112233,#ddeeff);--on-btn:light-dark(#ffffff,#1c1b19);}",
+        )
       },
       test("one value is written without light-dark(), for both schemes") {
-        assertTrue(ThemeVariables.render(Map("--btn" -> Single("#112233"))) == "/* token overrides */\n:root{--btn:#112233;}")
+        assertTrue(ThemeVariables.render(Map("--line" -> Single("#112233"))) == "/* token overrides */\n:root{--line:#112233;}")
       },
     ),
     suite("validation")(

@@ -31,9 +31,32 @@ object ThemeResources:
 
   private val BaseImport = """@import\s+(["'])versola:base\.css\1\s*;""".r
 
-  /** The stylesheet with what it names written into it; a name that is not known is left as it is. */
+  def hasFoundation(css: String): Boolean = BaseImport.findFirstIn(css).isDefined
+
+  def withoutFoundation(css: String): String = BaseImport.replaceAllIn(css, "")
+
+  /** The stylesheet with what it names written into it; a name that is not known is left as it is.
+    *
+    * Everything is written once however often it is named, so a short stylesheet cannot grow into a page of any size: the
+    * foundation where it is imported first, a picture where it is named or, when it is named again, as a variable.
+    */
   def inline(css: String): String =
-    PictureReference.replaceAllIn(
-      BaseImport.replaceAllIn(css, _ => Regex.quoteReplacement(ThemeCss.baseStylesheet)),
-      reference => Regex.quoteReplacement(dataUris.get(reference.group(2)).fold(reference.matched)(uri => s"""url("$uri")""")),
+    val (before, after) = BaseImport.findFirstMatchIn(css) match
+      case Some(first) => (s"${first.before}${ThemeCss.baseStylesheet}", withoutFoundation(first.after.toString))
+      case None => (css, "")
+    val sheet = before + after
+    val repeated = PictureReference.findAllMatchIn(sheet).map(_.group(2)).filter(dataUris.contains).toVector
+      .groupBy(identity).collect { case (name, uses) if uses.size > 1 => name }.toVector.sorted
+    val written = PictureReference.replaceAllIn(
+      sheet,
+      reference =>
+        val name = reference.group(2)
+        Regex.quoteReplacement(
+          if repeated.contains(name) then s"var(${variable(name)})" else dataUris.get(name).fold(reference.matched)(uri => s"""url("$uri")"""),
+        ),
     )
+    // At the end: nothing but another @import may stand before an @import of the theme's own.
+    if repeated.isEmpty then written
+    else s"$written\n:root{${repeated.map(name => s"""${variable(name)}:url("${dataUris(name)}");""").mkString}}"
+
+  private def variable(picture: String): String = s"--versola-${picture.stripSuffix(".avif")}"

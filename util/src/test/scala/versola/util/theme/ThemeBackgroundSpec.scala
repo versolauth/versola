@@ -172,7 +172,7 @@ object ThemeBackgroundSpec extends ZIOSpecDefault:
             "--text-muted: light-dark(color-mix(in oklab, var(--deep-brand) 20%, #48443d), color-mix(in oklab, var(--brand) 10%, #c8c3b9));",
           ),
           css.contains("--sheet: light-dark(#fffdfa, color-mix(in oklab, var(--deep-brand) 11%, #100f0e));"),
-          css.contains("--page-ink: var(--ink);"),
+          css.contains("--page-ink: light-dark(color-mix(in oklab, var(--deep-brand) 22%, #14120f), #f5f2ec);"),
           Seq("--paper-mix: 5%;", "--night-mix: 17%;", "--fold-mix: 12%;", "--glow-mix: 88%;").forall(css.contains),
           css.contains("background: var(--page-bg);"),
         )

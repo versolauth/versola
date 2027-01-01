@@ -11,6 +11,30 @@ const style = (page: Page, selector: string, property: string) =>
   page.locator(selector).first().evaluate((element, name) => getComputedStyle(element).getPropertyValue(name), property);
 const rgb = (r: number, g: number, b: number) => `rgb(${r}, ${g}, ${b})`;
 
+/** The contrast of an element's colour with what is painted at its left edge, read from a screenshot: backgrounds here are gradients. */
+async function contrastOnScreen(page: Page, selector: string): Promise<number> {
+  const target = page.locator(selector).first();
+  await target.scrollIntoViewIfNeeded();
+  const box = (await target.boundingBox())!;
+  const inside = (await target.evaluate(el => el.matches('button, .btn'))) ? 8 : -4;
+  const shot = await page.screenshot({ clip: { x: box.x + inside, y: box.y + box.height / 2, width: 2, height: 2 } });
+  return target.evaluate(async (el, png) => {
+    const canvas = new OffscreenCanvas(1, 1);
+    const draw = canvas.getContext('2d', { willReadFrequently: true })!;
+    const luminance = () => {
+      const [r, g, b] = [...draw.getImageData(0, 0, 1, 1).data].map(v => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const bytes = Uint8Array.from(atob(png), c => c.charCodeAt(0));
+    draw.drawImage(await createImageBitmap(new Blob([bytes], { type: 'image/png' })), 0, 0);
+    const behind = luminance();
+    draw.fillStyle = getComputedStyle(el).color;
+    draw.fillRect(0, 0, 1, 1);
+    const [low, high] = [behind, luminance()].sort((a, b) => a - b);
+    return (high + 0.05) / (low + 0.05);
+  }, shot.toString('base64'));
+}
+
 test.describe('the defaults', () => {
   test('light: the main button is the brand, the card is 460px wide, a focused field takes the focus colour', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -119,6 +143,21 @@ test.describe('a token override', () => {
     await renderForm(page, 'credential', credential, { extraCss: ':root{--sheet:#fffbe6;--sheet-phone:var(--sheet);}' });
     expect(await style(page, '.container', 'background-color')).toBe(rgb(255, 251, 230));
   });
+
+  // A card that is dark in the light scheme, with text chosen for it: readable before the forms lost their card on a phone.
+  for (const width of [390, 1280]) {
+    test(`a dark card in the light scheme keeps every text readable at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      await page.emulateMedia({ colorScheme: 'light' });
+      await renderForm(page, 'otp', otp, {
+        // The last declaration is what ThemeVariables.render and ThemeCss.page add for a theme that sets --sheet.
+        extraCss: ':root{--sheet:#101418;--ink:#f5f5f5;--text-muted:#c0c0c0;--field:#1c2228;--btn:#ffffff;--on-btn:#101418;--sheet-phone:var(--sheet);--sheet-phone-gap:20px;}',
+      });
+      for (const selector of ['h1', '.btn-secondary', '.btn-primary', '.page-wordmark', '.scheme-trigger']) {
+        expect(await contrastOnScreen(page, selector), selector).toBeGreaterThan(4.5);
+      }
+    });
+  }
 
   test('on a phone the side padding is the smaller of the token and 22px', async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });

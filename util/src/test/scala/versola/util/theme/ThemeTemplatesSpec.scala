@@ -45,6 +45,18 @@ object ThemeTemplatesSpec extends ZIOSpecDefault:
           ThemeResources.inline("@import  'versola:base.css' ;") == ThemeCss.baseStylesheet,
         )
       },
+      test("writes each thing once however often it is named, so a short stylesheet stays a bounded page") {
+        val name = "versola:titanium-desk-dark.avif"
+        val css = """@import "versola:base.css";""" * 1000 + s"a{background:url($name)}" * 1000
+        val page = ThemeResources.inline(css)
+        assertTrue(
+          picture.findAllIn(page).size == 1,
+          page.startsWith(ThemeCss.baseStylesheet),
+          page.indexOf("--brand: #0f4450", ThemeCss.baseStylesheet.length) == -1,
+          page.contains("a{background:var(--versola-titanium-desk-dark)}"),
+          page.length < 300000,
+        )
+      },
       test("leaves alone a name that is not on the list, so CSS cannot read another file of the build") {
         val css = """@import "versola:other.css";a{background:url("versola:../themes/gold.css")}b{background:url("versola:nope.avif")}"""
         assertTrue(ThemeResources.inline(css) == css)

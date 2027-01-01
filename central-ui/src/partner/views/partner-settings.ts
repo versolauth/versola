@@ -236,8 +236,10 @@ export class VersolaPartnerSettings extends LitElement {
     const submits: Record<EditTarget, string> = { profile: 'Send for approval', contacts: 'Save contacts', defaults: 'Save defaults', 'rate-limits': 'Save rate limits' };
     return html`
       <div class="form-header page-head">
-        <versola-nav-toggle></versola-nav-toggle>
-        <h1>${titles[target]}</h1>
+        <div class="form-header-lead">
+          <versola-nav-toggle></versola-nav-toggle>
+          <h1>${titles[target]}</h1>
+        </div>
       </div>
       <form class="card editor-card" novalidate @submit=${this.handleSubmit}>
         <div class="card-body">

@@ -801,6 +801,17 @@ test.describe('credential', () => {
     expect(frame).toEqual({ background: 'rgba(0, 0, 0, 0)', padding: '0px', shadow: 'none' });
   });
 
+  for (const width of [320, 360, 375]) {
+    test(`a wide logo stays clear of the scheme and language controls at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 700 });
+      const wide = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="240" height="40"><rect width="240" height="40"/></svg>';
+      await renderForm(page, 'credential', { step: { type: 'credential', primaryCredentials: ['email'] }, logo: { light: wide, dark: wide } });
+      const logo = (await page.locator('.page-logo').boundingBox())!;
+      const controls = (await page.locator('.locale-selector').boundingBox())!;
+      expect(logo.x + logo.width).toBeLessThanOrEqual(controls.x);
+    });
+  }
+
   test('the terminal screens carry an icon, so the card is not a bare title', async ({ page }) => {
     const out = await renderForm(page, 'signed-out', { step: { type: 'signed-out', logoutUris: [], redirectUri: 'https://app.example' } });
     await expect(page.locator('.signed-out-icon svg')).toBeVisible();
