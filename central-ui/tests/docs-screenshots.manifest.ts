@@ -353,7 +353,7 @@ const presets = [
 ];
 
 // The ready-made looks, as central serves them.
-const templates = ['Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald'].map(title => (
+const templates = ['Cosmos', 'Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald'].map(title => (
   { id: title.toLowerCase(), title: { en: title }, css: read(`../../util/src/main/resources/versola/themes/${title.toLowerCase()}.css`).trim() }));
 
 type Tokens = { brand: string; shape: string; surface: string; mode: string; background: string };

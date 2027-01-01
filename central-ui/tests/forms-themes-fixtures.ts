@@ -108,7 +108,7 @@ export const ftPresets = [
 ];
 
 /** The ready-made looks, with short stand-ins for the CSS central serves: it starts from the foundation and names its pictures. */
-export const ftTemplates = [['marble', 'Marble'], ['gold', 'Gold'], ['sapphire', 'Sapphire'], ['silk', 'Silk'], ['titanium', 'Titanium'], ['emerald', 'Emerald']].map(([id, title]) => ({
+export const ftTemplates = [['cosmos', 'Cosmos'], ['marble', 'Marble'], ['gold', 'Gold'], ['sapphire', 'Sapphire'], ['silk', 'Silk'], ['titanium', 'Titanium'], ['emerald', 'Emerald']].map(([id, title]) => ({
   id, title: { en: title }, css: `@import "versola:base.css";\nbody { background: url("versola:${id}-desk-dark.avif"); }`,
 }));
 

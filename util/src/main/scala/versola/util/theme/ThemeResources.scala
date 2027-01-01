@@ -10,7 +10,7 @@ import scala.util.matching.Regex
   * with Versola. A page is self-contained, so both are written into it when it is rendered.
   */
 object ThemeResources:
-  private val Materials = Vector("marble", "gold", "sapphire", "silk", "titanium", "emerald")
+  private val Materials = Vector("cosmos", "marble", "gold", "sapphire", "silk", "titanium", "emerald")
 
   /** The pictures a stylesheet may name. */
   val pictures: Vector[String] =

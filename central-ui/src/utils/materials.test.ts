@@ -21,7 +21,7 @@ describe('ready-made looks', () => {
   });
 
   it('have a picture for each scheme', () => {
-    for (const id of ['marble', 'gold', 'sapphire', 'silk', 'titanium', 'emerald'])
+    for (const id of ['cosmos', 'marble', 'gold', 'sapphire', 'silk', 'titanium', 'emerald'])
       for (const scheme of ['light', 'dark'] as const) expect(materialPicture(id, scheme), `${id} ${scheme}`).toBeTruthy();
     expect(materialPicture('copper', 'dark')).toBeUndefined();
   });

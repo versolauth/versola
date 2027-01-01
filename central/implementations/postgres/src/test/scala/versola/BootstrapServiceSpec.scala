@@ -32,7 +32,7 @@ import versola.central.configuration.{InjectRule, InjectTarget}
 import versola.central.{CentralConfig, TestClients}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, RateLimitWindow}
-import versola.util.theme.{ThemeOverrides, ThemeTokens}
+import versola.util.theme.{ThemeOverrides, ThemeTemplates, ThemeTokens}
 import versola.util.{Base64Url, EnvName, Phone, Secret, SecureRandom, TestCertificates}
 import zio.*
 import zio.json.*
@@ -212,7 +212,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           Map("en" -> "English", "ru" -> "Русский"),
       )
     },
-    test("seeds default as a visual theme on the versola base with no CSS when it is absent") {
+    test("seeds default as a copy of the ready-made cosmos look, CSS only, when it is absent") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector.empty)
@@ -221,7 +221,9 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         created = themes.create.calls
         updates = themes.update.times
       yield assertTrue(
-        created == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
+        created.map(theme => (theme.id, theme.tenantId, theme.tokens)) == List(("default", None, None)),
+        created.map(_.css) == ThemeTemplates.all.filter(_.id == "cosmos").map(_.css).toList,
+        created.forall(_.css.startsWith("@import \"versola:base.css\";")),
         updates == 0,
       )
     },

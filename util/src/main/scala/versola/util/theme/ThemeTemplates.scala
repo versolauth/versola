@@ -14,11 +14,15 @@ case class ThemeTemplate(
 ) derives JsonCodec, Schema
 
 object ThemeTemplates:
+  /** The look a new installation starts with. */
+  val DefaultId = "cosmos"
+
   private def template(id: String, en: String, ru: String): ThemeTemplate =
     ThemeTemplate(id = id, title = Map("en" -> en, "ru" -> ru), css = ClasspathResource.text(s"versola/themes/$id.css").trim)
 
   /** Read once; a build without a file fails loudly. */
   lazy val all: Vector[ThemeTemplate] = Vector(
+    template(DefaultId, "Cosmos", "Космос"),
     template("marble", "Marble", "Мрамор"),
     template("gold", "Gold", "Золото"),
     template("sapphire", "Sapphire", "Сапфир"),
@@ -26,3 +30,5 @@ object ThemeTemplates:
     template("titanium", "Titanium", "Титан"),
     template("emerald", "Emerald", "Изумруд"),
   )
+
+  def find(id: String): Option[ThemeTemplate] = all.find(_.id == id)

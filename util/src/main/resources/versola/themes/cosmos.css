@@ -1,0 +1,396 @@
+@import "versola:base.css";
+:root {
+  --accent: light-dark(#2a2d2f,#f0dcc8);
+  --brand: var(--accent);
+  --on-brand: light-dark(#fff,#1c130d);
+  --focus: light-dark(#2a2d2f,#f0b98d);
+  --on-focus: light-dark(#fff,#1c130d);
+  --rf: 12px;
+  --rb: 999px;
+  --rs: 22px;
+  --control-h: 54px;
+  --logo-h: 38px;
+  --font: ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --heading-weight: 500;
+  --ink: light-dark(#16191b,#f7f0e8);
+  --text-muted: light-dark(#42494d,#b9ab9d);
+  --page-ink: var(--ink);
+  --invert: light-dark(#fff,#16110e);
+  --sheet: light-dark(#f4f5f5,#14100d);
+  --sheet-line: transparent;
+  --raised: var(--sheet);
+  --danger: light-dark(#b02a17,#ff8a73);
+  --field: light-dark(#eef0f0,#1b1511);
+  --field-hover: light-dark(#e6e9e9,#241c17);
+  --line: light-dark(#c9ced0,#35291f);
+  --line-strong: light-dark(#9ba1a4,#6b5646);
+  --btn-secondary-line: transparent;
+  --on-btn: light-dark(#fbfbfa,#1c130d);
+  --btn-face: linear-gradient(180deg,light-dark(#4a4f52,#fff3e6),light-dark(#1a1c1d,#e2c3a6));
+  --btn-shadow: inset 0 1px 0 light-dark(rgba(255,255,255,.22),#fffaf4),0 16px 30px -18px light-dark(rgba(22,26,29,.65),rgba(255,178,112,.5));
+  --accent-text: linear-gradient(light-dark(#4a4f52,#fbe3cc),light-dark(#1a1c1d,#e0b48f));
+  --glass: linear-gradient(180deg,light-dark(#fff,#211a15),light-dark(#eef0f0,#15100d));
+  --well: linear-gradient(180deg,light-dark(#e6e9e9,#0a0705),light-dark(#fbfcfc,#191310));
+  --well-shadow: inset 0 1px 4px light-dark(rgba(38,46,52,.16),rgba(0,0,0,.6));
+  --edge: linear-gradient(150deg,light-dark(#c2c8ca,#7d5a40),light-dark(#dfe2e3,#33261d) 45%,light-dark(#cdd2d4,#2b2019) 65%,light-dark(#9fa6a9,#664a36));
+  --edge-on: linear-gradient(var(--focus),var(--focus));
+  --ring: 0 0 0 3px light-dark(rgba(38,46,52,.1),rgba(240,185,141,.18));
+  --page: light-dark(#e3e6e8,#0a0706);
+  --page-bg: var(--page);
+  --day: url("versola:cosmos-desk-light.avif");
+  --night: url("versola:cosmos-desk-dark.avif");
+  --day-phone: url("versola:cosmos-phone-light.avif");
+  --night-phone: url("versola:cosmos-phone-dark.avif");
+}
+html:root {
+  --text-soft: var(--text-muted);
+}
+:root {
+  /* sizes and line breaks of this look, whatever the foundation's own are */
+  body {
+    background-attachment: scroll;
+  }
+  h1 {
+    font-size: 1.9rem;
+    line-height: 1.15;
+    margin-bottom: 28px;
+    text-wrap: wrap;
+  }
+  .field-label {
+    font-size: .88rem;
+  }
+  .divider {
+    font-size: .85rem;
+  }
+  .divider::before,
+  .divider::after {
+    opacity: 1;
+  }
+  .phone-input {
+    font-variant-numeric: normal;
+  }
+  .otp-cell {
+    font-size: 1.6rem;
+  }
+  .consent-avatar,
+  .user-badge-avatar {
+    font-weight: 700;
+  }
+  @media (max-width:520px) {
+    .container:has(.consent-grant) h1 {
+      font-size: 1.45rem;
+      margin-bottom: 18px;
+    }
+  }
+  /* fields: a fill on the padding box, a lit rim on the border box */
+  .phone-field,
+  .phone-field:hover,
+  .phone-field:focus-within,
+  .phone-field.is-open,
+  .input-field,
+  .input-field:hover,
+  .input-field:focus,
+  .otp-cell {
+    border: 1px solid transparent;
+    background: var(--well) padding-box,var(--edge) border-box;
+    box-shadow: var(--well-shadow);
+  }
+  .phone-field:focus-within,
+  .phone-field.is-open,
+  .input-field:focus,
+  .otp-cell-active {
+    --edge: var(--edge-on);
+    box-shadow: var(--well-shadow),var(--ring);
+  }
+  .phone-field.input-error,
+  .input-field.input-error,
+  .input-field[aria-invalid='true'] {
+    --edge: linear-gradient(var(--danger),var(--danger));
+  }
+  .phone-code {
+    border-right: 0;
+    padding-left: 18px;
+    font-weight: 500;
+  }
+  .phone-iso {
+    background: none;
+    padding: 0;
+    font-size: .8rem;
+    font-weight: 500;
+  }
+  .phone-input {
+    padding-left: 4px;
+    font-weight: 600;
+  }
+  .otp-cell {
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+  .otp-cell-active:empty::after {
+    content: "";
+    width: 1.5px;
+    height: 24px;
+    background: var(--focus);
+  }
+  .field-label {
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .divider::before,
+  .divider::after {
+    border: 0;
+    height: 1px;
+    background: linear-gradient(90deg,transparent,var(--line-strong));
+  }
+  .divider::after {
+    transform: scaleX(-1);
+  }
+  a,
+  .link-button {
+    font-weight: 500;
+    text-decoration-thickness: 1px;
+  }
+  /* buttons */
+  .btn {
+    font-weight: 600;
+    border: 1px solid transparent;
+    transition: filter .2s,transform .2s;
+  }
+  .btn-primary,
+  .btn-primary:hover:not(:disabled) {
+    border: 0;
+    background: var(--btn-face);
+    box-shadow: var(--btn-shadow);
+  }
+  .btn-secondary,
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(.96);
+  }
+  .btn-quiet,
+  .btn-quiet:hover:not(:disabled) {
+    background: none;
+    border-color: transparent;
+    color: var(--text-muted);
+  }
+  .passkey-icon {
+    background: var(--accent-text);
+  }
+  /* rows: consent scopes, the account page */
+  .consent-scope,
+  .account-row,
+  .account-promo,
+  .account-group {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+    border-radius: var(--rf);
+  }
+  .consent-scope-required {
+    background: none;
+    font-weight: 500;
+  }
+  .consent-scope-label input[type='checkbox'] {
+    border: 1px solid transparent;
+    background: var(--well) padding-box,var(--edge) border-box;
+  }
+  .consent-scope-label input[type='checkbox']:checked {
+    border: 0;
+    background: var(--btn-face);
+  }
+  .consent-scope-label input[type='checkbox']::after {
+    border-color: var(--on-btn);
+  }
+  .consent-avatar,
+  .user-badge-avatar {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .client-badge-initial,
+  .account-icon-on {
+    background: var(--btn-face);
+    color: var(--on-btn);
+  }
+  .access-denied-icon {
+    background: color-mix(in oklab,var(--danger) 14%,transparent);
+  }
+  .passkey-enroll-icon,
+  .signed-out-icon,
+  .logout-icon,
+  .conversation-expired-icon,
+  .service-unavailable-icon {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .locale-trigger,
+  .scheme-trigger {
+    background: light-dark(rgba(250,251,251,.82),rgba(20,16,13,.6));
+    color: var(--ink);
+  }
+  @media (max-width:520px) {
+    .consent-scope-label {
+      padding: 8px 14px;
+    }
+    .consent-scopes {
+      gap: 6px;
+    }
+    .consent-user {
+      margin-bottom: 14px;
+    }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    .btn {
+      transition: none;
+    }
+  }
+  /* one picture fills the page: a sunrise over the Atlantic in the light scheme, an eclipse in the dark one; the form stands on its quiet side.
+     The surface of the Earth is the Blue Marble map, NASA Earth Observatory (Reto Stockli) */
+  #versola-form-root {
+    position: relative;
+  }
+  #versola-form-root::before,
+  #versola-form-root::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--day) var(--at,center)/var(--size,cover) no-repeat;
+  }
+  #versola-form-root::after {
+    background-image: var(--night);
+  }
+  .page-logo {
+    justify-items: start;
+  }
+  .container {
+    position: static;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+  .account-head {
+    background: var(--page);
+  }
+  @media (max-width:520px) {
+    #versola-form-root {
+      justify-content: flex-start;
+    }
+    .page-brand {
+      flex: none;
+      align-self: flex-start;
+      padding: 20px 24px 0;
+    }
+    .locale-selector {
+      top: 19px;
+      right: 20px;
+    }
+    .container {
+      flex: 1;
+      min-height: 0;
+      padding: 224px 24px 28px;
+      justify-content: flex-end;
+    }
+    .container:not(:has(.consent-grant)) h1 {
+      font-size: 2.2rem;
+      margin-bottom: 22px;
+    }
+    #versola-form-root::before,
+    #versola-form-root::after {
+      inset: 0;
+      background-image: var(--day-phone);
+      background-position: 50% 0;
+      mask-image: linear-gradient(light-dark(#000,transparent) 0 0);
+    }
+    #versola-form-root::after {
+      background-image: var(--night-phone);
+      background-position: 50% 0;
+      mask-image: linear-gradient(light-dark(transparent,#000) 0 0);
+    }
+    .container:has(.consent-grant) {
+      padding: 108px 24px 10px;
+    }
+    .container.account-container {
+      padding: 112px 24px 0;
+    }
+    .container:has(.name-field) {
+      padding: 112px 24px 24px;
+    }
+    /* a long screen starts right under the logo: the planet and the eclipse are left above it, the haze and the sky stay */
+    #versola-form-root:has(.consent-grant,.account-container,.name-field)::before {
+      background-size: auto 165%;
+      background-position: 50% 100%;
+    }
+    #versola-form-root:has(.consent-grant,.account-container,.name-field)::after {
+      background-size: auto 150%;
+      background-position: 50% 100%;
+    }
+    /* its head stays in place while the rows scroll under it, so the page is one colour there */
+    #versola-form-root:has(.account-container)::before,
+    #versola-form-root:has(.account-container)::after {
+      display: none;
+    }
+  }
+  @media (min-width:521px) and (max-width:899px) {
+    #versola-form-root::before,
+    #versola-form-root::after {
+      display: none;
+    }
+    .container {
+      padding: 16px;
+    }
+  }
+  @media (min-width:900px) {
+    body {
+      padding: 0;
+      justify-content: flex-start;
+    }
+    #versola-form-root {
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: var(--cols,1.15fr 1fr);
+      align-items: center;
+    }
+    .page-brand {
+      grid-area: 1/1;
+      align-self: start;
+      justify-self: start;
+      margin: 0;
+      padding: 44px 48px;
+      --logo-h: 52px;
+    }
+    .locale-selector {
+      top: 44px;
+      right: 48px;
+    }
+    .container {
+      grid-area: 1/var(--form,2);
+      justify-self: center;
+      width: 400px;
+      padding: 110px 0 48px;
+      min-height: 0;
+    }
+    .container:not(:has(.consent-grant,.account-container)) h1 {
+      font-size: 2.8rem;
+      margin-bottom: 32px;
+    }
+    #versola-form-root::before,
+    #versola-form-root::after {
+      inset: 0;
+      position: fixed;
+      mask-image: linear-gradient(light-dark(#000,transparent) 0 0);
+    }
+    #versola-form-root::after {
+      mask-image: linear-gradient(light-dark(transparent,#000) 0 0);
+    }
+  }
+  h1 {
+    letter-spacing: -.035em;
+  }
+  .otp-cell {
+    font-weight: 500;
+  }
+}

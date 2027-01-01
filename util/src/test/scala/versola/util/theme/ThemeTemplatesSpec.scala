@@ -8,7 +8,7 @@ object ThemeTemplatesSpec extends ZIOSpecDefault:
   def spec = suite("ThemeTemplates")(
     test("lists the ready-made looks, each with a name in both languages, and none shares an id with a built-in theme") {
       assertTrue(
-        ThemeTemplates.all.map(_.id) == Vector("marble", "gold", "sapphire", "silk", "titanium", "emerald"),
+        ThemeTemplates.all.map(_.id) == Vector("cosmos", "marble", "gold", "sapphire", "silk", "titanium", "emerald"),
         ThemeTemplates.all.forall(template => template.title.contains("en") && template.title.contains("ru")),
         ThemeTemplates.all.forall(template => ThemePresets.find(template.id).isEmpty),
       )

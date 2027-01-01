@@ -217,6 +217,11 @@ export class VersolaThemeRecord extends LitElement {
         cursor: pointer;
       }
 
+      /* The look a new installation has comes first; it takes the whole row when it would leave one alone in the last. */
+      .material:first-child:nth-last-child(3n + 1) {
+        grid-column: 1 / -1;
+      }
+
       .material:hover:not(:disabled) {
         border-color: var(--text-secondary);
       }

@@ -1147,11 +1147,11 @@ test.describe('ready-made themes', () => {
     await page.emulateMedia({ colorScheme: 'light' });
     await loadAdminApp(page, { path: recordPath('shop-brand'), state: withLooks });
 
-    await expect(looks(page)).toHaveText(['Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald']);
+    await expect(looks(page)).toHaveText(['Cosmos', 'Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald']);
     await expect(group(page, 'Base theme').getByRole('button')).toHaveText(presetIds);
     const pictures = () => looks(page).locator('.material-picture').evaluateAll(all => all.map(el => getComputedStyle(el).backgroundImage));
     const light = await pictures();
-    expect(new Set(light).size).toBe(6);
+    expect(new Set(light).size).toBe(7);
     expect(light).not.toContain('none');
     await group(page, 'Preview scheme').getByRole('button', { name: 'Dark' }).click();
     await expect.poll(async () => (await pictures()).some(picture => light.includes(picture))).toBe(false);
@@ -1231,7 +1231,7 @@ test.describe('ready-made themes', () => {
     for (const width of [1440, 1024, 375]) {
       await page.setViewportSize({ width, height: 900 });
       await loadAdminApp(page, { path: recordPath('vip'), state: vip(css('gold')) });
-      await expect(looks(page)).toHaveCount(6);
+      await expect(looks(page)).toHaveCount(7);
       expect(await noSideScroll(page), `${width}px`).toBe(true);
     }
   });

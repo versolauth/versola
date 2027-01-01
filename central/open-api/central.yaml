@@ -8127,7 +8127,7 @@ components:
       properties:
         css:
           type: string
-          description: The whole stylesheet - the current default, what the tokens set, the theme's own CSS, then the client's overrides.
+          description: The whole stylesheet - the base stylesheet, what the tokens set, the theme's own CSS, then the client's overrides.
         generated:
           type: string
           description: Only what the theme's tokens set; empty for a theme stored with CSS only (the client's overrides are in `css` only).

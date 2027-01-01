@@ -161,6 +161,18 @@ object ThemeApiSpec extends CentralApiSpec:
         !page.contains("#112233"),
       )
     },
+    test("a new installation's default theme is the ready-made cosmos look") {
+      for
+        central <- api
+        templates <- central.get(path + "/presets").flatMap(_.items("templates"))
+        cosmos = templates.find(_.str("id").contains("cosmos")).flatMap(_.str("css"))
+        default <- central.get(path, "tenantId" -> Fixtures.suiteTenant).flatMap(_.items("themes")).map(_.find(_.str("id").contains("default")))
+      yield assertTrue(
+        cosmos.isDefined,
+        default.flatMap(_.str("css")) == cosmos,
+        default.flatMap(_.obj("tokens")).isEmpty,
+      )
+    },
     test("GET /configuration/themes/variables lists the tokens with kind, pair, group and a description in each language") {
       for
         central <- api
