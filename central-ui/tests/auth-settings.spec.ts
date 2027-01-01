@@ -748,13 +748,10 @@ async function layoutProblems(page: Page) {
       return rect.width > 0 && rect.height > 0 && el.checkVisibility({ visibilityProperty: true });
     };
     // On a phone the sections scroll inside the card: what is scrolled out of the box is not drawn, and takes no part.
-    // The heading pinned to the top of the box covers what has scrolled under it.
-    const head = document.querySelector('.account-head');
-    const pinned = head && getComputedStyle(head).position === 'sticky' ? head.getBoundingClientRect().bottom : -Infinity;
     const window_ = (el: Element) => {
       const box = el.closest('[role="menu"]') ? undefined : el.closest('.account-scroll')?.getBoundingClientRect();
       if (!box) return undefined;
-      return { top: el.closest('.account-head') ? box.top : Math.max(box.top, pinned), bottom: box.bottom };
+      return { top: box.top, bottom: box.bottom };
     };
     const drawn = (el: Element) => {
       const [box, rect] = [window_(el), el.getBoundingClientRect()];
@@ -915,8 +912,6 @@ test.describe('on a phone', () => {
     await expect(more(page)).toBeVisible();
     await expect(scroller(page)).toHaveClass(/account-scroll-more/);
     await expect(goBack(page)).not.toBeInViewport();
-    // The heading and the user stay; only what is under them moves.
-    const heading = (await page.getByRole('heading', { level: 1 }).boundingBox())!;
     for (let press = 0; press < 6 && await more(page).isVisible(); press++) {
       const before = await scroller(page).evaluate(el => el.scrollTop);
       await more(page).click();
@@ -927,7 +922,6 @@ test.describe('on a phone', () => {
     await expect(scroller(page)).not.toHaveClass(/account-scroll-more/);
     await expect(scroller(page)).toHaveClass(/account-scroll-above/);
     await expect(goBack(page)).toBeInViewport();
-    expect((await page.getByRole('heading', { level: 1 }).boundingBox())!.y).toBe(heading.y);
     expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(false);
   });
 
@@ -976,8 +970,8 @@ test.describe('on a phone', () => {
     expect(box.x + box.width - row.x - row.width).toBeGreaterThanOrEqual(5);
   });
 
-  test('on a short card the button that adds a passkey is on the first screen, clear of the fade and of "More below"', async ({ page }) => {
-    await page.setViewportSize({ width: 320, height: 568 });
+  test('on a small phone the button that adds a passkey is on the first screen, clear of the fade and of "More below"', async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 530 });
     await loadAccountForm(page, withStep({ passkeys: [], user: { name: 'Anna Petrova', identifier: 'a•••a@example.com' } }));
     const add = page.getByRole('button', { name: 'Add a passkey', exact: true });
     await expect(add).toBeInViewport({ ratio: 1 });
@@ -990,39 +984,21 @@ test.describe('on a phone', () => {
     await expect(page.getByText('Use your face, fingerprint or screen lock', { exact: true })).toBeInViewport({ ratio: 1 });
   });
 
-  test('the heading and the user stay pinned on a tall card and scroll away on a short one', async ({ page }) => {
+  test('the heading and the user scroll away with the sections, and the page itself does not move', async ({ page }) => {
     const heading = page.getByRole('heading', { level: 1 });
     const config = withStep({ passkeys: keys(5), user: { name: 'Anna Petrova', identifier: 'a•••a@example.com' } });
-    const toEnd = () => scroller(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    await loadAccountForm(page, config);
-    const pinned = (await heading.boundingBox())!;
-    await expect(page.locator('.account-promo .account-icon')).toHaveCount(0);
-    await toEnd();
-    await expect(goBack(page)).toBeInViewport({ ratio: 1 });
-    expect((await heading.boundingBox())!.y).toBe(pinned.y);
-    await expect(page.getByText('Anna Petrova', { exact: true })).toBeInViewport({ ratio: 1 });
-    // A row scrolled under the pinned heading is not drawn over it.
-    const [head, firstRow] = [(await page.locator('.account-head').boundingBox())!, page.locator('.account-row').first()];
-    expect(await firstRow.evaluate((row, edge) => {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom <= 0 || rect.top >= edge) return true;
-      const top = document.elementFromPoint(rect.left + rect.width / 2, Math.max(rect.top, 0) + 2);
-      return top !== null && !row.contains(top);
-    }, head.y + head.height)).toBe(true);
-
-    await page.setViewportSize({ width: 320, height: 568 });
-    await loadAccountForm(page, config);
-    await expect(heading).toBeInViewport({ ratio: 1 });
-    await toEnd();
-    await expect(goBack(page)).toBeInViewport({ ratio: 1 });
-    await expect(heading).not.toBeInViewport();
-    // The card itself has not moved: only what is inside it did.
-    expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(false);
+    for (const [width, height] of [[390, 844], [320, 568]]) {
+      await page.setViewportSize({ width, height });
+      await loadAccountForm(page, config);
+      await expect(heading).toBeInViewport({ ratio: 1 });
+      await scroller(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect(goBack(page)).toBeInViewport({ ratio: 1 });
+      await expect(heading).not.toBeInViewport();
+      expect(await page.evaluate(() => document.documentElement.scrollHeight > window.innerHeight)).toBe(false);
+    }
   });
 
-  for (const [name, height, rootFont] of [['a short window', 360, 16], ['text twice the size', 420, 32]] as const) {
+  for (const [name, height, rootFont] of [['a short window', 300, 16], ['text twice the size', 420, 32]] as const) {
     test(`with ${name} the scroll box keeps 14rem and the card grows instead`, async ({ page }) => {
       await page.setViewportSize({ width: 390, height });
       await loadAccountForm(page, withStep({ passkeys: keys(5) }));
@@ -1035,7 +1011,7 @@ test.describe('on a phone', () => {
     });
   }
 
-  test('a row opened at the lower edge keeps its title under the pinned heading, not behind it', async ({ page }) => {
+  test('a row opened at the lower edge keeps its title on the screen', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await loadAccountForm(page, withStep({ passkeys: keys(5), user: { name: 'Anna Petrova', identifier: 'a•••a@example.com' } }));
     for (const title of ['Sessions', 'Password']) {
@@ -1043,14 +1019,12 @@ test.describe('on a phone', () => {
       await summary.evaluate(el => el.scrollIntoView({ block: 'end' }));
       await summary.click();
       await expect.poll(() => scroller(page).evaluate(el => el.scrollTop)).toBeGreaterThan(0);
-      const [head, row] = [(await page.locator('.account-head').boundingBox())!, (await summary.boundingBox())!];
-      expect(row.y, title).toBeGreaterThanOrEqual(head.y + head.height);
       await expect(summary).toBeInViewport({ ratio: 1 });
       await summary.click();
     }
   });
 
-  test('a very long name does not grow the pinned heading over the sections, and can still be read in full', async ({ page }) => {
+  test('a very long name does not push the sections off the first screen, and can still be read in full', async ({ page }) => {
     const name = 'Maximiliana '.repeat(100).trim();
     const identifier = `${'a'.repeat(400)}@example.com`;
     for (const [width, height] of [[390, 844], [320, 568]]) {
@@ -1063,12 +1037,10 @@ test.describe('on a phone', () => {
       await scroller(page).evaluate(el => { el.scrollTop = el.scrollHeight; });
       await expect(goBack(page)).toBeInViewport({ ratio: 1 });
       expect(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)).toBe(false);
-      // Tabbing lands every control below the heading, where it can be seen (SC 2.4.11).
+      // Tabbing lands every control where it can be seen (SC 2.4.11).
       await scroller(page).evaluate(el => { el.scrollTop = 0; });
       await passkeyMenu(page, 'Passkey 5').focus();
-      const focused = (await passkeyMenu(page, 'Passkey 5').boundingBox())!;
-      const pinned = await page.locator('.account-head').evaluate(el => (getComputedStyle(el).position === 'sticky' ? el.getBoundingClientRect().bottom : 0));
-      expect(focused.y, `${width}x${height}`).toBeGreaterThanOrEqual(pinned);
+      await expect(passkeyMenu(page, 'Passkey 5')).toBeInViewport({ ratio: 1 });
     }
   });
 

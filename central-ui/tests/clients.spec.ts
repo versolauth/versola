@@ -2118,8 +2118,8 @@ test('registering a client that asks for consent picks the partner OTP template'
 
 // A partner app's own appearance, laid over the theme it uses.
 const appearancePresets = [
-  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#2c4a94', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
+  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#1e2f63', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
 ];
 const appearanceThemes = [
   { id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } },
@@ -2162,12 +2162,12 @@ test('shows the values of the theme the app uses as inherited, and sends only wh
   await expect(block.getByText('This app uses the theme as it is.')).toBeVisible();
   await expect(block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Sharp' })).toHaveAttribute('aria-pressed', 'true');
   await expect(block.getByRole('group', { name: 'Page background' }).getByRole('button', { name: 'Neutral' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(block.getByLabel('Brand colour, #rrggbb')).toHaveAttribute('placeholder', '#2c4a94');
+  await expect(block.getByLabel('Brand colour, #rrggbb')).toHaveAttribute('placeholder', '#1e2f63');
   await expect(block.getByText('Overridden', { exact: false })).toHaveCount(0);
 
   await block.getByLabel('Brand colour, #rrggbb').fill('112233');
   await block.getByRole('group', { name: 'Shape' }).getByRole('button', { name: 'Round' }).click();
-  await expect(block.getByTitle('Overridden · base: #2c4a94')).toBeVisible();
+  await expect(block.getByTitle('Overridden · base: #1e2f63')).toBeVisible();
   await expect(block.getByTitle('Overridden · base: sharp')).toBeVisible();
   await saveEdit(page);
 

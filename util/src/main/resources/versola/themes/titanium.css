@@ -18,6 +18,8 @@
   --invert: light-dark(#fff,#10151c);
   --sheet: light-dark(#fbfcfd,#11151b);
   --sheet-line: transparent;
+  --raised: var(--sheet);
+  --danger: light-dark(#c0341d,#ff8a73);
   --field: light-dark(#e9eef3,#1a2028);
   --field-hover: light-dark(#dfe6ed,#222a34);
   --line: light-dark(#d6dee7,#29323d);
@@ -44,6 +46,42 @@ html:root {
   --text-soft: var(--text-muted);
 }
 :root {
+  /* sizes and line breaks of this look, whatever the foundation's own are */
+  body {
+    background-attachment: scroll;
+  }
+  h1 {
+    font-size: 1.9rem;
+    line-height: 1.15;
+    margin-bottom: 28px;
+    text-wrap: wrap;
+  }
+  .field-label {
+    font-size: .88rem;
+  }
+  .divider {
+    font-size: .85rem;
+  }
+  .divider::before,
+  .divider::after {
+    opacity: 1;
+  }
+  .phone-input {
+    font-variant-numeric: normal;
+  }
+  .otp-cell {
+    font-size: 1.6rem;
+  }
+  .consent-avatar,
+  .user-badge-avatar {
+    font-weight: 700;
+  }
+  @media (max-width:520px) {
+    .container:has(.consent-grant) h1 {
+      font-size: 1.45rem;
+      margin-bottom: 18px;
+    }
+  }
   /* fields: a fill on the padding box, a lit rim on the border box */
   .phone-field,
   .phone-field:hover,

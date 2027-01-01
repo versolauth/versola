@@ -17,32 +17,35 @@ test.describe('the defaults', () => {
     await page.emulateMedia({ colorScheme: 'light' });
     await renderForm(page, 'credential', credential);
 
-    expect(await style(page, '.btn-primary', 'background-color')).toBe(rgb(21, 94, 117));
+    expect(await style(page, '.btn-primary', 'background-color')).toBe(rgb(15, 68, 80));
     expect(await style(page, '.btn-primary', 'color')).toBe(rgb(255, 255, 255));
-    expect(await style(page, 'h1', 'font-weight')).toBe('650');
+    expect(await style(page, 'h1', 'font-weight')).toBe('500');
     expect(await style(page, '.container', 'width')).toBe('460px');
     expect(await style(page, '.container', 'padding-left')).toBe('40px');
-    expect(await style(page, '.input-field', 'border-top-color')).toBe(rgb(145, 141, 133));
+    expect(await style(page, '.input-field', 'border-top-color')).toMatch(/^oklab\(0\.57/);
     await page.locator('.input-field').first().focus();
     // The border is transitioned, so it is read once it has settled.
-    await expect.poll(() => style(page, '.input-field', 'border-top-color')).toBe(rgb(21, 94, 117));
+    await expect.poll(() => style(page, '.input-field', 'border-top-color')).toBe(rgb(15, 68, 80));
   });
 
-  test('dark: the main button is a pale tint of the brand on the dark card', async ({ page }) => {
+  test('dark: the main button is pearl with a trace of the brand on the dark card', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await renderForm(page, 'credential', credential);
 
-    expect(await style(page, '.btn-primary', 'background-color')).toMatch(/^oklab\(0\.8[89]/);
-    expect(await style(page, '.btn-primary', 'color')).toBe(rgb(28, 27, 25));
+    expect(await style(page, '.btn-primary', 'background-color')).toMatch(/^oklab\(0\.91/);
+    expect(await style(page, '.btn-primary', 'color')).toMatch(/^oklab\(0\.2/);
   });
 
-  test('the secondary button keeps the line border and ink text', async ({ page }) => {
+  test('the secondary button and the card have a lit edge instead of a border line, and the button ink text', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'light' });
     await renderForm(page, 'otp', otp);
 
     await expect(page.locator('.btn-secondary').first()).toBeVisible();
-    expect(await style(page, '.btn-secondary', 'border-top-color')).toBe(rgb(228, 226, 220));
-    expect(await style(page, '.btn-secondary', 'color')).toBe(rgb(28, 27, 25));
+    for (const selector of ['.btn-secondary', '.container']) {
+      expect(await style(page, selector, 'border-top-color'), selector).toBe('rgba(0, 0, 0, 0)');
+      expect(await style(page, selector, 'background-clip'), selector).toBe('padding-box, border-box');
+    }
+    expect(await style(page, '.btn-secondary', 'color')).toBe(await style(page, 'h1', 'color'));
   });
 });
 
@@ -87,7 +90,7 @@ test.describe('a token override', () => {
       extraCss: ':root{--sheet:#fffbe6;--sheet-line:#c9a227;--card-w:520px;--card-pad:56px;--heading-weight:400;--field:#eef6ff;--field-focus:#0b5fff;--rf:4px;--shadow:none;--link:#0b5fff;}',
     });
 
-    expect(await style(page, '.container', 'background-color')).toBe(rgb(255, 251, 230));
+    expect(await style(page, '.container', 'background-image')).toContain('linear-gradient(rgb(255, 251, 230), rgb(255, 251, 230))');
     expect(await style(page, '.container', 'border-top-color')).toBe(rgb(201, 162, 39));
     expect(await style(page, '.container', 'width')).toBe('520px');
     expect(await style(page, '.container', 'padding-left')).toBe('56px');
@@ -104,6 +107,17 @@ test.describe('a token override', () => {
     await renderForm(page, 'otp', otp, { extraCss: ':root{--btn-secondary-line:#d9480f;--btn-secondary-ink:#7a2300;}' });
     expect(await style(page, '.btn-secondary', 'border-top-color')).toBe(rgb(217, 72, 15));
     expect(await style(page, '.btn-secondary', 'color')).toBe(rgb(122, 35, 0));
+  });
+
+  test('a phone has no card: the form lies on the page, unless the theme gives the card a colour', async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await renderForm(page, 'credential', credential);
+    expect(await style(page, '.container', 'background-color')).toBe('rgba(0, 0, 0, 0)');
+    expect(await style(page, '.container', 'box-shadow')).toBe('none');
+    await page.unroute('**/__form__');
+    // What ThemeVariables.render writes for a theme that sets --sheet.
+    await renderForm(page, 'credential', credential, { extraCss: ':root{--sheet:#fffbe6;--sheet-phone:var(--sheet);}' });
+    expect(await style(page, '.container', 'background-color')).toBe(rgb(255, 251, 230));
   });
 
   test('on a phone the side padding is the smaller of the token and 22px', async ({ page }) => {

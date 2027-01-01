@@ -96,14 +96,15 @@ export function ftCustomForms() {
 
 export const ftForms = (bundles: Record<string, string> = {}) => [...ftBuiltInForms(bundles), ...ftCustomForms()];
 
+// The page and the background differ from base to base here, unlike in ThemePresets, so that what a base brings can be tested.
 export const ftPresets = [
-  { id: 'versola', title: { en: 'Versola', ru: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'studio', title: { en: 'Terracotta', ru: 'Терракота' }, tokens: { brand: '#9a4a34', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'fintech', title: { en: 'Indigo', ru: 'Индиго' }, tokens: { brand: '#2c4a94', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
-  { id: 'wellness', title: { en: 'Pine', ru: 'Хвоя' }, tokens: { brand: '#2d6555', shape: 'round', surface: 'soft', mode: 'auto', background: 'horizon' } },
+  { id: 'versola', title: { en: 'Versola', ru: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'studio', title: { en: 'Terracotta', ru: 'Терракота' }, tokens: { brand: '#7a3322', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'fintech', title: { en: 'Indigo', ru: 'Индиго' }, tokens: { brand: '#1e2f63', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
+  { id: 'wellness', title: { en: 'Pine', ru: 'Хвоя' }, tokens: { brand: '#1f4a3b', shape: 'round', surface: 'soft', mode: 'auto', background: 'horizon' } },
   { id: 'editorial', title: { en: 'Ink', ru: 'Чернила' }, tokens: { brand: '#1b1a17', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' } },
-  { id: 'sunny', title: { en: 'Bronze', ru: 'Бронза' }, tokens: { brand: '#85602a', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'berry', title: { en: 'Plum', ru: 'Слива' }, tokens: { brand: '#6d2f52', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'sunny', title: { en: 'Bronze', ru: 'Бронза' }, tokens: { brand: '#6b4a1e', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'berry', title: { en: 'Plum', ru: 'Слива' }, tokens: { brand: '#4f1f3b', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
 ];
 
 /** The ready-made looks, with short stand-ins for the CSS central serves: it starts from the foundation and names its pictures. */

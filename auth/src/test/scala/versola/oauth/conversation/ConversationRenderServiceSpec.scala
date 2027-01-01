@@ -204,7 +204,17 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
   private val ownOverrides =
     ThemeOverrides(brand = BrandColor.parse("#112233").toOption, surface = Some(Surface.bold), shape = None, mode = None, background = None)
   private val withOverrides = clientRecord.copy(themeOverrides = Some(ownOverrides))
-  private val fintechTheme = theme.copy(css = ".custom { top: 0; }", tokens = Some(ThemeTokens(base = "fintech", overrides = None, variables = None)))
+  // On a page and a background of its own, so that what a client's overrides undo can be seen.
+  private val fintechTheme = theme.copy(
+    css = ".custom { top: 0; }",
+    tokens = Some(
+      ThemeTokens(
+        base = "fintech",
+        overrides = Some(ThemeOverrides.empty.copy(surface = Some(Surface.neutral), background = Some(Background.linear))),
+        variables = None,
+      ),
+    ),
+  )
 
   // The same rule on each caller of the theme: the client the page is for, when it is known, brings its overrides;
   // when it is not (removed since, or never named) the page is the theme's own and nothing fails.
@@ -561,10 +571,10 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           rendered(tokenTheme).map: body =>
             assertTrue(
               body.contains(base),
-              body.contains("--brand:#9a4a34;"),
+              body.contains("--brand:#7a3322;"),
               body.contains(".custom { top: 0; }"),
-              body.indexOf(base) < body.indexOf("--brand:#9a4a34;"),
-              body.indexOf("--brand:#9a4a34;") < body.indexOf(".custom { top: 0; }"),
+              body.indexOf(base) < body.indexOf("--brand:#7a3322;"),
+              body.indexOf("--brand:#7a3322;") < body.indexOf(".custom { top: 0; }"),
               !body.contains(".body { color: red; }"),
             )
         },
@@ -577,7 +587,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
               variables = None,
             )),
           )
-          rendered(tokenTheme).map(body => assertTrue(body.contains("--brand:#2c4a94;"), body.contains("color-scheme:dark;")))
+          rendered(tokenTheme).map(body => assertTrue(body.contains("--brand:#1e2f63;"), body.contains("color-scheme:dark;")))
         },
         test("applies its overrides over the base") {
           val tokens =
@@ -588,7 +598,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
               variables = None,
             )
           rendered(theme.copy(css = "", tokens = Some(tokens))).map: body =>
-            assertTrue(body.contains("--brand:#112233;"), !body.contains("--brand:#9a4a34;"))
+            assertTrue(body.contains("--brand:#112233;"), !body.contains("--brand:#7a3322;"))
         },
         test("falls back to the base stylesheet when its base is not one this service knows") {
           rendered(theme.copy(css = "", tokens = Some(ThemeTokens(base = "from-the-future", overrides = None, variables = None)))).map: body =>
@@ -628,12 +638,13 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
         test("come after the theme's own CSS, so they win over it") {
           rendered(fintechTheme, withOverrides).map: body =>
             assertTrue(
-              body.contains("--brand:#2c4a94;"),
+              body.contains("--brand:#1e2f63;"),
               body.contains("--brand:#112233;"),
               body.indexOf(".custom { top: 0; }") < body.indexOf("--brand:#112233;"),
-              body.indexOf("--brand:#2c4a94;") < body.indexOf("--brand:#112233;"),
+              body.indexOf("--brand:#1e2f63;") < body.indexOf("--brand:#112233;"),
               // bold is written out, to undo the neutral page of the theme under it
-              body.indexOf("--page-light:#f1f0ed;") < body.lastIndexOf("--page-light:color-mix(in oklab,var(--brand) 5%"),
+              body.indexOf("--paper-mix:0%;") > 0,
+              body.indexOf("--paper-mix:0%;") < body.lastIndexOf("--paper-mix:5%;"),
             )
         },
         test("do not apply to a theme with CSS only: it has no value to override") {
@@ -643,15 +654,16 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           yield assertTrue(over == plain, plain.contains(".body { color: red; }"))
         },
         test("write the background they choose after the theme's, the glow included") {
+          val linear = "--page-bg:var(--grain),linear-gradient("
           val flat = clientRecord.copy(themeOverrides = Some(ThemeOverrides(None, None, None, None, Some(Background.flat))))
           val glow = clientRecord.copy(themeOverrides = Some(ThemeOverrides(None, None, None, None, Some(Background.glow))))
           for
             onFlat <- rendered(fintechTheme, flat)
             onGlow <- rendered(fintechTheme, glow)
           yield assertTrue(
-            // fintech is built on linear
-            onFlat.indexOf("--page-bg:linear-gradient(") < onFlat.indexOf("--page-bg:var(--page);"),
-            onGlow.indexOf("--page-bg:linear-gradient(") < onGlow.indexOf("--page-bg:radial-gradient(120% 78% at 50% -8%,var(--glow)"),
+            onFlat.indexOf(linear) > 0,
+            onFlat.indexOf(linear) < onFlat.indexOf("--page-bg:var(--grain),var(--page);"),
+            onGlow.indexOf(linear) < onGlow.indexOf("--page-bg:var(--grain),radial-gradient(130% 75% at 88% -18%,var(--glow)"),
           )
         },
         test("leave the page exactly as it was when empty or absent") {
@@ -693,7 +705,7 @@ object ConversationRenderServiceSpec extends UnitSpecBase:
           _ <- env.configuration.getPhoneRegions.succeedsWith(List(PhoneRegion("US", "+1", 10, "\\d{10}", true)))
           response <- env.service.renderStep(conversationRecord, None)
           body <- response.body.asString
-        yield assertTrue(body.contains(base), body.contains("--brand:#155e75;"))
+        yield assertTrue(body.contains(base), body.contains("--brand:#0f4450;"))
       },
       test("renders 404 if form not found") {
         val env = Env()

@@ -214,11 +214,11 @@ for (const theme of themes) {
             accessTokenTtl: 3600,
             authFlow: { primary: { credentials: ['phone'], inlinePassword: false, factors: [{ type: 'otp', required: true }] }, passkey: null, otpType: 'sms' },
             consentFlow: { allowPartial: false, rememberDuration: 15552000 },
-            themeOverrides: { brand: '#6d2f52' },
+            themeOverrides: { brand: '#4f1f3b' },
           }],
         },
         themes: [{ id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } }],
-        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
+        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
         forms: [consentForm],
         formPreviews: [consentPreviews],
       },
@@ -258,8 +258,8 @@ for (const theme of themes) {
 }
 
 const themePresets = [
-  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'studio', title: { en: 'Terracotta' }, tokens: { brand: '#9a4a34', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'studio', title: { en: 'Terracotta' }, tokens: { brand: '#7a3322', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
 ];
 
 for (const theme of themes) {
@@ -411,7 +411,7 @@ for (const theme of themes) {
       path: '/?view=clients&tenant=tenant-alpha',
       state: {
         themes: [{ id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } }],
-        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
+        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
         forms: [consentForm],
         formPreviews: [consentPreviews],
         partners: [pilotPay],

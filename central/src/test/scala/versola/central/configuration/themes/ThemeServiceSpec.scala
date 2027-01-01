@@ -182,7 +182,7 @@ object ThemeServiceSpec extends UnitSpecBase:
         for rendered <- env.service.render(RenderThemeRequest(Some(tokens), css = Some("CUSTOM-CSS"), overrides = None))
         yield
           val after = ThemeCss.baseStylesheet.length
-          val values = rendered.css.indexOf("--brand:#9a4a34", after)
+          val values = rendered.css.indexOf("--brand:#7a3322", after)
           val own = rendered.css.indexOf("--rs:8px;", after)
           assertTrue(
             values >= 0,
@@ -210,9 +210,9 @@ object ThemeServiceSpec extends UnitSpecBase:
         yield assertTrue(
           rendered.css.startsWith(ThemeCss.baseStylesheet),
           !rendered.css.contains("STORED-DEFAULT-CSS"),
-          rendered.css.indexOf("--brand:#9a4a34", ThemeCss.baseStylesheet.length) >= 0,
-          rendered.css.indexOf("--brand:#9a4a34", ThemeCss.baseStylesheet.length) < rendered.css.indexOf("CUSTOM-CSS"),
-          rendered.generated.contains("--brand:#9a4a34"),
+          rendered.css.indexOf("--brand:#7a3322", ThemeCss.baseStylesheet.length) >= 0,
+          rendered.css.indexOf("--brand:#7a3322", ThemeCss.baseStylesheet.length) < rendered.css.indexOf("CUSTOM-CSS"),
+          rendered.generated.contains("--brand:#7a3322"),
           !rendered.generated.contains(ThemeCss.baseStylesheet),
         )
       },
@@ -234,15 +234,16 @@ object ThemeServiceSpec extends UnitSpecBase:
           ThemeTokens(base = "studio", overrides = Some(ThemeOverrides(None, None, None, None, Some(Background.horizon))), variables = None)
         for
           horizon <- env.service.render(RenderThemeRequest(Some(tokens), css = None, overrides = None))
-          preset <- env.service.render(RenderThemeRequest(
+          glow <- env.service.render(RenderThemeRequest(
             Some(ThemeTokens(base = "fintech", overrides = None, variables = None)),
             css = None,
             overrides = None,
           ))
         yield assertTrue(
-          horizon.generated.contains("--page-bg:radial-gradient(130% 60% at 50% 110%,var(--page-tint),transparent 72%),var(--page);"),
+          horizon.generated.contains("--page-bg:var(--grain),radial-gradient(140% 62% at 50% 112%,var(--rise),transparent 78%),var(--page);"),
           horizon.css.contains(horizon.generated),
-          preset.generated.contains("--page-bg:linear-gradient(160deg,"),
+          // what the foundation paints already is not written again
+          !glow.generated.contains("--page-bg:"),
         )
       },
       test("lays a client's overrides after the theme, as the block ThemeCss.generatePartial writes for them") {

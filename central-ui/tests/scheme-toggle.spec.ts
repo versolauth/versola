@@ -29,7 +29,7 @@ const forms: Array<[string, FormConfig]> = [
 const toggle = (page: Page) => page.getByRole('button', { name: 'Colour scheme' });
 const scheme = (page: Page) => page.evaluate(() => document.documentElement.style.colorScheme);
 const stored = (page: Page) => page.evaluate(() => localStorage.getItem('versola.colorScheme'));
-const cardColour = (page: Page) => page.evaluate(() => getComputedStyle(document.querySelector('.container')!).backgroundColor);
+const cardColour = (page: Page) => page.evaluate(() => getComputedStyle(document.querySelector('.container')!).backgroundImage);
 
 test.describe('colour scheme toggle', () => {
   for (const [id, config] of forms) {
@@ -122,7 +122,7 @@ test.describe('colour scheme toggle', () => {
 
     expect(await scheme(page)).toBe('light');
     expect(await cardColour(page)).not.toBe(dark);
-    expect(await cardColour(page)).toBe('rgb(255, 255, 255)');
+    expect(await cardColour(page)).toContain('rgb(255, 253, 250)');
   });
 
   test('is not drawn when the theme fixes the scheme, and the stored choice is not applied', async ({ page }) => {

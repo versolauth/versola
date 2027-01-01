@@ -7969,10 +7969,10 @@ components:
           type: string
           enum: [glow, linear, horizon, flat]
           description: >-
-            What is drawn over the page colour behind the card. `glow` is the brand glowing from behind the card (dark
-            scheme only; the look before this token existed), `linear` a soft diagonal wash, `horizon` a light rising from
-            the bottom edge, `flat` the plain page colour. Single-hue: each is a tint of the brand. The strength of the
-            tint follows the surface and the scheme and keeps the text above the card readable.
+            What is drawn over the page colour behind the card: a light and a shade mixed from the brand. `glow` is a light
+            falling from the upper corner, `linear` a light in one corner and the brand in the other, `horizon` a light
+            rising from the bottom edge, `flat` the plain page colour. How much of the brand they take follows the surface,
+            and the texts stay readable on any point of them in both schemes.
     ThemePreset:
       type: object
       properties:

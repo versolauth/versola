@@ -1,7 +1,7 @@
 .consent-user { display: flex; align-items: center; gap: 12px; margin: 0 0 20px; }
 .consent-avatar {
   flex: none; display: flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 50%;
-  object-fit: cover; background: var(--field); color: var(--ink); font-weight: 700; font-size: 0.95rem;
+  object-fit: cover; border: 1px solid transparent; background: var(--glass) padding-box, var(--edge) border-box; color: var(--ink); font-weight: 500; font-size: 0.95rem;
 }
 .consent-user-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
 .consent-user-label { font-size: 0.78rem; color: var(--text-muted); }
@@ -9,7 +9,7 @@
 .consent-description { color: var(--text-muted); line-height: 1.55; margin: -14px 0 22px; }
 .consent-client { color: var(--ink); font-weight: 700; }
 /* On a wide window the whole card grows with the list and the page scrolls: nothing the client asks for is ever out of sight.
- * A phone is the exception (the block at the end of this file): the card keeps the height of every other form's card, so
+ * A phone is the exception (the block at the end of this file): the form keeps the height of the window, so
  * "Allow" stays on the screen, and the list scrolls inside it. A scroll box hides requested access where scrollbars are
  * invisible, so the hidden part is always said twice: the list fades at its lower edge, and a button counts the scopes
  * still below it and scrolls to them. Both go away at the end of the list. */
@@ -24,7 +24,7 @@
 }
 .consent-more:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .consent-scopes { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.consent-scope { background: var(--field); border-radius: var(--rf); }
+.consent-scope { border: 1px solid transparent; background: var(--glass) padding-box, var(--edge) border-box; border-radius: var(--rf); }
 .consent-scope-label { display: flex; align-items: center; gap: 14px; padding: 14px 16px; cursor: pointer; }
 .consent-scope-label input:disabled { cursor: default; }
 .consent-scope-required { flex: none; margin-left: auto; padding: 3px 9px; border-radius: 999px; font-size: 0.72rem; font-weight: 650; color: var(--text-muted); background: color-mix(in oklab, var(--ink) 5%, transparent); }
@@ -52,15 +52,15 @@
   transform: translateY(-1px) rotate(45deg) scale(0);
   transition: transform 0.12s;
 }
-.consent-scope-label input[type='checkbox']:checked { background: var(--focus); border-color: var(--focus); }
+.consent-scope-label input[type='checkbox']:checked { background: var(--satin), var(--focus); border-color: transparent; background-origin: border-box; }
 .consent-scope-label input[type='checkbox']:checked::after { transform: translateY(-1px) rotate(45deg) scale(1); }
 /* A scope the user cannot drop is ticked like any other: dimming it looked muddy, and its "Required" tag already says why it is fixed. */
 .consent-scope-label input[type='checkbox']:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
-.btn-quiet { border-color: transparent; color: var(--text-muted); }
+.btn-quiet { background: none; border-color: transparent; color: var(--text-muted); }
 .btn-quiet:hover:not(:disabled) { border-color: transparent; color: var(--ink); }
 .consent-legal { color: var(--text-muted); font-size: 0.85rem; margin: 18px 0 0; }
 .consent-legal a { color: var(--text-muted); font-weight: 500; }
-/* Phones: the card is as tall as the other forms' cards (common.css gives it that min-height), its header is compact,
+/* Phones: the form takes the height of the window (common.css), its header is compact,
  * the buttons and the legal links stay at its lower edge and only the list scrolls. The list takes what is left of the
  * card and never less than 9rem (about two rows): where the rest leaves less than that (a short window, large text, an
  * error block, a long app name) the card grows by the difference and the page scrolls to it. No window height is
@@ -68,7 +68,7 @@
 @media (max-width: 520px) {
   .container { padding-bottom: 14px; }
   .client-badge { margin: 0 0 16px; }
-  h1 { font-size: 1.45rem; margin: 0 0 18px; }
+  h1 { font-size: 1.9rem; margin: 0 0 18px; }
   .consent-description { margin: -8px 0 16px; font-size: 0.95rem; line-height: 1.4; }
   /* A badge that names the app above the heading makes the sentence that names it again give its lines to the list.
    * It is hidden from the eye only: a screen reader still reads it, in its place. A badge that is a logo alone names

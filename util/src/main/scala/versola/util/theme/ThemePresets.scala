@@ -23,13 +23,13 @@ object ThemePresets:
 
   // The ids are stored in themes and stay; a title or a colour may change.
   val all: Vector[ThemePreset] = Vector(
-    preset(DefaultId, "Versola", "Versola", "#155e75", Shape.soft, Surface.bold, Background.glow),
-    preset("studio", "Terracotta", "Терракота", "#9a4a34", Shape.soft, Surface.bold, Background.glow),
-    preset("fintech", "Indigo", "Индиго", "#2c4a94", Shape.soft, Surface.neutral, Background.linear),
-    preset("wellness", "Pine", "Хвоя", "#2d6555", Shape.round, Surface.soft, Background.horizon),
-    preset("editorial", "Ink", "Чернила", "#1b1a17", Shape.sharp, Surface.neutral, Background.flat),
-    preset("sunny", "Bronze", "Бронза", "#85602a", Shape.soft, Surface.bold, Background.glow),
-    preset("berry", "Plum", "Слива", "#6d2f52", Shape.round, Surface.bold, Background.glow),
+    preset(DefaultId, "Versola", "Versola", "#0f4450", Shape.soft, Surface.bold, Background.glow),
+    preset("studio", "Terracotta", "Терракота", "#7a3322", Shape.soft, Surface.bold, Background.glow),
+    preset("fintech", "Indigo", "Индиго", "#1e2f63", Shape.soft, Surface.bold, Background.glow),
+    preset("wellness", "Pine", "Хвоя", "#1f4a3b", Shape.round, Surface.bold, Background.glow),
+    preset("editorial", "Ink", "Чернила", "#1b1a17", Shape.sharp, Surface.bold, Background.glow),
+    preset("sunny", "Bronze", "Бронза", "#6b4a1e", Shape.soft, Surface.bold, Background.glow),
+    preset("berry", "Plum", "Слива", "#4f1f3b", Shape.round, Surface.bold, Background.glow),
   ).flatten
 
   /** What a page looks like when its theme or the theme's base is not known. */

@@ -343,13 +343,13 @@ const withClients = (...clients: object[]): MockState => ({ ...alpha, clients: {
 // Themes and forms (the branding screens and the login forms they style)
 
 const presets = [
-  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'studio', title: { en: 'Terracotta' }, tokens: { brand: '#9a4a34', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#2c4a94', shape: 'soft', surface: 'neutral', mode: 'auto', background: 'linear' } },
-  { id: 'wellness', title: { en: 'Pine' }, tokens: { brand: '#2d6555', shape: 'round', surface: 'soft', mode: 'auto', background: 'horizon' } },
-  { id: 'editorial', title: { en: 'Ink' }, tokens: { brand: '#1b1a17', shape: 'sharp', surface: 'neutral', mode: 'auto', background: 'flat' } },
-  { id: 'sunny', title: { en: 'Bronze' }, tokens: { brand: '#85602a', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'berry', title: { en: 'Plum' }, tokens: { brand: '#6d2f52', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'studio', title: { en: 'Terracotta' }, tokens: { brand: '#7a3322', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'fintech', title: { en: 'Indigo' }, tokens: { brand: '#1e2f63', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'wellness', title: { en: 'Pine' }, tokens: { brand: '#1f4a3b', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'editorial', title: { en: 'Ink' }, tokens: { brand: '#1b1a17', shape: 'sharp', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'sunny', title: { en: 'Bronze' }, tokens: { brand: '#6b4a1e', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'berry', title: { en: 'Plum' }, tokens: { brand: '#4f1f3b', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
 ];
 
 // The ready-made looks, as central serves them.
@@ -366,23 +366,20 @@ function generate(t: Tokens): string {
   const own = lum(t.brand);
   const onBrand = contrast(own, 1) >= contrast(own, lum('#1c1b19')) ? '#ffffff' : '#1c1b19';
   const [field, button, card] = ({ round: ['18px', '999px', '32px'], soft: ['14px', '14px', '24px'], sharp: ['4px', '4px', '6px'] } as Record<string, string[]>)[t.shape];
-  const surface = t.surface === 'soft'
-    ? '--page-light:color-mix(in oklab,var(--brand) 9%,#f6f5f1);--page-dark:color-mix(in oklab,var(--brand) 7%,#0c0c0c);--glow-light:color-mix(in oklab,var(--brand) 16%,transparent);--glow-dark:color-mix(in oklab,var(--brand) 16%,transparent);'
-    : t.surface === 'neutral' ? '--page-light:#f1f0ed;--page-dark:#0b0b0b;--glow-light:transparent;--glow-dark:transparent;' : '';
+  // A blue brand gets cool paper (ThemeCss.paper); the two blue ones the pictures use are named instead of measured.
+  const paper = t.surface === 'neutral' ? '--paper:#f4f3f0;--paper-low:#e9e7e2;--pearl:#f4efe5;'
+    : ['#0f4450', '#1e2f63', '#2563eb'].includes(t.brand) ? '--paper:#f4f5f8;--paper-low:#eff2f6;--pearl:#eef1f6;' : '';
+  const surface = ({
+    soft: '--paper-mix:3%;--night-mix:10%;--fold-mix:6%;--glow-mix:48%;',
+    neutral: '--paper-mix:0%;--night-mix:0%;--fold-mix:0%;--glow-mix:0%;',
+  } as Record<string, string>)[t.surface] ?? '';
+  const background = ({
+    linear: '--page-bg:var(--grain),linear-gradient(135deg,var(--glow),transparent 58%),linear-gradient(315deg,var(--rise),transparent 62%),var(--page);',
+    horizon: '--page-bg:var(--grain),radial-gradient(140% 62% at 50% 112%,var(--rise),transparent 78%),var(--page);',
+    flat: '--page-bg:var(--grain),var(--page);',
+  } as Record<string, string>)[t.background] ?? '';
   const scheme = t.mode === 'auto' ? '' : `color-scheme:${t.mode};`;
-  // The tint strengths (light, dark) of ThemeCss.tint, per surface.
-  const tint = ({
-    linear: { bold: [34, 45], soft: [34, 34], neutral: [14, 8] },
-    horizon: { bold: [36, 46], soft: [36, 34], neutral: [18, 7] },
-  } as Record<string, Record<string, number[]>>)[t.background]?.[t.surface] ?? [0, 0];
-  const mixes = (light: string, dark: string) => `light-dark(color-mix(in oklab,var(--brand) ${tint[0]}%,${light}),color-mix(in oklab,var(--brand) ${tint[1]}%,${dark}))`;
-  const plain = t.background === 'flat' ? '--page-bg:var(--page);' : '';
-  const supported = t.background === 'linear'
-    ? `--page-tint:${mixes('var(--page-light)', 'var(--page-dark)')};--page-bg:linear-gradient(160deg,var(--page-tint) 0%,var(--page) 65%);`
-    : t.background === 'horizon'
-      ? `--page-tint:${mixes('transparent', 'transparent')};--page-bg:radial-gradient(130% 60% at 50% 110%,var(--page-tint),transparent 72%),var(--page);`
-      : '';
-  return `:root{--brand:${t.brand};--on-brand:${onBrand};--rf:${field};--rb:${button};--rs:${card};${surface}${plain}${scheme}}` + (supported ? `\n@supports (color: light-dark(#000, #fff)){:root{${supported}}}` : '');
+  return `:root{--brand:${t.brand};--on-brand:${onBrand};--rf:${field};--rb:${button};--rs:${card};${paper}${surface}${background}${scheme}}`;
 }
 
 const resolve = (tokens: { base: string; overrides?: Partial<Tokens> }): Tokens =>
@@ -391,7 +388,7 @@ const resolve = (tokens: { base: string; overrides?: Partial<Tokens> }): Tokens 
 const themes = [
   { id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } },
   { id: 'acme', css: '', tenantId: null, tokens: { base: 'fintech', overrides: { brand: '#2563eb' } } },
-  { id: 'storefront', css: '', tenantId: tenant, tokens: { base: 'studio', overrides: { brand: '#6d2f52', shape: 'sharp' } } },
+  { id: 'storefront', css: '', tenantId: tenant, tokens: { base: 'studio', overrides: { brand: '#4f1f3b', shape: 'sharp' } } },
   { id: 'private-clients', css: templates.find(template => template.id === 'gold')!.css, tenantId: tenant },
 ];
 
@@ -859,7 +856,7 @@ const consoleShots: DocsShot[] = [
   },
   {
     name: 'console/client-edit-appearance', kind: 'frame', path: clientsPath,
-    state: { ...withClients({ ...partnerClient, theme: 'acme', themeOverrides: { brand: '#6d2f52', shape: 'sharp' } }), themePresets: presets, themes },
+    state: { ...withClients({ ...partnerClient, theme: 'acme', themeOverrides: { brand: '#4f1f3b', shape: 'sharp' } }), themePresets: presets, themes },
     before: async page => {
       await editClient('acme-wallet', 'branding and logout', 'Branding and logout')(page);
       const block = page.getByRole('region', { name: 'Appearance for this app' });
@@ -1373,7 +1370,7 @@ const consoleShots: DocsShot[] = [
       await realThemeCss(page);
       await page.getByPlaceholder('e.g. default').fill('acme-web');
       await page.getByRole('button', { name: 'Indigo' }).click();
-      await expect.poll(() => page.locator('iframe.preview-iframe').evaluate((f: HTMLIFrameElement) => f.srcdoc)).toContain('--brand:#2c4a94');
+      await expect.poll(() => page.locator('iframe.preview-iframe').evaluate((f: HTMLIFrameElement) => f.srcdoc)).toContain('--brand:#1e2f63');
     },
   },
   {
@@ -1392,14 +1389,14 @@ const consoleShots: DocsShot[] = [
       await page.reload();
       await page.locator('#preview-form').selectOption('consent');
       await expect(page.getByText('Overrides on Terracotta: brand colour, shape.')).toBeVisible();
-      await expect.poll(() => page.locator('iframe.preview-iframe').evaluate((f: HTMLIFrameElement) => f.srcdoc)).toContain('--brand:#6d2f52');
+      await expect.poll(() => page.locator('iframe.preview-iframe').evaluate((f: HTMLIFrameElement) => f.srcdoc)).toContain('--brand:#4f1f3b');
     },
   },
   {
     name: 'console/theme-custom-css', kind: 'frame', fullPage: true, path: `/?view=themes&tenant=${tenant}&id=storefront-rules`,
     state: async () => {
       const state = await brandingState();
-      return { ...state, themes: [...themes, { id: 'storefront-rules', css: '.container { box-shadow: none; }\n.container { border: 2px solid var(--brand); }', tenantId: tenant, tokens: { base: 'studio', overrides: { brand: '#6d2f52', shape: 'sharp' }, variables: { '--btn': '#c2410c', '--on-btn': '#ffffff' } } }] };
+      return { ...state, themes: [...themes, { id: 'storefront-rules', css: '.container { box-shadow: none; }\n.container { border: 2px solid var(--brand); }', tenantId: tenant, tokens: { base: 'studio', overrides: { brand: '#4f1f3b', shape: 'sharp' }, variables: { '--btn': '#c2410c', '--on-btn': '#ffffff' } } }] };
     },
     before: async page => {
       await realThemeCss(page);
@@ -1793,7 +1790,7 @@ const openRow = (title: string): Act => async page => {
 
 const loginShots: DocsShot[] = [
   { name: 'login/sign-in', kind: 'login', form: 'credential', step: phoneSignIn, act: typePhone },
-  { name: 'login/sign-in-brand', kind: 'login', form: 'credential', step: phoneSignIn, extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#6d2f52', shape: 'sharp' } })), act: typePhone },
+  { name: 'login/sign-in-brand', kind: 'login', form: 'credential', step: phoneSignIn, extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#4f1f3b', shape: 'sharp' } })), act: typePhone },
   { name: 'login/sign-in-idp-logo', kind: 'login', form: 'credential', step: phoneSignIn, logo: tenantLogo, act: typePhone },
   { name: 'login/consent', kind: 'login', form: 'consent', step: { ...scenario('consent', 'typical').step, clientName: 'Storefront', logoUri: partnerLogo, user: { name: 'Anna Petrova' } } },
   { name: 'login/consent-phone', kind: 'login', form: 'consent', width: 390, step: { ...scenario('consent', 'everything').step, clientName: 'Storefront', logoUri: partnerLogo, user: { name: 'Anna Petrova' } } },
@@ -1810,7 +1807,7 @@ const loginShots: DocsShot[] = [
   { name: 'login/account-password', kind: 'login', form: 'auth-settings', fullPage: true, step: account({ passkeys: [phonePasskey] }), act: openRow('Password') },
   {
     name: 'login/account-brand', kind: 'login', form: 'auth-settings', logo: tenantLogo, step: account({ passkeys: [phonePasskey] }),
-    extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#6d2f52', shape: 'sharp' } })),
+    extraCss: generate(resolve({ base: 'studio', overrides: { brand: '#4f1f3b', shape: 'sharp' } })),
   },
 ];
 

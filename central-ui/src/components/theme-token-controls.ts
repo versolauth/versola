@@ -6,16 +6,16 @@ import type { ResolvedThemeTokens, ThemeBackground, ThemeMode, ThemeOverrides, T
 
 const HEX = /^#?[0-9a-fA-F]{6}$/;
 // Colours to start from; any #rrggbb can be typed.
-const SWATCHES = ['#155e75', '#2c4a94', '#1f3a5f', '#2d6555', '#6d2f52', '#8c2f39', '#9a4a34', '#85602a', '#1b1a17'];
+const SWATCHES = ['#0f4450', '#1e2f63', '#1f4a3b', '#7a3322', '#6b4a1e', '#4f1f3b', '#6e1f2a', '#3d4654', '#1b1a17'];
 const SHAPES: Array<[ThemeShape, string]> = [['round', 'Round'], ['soft', 'Soft'], ['sharp', 'Sharp']];
 const SURFACES: Array<[ThemeSurface, string, string]> = [
-  ['bold', 'Bold', 'A deep shade of the brand colour behind the card'],
-  ['soft', 'Soft', 'A pale tint of the brand colour'],
+  ['bold', 'Bold', 'Paper and light take the brand colour in full'],
+  ['soft', 'Soft', 'Only a trace of the brand colour'],
   ['neutral', 'Neutral', 'A plain grey page; the brand shows only in accents'],
 ];
 const BACKGROUNDS: Array<[ThemeBackground, string, string]> = [
-  ['glow', 'Glow', 'The brand glowing from behind the card (the default look)'],
-  ['linear', 'Linear', 'A soft diagonal wash of the brand colour'],
+  ['glow', 'Glow', 'Light falling from the upper corner (the default look)'],
+  ['linear', 'Linear', 'Light in one corner, the brand colour in the other'],
   ['horizon', 'Horizon', 'A soft light rising from the bottom edge'],
   ['flat', 'Flat', 'The plain page colour, no gradient'],
 ];
@@ -97,22 +97,20 @@ export class VersolaThemeTokenControls extends LitElement {
       .hex-row .bad { color: var(--danger-text); font-size: var(--text-sm); }
       /* Thumbnails of the Background presets: what ThemeCss (util) generates, drawn small and in the theme's brand. They only
          repeat the look; the formulas that reach the forms live in ThemeCss, and the preview next to them renders those.
-         --pg is the page colour, --lin/--hor the strength of the tint in percent (ThemeCss.tint), --glow-x the glow's.
+         --pg, --gl, --fo and --ri are the forms' --page, --glow, --fold and --rise (common.css) for the page surface in force.
          They follow the scheme property (the preview's), else the dark scheme unless the scheme is fixed to light. */
       .bgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr)); gap: var(--spacing-sm); }
       .bg-card { text-align: left; padding: 0.375rem; font: inherit; color: var(--text-primary); background: transparent; border: 1px solid var(--border-default); border-radius: var(--radius-md); cursor: pointer; }
       .bg-card:hover { border-color: var(--text-secondary); }
       .bg-card.sel { border-color: var(--text-primary); background: var(--surface-inset); }
       .bg-card b { display: block; font-size: var(--text-sm); margin-top: 0.3125rem; }
-      .bg-swatch { --pg: color-mix(in oklab, var(--b) 9%, #0a0a0b); --lin: 45%; --hor: 46%; --glow-x: 44%; display: grid; place-items: center; height: 3.25rem; border-radius: 6px; overflow: hidden; background: var(--pg); }
-      .bg-swatch[data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 5%, #f5f4f1); --lin: 34%; --hor: 36%; --glow-x: 22%; }
-      .bg-swatch[data-surface='soft'] { --pg: color-mix(in oklab, var(--b) 7%, #0c0c0c); --lin: 34%; --hor: 34%; --glow-x: 16%; }
-      .bg-swatch[data-surface='soft'][data-scheme='light'] { --pg: color-mix(in oklab, var(--b) 9%, #f6f5f1); --lin: 34%; --hor: 36%; --glow-x: 16%; }
-      .bg-swatch[data-surface='neutral'] { --pg: #0b0b0b; --lin: 8%; --hor: 7%; --glow-x: 0%; }
-      .bg-swatch[data-surface='neutral'][data-scheme='light'] { --pg: #f1f0ed; --lin: 14%; --hor: 18%; --glow-x: 0%; }
-      .bg-swatch[data-bg='glow'] { background: radial-gradient(120% 78% at 50% -8%, color-mix(in oklab, var(--b) var(--glow-x), transparent), transparent 78%), var(--pg); }
-      .bg-swatch[data-bg='linear'] { background: linear-gradient(160deg, color-mix(in oklab, var(--b) var(--lin), var(--pg)) 0%, var(--pg) 65%); }
-      .bg-swatch[data-bg='horizon'] { background: radial-gradient(130% 60% at 50% 110%, color-mix(in oklab, var(--b) var(--hor), transparent), transparent 72%), var(--pg); }
+      .bg-swatch { --night: 17%; --lit: 88%; --fold: 12%; --pg: color-mix(in oklab, var(--b) var(--night), #070707); --gl: color-mix(in oklab, var(--b) var(--lit), #2a2825); --fo: #040404; --ri: var(--gl); display: grid; place-items: center; height: 3.25rem; border-radius: 6px; overflow: hidden; background: var(--pg); }
+      .bg-swatch[data-surface='soft'] { --night: 10%; --lit: 48%; --fold: 6%; }
+      .bg-swatch[data-surface='neutral'] { --night: 0%; --lit: 0%; --fold: 0%; }
+      .bg-swatch[data-scheme='light'] { --pg: color-mix(in oklab, var(--b) calc(var(--fold) / 2), #f6f3ed); --gl: #fffdf9; --fo: color-mix(in oklab, var(--b) var(--fold), #f1ebe0); --ri: color-mix(in oklab, var(--b) calc(var(--fold) * 2), #f1ebe0); }
+      .bg-swatch[data-bg='glow'] { background: radial-gradient(130% 75% at 88% -18%, var(--gl), transparent 85%), linear-gradient(200deg, transparent 30%, var(--fo)), var(--pg); }
+      .bg-swatch[data-bg='linear'] { background: linear-gradient(135deg, var(--gl), transparent 58%), linear-gradient(315deg, var(--ri), transparent 62%), var(--pg); }
+      .bg-swatch[data-bg='horizon'] { background: radial-gradient(140% 62% at 50% 112%, var(--ri), transparent 78%), var(--pg); }
       .bg-sheet { display: block; width: 46%; height: 64%; background: #fffdf9; border-radius: 4px; box-shadow: 0 2px 6px rgba(0,0,0,0.3); }
       .bg-swatch[data-scheme='dark'] .bg-sheet { background: #262628; }
       .chip { width: 1.25rem; height: 1.25rem; border-radius: 50%; border: 1px solid var(--border-default); }
@@ -217,7 +215,7 @@ export class VersolaThemeTokenControls extends LitElement {
           ${BACKGROUNDS.map(([value, label, description]) => html`
             <button class="bg-card ${resolved.background === value ? 'sel' : ''}" aria-pressed=${resolved.background === value ? 'true' : 'false'}
               title=${description} @click=${() => this.setOverride('background', value)}>
-              <span class="bg-swatch" style=${`--b:${resolved.brand ?? '#155e75'}`} data-bg=${value} data-surface=${resolved.surface ?? 'bold'}
+              <span class="bg-swatch" style=${`--b:${resolved.brand ?? '#0f4450'}`} data-bg=${value} data-surface=${resolved.surface ?? 'bold'}
                 data-scheme=${this.scheme || (resolved.mode === 'light' ? 'light' : 'dark')} aria-hidden="true"><i class="bg-sheet"></i></span>
               <b>${label}</b>
             </button>

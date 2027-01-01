@@ -29,19 +29,16 @@
   border: 1px solid var(--line-strong);
   border-radius: var(--rf);
   background: var(--field);
-  font-size: 1.6rem;
-  font-weight: 750;
+  box-shadow: inset 0 1px 2px light-dark(rgba(50, 40, 20, 0.05), rgba(0, 0, 0, 0.5));
+  font-size: 1.7rem;
+  font-weight: 400;
   color: var(--ink);
   font-variant-numeric: tabular-nums;
   transition: border-color 0.15s, background 0.15s;
 }
 .otp-cell-active {
   border-color: var(--field-focus);
-  background: var(--sheet);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--field-focus) 18%, transparent);
-}
-.otp-cell-filled {
-  background: var(--field);
+  box-shadow: 0 0 0 1px var(--field-focus);
 }
 .otp-hidden-input {
   position: absolute;
@@ -68,11 +65,11 @@
   padding: 6px 2px;
   margin: -6px -2px;
   font: inherit;
-  font-weight: 650;
+  font-weight: 500;
   color: var(--link);
   text-decoration: underline;
   text-decoration-color: var(--focus);
-  text-decoration-thickness: 2px;
+  text-decoration-thickness: 1px;
   text-underline-offset: 4px;
   cursor: pointer;
   border-radius: 4px;

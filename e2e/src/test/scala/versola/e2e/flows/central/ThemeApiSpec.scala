@@ -130,7 +130,7 @@ object ThemeApiSpec extends CentralApiSpec:
           ),
         )
         css <- rendered.stringAt("css")
-        values = css.indexOf("--brand:#9a4a34")
+        values = css.indexOf("--brand:#7a3322")
       yield assertTrue(
         rendered.status == Status.Ok,
         css.contains("--btn:light-dark(#112233,#ddeeff);"),
@@ -189,7 +189,7 @@ object ThemeApiSpec extends CentralApiSpec:
           ),
         )
         css <- rendered.stringAt("css")
-        values = css.indexOf("--brand:#9a4a34")
+        values = css.indexOf("--brand:#7a3322")
         overrides = css.indexOf("--rs:8px;")
       yield assertTrue(
         rendered.status == Status.Ok,

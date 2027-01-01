@@ -8,12 +8,12 @@ import type { ThemeShape, ThemeSurface } from '../types';
  * The themes list draws a `small` one beside the hex. The colours are the login forms' own, not the console's: a theme looks the same
  * whatever the console's scheme is (the deliberate literals the design system lists).
  *
- * The page backgrounds repeat the light ones of ThemeCss (util) and common.css: bold = brand 5% into
- * #f5f4f1 with the glow, soft = brand 9% into #f6f5f1, neutral = #f1f0ed. Keep them in step when those change.
+ * The page backgrounds repeat the light ones of ThemeCss (util) and common.css: warm paper with 12% of the brand where the
+ * light ends (bold), 6% (soft) or none (neutral). Keep them in step when those change.
  */
 @customElement('versola-theme-thumb')
 export class VersolaThemeThumb extends LitElement {
-  @property({ type: String }) brand = '#155e75';
+  @property({ type: String }) brand = '#0f4450';
   @property({ type: String }) shape: ThemeShape | string = 'soft';
   @property({ type: String }) surface: ThemeSurface | string = 'bold';
   @property({ type: Boolean, reflect: true }) small = false;
@@ -22,9 +22,9 @@ export class VersolaThemeThumb extends LitElement {
 
   static styles = css`
     :host { display: block; }
-    .th { display: grid; place-items: center; height: 4.5rem; border-radius: 6px; overflow: hidden; background: radial-gradient(120% 78% at 50% -8%, color-mix(in oklab, var(--b) 40%, transparent), transparent 78%), color-mix(in oklab, var(--b) 5%, #f5f4f1); }
-    .th[data-surface='soft'] { background: color-mix(in oklab, var(--b) 9%, #f6f5f1); }
-    .th[data-surface='neutral'] { background: #f1f0ed; }
+    .th { display: grid; place-items: center; height: 4.5rem; border-radius: 6px; overflow: hidden; background: linear-gradient(200deg, #fffdf9, color-mix(in oklab, var(--b) var(--fold, 24%), #f1ebe0)); }
+    .th[data-surface='soft'] { --fold: 12%; }
+    .th[data-surface='neutral'] { background: linear-gradient(200deg, #fffdf9, #e9e7e2); }
     i { display: block; }
     .th-sheet { width: 58%; height: 78%; background: #fffdf9; border-radius: 8px; display: flex; flex-direction: column; gap: 3px; padding: 6px 5px; box-shadow: 0 3px 8px rgba(0,0,0,0.2); box-sizing: border-box; }
     .th[data-shape='soft'] .th-sheet { border-radius: 5px; }

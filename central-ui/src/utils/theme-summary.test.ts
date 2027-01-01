@@ -10,7 +10,7 @@ describe('theme summary', () => {
   });
 
   it('lays the overrides over the base', () => {
-    const presets = [{ id: 'versola', title: {}, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } as const }];
+    const presets = [{ id: 'versola', title: {}, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } as const }];
     expect(resolveTokens({ id: 'a', css: '', tenantId: null, tokens: { base: 'versola', overrides: { brand: '#ff0000' } } }, presets)?.brand).toBe('#ff0000');
     expect(resolveTokens({ id: 'a', css: '', tenantId: null }, presets)).toBeUndefined();
     expect(resolveTokens({ id: 'a', css: '', tenantId: null, tokens: { base: 'gone' } }, presets)).toBeUndefined();

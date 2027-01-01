@@ -74,8 +74,8 @@
         "en" : "Page colour in the light scheme",
         "ru" : "Цвет страницы в светлой теме"
       },
-      "default" : "color-mix(in oklab, var(--brand) 5%, #f5f4f1)",
-      "start" : "#f5f4f1"
+      "default" : "color-mix(in oklab, var(--brand) var(--paper-mix), var(--paper))",
+      "start" : "#eaeae5"
     },
     {
       "name" : "--page-dark",
@@ -86,8 +86,8 @@
         "en" : "Page colour in the dark scheme",
         "ru" : "Цвет страницы в тёмной теме"
       },
-      "default" : "color-mix(in oklab, var(--brand) 9%, #0a0a0b)",
-      "start" : "#0a0a0b"
+      "default" : "color-mix(in oklab, var(--deep-brand) var(--night-mix), #070707)",
+      "start" : "#0a1012"
     },
     {
       "name" : "--glow-light",
@@ -95,11 +95,11 @@
       "kind" : "colour",
       "pair" : false,
       "description" : {
-        "en" : "Glow above the card in the light scheme",
-        "ru" : "Свечение над карточкой в светлой теме"
+        "en" : "Light falling on the page in the light scheme",
+        "ru" : "Свет, падающий на страницу, в светлой теме"
       },
-      "default" : "color-mix(in oklab, var(--brand) 22%, transparent)",
-      "start" : "rgba(21, 94, 117, 0.22)"
+      "default" : "#fffdf9",
+      "start" : "#fffdf9"
     },
     {
       "name" : "--glow-dark",
@@ -107,11 +107,11 @@
       "kind" : "colour",
       "pair" : false,
       "description" : {
-        "en" : "Glow above the card in the dark scheme",
-        "ru" : "Свечение над карточкой в темной теме"
+        "en" : "Light falling on the page in the dark scheme",
+        "ru" : "Свет, падающий на страницу, в темной теме"
       },
-      "default" : "color-mix(in oklab, var(--brand) 44%, transparent)",
-      "start" : "rgba(21, 94, 117, 0.44)"
+      "default" : "color-mix(in oklab, var(--deep-brand) var(--glow-mix), #2a2825)",
+      "start" : "#16414b"
     },
     {
       "name" : "--brand",
@@ -122,8 +122,8 @@
         "en" : "Accent colour; the main button, page tints and focus rings follow it",
         "ru" : "Фирменный цвет; главная кнопка, оттенки страницы и рамки фокуса следуют за ним"
       },
-      "default" : "#155e75",
-      "start" : "#155e75"
+      "default" : "#0f4450",
+      "start" : "#0f4450"
     },
     {
       "name" : "--on-brand",
@@ -146,10 +146,10 @@
         "en" : "Colour of the logo and wordmark above the card",
         "ru" : "Цвет логотипа и названия над карточкой"
       },
-      "default" : "light-dark(#1c1b19, #f3f2f0)",
+      "default" : "var(--ink)",
       "start" : {
-        "light" : "#1c1b19",
-        "dark" : "#f3f2f0"
+        "light" : "#161c1c",
+        "dark" : "#f5f2ec"
       }
     },
     {
@@ -163,8 +163,8 @@
       },
       "default" : "light-dark(var(--field), rgba(255, 255, 255, 0.94))",
       "start" : {
-        "light" : "#faf9f7",
-        "dark" : "#f0f0f0"
+        "light" : "#f5f5f2",
+        "dark" : "rgba(255, 255, 255, 0.94)"
       }
     },
     {
@@ -185,13 +185,13 @@
       "kind" : "colour",
       "pair" : true,
       "description" : {
-        "en" : "Surface of the card",
-        "ru" : "Фон карточки"
+        "en" : "Surface of the card; on a phone there is no card until this is set, the form lies on the page",
+        "ru" : "Фон карточки; на телефоне карточки нет, пока он не задан: форма лежит на странице"
       },
-      "default" : "light-dark(#ffffff, color-mix(in oklab, var(--brand) 5%, #18181a))",
+      "default" : "light-dark(#fffdfa, color-mix(in oklab, var(--deep-brand) 11%, #100f0e))",
       "start" : {
-        "light" : "#ffffff",
-        "dark" : "#171b1e"
+        "light" : "#fffdfa",
+        "dark" : "#121415"
       }
     },
     {
@@ -200,10 +200,10 @@
       "kind" : "colour",
       "pair" : true,
       "description" : {
-        "en" : "Border of the card",
-        "ru" : "Рамка карточки"
+        "en" : "Plain border of the card instead of its lit edge",
+        "ru" : "Ровная рамка карточки вместо подсвеченной кромки"
       },
-      "default" : "light-dark(rgba(28, 27, 25, 0.06), rgba(255, 255, 255, 0.08))",
+      "default" : "transparent",
       "start" : {
         "light" : "rgba(28, 27, 25, 0.06)",
         "dark" : "rgba(255, 255, 255, 0.08)"
@@ -230,8 +230,8 @@
         "en" : "Shadow under the card; none removes it",
         "ru" : "Тень под карточкой; none убирает её"
       },
-      "default" : "0 32px 64px -32px var(--shadow-color)",
-      "start" : "0 32px 64px -32px var(--shadow-color)"
+      "default" : "0 40px 80px -40px var(--shadow-color)",
+      "start" : "0 40px 80px -40px var(--shadow-color)"
     },
     {
       "name" : "--shadow-color",
@@ -242,10 +242,10 @@
         "en" : "Colour of the shadow under the card",
         "ru" : "Цвет тени под карточкой"
       },
-      "default" : "light-dark(rgba(24, 22, 18, 0.28), rgba(0, 0, 0, 0.7))",
+      "default" : "light-dark(color-mix(in oklab, var(--brand) 45%, rgba(40, 32, 18, 0.6)), #000000)",
       "start" : {
-        "light" : "rgba(24, 22, 18, 0.28)",
-        "dark" : "rgba(0, 0, 0, 0.7)"
+        "light" : "rgba(33, 53, 54, 0.78)",
+        "dark" : "#000000"
       }
     },
     {
@@ -281,10 +281,10 @@
         "en" : "Main text colour; links and the secondary button's text follow it unless set",
         "ru" : "Основной цвет текста; ссылки и текст второстепенной кнопки следуют за ним, пока их не задали"
       },
-      "default" : "light-dark(#1c1b19, #f3f2f0)",
+      "default" : "light-dark(color-mix(in oklab, var(--deep-brand) 22%, #14120f), #f5f2ec)",
       "start" : {
-        "light" : "#1c1b19",
-        "dark" : "#f3f2f0"
+        "light" : "#161c1c",
+        "dark" : "#f5f2ec"
       }
     },
     {
@@ -296,10 +296,10 @@
         "en" : "Secondary text: descriptions, hints and labels",
         "ru" : "Второстепенный текст: описания, подсказки и подписи"
       },
-      "default" : "light-dark(#6b6a66, #a9a9b0)",
+      "default" : "light-dark(color-mix(in oklab, var(--deep-brand) 20%, #48443d), color-mix(in oklab, var(--brand) 10%, #c8c3b9))",
       "start" : {
-        "light" : "#6b6a66",
-        "dark" : "#a9a9b0"
+        "light" : "#404441",
+        "dark" : "#b4b5ad"
       }
     },
     {
@@ -326,8 +326,8 @@
         "en" : "Weight of the page title, 100 to 900",
         "ru" : "Насыщенность заголовка страницы, от 100 до 900"
       },
-      "default" : "650",
-      "start" : "650"
+      "default" : "500",
+      "start" : "500"
     },
     {
       "name" : "--font",
@@ -350,10 +350,10 @@
         "en" : "Fill of fields, code boxes and quiet rows",
         "ru" : "Заливка полей, ячеек кода и спокойных строк"
       },
-      "default" : "light-dark(#faf9f7, color-mix(in oklab, var(--brand) 5%, #212124))",
+      "default" : "light-dark(color-mix(in oklab, var(--brand) 3%, #fdfbf7), color-mix(in oklab, var(--deep-brand) 12%, #0d0c0b))",
       "start" : {
-        "light" : "#faf9f7",
-        "dark" : "#202428"
+        "light" : "#f5f5f2",
+        "dark" : "#0f1212"
       }
     },
     {
@@ -365,10 +365,10 @@
         "en" : "Fill of a field under the pointer",
         "ru" : "Заливка поля под курсором"
       },
-      "default" : "light-dark(#f3f2ee, color-mix(in oklab, var(--brand) 7%, #28282b))",
+      "default" : "light-dark(color-mix(in oklab, var(--brand) 5%, #faf6ef), color-mix(in oklab, var(--deep-brand) 17%, #12110f))",
       "start" : {
-        "light" : "#f3f2ee",
-        "dark" : "#262c30"
+        "light" : "#eeece6",
+        "dark" : "#141919"
       }
     },
     {
@@ -382,8 +382,8 @@
       },
       "default" : "var(--focus)",
       "start" : {
-        "light" : "#155e75",
-        "dark" : "#8aaeba"
+        "light" : "#0f4450",
+        "dark" : "#98acb2"
       }
     },
     {
@@ -397,8 +397,8 @@
       },
       "default" : "color-mix(in srgb, var(--text-muted) 70%, transparent)",
       "start" : {
-        "light" : "rgba(107, 106, 102, 0.7)",
-        "dark" : "rgba(169, 169, 176, 0.7)"
+        "light" : "rgba(64, 68, 66, 0.70)",
+        "dark" : "rgba(179, 181, 172, 0.70)"
       }
     },
     {
@@ -422,8 +422,8 @@
         "en" : "Height of fields and buttons",
         "ru" : "Высота полей и кнопок"
       },
-      "default" : "54px",
-      "start" : "54px"
+      "default" : "56px",
+      "start" : "56px"
     },
     {
       "name" : "--btn",
@@ -434,10 +434,10 @@
         "en" : "Fill of the main button",
         "ru" : "Заливка главной кнопки"
       },
-      "default" : "light-dark(var(--brand), color-mix(in oklab, var(--brand) 14%, #f3f2f0))",
+      "default" : "light-dark(var(--brand), color-mix(in oklab, var(--brand) 7%, var(--pearl)))",
       "start" : {
-        "light" : "#155e75",
-        "dark" : "#d1dbdd"
+        "light" : "#0f4450",
+        "dark" : "#e3e2da"
       }
     },
     {
@@ -449,10 +449,10 @@
         "en" : "Text colour on the main button",
         "ru" : "Цвет текста на главной кнопке"
       },
-      "default" : "light-dark(var(--on-brand), #1c1b19)",
+      "default" : "light-dark(var(--on-brand), color-mix(in oklab, var(--brand) 20%, #12100d))",
       "start" : {
         "light" : "#ffffff",
-        "dark" : "#1c1b19"
+        "dark" : "#141a19"
       }
     },
     {
@@ -466,8 +466,8 @@
       },
       "default" : "color-mix(in srgb, var(--btn) 88%, var(--sheet))",
       "start" : {
-        "light" : "#31717f",
-        "dark" : "#bcc5c8"
+        "light" : "#2c5a64",
+        "dark" : "#cac9c2"
       }
     },
     {
@@ -476,10 +476,10 @@
       "kind" : "colour",
       "pair" : true,
       "description" : {
-        "en" : "Border of the secondary button",
-        "ru" : "Рамка второстепенной кнопки"
+        "en" : "Plain border of the secondary button instead of its lit edge",
+        "ru" : "Ровная рамка второстепенной кнопки вместо подсвеченной кромки"
       },
-      "default" : "var(--line)",
+      "default" : "transparent",
       "start" : {
         "light" : "#e4e2dc",
         "dark" : "#343a3e"
@@ -496,8 +496,8 @@
       },
       "default" : "var(--ink)",
       "start" : {
-        "light" : "#1c1b19",
-        "dark" : "#f3f2f0"
+        "light" : "#161c1c",
+        "dark" : "#f5f2ec"
       }
     },
     {
@@ -523,8 +523,8 @@
       },
       "default" : "var(--ink)",
       "start" : {
-        "light" : "#1c1b19",
-        "dark" : "#f3f2f0"
+        "light" : "#161c1c",
+        "dark" : "#f5f2ec"
       }
     },
     {
@@ -536,10 +536,10 @@
         "en" : "Focus rings, ticks and the underline of links; keep it visible on the card",
         "ru" : "Рамки фокуса, галочки и подчёркивание ссылок; оставьте его заметным на карточке"
       },
-      "default" : "light-dark(var(--brand), color-mix(in oklab, var(--brand) 50%, white))",
+      "default" : "light-dark(var(--brand), color-mix(in oklab, var(--brand) 42%, white))",
       "start" : {
-        "light" : "#155e75",
-        "dark" : "#8aaeba"
+        "light" : "#0f4450",
+        "dark" : "#98acb2"
       }
     },
     {
@@ -566,10 +566,10 @@
         "en" : "Dividers, borders of rows, and the secondary button's border",
         "ru" : "Разделители, рамки строк и рамка второстепенной кнопки"
       },
-      "default" : "light-dark(#e4e2dc, color-mix(in oklab, var(--brand) 8%, #36363a))",
+      "default" : "light-dark(color-mix(in oklab, var(--brand) 14%, #e4ded2), color-mix(in oklab, var(--brand) 26%, #2b2926))",
       "start" : {
-        "light" : "#e4e2dc",
-        "dark" : "#343a3e"
+        "light" : "#c5c7bf",
+        "dark" : "#283031"
       }
     },
     {
@@ -581,10 +581,10 @@
         "en" : "Stronger lines: the borders of fields and of a tick box",
         "ru" : "Заметные линии: рамки полей и переключателя"
       },
-      "default" : "light-dark(#918d85, #76757c)",
+      "default" : "light-dark(color-mix(in oklab, var(--brand) 26%, #98907f), color-mix(in oklab, var(--brand) 30%, #817b71))",
       "start" : {
-        "light" : "#918d85",
-        "dark" : "#76757c"
+        "light" : "#767c73",
+        "dark" : "#626a67"
       }
     },
     {
@@ -596,9 +596,9 @@
         "en" : "Colour of error text and of an invalid field's border",
         "ru" : "Цвет текста ошибки и рамки поля с ошибкой"
       },
-      "default" : "light-dark(#c0341d, #ff8a73)",
+      "default" : "light-dark(#a92a15, #ff8a73)",
       "start" : {
-        "light" : "#c0341d",
+        "light" : "#a92a15",
         "dark" : "#ff8a73"
       }
     },
