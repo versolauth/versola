@@ -16,7 +16,7 @@ const SvgIcon = (props: { children: any }) => (
   </svg>
 );
 
-/** The glyph of the current choice: a sun, a moon, or a half-filled circle for "follow the device". */
+/** The glyph of the current choice: a sun, a moon, or an A in a circle for Auto, "follow the device". */
 function SchemeIcon(props: { choice: SchemeChoice }) {
   return (
     <Switch>
@@ -27,7 +27,7 @@ function SchemeIcon(props: { choice: SchemeChoice }) {
         <SvgIcon><path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.7 6.7 0 0 0 10.5 10.5z"/></SvgIcon>
       </Match>
       <Match when={props.choice === 'auto'}>
-        <SvgIcon><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></SvgIcon>
+        <SvgIcon><circle cx="12" cy="12" r="9.4"/><path d="m8.4 16 3.6-8.6 3.6 8.6M9.7 13.2h4.6"/></SvgIcon>
       </Match>
     </Switch>
   );
