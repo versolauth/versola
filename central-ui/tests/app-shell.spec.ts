@@ -57,19 +57,14 @@ test('switches themes for the session when localStorage is unavailable', async (
 
   await loadAdminApp(page);
   const navigation = page.locator('versola-navigation');
-  const favicon = page.locator('link[rel="icon"]');
-
-  await expect(favicon).toHaveAttribute('href', '/favicon-light.svg');
 
   await navigation.getByRole('button', { name: 'Colour scheme: Auto' }).click();
   await navigation.getByRole('option', { name: 'Dark' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  await expect(favicon).toHaveAttribute('href', 'favicon-dark.svg');
 
   await navigation.getByRole('button', { name: 'Colour scheme: Dark' }).click();
   await navigation.getByRole('option', { name: 'Light' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-  await expect(favicon).toHaveAttribute('href', 'favicon-light.svg');
 });
 
 test('follows the operating system when nothing is persisted', async ({ page }) => {
@@ -81,13 +76,13 @@ test('follows the operating system when nothing is persisted', async ({ page }) 
   await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/favicon-light.svg');
 });
 
-test('uses the dark favicon for a persisted dark theme on first load', async ({ page }) => {
+test('keeps the light favicon in the dark theme', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'light' });
   await page.addInitScript(() => localStorage.setItem('versola-theme', 'dark'));
   await loadAdminApp(page);
 
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', 'favicon-dark.svg');
+  await expect(page.locator('link[rel="icon"]')).toHaveAttribute('href', '/favicon-light.svg');
 });
 
 test('the navigation lists the tenant items, then the global ones, in the agreed order', async ({ page }) => {

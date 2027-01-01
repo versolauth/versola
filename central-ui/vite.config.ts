@@ -24,9 +24,7 @@ const PARTNER_BASE_PATH = '/partner/';
 async function forPartnerEdge(html: string, outputDir: string, projectRoot: string): Promise<string> {
   const inline = html.match(/<script>([\s\S]*?)<\/script\s*>/i);
   if (!inline) throw new Error('dist-index-html: partner.html has no inline pre-paint script to move into a file.');
-  // The dark icon is a file the edge does not serve; the pre-paint script only swaps to it.
-  const script = inline[1].split('\n').filter(line => !/favicon/.test(line)).join('\n');
-  await writeFile(path.join(outputDir, 'versola-partner-theme.js'), `${script.trim()}\n`, 'utf8');
+  await writeFile(path.join(outputDir, 'versola-partner-theme.js'), `${inline[1].trim()}\n`, 'utf8');
   const pictures = new Map<string, string>();
   for (const [, file] of html.matchAll(/url\(\/console\/([\w.-]+)\)/g)) {
     if (pictures.has(file)) continue;

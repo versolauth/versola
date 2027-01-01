@@ -3,8 +3,8 @@ import { customElement, property } from 'lit/decorators.js';
 
 /** The Versola mark: a monoline V holding a dot, drawn with the console's
   * tokens (`--text-primary` for the V, `--mark-dot` for the dot) so it follows
-  * the active theme through CSS alone. The favicons (public/favicon-*.svg)
-  * are the same mark on a tile. */
+  * the active theme through CSS alone. The favicon (public/favicon-light.svg)
+  * is the same mark on a light tile, in both themes. */
 @customElement('versola-logo')
 export class VersolaLogo extends LitElement {
   @property({ type: Number }) size = 40;

@@ -192,8 +192,7 @@ and the gap shows the surface.
   `auto`; a `light`/`dark` stored before `auto` existed still works).
 - `index.html`'s inline pre-paint script resolves `auto` through
   `matchMedia('(prefers-color-scheme: dark)')`, sets `data-theme` (the painted theme) and
-  `data-theme-pref` (the choice) on `<html>` and swaps the favicon, synchronously, before the
-  first paint. `color-scheme` is set per theme so native controls and scrollbars follow;
+  `data-theme-pref` (the choice) on `<html>`, synchronously, before the first paint. `color-scheme` is set per theme so native controls and scrollbars follow;
   `<meta name="color-scheme" content="light dark">` says both exist.
 - `src/utils/theme.ts` is the API: `getStoredPreference()`, `getResolvedTheme()`,
   `setThemePreference(pref)`, `watchSystemTheme()` (called by `admin-app`; repaints on an OS change
@@ -216,8 +215,8 @@ off-canvas drawer opened by the `versola-nav-toggle` in each page header, with a
 
 Sidebar, top to bottom: brand (the V-and-dot mark from `versola-logo`, drawn with
 `--text-primary` and `--mark-dot`, followed by the website's monoline wordmark SVG
-(`Wordmark.astro` of versola-website) in `--text-primary`, 20px tall; the favicons keep the mark
-alone), tenant selector (looks like every other field: `--field` fill, the 1.5px line, chevron at
+(`Wordmark.astro` of versola-website) in `--text-primary`, 20px tall; the favicon is the mark
+alone on a light tile, in both themes), tenant selector (looks like every other field: `--field` fill, the 1.5px line, chevron at
 the same inset), the nav (`Tenant`, `Global` as group labels; items are buttons
 with `aria-current="page"` on the active one; hover is a `--sidebar-hover-bg` fill, the current one is a
 raised plate with a lit lamp on its left, the weight never changes so the label's width never shifts, and it is scrolled
