@@ -51,7 +51,7 @@
 .account-icon-on {
   width: 40px;
   height: 40px;
-  background: var(--satin, none), var(--focus);
+  background: var(--satin), var(--focus);
   color: var(--on-focus);
 }
 .account-icon-glyph {
@@ -63,7 +63,7 @@
 .account-promo {
   padding: 20px;
   border: 1px solid transparent;
-  background: var(--glass, linear-gradient(var(--field), var(--field))) padding-box, var(--edge, linear-gradient(transparent, transparent)) border-box;
+  background: var(--glass) padding-box, var(--edge) border-box;
   border-radius: calc(var(--rf) + 6px);
 }
 .account-promo-title {
@@ -95,7 +95,7 @@
   gap: 14px;
   padding: 14px 10px 14px 16px;
   border: 1px solid transparent;
-  background: var(--glass, linear-gradient(var(--field), var(--field))) padding-box, var(--edge, linear-gradient(transparent, transparent)) border-box;
+  background: var(--glass) padding-box, var(--edge) border-box;
   border-radius: calc(var(--rf) + 6px);
 }
 .account-row-info {
@@ -200,7 +200,7 @@
 /* Sessions and password: one card of rows, each opening in place. */
 .account-group {
   border: 1px solid transparent;
-  background: var(--glass, linear-gradient(var(--field), var(--field))) padding-box, var(--edge, linear-gradient(transparent, transparent)) border-box;
+  background: var(--glass) padding-box, var(--edge) border-box;
   border-radius: calc(var(--rf) + 6px);
 }
 .account-fold + .account-fold {

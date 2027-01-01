@@ -3,7 +3,7 @@
   height: 64px;
   border-radius: 50%;
   border: 1px solid transparent;
-  background: var(--glass, linear-gradient(var(--field), var(--field))) padding-box, var(--edge, linear-gradient(transparent, transparent)) border-box;
+  background: var(--glass) padding-box, var(--edge) border-box;
   display: flex;
   align-items: center;
   justify-content: center;

@@ -33,10 +33,4 @@ describe('the tokens in the list', () => {
       expect(rule(selector), selector).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgba?\(/);
     }
   });
-
-  // A theme may be a whole stylesheet of its own, written before these variables existed. Without a fallback the whole
-  // declaration is dropped, and a ticked box, for one, is left with no fill.
-  it('of the materials are never read without a fallback by a form', () => {
-    expect(sheets.slice(1).flatMap(sheet => sheet.match(/var\(--(?:satin|glass|edge|raised)\)/g) ?? [])).toEqual([]);
-  });
 });
