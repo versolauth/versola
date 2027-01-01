@@ -1263,6 +1263,31 @@ object BootstrapService:
   private[versola] def centralEndpoints(envName: EnvName): List[(String, String)] =
     if envName.isProd then centralEndpointCatalog else centralEndpointCatalog ++ serviceEndpointCatalog
 
+  /** Writes the permission catalog into `defaultTenant` and brings the built-in permissions of every other tenant to the endpoints
+    * this release defines for them. A release that adds an endpoint to a permission would otherwise reach the default tenant alone,
+    * and the console of every other tenant would be refused the new route by the edge.
+    *
+    * In another tenant only the endpoints of a permission it still has are written: its description stays, a permission its
+    * administrator deleted is not created again (the roles that still name it would grant it again), a permission the administrator
+    * made is not in the catalog, and no role is touched. */
+  private[versola] def convergePermissions(permissionRepo: PermissionRepository, defaultTenant: TenantId): Task[Unit] =
+    val endpointsOf = permissionCatalog.map((permission, _, endpoints) => permission -> endpoints).toMap
+    for
+      _ <- ZIO.foreachDiscard(permissionCatalog): (permission, description, endpoints) =>
+        permissionRepo.upsertPermission(tenantId = defaultTenant, permission = permission, description = description, endpointIds = endpoints)
+      stored <- permissionRepo.getAll
+      _ <- ZIO.foreachDiscard(stored.filter(_.tenantId != defaultTenant)): record =>
+        endpointsOf.get(record.id) match
+          case Some(endpoints) if endpoints != record.endpointIds =>
+            permissionRepo.upsertPermission(
+              tenantId = record.tenantId,
+              permission = record.id,
+              description = record.description,
+              endpointIds = endpoints,
+            )
+          case _ => ZIO.unit
+    yield ()
+
   /** RFC 8705 §6.5: auth receives the certificate in the header a TLS terminator forwards it in, and central refuses an
     * `mtlsAuth` registration until the tenant names one. Written only where the tenant has none, so an operator's choice
     * stands; a tenant without a settings row is left for `seedChallengeSettings`. */
@@ -1414,7 +1439,8 @@ object BootstrapService:
           tenants <- tenantRepo.getAll
           _ <- ZIO.unless(tenants.exists(_.id == tenantId)):
             tenantRepo.createTenant(tenantId, "Default", None) *> recordCreated("tenant", tenantId)
-          _ <- seedPermissions(tenantId)
+          // the other tenants too: an endpoint a release adds to a permission reaches the administrators of all of them
+          _ <- convergePermissions(permissionRepo, tenantId)
           _ <- seedScopes(tenantId)
           _ <- seedRoles(tenantId)
           _ <- seedRegistrationRole(tenantId)
@@ -1439,10 +1465,6 @@ object BootstrapService:
           _ <- seedMetadata(config)
         yield ()
       }.unit
-
-    private def seedPermissions(tenantId: TenantId): Task[Unit] =
-      ZIO.foreachDiscard(permissionCatalog): (perm, desc, endpoints) =>
-        permissionRepo.upsertPermission(tenantId, perm, desc, endpoints)
 
     private def seedScopes(tenantId: TenantId): Task[Unit] =
       ZIO.foreachDiscard(scopeCatalog): scope =>

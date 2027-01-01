@@ -9,7 +9,8 @@ import zio.{Task, ZIO}
   * area), the roles made of them, and the role every self-registered account gets.
   *
   * The catalog itself is defined where the endpoints it names are (`BootstrapService`), which writes it again on every start into the
-  * default tenant. A tenant that is created later gets the same catalog once, by [[seedMissing]]: what is there is left as it is, so
+  * default tenant, and brings the endpoints of the built-in permissions every other tenant still has to the catalog's, so an endpoint
+  * a release adds to a permission reaches all of them. A tenant that is created later gets the same catalog once, by [[seedMissing]]: what is there is left as it is, so
   * calling the creation again for a tenant that exists cannot give a role back a permission an administrator took away.
   *
   * @param permissions each permission with its description and the endpoints it opens
@@ -28,14 +29,14 @@ final case class BuiltInAccess(
           case Some(_) => ZIO.unit
           // two creations of the same tenant at once: the one that loses the insert finds it there
           case None => permissionRepo.createPermission(tenantId, permission, description, endpoints).catchAll(error =>
-            permissionRepo.findPermission(tenantId, permission).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
-          )
+              permissionRepo.findPermission(tenantId, permission).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
+            )
       _ <- ZIO.foreachDiscard(roles): (id, description, rolePermissions) =>
         roleRepo.findRole(tenantId, id).flatMap:
           case Some(_) => ZIO.unit
           case None => roleRepo.createRole(tenantId, id, description, rolePermissions, active = true).catchAll(error =>
-            roleRepo.findRole(tenantId, id).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
-          )
+              roleRepo.findRole(tenantId, id).flatMap(found => if found.isDefined then ZIO.unit else ZIO.fail(error)),
+            )
     yield ()
 
 object BuiltInAccess:

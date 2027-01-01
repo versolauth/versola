@@ -25,8 +25,10 @@ import versola.central.configuration.clients.{
 }
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId}
 import versola.central.configuration.forms.FormPreviews
+import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionRepository}
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.scopes.ScopeToken
+import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.themes.{ThemeRecord, ThemeRepository}
 import versola.central.configuration.{InjectRule, InjectTarget}
 import versola.central.{CentralConfig, TestClients}
@@ -191,6 +193,45 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         // every role is made of permissions the catalog defines, so a new tenant has none that names nothing
         access.roles.flatMap(_._3).toSet.subsetOf(access.permissions.map(_._1).toSet),
       )
+    },
+    test("a start gives the built-in permissions of every other tenant the endpoints of this release, keeping their descriptions") {
+      val permissions = stub[PermissionRepository]
+      val default = TenantId("default")
+      val second = TenantId("second")
+      val (permission, _, endpoints) = BootstrapService.permissionCatalog.find(_._3.size > 1).get
+      val behind =
+        PermissionRecord(tenantId = second, id = permission, description = Map("en" -> "Their own words"), endpointIds = Set(endpoints.head))
+      for
+        _ <- permissions.upsertPermission.succeedsWith(())
+        _ <- permissions.getAll.succeedsWith(Vector(behind))
+        _ <- BootstrapService.convergePermissions(permissions, default)
+        written = permissions.upsertPermission.calls
+      yield assertTrue(
+        written.collect { case (`default`, id, description, ids) => (id, description, ids) } == BootstrapService.permissionCatalog,
+        written.filter(_._1 == second) == List((second, permission, Map("en" -> "Their own words"), endpoints)),
+      )
+    },
+    test("in another tenant a start leaves alone a built-in permission that is current, one its administrator made, and one that was deleted") {
+      val permissions = stub[PermissionRepository]
+      val second = TenantId("second")
+      val (permission, description, endpoints) = BootstrapService.permissionCatalog.head
+      val current = PermissionRecord(tenantId = second, id = permission, description = description, endpointIds = endpoints)
+      val theirOwn = PermissionRecord(tenantId = second, id = Permission("orders:read"), description = Map.empty, endpointIds = Set.empty)
+      for
+        _ <- permissions.upsertPermission.succeedsWith(())
+        // every other built-in permission is absent from the tenant: deleted there
+        _ <- permissions.getAll.succeedsWith(Vector(current, theirOwn))
+        _ <- BootstrapService.convergePermissions(permissions, TenantId("default"))
+      yield assertTrue(!permissions.upsertPermission.calls.exists(_._1 == second))
+    },
+    test("a tenant whose permissions cannot be read fails the start: it is not left silently on the endpoints of the previous release") {
+      val permissions = stub[PermissionRepository]
+      val failure = new RuntimeException("read refused")
+      for
+        _ <- permissions.upsertPermission.succeedsWith(())
+        _ <- permissions.getAll.failsWith(failure)
+        result <- BootstrapService.convergePermissions(permissions, TenantId("default")).either
+      yield assertTrue(result == Left(failure))
     },
     test("starts a tenant with an otp class that asks for a one-time code and a passkey class that asks for a passkey") {
       val settings = BootstrapService.defaultChallengeSettings(
@@ -586,7 +627,6 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     test("the routes that change how a user signs in are users:credentials, not users:manage, and the default roles that could call them still can") {
-      import versola.central.configuration.permissions.Permission
       val credentials = Set(endpointId("PATCH", "/users"), endpointId("DELETE", "/users/passkeys"), endpointId("POST", "/users/password/reset"))
       def grantedBy(permission: String) =
         BootstrapService.permissionCatalog.find(_._1 == Permission(permission)).map(_._3).getOrElse(Set.empty)
