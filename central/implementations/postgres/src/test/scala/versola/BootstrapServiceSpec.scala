@@ -211,6 +211,20 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         written.filter(_._1 == second) == List((second, permission, Map("en" -> "Their own words"), endpoints)),
       )
     },
+    test(
+      "in another tenant a start takes away an endpoint its administrator added to a built-in permission: additions go in a permission of their own",
+    ) {
+      val permissions = stub[PermissionRepository]
+      val second = TenantId("second")
+      val (permission, description, endpoints) = BootstrapService.permissionCatalog.head
+      val added = BootstrapService.permissionCatalog.flatMap(_._3).find(!endpoints.contains(_)).get
+      val widened = PermissionRecord(tenantId = second, id = permission, description = description, endpointIds = endpoints + added)
+      for
+        _ <- permissions.upsertPermission.succeedsWith(())
+        _ <- permissions.getAll.succeedsWith(Vector(widened))
+        _ <- BootstrapService.convergePermissions(permissions, TenantId("default"))
+      yield assertTrue(permissions.upsertPermission.calls.filter(_._1 == second) == List((second, permission, description, endpoints)))
+    },
     test("in another tenant a start leaves alone a built-in permission that is current, one its administrator made, and one that was deleted") {
       val permissions = stub[PermissionRepository]
       val second = TenantId("second")
