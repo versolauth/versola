@@ -329,7 +329,7 @@ html:root {
     }
     #versola-form-root::before {
       background: var(--day) 60% 0/128% auto no-repeat;
-      mask-image: linear-gradient(transparent,light-dark(#000,transparent) 42%);
+      mask-image: linear-gradient(transparent,light-dark(#000,transparent) 42% var(--hold,100%),transparent);
     }
     #versola-form-root::after {
       background-color: #000;
@@ -338,7 +338,7 @@ html:root {
       background-position: 0 0,60% 0;
       background-blend-mode: multiply,normal;
       mix-blend-mode: lighten;
-      mask-image: linear-gradient(light-dark(transparent,#000),light-dark(transparent,#000));
+      mask-image: linear-gradient(light-dark(transparent,#000) var(--hold,100%),transparent);
     }
     .container:has(.consent-grant) {
       padding: 108px 24px 10px;
@@ -353,6 +353,7 @@ html:root {
     #versola-form-root:has(.consent-grant,.account-container,.name-field)::after {
       top: 58px;
       height: 104px;
+      --hold: 50%;
     }
     .consent-scope-label {
       padding: 8px 14px;

@@ -322,7 +322,7 @@ html:root {
     #versola-form-root:has(.consent-grant,.account-container,.name-field)::before,
     #versola-form-root:has(.consent-grant,.account-container,.name-field)::after {
       top: 52px;
-      height: 122px;
+      height: 106px;
       background-size: var(--short,cover);
     }
   }
