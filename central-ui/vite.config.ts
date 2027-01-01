@@ -18,6 +18,8 @@ const PARTNER_BASE_PATH = '/partner/';
  * and serves only `partner.html` and `versola-partner*.js|css`. So in the partner page the pre-paint theme script is a file of its own
  * (an inline script is blocked), the icon is a data URI (the edge serves no other file), and the font stylesheet of a third party is gone
  * (blocked, and a visit to a partner's console is not for Google to see): the mono font falls back to the system's.
+ * The theme's pictures (`public/console/`) become data URIs for the same reason as the icon, and the rules of the text face go:
+ * `default-src 'self'` covers fonts, the edge serves no font file, and a data URI is not 'self', so text is set in the system face.
  */
 async function forPartnerEdge(html: string, outputDir: string, projectRoot: string): Promise<string> {
   const inline = html.match(/<script>([\s\S]*?)<\/script\s*>/i);
@@ -25,10 +27,20 @@ async function forPartnerEdge(html: string, outputDir: string, projectRoot: stri
   // The dark icon is a file the edge does not serve; the pre-paint script only swaps to it.
   const script = inline[1].split('\n').filter(line => !/favicon/.test(line)).join('\n');
   await writeFile(path.join(outputDir, 'versola-partner-theme.js'), `${script.trim()}\n`, 'utf8');
+  const pictures = new Map<string, string>();
+  for (const [, file] of html.matchAll(/url\(\/console\/([\w.-]+)\)/g)) {
+    if (pictures.has(file)) continue;
+    const bytes = await readFile(path.join(projectRoot, 'public', 'console', file));
+    const type = file.endsWith('.svg') ? 'image/svg+xml' : `image/${path.extname(file).slice(1)}`;
+    pictures.set(file, `url(data:${type};base64,${bytes.toString('base64')})`);
+  }
   const icon = await readFile(path.join(projectRoot, 'public', 'favicon-light.svg'), 'utf8');
   return html
     .replace(inline[0], `<script src="${PARTNER_BASE_PATH}versola-partner-theme.js"></script>`)
     .replace(/href="[^"]*favicon-light\.svg"/, `href="data:image/svg+xml,${encodeURIComponent(icon.trim())}"`)
+    .replace(/url\(\/console\/([\w.-]+)\)/g, (_, file: string) => pictures.get(file)!)
+    .replace(/\n\s*\/\* Wix Madefor Text[\s\S]*?\*\//, '')
+    .replace(/\n\s*@font-face \{[^}]*\}/g, '')
     .replace(/\s*<link rel="preconnect" href="https:\/\/fonts\.googleapis\.com">/, '')
     .replace(/\s*<link rel="preconnect" href="https:\/\/fonts\.gstatic\.com" crossorigin>/, '')
     .replace(/\s*<link href="https:\/\/fonts\.googleapis\.com[^>]*>/, '');
@@ -64,8 +76,18 @@ function distIndexHtmlPlugin(partner: boolean): Plugin {
         .replace(page.scriptMarker, `${base}${page.bundle}`)
         .replace(faviconMarker, `href="${base}favicon-light.svg"`);
 
+      // The theme's pictures and the text face are files of public/, next to the operator's page wherever it is mounted.
+      const assets = /url\(('?)\/(console|fonts)\//g;
+      if (!assets.test(source)) {
+        throw new Error(`dist-index-html: expected url(/console/...) and url('/fonts/...') in ${page.source} — update this plugin if they moved.`);
+      }
+
       await mkdir(outputDir, { recursive: true });
-      await writeFile(path.join(outputDir, page.output), partner ? await forPartnerEdge(html, outputDir, projectRoot) : html, 'utf8');
+      await writeFile(
+        path.join(outputDir, page.output),
+        partner ? await forPartnerEdge(html, outputDir, projectRoot) : html.replace(assets, `url($1${BASE_PATH}$2/`),
+        'utf8',
+      );
     },
   };
 }

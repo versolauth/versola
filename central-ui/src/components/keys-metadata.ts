@@ -142,10 +142,6 @@ export class VersolaKeysMetadata extends LitElement {
         margin-top: var(--spacing-xl);
       }
 
-      .editor-card {
-        max-width: 54rem;
-      }
-
       .form-actions {
         display: flex;
         justify-content: flex-end;

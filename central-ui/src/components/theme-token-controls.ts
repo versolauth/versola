@@ -74,7 +74,7 @@ export class VersolaThemeTokenControls extends LitElement {
     segmentedStyles,
     css`
       :host { display: block; }
-      .field-label { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); margin-bottom: 0.5rem; white-space: nowrap; }
+      .field-label { font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); margin-bottom: 0.5rem; white-space: nowrap; }
       .hint { font-size: var(--text-sm); color: var(--text-secondary); margin-bottom: 0.5rem; }
       .kv-value { width: 100%; padding: 0.5rem var(--spacing-md); background: var(--field); border: 1.5px solid var(--border-input); border-radius: var(--radius-md); font-size: var(--text-base); color: var(--text-primary); box-sizing: border-box; }
       .kv-value:focus { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-color: var(--accent); }

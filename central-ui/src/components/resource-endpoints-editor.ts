@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { buttonStyles, cardStyles, editorStyles, formStyles, methodBadgeStyles, tagStyles, toggleStyles } from '../styles/components';
 import type { InjectRule, InjectTarget, ResourceEndpoint, ResourceEndpointId } from '../types';
 import type { SaveResourceEndpointPayload } from '../utils/central-api';
@@ -188,21 +189,6 @@ export class VersolaResourceEndpointsEditor extends LitElement {
         box-sizing: border-box;
       }
 
-      .form-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: var(--spacing-xl);
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
       .entity-id-meta .host {
         color: var(--text-secondary);
         font-family: var(--font-family);
@@ -294,9 +280,7 @@ export class VersolaResourceEndpointsEditor extends LitElement {
         border: 1px solid var(--warning);
         border-radius: var(--radius-pill);
         font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
+        font-weight: 500;
         color: var(--text-primary);
       }
 
@@ -352,11 +336,9 @@ export class VersolaResourceEndpointsEditor extends LitElement {
       .kicker {
         display: block;
         margin-bottom: var(--spacing-sm);
-        font-size: var(--text-xs);
-        font-weight: 700;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
       }
 
       .req-grid {
@@ -644,10 +626,8 @@ export class VersolaResourceEndpointsEditor extends LitElement {
       .option-tooltip-section-title {
         margin: 0.625rem 0 0.25rem;
         color: var(--text-secondary);
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
       }
 
       .option-tooltip-list {
@@ -717,6 +697,7 @@ export class VersolaResourceEndpointsEditor extends LitElement {
         }
       }
     `,
+    pageHeadStyles,
   ];
 
   connectedCallback() {
@@ -1181,11 +1162,11 @@ export class VersolaResourceEndpointsEditor extends LitElement {
       ...this.removed.map(endpoint => ({ label: endpoint.label, what: 'removed' })),
     ];
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">Edit endpoints</h1>
+          <div class="title-stack page-head-text">
+            <h1>Edit endpoints</h1>
             <div class="entity-id-meta">${this.resourceId} <span class="host">· ${this.resourceUri}</span></div>
           </div>
         </div>

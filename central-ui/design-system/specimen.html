@@ -7,92 +7,102 @@
 <title>Versola admin console: design-system specimen</title>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
 <style>
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-ext-400.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-400.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-latin-400.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-ext-500.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-500.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-latin-500.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-ext-600.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-600.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-latin-600.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-ext-700.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-cyrillic-700.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('../public/fonts/wix-madefor-text-latin-700.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
     /* ---- tokens: copied from index.html (the source of truth); keep in step ---- */
     :root,
     :root[data-theme='light'] {
       color-scheme: light;
 
-      /* Surfaces. --sidebar-bg is the site's page tint (brand 9% over
-         #f6f4ef in oklab, the header behind versola.io); --surface-inset and
-         --field are the forms' soft field fill. */
-      --bg-page: #faf9f7;
-      --surface: #ffffff;
-      --surface-inset: #f5f3ee;
+      /* Surfaces. --bg-page and --sidebar-bg are the steel, --surface the porcelain. */
+      --bg-page: #ebecec;
+      --surface: #fdfdfc;
+      --surface-inset: #f2f3f2;
       --surface-raised: #ffffff;
-      --sidebar-bg: #e2e6e4;
-      --sidebar-hover-bg: #d6d9d6;
-      --code-bg: #f5f3ee;
-      --selection-bg: #cfe3ea;
-      --backdrop: rgba(28, 27, 25, 0.5);
+      --sidebar-bg: #d6d8d9;
+      --sidebar-hover-bg: #ced1d3;
+      --code-bg: #f2f3f2;
+      --selection-bg: #f3d3b8;
+      --backdrop: rgba(22, 26, 29, 0.45);
 
-      /* Fields: the forms' filled field (--field / --field-hover in common.css). */
-      --field: #f5f3ee;
-      --field-hover: #edeae3;
+      /* Fields: a filled field, a step darker than the card it is on. */
+      --field: #f2f3f2;
+      --field-hover: #e8eae9;
 
-      /* Borders. --border-default is the site's --line; --border-input is
-         darker than the site's --line-strong (#cfc9bb, 1.6:1) because a field
-         boundary must reach 3:1 on --surface, --field and --sidebar-bg. */
-      --border-subtle: #ebe8e2;
-      --border-default: #e6e2d8;
-      --border-strong: #847e74;
-      --border-input: #857e72;
+      /* Borders. --border-input is as dark as it is because a field boundary
+         must reach 3:1 on --surface, --field and --sidebar-bg. */
+      --border-subtle: #e7e8e8;
+      --border-default: #d8dbdb;
+      --border-strong: #71777a;
+      --border-input: #71777a;
 
-      /* Text. --text-muted is a step darker than the forms' #6b6a66 so it
-         reads at 4.5:1 on the sidebar tint too. */
-      --text-primary: #1c1b19;
-      --text-secondary: #55534e;
-      --text-muted: #656460;
+      /* Text. --text-muted reads at 4.5:1 on the sidebar too. */
+      --text-primary: #1a1c1e;
+      --text-secondary: #464a4d;
+      --text-muted: #54595c;
 
-      /* Accent: the brand colour, for links, IDs, the active nav item, focus. */
-      --accent: #155e75;
-      --accent-hover: #104c5f;
+      /* Accent: copper, for links, IDs, focus and what is switched on. */
+      --accent: #8f4311;
+      --accent-hover: #74350b;
       --on-accent: #ffffff;
-      --accent-subtle: #e1eef2;
-      --accent-text: #114d61;
-      --accent-border: #74b2c4;
-      --focus-ring: #155e75;
+      --accent-subtle: #f7e6d8;
+      --accent-text: #7a390e;
+      --accent-border: #d69a6d;
+      --focus-ring: #8f4311;
 
-      /* The primary button: ink, as on the site and in the login forms. */
-      --btn: #1c1b19;
-      --btn-hover: #000000;
-      --on-btn: #ffffff;
+      /* The primary button: graphite. */
+      --btn: #26292b;
+      --btn-hover: #131516;
+      --on-btn: #fdfbf8;
 
       /* Semantic: X on a surface, X-subtle as a fill, X-text on X-subtle, X-border around X-subtle */
       --success: #2a7a35;
-      --success-subtle: #e6f3e2;
+      --success-subtle: #e6f1e1;
       --success-text: #1f5f26;
       --success-border: #8ac48e;
-      --warning: #9a5200;
-      --warning-subtle: #fbf0dc;
-      --warning-text: #7a4100;
-      --warning-border: #dca452;
-      --danger: #c0341d;
+      --warning: #7d5a00;
+      --warning-subtle: #f8eec9;
+      --warning-text: #664900;
+      --warning-border: #cfae4a;
+      --danger: #b3261e;
       --on-danger: #ffffff;
-      --danger-subtle: #fbeae6;
-      --danger-text: #9c2915;
-      --danger-border: #ec9a88;
-      --info: #155e75;
-      --info-subtle: #e1eef2;
-      --info-text: #114d61;
-      --info-border: #74b2c4;
+      --danger-subtle: #fae7e4;
+      --danger-text: #921d16;
+      --danger-border: #e59a92;
+      --info: #45596b;
+      --info-subtle: #e6ebef;
+      --info-text: #3a4c5c;
+      --info-border: #a3b4c2;
 
       /* Switch track/knob in the off position; on uses --accent / --on-accent. */
-      --toggle-track-off: #7c766b;
+      --toggle-track-off: #7a7369;
       --toggle-knob-off: #ffffff;
+      /* The login forms' sheet in each scheme, behind a tenant logo preview: the same in both
+         console themes, because the preview shows the logo where it will be seen. */
       --logo-swatch-light: #fffdf9;
       --logo-swatch-dark: #1c1b19;
 
       /* The <select> chevron, drawn in --text-secondary: an image cannot read a
          var() inside its data URL, so the colour is repeated here per theme. */
-      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%2355534e' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
+      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23464a4d' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
 
-      /* Elevation: --shadow-card is the site's layered card shadow,
-         --shadow-sheet the login sheet's (the side panel). */
-      --shadow-sm: 0 1px 2px rgba(28, 27, 25, 0.06);
-      --shadow-md: 0 4px 12px rgba(28, 27, 25, 0.10);
-      --shadow-lg: 0 12px 32px rgba(28, 27, 25, 0.16);
-      --shadow-card: 0 1px 1px rgba(16, 24, 40, 0.02), 0 4px 10px rgba(16, 24, 40, 0.04), 0 20px 48px rgba(16, 24, 40, 0.09);
-      --shadow-sheet: 0 30px 60px -24px rgba(0, 0, 0, 0.45);
+      /* Elevation: --shadow-card is a card's (its lit upper edge included),
+         --shadow-sheet the side panel's. */
+      --shadow-sm: 0 1px 2px rgba(38, 46, 52, 0.08);
+      --shadow-md: 0 6px 16px rgba(38, 46, 52, 0.12);
+      --shadow-lg: 0 16px 40px rgba(38, 46, 52, 0.18);
+      --shadow-card: inset 0 1px 0 #fff, 0 0 0 2px rgba(255, 255, 255, 0.75), 0 18px 36px -18px rgba(38, 46, 52, 0.34), 0 40px 70px -40px rgba(38, 46, 52, 0.4);
+      --shadow-sheet: 0 0 0 1px rgba(38, 46, 52, 0.1), -24px 0 70px -20px rgba(38, 46, 52, 0.34);
 
       /* Syntax-highlight tokens (GitHub Light-derived; comment and selector
          darkened to pass 4.5:1 on --code-bg), consumed by
@@ -112,82 +122,122 @@
 
       --cel-keyword: #cf222e;
       --cel-ctxvar: #6639ba;
+
+      /* Materials. A flat colour above stays the value the contrast check reads; these give it a surface. */
+      /* The page behind the content. --sky and --sky-stars are the two layers of the backdrop, --deck the plates drawn in the
+         empty space under the content and --side-deck the ones to the right of it on a wide window. */
+      --page-fill: linear-gradient(180deg, #eceeee, #e5e7e8);
+      --sky: none;
+      --sky-stars: none;
+      --sky-opacity: 0;
+      --deck: url(../public/console/deck-light.svg) right top/2000px 900px no-repeat;
+      --deck-width: calc(100% + 4rem);
+      --side-deck: url(../public/console/side-light.svg) left top/1200px 1000px repeat-y;
+      --side-line: #aeb4b7;
+      /* The sidebar: its material, its right edge, the seams between its parts, and the lamp of the current item. */
+      --rail-fill: linear-gradient(90deg, rgba(255, 255, 255, 0.5), transparent 9%, transparent 86%, rgba(60, 66, 70, 0.1)), linear-gradient(168deg, #e9ebec 0%, #d3d6d8 34%, #dfe1e2 58%, #c9cdd0 100%);
+      --rail-edge: inset -1px 0 0 #9fa5a8, 1px 0 0 #fff, 3px 0 0 #ffe2c4, 4px 0 16px 1px rgba(255, 186, 120, 0.5);
+      --seam: linear-gradient(90deg, transparent, #9ba1a4 12%, #9ba1a4 88%, transparent);
+      --seam-light: #f9fafa;
+      --nav-foot-line: #aeb4b7;
+      --nav-active-fill: linear-gradient(180deg, #ffffff, #f3f4f4);
+      --nav-active-shadow: 0 1px 2px rgba(38, 46, 52, 0.2), 0 6px 14px -8px rgba(38, 46, 52, 0.35);
+      --lamp: #e0792c;
+      --lamp-glow: 0 0 8px 1px rgba(236, 138, 60, 0.75);
+      --mark-dot: #155e75;
+      /* The plate under a page's title; --header-cut is the slanted joint before its actions, --header-scrim keeps the text
+         readable over a star. */
+      --header-plate: linear-gradient(180deg, #ffffff, #f4f5f5);
+      --header-groove: #aeb4b7;
+      --header-groove-light: #ffffff;
+      --header-cut: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 120' preserveAspectRatio='none' fill='none'%3E%3Cpath d='M1 120 L63 0' stroke='%23ffffff' stroke-opacity='1' stroke-width='3' vector-effect='non-scaling-stroke'/%3E%3Cpath d='M1 120 L63 0' stroke='%239ea5a9' stroke-opacity='.85' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+      --header-scrim: transparent;
+      /* Cards: the body, the one-pixel rim, the band of a card's head, the line between rows and the light under it. */
+      --card-fill: linear-gradient(180deg, #ffffff, #f7f8f8 60%, #f3f5f5);
+      --card-edge: linear-gradient(180deg, #ffffff, #cdd3d5 30%, #b3babd);
+      --card-head: linear-gradient(180deg, #f3f5f5, #e9eced);
+      --line-row: #dfe2e3;
+      --etch: #ffffff;
+      --row-hover: rgba(38, 46, 52, 0.045);
+      --row-selected: #eef1f2;
+      /* Buttons: the same ink or ivory as --btn, as a material. Text contrast is checked against --btn. */
+      --btn-fill: linear-gradient(180deg, #4a4f52 0%, #2a2d2f 46%, #1a1c1d 100%);
+      --btn-fill-hover: linear-gradient(180deg, #3c4043, #1f2122 50%, #101112);
+      --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(22, 26, 29, 0.4), 0 8px 18px -8px rgba(22, 26, 29, 0.5);
+      --btn-secondary-fill: linear-gradient(180deg, #ffffff, #eef0f0);
     }
 
     :root[data-theme='dark'] {
       color-scheme: dark;
 
-      /* The forms' dark scheme (common.css): page = brand 10% on #060707,
-         sheet = brand 7% on #1f1f20, field = brand 9% on #2b2b2d, resolved
-         to hex. */
-      --bg-page: #080f11;
-      --surface: #1e2324;
-      --surface-inset: #292f31;
-      --surface-raised: #262c2e;
-      --sidebar-bg: #0c1416;
-      --sidebar-hover-bg: #1b2426;
-      --code-bg: #080f11;
-      --selection-bg: #2a4a54;
-      --backdrop: rgba(0, 0, 0, 0.6);
+      --bg-page: #0a0807;
+      --surface: #16110e;
+      --surface-inset: #1e1713;
+      --surface-raised: #211a15;
+      --sidebar-bg: #0d0a08;
+      --sidebar-hover-bg: #1f1813;
+      --code-bg: #0d0a08;
+      --selection-bg: #5a3d29;
+      --backdrop: rgba(4, 3, 2, 0.7);
 
-      --field: #292f31;
-      --field-hover: #30383b;
+      --field: #1e1713;
+      --field-hover: #281f19;
 
-      /* --border-input: the forms' --line-strong (#55535a) is 2.1:1 on the
-         sheet; this one keeps 3:1 on --surface and --field. */
-      --border-subtle: #2b3133;
-      --border-default: #353d3f;
-      --border-strong: #7a8689;
-      --border-input: #7a8689;
+      --border-subtle: #261d18;
+      --border-default: #352a22;
+      --border-strong: #8d7a69;
+      --border-input: #8d7a69;
 
-      --text-primary: #f3f2f0;
-      --text-secondary: #b4b6b8;
-      --text-muted: #a9a9b0;
+      --text-primary: #f7f0e8;
+      --text-secondary: #c9bcae;
+      --text-muted: #b3a597;
 
-      /* The forms' dark focus colour: color-mix(in oklab, #155e75 50%, white). */
-      --accent: #8dacb8;
-      --accent-hover: #a3c1ca;
-      --on-accent: #0c1a1e;
-      --accent-subtle: #1f3a42;
-      --accent-text: #9fc6d2;
-      --accent-border: #3a5f69;
-      --focus-ring: #8dacb8;
+      /* The copper of the eclipse's ring on versola.io. */
+      --accent: #f0b98d;
+      --accent-hover: #f7d0ae;
+      --on-accent: #1c130d;
+      --accent-subtle: #35251a;
+      --accent-text: #f6cba7;
+      --accent-border: #7d5a40;
+      --focus-ring: #f7d9bf;
 
-      /* The primary button inverts in dark, as the forms' does. */
-      --btn: #f3f2f0;
-      --btn-hover: #ffffff;
-      --on-btn: #1c1b19;
+      /* The primary button inverts in dark: ivory. */
+      --btn: #f0dcc8;
+      --btn-hover: #fffaf4;
+      --on-btn: #1c130d;
 
-      --success: #62c472;
-      --success-subtle: #1a3121;
-      --success-text: #8bd998;
-      --success-border: #336b3e;
-      --warning: #e0a63a;
-      --warning-subtle: #332b15;
-      --warning-text: #efc45f;
-      --warning-border: #7a5b1a;
-      --danger: #ff8a73;
+      --success: #7cc48a;
+      --success-subtle: #18271b;
+      --success-text: #9bd9a7;
+      --success-border: #37613f;
+      --warning: #e6c45c;
+      --warning-subtle: #2e2610;
+      --warning-text: #f0d582;
+      --warning-border: #74601f;
+      --danger: #ff8377;
       --on-danger: #1c1b19;
-      --danger-subtle: #3c201c;
-      --danger-text: #ffab98;
-      --danger-border: #80362c;
-      --info: #8dacb8;
-      --info-subtle: #1f3a42;
-      --info-text: #9fc6d2;
-      --info-border: #3a5f69;
+      --danger-subtle: #3a1815;
+      --danger-text: #ffa79e;
+      --danger-border: #85332b;
+      --info: #a9b8c6;
+      --info-subtle: #1d2429;
+      --info-text: #bccad6;
+      --info-border: #46545f;
 
-      --toggle-track-off: #7a8689;
-      --toggle-knob-off: #f3f2f0;
+      --toggle-track-off: #8d7a69;
+      --toggle-knob-off: #f7f0e8;
+      /* The login forms' sheet in each scheme, behind a tenant logo preview: the same in both
+         console themes, because the preview shows the logo where it will be seen. */
       --logo-swatch-light: #fffdf9;
       --logo-swatch-dark: #1c1b19;
 
-      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23b4b6b8' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
+      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23c9bcae' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
 
       --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
       --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
       --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55);
-      --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.2), 0 4px 10px rgba(0, 0, 0, 0.3), 0 20px 48px rgba(0, 0, 0, 0.45);
-      --shadow-sheet: 0 30px 60px -24px rgba(0, 0, 0, 0.8);
+      --shadow-card: inset 0 1px 0 rgba(255, 232, 208, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.6), 0 30px 70px -24px #000;
+      --shadow-sheet: -1px 0 0 rgba(255, 214, 176, 0.16), -30px 0 90px -20px rgba(0, 0, 0, 0.95);
 
       /* GitHub Dark-derived; checked against --code-bg by design-system/contrast.mjs. */
       --ch-comment: #8b949e;
@@ -204,9 +254,45 @@
 
       --cel-keyword: #ff7b72;
       --cel-ctxvar: #d2a8ff;
+
+      /* Materials. A flat colour above stays the value the contrast check reads; these give it a surface. */
+      --page-fill: #0a0807;
+      --sky: url(../public/console/veins.avif);
+      --sky-stars: url(../public/console/sky-a.svg);
+      --sky-opacity: 0.62;
+      --deck: url(../public/console/limb.svg) right bottom/100% clamp(0px, calc((100% - 410px)*999), 420px) no-repeat, url(../public/console/sky-a.svg) right top/1700px 900px;
+      --deck-width: calc(100vw - 250px - var(--panel-inset, 0rem));
+      --side-deck: url(../public/console/sky-b.svg) left top/1100px 1000px;
+      --side-line: transparent;
+      --rail-fill: linear-gradient(180deg, rgba(23, 17, 13, 0.94), rgba(12, 9, 7, 0.9) 60%, rgba(18, 13, 10, 0.94));
+      --rail-edge: inset -1px 0 0 rgba(255, 214, 176, 0.15);
+      --seam: linear-gradient(90deg, transparent, rgba(255, 214, 176, 0.28) 30%, rgba(255, 214, 176, 0.28) 60%, transparent);
+      --seam-light: transparent;
+      --nav-foot-line: rgba(255, 214, 176, 0.15);
+      --nav-active-fill: linear-gradient(90deg, rgba(240, 185, 141, 0.2), rgba(240, 185, 141, 0.04));
+      --nav-active-shadow: inset 0 0 0 1px rgba(255, 214, 176, 0.1);
+      --lamp: #ffd9b5;
+      --lamp-glow: 0 0 10px 1px rgba(255, 178, 112, 0.9);
+      --mark-dot: var(--accent);
+      --header-plate: transparent;
+      --header-groove: transparent;
+      --header-groove-light: transparent;
+      --header-cut: none;
+      --header-scrim: rgba(10, 8, 7, 0.72);
+      --card-fill: radial-gradient(120% 70% at 50% 0, rgba(255, 214, 176, 0.05), transparent 70%), linear-gradient(180deg, #1d1611, #110d0a 45%, #0c0907);
+      --card-edge: linear-gradient(180deg, rgba(255, 222, 190, 0.75), rgba(255, 216, 180, 0.16) 22%, rgba(255, 216, 180, 0.07));
+      --card-head: linear-gradient(180deg, rgba(255, 220, 184, 0.1), rgba(255, 220, 184, 0.035));
+      --line-row: #050403;
+      --etch: rgba(255, 220, 184, 0.045);
+      --row-hover: rgba(255, 220, 184, 0.045);
+      --row-selected: #241b15;
+      --btn-fill: linear-gradient(180deg, #fff3e6 0%, #f0dcc8 42%, #d8b797 100%);
+      --btn-fill-hover: linear-gradient(180deg, #ffffff, #fbe9d7 46%, #e6c8a9);
+      --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 10px 30px -12px rgba(240, 185, 141, 0.55);
+      --btn-secondary-fill: linear-gradient(180deg, #2a201a, #1a1410);
     }
     :root {
-      --font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --font-family: 'Wix Madefor Text', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
       --radius-sm: 8px; --radius-md: 12px; --radius-inner: 16px; --radius-lg: 20px; --radius-pill: 999px;
       --spacing-xs: 0.25rem; --spacing-sm: 0.5rem; --spacing-md: 1rem; --spacing-lg: 1.5rem; --spacing-xl: 2rem;
@@ -218,38 +304,45 @@
     @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }
     /* ---- specimen styles: only var() below this line ---- */
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: var(--font-family); font-size: var(--text-base); line-height: 1.5; color: var(--text-primary); background: var(--bg-page); -webkit-font-smoothing: antialiased; }
+    body { margin: 0; font-family: var(--font-family); font-size: var(--text-base); line-height: 1.5; color: var(--text-primary); background: var(--page-fill); -webkit-font-smoothing: antialiased; }
     ::selection { background: var(--selection-bg); color: var(--text-primary); }
     a { color: var(--accent); }
-    .shell { display: flex; min-height: 100vh; }
-    .sidebar { width: 250px; flex: none; background: var(--sidebar-bg); border-right: 1px solid var(--border-default); display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; }
-    .brand { display: flex; align-items: center; gap: 10px; padding: 18px 24px 16px; border-bottom: 1px solid var(--border-default); color: var(--text-primary); }
+    .shell { display: flex; min-height: 100vh; overflow-x: clip; }
+    .sidebar { width: 250px; flex: none; background: var(--rail-fill), var(--sidebar-bg); box-shadow: var(--rail-edge); z-index: 1; display: flex; flex-direction: column; position: sticky; top: 0; height: 100vh; }
+    .brand { display: flex; align-items: center; gap: 10px; padding: 18px 24px 16px; color: var(--text-primary); }
     .brand .mark { width: 36px; height: 36px; }
     .brand .wordmark { height: 20px; width: auto; }
-    .tenant { padding: 20px 24px; border-bottom: 1px solid var(--border-default); }
-    .group-label { font-size: var(--text-xs); font-weight: 700; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); padding: 8px 12px; margin: 12px 0 4px; }
+    .tenant { padding: 20px 24px; }
+    .brand, .tenant { position: relative; }
+    .brand::after, .tenant::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 1px; background: var(--seam); box-shadow: 0 1px 0 var(--seam-light); }
+    .group-label { font-size: var(--text-xs); font-weight: 600; letter-spacing: .14em; text-transform: uppercase; color: var(--text-muted); padding: 8px 12px; margin: 12px 0 4px; }
     .nav { padding: 8px 12px; flex: 1; }
     .nav a { display: block; padding: 10px 12px; border-radius: var(--radius-md); color: var(--text-secondary); text-decoration: none; font-weight: 500; margin-bottom: 2px; }
     .nav a:hover { background: var(--sidebar-hover-bg); color: var(--text-primary); }
-    .nav a.active { background: var(--accent-subtle); color: var(--accent-text); box-shadow: inset 3px 0 0 var(--accent); }
-    .sidebar-footer { border-top: 1px solid var(--border-default); padding: 16px 24px; display: grid; gap: 12px; }
+    .nav a.active { position: relative; background: var(--nav-active-fill); color: var(--text-primary); box-shadow: var(--nav-active-shadow); }
+    .nav a.active::before { content: ''; position: absolute; left: -7px; top: 22%; bottom: 22%; width: 3px; border-radius: 3px; background: var(--lamp); box-shadow: var(--lamp-glow); }
+    .sidebar-footer { border-top: 1px solid var(--nav-foot-line); box-shadow: inset 0 1px 0 var(--seam-light); padding: 16px 24px; display: grid; gap: 12px; }
     .sidebar-footer a { color: var(--text-secondary); text-decoration: none; }
     .seg { display: inline-flex; gap: 4px; }
     .seg button { border: 1.5px solid var(--border-input); background: transparent; color: var(--text-primary); padding: 3px 10px; border-radius: var(--radius-pill); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
     .seg button[aria-checked='true'] { background: var(--text-primary); border-color: var(--text-primary); color: var(--bg-page); }
-    main { flex: 1; min-width: 0; padding: 32px 32px 48px; }
-    .crumbs { color: var(--text-muted); font-size: 13px; margin-bottom: 12px; } .crumbs a { text-decoration: none; }
-    .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
-    h1 { font-size: var(--text-4xl); font-weight: 800; margin: 0 0 4px; letter-spacing: -0.02em; }
+    main { flex: 1; min-width: 0; padding: 32px 32px 48px; position: relative; isolation: isolate; }
+    main::before { content: ''; position: absolute; z-index: -1; top: 0; left: 32%; width: 68%; height: 470px; background: var(--sky) 40% 30% / 1700px auto no-repeat, var(--sky-stars) right top / 1700px 900px no-repeat; opacity: var(--sky-opacity); -webkit-mask: radial-gradient(ellipse 62% 78% at 82% 0, #000 18%, transparent 100%); mask: radial-gradient(ellipse 62% 78% at 82% 0, #000 18%, transparent 100%); pointer-events: none; }
+    /* over the plate of .page-head, which starts above it */
+    .crumbs { position: relative; z-index: 1; color: var(--text-muted); font-size: 13px; margin-bottom: 12px; } .crumbs a { text-decoration: none; }
+    .page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 40px; position: relative; isolation: isolate; }
+    .page-head::before { content: ''; position: absolute; z-index: -2; top: -5rem; bottom: -1rem; left: -2rem; width: 100vw; background: var(--header-plate); box-shadow: 0 1px 0 var(--header-groove), 0 2px 0 var(--header-groove-light); }
+    .page-head > div { background: var(--header-scrim); box-shadow: 0 0 22px 18px var(--header-scrim); border-radius: 10px; }
+    h1 { font-size: var(--text-4xl); font-weight: 500; margin: 0 0 4px; letter-spacing: -0.03em; }
     .subtitle { color: var(--text-secondary); margin: 0; }
     .meta { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
     code, .mono { font-family: var(--font-mono); font-size: 13px; }
-    .id { background: var(--code-bg); padding: 2px 6px; border-radius: var(--radius-sm); color: var(--accent); }
+    .id { color: var(--text-muted); }
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; align-items: start; }
     .grid > .span { grid-column: 1 / -1; }
     h2 { font-size: 16px; margin: 0; }
-    .card { background: var(--surface); border: 1px solid var(--border-default); border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
-    .card-head { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--border-subtle); }
+    .card { background: var(--card-fill) padding-box, var(--card-edge) border-box; border: 1px solid transparent; border-radius: var(--radius-lg); box-shadow: var(--shadow-card); }
+    .card-head { display: flex; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line-row); background: var(--card-head); border-radius: 19px 19px 0 0; }
     .card-head p { margin: 2px 0 0; color: var(--text-secondary); font-size: 13px; }
     .row { display: grid; grid-template-columns: 180px 1fr auto; gap: 16px; padding: 12px 20px; border-top: 1px solid var(--border-subtle); align-items: center; }
     .row:first-of-type { border-top: 0; }
@@ -257,14 +350,14 @@
     .card-body { padding: 20px; }
     .inset { background: var(--surface-inset); border: 1px solid var(--border-subtle); border-radius: var(--radius-inner); padding: 12px 16px; }
     /* buttons */
-    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; font: inherit; font-weight: 700; border-radius: var(--radius-md); border: 1.5px solid transparent; cursor: pointer; line-height: 1.3; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 8px 16px; font: inherit; font-weight: 700; border-radius: var(--radius-md); border: 1.5px solid transparent; cursor: pointer; line-height: 1.3; white-space: nowrap; }
     .btn:focus-visible, .btn.is-focus { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
-    .btn-primary { background: var(--btn); color: var(--on-btn); border-color: var(--btn); } .btn-primary:hover { background: var(--btn-hover); border-color: var(--btn-hover); }
-    .btn-secondary { background: transparent; color: var(--text-primary); border-color: var(--border-input); } .btn-secondary:hover { border-color: var(--text-primary); }
+    .btn-primary { background: var(--btn-fill) border-box var(--btn); color: var(--on-btn); box-shadow: var(--btn-shadow); } .btn-primary:hover { background: var(--btn-fill-hover) border-box var(--btn-hover); }
+    .btn-secondary { background: var(--btn-secondary-fill) border-box; color: var(--text-primary); border-color: var(--border-input); } .btn-secondary:hover { border-color: var(--text-primary); }
     .btn-danger { background: var(--danger); color: var(--on-danger); }
     .btn-danger-outline { background: transparent; color: var(--danger-text); border-color: var(--danger); }
     .btn-ghost { background: transparent; color: var(--accent); }
-    .btn:disabled { background: var(--surface-inset); color: var(--text-muted); border-color: var(--border-default); cursor: not-allowed; }
+    .btn:disabled { box-shadow: none; background: var(--surface-inset); color: var(--text-muted); border-color: var(--border-default); cursor: not-allowed; }
     .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
     /* badges */
     .badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: var(--radius-pill); font-size: 12px; font-weight: 600; border: 1px solid; }
@@ -276,15 +369,16 @@
     .badge-neutral { background: var(--surface-inset); color: var(--text-secondary); border-color: var(--border-default); }
     /* table */
     table { width: 100%; border-collapse: collapse; }
-    thead th { text-align: left; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--text-secondary); padding: 10px 20px; border-bottom: 1px solid var(--border-default); }
-    tbody td { padding: 12px 20px; border-top: 1px solid var(--border-subtle); }
-    tbody tr:hover { background: var(--surface-inset); }
-    tbody tr.selected { background: var(--accent-subtle); }
+    thead th { text-align: left; font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); padding: 10px 20px; border-bottom: 1px solid var(--line-row); }
+    thead tr { background: var(--card-head); }
+    tbody td { padding: 12px 20px; border-top: 1px solid var(--line-row); }
+    tbody tr { --row-etch: linear-gradient(var(--etch), var(--etch)) 0 0 / 100% 1px no-repeat; background: var(--row-etch); }
+    tbody tr:hover { background: var(--row-etch), var(--row-hover); }
     .icon-btn { width: 28px; height: 28px; border-radius: var(--radius-md); border: 1px solid transparent; background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; }
     .icon-btn:hover { background: var(--surface-inset); color: var(--text-primary); border-color: var(--border-default); }
     /* forms */
     .field { display: grid; gap: 6px; margin-bottom: 16px; }
-    .field label { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; color: var(--text-secondary); }
+    .field label { font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); }
     .hint { color: var(--text-muted); font-size: 12px; }
     .err { color: var(--danger-text); font-size: 12px; }
     .input { width: 100%; font: inherit; padding: 9px 14px; border-radius: var(--radius-md); border: 1.5px solid var(--border-input); background: var(--field); color: var(--text-primary); }
@@ -308,7 +402,7 @@
     /* alerts */
     .alert { display: flex; gap: 12px; padding: 12px 16px; border-radius: var(--radius-inner); border: 1px solid; margin-bottom: 12px; }
     .alert strong { display: block; }
-    .alert a { color: inherit; text-decoration: underline; } /* --info is the accent hue: a link in a banner is told apart by its underline */
+    .alert a { color: inherit; text-decoration: underline; } /* a link in a banner is told apart by its underline */
     .alert-info { background: var(--info-subtle); color: var(--info-text); border-color: var(--info-border); }
     .alert-success { background: var(--success-subtle); color: var(--success-text); border-color: var(--success-border); }
     .alert-warning { background: var(--warning-subtle); color: var(--warning-text); border-color: var(--warning-border); }
@@ -327,7 +421,7 @@
     .panel-sample { width: 560px; max-width: 100%; border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-sheet); overflow: hidden; }
     .panel-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 20px 24px 16px; border-bottom: 1px solid var(--border-default); }
     .panel-kind { font-size: 13px; color: var(--text-secondary); margin-bottom: 4px; }
-    .panel-head h2 { font-size: 20px; font-weight: 800; letter-spacing: -0.02em; }
+    .panel-head h2 { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
     .panel-body { padding: 16px 24px 24px; }
     .panel-body .card { box-shadow: none; border-radius: var(--radius-inner); margin-bottom: 16px; }
     .panel-body .card:last-child { margin-bottom: 0; }
@@ -336,14 +430,13 @@
     .panel-foot { display: flex; justify-content: flex-end; gap: 12px; padding: 16px 24px; border-top: 1px solid var(--border-default); }
     .panel-foot .btn { white-space: nowrap; }
     .tag { display: inline-flex; align-items: center; padding: 2px 10px; border-radius: var(--radius-pill); font-family: var(--font-mono); font-size: 12px; background: var(--accent-subtle); color: var(--accent-text); border: 1px solid var(--accent-border); }
-    .tr-selected td { background: var(--accent-subtle); }
-    .tr-selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+    tbody tr.tr-selected { background: linear-gradient(90deg, var(--lamp) 3px, transparent 3px), var(--row-selected); }
 </style>
 </head>
 <body>
 <div class="shell">
   <aside class="sidebar">
-    <div class="brand"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path d="M14 18 L32 46 L50 18" fill="none" stroke="var(--text-primary)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="24.5" r="6" fill="var(--accent)"/></svg><svg class="wordmark" role="img" aria-label="Versola" viewBox="-2 0 286 56" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 22 L18 48 L34 22"/><path d="M50 35 H76 A13 13 0 1 0 72.5 44.3"/><path d="M98 22 V48 M98 36 C98 26 104 22 114 22"/><path d="M158.5 27 C156.5 23 152.5 22 148.5 22 C142.5 22 138.5 25 138.5 29 C138.5 33 142.5 34.5 148.5 36 C154.5 37.5 158.5 39 158.5 42.5 C158.5 46.5 154.5 48.5 148.5 48.5 C143.5 48.5 139.5 46.5 138 42.5"/><circle cx="193.5" cy="35" r="13"/><path d="M228.5 6 V48"/><circle cx="263.5" cy="35" r="13"/><path d="M276.5 22 V48"/></svg></div>
+    <div class="brand"><svg class="mark" viewBox="0 0 64 64" aria-hidden="true"><path d="M14 18 L32 46 L50 18" fill="none" stroke="var(--text-primary)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="32" cy="24.5" r="6" fill="var(--mark-dot)"/></svg><svg class="wordmark" role="img" aria-label="Versola" viewBox="-2 0 286 56" fill="none" stroke="currentColor" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 22 L18 48 L34 22"/><path d="M50 35 H76 A13 13 0 1 0 72.5 44.3"/><path d="M98 22 V48 M98 36 C98 26 104 22 114 22"/><path d="M158.5 27 C156.5 23 152.5 22 148.5 22 C142.5 22 138.5 25 138.5 29 C138.5 33 142.5 34.5 148.5 36 C154.5 37.5 158.5 39 158.5 42.5 C158.5 46.5 154.5 48.5 148.5 48.5 C143.5 48.5 139.5 46.5 138 42.5"/><circle cx="193.5" cy="35" r="13"/><path d="M228.5 6 V48"/><circle cx="263.5" cy="35" r="13"/><path d="M276.5 22 V48"/></svg></div>
     <div class="tenant"><div class="group-label" style="margin:0 0 6px;padding:0">Tenant</div><select class="input mono"><option>tenant-alpha</option></select></div>
     <nav class="nav">
       <div class="group-label">Tenant scoped</div>
@@ -361,7 +454,7 @@
     <div class="page-head">
       <div>
         <h1>Alpha Web</h1>
-        <p class="subtitle">The brand tokens of the login forms and the website: warm neutrals, the petrol accent, ink buttons, the system UI face. Every colour on this page is a token copied from index.html; see README.md next to this file.</p>
+        <p class="subtitle">Porcelain and steel in light, obsidian and space in dark, one copper accent, Wix Madefor Text. Every colour on this page is a token copied from index.html; see README.md next to this file.</p>
         <div class="meta"><code class="id">alpha-web</code> <span class="badge badge-neutral">Web app</span> <span class="badge badge-accent">FAPI 2.0</span></div>
       </div>
       <button class="btn btn-primary">New client</button>

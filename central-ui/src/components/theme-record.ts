@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing, type PropertyValues, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, recordStyles, segmentedStyles, tagStyles } from '../styles/components';
 import type { FormPreview, FormRecord, Locale, ResolvedThemeTokens, ThemeOverrides, ThemePreset, ThemeRecord, ThemeTemplate } from '../types';
 import { createTheme, deleteTheme as deleteThemeRequest, renderTheme, updateTheme } from '../utils/central-api';
@@ -122,18 +123,6 @@ export class VersolaThemeRecord extends LitElement {
       *::before,
       *::after {
         box-sizing: border-box;
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
-      .new-head {
-        margin-bottom: var(--spacing-lg);
       }
 
       .layout {
@@ -468,10 +457,8 @@ export class VersolaThemeRecord extends LitElement {
       .field-label {
         display: block;
         margin-bottom: var(--spacing-sm);
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -479,6 +466,7 @@ export class VersolaThemeRecord extends LitElement {
         font-family: var(--font-mono);
       }
     `,
+    pageHeadStyles,
   ];
 
   private get defaultBase(): string {
@@ -1090,7 +1078,7 @@ export class VersolaThemeRecord extends LitElement {
     const unsaved = this.unsaved;
     return html`
       ${this.isNew ? html`
-        <div class="new-head"><div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1 class="form-title">Create theme</h1></div></div>` : html`
+        <div class="new-head page-head"><div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1>Create theme</h1></div></div>` : html`
         <versola-record-header .crumbs=${[{ label: 'Themes', onSelect: () => void this.leave() }, { label: this.theme.id }]}
           .heading=${this.theme.id} .recordId=${this.theme.id} idLabel="theme ID" idAsTitle .meta=${this.renderMeta()}></versola-record-header>`}
 

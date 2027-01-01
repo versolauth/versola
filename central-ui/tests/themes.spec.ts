@@ -1066,8 +1066,8 @@ test.describe('create', () => {
   test('the fields are as light as the other forms of the console', async ({ page }) => {
     await newTheme(page);
 
-    await expect(page.locator('#theme-id')).toHaveCSS('background-color', 'rgb(245, 243, 238)');
-    await expect(page.locator('#theme-scope')).toHaveCSS('background-color', 'rgb(245, 243, 238)');
+    await expect(page.locator('#theme-id')).toHaveCSS('background-color', 'rgb(242, 243, 242)');
+    await expect(page.locator('#theme-scope')).toHaveCSS('background-color', 'rgb(242, 243, 242)');
   });
 });
 

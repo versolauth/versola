@@ -2,6 +2,7 @@ import { statusIcon as renderStatusIcon } from './status-icon';
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { buttonStyles, cardStyles, formStyles, iconActionStyles } from '../styles/components';
 import { AuthFactorType, AuthFlow, ClientType, ConsentFlow, Locale, MtlsSubjectType, MutualTlsAuth, OAuthClient, FormPreviewScenario, FormRecord, OAuthScope, OtpTemplateRecord, Partner, Permission, Resource, Role, SecurityProfile, ThemeOverrides, ThemePreset, ThemeRecord, ThemeTokens, ResolvedThemeTokens } from '../types';
 import { partnerKindPlan, redirectUriWithinDomains, ttlLabel } from '../utils/partners';
@@ -173,20 +174,6 @@ export class VersolaClientForm extends LitElement {
         --compact-field-width: min(100%, var(--compact-field-max-width));
         --inline-action-button-width: 5.25rem;
         --compact-inline-row-width: min(100%, calc(var(--compact-field-max-width) + var(--inline-action-button-width) + 0.5rem));
-      }
-
-      .form-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: var(--spacing-xl);
-      }
-
-      .form-title {
-        font-size: 2rem;
-        font-weight: 700;
-        color: var(--text-primary);
-        margin: 0;
       }
 
       .form-grid {
@@ -452,10 +439,8 @@ export class VersolaClientForm extends LitElement {
       .option-tooltip-title {
         margin-bottom: 0.5rem;
         color: var(--accent);
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
+        font-size: var(--text-sm);
+        font-weight: 500;
       }
 
       .option-tooltip-list,
@@ -912,8 +897,6 @@ export class VersolaClientForm extends LitElement {
         font-size: 0.875rem;
         font-weight: 500;
         line-height: 18px;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
       }
 
       .otp-settings-label {
@@ -1628,6 +1611,7 @@ export class VersolaClientForm extends LitElement {
         margin-bottom: 0.75rem;
       }
     `,
+    pageHeadStyles,
   ];
 
   connectedCallback() {
@@ -3893,11 +3877,11 @@ export class VersolaClientForm extends LitElement {
 
   private renderWizard() {
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">Create New Client</h1>
+          <div class="title-stack page-head-text">
+            <h1>Create New Client</h1>
             <div class="form-subtitle">Four short steps. The type can't be changed once the client is created.</div>
           </div>
         </div>
@@ -3996,11 +3980,11 @@ export class VersolaClientForm extends LitElement {
     const name = (this.formData.clientName?.en || '').trim() || this.formData.id || '';
 
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">${title}</h1>
+          <div class="title-stack page-head-text">
+            <h1>${title}</h1>
             <div class="entity-id-meta">${name} · ${this.formData.id || ''}</div>
           </div>
         </div>

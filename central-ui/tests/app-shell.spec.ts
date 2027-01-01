@@ -129,10 +129,10 @@ test('the rename note is shown once: picking another view clears it', async ({ p
 
 test.describe('brand tokens', () => {
   for (const [theme, btn, onBtn, accent] of [
-    ['light', 'rgb(28, 27, 25)', 'rgb(255, 255, 255)', '#155e75'],
-    ['dark', 'rgb(243, 242, 240)', 'rgb(28, 27, 25)', '#8dacb8'],
+    ['light', 'rgb(38, 41, 43)', 'rgb(253, 251, 248)', '#8f4311'],
+    ['dark', 'rgb(240, 220, 200)', 'rgb(28, 19, 13)', '#f0b98d'],
   ] as const) {
-    test(`${theme}: ink primary button, brand accent, system font, brand radii`, async ({ page }) => {
+    test(`${theme}: the primary button, the copper accent, the site's text face, the radii`, async ({ page }) => {
       await page.addInitScript(value => localStorage.setItem('versola-theme', value), theme);
       await loadAdminApp(page);
       const create = page.getByRole('button', { name: /Create Client/ });
@@ -141,11 +141,30 @@ test.describe('brand tokens', () => {
       await expect(create).toHaveCSS('border-top-left-radius', '12px');
       await expect(create).toHaveCSS('font-weight', '700');
       const h1 = page.getByRole('heading', { level: 1 }).first();
-      await expect(h1).toHaveCSS('font-weight', '800');
+      await expect(h1).toHaveCSS('font-weight', '500');
       await expect(h1).toHaveCSS('font-size', '32px');
-      expect(await h1.evaluate(el => getComputedStyle(el).fontFamily)).toMatch(/^system-ui/);
+      expect(await h1.evaluate(el => getComputedStyle(el).fontFamily)).toMatch(/^"Wix Madefor Text", system-ui/);
+      expect(await page.evaluate(async () => (await document.fonts.load("500 16px 'Wix Madefor Text'")).length)).toBeGreaterThan(0);
       expect(await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue('--accent').trim())).toBe(accent);
       await expect(page.getByRole('img', { name: 'Versola' })).toBeVisible();
     });
   }
+});
+
+test('on a phone every page opens the menu: a settings page and a record page too', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const path of ['/?view=security&tenant=tenant-alpha', '/?view=clients&tenant=tenant-alpha&id=alpha-web', '/?view=clients&tenant=tenant-alpha']) {
+    await loadAdminApp(page, { path });
+    await page.getByRole('button', { name: 'Open navigation menu' }).click();
+    await expect(page.locator('versola-navigation').getByText('Scopes', { exact: true })).toBeVisible();
+  }
+});
+
+test('the current item is in view when the list is taller than the window', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await loadAdminApp(page, { path: '/?view=themes&tenant=tenant-alpha' });
+  await expect(page.locator('versola-navigation .nav-item.active')).toHaveText('Themes');
+  await expect(page.locator('versola-navigation .nav-item.active')).toBeInViewport({ ratio: 1 });
+  await expect(page.locator('versola-navigation versola-logo')).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
 });

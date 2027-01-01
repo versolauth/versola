@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme, resetStyles } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, tagStyles, wizardStyles } from '../styles/components';
 import type { CreatedPartner, OAuthScope, PartnerLimits } from '../types';
 import { createPartner } from '../utils/central-api';
@@ -55,8 +56,6 @@ export class VersolaPartnerWizard extends LitElement {
     css`
       :host { display: block; --compact-field-max-width: 22.8rem; --wizard-aside-width: 22rem; }
 
-      .form-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--spacing-xl); }
-      .form-title { font-size: var(--text-4xl); font-weight: 800; letter-spacing: -0.02em; color: var(--text-primary); margin: 0; }
       .form-subtitle { font-size: var(--text-base); color: var(--text-secondary); margin-top: 0.25rem; }
 
       .form-actions { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; justify-content: flex-end; margin-top: var(--spacing-lg); padding-top: var(--spacing-lg); border-top: 1px solid var(--border-default); }
@@ -82,6 +81,7 @@ export class VersolaPartnerWizard extends LitElement {
       .input-with-prefix input { border-radius: 0 var(--radius-md) var(--radius-md) 0; flex: 1; min-width: 0; max-width: none; }
 
     `,
+    pageHeadStyles,
   ];
 
   private set(patch: Partial<Draft>) {
@@ -450,11 +450,11 @@ export class VersolaPartnerWizard extends LitElement {
 
   render() {
     return html`
-      <div class="form-header">
-        <div style="display:flex;align-items:center;gap:var(--spacing-md);min-width:0">
+      <div class="form-header page-head">
+        <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div>
-            <h1 class="form-title">Add partner</h1>
+          <div class="page-head-text">
+            <h1>Add partner</h1>
             <div class="form-subtitle">Four steps. The partner ID, its edge group and its console client cannot be changed afterwards.</div>
           </div>
         </div>

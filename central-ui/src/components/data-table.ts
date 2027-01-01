@@ -1,7 +1,7 @@
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
-import { cardStyles, chipStyles, iconButtonStyles, methodBadgeStyles, tagStyles } from '../styles/components';
+import { cardStyles, chipStyles, iconButtonStyles, methodBadgeStyles, rowStyles, tagStyles } from '../styles/components';
 import { statusIcon } from './status-icon';
 
 export type DataTableColumn<T> = {
@@ -71,31 +71,55 @@ export class VersolaDataTable<T = unknown> extends LitElement {
 
       .table-card {
         padding: 0;
-        overflow: visible;
         /* The card mode below answers to the room the table has, not the window: a side panel
            takes part of it. */
         container: table / inline-size;
       }
 
+      /* The band of the header and the light of a row follow the card's corners. An open row menu may
+         leave the card, so while one is open nothing is cut and the corner cells are rounded instead. */
+      .table-card:not(:has([role='menu'])) {
+        overflow: clip;
+      }
+
+      .table-card:has([role='menu']) thead tr {
+        background: none;
+      }
+
+      .table-card:has([role='menu']) thead th {
+        background: var(--card-head);
+      }
+
+      .table-card:has([role='menu']) thead th:first-child {
+        border-top-left-radius: var(--table-top-radius, 19px);
+      }
+
+      .table-card:has([role='menu']) thead th:last-child {
+        border-top-right-radius: var(--table-top-radius, 19px);
+      }
+
+      .table-card:has([role='menu']) tbody tr:last-child {
+        background: none;
+      }
+
+      /* Inside a record card the outer card draws the edge; only the bottom corners are the table's. */
       :host([flush]) .table-card {
+        --table-top-radius: 0;
         border: 0;
-        border-radius: 0;
+        border-radius: 0 0 19px 19px;
+        background: none;
         box-shadow: none;
       }
 
       table {
         width: 100%;
-        border-collapse: collapse;
+        /* Not collapse: a collapsed table ignores the radius of its corner cells. */
+        border-collapse: separate;
+        border-spacing: 0;
       }
 
-      /* The header is a kicker: uppercase, bold, spaced; no fill. */
       th {
         text-align: left;
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
-        color: var(--text-secondary);
         padding: 0.75rem var(--spacing-md);
         border-bottom: 1px solid var(--border-default);
       }
@@ -112,21 +136,8 @@ export class VersolaDataTable<T = unknown> extends LitElement {
         border-bottom: 0;
       }
 
-      tbody tr:hover td {
-        background: var(--surface-inset);
-      }
-
       tr.selectable {
         cursor: pointer;
-      }
-
-      tbody tr[aria-current='true'] td,
-      tbody tr[aria-current='true']:hover td {
-        background: var(--accent-subtle);
-      }
-
-      tbody tr[aria-current='true'] td:first-child {
-        box-shadow: inset 3px 0 0 var(--accent);
       }
 
       .sr-only {
@@ -171,6 +182,11 @@ export class VersolaDataTable<T = unknown> extends LitElement {
       .row-title {
         font-weight: 600;
         font-size: var(--text-md);
+      }
+
+      /* Under a name the ID is the second line; on its own it is the record. */
+      .row-title + .row-id {
+        color: var(--text-muted);
       }
 
       .row-id {
@@ -346,6 +362,80 @@ export class VersolaDataTable<T = unknown> extends LitElement {
         background: none;
       }
 
+      /* A tag in a cell is one line, cut with an ellipsis. */
+      td .tag {
+        display: inline-block;
+        max-width: 100%;
+        box-sizing: border-box;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      /* ── between the cards and the table ──
+         Six columns and more do not fit here: a row is a grid of its name, its menu and the other cells
+         three in a line, each under its column label. */
+      @container table (min-width: 641px) and (max-width: 940px) {
+        table:has(th:nth-child(6)) thead {
+          position: absolute;
+          left: -9999px;
+        }
+
+        table:has(th:nth-child(6)),
+        table:has(th:nth-child(6)) tbody {
+          display: block;
+        }
+
+        table:has(th:nth-child(6)) tbody tr {
+          display: grid;
+          grid-template-columns: repeat(3, minmax(0, 1fr)) 2.5rem;
+          gap: 0.875rem var(--spacing-md);
+          padding: var(--spacing-md);
+          border-bottom: 1px solid var(--line-row);
+        }
+
+        table:has(th:nth-child(6)) tbody tr:last-child {
+          border-bottom: 0;
+        }
+
+        table:has(th:nth-child(6)) td {
+          display: block;
+          width: auto;
+          min-width: 0;
+          padding: 0;
+          border: 0;
+        }
+
+        table:has(th:nth-child(6)) td:first-child {
+          grid-column: 1 / 4;
+        }
+
+        table:has(th:nth-child(6)) td:nth-child(3n + 2) {
+          grid-column: 1;
+        }
+
+        table:has(th:nth-child(6)) td:nth-child(3n + 3) {
+          grid-column: 2;
+        }
+
+        table:has(th:nth-child(6)) td:nth-child(3n + 4) {
+          grid-column: 3;
+        }
+
+        table:has(th:nth-child(6)) td.cell-actions {
+          grid-column: 4;
+          grid-row: 1;
+        }
+
+        table:has(th:nth-child(6)) td[data-label]:not(:first-child)::before {
+          content: attr(data-label);
+          display: block;
+          margin-bottom: 0.1875rem;
+          font-size: var(--text-xs);
+          color: var(--text-secondary);
+        }
+      }
+
       /* ── card mode ──
          The table keeps its semantics: every element carries its ARIA table role explicitly (see
          render), so changing display here does not strip them (Safari/VoiceOver drop implicit
@@ -373,7 +463,7 @@ export class VersolaDataTable<T = unknown> extends LitElement {
           grid-template-columns: minmax(0, 1fr) auto;
           gap: 0.5rem var(--spacing-md);
           padding: var(--spacing-md);
-          border-bottom: 1px solid var(--border-subtle);
+          border-bottom: 1px solid var(--line-row);
         }
 
         tbody tr:last-child {
@@ -383,19 +473,6 @@ export class VersolaDataTable<T = unknown> extends LitElement {
         td {
           padding: 0;
           border: 0;
-        }
-
-        tbody tr:hover td {
-          background: none;
-        }
-
-        tbody tr[aria-current='true'],
-        tbody tr[aria-current='true']:hover td {
-          background: var(--accent-subtle);
-        }
-
-        tbody tr[aria-current='true'] td:first-child {
-          box-shadow: none;
         }
 
         td:first-child {
@@ -426,6 +503,7 @@ export class VersolaDataTable<T = unknown> extends LitElement {
         }
       }
     `,
+    rowStyles,
   ];
 
   connectedCallback() {

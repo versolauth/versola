@@ -2,8 +2,7 @@
 
 The rules, tokens, patterns and components of the admin console (`central-ui/src`). Read this
 before changing a console screen; `.claude/rules/frontend.md` makes it mandatory. The login forms
-(`central-ui/forms`) share the palette's neutrals and accent but are a separate stack with their
-own rules.
+(`central-ui/forms`) are a separate stack with their own themes and rules.
 
 Files next to this one:
 
@@ -15,13 +14,14 @@ Files next to this one:
 
 ## Principles
 
-1. **One brand.** The console, the login forms (`forms/common.css`, the `default` theme) and
-   the website (`versola.io/design`, `public/css/tokens.css`) share one set of tokens: warm
-   neutrals (near-white page, white sheet, soft filled fields, ink text), the petrol brand colour
-   (`#155e75`) and the system UI face with JetBrains Mono for code. **Ink primary, brand accent:**
-   the primary button is ink (inverse in dark), the brand colour is the accent for links, IDs,
-   group labels, the active nav item and focus. No gradients. Where a site value cannot meet a
-   contrast rule the console departs from it; the departures are listed under Tokens.
+1. **Two materials, one layout.** Dark is the website's space: a warm near-black page, veins of light
+   in the corner, obsidian cards with a lit upper rim, a planet's limb under a short page. Light is the
+   ship's interior: brushed steel, porcelain cards, metal seams where the page is empty. Copper is the
+   accent in both (links, focus, the lamp of the current item); the primary button is graphite in light
+   and ivory in dark. Text is Wix Madefor Text, the site's face, with JetBrains Mono for code. The
+   layout never depends on the theme. **Material goes on things that are material** (the page, the
+   sidebar, a card, its header band, a button); text, chips, fields and states stay flat, and nothing
+   decorative ever crosses or touches text: the backdrop lives only where no content is laid out.
 2. **Tokens, never literals.** Every colour is a custom property defined once per theme in
    `index.html`; every corner is a `--radius-*` token, every shadow a `--shadow-*` token. A
    component never writes a hex, `rgb()` or `white`. A new colour is a new token with a value in
@@ -32,7 +32,9 @@ Files next to this one:
 4. **One primary action per page.** The page header carries it; cards carry secondary buttons.
 5. **Same words everywhere.** A setting looks the same where it is chosen (wizard), where it is
    read (record card) and where it is changed (group editor).
-6. **Quiet by default.** Neutral surfaces, colour only for the accent, states and danger. Hover
+6. **Quiet by default.** Neutral surfaces, colour only for the accent, states and danger. Labels and
+   table headers are in sentence case at a normal weight; capitals are for the sidebar's and the rail's
+   group labels only. Hover
    changes a border or a text colour, not the layout. No meaningless counters: a number that names
    nothing (`3 permissions`, `(2 selected)`, `GROUP · 4`) gives way to the values themselves (up to
    two chips and `+N`); meta chips in a panel header carry status only (`Inactive`, `Missing: ru`).
@@ -52,47 +54,47 @@ danger), `X-subtle` is a fill (badge, banner, selected row), `X-text` is the tex
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| `--bg-page` | `#faf9f7` | `#080f11` | Page background; nested panels inside a card. Dark is the forms' page: brand 10% on `#060707` |
-| `--surface` | `#ffffff` | `#1e2324` | Cards, tables, the side panel (the sheet). Dark: brand 7% on `#1f1f20` |
-| `--surface-inset` | `#f5f3ee` | `#292f31` | A panel inside a card (claims, permissions, nested rows), hovered table row, disabled button; the site's `--surface-alt` |
-| `--surface-raised` | `#ffffff` | `#262c2e` | Popovers, dropdowns, menus (with `--shadow-card`) |
-| `--sidebar-bg` | `#e2e6e4` | `#0c1416` | The sidebar: the site's `--page` tint (brand 9% on `#f6f4ef` in oklab, the header behind versola.io) |
-| `--sidebar-hover-bg` | `#d6d9d6` | `#1b2426` | A hovered nav item (the same tint one step deeper). The active item is `--accent-subtle` / `--accent-text` with a 3px `--accent` bar on its left edge |
-| `--field` | `#f5f3ee` | `#292f31` | The fill of an input, select, textarea, the tenant selector, a code editor: the forms' soft filled field. Focus lifts the field to `--surface` with an ink border |
-| `--field-hover` | `#edeae3` | `#30383b` | A hovered field |
-| `--code-bg` | `#f5f3ee` | `#080f11` | Code blocks |
-| `--selection-bg` | `#cfe3ea` | `#2a4a54` | `::selection` |
-| `--backdrop` | `rgba(28,27,25,.5)` | `rgba(0,0,0,.6)` | Behind a dialog or the mobile drawer |
-| `--border-subtle` | `#ebe8e2` | `#2b3133` | Row dividers inside a card |
-| `--border-default` | `#e6e2d8` | `#353d3f` | Card and table outlines, dividers between sections (the site's `--line`; decorative, no contrast requirement) |
-| `--border-strong` | `#847e74` | `#7a8689` | A boundary that must be seen (3:1): a bordered control that is not an input |
-| `--border-input` | `#857e72` | `#7a8689` | The 1.5px line of inputs, selects, textareas, the secondary button, filter pills, menu buttons (3:1 on `--surface`, `--field`, `--field-hover` and `--sidebar-bg`). **Departs from the site:** its `--line-strong` (`#cfc9bb` / the forms' dark `#55535a`) is 1.6:1 / 2.1:1, below SC 1.4.11 |
-| `--text-primary` | `#1c1b19` | `#f3f2f0` | Body text, values, titles, the wordmark; the fill of the active filter pill and of the secondary button's hover border |
-| `--text-secondary` | `#55534e` | `#b4b6b8` | Labels, hints, table headers, nav items |
-| `--text-muted` | `#656460` | `#a9a9b0` | Placeholders, disabled text, the quietest text that must still be read (4.5:1 on every surface, the sidebar tint included). **Departs from the forms' `#6b6a66`** in light, which is 4.3:1 on the sidebar tint |
-| `--accent` | `#155e75` | `#8dacb8` | The brand colour as the accent: links, IDs, nav group labels, the dot of the mark, accent outlines. Dark is the forms' focus colour, `color-mix(in oklab, #155e75 50%, white)` resolved to hex (≥ 4.97:1 on every surface) |
-| `--accent-hover` | `#104c5f` | `#a3c1ca` | A hovered link |
-| `--on-accent` | `#ffffff` | `#0c1a1e` | Text and the toggle knob on `--accent` (dark: near-black on the light petrol) |
-| `--accent-subtle` | `#e1eef2` | `#1f3a42` | Accent fills: tags, the active nav item, selected rows |
-| `--accent-text` | `#114d61` | `#9fc6d2` | Text on `--accent-subtle` |
-| `--accent-border` | `#74b2c4` | `#3a5f69` | Outline of an accent-filled chip or tag, the ring of a selected (not focused) card. 2.3:1 on surfaces: never a focus indicator |
-| `--focus-ring` | `#155e75` | `#8dacb8` | The one focus indicator: `outline: 2px solid` (offset 2px around a control and around a field, -2px inside a nav or menu item). 3:1 on every surface, checked |
-| `--btn`, `--btn-hover`, `--on-btn` | `#1c1b19`, `#000000`, `#ffffff` | `#f3f2f0`, `#ffffff`, `#1c1b19` | The primary button: ink, as on the site and in the login forms; inverted in dark as the forms do. Also the active page number |
-| `--success`, `-subtle`, `-text`, `-border` | `#2a7a35`, `#e6f3e2`, `#1f5f26`, `#8ac48e` | `#62c472`, `#1a3121`, `#8bd998`, `#336b3e` | Positive state: FAPI 2.0 chip outline, "created" banner, GET badge |
-| `--warning`, `-subtle`, `-text`, `-border` | `#9a5200`, `#fbf0dc`, `#7a4100`, `#dca452` | `#e0a63a`, `#332b15`, `#efc45f`, `#7a5b1a` | Attention: secret rotation chip, drift panel, PATCH badge |
-| `--danger`, `--on-danger` | `#c0341d`, `#ffffff` | `#ff8a73`, `#1c1b19` | Destructive: danger card outline and title, invalid field border, the solid danger button |
-| `--danger-subtle`, `-text`, `-border` | `#fbeae6`, `#9c2915`, `#ec9a88` | `#3c201c`, `#ffab98`, `#80362c` | Danger fills and the outline danger button text |
-| `--info`, `-subtle`, `-text`, `-border` | same as accent | same as accent | Informational banners and badges (POST badge). Because it is the accent hue, a link inside a banner is **underlined** (`.banner a`); colour alone would not tell it from the text |
-| `--toggle-track-off`, `--toggle-knob-off` | `#7c766b`, `#ffffff` | `#7a8689`, `#f3f2f0` | A switch in the off position (on: `--accent` / `--on-accent`) |
+| `--bg-page` | `#ebecec` | `#0a0807` | Page background under `--page-fill`; nested panels inside a card |
+| `--surface` | `#fdfdfc` | `#16110e` | The flat value of a card (its material is `--card-fill`), the side panel, filter pills |
+| `--surface-inset` | `#f2f3f2` | `#1e1713` | A panel inside a card (claims, permissions, nested rows), a day's row in the timeline, a disabled button |
+| `--surface-raised` | `#ffffff` | `#211a15` | Popovers, dropdowns, menus (with `--shadow-card`) |
+| `--sidebar-bg` | `#d6d8d9` | `#0d0a08` | The flat value of the sidebar (its material is `--rail-fill`) |
+| `--sidebar-hover-bg` | `#ced1d3` | `#1f1813` | A hovered nav item. The current item is a plate (`--nav-active-fill`) with a lamp on its left (`--lamp`) |
+| `--field` | `#f2f3f2` | `#1e1713` | The fill of an input, select, textarea, the tenant selector, a code editor. Focus lifts the field to `--surface` with an ink border |
+| `--field-hover` | `#e8eae9` | `#281f19` | A hovered field |
+| `--code-bg` | `#f2f3f2` | `#0d0a08` | Code blocks |
+| `--selection-bg` | `#f3d3b8` | `#5a3d29` | `::selection` |
+| `--backdrop` | `rgba(22,26,29,0.45)` | `rgba(4,3,2,0.7)` | Behind a dialog or the mobile drawer |
+| `--border-subtle` | `#e7e8e8` | `#261d18` | Dividers inside a card that is not a table |
+| `--border-default` | `#d8dbdb` | `#352a22` | Outlines of menus and boxes, dividers between sections (decorative, no contrast requirement) |
+| `--border-strong` | `#71777a` | `#8d7a69` | A boundary that must be seen (3:1): a bordered control that is not an input |
+| `--border-input` | `#71777a` | `#8d7a69` | The 1.5px line of inputs, selects, textareas, the secondary button, filter pills, menu buttons (3:1 on `--surface`, `--field`, `--field-hover` and `--sidebar-bg`) |
+| `--text-primary` | `#1a1c1e` | `#f7f0e8` | Body text, values, titles, the wordmark; the fill of the active filter pill and of the secondary button's hover border |
+| `--text-secondary` | `#464a4d` | `#c9bcae` | Labels, hints, table headers, nav items |
+| `--text-muted` | `#54595c` | `#b3a597` | Placeholders, disabled text, the ID under a name, nav group labels: the quietest text that must still be read (4.5:1 on every surface, the sidebar included) |
+| `--accent` | `#8f4311` | `#f0b98d` | Copper: links, an ID that is the record's name, accent outlines, what is switched on |
+| `--accent-hover` | `#74350b` | `#f7d0ae` | A hovered link |
+| `--on-accent` | `#ffffff` | `#1c130d` | Text and the toggle knob on `--accent` (dark: near-black on the light copper) |
+| `--accent-subtle` | `#f7e6d8` | `#35251a` | Accent fills: tags |
+| `--accent-text` | `#7a390e` | `#f6cba7` | Text on `--accent-subtle` |
+| `--accent-border` | `#d69a6d` | `#7d5a40` | Outline of an accent-filled chip or tag, the ring of a selected (not focused) card. 2.3:1 on surfaces: never a focus indicator |
+| `--focus-ring` | `#8f4311` | `#f7d9bf` | The one focus indicator: `outline: 2px solid` (offset 2px around a control and around a field, -2px inside a nav or menu item). 3:1 on every surface, checked |
+| `--btn`, `--btn-hover`, `--on-btn` | `#26292b`, `#131516`, `#fdfbf8` | `#f0dcc8`, `#fffaf4`, `#1c130d` | The flat value of the primary button, graphite in light and ivory in dark; its material is `--btn-fill`. Also the active page number |
+| `--success`, `-subtle`, `-text`, `-border` | `#2a7a35`, `#e6f1e1`, `#1f5f26`, `#8ac48e` | `#7cc48a`, `#18271b`, `#9bd9a7`, `#37613f` | Positive state: FAPI 2.0 chip outline, "created" banner, GET badge |
+| `--warning`, `-subtle`, `-text`, `-border` | `#7d5a00`, `#f8eec9`, `#664900`, `#cfae4a` | `#e6c45c`, `#2e2610`, `#f0d582`, `#74601f` | Attention: secret rotation chip, drift panel, PATCH badge |
+| `--danger`, `--on-danger` | `#b3261e`, `#ffffff` | `#ff8377`, `#1c1b19` | Destructive: danger card outline and title, invalid field border, the solid danger button |
+| `--danger-subtle`, `-text`, `-border` | `#fae7e4`, `#921d16`, `#e59a92` | `#3a1815`, `#ffa79e`, `#85332b` | Danger fills and the outline danger button text |
+| `--info`, `-subtle`, `-text`, `-border` | `#45596b`, `#e6ebef`, `#3a4c5c`, `#a3b4c2` | `#a9b8c6`, `#1d2429`, `#bccad6`, `#46545f` | Informational banners and badges: steel blue, so a notice is never taken for a warning or for copper. A link inside a banner is **underlined** (`.banner a`) |
+| `--toggle-track-off`, `--toggle-knob-off` | `#7a7369`, `#ffffff` | `#8d7a69`, `#f7f0e8` | A switch in the off position (on: `--accent` / `--on-accent`) |
 | `--logo-swatch-light`, `--logo-swatch-dark` | `#fffdf9`, `#1c1b19` | same | The login forms' sheet of each scheme, behind a tenant logo preview (Security › Branding); the same in both console themes because the preview shows the logo where it is seen |
 | `--select-chevron` | image | image | The `<select>` and tenant-selector chevron, drawn in `--text-secondary` (an image cannot read a `var()`) |
-| `--shadow-card` | three layers, `rgba(16,24,40,.02/.04/.09)` | `rgba(0,0,0,.2/.3/.45)` | The site's soft layered card shadow: every `.card`, menus and popovers (`--surface-raised`) |
-| `--shadow-sheet` | `0 30px 60px -24px rgba(0,0,0,.45)` | `… rgba(0,0,0,.8)` | The login sheet's shadow: the side panel |
-| `--shadow-sm` / `-md` / `-lg` | `rgba(28,27,25,…)` | `rgba(0,0,0,…)` | The older elevation steps: `-lg` for the mobile drawer, `-md` for suggestion lists |
+| `--shadow-card` | lit upper edge, white halo, two soft drops | lit upper edge, black contact line, one deep drop | Every `.card`, menus and popovers (`--surface-raised`) |
+| `--shadow-sheet` | a hairline and a wide drop to the left | the same, the hairline in copper | The side panel |
+| `--shadow-sm` / `-md` / `-lg` | `rgba(38,46,52,…)` | `rgba(0,0,0,…)` | The older elevation steps: `-lg` for the mobile drawer, `-md` for suggestion lists |
 | `--ch-*`, `--cel-*` | GitHub Light-derived | GitHub Dark-derived | Syntax highlighting (`src/styles/code-highlight.ts`, `cel-highlight.ts`); every one passes 4.5:1 on `--code-bg` and `--bg-page` |
 
-Non-colour tokens (`src/styles/theme.ts`): `--font-family` (`system-ui, -apple-system,
-BlinkMacSystemFont, 'Segoe UI', sans-serif`: the site's and the forms' face, no webfont),
+Non-colour tokens (`src/styles/theme.ts`): `--font-family` (`'Wix Madefor Text'`, then the
+system face: the site's text face, served by the console itself, in Latin and Cyrillic at 400, 500, 600 and 700),
 `--font-mono` (`'JetBrains Mono', 'Fira Code', monospace`; `index.html` loads JetBrains Mono as the
 site does); `--spacing-xs` 0.25rem, `-sm` 0.5rem, `-md` 1rem, `-lg` 1.5rem, `-xl` 2rem;
 `--transition-fast` 0.15s, `-base` 0.25s, `-slow` 0.4s.
@@ -108,16 +110,17 @@ and the forms use 14 / 24).
 | `--radius-lg` | 20px | Cards, the table card, the side panel's free edge, dialogs |
 | `--radius-pill` | 999px | Chips, tags, badges, filter options, the search field, the method badge |
 
-Type: headlines are 800 with `-0.02em` tracking (the page title at `--text-4xl`, the panel title);
-kickers (table headers, form labels, nav group labels, the tenant label) are `--text-xs`, 700,
-uppercase, `0.08em` (`0.1em` for the nav group labels, which are in `--accent`). Buttons are 700.
+Type: the page title is 500 at `--text-4xl` with `-0.03em` tracking; a panel's title is 600 at `--text-2xl`. Table headers, form
+labels and the small labels inside a card are sentence case, `--text-sm`, 500, `--text-secondary`. The group labels of the sidebar and of
+a settings rail, and the tenant label, are the only capitals: `--text-xs`, 600, `0.14em`, `--text-muted`. A name in a table is 600 with
+its ID under it in `--text-muted`; an ID that is the record's only name is in `--accent`. Numbers in tables are tabular. Buttons are 700.
 
 Theme-independent scales, defined once in `index.html` (bare `:root`) and inherited everywhere:
 
 | Token | Value | Use |
 |---|---|---|
-| `--text-xs` | 0.75rem (12px) | Chips, badges, table headers, section titles, hints. **The smallest size in the console**: nothing is set below 12px |
-| `--text-sm` | 0.8125rem (13px) | Secondary text, the filter bar, a record card's subheading, IDs in meta |
+| `--text-xs` | 0.75rem (12px) | Chips, badges, nav group labels, hints. **The smallest size in the console**: nothing is set below 12px |
+| `--text-sm` | 0.8125rem (13px) | Secondary text, table headers, form labels, the filter bar, a record card's subheading |
 | `--text-base` | 0.875rem (14px) | Body, inputs, buttons, nav items, table cells |
 | `--text-md` | 0.9375rem (15px) | A row title in a list |
 | `--text-lg` | 1rem (16px) | A card heading, `.btn-lg` |
@@ -143,6 +146,33 @@ Deliberate literals, the only ones in `src/`: the theme sketches in `theme-thumb
 the `color-mix` brand tints) so a preset looks the same whatever the console theme is; the brand
 swatches in `theme-token-controls.ts` are the preset colours themselves. Nothing else.
 
+### Materials
+
+A flat token above is what text contrast is checked against; the tokens here give the same thing a surface.
+They are gradients, shadows or pictures, so a component uses them only through the shared blocks in the last
+column. A theme without a backdrop sets the picture tokens to `none`.
+
+| Tokens | Light | Dark | Painted by |
+|---|---|---|---|
+| `--page-fill`, `--sky`, `--sky-stars`, `--sky-opacity` | pale steel, no sky | near-black, veins and stars in the top right corner, faded out before the cards | `shellStyles`: `.app-layout`, `.main-content::before` |
+| `--deck`, `--deck-width`, `--side-deck`, `--side-line` | hull plates with seams | the limb of a planet, stars | `.main-content::after` (the space a short page leaves), `.app-layout::after` (right of the content on a wide window). Both are flex items, so they never lie under a card |
+| `--rail-fill`, `--rail-edge`, `--seam`, `--seam-light`, `--nav-foot-line` | brushed steel, a warm light along the edge | smoked glass | `railStyles`: `.nav-panel`, `.seam`, `.nav-footer` |
+| `--nav-active-fill`, `--nav-active-shadow`, `--lamp`, `--lamp-glow` | a raised white plate, an orange lamp | a copper tint, a bright lamp | `currentItemStyles`: the current item of the sidebar and of a settings rail. `--lamp` is also the 3px mark of the open row |
+| `--mark-dot` | `#155e75` | `--accent` | the dot of the Versola mark |
+| `--header-plate`, `--header-groove`, `--header-groove-light`, `--header-cut`, `--header-scrim` | a white plate with a groove under it and a slanted joint before the actions | no plate, a dark scrim behind the words | `pageHeadStyles`: `.page-head`, `.page-head-text` |
+| `--card-fill`, `--card-edge` | porcelain, a rim from white to grey | obsidian, a rim lit from above | `cardStyles`: the rim is the second background layer under a transparent border |
+| `--card-head`, `--line-row`, `--etch`, `--row-hover`, `--row-selected` | a grey band, a line with light under it | a copper band, a dark line with light under it | `rowStyles` (tables) and `recordStyles` (a record card's head) |
+| `--btn-fill`, `--btn-fill-hover`, `--btn-shadow`, `--btn-secondary-fill` | graphite; a white plate | ivory; a dark plate | `buttonStyles` |
+
+The pictures are `public/console/*` and the face is `public/fonts/*` (SIL OFL), addressed as `/console/…` and
+`/fonts/…` in `index.html`; `vite.config.ts` makes them relative in the operator's build. **The partner edge serves no
+such files**, so in the partner's build the pictures are data URIs and the face is dropped: that console's text is
+in the system face. `npm run check:bundles` fails if its page refers to a file.
+
+**A row's light belongs to the row.** Hover, the etched line and the open row's mark are painted on the `tr`, never on
+its cells: between the phone cards and the full table the cells are separate tiles, and a background on each of them
+shows as a row of boxes.
+
 ### Contrast
 
 `npm run design:contrast` checks every pair the console relies on (text on each surface, the field
@@ -150,12 +180,11 @@ fills and the sidebar tint included; accent as text and as a boundary on every s
 on every surface it can sit on; `--on-btn` on the ink button, `--on-accent` on the accent; the active
 filter's page-coloured text on ink; `--border-input` on `--surface`, `--field` and `--field-hover`;
 badge text on badge fills; syntax tokens on `--code-bg`). The 212 required pairs all pass in both
-themes (lowest: `--border-input` on `--field` in light, 3.1:1, and on `--field-hover` in dark,
-3.1:1, chosen just above the line so fields do not look heavy). The `*-border` outlines on `*-subtle` fills are
+themes. The `*-border` outlines on `*-subtle` fills are
 1.7–2.2:1 and are listed as informative: the badge's text carries its meaning, the outline is
 decoration. `--focus-ring` against the solid `--accent` and `--danger` fills is informative too:
-no colour is 3:1 against both white and the petrol accent, which is why the outline is offset 2px
-and the gap shows the surface. The script also prints a note that `--info` equals `--accent`.
+no colour is 3:1 against both white and the accent, which is why the outline is offset 2px
+and the gap shows the surface.
 
 ## Theme mechanism
 
@@ -180,20 +209,21 @@ and the gap shows the surface. The script also prints a note that `--info` equal
 
 ## Shell
 
-`versola-admin` lays out a flex row: `versola-navigation` (250px, sticky, `--sidebar-bg`) and
-`<main class="main-content">` (padding 2rem, max-width 1400px). Below 768px the sidebar is an
+`versola-admin` lays out a flex row: `versola-navigation` (250px, sticky) and
+`<main class="main-content">` (padding 2rem, max-width 1680px), with the backdrop around them. Both consoles take the
+shell from `src/styles/shell.ts` (`shellStyles`, `railStyles`, `currentItemStyles`, `pageHeadStyles`). Below 768px the sidebar is an
 off-canvas drawer opened by the `versola-nav-toggle` in each page header, with a `--backdrop`.
 
 Sidebar, top to bottom: brand (the V-and-dot mark from `versola-logo`, drawn with
-`--text-primary` and `--accent`, followed by the website's monoline wordmark SVG
+`--text-primary` and `--mark-dot`, followed by the website's monoline wordmark SVG
 (`Wordmark.astro` of versola-website) in `--text-primary`, 20px tall; the favicons keep the mark
 alone), tenant selector (looks like every other field: `--field` fill, the 1.5px line, chevron at
-the same inset), the nav (`Tenant Scoped`, `Global` as kickers in `--accent`; items are buttons
-with `aria-current="page"` on the active one; hover is a `--sidebar-hover-bg` fill, active is
-`--accent-subtle` with a 3px `--accent` bar on the left edge, the weight never changes so the
-label's width never shifts; 44px tall in the drawer), and a footer that stays put:
-the `Theme` row with the switcher, `My Security`, `Log out`. The brand, tenant and nav scroll as
-one block with a thin, always-reserved scrollbar when they are taller than the viewport; with
+the same inset), the nav (`Tenant`, `Global` as group labels; items are buttons
+with `aria-current="page"` on the active one; hover is a `--sidebar-hover-bg` fill, the current one is a
+raised plate with a lit lamp on its left, the weight never changes so the label's width never shifts, and it is scrolled
+into view when the list is taller than the window; 44px tall in the drawer), and a footer that stays put:
+the `Theme` row with the switcher, `My Security`, `Log out`. The brand and the tenant stay on top too: only the list between them and the
+footer scrolls, with a thin, always-reserved scrollbar (below 480px of height the whole panel scrolls); with
 every permission the whole list fits at 1440×900.
 
 **Partner shell.** The partner console is a second entry (`partner.html` → `src/partner/`, bundle
@@ -226,7 +256,8 @@ group kind, an owner, a binding or a party). Reference: `partner-app.ts`, `partn
 
 Page header: `content-header` with `title`, an optional `description` (one line under the title)
 and the single primary action in its `actions` slot. A record page uses `versola-record-header`
-instead (see below). Breadcrumbs exist only on record pages: `List › Record`, the list a link.
+instead (see below), and an editor or a wizard a `.form-header.page-head` with an `h1`: all three stand on the same plate
+(`pageHeadStyles`) and all three carry the drawer's `versola-nav-toggle` on a phone. Breadcrumbs exist only on record pages: `List › Record`, the list a link.
 
 ## Page patterns
 
@@ -234,8 +265,8 @@ instead (see below). Breadcrumbs exist only on record pages: `List › Record`, 
 (a created secret, an error) → toolbar (a `search` input, max-width 28rem, and a
 `versola-filter-bar`) → `versola-data-table`, or `versola-empty-state` when there is nothing or
 nothing matches, or `versola-loading-cards` while loading, or `versola-error-card` with Retry.
-Rows open the record; the row menu holds Open, Copy ID and Delete. Below 720px the table is a
-stack of cards. Reference: `clients-list.ts`.
+Rows open the record; the row menu holds Open, Copy ID and Delete. Below 640px of room the table is a
+stack of cards; from there to 940px a table of six columns or more sets each row as its name and then its other cells three in a line. Reference: `clients-list.ts`.
 
 **Table + panel (small entities).** The list above, and the record in `versola-side-panel`
 next to it: an entity with at most two editable groups and no wizard (Scopes, Permissions,
@@ -440,13 +471,12 @@ loses it, which is the point. An unused token is revoked from the record, never 
 `partner-edges.ts` (`renderBanners`), `partners-list.ts`.
 
 **Group editor and simple forms.** A page state, not a modal: a title-only header, one card with
-the fields (`formStyles`: uppercase labels, compact fields at 22.8rem, inline errors under the
+the fields (`formStyles`: sentence-case labels, compact fields at 22.8rem, inline errors under the
 field with `aria-invalid` and `aria-describedby`), a bottom action row separated by a top border
 with Cancel and the one primary submit. No second Close at the top.
 
 **Settings pages** (System settings, Delivery, Security, Keys & metadata). Security's section rail uses the
-sidebar's item treatment: `--sidebar-hover-bg` on hover, `--accent-subtle` / `--accent-text` with a 3px
-`--accent` bar for the section in view. Read-only cards in the
+sidebar's item treatment (`currentItemStyles`): `--sidebar-hover-bg` on hover, the plate with the lamp for the section in view. Read-only cards in the
 record pattern: label/value rows, one Edit per group, never a read view shaped like disabled
 inputs, never two primary buttons in one region.
 
@@ -471,7 +501,7 @@ stale copy never puts back what another admin changed.
 | Record row | `<versola-record-row .label .fixed .value>` | A label/value line in a record card; `fixed` is the reason it cannot change; no label for an action row | Tables |
 | Danger card | `<versola-danger-card heading text actionLabel .actionAriaLabel .disabledReason @action>` | The last card of a record page or panel: delete; `disabledReason` disables the button and says why (a default role) | Anything reversible |
 | Side panel | `<versola-side-panel kind heading recordId idLabel .meta mode ?wide parentLabel subtitle @close @back @open-page>` + default slot (the groups or the editor, wrapped in `.record-compact`) + `slot="footer"` (the editor's Cancel / Save) | The record of a small entity next to its table, drawn as the login sheet (rounded free edge, `--shadow-sheet`, no line): `mode` is `view` (non-modal dialog, 560px), `edit` or `create` (modal: backdrop, focus trap, footer); `wide` (720px) when the body holds a picker; `overlay` (view mode) skips the page inset so the panel covers the page (a wide table); full width below 1024px, a full-screen sheet below 720px. Escape fires `close`; the heading takes focus when it opens | Clients, Resources, Users, Forms, Themes (a record page); confirmations (`confirmDestructiveAction`) |
-| Data table | `<versola-data-table .columns .rows .rowKey .menuItems .menuLabel ?selectable .selectedKey @row-select>` + `focusRow(key)` | A section's list; card mode under 720px (explicit table roles survive the `display` change, each cell shows its column label); row menu with Open / Copy ID / Delete as a WAI-ARIA menu button: opens with the first item focused, arrows wrap, Home/End, Escape returns focus to the trigger, Tab and an outside click close, `aria-expanded` on the trigger (`tests/data-table.spec.ts`). `selectable` makes a click anywhere on a row (outside its menu) fire `row-select`; `selectedKey` draws that row selected (`aria-current`, accent fill, 3px bar); `focusRow` is where a closing panel returns focus | Editing in place; nested detail |
+| Data table | `<versola-data-table .columns .rows .rowKey .menuItems .menuLabel ?selectable .selectedKey @row-select>` + `focusRow(key)` | A section's list; card mode under 720px (explicit table roles survive the `display` change, each cell shows its column label); row menu with Open / Copy ID / Delete as a WAI-ARIA menu button: opens with the first item focused, arrows wrap, Home/End, Escape returns focus to the trigger, Tab and an outside click close, `aria-expanded` on the trigger (`tests/data-table.spec.ts`). `selectable` makes a click anywhere on a row (outside its menu) fire `row-select`; `selectedKey` draws that row selected (`aria-current`, `--row-selected`, a 3px `--lamp` mark); `focusRow` is where a closing panel returns focus | Editing in place; nested detail |
 | Permission picker | `<versola-permission-picker .permissions .resources .value label @change>` | Choosing permissions (D7): one bordered group per category (the text before the first `:`), `Select all` per group, a filter field from four permissions, the endpoints popover per permission; no counts in the group headers or the host's title | A single choice (use a `select`) |
 | Endpoint picker | `<versola-endpoint-picker .resources .value @change>` | A permission's endpoints (D8): add a resource, then its endpoints one by one, each a row with method badge, path and Remove; endpoint ids no resource carries any more are listed as detached | Anything that is not resource → endpoint |
 | Localized value | `localizedValue(value, locales)`, `languagesChip`, `languagesCell`, `missingLocales` from `localized-value.ts` | A localized text as a record value (D10): the English value, plus a `Missing: ru` warning chip when an active locale has none (a count of languages says nothing); `languagesCell` is the list's Languages column, the language codes as chips or the Missing chip | Editing (use `versola-localized-text-editor`) |
@@ -497,8 +527,8 @@ stale copy never puts back what another admin changed.
 | Editor boxes | `editorStyles`: `.editor-box` (h3, `.editor-sub`, fields), `.editor-error`, `.option-cards` / `.option-card[aria-pressed]` | The bordered groups of a panel editor or a wizard step; a choice between a few options as pressed cards (the tenant's security profile) | A list of records |
 | Switch row | `toggleStyles`: `label.toggle-row` > `span.toggle` > `input[type=checkbox][role=switch]` + text, a `.hint` under it tied by `aria-describedby` | One on/off setting in a group editor (a role's Active). The input covers the track so it is the click and focus target; the ring sits on the track; disabled is a colour state | A choice between more than two options (option cards or a `select`); a list of flags (checkboxes) |
 | Badges | `badgeStyles`: `.badge-success`, `.badge-warning`; `methodBadgeStyles` for HTTP methods | Filled state labels | |
-| Buttons | `buttonStyles`: `.btn-primary`, `.btn-secondary`, `.btn-danger`, `.btn-danger-secondary`, `.btn-sm`, `.btn-lg` | Primary = solid ink (`--btn` / `--on-btn`), one per page; secondary = transparent with the 1.5px `--border-input` line, ink line on hover; danger = solid red, only on confirmation | Icon-only actions (use `iconButtonStyles` with `aria-label`) |
-| Cards | `cardStyles`: `.card`, `.card-header`, `.card-title` | Forms, banners, nested detail: a white sheet on `--border-default` with `--shadow-card`, `--radius-lg`; inside the side panel (`.record-compact`) flat with `--radius-inner` | Lists of records (use the table) |
+| Buttons | `buttonStyles`: `.btn-primary`, `.btn-secondary`, `.btn-danger`, `.btn-danger-secondary`, `.btn-sm`, `.btn-lg` | Primary = graphite or ivory (`--btn-fill` / `--on-btn`), one per page; secondary = a light plate with the 1.5px `--border-input` line, ink line on hover; danger = solid red, only on confirmation | Icon-only actions (use `iconButtonStyles` with `aria-label`) |
+| Cards | `cardStyles`: `.card`, `.card-header`, `.card-title` | Forms, banners, nested detail: `--card-fill` with the `--card-edge` rim and `--shadow-card`, `--radius-lg`; inside the side panel (`.record-compact`) flat with `--radius-inner` | Lists of records (use the table) |
 | Record styles | `recordStyles` | Include in the host of record cards / rows / danger card (they render into light DOM); `.record-compact` around them is the panel's narrower grid (8rem label, the Fixed reason under the value) | |
 
 `versola-record-card`, `versola-record-row` and `versola-danger-card` render into **light DOM**

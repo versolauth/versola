@@ -257,10 +257,8 @@ export class VersolaPresetForm extends LitElement {
       .option-tooltip-title {
         margin-bottom: 0.5rem;
         color: var(--accent);
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
+        font-size: var(--text-sm);
+        font-weight: 500;
       }
 
       .option-claim-list {

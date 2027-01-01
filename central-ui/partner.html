@@ -16,6 +16,21 @@
     one set of tokens.
   -->
   <style>
+    /* Wix Madefor Text (SIL OFL, public/fonts/wix-madefor-text-OFL.txt), the text face of versola.io, served by the console itself.
+       The partner page drops these rules (vite.config.ts): its edge serves no font files, so it shows the system face. */
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-ext-400.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-400.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 400; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-latin-400.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-ext-500.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-500.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 500; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-latin-500.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-ext-600.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-600.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 600; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-latin-600.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-ext-700.woff2') format('woff2'); unicode-range: U+0460-052F, U+1C80-1C8A, U+20B4, U+2DE0-2DFF, U+A640-A69F, U+FE2E-FE2F; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-cyrillic-700.woff2') format('woff2'); unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116; }
+    @font-face { font-family: 'Wix Madefor Text'; font-weight: 700; font-style: normal; font-display: swap; src: url('/fonts/wix-madefor-text-latin-700.woff2') format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+
     /*
      * Colour tokens of the admin console, one value per theme. This is the only
      * place a colour is written down: components use the token names and never
@@ -26,13 +41,10 @@
      * long version); custom properties inherit through shadow boundaries, so
      * every component picks up whichever theme is current.
      *
-     * The brand palette: the tokens of the `default` login theme
-     * (forms/common.css) and of the website (versola-website
-     * public/css/tokens.css), so the console, the login forms and the site
-     * read as one brand. Warm neutrals, the petrol brand colour (#155e75) as
-     * the accent, ink as the primary button. Dark is the forms' dark scheme:
-     * brand-tinted near-black, not an inverted light. Values that depart from
-     * the site (for contrast) are listed in design-system/README.md.
+     * Two materials, one layout. Dark is the site's space: warm near-black,
+     * obsidian cards with a lit upper rim, a copper accent, ivory buttons.
+     * Light is the ship's interior: brushed steel, porcelain cards, graphite
+     * buttons and the same copper, darkened to be read on white.
      *
      * `data-theme` is the resolved theme (light|dark); `data-theme-pref` is the
      * stored choice (auto|light|dark). Both are set by the pre-paint script
@@ -42,72 +54,68 @@
     :root[data-theme='light'] {
       color-scheme: light;
 
-      /* Surfaces. --sidebar-bg is the site's page tint (brand 9% over
-         #f6f4ef in oklab, the header behind versola.io); --surface-inset and
-         --field are the forms' soft field fill. */
-      --bg-page: #faf9f7;
-      --surface: #ffffff;
-      --surface-inset: #f5f3ee;
+      /* Surfaces. --bg-page and --sidebar-bg are the steel, --surface the porcelain. */
+      --bg-page: #ebecec;
+      --surface: #fdfdfc;
+      --surface-inset: #f2f3f2;
       --surface-raised: #ffffff;
-      --sidebar-bg: #e2e6e4;
-      --sidebar-hover-bg: #d6d9d6;
-      --code-bg: #f5f3ee;
-      --selection-bg: #cfe3ea;
-      --backdrop: rgba(28, 27, 25, 0.5);
+      --sidebar-bg: #d6d8d9;
+      --sidebar-hover-bg: #ced1d3;
+      --code-bg: #f2f3f2;
+      --selection-bg: #f3d3b8;
+      --backdrop: rgba(22, 26, 29, 0.45);
 
-      /* Fields: the forms' filled field (--field / --field-hover in common.css). */
-      --field: #f5f3ee;
-      --field-hover: #edeae3;
+      /* Fields: a filled field, a step darker than the card it is on. */
+      --field: #f2f3f2;
+      --field-hover: #e8eae9;
 
-      /* Borders. --border-default is the site's --line; --border-input is
-         darker than the site's --line-strong (#cfc9bb, 1.6:1) because a field
-         boundary must reach 3:1 on --surface, --field and --sidebar-bg. */
-      --border-subtle: #ebe8e2;
-      --border-default: #e6e2d8;
-      --border-strong: #847e74;
-      --border-input: #857e72;
+      /* Borders. --border-input is as dark as it is because a field boundary
+         must reach 3:1 on --surface, --field and --sidebar-bg. */
+      --border-subtle: #e7e8e8;
+      --border-default: #d8dbdb;
+      --border-strong: #71777a;
+      --border-input: #71777a;
 
-      /* Text. --text-muted is a step darker than the forms' #6b6a66 so it
-         reads at 4.5:1 on the sidebar tint too. */
-      --text-primary: #1c1b19;
-      --text-secondary: #55534e;
-      --text-muted: #656460;
+      /* Text. --text-muted reads at 4.5:1 on the sidebar too. */
+      --text-primary: #1a1c1e;
+      --text-secondary: #464a4d;
+      --text-muted: #54595c;
 
-      /* Accent: the brand colour, for links, IDs, the active nav item, focus. */
-      --accent: #155e75;
-      --accent-hover: #104c5f;
+      /* Accent: copper, for links, IDs, focus and what is switched on. */
+      --accent: #8f4311;
+      --accent-hover: #74350b;
       --on-accent: #ffffff;
-      --accent-subtle: #e1eef2;
-      --accent-text: #114d61;
-      --accent-border: #74b2c4;
-      --focus-ring: #155e75;
+      --accent-subtle: #f7e6d8;
+      --accent-text: #7a390e;
+      --accent-border: #d69a6d;
+      --focus-ring: #8f4311;
 
-      /* The primary button: ink, as on the site and in the login forms. */
-      --btn: #1c1b19;
-      --btn-hover: #000000;
-      --on-btn: #ffffff;
+      /* The primary button: graphite. */
+      --btn: #26292b;
+      --btn-hover: #131516;
+      --on-btn: #fdfbf8;
 
       /* Semantic: X on a surface, X-subtle as a fill, X-text on X-subtle, X-border around X-subtle */
       --success: #2a7a35;
-      --success-subtle: #e6f3e2;
+      --success-subtle: #e6f1e1;
       --success-text: #1f5f26;
       --success-border: #8ac48e;
-      --warning: #9a5200;
-      --warning-subtle: #fbf0dc;
-      --warning-text: #7a4100;
-      --warning-border: #dca452;
-      --danger: #c0341d;
+      --warning: #7d5a00;
+      --warning-subtle: #f8eec9;
+      --warning-text: #664900;
+      --warning-border: #cfae4a;
+      --danger: #b3261e;
       --on-danger: #ffffff;
-      --danger-subtle: #fbeae6;
-      --danger-text: #9c2915;
-      --danger-border: #ec9a88;
-      --info: #155e75;
-      --info-subtle: #e1eef2;
-      --info-text: #114d61;
-      --info-border: #74b2c4;
+      --danger-subtle: #fae7e4;
+      --danger-text: #921d16;
+      --danger-border: #e59a92;
+      --info: #45596b;
+      --info-subtle: #e6ebef;
+      --info-text: #3a4c5c;
+      --info-border: #a3b4c2;
 
       /* Switch track/knob in the off position; on uses --accent / --on-accent. */
-      --toggle-track-off: #7c766b;
+      --toggle-track-off: #7a7369;
       --toggle-knob-off: #ffffff;
       /* The login forms' sheet in each scheme, behind a tenant logo preview: the same in both
          console themes, because the preview shows the logo where it will be seen. */
@@ -116,15 +124,15 @@
 
       /* The <select> chevron, drawn in --text-secondary: an image cannot read a
          var() inside its data URL, so the colour is repeated here per theme. */
-      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%2355534e' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
+      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23464a4d' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
 
-      /* Elevation: --shadow-card is the site's layered card shadow,
-         --shadow-sheet the login sheet's (the side panel). */
-      --shadow-sm: 0 1px 2px rgba(28, 27, 25, 0.06);
-      --shadow-md: 0 4px 12px rgba(28, 27, 25, 0.10);
-      --shadow-lg: 0 12px 32px rgba(28, 27, 25, 0.16);
-      --shadow-card: 0 1px 1px rgba(16, 24, 40, 0.02), 0 4px 10px rgba(16, 24, 40, 0.04), 0 20px 48px rgba(16, 24, 40, 0.09);
-      --shadow-sheet: 0 30px 60px -24px rgba(0, 0, 0, 0.45);
+      /* Elevation: --shadow-card is a card's (its lit upper edge included),
+         --shadow-sheet the side panel's. */
+      --shadow-sm: 0 1px 2px rgba(38, 46, 52, 0.08);
+      --shadow-md: 0 6px 16px rgba(38, 46, 52, 0.12);
+      --shadow-lg: 0 16px 40px rgba(38, 46, 52, 0.18);
+      --shadow-card: inset 0 1px 0 #fff, 0 0 0 2px rgba(255, 255, 255, 0.75), 0 18px 36px -18px rgba(38, 46, 52, 0.34), 0 40px 70px -40px rgba(38, 46, 52, 0.4);
+      --shadow-sheet: 0 0 0 1px rgba(38, 46, 52, 0.1), -24px 0 70px -20px rgba(38, 46, 52, 0.34);
 
       /* Syntax-highlight tokens (GitHub Light-derived; comment and selector
          darkened to pass 4.5:1 on --code-bg), consumed by
@@ -144,84 +152,122 @@
 
       --cel-keyword: #cf222e;
       --cel-ctxvar: #6639ba;
+
+      /* Materials. A flat colour above stays the value the contrast check reads; these give it a surface. */
+      /* The page behind the content. --sky and --sky-stars are the two layers of the backdrop, --deck the plates drawn in the
+         empty space under the content and --side-deck the ones to the right of it on a wide window. */
+      --page-fill: linear-gradient(180deg, #eceeee, #e5e7e8);
+      --sky: none;
+      --sky-stars: none;
+      --sky-opacity: 0;
+      --deck: url(/console/deck-light.svg) right top/2000px 900px no-repeat;
+      --deck-width: calc(100% + 4rem);
+      --side-deck: url(/console/side-light.svg) left top/1200px 1000px repeat-y;
+      --side-line: #aeb4b7;
+      /* The sidebar: its material, its right edge, the seams between its parts, and the lamp of the current item. */
+      --rail-fill: linear-gradient(90deg, rgba(255, 255, 255, 0.5), transparent 9%, transparent 86%, rgba(60, 66, 70, 0.1)), linear-gradient(168deg, #e9ebec 0%, #d3d6d8 34%, #dfe1e2 58%, #c9cdd0 100%);
+      --rail-edge: inset -1px 0 0 #9fa5a8, 1px 0 0 #fff, 3px 0 0 #ffe2c4, 4px 0 16px 1px rgba(255, 186, 120, 0.5);
+      --seam: linear-gradient(90deg, transparent, #9ba1a4 12%, #9ba1a4 88%, transparent);
+      --seam-light: #f9fafa;
+      --nav-foot-line: #aeb4b7;
+      --nav-active-fill: linear-gradient(180deg, #ffffff, #f3f4f4);
+      --nav-active-shadow: 0 1px 2px rgba(38, 46, 52, 0.2), 0 6px 14px -8px rgba(38, 46, 52, 0.35);
+      --lamp: #e0792c;
+      --lamp-glow: 0 0 8px 1px rgba(236, 138, 60, 0.75);
+      --mark-dot: #155e75;
+      /* The plate under a page's title; --header-cut is the slanted joint before its actions, --header-scrim keeps the text
+         readable over a star. */
+      --header-plate: linear-gradient(180deg, #ffffff, #f4f5f5);
+      --header-groove: #aeb4b7;
+      --header-groove-light: #ffffff;
+      --header-cut: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 120' preserveAspectRatio='none' fill='none'%3E%3Cpath d='M1 120 L63 0' stroke='%23ffffff' stroke-opacity='1' stroke-width='3' vector-effect='non-scaling-stroke'/%3E%3Cpath d='M1 120 L63 0' stroke='%239ea5a9' stroke-opacity='.85' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E");
+      --header-scrim: transparent;
+      /* Cards: the body, the one-pixel rim, the band of a card's head, the line between rows and the light under it. */
+      --card-fill: linear-gradient(180deg, #ffffff, #f7f8f8 60%, #f3f5f5);
+      --card-edge: linear-gradient(180deg, #ffffff, #cdd3d5 30%, #b3babd);
+      --card-head: linear-gradient(180deg, #f3f5f5, #e9eced);
+      --line-row: #dfe2e3;
+      --etch: #ffffff;
+      --row-hover: rgba(38, 46, 52, 0.045);
+      --row-selected: #eef1f2;
+      /* Buttons: the same ink or ivory as --btn, as a material. Text contrast is checked against --btn. */
+      --btn-fill: linear-gradient(180deg, #4a4f52 0%, #2a2d2f 46%, #1a1c1d 100%);
+      --btn-fill-hover: linear-gradient(180deg, #3c4043, #1f2122 50%, #101112);
+      --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 1px 2px rgba(22, 26, 29, 0.4), 0 8px 18px -8px rgba(22, 26, 29, 0.5);
+      --btn-secondary-fill: linear-gradient(180deg, #ffffff, #eef0f0);
     }
 
     :root[data-theme='dark'] {
       color-scheme: dark;
 
-      /* The forms' dark scheme (common.css): page = brand 10% on #060707,
-         sheet = brand 7% on #1f1f20, field = brand 9% on #2b2b2d, resolved
-         to hex. */
-      --bg-page: #080f11;
-      --surface: #1e2324;
-      --surface-inset: #292f31;
-      --surface-raised: #262c2e;
-      --sidebar-bg: #0c1416;
-      --sidebar-hover-bg: #1b2426;
-      --code-bg: #080f11;
-      --selection-bg: #2a4a54;
-      --backdrop: rgba(0, 0, 0, 0.6);
+      --bg-page: #0a0807;
+      --surface: #16110e;
+      --surface-inset: #1e1713;
+      --surface-raised: #211a15;
+      --sidebar-bg: #0d0a08;
+      --sidebar-hover-bg: #1f1813;
+      --code-bg: #0d0a08;
+      --selection-bg: #5a3d29;
+      --backdrop: rgba(4, 3, 2, 0.7);
 
-      --field: #292f31;
-      --field-hover: #30383b;
+      --field: #1e1713;
+      --field-hover: #281f19;
 
-      /* --border-input: the forms' --line-strong (#55535a) is 2.1:1 on the
-         sheet; this one keeps 3:1 on --surface and --field. */
-      --border-subtle: #2b3133;
-      --border-default: #353d3f;
-      --border-strong: #7a8689;
-      --border-input: #7a8689;
+      --border-subtle: #261d18;
+      --border-default: #352a22;
+      --border-strong: #8d7a69;
+      --border-input: #8d7a69;
 
-      --text-primary: #f3f2f0;
-      --text-secondary: #b4b6b8;
-      --text-muted: #a9a9b0;
+      --text-primary: #f7f0e8;
+      --text-secondary: #c9bcae;
+      --text-muted: #b3a597;
 
-      /* The forms' dark focus colour: color-mix(in oklab, #155e75 50%, white). */
-      --accent: #8dacb8;
-      --accent-hover: #a3c1ca;
-      --on-accent: #0c1a1e;
-      --accent-subtle: #1f3a42;
-      --accent-text: #9fc6d2;
-      --accent-border: #3a5f69;
-      --focus-ring: #8dacb8;
+      /* The copper of the eclipse's ring on versola.io. */
+      --accent: #f0b98d;
+      --accent-hover: #f7d0ae;
+      --on-accent: #1c130d;
+      --accent-subtle: #35251a;
+      --accent-text: #f6cba7;
+      --accent-border: #7d5a40;
+      --focus-ring: #f7d9bf;
 
-      /* The primary button inverts in dark, as the forms' does. */
-      --btn: #f3f2f0;
-      --btn-hover: #ffffff;
-      --on-btn: #1c1b19;
+      /* The primary button inverts in dark: ivory. */
+      --btn: #f0dcc8;
+      --btn-hover: #fffaf4;
+      --on-btn: #1c130d;
 
-      --success: #62c472;
-      --success-subtle: #1a3121;
-      --success-text: #8bd998;
-      --success-border: #336b3e;
-      --warning: #e0a63a;
-      --warning-subtle: #332b15;
-      --warning-text: #efc45f;
-      --warning-border: #7a5b1a;
-      --danger: #ff8a73;
+      --success: #7cc48a;
+      --success-subtle: #18271b;
+      --success-text: #9bd9a7;
+      --success-border: #37613f;
+      --warning: #e6c45c;
+      --warning-subtle: #2e2610;
+      --warning-text: #f0d582;
+      --warning-border: #74601f;
+      --danger: #ff8377;
       --on-danger: #1c1b19;
-      --danger-subtle: #3c201c;
-      --danger-text: #ffab98;
-      --danger-border: #80362c;
-      --info: #8dacb8;
-      --info-subtle: #1f3a42;
-      --info-text: #9fc6d2;
-      --info-border: #3a5f69;
+      --danger-subtle: #3a1815;
+      --danger-text: #ffa79e;
+      --danger-border: #85332b;
+      --info: #a9b8c6;
+      --info-subtle: #1d2429;
+      --info-text: #bccad6;
+      --info-border: #46545f;
 
-      --toggle-track-off: #7a8689;
-      --toggle-knob-off: #f3f2f0;
+      --toggle-track-off: #8d7a69;
+      --toggle-knob-off: #f7f0e8;
       /* The login forms' sheet in each scheme, behind a tenant logo preview: the same in both
          console themes, because the preview shows the logo where it will be seen. */
       --logo-swatch-light: #fffdf9;
       --logo-swatch-dark: #1c1b19;
 
-      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23b4b6b8' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
+      --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 6'%3E%3Cpath fill='%23c9bcae' d='M5 6 0 0h10z'/%3E%3C/svg%3E");
 
       --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
       --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.45);
       --shadow-lg: 0 12px 32px rgba(0, 0, 0, 0.55);
-      --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.2), 0 4px 10px rgba(0, 0, 0, 0.3), 0 20px 48px rgba(0, 0, 0, 0.45);
-      --shadow-sheet: 0 30px 60px -24px rgba(0, 0, 0, 0.8);
+      --shadow-card: inset 0 1px 0 rgba(255, 232, 208, 0.1), 0 0 0 1px rgba(0, 0, 0, 0.6), 0 30px 70px -24px #000;
+      --shadow-sheet: -1px 0 0 rgba(255, 214, 176, 0.16), -30px 0 90px -20px rgba(0, 0, 0, 0.95);
 
       /* GitHub Dark-derived; checked against --code-bg by design-system/contrast.mjs. */
       --ch-comment: #8b949e;
@@ -238,6 +284,42 @@
 
       --cel-keyword: #ff7b72;
       --cel-ctxvar: #d2a8ff;
+
+      /* Materials. A flat colour above stays the value the contrast check reads; these give it a surface. */
+      --page-fill: #0a0807;
+      --sky: url(/console/veins.avif);
+      --sky-stars: url(/console/sky-a.svg);
+      --sky-opacity: 0.62;
+      --deck: url(/console/limb.svg) right bottom/100% clamp(0px, calc((100% - 410px)*999), 420px) no-repeat, url(/console/sky-a.svg) right top/1700px 900px;
+      --deck-width: calc(100vw - 250px - var(--panel-inset, 0rem));
+      --side-deck: url(/console/sky-b.svg) left top/1100px 1000px;
+      --side-line: transparent;
+      --rail-fill: linear-gradient(180deg, rgba(23, 17, 13, 0.94), rgba(12, 9, 7, 0.9) 60%, rgba(18, 13, 10, 0.94));
+      --rail-edge: inset -1px 0 0 rgba(255, 214, 176, 0.15);
+      --seam: linear-gradient(90deg, transparent, rgba(255, 214, 176, 0.28) 30%, rgba(255, 214, 176, 0.28) 60%, transparent);
+      --seam-light: transparent;
+      --nav-foot-line: rgba(255, 214, 176, 0.15);
+      --nav-active-fill: linear-gradient(90deg, rgba(240, 185, 141, 0.2), rgba(240, 185, 141, 0.04));
+      --nav-active-shadow: inset 0 0 0 1px rgba(255, 214, 176, 0.1);
+      --lamp: #ffd9b5;
+      --lamp-glow: 0 0 10px 1px rgba(255, 178, 112, 0.9);
+      --mark-dot: var(--accent);
+      --header-plate: transparent;
+      --header-groove: transparent;
+      --header-groove-light: transparent;
+      --header-cut: none;
+      --header-scrim: rgba(10, 8, 7, 0.72);
+      --card-fill: radial-gradient(120% 70% at 50% 0, rgba(255, 214, 176, 0.05), transparent 70%), linear-gradient(180deg, #1d1611, #110d0a 45%, #0c0907);
+      --card-edge: linear-gradient(180deg, rgba(255, 222, 190, 0.75), rgba(255, 216, 180, 0.16) 22%, rgba(255, 216, 180, 0.07));
+      --card-head: linear-gradient(180deg, rgba(255, 220, 184, 0.1), rgba(255, 220, 184, 0.035));
+      --line-row: #050403;
+      --etch: rgba(255, 220, 184, 0.045);
+      --row-hover: rgba(255, 220, 184, 0.045);
+      --row-selected: #241b15;
+      --btn-fill: linear-gradient(180deg, #fff3e6 0%, #f0dcc8 42%, #d8b797 100%);
+      --btn-fill-hover: linear-gradient(180deg, #ffffff, #fbe9d7 46%, #e6c8a9);
+      --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75), 0 10px 30px -12px rgba(240, 185, 141, 0.55);
+      --btn-secondary-fill: linear-gradient(180deg, #2a201a, #1a1410);
     }
 
     /* Theme-independent scales. Here rather than in src/styles/theme.ts for
@@ -263,13 +345,10 @@
       --z-toast: 1100;
     }
 
-    html {
-      scrollbar-gutter: stable;
-    }
     body {
       margin: 0;
       padding: 0;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      font-family: 'Wix Madefor Text', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
       background: var(--bg-page);
       color: var(--text-primary);
       -webkit-font-smoothing: antialiased;

@@ -16,17 +16,17 @@ import { css } from 'lit';
  * redeclaring them. See src/utils/theme.ts for the get/set/toggle API and
  * index.html for the actual color values.
  *
- * The palette (the brand tokens of the login forms and the website: warm
- * neutrals, the petrol accent, ink buttons) and what each token is for are
+ * The palette (copper on porcelain and steel in light, on obsidian in dark)
+ * and what each token is for are
  * described in central-ui/design-system/README.md.
  */
 
 export const theme = css`
   /* Versola Theme Variables */
   :host {
-    /* Fonts: the system UI stack of the website and the login forms (no
-       webfont for text); JetBrains Mono for code, as the site. */
-    --font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    /* Fonts: Wix Madefor Text, the site's text face, served by the console
+       itself (index.html); JetBrains Mono for code, as the site. */
+    --font-family: 'Wix Madefor Text', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
     
     /* Spacing */
@@ -59,6 +59,16 @@ export const theme = css`
     /* The type scale (--text-xs .. --text-4xl) and the layers (--z-dropdown,
        --z-backdrop, --z-drawer, --z-modal, --z-toast) are in index.html too:
        theme-independent, but one copy that inherits everywhere. */
+  }
+
+  /* A link and a native checkbox or radio take the accent unless a class says otherwise. */
+  a:not([class]) {
+    color: var(--accent);
+  }
+
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: var(--accent);
   }
 
   /* A document-level rule does not reach into a shadow root, so every

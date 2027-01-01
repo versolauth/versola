@@ -48,10 +48,8 @@ export class VersolaClientPicker extends LitElement {
         gap: var(--spacing-md);
         padding: 0.5rem 0.75rem;
         border-bottom: 1px solid var(--border-subtle);
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         overflow-wrap: anywhere;
       }

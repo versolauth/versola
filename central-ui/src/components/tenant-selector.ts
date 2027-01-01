@@ -69,10 +69,10 @@ export class TenantSelector extends LitElement {
 
       .selector-label {
         font-size: var(--text-xs);
-        font-weight: 700;
-        color: var(--accent);
+        font-weight: 600;
+        color: var(--text-muted);
         text-transform: uppercase;
-        letter-spacing: 0.1em;
+        letter-spacing: 0.14em;
         margin-bottom: 0.5rem;
       }
 
