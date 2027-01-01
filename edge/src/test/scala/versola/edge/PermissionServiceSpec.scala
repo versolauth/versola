@@ -51,19 +51,19 @@ object PermissionServiceSpec extends ZIOSpecDefault:
     (defaultTenant, adminRole) -> Set(readPerm, writePerm, adminPerm),
   )
 
-  private val permissionsMap: Map[PermissionId, Set[ResourceEndpointId]] = Map(
-    readPerm -> Set(listUsersEndpoint),
-    writePerm -> Set(createUserEndpoint),
-    adminPerm -> Set(deleteUserEndpoint),
+  private val permissionsMap: Map[(TenantId, PermissionId), Set[ResourceEndpointId]] = Map(
+    (defaultTenant, readPerm) -> Set(listUsersEndpoint),
+    (defaultTenant, writePerm) -> Set(createUserEndpoint),
+    (defaultTenant, adminPerm) -> Set(deleteUserEndpoint),
   )
 
   private def rolesClient(value: Map[(TenantId, RoleId), Set[PermissionId]]): RolesSyncClient =
     new RolesSyncClient:
       override def getAll: Task[Map[(TenantId, RoleId), Set[PermissionId]]] = ZIO.succeed(value)
 
-  private def permissionsClient(value: Map[PermissionId, Set[ResourceEndpointId]]): PermissionsSyncClient =
+  private def permissionsClient(value: Map[(TenantId, PermissionId), Set[ResourceEndpointId]]): PermissionsSyncClient =
     new PermissionsSyncClient:
-      override def getAll: Task[Map[PermissionId, Set[ResourceEndpointId]]] = ZIO.succeed(value)
+      override def getAll: Task[Map[(TenantId, PermissionId), Set[ResourceEndpointId]]] = ZIO.succeed(value)
 
   private def permissionsOf(clients: Map[ClientId, OAuthClient]): Map[ClientId, Set[PermissionId]] =
     clients.view.mapValues(_.permissions).toMap
@@ -74,10 +74,10 @@ object PermissionServiceSpec extends ZIOSpecDefault:
 
   private def buildService(
       roles: Map[(TenantId, RoleId), Set[PermissionId]] = rolesMap,
-      permissions: Map[PermissionId, Set[ResourceEndpointId]] = permissionsMap,
+      permissions: Map[(TenantId, PermissionId), Set[ResourceEndpointId]] = permissionsMap,
       clients: Map[ClientId, OAuthClient] = Map.empty,
       rolesFromCentral: Map[(TenantId, RoleId), Set[PermissionId]] = Map.empty,
-      permissionsFromCentral: Map[PermissionId, Set[ResourceEndpointId]] = Map.empty,
+      permissionsFromCentral: Map[(TenantId, PermissionId), Set[ResourceEndpointId]] = Map.empty,
       clientsFromCentral: Map[ClientId, OAuthClient] = Map.empty,
   ): PermissionService =
     val rolesCache = ReloadingCache(Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(roles)))
@@ -135,6 +135,68 @@ object PermissionServiceSpec extends ZIOSpecDefault:
         yield assertTrue(endpoints.isEmpty)
       },
     ),
+    suite("a permission id that two tenants hold")(
+      // The same id in two tenants is two permissions: what one tenant's opens says nothing about the other's, in either direction.
+      test("a role is given the endpoints of its own tenant's permission, not those the other tenant's opens") {
+        val tenantA = TenantId("tenant-a")
+        val service = buildService(
+          roles = Map((defaultTenant, viewerRole) -> Set(readPerm), (tenantA, viewerRole) -> Set(readPerm)),
+          permissions = Map(
+            (defaultTenant, readPerm) -> Set(listUsersEndpoint),
+            (tenantA, readPerm) -> Set(listUsersEndpoint, deleteUserEndpoint),
+          ),
+        )
+        for
+          own <- service.getAllowedEndpointsForRoles(defaultTenant, List(viewerRole))
+          other <- service.getAllowedEndpointsForRoles(tenantA, List(viewerRole))
+        yield assertTrue(own == Set(listUsersEndpoint), other == Set(listUsersEndpoint, deleteUserEndpoint))
+      },
+      test("a role is given nothing by a permission only another tenant holds") {
+        val tenantA = TenantId("tenant-a")
+        val service = buildService(
+          roles = Map((defaultTenant, viewerRole) -> Set(readPerm)),
+          permissions = Map((tenantA, readPerm) -> Set(listUsersEndpoint)),
+        )
+        for endpoints <- service.getAllowedEndpointsForRoles(defaultTenant, List(viewerRole))
+        yield assertTrue(endpoints.isEmpty)
+      },
+      test("a client is given the endpoints of the permission of the tenant of its token") {
+        val tenantA = TenantId("tenant-a")
+        val client = OAuthClient(
+          id = serviceClient,
+          credential = ClientCredential.ClientSecret(Secret(Array.fill(8)(1.toByte))),
+          permissions = Set(writePerm),
+          accessTokenTtl = 15.minutes,
+          requireSignedRequestObject = false,
+          requirePushedAuthorizationRequests = false,
+          applicationType = ApplicationType.web,
+          redirectUris = Set.empty,
+        )
+        val service = buildService(
+          clients = Map(serviceClient -> client),
+          permissions = Map(
+            (defaultTenant, writePerm) -> Set(createUserEndpoint),
+            (tenantA, writePerm) -> Set(createUserEndpoint, deleteUserEndpoint),
+          ),
+        )
+        for
+          own <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
+          elsewhere <- service.getAllowedEndpointsForClient(TenantId("tenant-b"), serviceClient)
+        yield assertTrue(own == Set(createUserEndpoint), elsewhere.isEmpty)
+      },
+      test("the permissions a role holds for an endpoint are judged by its own tenant's copies") {
+        val tenantA = TenantId("tenant-a")
+        val service = buildService(
+          roles = Map((defaultTenant, viewerRole) -> Set(readPerm)),
+          permissions = Map(
+            (defaultTenant, readPerm) -> Set(listUsersEndpoint),
+            (tenantA, readPerm) -> Set(deleteUserEndpoint),
+          ),
+        )
+        for permissions <- service.getPermissionsForRoles(defaultTenant, List(viewerRole), Set(deleteUserEndpoint))
+        yield assertTrue(permissions.isEmpty)
+      },
+    ),
     suite("getAllowedEndpointsForClient")(
       test("returns endpoints composed from the client's permissions") {
         val client =
@@ -149,12 +211,12 @@ object PermissionServiceSpec extends ZIOSpecDefault:
             redirectUris = Set.empty,
           )
         val service = buildService(clients = Map(serviceClient -> client))
-        for endpoints <- service.getAllowedEndpointsForClient(serviceClient)
+        for endpoints <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
         yield assertTrue(endpoints == Set(createUserEndpoint))
       },
       test("returns empty set when client is missing from the cache") {
         val service = buildService()
-        for endpoints <- service.getAllowedEndpointsForClient(unknownClient)
+        for endpoints <- service.getAllowedEndpointsForClient(defaultTenant, unknownClient)
         yield assertTrue(endpoints.isEmpty)
       },
       test("returns empty set when client has no permissions") {
@@ -169,7 +231,7 @@ object PermissionServiceSpec extends ZIOSpecDefault:
           redirectUris = Set.empty,
         )
         val service = buildService(clients = Map(serviceClient -> client))
-        for endpoints <- service.getAllowedEndpointsForClient(serviceClient)
+        for endpoints <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
         yield assertTrue(endpoints.isEmpty)
       },
       test("ignores client permissions that map to no endpoints") {
@@ -184,7 +246,7 @@ object PermissionServiceSpec extends ZIOSpecDefault:
           redirectUris = Set.empty,
         )
         val service = buildService(clients = Map(serviceClient -> client))
-        for endpoints <- service.getAllowedEndpointsForClient(serviceClient)
+        for endpoints <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
         yield assertTrue(endpoints.isEmpty)
       },
     ),
@@ -267,10 +329,10 @@ object PermissionServiceSpec extends ZIOSpecDefault:
       )
       for
         beforeRoles <- service.getAllowedEndpointsForRoles(defaultTenant, List(editorRole))
-        beforeClient <- service.getAllowedEndpointsForClient(serviceClient)
+        beforeClient <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
         _ <- service.refreshNow
         afterRoles <- service.getAllowedEndpointsForRoles(defaultTenant, List(editorRole))
-        afterClient <- service.getAllowedEndpointsForClient(serviceClient)
+        afterClient <- service.getAllowedEndpointsForClient(defaultTenant, serviceClient)
       yield assertTrue(
         beforeRoles.isEmpty,
         beforeClient.isEmpty,
