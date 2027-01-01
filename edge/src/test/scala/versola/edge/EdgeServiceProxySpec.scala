@@ -2752,7 +2752,7 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
       yield assertTrue(
         response.status == Status.Ok,
         upstream.isDefined,
-        env.permissionService.getAllowedEndpointsForClient.calls == List(ClientId("svc-1")),
+        env.permissionService.getAllowedEndpointsForClient.calls == List((TenantId.default, ClientId("svc-1"))),
         env.permissionService.getAllowedEndpointsForRoles.calls.isEmpty,
       )
     },
@@ -2774,7 +2774,7 @@ object EdgeServiceProxySpec extends ZIOSpecDefault, ZIOStubs:
         response <- service.proxy(ResourceId("users-api"), Path.decode("/users"), request)
       yield assertTrue(
         response.status == Status.Forbidden,
-        env.permissionService.getAllowedEndpointsForClient.calls == List(ClientId("svc-1")),
+        env.permissionService.getAllowedEndpointsForClient.calls == List((TenantId.default, ClientId("svc-1"))),
       )
     },
     test("exposes request.query (first value) and request.queryAll (all values) in CEL context") {
