@@ -921,6 +921,17 @@ test.describe('consent', () => {
       await expect(link).toHaveAttribute('rel', /noopener/);
     }
   });
+
+  // A theme that is a whole stylesheet of an earlier version does not know the materials; `initial` is a variable that is not set.
+  for (const colorScheme of ['light', 'dark'] as const) {
+    test(`a ticked scope is filled under a theme that does not know the materials (${colorScheme})`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme });
+      await renderForm(page, 'consent', { step }, { extraCss: ':root{--satin:initial;--glass:initial;--edge:initial;--raised:initial}' });
+      const fill = (selector: string) => page.locator(selector).first().evaluate(element => getComputedStyle(element).backgroundColor);
+      expect(await fill('.consent-scope input:checked')).not.toBe('rgba(0, 0, 0, 0)');
+      expect(await page.locator('.consent-scope').first().evaluate(element => getComputedStyle(element).backgroundImage)).toContain('linear-gradient');
+    });
+  }
 });
 
 test.describe('consent, with the seeded scope catalog', () => {
