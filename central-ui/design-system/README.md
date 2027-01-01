@@ -198,8 +198,8 @@ and the gap shows the surface.
   `setThemePreference(pref)`, `watchSystemTheme()` (called by `admin-app`; repaints on an OS change
   while the choice is `auto`), and the `versola-theme-change` event (detail: the painted
   `ThemeName`) for the few components that cannot follow by CSS alone.
-- The switcher is `versola-theme-switcher` in the sidebar footer: an icon button (an A in a circle
-  Auto, sun Light, moon Dark; accessible name `Colour scheme: <choice>`) that opens a listbox.
+- The switcher is `versola-theme-switcher` in the sidebar footer: an icon button (a computer with
+  a phone for Auto, a sun for Light, a moon for Dark; accessible name `Colour scheme: <choice>`) that opens a listbox.
   Keyboard: arrows open and move, Enter/Space pick, Escape closes and returns focus, Tab and an
   outside click close. It is the login forms' control (`forms/shared/scheme-toggle.tsx`) in Lit.
 - Tests: `src/utils/theme.test.ts` (Vitest), `tests/theme-switcher.spec.ts` (keyboard,
