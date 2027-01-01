@@ -32,7 +32,7 @@ import versola.central.configuration.{InjectRule, InjectTarget}
 import versola.central.{CentralConfig, TestClients}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, RateLimitWindow}
-import versola.util.theme.{ThemeOverrides, ThemeTokens}
+import versola.util.theme.{ThemeOverrides, ThemeTemplates, ThemeTokens}
 import versola.util.{Base64Url, EnvName, Phone, Secret, SecureRandom, TestCertificates}
 import zio.*
 import zio.json.*
@@ -212,7 +212,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           Map("en" -> "English", "ru" -> "Русский"),
       )
     },
-    test("seeds default as a visual theme on the versola base with no CSS when it is absent") {
+    test("seeds default as a copy of the ready-made cosmos look, CSS only, when it is absent") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector.empty)
@@ -221,22 +221,20 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         created = themes.create.calls
         updates = themes.update.times
       yield assertTrue(
-        created == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
+        created.map(theme => (theme.id, theme.tenantId, theme.tokens)) == List(("default", None, None)),
+        created.map(_.css) == ThemeTemplates.all.filter(_.id == "cosmos").map(_.css).toList,
+        created.forall(_.css.startsWith("@import \"versola:base.css\";")),
         updates == 0,
       )
     },
-    test("converts a stylesheet default (tokens NULL) to the visual theme, keeping its tenant") {
+    test("leaves a default with CSS only alone: the administrator may have picked a ready-made look for it") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector(ThemeRecord("default", ":root{--brand:red}", None, tokens = None)))
-        _ <- themes.update.succeedsWith(())
         _ <- BootstrapService.seedDefaultTheme(themes)
-        updated = themes.update.calls
         creates = themes.create.times
-      yield assertTrue(
-        updated == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
-        creates == 0,
-      )
+        updates = themes.update.times
+      yield assertTrue(creates == 0, updates == 0)
     },
     test("leaves a token default alone: the administrator may have changed its base or overrides") {
       val themes = stub[ThemeRepository]

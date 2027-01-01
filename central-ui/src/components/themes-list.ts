@@ -2,12 +2,13 @@ import { LitElement, html, css, nothing, type PropertyValues } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, tagStyles } from '../styles/components';
-import type { FormPreview, FormRecord, Locale, OAuthClient, ThemePreset, ThemeRecord } from '../types';
+import type { FormPreview, FormRecord, Locale, OAuthClient, ThemePreset, ThemeTemplate, ThemeRecord } from '../types';
 import { fetchAllClients, fetchFormPreviews, fetchForms, fetchLocales, fetchThemePresets, fetchThemeVariables, fetchThemes } from '../utils/central-api';
 import { copyToClipboard } from '../utils/helpers';
 import { EMPTY_RECORD_ROUTE, dispatchRecordRoute, type RecordRoute } from '../utils/record-route';
+import { isTemplateCss, templateOf } from '../utils/materials';
 import { clientsUsingTheme, joinNames, resolveTokens, themeDetailText } from '../utils/theme-summary';
-import { themeThumb } from './theme-thumb';
+import { materialThumb, themeThumb } from './theme-thumb';
 import type { ThemeSaved } from './theme-record';
 import type { DataTableColumn, RowMenuItem } from './data-table';
 import './content-header';
@@ -23,7 +24,7 @@ type ThemeFilter = 'all' | 'tenant';
 
 /**
  * Themes: the table of the themes a tenant can use (base and overrides, the look as a thumbnail and the
- * brand colour, the clients that use it; a theme stored with CSS and no values is listed as "Versola + custom CSS"), the theme's own page (`?view=themes&id=<id>`)
+ * brand colour, the clients that use it; a theme that is CSS alone is listed under the ready-made look it was made from, or as "Own CSS"), the theme's own page (`?view=themes&id=<id>`)
  * which is also its editor, and the create form (`&new=1`). "Used by" is computed here from the
  * tenant's clients, which the screen loads: central has no usage endpoint, and a global theme may
  * also be used by clients of other tenants, which the delete (refused by central) reports.
@@ -37,6 +38,7 @@ export class VersolaThemesList extends LitElement {
   @state() private themes: ThemeRecord[] = [];
   /** The built-in themes a theme can be based on; empty from a central that has none. */
   @state() private presets: ThemePreset[] = [];
+  @state() private templates: ThemeTemplate[] = [];
   @state() private variableCatalog: ThemeVariableCatalog = { groups: [], variables: [] };
   @state() private clients: OAuthClient[] = [];
   /** What the editor's preview renders: the stored forms, the states central lists for them, the languages. */
@@ -102,7 +104,7 @@ export class VersolaThemesList extends LitElement {
     this.error = '';
     try {
       const tenantId = this.tenantId;
-      const [themes, presets, variableCatalog, forms, previews, locales, clients] = await Promise.all([
+      const [themes, { presets, templates }, variableCatalog, forms, previews, locales, clients] = await Promise.all([
         tenantId ? fetchThemes(tenantId) : Promise.resolve([]),
         fetchThemePresets(),
         fetchThemeVariables(),
@@ -114,6 +116,7 @@ export class VersolaThemesList extends LitElement {
       if (seq !== this.loadSeq) return;
       this.themes = themes;
       this.presets = presets;
+      this.templates = templates;
       this.variableCatalog = variableCatalog;
       this.forms = forms;
       this.previews = previews;
@@ -189,11 +192,17 @@ export class VersolaThemesList extends LitElement {
         <button type="button" class="row-link" aria-label=${`Open theme ${record.id}`}><span class="row-title mono">${record.id}</span></button>
         <div class="muted">${record.tenantId ? 'This tenant' : 'Global'}</div>` },
       { id: 'base', label: 'Base', cell: record => {
-        if (!record.tokens) return html`<div class="cell-lines"><strong>Versola + custom CSS</strong><span class="muted">No values saved yet</span></div>`;
+        if (!record.tokens) {
+          const template = templateOf(record.css, this.templates);
+          const detail = !template ? 'The whole look' : isTemplateCss(record.css, this.templates) ? 'Ready-made' : 'Ready-made · Edited CSS';
+          return html`<div class="cell-lines"><strong>${template ? template.title.en ?? template.id : 'Own CSS'}</strong><span class="muted">${detail}</span></div>`;
+        }
         const base = this.presets.find(preset => preset.id === record.tokens!.base);
         return html`<div class="cell-lines"><strong>${base?.title.en ?? record.tokens.base}</strong><span class="muted">${themeDetailText(record)}</span></div>`;
       } },
       { id: 'look', label: 'Look', cell: record => {
+        const template = record.tokens ? undefined : templateOf(record.css, this.templates);
+        if (template) return materialThumb(template.id);
         const tokens = resolveTokens(record, this.presets);
         if (!tokens) return html`<span class="muted">${record.tokens ? 'Base theme not found' : 'Set by its CSS'}</span>`;
         return html`<span style="display:inline-flex;align-items:center;gap:var(--spacing-sm)">${themeThumb(tokens, { small: true })}<span style=${`width:0.75rem;height:0.75rem;border-radius:50%;flex:none;background:${tokens.brand}`}></span><code style="font-family:var(--font-mono);font-size:var(--text-sm)">${tokens.brand}</code></span>`;
@@ -260,6 +269,7 @@ export class VersolaThemesList extends LitElement {
         .canManage=${this.canManage}
         .tenantId=${this.tenantId}
         .presets=${this.presets}
+        .templates=${this.templates}
         .variableCatalog=${this.variableCatalog}
         .forms=${this.forms}
         .previews=${this.previews}

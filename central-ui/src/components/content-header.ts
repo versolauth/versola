@@ -1,6 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import './nav-toggle';
 
 @customElement('content-header')
@@ -13,20 +14,20 @@ export class ContentHeader extends LitElement {
     css`
       :host {
         display: block;
-        margin-bottom: var(--spacing-xl);
+        container: pagehead / inline-size;
       }
 
       .header-container {
         display: flex;
         justify-content: space-between;
-        align-items: flex-start;
-        margin-bottom: var(--spacing-xl);
-        gap: var(--spacing-md) var(--spacing-lg);
+        align-items: stretch;
+        gap: var(--spacing-md) 6rem;
         flex-wrap: wrap; /* the actions drop under the title before the title breaks */
       }
 
       .header-info {
         flex: 1 1 20rem;
+        max-width: fit-content;
         min-width: 0; /* let a long title wrap instead of stretching the row */
       }
 
@@ -39,28 +40,34 @@ export class ContentHeader extends LitElement {
         min-width: 0;
       }
 
-      .header-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0 0 0.5rem 0;
-        min-width: 0;
-        overflow-wrap: anywhere;
-      }
-
       .header-description {
         font-size: var(--text-base);
         color: var(--text-secondary);
-        margin: 0;
+        margin: 0.5rem 0 0;
       }
 
       .header-actions {
+        position: relative;
         display: flex;
+        align-items: flex-start;
         gap: 0.5rem;
         flex-wrap: wrap;
         justify-content: flex-end;
         margin-left: auto;
+      }
+
+      /* The slanted joint of the plate, before the actions, where there is room beside the title. */
+      @container pagehead (min-width: 800px) {
+        .header-actions::before {
+          content: '';
+          position: absolute;
+          top: -2rem;
+          bottom: -1rem;
+          right: calc(100% + 1.25rem);
+          width: 64px;
+          background: var(--header-cut) center / 100% 100% no-repeat;
+          pointer-events: none;
+        }
       }
 
       @media (max-width: 768px) {
@@ -73,28 +80,18 @@ export class ContentHeader extends LitElement {
           flex: 0 0 auto;
         }
 
-        /* Cancels the h1's bottom margin so the button reads as vertically
-           centred against the title rather than sitting low. */
-        versola-nav-toggle {
-          margin-bottom: 0.5rem;
-        }
-
-        /* 2rem alongside a 2.75rem button leaves too little room for longer
-           titles ("Authorization details") on a ~390px screen. */
-        .header-title {
-          font-size: var(--text-3xl);
-        }
       }
     `,
+    pageHeadStyles,
   ];
 
   render() {
     return html`
-      <div class="header-container">
-        <div class="header-info">
+      <div class="header-container page-head">
+        <div class="header-info page-head-text">
           <div class="title-row">
             <versola-nav-toggle></versola-nav-toggle>
-            <h1 class="header-title">${this.title}</h1>
+            <h1>${this.title}</h1>
           </div>
           ${this.description ? html`
             <p class="header-description">${this.description}</p>

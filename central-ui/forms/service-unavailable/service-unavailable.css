@@ -2,7 +2,8 @@
   width: 64px;
   height: 64px;
   border-radius: 50%;
-  background: var(--field);
+  border: 1px solid transparent;
+  background: var(--glass) padding-box, var(--edge) border-box;
   display: flex;
   align-items: center;
   justify-content: center;

@@ -51,7 +51,7 @@ export class VersolaPartnerOverview extends LitElement {
         gap: 0.375rem;
         align-content: start;
       }
-      .tile .kicker { font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); }
+      .tile .kicker { font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); }
       .tile .big { font-size: var(--text-lg); font-weight: 600; display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
       .tile .sub { font-size: var(--text-sm); color: var(--text-secondary); }
       .tile ul { margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); display: grid; gap: 0.375rem; text-align: left; }

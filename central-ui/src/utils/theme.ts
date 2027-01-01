@@ -17,11 +17,6 @@ const DARK_QUERY = '(prefers-color-scheme: dark)';
   * date. */
 export const THEME_CHANGE_EVENT = 'versola-theme-change';
 
-const FAVICON_PATHS: Record<ThemeName, string> = {
-  dark: 'favicon-dark.svg',
-  light: 'favicon-light.svg',
-};
-
 /** Auto is the default: a first visit follows the device, like the login
   * forms. Mirrors the fallback baked into index.html's inline pre-paint script
   * — keep both in sync if this changes. */
@@ -75,10 +70,6 @@ function persistPreference(preference: ThemePreference): void {
   }
 }
 
-function updateFavicon(theme: ThemeName): void {
-  document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.setAttribute('href', FAVICON_PATHS[theme]);
-}
-
 /** Paints a theme by setting `data-theme` on <html> (and records the choice in
   * `data-theme-pref`) — every component's shadow root inherits the resulting
   * custom-property values (defined in index.html) through normal CSS
@@ -91,7 +82,6 @@ export function applyTheme(preference: ThemePreference): ThemeName {
   const changed = root.getAttribute('data-theme') !== theme;
   root.setAttribute('data-theme', theme);
   root.setAttribute('data-theme-pref', preference);
-  updateFavicon(theme);
   if (changed) window.dispatchEvent(new CustomEvent<ThemeName>(THEME_CHANGE_EVENT, { detail: theme }));
   return theme;
 }

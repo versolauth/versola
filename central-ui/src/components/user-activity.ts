@@ -1,7 +1,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
-import { bannerStyles, buttonStyles, cardStyles, chipStyles, iconButtonStyles, segmentedStyles } from '../styles/components';
+import { bannerStyles, buttonStyles, cardStyles, chipStyles, iconButtonStyles, rowStyles, segmentedStyles } from '../styles/components';
 import { formatShortDateTime, offsetLabel } from '../utils/date-format';
 import { countryName, describeCountry } from '../utils/country-flag';
 import { copyToClipboard } from '../utils/helpers';
@@ -119,6 +119,8 @@ export class VersolaUserActivity extends LitElement {
       button.stat { cursor: pointer; transition: border-color var(--transition-fast); }
       button.stat:hover { border-color: var(--border-strong); }
       button.stat:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+      /* A button centres its content: with a label on two lines the numbers of the cards would not line up. */
+      button.stat { display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; }
       .stat-top { display: flex; justify-content: space-between; align-items: baseline; gap: var(--spacing-sm); font-size: var(--text-base); font-weight: 600; color: var(--text-secondary); }
       .stat-view { font-size: var(--text-sm); font-weight: 600; color: var(--accent); white-space: nowrap; }
       .stat-value { display: block; margin: 0.25rem 0; font-size: var(--text-3xl); font-weight: 800; letter-spacing: -0.02em; line-height: 1.2; }
@@ -154,18 +156,19 @@ export class VersolaUserActivity extends LitElement {
       .attn-sub { display: block; font-size: var(--text-sm); color: var(--text-secondary); overflow-wrap: anywhere; }
       .attn-chevron { color: var(--text-secondary); }
 
-      .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--spacing-lg); }
+      /* The addresses have a column more than the browsers, and so more of the line. */
+      .pair { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 4fr); gap: var(--spacing-lg); }
       .pair .card { margin-bottom: var(--spacing-lg); }
       .table-wrap { overflow-x: auto; border-top: 1px solid var(--border-default); }
       .table-wrap:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
       table.seen { width: 100%; min-width: 30rem; border-collapse: collapse; font-size: var(--text-base); }
-      table.seen th { padding: 0.875rem 1rem; text-align: left; font-size: var(--text-xs); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-secondary); white-space: nowrap; }
-      table.seen td { padding: 0.625rem 1rem; border-top: 1px solid var(--border-subtle); vertical-align: top; overflow-wrap: anywhere; }
+      table.seen th { padding: 0.875rem 1rem; text-align: left; font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); white-space: nowrap; }
+      table.seen td { padding: 0.625rem 1rem; border-top: 1px solid var(--border-subtle); vertical-align: baseline; overflow-wrap: anywhere; }
       table.seen th:first-child, table.seen td:first-child { padding-left: var(--spacing-lg); }
       table.seen th:last-child, table.seen td:last-child { padding-right: var(--spacing-lg); }
       table.seen td.when, table.seen td.nowrap { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
-      .skeleton { display: block; border-radius: var(--radius-lg); border: 1px solid var(--border-default); background: var(--surface); box-shadow: var(--shadow-card); padding: var(--spacing-lg); }
+      .skeleton { display: block; border-radius: var(--radius-lg); border: 1px solid transparent; background: var(--card-fill) padding-box, var(--card-edge) border-box; box-shadow: var(--shadow-card); padding: var(--spacing-lg); }
       .bar { display: block; height: 0.75rem; border-radius: 999px; background: linear-gradient(90deg, var(--surface-inset), var(--accent-subtle), var(--surface-inset)); background-size: 200% 100%; animation: shimmer 1.4s infinite; }
       .bar + .bar { margin-top: 0.75rem; }
       .bar.short { width: 40%; }
@@ -177,7 +180,8 @@ export class VersolaUserActivity extends LitElement {
       .footnote a { color: var(--accent); }
       .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
-      @media (max-width: 1100px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .pair { grid-template-columns: minmax(0, 1fr); } }
+      @media (max-width: 1420px) { .pair { grid-template-columns: minmax(0, 1fr); gap: 0; } }
+      @media (max-width: 1100px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
       @media (max-width: 720px) {
         .stats { grid-template-columns: minmax(0, 1fr); }
         .attn-row { grid-template-columns: minmax(0, 1fr) auto; }
@@ -185,6 +189,7 @@ export class VersolaUserActivity extends LitElement {
         .attn-chevron { display: none; }
       }
     `,
+    rowStyles,
   ];
 
   // ── lifecycle ─────────────────────────────────────────────────────────

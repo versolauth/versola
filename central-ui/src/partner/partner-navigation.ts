@@ -1,6 +1,8 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, query } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { currentItemStyles, railStyles } from '../styles/shell';
+import { showCurrentItem } from '../utils/nav-scroll';
 import type { StaffLevel } from './partner-types';
 import '../components/versola-logo';
 import '../components/versola-wordmark';
@@ -40,19 +42,6 @@ export class VersolaPartnerNavigation extends LitElement {
     css`
       :host { display: block; width: 250px; flex: none; align-self: stretch; }
 
-      .nav-panel {
-        display: flex;
-        flex-direction: column;
-        background: var(--sidebar-bg);
-        border-right: 1px solid var(--border-default);
-        height: 100vh;
-        position: sticky;
-        top: 0;
-        overflow: hidden;
-      }
-
-      .nav-scroll { flex: 1 1 auto; overflow-y: auto; min-height: 0; scrollbar-width: thin; scrollbar-gutter: stable; overscroll-behavior: contain; }
-
       @media (max-width: 768px) {
         :host {
           --drawer-duration: 0.15s;
@@ -67,7 +56,6 @@ export class VersolaPartnerNavigation extends LitElement {
           transition: transform var(--drawer-duration) ease, visibility 0s linear var(--drawer-duration);
           box-shadow: var(--shadow-lg);
         }
-        .nav-panel { position: static; height: 100%; }
         :host([open]) { transform: translateX(0); visibility: visible; transition: transform var(--drawer-duration) ease, visibility 0s; }
       }
 
@@ -80,7 +68,6 @@ export class VersolaPartnerNavigation extends LitElement {
         align-items: center;
         gap: 0.625rem;
         padding: 1.125rem 1.5rem 1rem;
-        border-bottom: 1px solid var(--border-default);
       }
 
       /* Whose console this is: where the operator's shell has its tenant selector, a card of the same
@@ -139,7 +126,6 @@ export class VersolaPartnerNavigation extends LitElement {
 
       .who {
         padding: 0.75rem var(--spacing-lg) var(--spacing-md);
-        border-bottom: 1px solid var(--border-default);
         font-size: var(--text-sm);
         color: var(--text-secondary);
         display: grid;
@@ -150,11 +136,6 @@ export class VersolaPartnerNavigation extends LitElement {
       .nav { padding: 0.5rem 1rem; }
       .nav-section { margin-bottom: 0.75rem; }
       .nav-section-title {
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.1em;
-        color: var(--accent);
         padding: 0.375rem 0.75rem;
         margin-bottom: 0.125rem;
       }
@@ -178,15 +159,8 @@ export class VersolaPartnerNavigation extends LitElement {
         margin-bottom: 0.125rem;
       }
       .nav-item:hover { background: var(--sidebar-hover-bg); color: var(--text-primary); }
-      .nav-item.active, .nav-item.active:hover {
-        background: var(--accent-subtle);
-        color: var(--accent-text);
-        box-shadow: inset 3px 0 0 var(--accent);
-        border-radius: 0 var(--radius-md) var(--radius-md) 0;
-      }
       .nav-item:focus-visible, .brand-close:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
-      .nav-footer { flex: none; padding: 0.5rem 1rem; border-top: 1px solid var(--border-default); background: var(--sidebar-bg); }
       .nav-footer .nav-item { margin-bottom: 0; }
       .theme-row {
         display: flex;
@@ -199,6 +173,8 @@ export class VersolaPartnerNavigation extends LitElement {
         font-weight: 500;
       }
     `,
+    railStyles,
+    currentItemStyles,
   ];
 
   private navItem(item: PartnerNavItem, label: string) {
@@ -210,26 +186,30 @@ export class VersolaPartnerNavigation extends LitElement {
     `;
   }
 
+  updated(changed: Map<string, unknown>) {
+    if (changed.has('activeItem') || changed.has('level')) showCurrentItem(this.renderRoot);
+  }
+
   render() {
     return html`
       <div class="nav-panel">
+        <div class="brand seam">
+          <versola-logo size="36"></versola-logo>
+          <versola-wordmark></versola-wordmark>
+          <button type="button" class="brand-close" aria-label="Close navigation menu"
+            @click=${() => this.dispatchEvent(new CustomEvent('close-nav', { bubbles: true, composed: true }))}>✕</button>
+        </div>
+
+        <div class="partner-section">
+          <div class="partner">
+            <span class="partner-mark" aria-hidden="true">${(this.partnerName || '?').slice(0, 1).toUpperCase()}</span>
+            <span class="partner-text"><span class="partner-name">${this.partnerName}</span><span class="partner-kind">Partner console</span></span>
+          </div>
+        </div>
+
+        <div class="who seam"><b>${this.staffDisplay}</b><span>${this.level}</span></div>
+
         <div class="nav-scroll">
-          <div class="brand">
-            <versola-logo size="36"></versola-logo>
-            <versola-wordmark></versola-wordmark>
-            <button type="button" class="brand-close" aria-label="Close navigation menu"
-              @click=${() => this.dispatchEvent(new CustomEvent('close-nav', { bubbles: true, composed: true }))}>✕</button>
-          </div>
-
-          <div class="partner-section">
-            <div class="partner">
-              <span class="partner-mark" aria-hidden="true">${(this.partnerName || '?').slice(0, 1).toUpperCase()}</span>
-              <span class="partner-text"><span class="partner-name">${this.partnerName}</span><span class="partner-kind">Partner console</span></span>
-            </div>
-          </div>
-
-          <div class="who"><b>${this.staffDisplay}</b><span>${this.level}</span></div>
-
           <nav class="nav" aria-label="Sections">
             <div class="nav-section">
               <div class="nav-section-title">Partner</div>

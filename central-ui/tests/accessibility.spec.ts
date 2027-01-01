@@ -214,11 +214,11 @@ for (const theme of themes) {
             accessTokenTtl: 3600,
             authFlow: { primary: { credentials: ['phone'], inlinePassword: false, factors: [{ type: 'otp', required: true }] }, passkey: null, otpType: 'sms' },
             consentFlow: { allowPartial: false, rememberDuration: 15552000 },
-            themeOverrides: { brand: '#b4348a' },
+            themeOverrides: { brand: '#4f1f3b' },
           }],
         },
         themes: [{ id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } }],
-        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
+        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
         forms: [consentForm],
         formPreviews: [consentPreviews],
       },
@@ -258,8 +258,8 @@ for (const theme of themes) {
 }
 
 const themePresets = [
-  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
-  { id: 'studio', title: { en: 'Studio' }, tokens: { brand: '#ff6b4a', shape: 'round', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
+  { id: 'studio', title: { en: 'Terracotta' }, tokens: { brand: '#7a3322', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } },
 ];
 
 for (const theme of themes) {
@@ -286,13 +286,12 @@ for (const theme of themes) {
     await expect(page.getByRole('button', { name: 'Delete theme shop-brand' })).toBeDisabled();
     await page.getByRole('button', { name: 'Cancel', exact: true }).click();
     await page.getByRole('button', { name: 'Discard' }).click();
-    // A theme stored with CSS only: the same editor, on the Versola base, with the Custom CSS card open.
+    // A theme stored with CSS only: its CSS is the one card.
     await page.getByRole('button', { name: 'Open theme georgia-2024', exact: true }).click();
-    await expect(page.getByRole('region', { name: 'Advanced', exact: true }).getByRole('textbox', { name: 'Custom CSS' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'CSS', exact: true }).getByRole('textbox', { name: 'Custom CSS' })).toBeVisible();
     await clean();
     // Custom CSS added to a theme that had none: the collapsed card opens.
     await page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('button', { name: 'Themes' }).click();
-    await page.getByRole('button', { name: 'Discard' }).click();
     await page.getByRole('button', { name: 'Open theme shop-brand', exact: true }).click();
     await page.getByRole('button', { name: 'Add custom CSS' }).click();
     await expect(page.getByRole('textbox', { name: 'Custom CSS' })).toBeVisible();
@@ -412,7 +411,7 @@ for (const theme of themes) {
       path: '/?view=clients&tenant=tenant-alpha',
       state: {
         themes: [{ id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } }],
-        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
+        themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
         forms: [consentForm],
         formPreviews: [consentPreviews],
         partners: [pilotPay],

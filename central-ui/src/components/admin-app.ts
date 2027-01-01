@@ -1,6 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme, resetStyles } from '../styles/theme';
+import { shellStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles } from '../styles/components';
 import { statusIcon } from './status-icon';
 import type { NavItem, VersolaNavigation } from './navigation';
@@ -196,6 +197,7 @@ export class VersolaAdmin extends LitElement {
     theme,
     bannerStyles,
     buttonStyles,
+    shellStyles,
     css`
       :host {
         display: block;
@@ -204,14 +206,10 @@ export class VersolaAdmin extends LitElement {
         color: var(--text-primary);
       }
 
-      /* A flex row so versola-navigation's sticky sidebar — sized only by its
+      /* .app-layout is a flex row (shellStyles) so versola-navigation's sticky sidebar — sized only by its
          own content plus stretch, not by an explicit height — is given the
          row's actual height (align-items defaults to stretch). See the
          comment on versola-navigation's :host for why this matters. */
-      .app-layout {
-        display: flex;
-        min-height: 100vh;
-      }
 
       .app-splash {
         display: flex;
@@ -231,21 +229,6 @@ export class VersolaAdmin extends LitElement {
       @media (prefers-reduced-motion: reduce) {
         .app-splash {
           animation: none;
-        }
-      }
-
-      .main-content {
-        flex: 1 1 auto;
-        padding: 2rem;
-        padding-right: calc(2rem + var(--panel-inset, 0rem));
-        transition: padding-right 0.15s ease;
-        max-width: 1400px;
-        min-width: 0; /* let children shrink instead of overflowing */
-      }
-
-      @media (prefers-reduced-motion: reduce) {
-        .main-content {
-          transition: none;
         }
       }
 
@@ -287,14 +270,6 @@ export class VersolaAdmin extends LitElement {
       }
 
       @media (max-width: 768px) {
-        /* versola-navigation switches back to position: fixed below the
-           breakpoint (see its own styles), which takes it out of flow — so
-           .main-content, as the only remaining flex child, naturally takes
-           the full row width without an explicit margin-left override. */
-        .main-content {
-          padding: 1rem;
-        }
-
         .nav-backdrop.visible {
           display: block;
           position: fixed;

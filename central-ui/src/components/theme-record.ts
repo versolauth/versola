@@ -1,13 +1,15 @@
 import { LitElement, html, css, nothing, type PropertyValues, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, recordStyles, segmentedStyles, tagStyles } from '../styles/components';
-import type { FormPreview, FormRecord, Locale, ResolvedThemeTokens, ThemeOverrides, ThemePreset, ThemeRecord } from '../types';
+import type { FormPreview, FormRecord, Locale, ResolvedThemeTokens, ThemeOverrides, ThemePreset, ThemeRecord, ThemeTemplate } from '../types';
 import { createTheme, deleteTheme as deleteThemeRequest, renderTheme, updateTheme } from '../utils/central-api';
 import { confirmDestructiveAction } from '../utils/confirm-dialog';
 import { confirmDiscardDraft } from '../utils/draft-guard';
 import { dispatchRecordRoute } from '../utils/record-route';
 import { buildPreviewSrcdoc, localeNamesOf, PREVIEW_SANDBOX } from '../utils/preview';
+import { isTemplateCss, materialPicture, templateOf } from '../utils/materials';
 import { joinNames, overrideKeys, presetHint, tokenLongName, unsavedNames, type ThemeEditState } from '../utils/theme-summary';
 import { PAGE_BG_VARIABLE, describe, groupTitle, isHexColour, pixels, trimmed, valueProblem, variableByName, type ThemeVariable, type ThemeVariableCatalog, type VariableValue } from '../utils/theme-variables';
 import { pickScenario, renderScenarioControl } from './preview-scenarios';
@@ -30,13 +32,16 @@ type RowField = 'value' | 'light' | 'dark';
 export type ThemeSaved = { theme: ThemeRecord; created: boolean };
 
 /**
- * One theme's page, which is also its editor. A theme is a base theme (a row of pills, the preview beside
+ * One theme's page, which is also its editor. A theme is one of two things.
+ * CSS alone: a ready-made look is a stylesheet copied into the theme, and that CSS is then all there is to edit (cards on top,
+ * then the CSS card). A theme stored with CSS and no tokens is the same thing with the operator's own stylesheet.
+ * Or a base theme (a row of pills, the preview beside
  * it shows the result) with the tokens it overrides (the Look card: each overridden token with a badge and
  * Reset, `Clear overrides`) and an Advanced card after Look: token overrides (single variables of the forms' theming API,
  * each a row with a control matched to it) and optional Custom CSS (collapsed behind "Add custom CSS" while empty, open when
  * the theme has CSS). Central lays them after the CSS generated from the values, token overrides first, so the cascade is
  * base theme, five values, token overrides, custom CSS.
- * A theme stored with CSS and no tokens opens on the Versola base with the CSS card open; saving stores both. Delete is the last card, disabled with the
+ * Choosing a base or a look moves the theme from one kind to the other; what that would lose is asked about first. Delete is the last card, disabled with the
  * clients that use the theme. A bar sticks to the bottom with Cancel and Save and names what is not
  * saved yet. The preview is a real login form drawn from the theme: a column that stays on screen
  * beside the controls, a band above them below 900px.
@@ -53,6 +58,8 @@ export class VersolaThemeRecord extends LitElement {
   @property({ type: String }) tenantId: string | null = null;
   /** The built-in themes; empty from a central that has none. */
   @property({ attribute: false }) presets: ThemePreset[] = [];
+  /** The ready-made looks; empty from a central that has none. */
+  @property({ attribute: false }) templates: ThemeTemplate[] = [];
   /** The tokens a theme may set one by one, as central lists them (groups, kinds, descriptions); empty from a central that has none. */
   @property({ attribute: false }) variableCatalog: ThemeVariableCatalog = { groups: [], variables: [] };
   /** Every stored form version, and the states central lists for the built-in forms: the preview renders them. */
@@ -67,8 +74,8 @@ export class VersolaThemeRecord extends LitElement {
   @state() private editId = '';
   @state() private editCss = '';
   @state() private scope: 'global' | 'tenant' = 'global';
-  /** Opened without tokens: the theme was stored before tokens existed, so what is shown is the Versola base and saving adds the values. */
-  @state() private withoutTokens = false;
+  /** The theme is CSS alone: no base (`base` is then empty), values or token overrides. */
+  @state() private cssOnly = false;
   @state() private cssOpen = false;
   @state() private variableRows: VariableRow[] = [];
   private rowKey = 0;
@@ -116,18 +123,6 @@ export class VersolaThemeRecord extends LitElement {
       *::before,
       *::after {
         box-sizing: border-box;
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
-      .new-head {
-        margin-bottom: var(--spacing-lg);
       }
 
       .layout {
@@ -192,6 +187,66 @@ export class VersolaThemeRecord extends LitElement {
         gap: 0.5rem;
         min-height: 2rem;
         padding-left: 0.625rem;
+      }
+
+      /* The ready-made looks: a close-up of the material in the scheme the preview shows, its name under it. */
+      .group-label {
+        margin: 0 0 var(--spacing-sm);
+        font-size: var(--text-sm);
+        font-weight: 600;
+        color: var(--text-secondary);
+      }
+
+      .materials {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(max(7rem, 30%), 1fr));
+        gap: var(--spacing-sm);
+        margin-bottom: var(--spacing-md);
+      }
+
+      .material {
+        padding: 0.375rem;
+        font: inherit;
+        font-size: var(--text-sm);
+        font-weight: 600;
+        text-align: left;
+        color: var(--text-primary);
+        background: transparent;
+        border: 1px solid var(--border-default);
+        border-radius: var(--radius-md);
+        cursor: pointer;
+      }
+
+      /* The look a new installation has comes first; it takes the whole row when it would leave one alone in the last. */
+      .material:first-child:nth-last-child(3n + 1) {
+        grid-column: 1 / -1;
+      }
+
+      .material:hover:not(:disabled) {
+        border-color: var(--text-secondary);
+      }
+
+      .material:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
+
+      .material:disabled {
+        cursor: default;
+      }
+
+      .material[aria-pressed='true'] {
+        border-color: var(--text-primary);
+        box-shadow: inset 0 0 0 1px var(--text-primary);
+        background: var(--surface-inset);
+      }
+
+      .material-picture {
+        display: block;
+        height: 3.5rem;
+        margin-bottom: 0.3125rem;
+        border-radius: 6px;
+        background: var(--surface-inset) center / cover;
       }
 
       .dot {
@@ -407,10 +462,8 @@ export class VersolaThemeRecord extends LitElement {
       .field-label {
         display: block;
         margin-bottom: var(--spacing-sm);
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -418,26 +471,31 @@ export class VersolaThemeRecord extends LitElement {
         font-family: var(--font-mono);
       }
     `,
+    pageHeadStyles,
   ];
+
+  private get defaultBase(): string {
+    return this.presets.find(p => p.id === 'versola')?.id ?? this.presets[0]?.id ?? '';
+  }
 
   willUpdate(changed: PropertyValues) {
     if (changed.has('theme') && this.theme) {
       this.editId = this.theme.id;
       this.editCss = this.theme.css;
       this.scope = this.theme.tenantId ? 'tenant' : 'global';
-      this.withoutTokens = !this.isNew && !this.theme.tokens;
+      this.cssOnly = !this.isNew && !this.theme.tokens;
       this.cssOpen = this.editCss.trim() !== '';
       this.variableRows = Object.entries(this.theme.tokens?.variables ?? {}).map(([name, value]) => this.rowOf(name, value));
-      this.base = this.theme.tokens?.base ?? this.presets.find(p => p.id === 'versola')?.id ?? this.presets[0]?.id ?? '';
+      this.base = this.cssOnly ? '' : this.theme.tokens?.base ?? this.defaultBase;
       this.overrides = { ...(this.theme.tokens?.overrides ?? {}) };
       this.brandInvalid = false;
       this.submitted = false;
       this.error = '';
-      this.saved = { base: this.withoutTokens ? '' : this.base, overrides: { ...this.overrides }, variables: this.variablesMap, css: this.editCss };
+      this.saved = { base: this.base, overrides: { ...this.overrides }, variables: this.variablesMap, css: this.editCss };
       this.scheduleRender();
-    } else if (changed.has('presets') && this.theme) {
+    } else if (changed.has('presets') && this.theme && !this.cssOnly) {
       // The built-in themes arrived after the theme was opened: pick the default base.
-      if (this.base === '' || !this.basePreset) this.base = this.presets.find(p => p.id === 'versola')?.id ?? this.presets[0]?.id ?? '';
+      if (this.base === '' || !this.basePreset) this.base = this.defaultBase;
       this.saved = { ...this.saved, base: this.isNew ? this.base : this.saved.base };
       this.scheduleRender();
     }
@@ -522,7 +580,53 @@ export class VersolaThemeRecord extends LitElement {
     this.scheduleRender();
   }
 
-  private pickBase(id: string) {
+  private get template(): ThemeTemplate | undefined {
+    return this.cssOnly ? templateOf(this.editCss, this.templates) : undefined;
+  }
+
+  /** The CSS holds something written by hand, which a look that replaces it would lose. */
+  private get ownCss(): boolean {
+    return this.editCss.trim() !== '' && !isTemplateCss(this.editCss, this.templates);
+  }
+
+  /** The theme becomes a copy of a ready-made look: its CSS and nothing else. */
+  private async pickTemplate(template: ThemeTemplate) {
+    const name = template.title.en ?? template.id;
+    const lost = [
+      ...(this.ownCss ? ['your CSS'] : []),
+      ...(overrideKeys(this.overrides).length > 0 ? ['the overrides'] : []),
+      ...(this.variableRows.length > 0 ? ['the token overrides'] : []),
+    ];
+    if (lost.length > 0 && !await confirmDestructiveAction({
+      title: `Use ${name}`,
+      message: `${name} is a finished look, so it replaces ${joinNames(lost)}. Nothing is stored until you save.`,
+      confirmLabel: 'Replace',
+    })) return;
+    this.cssOnly = true;
+    this.base = '';
+    this.overrides = {};
+    this.brandInvalid = false;
+    this.variableRows = [];
+    this.editCss = template.css;
+    this.cssOpen = true;
+    this.scheduleRender();
+  }
+
+  private async pickBase(id: string) {
+    if (this.cssOnly) {
+      // A look's CSS is a whole page and would paint over the base, so it goes; a stylesheet of the operator's own stays on top.
+      const template = this.template;
+      if (template) {
+        if (this.ownCss && !await confirmDestructiveAction({
+          title: 'Use a base theme',
+          message: `Your changes to the CSS of ${template.title.en ?? template.id} go with it. Nothing is stored until you save.`,
+          confirmLabel: 'Replace',
+        })) return;
+        this.editCss = '';
+        this.cssOpen = false;
+      }
+      this.cssOnly = false;
+    }
     this.base = id;
     // As in setOverride: an override equal to the new base's value is no override, so the theme follows that base.
     const values = this.basePreset?.tokens;
@@ -553,7 +657,7 @@ export class VersolaThemeRecord extends LitElement {
     this.renderSeq++;
     // A fixed scheme has no dark preview to switch on.
     if ((this.resolved?.mode ?? 'auto') !== 'auto') this.previewDark = false;
-    if (!this.base) {
+    if (!this.base && !this.cssOnly) {
       this.renderedCss = this.editCss;
       this.renderError = '';
       this.rendering = false;
@@ -566,7 +670,8 @@ export class VersolaThemeRecord extends LitElement {
   private async renderNow() {
     const seq = this.renderSeq;
     try {
-      const rendered = await renderTheme({ base: this.base, overrides: this.overrides, ...(Object.keys(this.renderableVariables).length > 0 ? { variables: this.renderableVariables } : {}) }, this.editCss);
+      const tokens = this.cssOnly ? null : { base: this.base, overrides: this.overrides, ...(Object.keys(this.renderableVariables).length > 0 ? { variables: this.renderableVariables } : {}) };
+      const rendered = await renderTheme(tokens, this.editCss);
       if (seq !== this.renderSeq) return;
       this.renderedCss = rendered.css;
       this.renderError = '';
@@ -589,7 +694,7 @@ export class VersolaThemeRecord extends LitElement {
   }
 
   private get canSave(): boolean {
-    return this.editId.trim().length > 0 && !this.brandInvalid && this.rowProblems.size === 0 && this.base !== '' && this.dirty;
+    return this.editId.trim().length > 0 && !this.brandInvalid && this.rowProblems.size === 0 && (this.cssOnly ? this.editCss.trim() !== '' : this.base !== '') && this.dirty;
   }
 
   private async save() {
@@ -602,11 +707,10 @@ export class VersolaThemeRecord extends LitElement {
       const tenantId = this.isNew ? (this.scope === 'tenant' ? this.tenantId : null) : this.theme.tenantId;
       const variables = this.variablesMap;
       const tokens = { base: this.base, ...(overrideKeys(this.overrides).length > 0 ? { overrides: this.overrides } : {}), ...(Object.keys(variables).length > 0 ? { variables } : {}) };
-      const record: ThemeRecord = { id: this.editId.trim(), css: this.editCss, tenantId, tokens };
+      const record: ThemeRecord = { id: this.editId.trim(), css: this.editCss, tenantId, ...(this.cssOnly ? {} : { tokens }) };
       if (this.isNew) await createTheme(record);
       else await updateTheme(record);
       this.saved = { base: this.base, overrides: { ...this.overrides }, variables, css: this.editCss };
-      this.withoutTokens = false;
       this.dispatchEvent(new CustomEvent<ThemeSaved>('theme-saved', { detail: { theme: record, created: this.isNew }, bubbles: true, composed: true }));
     } catch (error) {
       this.error = error instanceof Error ? error.message : 'Save failed';
@@ -701,19 +805,37 @@ export class VersolaThemeRecord extends LitElement {
 
   private renderBase(): TemplateResult {
     const base = this.basePreset;
+    const template = this.template;
+    const pressed = (on: boolean) => (on ? 'true' : 'false');
+    const looks = this.templates.length > 0;
     return html`
       <section class="card record-card" aria-label="Base theme">
-        <div class="record-card-head"><div><h2>Base theme</h2>
-          <div class="record-card-sub">Start from a built-in look; the preview shows it. What you change below is kept as overrides, so switching the base keeps them.</div></div></div>
+        <div class="record-card-head"><div><h2>${looks ? 'Start from' : 'Base theme'}</h2>
+          <div class="record-card-sub">${looks
+            ? 'A ready-made look, which you change in its CSS, or a base theme in your brand colour, which you change with the controls below.'
+            : 'Start from a built-in look; the preview shows it. What you change below is kept as overrides, so switching the base keeps them.'}</div></div></div>
         <div class="card-body">
+          ${looks ? html`
+            <h3 class="group-label" id="materials-label">Ready-made</h3>
+            <div class="materials" role="group" aria-labelledby="materials-label">
+              ${this.templates.map(t => {
+                const picture = materialPicture(t.id, this.shownScheme);
+                return html`
+                <button type="button" class="material" aria-pressed=${pressed(template?.id === t.id)} ?disabled=${!this.canManage} @click=${() => void this.pickTemplate(t)}>
+                  <span class="material-picture" style=${picture ? `background-image:url("${picture}")` : nothing} aria-hidden="true"></span>${t.title.en ?? t.id}
+                </button>`;
+              })}
+            </div>
+            <h3 class="group-label">In your brand colour</h3>` : nothing}
           <div class="seg-control presets" role="group" aria-label="Base theme">
             ${this.presets.map(p => html`
-              <button type="button" class="seg-btn ${this.base === p.id ? 'seg-active' : ''}" aria-pressed=${this.base === p.id ? 'true' : 'false'}
-                ?disabled=${!this.canManage} @click=${() => this.pickBase(p.id)}>
+              <button type="button" class="seg-btn ${this.base === p.id ? 'seg-active' : ''}" aria-pressed=${pressed(this.base === p.id)}
+                ?disabled=${!this.canManage} @click=${() => void this.pickBase(p.id)}>
                 <span class="dot" style=${`background:${p.tokens.brand}`} aria-hidden="true"></span>${p.title.en ?? p.id}
               </button>`)}
           </div>
-          ${this.withoutTokens ? html`<p class="preset-hint" id="without-tokens">This theme was stored with CSS only, before themes had values. It opens on Versola here; saving keeps the CSS and stores these values with it. Until then clients get the CSS alone.</p>` : nothing}
+          ${template ? html`<p class="preset-hint" id="preset-hint">${template.title.en ?? template.id}: ${this.ownCss ? 'with your changes to its CSS. Choose it again to go back to the original.' : 'as it ships.'}</p>` : nothing}
+          ${this.cssOnly && !template ? html`<p class="preset-hint" id="css-only-hint">This theme is a stylesheet of your own. Choosing a base theme puts that stylesheet on top of it.</p>` : nothing}
           ${base ? html`<p class="preset-hint" id="preset-hint">${base.title.en ?? base.id}: ${presetHint(base.tokens)}</p>` : nothing}
         </div>
       </section>`;
@@ -854,6 +976,22 @@ export class VersolaThemeRecord extends LitElement {
     return [...this.variableCatalog.variables.map((variable): [string, string] => [variable.name, describe(variable)]), [PAGE_BG_VARIABLE.name, PAGE_BG_VARIABLE.description]];
   }
 
+  /** The one card of a theme that is CSS alone: there is no value to override, so the stylesheet is what is edited. */
+  private renderCss(): TemplateResult {
+    return html`
+      <section class="card record-card" aria-label="CSS">
+        <div class="record-card-head"><div><h2>CSS</h2>
+          <div class="record-card-sub">The whole look of this theme. Apps that use it get it as it is.</div></div></div>
+        <div class="card-body">
+          <p class="hint" id="custom-css-hint">${this.template
+            ? html`<code class="mono">@import "versola:base.css"</code> brings the layout of the forms, and <code class="mono">versola:</code> pictures ship with Versola. For a picture of your own, use its <code class="mono">https://</code> address or a <code class="mono">data:</code> URI.`
+            : html`Start it with <code class="mono">@import "versola:base.css";</code> to build on the layout of the forms.`} You are responsible for contrast and small screens.</p>
+          <versola-code-editor id="custom-css" language="css" rows="20" label="Custom CSS" ?disabled=${!this.canManage} .value=${this.editCss}
+            @code-input=${(e: CustomEvent<{ value: string }>) => { this.editCss = e.detail.value; this.scheduleRender(); }}></versola-code-editor>
+        </div>
+      </section>`;
+  }
+
   private renderAdvanced(): TemplateResult {
     const open = this.cssOpen || this.editCss.trim() !== '';
     const canAdd = this.canManage && this.variableRows.length < this.variableCatalog.variables.length;
@@ -945,7 +1083,7 @@ export class VersolaThemeRecord extends LitElement {
     const unsaved = this.unsaved;
     return html`
       ${this.isNew ? html`
-        <div class="new-head"><div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1 class="form-title">Create theme</h1></div></div>` : html`
+        <div class="new-head page-head"><div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1>Create theme</h1></div></div>` : html`
         <versola-record-header .crumbs=${[{ label: 'Themes', onSelect: () => void this.leave() }, { label: this.theme.id }]}
           .heading=${this.theme.id} .recordId=${this.theme.id} idLabel="theme ID" idAsTitle .meta=${this.renderMeta()}></versola-record-header>`}
 
@@ -956,7 +1094,7 @@ export class VersolaThemeRecord extends LitElement {
       <div class="layout">
         <div class="controls">
           ${this.isNew ? this.renderBasics() : nothing}
-          ${this.renderBase()}${this.renderLook()}${this.renderAdvanced()}
+          ${this.renderBase()}${this.cssOnly ? this.renderCss() : html`${this.renderLook()}${this.renderAdvanced()}`}
           ${!this.isNew && this.canManage ? html`
             <versola-danger-card heading="Delete theme" text="Clients that use a theme must be moved to another one before it can go."
               actionLabel="Delete theme" .actionAriaLabel=${`Delete theme ${this.theme.id}`} .disabledReason=${this.deleteReason}

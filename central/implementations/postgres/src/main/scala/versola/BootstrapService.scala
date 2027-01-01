@@ -66,7 +66,7 @@ import versola.central.configuration.{
 import versola.central.users.{DirectoryKey, Login, OutboxEvent, UserConflict, UserDirectoryRecord, UserId, UserRepository}
 import versola.util.SequentialLayers.*
 import versola.util.audit.{ActorType, AuditDetails, AuditDraft, AuditEvents, AuditOutcome}
-import versola.util.theme.{ThemePresets, ThemeTokens}
+import versola.util.theme.ThemeTemplates
 import versola.util.{EnvName, JsonWebKeySet, Patch, Phone, PrivateClientCertificate, RedirectUri, Secret, SecureRandom, SecurityService}
 import zio.json.DecoderOps
 import zio.json.ast.Json
@@ -1003,7 +1003,7 @@ object BootstrapService:
       auditSettings = AuditSettings.default,
     )
 
-  /** Default theme seeded from the shared CSS resource. */
+  /** The theme of a client that names none. */
   private val defaultThemeId = "default"
 
   /** Default locales seeded for the console. A locale's name is written in that language (`Русский`, not
@@ -1301,22 +1301,20 @@ object BootstrapService:
     * `users:read` and `users:manage` -- `loadgen provision` creates no users, and the resource
     * secret this client replaces could read every one of them.
     */
-  /** `default` is a visual theme: the built-in `versola` base, no overrides, no CSS of its own. The foundation stylesheet
-    * every token theme is composed on is not stored in it (it is a resource of `util`, see `ThemeCss.baseStylesheet`).
-    * A stylesheet `default` row is what earlier versions seeded from `common.css` at every start, so it is converted
-    * and nothing is lost; a token row is the administrator's and is left alone.
+  /** A new installation's `default` is a copy of the ready-made look [[ThemeTemplates.DefaultId]], as if it was picked in the
+    * console: CSS only, no tokens. An existing row is the administrator's, with tokens or with CSS only, and is left alone. The stylesheet earlier versions
+    * seeded from `common.css` at every start was converted once, by V1057.
     */
   private[versola] def seedDefaultTheme(themeRepo: ThemeRepository): Task[Unit] =
-    val tokens = Some(ThemeTokens(base = ThemePresets.DefaultId, overrides = None, variables = None))
     for
       _ <- ZIO.logInfo("Seeding default theme...")
       themes <- themeRepo.getAll
-      _ <- themes.find(_.id == defaultThemeId) match
-        case None => themeRepo.create(ThemeRecord(defaultThemeId, "", None, tokens))
-        case Some(theme) if theme.tokens.isEmpty =>
-          ZIO.logInfo("Converting the default theme from a stylesheet to a visual theme (base versola)") *>
-            themeRepo.update(ThemeRecord(defaultThemeId, "", theme.tenantId, tokens))
-        case Some(_) => ZIO.unit
+      _ <- ZIO.unless(themes.exists(_.id == defaultThemeId)):
+        for
+          look <- ZIO.attempt(ThemeTemplates.find(ThemeTemplates.DefaultId))
+            .someOrFail(IllegalStateException(s"The ready-made theme ${ThemeTemplates.DefaultId} is missing"))
+          _ <- themeRepo.create(ThemeRecord(id = defaultThemeId, css = look.css, tenantId = None, tokens = None))
+        yield ()
     yield ()
 
   private[versola] val utilityClientPermissions: Set[Permission] = Set(

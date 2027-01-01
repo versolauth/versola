@@ -2,6 +2,7 @@ import { LitElement, html, svg, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, recordStyles, tagStyles } from '../styles/components';
 import type { CellStatus, OAuthClient, PasskeyInfo, Region, Role, User, UserDevice, UserMove, UserRefreshToken, UserSession } from '../types';
 import { fetchAllClients, fetchTopology, getRoles } from '../utils/central-api';
@@ -245,7 +246,7 @@ export class VersolaUserRecord extends LitElement {
       .row-id {
         font-family: var(--font-mono);
         font-size: var(--text-xs);
-        color: var(--accent);
+        color: var(--text-muted);
         overflow-wrap: normal;
         word-break: normal;
       }
@@ -482,10 +483,8 @@ export class VersolaUserRecord extends LitElement {
 
       .dc.h,
       .app.h {
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -553,21 +552,6 @@ export class VersolaUserRecord extends LitElement {
       }
 
       /* Editors and dialogs. */
-      .form-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: var(--spacing-xl);
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
       .form-grid {
         display: grid;
         gap: var(--spacing-lg);
@@ -678,10 +662,8 @@ export class VersolaUserRecord extends LitElement {
         .app [data-label]::before {
           content: attr(data-label) ': ';
           color: var(--text-secondary);
-          font-size: var(--text-xs);
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.08em;
+          font-size: var(--text-sm);
+          font-weight: 500;
         }
 
         .app .revoke {
@@ -789,6 +771,7 @@ export class VersolaUserRecord extends LitElement {
         }
       }
     `,
+    pageHeadStyles,
   ];
 
   /** A dialog is modal (Esc, focus trap, backdrop): the native element does that once it is shown. */
@@ -1663,11 +1646,11 @@ export class VersolaUserRecord extends LitElement {
 
   private renderEditorHeader(title: string, user: User) {
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">${title}</h1>
+          <div class="title-stack page-head-text">
+            <h1>${title}</h1>
             <div class="entity-id-meta">${userLabel(user)}${userDisplayName(user) ? html` · ${user.id}` : nothing}</div>
           </div>
         </div>

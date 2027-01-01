@@ -28,7 +28,7 @@ export function resolveTokens(theme: ThemeRecord, presets: ThemePreset[]): Resol
   return base ? { ...base, ...(theme.tokens.overrides ?? {}) } : undefined;
 }
 
-/** What a built-in theme sets, for the line under the picker: `Brand #155e75, soft corners, bold page, glow background`.
+/** What a built-in theme sets, for the line under the picker: `Brand #0f4450, soft corners, bold page, glow background`.
  *  A built-in theme has no colour scheme of its own: the scheme is the visitor's (Auto) or the theme's Colour scheme control. */
 export function presetHint(tokens: ResolvedThemeTokens): string {
   const corners = { round: 'round', soft: 'soft', sharp: 'sharp' }[tokens.shape] ?? tokens.shape;
@@ -47,6 +47,7 @@ export function joinNames(names: string[]): string {
 }
 
 export interface ThemeEditState {
+  /** Empty for a theme that is CSS alone. */
   base: string;
   overrides: ThemeOverrides;
   variables: Record<string, VariableValue>;
@@ -65,7 +66,7 @@ export function unsavedNames(saved: ThemeEditState, now: ThemeEditState): string
   if (saved.base !== now.base) names.push('base theme');
   for (const key of ORDER) if (saved.overrides[key] !== now.overrides[key]) names.push(LONG[key]);
   if (!sameVariables(saved.variables, now.variables)) names.push('token overrides');
-  if (saved.css !== now.css) names.push('custom CSS');
+  if (saved.css !== now.css) names.push(now.base === '' ? 'CSS' : 'custom CSS');
   return names;
 }
 

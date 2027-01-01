@@ -10,7 +10,7 @@ describe('theme summary', () => {
   });
 
   it('lays the overrides over the base', () => {
-    const presets = [{ id: 'versola', title: {}, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } as const }];
+    const presets = [{ id: 'versola', title: {}, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } as const }];
     expect(resolveTokens({ id: 'a', css: '', tenantId: null, tokens: { base: 'versola', overrides: { brand: '#ff0000' } } }, presets)?.brand).toBe('#ff0000');
     expect(resolveTokens({ id: 'a', css: '', tenantId: null }, presets)).toBeUndefined();
     expect(resolveTokens({ id: 'a', css: '', tenantId: null, tokens: { base: 'gone' } }, presets)).toBeUndefined();
@@ -33,6 +33,7 @@ describe('theme summary', () => {
     expect(unsavedNames(saved, saved)).toEqual([]);
     expect(unsavedNames(saved, { base: 'studio', overrides: { brand: '#222222', shape: 'sharp' as const }, variables: { '--rs': '8px' }, css: 'x{}' }))
       .toEqual(['base theme', 'brand colour', 'shape', 'token overrides', 'custom CSS']);
+    expect(unsavedNames({ ...saved, base: '', overrides: {} }, { ...saved, base: '', overrides: {}, css: 'x{}' })).toEqual(['CSS']);
     expect(unsavedNames({ ...saved, variables: { '--rs': '8px' } }, { ...saved, variables: { '--rs': ' 8px ' } })).toEqual([]);
   });
 

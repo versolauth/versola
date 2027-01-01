@@ -1,6 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, query, state } from 'lit/decorators.js';
 import { theme, resetStyles } from '../styles/theme';
+import { shellStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles } from '../styles/components';
 import { statusIcon } from '../components/status-icon';
 import { watchSystemTheme } from '../utils/theme';
@@ -55,29 +56,19 @@ export class VersolaPartnerConsole extends LitElement {
     theme,
     bannerStyles,
     buttonStyles,
+    shellStyles,
     css`
       :host { display: block; min-height: 100vh; background: var(--bg-page); color: var(--text-primary); }
-      .app-layout { display: flex; min-height: 100vh; }
       .app-splash { display: flex; align-items: center; justify-content: center; min-height: 100vh; animation: splash-fade-in 0.4s ease both; }
       @keyframes splash-fade-in { from { opacity: 0; } to { opacity: 1; } }
       @media (prefers-reduced-motion: reduce) { .app-splash { animation: none; } }
-      .main-content {
-        flex: 1 1 auto;
-        padding: 2rem;
-        padding-right: calc(2rem + var(--panel-inset, 0rem));
-        transition: padding-right 0.15s ease;
-        max-width: 1400px;
-        min-width: 0;
-      }
       .main-content:focus-visible { outline: none; animation: focus-flash 0.6s ease-out; }
       @keyframes focus-flash { from { box-shadow: inset 0 0 0 2px var(--accent); } to { box-shadow: inset 0 0 0 2px transparent; } }
       @media (prefers-reduced-motion: reduce) {
-        .main-content { transition: none; }
         .main-content:focus-visible { animation: none; outline: 2px solid var(--accent); outline-offset: -2px; }
       }
       .nav-backdrop { display: none; }
       @media (max-width: 768px) {
-        .main-content { padding: 1rem; }
         .nav-backdrop.visible { display: block; position: fixed; inset: 0; z-index: var(--z-backdrop); background: var(--backdrop); }
       }
       .load-error { max-width: 32rem; margin: 10vh auto; padding: var(--spacing-lg); }

@@ -83,6 +83,14 @@ test('a remembered change that the operator has applied stops showing as waiting
   expect(await page.evaluate(() => localStorage.getItem('versola-partner-profile-approval:pilot-pay'))).toBeNull();
 });
 
+test('on a phone the title of an editor follows the menu button', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await loadPartnerApp(page, { path: `${settingsPath}&edit=contacts` });
+  const title = (await page.getByRole('heading', { level: 1, name: 'Edit contacts' }).boundingBox())!;
+  const menu = (await page.getByRole('button', { name: 'Open navigation menu' }).boundingBox())!;
+  expect(title.x - (menu.x + menu.width)).toBeLessThan(24);
+});
+
 test('contacts save at once; the defaults are capped by the operator', async ({ page }) => {
   const api = await loadPartnerApp(page, { path: `${settingsPath}&edit=contacts` });
   await expect(page.getByRole('heading', { level: 1, name: 'Edit contacts' })).toBeVisible();

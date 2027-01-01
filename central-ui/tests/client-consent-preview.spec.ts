@@ -86,12 +86,12 @@ test('choosing an override asks central for the client\'s effective stylesheet a
   expect(last).toEqual({ tokens: { base: 'fintech', overrides: { shape: 'sharp' } }, css: 'MONEY-CSS', overrides: { shape: 'round' } });
 });
 
-test('a theme with only custom CSS is rendered without tokens, with the overrides on top', async ({ page }) => {
+test('a theme with only custom CSS is rendered as that CSS alone, without the overrides of the client', async ({ page }) => {
   const api = await loadAdminApp(page, { path: clientsPath, state: stateWith({}, { ...partnerClient, theme: 'css-only', themeOverrides: { brand: '#112233' } }) });
   await openBranding(page);
   await expect.poll(async () => srcdoc(page)).toContain('CSS-ONLY');
 
-  expect(renders(api)[0]).toEqual({ css: 'CSS-ONLY', overrides: { brand: '#112233' } });
+  expect(renders(api)[0]).toEqual({ css: 'CSS-ONLY' });
   expect(await srcdoc(page)).not.toContain('BASE-STYLESHEET');
 });
 
