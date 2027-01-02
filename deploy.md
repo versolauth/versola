@@ -758,7 +758,11 @@ What breaks, and how to migrate:
 
 Security implication: **the edge's certificate private key becomes the most sensitive key of the
 deployment.** Whoever holds it can call `/userinfo` as that edge, for any token of the tenants its group
-serves (every edge of a group serves the same tenants), with no proof of possession: that is the blast radius of a stolen edge certificate. What limits
+serves (every edge of a group serves the same tenants), with no proof of possession. Where an edge of the operator
+relays client certificates (`/relayed` on this listener, served wherever `edge-trusted-certificates` is set), the same
+key also presents the certificate of any certificate client of those tenants that name no `mtlsCertificateHeader`,
+without holding that client's key, until the edge's permission is withdrawn in central
+(`PUT /configuration/edges/client-certificate-relay`). That is the blast radius of a stolen edge certificate. What limits
 it: the edge CA must be dedicated (never the CA that issues clients' certificates: a client whose issuer
 can sign `urn:versola:edge:<id>` could otherwise impersonate an edge, which is why `auth` checks the issuer
 and not only the name; `docker-local` has a single CA and relies on central refusing to issue a client such
@@ -1519,7 +1523,8 @@ additive: no existing client, route or key changes (central gets one migration, 
    closes the chain; the chain ends at `max-age` whatever is asked; and the certificate carries the registered
    subject, never one the caller names.
 3. **Register the client** with `estEnrollment: true` (web and service clients; `authMethod` `tls_client_auth`;
-   the tenant must set `mtlsCertificateHeader`, as for any `tls_client_auth` client). It holds no certificate yet.
+   the tenant must set `mtlsCertificateHeader` or be served by a group of the operator's edges, as for any
+   `tls_client_auth` client). It holds no certificate yet.
    The certificate's subject is the client's `mtlsAuth`, or `CN=<client>,OU=<tenant>,O=Versola` where it names none;
    it is never taken from a request, and stays the same across renewals.
 4. **Create a one-time token** with `POST /configuration/clients/est/enrollment-tokens?clientId=<id>` (24 hours

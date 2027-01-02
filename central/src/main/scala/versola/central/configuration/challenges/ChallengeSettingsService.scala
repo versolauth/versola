@@ -28,6 +28,11 @@ trait ChallengeSettingsService:
   /** Whether a certificate of the tenant's client can reach a cell through the edges that serve the tenant: the other place,
     * besides [[getMtlsCertificateHeader]], it can come from. True of a tenant that a group of the operator's own edges serves: a partner's edge never relays. */
   def acceptsRelayedClientCertificates(tenantId: TenantId): Task[Boolean]
+
+  /** The tenants whose settings name a certificate header of their own proxy, read from the repository: the cells are
+    * told from this which tenants take nothing an edge relays, and a header written a moment ago must not read as
+    * absent, which the cache would allow. */
+  def tenantsWithCertificateHeader: Task[Set[TenantId]]
   def upsertSettings(record: ChallengeSettingsRecord): Task[Unit]
 
   /** Merges `patch` into the tenant's stored settings and writes the result, under the same rules as
@@ -131,6 +136,9 @@ object ChallengeSettingsService:
       tenants.getAll.map(_.find(_.id == tenantId).flatMap(_.edgeGroupId)).flatMap:
         case Some(groupId) => edgeGroups.find(groupId).map(_.exists(_.kind == EdgeGroupKind.FirstParty))
         case None => ZIO.succeed(false)
+
+    override def tenantsWithCertificateHeader: Task[Set[TenantId]] =
+      repository.getAll.map(_.collect { case settings if settings.mtlsCertificateHeader.isDefined => settings.tenantId }.toSet)
 
     override def getAllSettings: Task[Vector[ChallengeSettingsRecord]] =
       cache.get

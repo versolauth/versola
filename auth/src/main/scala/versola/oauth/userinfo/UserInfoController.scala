@@ -88,11 +88,13 @@ object UserInfoController extends Controller:
         _ <- Observability.setUserId(userId.toString)
 
         relayed <- RelayedCaller.get
-        // An edge that relays speaks for the client's connection, not for the token: the tenant has to take its word, and
-        // the holder's own proofs below are checked as for any client. Asked of every token, bound or not.
+        // An edge that relays speaks for the client's connection, not for the token: it has to be one that may speak for
+        // this client (`RelayedCaller.serves`), and the holder's own proofs below are checked as for any client. Asked of
+        // every token, bound or not.
         _ <- ZIO.foreachDiscard(relayed): caller =>
-          ZIO.serviceWithZIO[OAuthConfigurationService](_.find(token.clientId)).flatMap: client =>
-            ZIO.fail(UserInfoError.InvalidToken).unless(client.exists(found => caller.mayRelayFor(found.tenantId)))
+          ZIO.serviceWithZIO[OAuthConfigurationService]: clients =>
+            (clients.find(token.clientId) <*> clients.getMtlsCertificateSource(token.clientId)).flatMap: (client, source) =>
+              ZIO.fail(UserInfoError.InvalidToken).unless(client.exists(caller.serves(_, ownTerminator = source.isDefined)))
         trustedEdge <- if relayed.isDefined then ZIO.none else trustedEdgeOf(request, token.clientId)
         _ <- trustedEdge match
           // Edge already verified the holder at its own boundary (see `trustedEdgeOf`): the

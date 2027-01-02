@@ -168,7 +168,7 @@ object ClientAuthentication:
 
   /** The tenant of the client does not take a certificate from the edge that relayed the request. Said of the tenant and
     * not of the certificate: nothing about the certificate was wrong. */
-  private val TenantDoesNotAcceptRelay = "the client's tenant does not accept a client certificate relayed by this edge"
+  private val TenantDoesNotAcceptRelay = "this edge may not relay a client certificate for this client"
 
   class Impl(
       oauthClientService: OAuthConfigurationService,
@@ -185,25 +185,37 @@ object ClientAuthentication:
     ): IO[String, Option[ClientCertificate]] =
       val clientId = credentials.clientId
 
-      (RelayedCaller.get <*> oauthClientService.find(clientId)).flatMap:
+      (RelayedCaller.get <*> oauthClientService.find(clientId)).flatMap: (relayed, found) =>
         // Before anything is read or checked, and whether or not this client needs a certificate: a request an edge
-        // relayed is refused for a tenant that does not take that edge's word, a client with a secret included.
-        // Otherwise the relayed endpoints would be a second way in for every client the edge's tenants never agreed to.
-        case (Some(caller), Some(client)) if !caller.mayRelayFor(client.tenantId) =>
-          ZIO.fail(TenantDoesNotAcceptRelay)
-        case (_, Some(client)) if relevance.appliesTo(client) =>
-          readCertificate(request, clientId)
-        case _ =>
-          ZIO.none
+        // relayed is refused for a client that edge may not speak for, a client with a secret included. Otherwise the
+        // relayed endpoints would be a second way in for every client of a tenant that has a terminator of its own.
+        refusesRelay(relayed, found).flatMap:
+          case true => ZIO.fail(TenantDoesNotAcceptRelay)
+          case false =>
+            found match
+              case Some(client) if relevance.appliesTo(client) => readCertificate(request, clientId)
+              case _ => ZIO.none
 
     override def certificateForClient(
         request: Request,
         clientId: ClientId,
     ): IO[String, Option[ClientCertificate]] =
       (RelayedCaller.get <*> oauthClientService.find(clientId)).flatMap:
-        case (Some(caller), client) if !client.exists(found => caller.mayRelayFor(found.tenantId)) =>
-          ZIO.fail(TenantDoesNotAcceptRelay)
-        case _ => readCertificate(request, clientId)
+        // here an unknown client is refused too: there is nobody the edge could be speaking for
+        case (Some(_), None) => ZIO.fail(TenantDoesNotAcceptRelay)
+        case (relayed, found) =>
+          refusesRelay(relayed, found).flatMap:
+            case true => ZIO.fail(TenantDoesNotAcceptRelay)
+            case false => readCertificate(request, clientId)
+
+    /** Whether the request came through an edge that may not speak for this client ([[RelayedCaller.serves]]). A request
+      * that was not relayed is never refused here, and neither is one for a client this cell does not know: nothing is
+      * read for it anyway. */
+    private def refusesRelay(relayed: Option[RelayedCaller], found: Option[OAuthClientRecord]): UIO[Boolean] =
+      (relayed, found) match
+        case (Some(caller), Some(client)) =>
+          oauthClientService.getMtlsCertificateSource(client.id).map(source => !caller.serves(client, ownTerminator = source.isDefined))
+        case _ => ZIO.succeed(false)
 
     /** Three sources. A certificate an edge relayed comes first, then the TLS session, then the tenant's header.
       *
@@ -238,10 +250,10 @@ object ClientAuthentication:
               ZIO.fail("the certificate names an edge and is older than that edge's certificates may be")
                 .whenZIO(edgeTrust.outOfUse(x509)).as(Some(ClientCertificate.of(x509)))
             case _ =>
-              (oauthClientService.getMtlsCertificateSource(clientId) <*> takesRelayedCertificates(clientId)).flatMap: (source, relayedOnly) =>
-                // A tenant that takes its clients' certificates from the edges that serve it has no terminator of its
-                // own, so a header naming one is not read for it. Central refuses to store both; this holds here too.
-                source.filterNot(_ => relayedOnly).flatMap(s => request.headers.get(s.header).map(_ -> s.encoding)) match
+              // The header of the tenant's own terminator, where the tenant names one. Such a tenant takes nothing an
+              // edge relays ([[RelayedCaller.serves]]), so the two sources never hold for one tenant.
+              oauthClientService.getMtlsCertificateSource(clientId).flatMap: source =>
+                source.flatMap(s => request.headers.get(s.header).map(_ -> s.encoding)) match
                   case None =>
                     ZIO.none
                   case Some((headerValue, encoding)) =>
@@ -250,11 +262,6 @@ object ClientAuthentication:
                         ZIO.logWarning(s"Couldn't parse the client certificate of $clientId: $reason"),
                       )
                       .asSome
-
-    private def takesRelayedCertificates(clientId: ClientId): UIO[Boolean] =
-      oauthClientService.find(clientId).flatMap:
-        case Some(client) => edgeTrust.acceptsRelayed(client.tenantId)
-        case None => ZIO.succeed(false)
 
     override def authenticate(
         credentials: ClientCredentials,

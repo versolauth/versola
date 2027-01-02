@@ -143,8 +143,9 @@ components:
         taken for an edge's. An edge that ends the client's TLS and relays the client's certificate
         (the `/relayed/userinfo` path of the mutual-TLS listener, RFC 9440 `Client-Cert`; see the token
         endpoint) is not that exception: the relayed certificate is the one a certificate-bound token is
-        checked against, a key-bound token still needs its proof, and a token of a tenant that does not
-        accept relayed certificates is refused (`invalid_token`). The header is the
+        checked against, a key-bound token still needs its proof, and a token of a client the edge may
+        not relay for (its tenant names a certificate header of its own, or the edge does not serve it) is
+        refused (`invalid_token`). The header is the
         only place the token is read from: a form body (RFC 6750 §2.2) or a query parameter is
         not, and a request that carries the token only there is answered with `invalid_request`.
 

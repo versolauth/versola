@@ -3,9 +3,10 @@
 --
 -- `edge_certificate_relays`: what an operator decided about an edge handing such certificates over, one row per edge
 -- decided about. No row is an edge nobody decided about: it relays if it is the operator's own, and a partner's never
--- does. A deleted edge takes its row with it, so an edge registered again under the same id starts undecided.
+-- does. Deliberately no reference to `edges`: a permission withdrawn from an id stays withdrawn when the edge is deleted
+-- and registered again under the same id, which is how an edge is rebuilt.
 CREATE TABLE edge_certificate_relays (
-    edge_id                    TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
+    edge_id                    TEXT PRIMARY KEY,
     relays_client_certificates BOOLEAN NOT NULL
 );
 

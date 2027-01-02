@@ -215,6 +215,17 @@ object RelayedCertificatesSpec extends ZIOSpecDefault:
         for outcome <- send(request("/relayed/token", Some(relayingEdge), Some(partnerEdge)))
         yield assertTrue(outcome.response.status == Status.Unauthorized, outcome.callers.isEmpty)
       },
+      test("a certificate of a client anchor that names an edge group is not a client certificate either") {
+        val named = TestCertificates.generate(
+          subject = "CN=a-client",
+          issuer = Some(clientCa),
+          uris = List(EdgeIdentityNames.groupUri("partner-acme")),
+        ).certificate
+        for
+          refused <- send(request("/relayed/token", Some(relayingEdge), Some(named)))
+          control <- send(request("/relayed/token", Some(relayingEdge), Some(client)))
+        yield assertTrue(refused.response.status == Status.Unauthorized, refused.callers.isEmpty, control.response.status == Status.Ok)
+      },
     ),
     suite("the field on the direct endpoints")(
       test("is refused, from a client and from an edge alike, and the endpoint does not run") {

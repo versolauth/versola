@@ -164,6 +164,13 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       verify = (_, relay) => ZIO.succeed(assertTrue(relay.setEdge.calls == List((edgeId, true)))),
     ),
     testCase(
+      description = "the permission of an edge is withdrawn, as the body says",
+      request = put(edgeUrl, SetEdgeClientCertificateRelayRequest(relaysClientCertificates = false).toJson),
+      expectedStatus = Status.NoContent,
+      setup = _.setEdge.succeedsWith(Some(())),
+      verify = (_, relay) => ZIO.succeed(assertTrue(relay.setEdge.calls == List((edgeId, false)))),
+    ),
+    testCase(
       description = "a bound is put at the latest certificate when the body asks for that, and the answer says where",
       request = put(boundUrl, """{"fromLatestCertificate":true}"""),
       expectedStatus = Status.Ok,

@@ -67,8 +67,8 @@ object ClientAnchorTrust:
       material <- read(anchorsPath, edgeIssuersPath, intermediatesPath)
       _ <- ZIO.fail(
         IllegalArgumentException(
-          s"mutual-tls.trusted-certificates ($anchorsPath) holds no certificate besides the edge issuers: " +
-            "a relayed client certificate needs a client CA that is not an edge CA",
+          s"the client trust anchors ($anchorsPath) hold no certificate besides the edge issuers: " +
+            "a client certificate to relay needs a client CA that is not an edge CA",
         ),
       ).when(requireClientAnchor && material.manager.isEmpty)
       now <- Clock.instant

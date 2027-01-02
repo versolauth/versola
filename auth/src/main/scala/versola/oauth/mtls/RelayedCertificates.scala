@@ -92,6 +92,12 @@ object RelayedCertificates:
                 // which edge vouched for the certificate is part of every line a relayed request leaves, refused or served
                 Observability.setRelayedBy(relayer.edgeId) *> (ClientCertHeader.read(request.headers) match
                   case Left(problem) => senderFault(edge = relayer.edgeId, code = problem.code)
+                  // A certificate that names an edge or an edge group is an edge's credential, presented by the edge
+                  // itself on its own connection. Relayed, it is nobody's, whichever issuer signed it: the check of the
+                  // anchors refuses those of the edge issuers this cell names, and this holds for one it no longer names.
+                  case Right(certificate) if EdgeCertificateTrust.namesEdgeIdentity(certificate) =>
+                    AuthMetrics.clientCertificateRelayed(edge = relayer.edgeId, outcome = Untrusted) *>
+                      untrusted(userInfo, "the certificate names an edge identity")
                   case Right(certificate) =>
                     ZIO.serviceWithZIO[ClientAnchorTrust](_.check(certificate)).flatMap:
                       case Left(reason) =>

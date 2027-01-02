@@ -40,14 +40,18 @@ trait ClientCertificateRelayRepositorySpec extends DatabaseSpecBase[ClientCertif
           all <- env.relays.edges
         yield assertTrue(all == Vector(EdgeCertificateRelay(edgeId, relaysClientCertificates = false)))
       },
-      test("an edge deleted and registered again under the same id starts without the permission") {
+      test("a decision stays when its edge is deleted, and holds for an edge registered again under the same id") {
         for
           _ <- edge(env, edgeId)
-          _ <- env.relays.storeEdge(EdgeCertificateRelay(edgeId, relaysClientCertificates = true))
+          _ <- env.relays.storeEdge(EdgeCertificateRelay(edgeId, relaysClientCertificates = false))
           _ <- env.edges.deleteEdge(edgeId)
+          gone <- env.relays.edges
           _ <- edge(env, edgeId)
-          all <- env.relays.edges
-        yield assertTrue(all.isEmpty)
+          again <- env.relays.edges
+        yield assertTrue(
+          gone == Vector(EdgeCertificateRelay(edgeId, relaysClientCertificates = false)),
+          again == Vector(EdgeCertificateRelay(edgeId, relaysClientCertificates = false)),
+        )
       },
       test("a bound is read back for its edge only, replaced by a later one and gone once removed") {
         for

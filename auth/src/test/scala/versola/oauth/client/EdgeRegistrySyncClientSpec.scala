@@ -45,7 +45,7 @@ object EdgeRegistrySyncClientSpec extends ZIOSpecDefault:
         )),
       )
     },
-    test("reads what central says of relaying: the permission, the bound on certificates and the tenants that consent") {
+    test("reads what central says of relaying: the permission, the bound on certificates and the tenants relayed for") {
       for
         _ <- respondWith(
           """{"edges":[{"id":"edge-1","tenantIds":["tenant-a","tenant-b"],"relaysClientCertificates":true,""" +

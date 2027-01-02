@@ -18,5 +18,5 @@ object PostgresClientCertificateRelayRepositorySpec extends PostgresSpec, Client
 
   override def beforeEach(env: ClientCertificateRelayRepositorySpec.Env) =
     ZIO.serviceWithZIO[TransactorZIO] { xa =>
-      xa.connect(sql"TRUNCATE TABLE edges, tenants, edge_certificate_bounds RESTART IDENTITY CASCADE".update.run())
+      xa.connect(sql"TRUNCATE TABLE edges, tenants, edge_certificate_bounds, edge_certificate_relays RESTART IDENTITY CASCADE".update.run())
     }.unit

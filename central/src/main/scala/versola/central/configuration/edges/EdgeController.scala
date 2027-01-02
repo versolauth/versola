@@ -299,8 +299,9 @@ object EdgeController extends AuditedController:
         tenants <- ZIO.serviceWithZIO[TenantRepository](_.getAll)
         relay <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
         // A tenant whose own TLS terminator names the certificate in a header takes it from there and from nowhere else.
-        ownTerminator <- ZIO.serviceWithZIO[ChallengeSettingsService](_.getAllSettings)
-          .map(_.collect { case settings if settings.mtlsCertificateHeader.isDefined => settings.tenantId }.toSet)
+        // Read from the database like the rest of this answer; if it cannot be read there is no answer, and a cell keeps
+        // what it last heard.
+        ownTerminator <- ZIO.serviceWithZIO[ChallengeSettingsService](_.tenantsWithCertificateHeader)
         response = GetEdgesRegistryResponse(
           edges = edges.filter(_.groupKind == EdgeGroupKind.FirstParty).map: edge =>
             val served = tenants.filter(_.edgeGroupId.contains(edge.groupId)).map(_.id).toList
@@ -328,8 +329,8 @@ object EdgeController extends AuditedController:
         state <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
       yield Response.json(
         ClientCertificateRelayResponse(
-          // every registered edge, and every id a bound is still held for
-          edges = (registered ++ state.bounds.keys).distinct.sorted.map(edgeId =>
+          // every registered edge, and every id a bound or a decision is still held for
+          edges = (registered ++ state.bounds.keys ++ state.edges.map(_.edgeId)).distinct.sorted.map(edgeId =>
             EdgeClientCertificateRelay(
               edgeId = edgeId,
               registered = registered.contains(edgeId),

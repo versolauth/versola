@@ -59,6 +59,23 @@ object ClientCertificateRelayServiceSpec extends UnitSpecBase:
           env.repository.storeEdge.calls == List(EdgeCertificateRelay(edgeId, relaysClientCertificates = true)),
         )
       },
+      test("withdraws the permission of a first-party edge, and of a partner's edge alike: a withdrawal is never refused") {
+        val first = Env()
+        val partner = Env()
+        for
+          _ <- first.edges.findFresh.succeedsWith(Some(edge(EdgeGroupKind.FirstParty)))
+          _ <- first.repository.storeEdge.succeedsWith(())
+          _ <- partner.edges.findFresh.succeedsWith(Some(edge(EdgeGroupKind.Partner)))
+          _ <- partner.repository.storeEdge.succeedsWith(())
+          withdrawn <- first.service.setEdge(edgeId, relaysClientCertificates = false)
+          ofPartner <- partner.service.setEdge(edgeId, relaysClientCertificates = false)
+        yield assertTrue(
+          withdrawn == Some(()),
+          ofPartner == Some(()),
+          first.repository.storeEdge.calls == List(EdgeCertificateRelay(edgeId, relaysClientCertificates = false)),
+          partner.repository.storeEdge.calls == List(EdgeCertificateRelay(edgeId, relaysClientCertificates = false)),
+        )
+      },
       test("refuses the permission to a partner's edge, and stores nothing") {
         val env = Env()
         for

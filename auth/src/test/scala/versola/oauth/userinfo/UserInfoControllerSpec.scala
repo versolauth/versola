@@ -169,7 +169,8 @@ object UserInfoControllerSpec extends UnitSpecBase:
       oAuthConfigurationSetup: Stub[OAuthConfigurationService] => UIO[Unit] = service =>
         service.find.succeedsWith(Some(client1)) *> service.get.succeedsWith(client1) *>
           service.requireDpopNonce.succeedsWith(false) *>
-          service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms),
+          service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms) *>
+          service.getMtlsCertificateSource.succeedsWith(None),
       // RFC 8705 §3: what the tenant's proxy forwarded for the token's client. `None` is a
       // tenant that forwards nothing, which is what every test of an unbound token is.
       clientAuthenticationSetup: Stub[ClientAuthentication] => UIO[Unit] =
@@ -822,7 +823,7 @@ object UserInfoControllerSpec extends UnitSpecBase:
               relayedBy = Some(relayedFor(Set(tenantId1))),
             ),
             userInfoTestCase(
-              description = "refuse a certificate-bound token of a tenant that does not accept the edge's relaying",
+              description = "refuse a certificate-bound token of a tenant the edge does not relay for",
               request = bearer(token(x5t = Some(boundThumbprint1)), Some(edgeCertificate)),
               expectedStatus = Status.Unauthorized,
               edgeTrust = trustingEdges,
@@ -840,8 +841,23 @@ object UserInfoControllerSpec extends UnitSpecBase:
               verify = refusedWith("invalid_token"),
               relayedBy = Some(relayedFor(Set.empty)),
             ),
+            // The cell's own settings of the tenant decide, whatever central's list of relayed tenants says.
             userInfoTestCase(
-              description = "serve an unbound token of a tenant that accepts it",
+              description = "refuse a token of a tenant that names a certificate header of its own proxy, though the edge relays for it",
+              request = bearer(token(), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              oAuthConfigurationSetup = service =>
+                service.find.succeedsWith(Some(client1)) *> service.get.succeedsWith(client1) *>
+                  service.requireDpopNonce.succeedsWith(false) *>
+                  service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms) *>
+                  service.getMtlsCertificateSource.succeedsWith(Some(TestEnvConfig.nginxCertificateSource)),
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_token"),
+              relayedBy = Some(relayedFor(Set(tenantId1))),
+            ),
+            userInfoTestCase(
+              description = "serve an unbound token of a tenant the edge relays for",
               request = bearer(token(), Some(edgeCertificate)),
               expectedStatus = Status.Ok,
               setup = _.getUserInfo.succeedsWith(userInfoResponse),

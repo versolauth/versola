@@ -237,14 +237,6 @@ object EdgeCertificateTrustSpec extends UnitSpecBase:
             .relayerOf(issuedBy(edgeIssuer, edgeOne))
         yield assertTrue(relayer == Left(RelayRefusal.NotPermitted))
       },
-      test("a tenant accepts relayed certificates when some edge central lists relays for it") {
-        val trust = relaying(relayEdge)
-        for
-          accepting <- trust.acceptsRelayed(tenantA)
-          other <- trust.acceptsRelayed(TenantId("tenant-b"))
-          none <- EdgeCertificateTrust.none.acceptsRelayed(tenantA)
-        yield assertTrue(accepting, !other, !none)
-      },
     ),
     suite("loading the issuers")(
       test("reads authorities from a PEM file") {

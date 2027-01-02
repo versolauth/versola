@@ -3702,7 +3702,7 @@ paths:
       operationId: getClientCertificateRelay
       responses:
         '200':
-          description: Every registered edge and every id a certificate bound is held for.
+          description: Every registered edge and every id a certificate bound or a decision is held for.
           content:
             application/json:
               schema:
@@ -3714,7 +3714,8 @@ paths:
       summary: Decide whether an edge may relay client certificates
       description: |
         `relaysClientCertificates: false` withdraws the permission of one edge of the operator to hand client certificates to
-        cells, `true` gives it back. An edge nothing was stored for relays if it is the operator's. Only an edge of the operator
+        cells, `true` gives it back. An edge nothing was stored for relays if it is the operator's. The decision belongs to
+        the id: it stays when the edge is deleted and holds for an edge registered under the same id later. Only an edge of the operator
         can be permitted (`422` for an edge of a partner's group). Cells pick a change up with their next refresh of the edge registry.
       operationId: setEdgeClientCertificateRelay
       parameters:

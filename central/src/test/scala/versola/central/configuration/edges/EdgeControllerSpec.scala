@@ -84,7 +84,7 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         certificates = stub[EdgeCertificateRepository]
         relayService = stub[ClientCertificateRelayService]
         challengeSettings = stub[ChallengeSettingsService]
-        _ <- challengeSettings.getAllSettings.succeedsWith(Vector.empty)
+        _ <- challengeSettings.tenantsWithCertificateHeader.succeedsWith(Set.empty)
         _ <- partners.getAll.succeedsWith(owner.toVector)
         _ <- relayService.state.succeedsWith(
           ClientCertificateRelayService.State(edges = Vector.empty, bounds = Map.empty, latestNotBefore = Map.empty),
@@ -149,7 +149,7 @@ object EdgeControllerSpec extends ZIOSpecDefault, ZIOStubs:
         certificates = stub[EdgeCertificateRepository]
         relayService = stub[ClientCertificateRelayService]
         challengeSettings = stub[ChallengeSettingsService]
-        _ <- challengeSettings.getAllSettings.succeedsWith(ownTerminator.toVector.map(settingsWithHeader))
+        _ <- challengeSettings.tenantsWithCertificateHeader.succeedsWith(ownTerminator)
         _ <- partners.getAll.succeedsWith(Vector.empty)
         _ <- relayService.state.succeedsWith(relay)
         _ <- certificates.latest.succeedsWith(Map.empty)

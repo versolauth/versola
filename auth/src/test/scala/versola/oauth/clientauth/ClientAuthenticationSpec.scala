@@ -404,7 +404,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
     },
   )
 
-  // A request an edge relayed (`RelayedCaller`): the certificate is the one the edge handed over, and the tenant has to accept it.
+  // A request an edge relayed (`RelayedCaller`): the certificate is the one the edge handed over, and the edge has to be one that may speak for the client.
   private val relayedTenant = TestEnvConfig.mtlsClient(clientId).tenantId
   private val relayedCertificate = TestCertificates.generate(subject = "CN=relayed-client")
   private val edgeSession = TestCertificates.generate(subject = "CN=edge-1")
@@ -468,7 +468,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
         other.map(_.thumbprint) == Some(ClientCertificate.of(relayedCertificate.certificate).thumbprint),
       )
     },
-    test("a client of a tenant that does not accept the edge's relaying is refused, whatever it authenticates with") {
+    test("a client of a tenant the edge does not relay for is refused, whatever it authenticates with") {
       val otherTenants = Set(TenantId("some-other-tenant"))
       def refused(client: OAuthClientRecord) =
         val (_, auth) = rig(Some(client))
@@ -493,7 +493,7 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
         withAssertion <- refused(assertionClient)
       yield assertTrue(certificateClient, withSecret, withAssertion)
     },
-    test("a client with a secret of a tenant that does accept it is served, and no certificate is read for it") {
+    test("a client with a secret of a tenant the edge relays for is served, and no certificate is read for it") {
       val (_, auth) = rig(Some(secretClient))
       RelayedCaller.duringForTest(relayedFor(Set(secretClient.tenantId))):
         auth.certificate(
@@ -509,19 +509,56 @@ object ClientAuthenticationSpec extends ZIOSpecDefault, ZIOStubs:
         auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), clientId).either
       .map(read => assertTrue(read.isLeft))
     },
-    // Central refuses to store both; a cell that somehow holds both still reads one source only.
-    test("the header of a tenant's own proxy is not read for a tenant that takes its certificates from edges") {
-      val request = connectionRequest(None).addHeader("ssl-client-cert", TestEnvConfig.escapedClientCertificatePem)
-      def read(edgeTrust: EdgeCertificateTrust) =
-        rig(
-          Some(TestEnvConfig.mtlsClient(clientId)),
-          certificateSource = Some(TestEnvConfig.nginxCertificateSource),
-          edgeTrust = edgeTrust,
-        )._2.certificate(request, ClientIdWithSecret(clientId, None), CertificateRelevance.Authentication)
+    // One source for a tenant, decided by what this cell itself knows of the tenant: central's list of relayed tenants
+    // arrives by another cache and may lag behind a header that was just set.
+    test("a client of a tenant that names a header of its own proxy is refused on a relayed request, though central lists the tenant") {
+      def read(certificateSource: Option[MtlsCertificateSource]) =
+        val (_, auth) = rig(Some(TestEnvConfig.mtlsClient(clientId)), certificateSource = certificateSource)
+        RelayedCaller.duringForTest(relayedFor(Set(relayedTenant))):
+          for
+            authentication <- auth.certificate(
+              connectionRequest(Some(edgeSession.certificate)),
+              ClientIdWithSecret(clientId, None),
+              CertificateRelevance.Authentication,
+            ).either
+            holder <- auth.certificateForClient(connectionRequest(Some(edgeSession.certificate)), clientId).either
+          yield (authentication.isRight, holder.isRight)
       for
-        relayedOnly <- read(relayingFor(Set(relayedTenant)))
-        anotherTenant <- read(relayingFor(Set(TenantId("some-other-tenant"))))
-      yield assertTrue(relayedOnly.isEmpty, anotherTenant.map(_.subjectDn) == Some(TestEnvConfig.clientCertificateSubjectDn))
+        ownTerminator <- read(Some(TestEnvConfig.nginxCertificateSource))
+        noHeader <- read(None)
+      yield assertTrue(ownTerminator == (false, false), noHeader == (true, true))
+    },
+    test("the header of a tenant's own proxy is read whatever central lists of relaying") {
+      val request = connectionRequest(None).addHeader("ssl-client-cert", TestEnvConfig.escapedClientCertificatePem)
+      rig(
+        Some(TestEnvConfig.mtlsClient(clientId)),
+        certificateSource = Some(TestEnvConfig.nginxCertificateSource),
+        edgeTrust = relayingFor(Set(relayedTenant)),
+      )._2.certificate(request, ClientIdWithSecret(clientId, None), CertificateRelevance.Authentication)
+        .map(read => assertTrue(read.map(_.subjectDn) == Some(TestEnvConfig.clientCertificateSubjectDn)))
+    },
+    // Such a client authenticates with the edge's own certificate on the cell's listener; a certificate relayed for it
+    // would let the holder of an edge's key present it without the client's key.
+    test("a native app behind an edge is refused on a relayed request, and served on the edge's own connection") {
+      val native = TestEnvConfig.mtlsClient(clientId).copy(applicationType = ApplicationType.native)
+      val (_, auth) = rig(Some(native))
+      for
+        relayed <- RelayedCaller.duringForTest(relayedFor(Set(native.tenantId))):
+          auth.certificate(
+            connectionRequest(Some(edgeSession.certificate)),
+            ClientIdWithSecret(clientId, None),
+            CertificateRelevance.Authentication,
+          ).either
+        direct <- auth.certificate(
+          connectionRequest(Some(edgeSession.certificate)),
+          ClientIdWithSecret(clientId, None),
+          CertificateRelevance.Authentication,
+        ).either
+      yield assertTrue(
+        native.isEdgeFrontedNative,
+        relayed.isLeft,
+        direct.map(_.map(_.thumbprint)) == Right(Some(ClientCertificate.of(edgeSession.certificate).thumbprint)),
+      )
     },
   )
 
