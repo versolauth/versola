@@ -285,11 +285,10 @@ object CoreConfig:
     *   of them signed is taken as an edge's, which has verified the holder of the token itself
     *   (`EdgeCertificateTrust`). Must be a dedicated issuer, never one that also signs clients'
     *   certificates, and these certificates must also be among [[trustedCertificates]] so that the
-    *   handshake accepts them. Absent: no certificate is an edge's.
-    * @param acceptRelayedClientCertificates whether a client certificate an edge ended the TLS of and relays in a
-    *   `Client-Cert` field (RFC 9440) is believed under `/relayed` on this listener. Off unless set: RFC 9440 §4 has a
-    *   backend take the field only from a terminator it trusts, and this is where the deployment says it has one. Needs
-    *   [[edgeTrustedCertificates]], and client trust anchors that are not edge issuers.
+    *   handshake accepts them. Absent: no certificate is an edge's. With it, the listener also serves the endpoints a
+    *   client authenticates at under `/relayed`, for a client certificate an edge of the operator ended the TLS of and
+    *   relays in a `Client-Cert` field (RFC 9440): §4 has a backend take the field only from a terminator it trusts, and
+    *   the edges these certificates name, as far as central lets them relay, are that terminator.
     * @param relayRegistryMaxAge how long central's list of edges is believed for relaying after central last confirmed
     *   it. Past it nothing is relayed, so that an edge whose permission was withdrawn while this cell could not reach
     *   central does not keep it indefinitely.
@@ -303,7 +302,6 @@ object CoreConfig:
       trustedCertificates: String,
       externalUrl: String,
       edgeTrustedCertificates: Option[String] = None,
-      acceptRelayedClientCertificates: Boolean = false,
       relayRegistryMaxAge: Duration = 1.hour,
       intermediateCertificates: Option[String] = None,
   )

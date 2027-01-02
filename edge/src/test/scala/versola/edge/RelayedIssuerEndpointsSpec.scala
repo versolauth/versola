@@ -14,7 +14,7 @@ import java.nio.file.Files
 import java.security.KeyPairGenerator
 import java.security.cert.X509Certificate
 
-/** The issuer's endpoints on edge's mutual-TLS listener (`mutual-tls.issuer-endpoints`): whose certificate is relayed, where to and with
+/** The issuer's endpoints on edge's mutual-TLS listener (served where `mutual-tls.issuer-trusted-certificates` is set): whose certificate is relayed, where to and with
   * what, and what a client is answered when it is not. */
 object RelayedIssuerEndpointsSpec extends ZIOSpecDefault:
 
@@ -73,8 +73,7 @@ object RelayedIssuerEndpointsSpec extends ZIOSpecDefault:
         privateKey = "/listener.key",
         trustedCertificates = "/anchors.pem",
         externalUrl = url("https://mtls.idp.example"),
-        issuerEndpoints = endpoints,
-        issuerTrustedCertificates = Some("/client-cas.pem"),
+        issuerTrustedCertificates = Option.when(endpoints)("/client-cas.pem"),
       ),
     ),
   )
@@ -94,7 +93,7 @@ object RelayedIssuerEndpointsSpec extends ZIOSpecDefault:
       val file = Files.createTempFile("issuer-anchors", ".pem")
       Files.writeString(file, clientCa.certificatePem)
       file.toString
-    }.flatMap(path => ClientAnchorTrust.make(anchorsPath = path, edgeIssuersPath = None, intermediatesPath = None))
+    }.flatMap(path => ClientAnchorTrust.make(anchorsPath = path, edgeIssuersPath = None, intermediatesPath = None, requireClientAnchor = true))
 
   private val files: ClientCertificateFiles = _ => ZIO.succeed(ClientSSLCertConfig.FromClientCertFile("/edge.crt", "/edge.key"))
 
@@ -339,7 +338,7 @@ object RelayedIssuerEndpointsSpec extends ZIOSpecDefault:
       },
     ),
     suite("where the endpoints are not served")(
-      test("an edge without `mutual-tls.issuer-endpoints` has no such path, and neither has a partner's edge") {
+      test("an edge without `mutual-tls.issuer-trusted-certificates` has no such path, and neither has a partner's edge") {
         for
           off <- front(cells(cell("kz-1")), endpoints = false)(ok)
           partner <- front(cells(cell("kz-1")), mode = EdgeMode.Partner)(ok)

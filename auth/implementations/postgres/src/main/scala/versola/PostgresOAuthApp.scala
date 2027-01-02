@@ -305,7 +305,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
     )
 
   /** The five endpoints once more under `/relayed`, for an edge that ended the client's TLS and hands over the certificate
-    * the client presented (RFC 9440). Mounted only where `mutual-tls.accept-relayed-client-certificates` is set: on any
+    * the client presented (RFC 9440). Mounted only where `mutual-tls.edge-trusted-certificates` says which certificates are edges': on any
     * other cell the paths do not exist.
     *
     * The gate is outside and the limit inside: a relayed request is limited by the certificate it carries, believed only
@@ -331,7 +331,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
 
   override def mountedMutualTlsRoutes: ZIO[Dependencies, Throwable, Option[Routes[Dependencies & Tracing & EnvName, Throwable]]] =
     ZIO.serviceWith[CoreConfig]: config =>
-      val relaying = config.mutualTls.exists(_.acceptRelayedClientCertificates)
+      val relaying = config.mutualTls.exists(_.edgeTrustedCertificates.isDefined)
       mutualTlsRoutes.map(direct => if relaying then direct ++ relayedRoutes else direct)
 
   /** `ClientAuth.Required`, not `Optional`, and that is not a preference.

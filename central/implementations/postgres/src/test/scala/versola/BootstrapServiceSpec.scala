@@ -23,7 +23,7 @@ import versola.central.configuration.clients.{
   OAuthClientRecord,
   OAuthClientService,
 }
-import versola.central.configuration.edges.{ClientCertificateRelayRepository, EdgeGroup, EdgeGroupId}
+import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId}
 import versola.central.configuration.forms.FormPreviews
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.scopes.ScopeToken
@@ -70,16 +70,8 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
   private def seedMtls(
       repository: ChallengeSettingsRepository,
       seed: Option[CentralConfig.BootstrapConfig.CentralAdminMtlsSeed],
-      acceptsRelayed: Boolean = false,
   ): Task[Unit] =
-    val relays = stub[ClientCertificateRelayRepository]
-    relays.acceptsTenant.succeedsWith(acceptsRelayed) *>
-      BootstrapService.seedMtlsTermination(
-        challengeSettingsRepo = repository,
-        relays = relays,
-        tenantId = CentralConfig.defaultTenantId,
-        seed = seed,
-      )
+    BootstrapService.seedMtlsTermination(repository, CentralConfig.defaultTenantId, seed)
 
   private def seedMtlsRecord(header: Option[String], encoding: Option[MtlsCertificateEncoding]): ChallengeSettingsRecord =
     BootstrapService
@@ -104,14 +96,6 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           ),
         ),
       )
-    },
-    test("writes no header for a tenant that accepts client certificates relayed by its edges: it has one way in, not two") {
-      val repository = stub[ChallengeSettingsRepository]
-      for
-        _ <- repository.findByTenant.succeedsWith(Some(seedMtlsRecord(None, None)))
-        _ <- seedMtls(repository, Some(mtlsSeed(None)), acceptsRelayed = true)
-        writes = repository.upsert.times
-      yield assertTrue(writes == 0)
     },
     test("keeps the header an operator already chose") {
       val repository = stub[ChallengeSettingsRepository]

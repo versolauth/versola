@@ -1720,10 +1720,6 @@ object CellSecrets:
          |  # signed is an edge's call, which verified the token's holder itself.
          |  edge-trusted-certificates = "${File(centralMutualTlsDir, "ca.crt").getAbsolutePath}"
          |  external-url           = "$authMutualTlsUrl"
-         |  # An edge may end a client's mutual TLS and relay the certificate here (RFC 9440 `Client-Cert`, under /relayed), once
-         |  # central permits the edge and the client's tenant accepts it. On for the local stack so that e2e can exercise it;
-         |  # every other target leaves it off.
-         |  accept-relayed-client-certificates = true
          |}
          |""".stripMargin
     else
@@ -1783,7 +1779,6 @@ object CellSecrets:
          |  external-url         = "https://localhost:8083"
          |  # The issuer's /token, /par, /introspect, /revoke and /userinfo for clients that present a certificate, relayed to
          |  # the user's cell with the certificate. The anchors are the ones auth's own listener trusts for clients.
-         |  issuer-endpoints            = true
          |  issuer-trusted-certificates = "${File(authMutualTlsDir, "ca.crt").getAbsolutePath}"
          |}
          |""".stripMargin

@@ -9,11 +9,14 @@ object RelayedClientAnchors:
   val live: ZLayer[CoreConfig, Throwable, ClientAnchorTrust] =
     ZLayer.fromZIO:
       ZIO.serviceWithZIO[CoreConfig]: config =>
-        config.mutualTls.filter(_.acceptRelayedClientCertificates) match
+        config.mutualTls.filter(_.edgeTrustedCertificates.isDefined) match
           case None => ZIO.succeed(ClientAnchorTrust.none)
           case Some(mtls) =>
             ClientAnchorTrust.make(
               anchorsPath = mtls.trustedCertificates,
               edgeIssuersPath = mtls.edgeTrustedCertificates,
               intermediatesPath = mtls.intermediateCertificates,
+              // a listener whose every anchor is an edge issuer (one CA for edges and clients) still starts: no relayed
+              // certificate is a client's there
+              requireClientAnchor = false,
             )

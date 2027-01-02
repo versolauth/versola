@@ -3,7 +3,6 @@ package versola.configuration.edges
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.{ClientCertificateRelayRepository, EdgeCertificateRelay, EdgeId}
-import versola.central.configuration.tenants.TenantId
 import versola.util.postgres.BasicCodecs
 import zio.{Task, ZLayer}
 
@@ -11,7 +10,6 @@ import java.time.Instant
 
 class PostgresClientCertificateRelayRepository(xa: TransactorZIO) extends ClientCertificateRelayRepository, BasicCodecs:
   given DbCodec[EdgeId] = DbCodec.StringCodec.biMap(EdgeId(_), identity[String])
-  given DbCodec[TenantId] = DbCodec.StringCodec.biMap(TenantId(_), identity[String])
   given DbCodec[Instant] = DbCodec.InstantCodec
 
   override def edges: Task[Vector[EdgeCertificateRelay]] =
@@ -51,28 +49,6 @@ class PostgresClientCertificateRelayRepository(xa: TransactorZIO) extends Client
   override def removeBound(edgeId: EdgeId): Task[Unit] =
     xa.connectMeasured("remove-edge-certificate-bound"):
       sql"DELETE FROM edge_certificate_bounds WHERE edge_id = $edgeId".update.run()
-    .unit
-
-  override def tenants: Task[Set[TenantId]] =
-    xa.connectMeasured("get-client-certificate-relay-tenants"):
-      sql"SELECT tenant_id FROM client_certificate_relay_tenants".query[TenantId].run().toSet
-
-  override def acceptsTenant(tenantId: TenantId): Task[Boolean] =
-    xa.connectMeasured("find-client-certificate-relay-tenant"):
-      sql"SELECT tenant_id FROM client_certificate_relay_tenants WHERE tenant_id = $tenantId".query[TenantId].run().nonEmpty
-
-  override def acceptTenant(tenantId: TenantId, at: Instant): Task[Unit] =
-    xa.connectMeasured("accept-client-certificate-relay-tenant"):
-      sql"""
-        INSERT INTO client_certificate_relay_tenants (tenant_id, accepted_at)
-        VALUES ($tenantId, $at)
-        ON CONFLICT (tenant_id) DO NOTHING
-      """.update.run()
-    .unit
-
-  override def withdrawTenant(tenantId: TenantId): Task[Unit] =
-    xa.connectMeasured("withdraw-client-certificate-relay-tenant"):
-      sql"DELETE FROM client_certificate_relay_tenants WHERE tenant_id = $tenantId".update.run()
     .unit
 
 object PostgresClientCertificateRelayRepository:

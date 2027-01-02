@@ -51,12 +51,15 @@ object ClientAnchorTrust:
   /** `unreadableSince` is set while the last look at the files failed, to when the material in use was last read. */
   private case class Loaded(material: Material, readAt: Instant, unreadableSince: Option[Instant])
 
-  /** Fails when there is nothing to trust a client by: a start with relaying on and only edge issuers as anchors would
-    * otherwise refuse every client one request at a time. */
+  /** @param requireClientAnchor whether to fail when the files hold nothing to trust a client by. An edge asks for it: the
+    *   anchors are named for this purpose alone, and without one it would refuse every client one request at a time. A
+    *   cell does not: its bundle is the listener's, and with nothing but edge issuers in it no relayed certificate is
+    *   trusted, which is an answer. */
   def make(
       anchorsPath: String,
       edgeIssuersPath: Option[String],
       intermediatesPath: Option[String],
+      requireClientAnchor: Boolean,
       rereadAfter: Duration = RereadAfter,
       keepUnreadableFor: Duration = KeepUnreadableFor,
   ): Task[ClientAnchorTrust] =
@@ -67,7 +70,7 @@ object ClientAnchorTrust:
           s"mutual-tls.trusted-certificates ($anchorsPath) holds no certificate besides the edge issuers: " +
             "a relayed client certificate needs a client CA that is not an edge CA",
         ),
-      ).when(material.manager.isEmpty)
+      ).when(requireClientAnchor && material.manager.isEmpty)
       now <- Clock.instant
       loaded <- Ref.make(Loaded(material = material, readAt = now, unreadableSince = None))
     yield Impl(

@@ -1,10 +1,10 @@
 package versola.central.configuration.challenges
 
-import versola.central.configuration.edges.ClientCertificateRelayRepository
+import versola.central.configuration.edges.{EdgeGroupId, EdgeGroupKind, EdgeGroupRecord, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
 import versola.central.configuration.roles.{RoleRecord, RoleRepository}
 import versola.central.configuration.sync.SyncEvent
-import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.tenants.{TenantId, TenantRecord, TenantRepository}
 import versola.util.{Patch, ReloadingCache, Secret, UnitSpecBase}
 import zio.*
 import zio.json.ast.Json
@@ -83,8 +83,16 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
     val repository = stub[ChallengeSettingsRepository]
     val jwksRepository = stub[JwksRepository]
     val roleRepository = stub[RoleRepository]
-    val relays = stub[ClientCertificateRelayRepository]
-    val service = ChallengeSettingsService.Impl(cache, repository, jwksRepository, roleRepository, relays)
+    val tenants = stub[TenantRepository]
+    val edgeGroups = stub[EdgeGroupRepository]
+    val service = ChallengeSettingsService.Impl(
+      cache = cache,
+      repository = repository,
+      jwksRepository = jwksRepository,
+      roleRepository = roleRepository,
+      tenants = tenants,
+      edgeGroups = edgeGroups,
+    )
 
   def spec = suite("ChallengeSettingsService")(
     suite("getSettings")(
@@ -189,57 +197,31 @@ object ChallengeSettingsServiceSpec extends UnitSpecBase:
         _ <- env.service.upsertSettings(settings)
       yield assertTrue(env.repository.upsert.calls == List(settings))
     },
-    test("upsertSettings refuses a certificate header for a tenant that takes certificates from its edges, and stores nothing") {
-      val env = Env()
-      val withHeader = settings.copy(
-        mtlsCertificateHeader = Some("X-Client-Cert"),
-        mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
-      )
-      for
-        _ <- env.relays.acceptsTenant.succeedsWith(true)
-        result <- env.service.upsertSettings(withHeader).either
-      yield assertTrue(
-        result.left.toOption.exists:
-          case ChallengeSettingsService.ValidationError.Invalid(reason) => reason.contains("mtlsCertificateHeader")
-          case _ => false,
-        env.repository.upsert.calls.isEmpty,
-        env.relays.acceptsTenant.calls == List(withHeader.tenantId),
-      )
-    },
-    test("upsertSettings stores a certificate header for a tenant that does not, and asks nothing for a record with no header") {
-      val env = Env()
-      val withHeader = settings.copy(
-        mtlsCertificateHeader = Some("X-Client-Cert"),
-        mtlsCertificateEncoding = Some(MtlsCertificateEncoding.urlEncodedPem),
-      )
-      for
-        _ <- env.relays.acceptsTenant.succeedsWith(false)
-        _ <- env.repository.upsert.succeedsWith(true)
-        _ <- env.service.upsertSettings(settings)
-        askedWithoutHeader = env.relays.acceptsTenant.times
-        _ <- env.service.upsertSettings(withHeader)
-      yield assertTrue(
-        askedWithoutHeader == 0,
-        env.repository.upsert.calls == List(settings, withHeader),
-      )
-    },
-    test("patchSettings refuses a patch that sets the certificate header for a tenant that takes certificates from its edges") {
-      val env = Env()
-      val patch = noChange.copy(
-        mtlsCertificateHeader = Some(Patch.Modified("X-Client-Cert")),
-        mtlsCertificateEncoding = Some(Patch.Modified(MtlsCertificateEncoding.urlEncodedPem)),
-      )
-      for
-        _ <- env.repository.findByTenant.succeedsWith(Some(settings))
-        _ <- env.relays.acceptsTenant.succeedsWith(true)
-        result <- env.service.patchSettings(patch).either
-      yield assertTrue(
-        result.left.toOption.exists:
-          case ChallengeSettingsService.ValidationError.Invalid(reason) => reason.contains("mtlsCertificateHeader")
-          case _ => false,
-        env.repository.patch.calls.isEmpty,
-      )
-    },
+    suite("acceptsRelayedClientCertificates")(
+      test("is true of a tenant that a group of the operator's edges serves") {
+        val env = Env()
+        val group = EdgeGroupId("astana")
+        for
+          _ <- env.tenants.getAll.succeedsWith(Vector(TenantRecord(id = tenantId, description = "A", edgeGroupId = Some(group))))
+          _ <- env.edgeGroups.find.succeedsWith(Some(EdgeGroupRecord(group, EdgeGroupKind.FirstParty)))
+          accepts <- env.service.acceptsRelayedClientCertificates(tenantId)
+        yield assertTrue(accepts, env.edgeGroups.find.calls == List(group))
+      },
+      test("is false of a tenant a partner's group serves, of one no group serves, and of one that does not exist") {
+        val env = Env()
+        val group = EdgeGroupId("partner-acme")
+        for
+          _ <- env.tenants.getAll.succeedsWith(Vector(
+            TenantRecord(id = tenantId, description = "A", edgeGroupId = Some(group)),
+            TenantRecord(id = otherTenantId, description = "B", edgeGroupId = None),
+          ))
+          _ <- env.edgeGroups.find.succeedsWith(Some(EdgeGroupRecord(group, EdgeGroupKind.Partner)))
+          partner <- env.service.acceptsRelayedClientCertificates(tenantId)
+          unserved <- env.service.acceptsRelayedClientCertificates(otherTenantId)
+          unknown <- env.service.acceptsRelayedClientCertificates(TenantId("nobody"))
+        yield assertTrue(!partner, !unserved, !unknown)
+      },
+    ),
     test("upsertSettings refuses when the repository kept a tenant's other stored profile") {
       val env = Env()
       for

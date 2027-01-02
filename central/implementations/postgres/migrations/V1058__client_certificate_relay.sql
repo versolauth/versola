@@ -1,19 +1,12 @@
 -- An edge that ends the mutual TLS of certificate-bound clients hands the client's certificate to the user's cell
--- (versolauth/versola#547). Two things have to be said before a cell believes such a certificate, and both are said here.
+-- (versolauth/versola#547).
 --
--- `edge_certificate_relays`: which edges may hand one over, one row per edge an operator has decided about. No row is the
--- same as `relays_client_certificates = false`. A deleted edge takes its row with it, so that an edge registered again
--- under the same id starts without the permission.
+-- `edge_certificate_relays`: what an operator decided about an edge handing such certificates over, one row per edge
+-- decided about. No row is an edge nobody decided about: it relays if it is the operator's own, and a partner's never
+-- does. A deleted edge takes its row with it, so an edge registered again under the same id starts undecided.
 CREATE TABLE edge_certificate_relays (
     edge_id                    TEXT PRIMARY KEY REFERENCES edges(id) ON DELETE CASCADE,
     relays_client_certificates BOOLEAN NOT NULL
-);
-
--- `client_certificate_relay_tenants`: the tenants that accept a client certificate handed over by the edges that serve
--- them. A row is the consent; withdrawing it deletes the row.
-CREATE TABLE client_certificate_relay_tenants (
-    tenant_id   TEXT PRIMARY KEY REFERENCES tenants(id) ON DELETE CASCADE,
-    accepted_at TIMESTAMPTZ NOT NULL
 );
 
 -- `edge_certificate_bounds`: a certificate that names this edge id and was issued before `not_before` is not renewed by

@@ -2,9 +2,10 @@ package versola.central.configuration.edges
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.partners.PartnerRegistry
 import versola.central.configuration.resources.ResourceService
-import versola.central.configuration.tenants.{TenantId, TenantRepository}
+import versola.central.configuration.tenants.TenantRepository
 import versola.central.configuration.topology.{CellRegistry, TopologyRepository}
 import versola.central.{TestAdminAuth, TestCentralConfig}
 import versola.util.http.Observability
@@ -17,12 +18,11 @@ import zio.test.*
 
 import java.time.Instant
 
-/** The admin API of who may relay a client certificate and which tenants take one: who may call it, what a refusal of
+/** The admin API of which edges relay a client certificate and of the bounds on edge certificates: who may call it, what a refusal of
   * the rules looks like, and that nothing is stored without the admin credential. */
 object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val edgeId = EdgeId("edge-1")
-  private val tenantId = TenantId("bank")
   private val bound = Instant.parse("2026-12-30T10:00:00Z")
   private val base = URL.root / "configuration" / "edges" / "client-certificate-relay"
 
@@ -39,6 +39,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus: Status,
       authorized: Boolean = true,
       setup: Stub[ClientCertificateRelayService] => UIO[Unit] = _ => ZIO.unit,
+      registered: Vector[EdgeRecord] = Vector.empty,
       verify: (Response, Stub[ClientCertificateRelayService]) => Task[TestResult] = (_, _) => ZIO.succeed(assertTrue(true)),
   ) =
     test(description) {
@@ -46,8 +47,8 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       val resources = stub[ResourceService]
       val edges = stub[EdgeService]
       for
-        // no edge is registered: the listing then shows the ids a bound is still held for
-        _ <- edges.getAllEdges.succeedsWith(Vector.empty)
+        // where no edge is registered the listing shows the ids a bound is still held for
+        _ <- edges.getAllEdges.succeedsWith(registered)
         _ <- edges.deleteEdge.succeedsWith(())
         client <- ZIO.service[Client]
         tracing <- tracingLayer.build
@@ -64,6 +65,7 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TopologyRepository](stub[TopologyRepository]) ++
                 ZEnvironment(TestCentralConfig.config) ++
                 ZEnvironment[ClientCertificateRelayService](relay) ++
+                ZEnvironment[ChallengeSettingsService](stub[ChallengeSettingsService]) ++
                 tracing,
             ),
           ),
@@ -80,7 +82,20 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
     Request(method = Method.PUT, url = url, body = Body.fromString(body)).addHeader(Header.ContentType(MediaType.application.json))
 
   private val edgeUrl = base.addQueryParam("edgeId", edgeId.toString)
-  private val tenantUrl = (URL.root / "configuration" / "tenants" / "client-certificate-relay").addQueryParam("tenantId", tenantId.toString)
+
+  private def edge(id: String, kind: EdgeGroupKind) = EdgeRecord(
+    id = EdgeId(id),
+    publicKey = None,
+    oldPublicKey = None,
+    requireDpopNonce = true,
+    overloadPolicy = None,
+    accessLogPolicy = None,
+    rateLimitPolicies = None,
+    policyMeta = None,
+    groupId = EdgeGroup.DefaultId,
+    groupKind = kind,
+    publicUrl = None,
+  )
   private val boundUrl = (URL.root / "configuration" / "edges" / "certificates-not-before").addQueryParam("edgeId", edgeId.toString)
   private val permit = SetEdgeClientCertificateRelayRequest(relaysClientCertificates = true).toJson
 
@@ -93,7 +108,6 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
         edges = Vector.empty,
         bounds = Map(edgeId -> bound),
         latestNotBefore = Map.empty,
-        tenantIds = Set(tenantId),
       )),
       verify = (response, _) =>
         response.body.asString.map: raw =>
@@ -103,11 +117,34 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
                 edgeId = edgeId,
                 registered = false,
                 relaysClientCertificates = false,
+                decided = false,
                 certificatesNotBefore = Some(bound),
                 latestCertificateNotBefore = None,
               )),
-              tenantIds = List(tenantId),
             )),
+          ),
+    ),
+    testCase(
+      description = "an edge of the operator relays until the permission is withdrawn from it, and a partner's edge never does",
+      request = Request.get(base),
+      expectedStatus = Status.Ok,
+      registered = Vector(
+        edge("edge-1", EdgeGroupKind.FirstParty),
+        edge("edge-2", EdgeGroupKind.FirstParty),
+        edge("edge-partner", EdgeGroupKind.Partner),
+      ),
+      setup = _.state.succeedsWith(ClientCertificateRelayService.State(
+        edges = Vector(EdgeCertificateRelay(EdgeId("edge-2"), relaysClientCertificates = false)),
+        bounds = Map.empty,
+        latestNotBefore = Map.empty,
+      )),
+      verify = (response, _) =>
+        response.body.asString.map: raw =>
+          val listed = raw.fromJson[ClientCertificateRelayResponse].toOption.toList.flatMap(_.edges)
+          assertTrue(
+            listed.map(_.edgeId.toString) == List("edge-1", "edge-2", "edge-partner"),
+            listed.map(_.relaysClientCertificates) == List(true, false, false),
+            listed.map(_.decided) == List(false, true, false),
           ),
     ),
     testCase(
@@ -228,33 +265,5 @@ object ClientCertificateRelayEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
       expectedStatus = Status.NoContent,
       setup = _.retire.succeedsWith(()),
       verify = (_, relay) => ZIO.succeed(assertTrue(relay.retire.calls == List(edgeId))),
-    ),
-    testCase(
-      description = "a tenant's consent is recorded",
-      request = put(tenantUrl, SetTenantClientCertificateRelayRequest(accepts = true).toJson),
-      expectedStatus = Status.NoContent,
-      setup = _.setTenant.succeedsWith(Some(())),
-      verify = (_, relay) => ZIO.succeed(assertTrue(relay.setTenant.calls == List((tenantId, true)))),
-    ),
-    testCase(
-      description = "a tenant that does not exist is 404",
-      request = put(tenantUrl, SetTenantClientCertificateRelayRequest(accepts = true).toJson),
-      expectedStatus = Status.NotFound,
-      setup = _.setTenant.succeedsWith(None),
-    ),
-    testCase(
-      description = "a tenant that names its own certificate header is refused with 422",
-      request = put(tenantUrl, SetTenantClientCertificateRelayRequest(accepts = true).toJson),
-      expectedStatus = Status.UnprocessableEntity,
-      setup = _.setTenant.failsWith(ClientCertificateRelayService.Refused("tenant 'bank' sets mtlsCertificateHeader")),
-    ),
-    testCase(
-      description = "a tenant's consent needs the admin credential",
-      request = put(tenantUrl, SetTenantClientCertificateRelayRequest(accepts = true).toJson),
-      authorized = false,
-      expectedStatus = Status.Unauthorized,
-      verify = (_, relay) =>
-        val calls = relay.setTenant.times
-        ZIO.succeed(assertTrue(calls == 0)),
     ),
   )

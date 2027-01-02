@@ -1,11 +1,11 @@
 package versola.central.configuration.challenges
 
 import versola.central.CentralConfig
-import versola.central.configuration.edges.ClientCertificateRelayRepository
+import versola.central.configuration.edges.{EdgeGroupKind, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRepository, SigningKeyReferences}
 import versola.central.configuration.roles.RoleRepository
 import versola.central.configuration.sync.{SyncEvent, SyncOps}
-import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.tenants.{TenantId, TenantRepository}
 import versola.util.{JWT, ReloadingCache}
 import zio.{Scope, Task, UIO, ZIO, ZLayer}
 
@@ -25,8 +25,8 @@ trait ChallengeSettingsService:
     * tenant with no settings or no header. */
   def getMtlsCertificateHeader(tenantId: TenantId): Task[Option[String]]
 
-  /** Whether the tenant accepts a client certificate relayed by the edges that serve it: the other place, besides
-    * [[getMtlsCertificateHeader]], a certificate of the tenant's client can come from. */
+  /** Whether a certificate of the tenant's client can reach a cell through the edges that serve the tenant: the other place,
+    * besides [[getMtlsCertificateHeader]], it can come from. True of a tenant that a group of the operator's own edges serves: a partner's edge never relays. */
   def acceptsRelayedClientCertificates(tenantId: TenantId): Task[Boolean]
   def upsertSettings(record: ChallengeSettingsRecord): Task[Unit]
 
@@ -82,7 +82,7 @@ object ChallengeSettingsService:
   case class SettingsNotFound(tenantId: TenantId) extends RuntimeException(s"tenant '$tenantId' has no challenge settings")
 
   def live: ZLayer[
-    ChallengeSettingsRepository & JwksRepository & RoleRepository & ClientCertificateRelayRepository & Scope & CentralConfig,
+    ChallengeSettingsRepository & JwksRepository & RoleRepository & TenantRepository & EdgeGroupRepository & Scope & CentralConfig,
     Throwable,
     ChallengeSettingsService,
   ] =
@@ -91,7 +91,7 @@ object ChallengeSettingsService:
         ReloadingCache.make[Vector[ChallengeSettingsRecord]](config.configurationCacheRefreshInterval),
       )
     )
-      >>> ZLayer.fromFunction(Impl(_, _, _, _, _))
+      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _))
 
   /** Backs [[SigningKeyReferences]] off the repository rather than this service, so the key
     * service can refuse to delete a key in use while this one validates kids against the
@@ -111,7 +111,8 @@ object ChallengeSettingsService:
       repository: ChallengeSettingsRepository,
       jwksRepository: JwksRepository,
       roleRepository: RoleRepository,
-      relays: ClientCertificateRelayRepository,
+      tenants: TenantRepository,
+      edgeGroups: EdgeGroupRepository,
   ) extends ChallengeSettingsService:
 
     override def getSettings(tenantId: TenantId): Task[Option[ChallengeSettingsRecord]] =
@@ -127,15 +128,16 @@ object ChallengeSettingsService:
       repository.findByTenant(tenantId).map(_.flatMap(_.mtlsCertificateHeader))
 
     override def acceptsRelayedClientCertificates(tenantId: TenantId): Task[Boolean] =
-      relays.acceptsTenant(tenantId)
+      tenants.getAll.map(_.find(_.id == tenantId).flatMap(_.edgeGroupId)).flatMap:
+        case Some(groupId) => edgeGroups.find(groupId).map(_.exists(_.kind == EdgeGroupKind.FirstParty))
+        case None => ZIO.succeed(false)
 
     override def getAllSettings: Task[Vector[ChallengeSettingsRecord]] =
       cache.get
 
     override def upsertSettings(record: ChallengeSettingsRecord): Task[Unit] =
-      validateSigningKey(record.signingKeyId, record.securityProfile) *> validateCertificateSource(record) *> repository.upsert(record).flatMap:
-        written =>
-          ZIO.fail(ValidationError.SecurityProfileFixed(record.tenantId.toString)).unless(written).unit
+      validateSigningKey(record.signingKeyId, record.securityProfile) *> repository.upsert(record).flatMap: written =>
+        ZIO.fail(ValidationError.SecurityProfileFixed(record.tenantId.toString)).unless(written).unit
 
     override def patchSettings(patch: PatchChallengeSettingsRequest): Task[Unit] =
       for
@@ -146,7 +148,6 @@ object ChallengeSettingsService:
         candidate <- ZIO.fromEither(patch.applyTo(stored)).mapError(ValidationError.Invalid(_))
         _ <- validateSigningKey(candidate.signingKeyId, candidate.securityProfile)
         _ <- validateDefaultRoles(candidate)
-        _ <- validateCertificateSource(candidate)
         patched <- repository.patch(patch.tenantId, patch)
         _ <- patched match
           case ChallengeSettingsPatchResult.NotFound => ZIO.fail(SettingsNotFound(patch.tenantId))
@@ -162,19 +163,6 @@ object ChallengeSettingsService:
 
     override def refreshNow: Task[Unit] =
       repository.getAll.flatMap(cache.set(_))
-
-    /** One way in for a tenant's client certificates, not two (the other half of the rule is
-      * `ClientCertificateRelayService.setTenant`): a tenant that takes certificates from the edges that serve it names no header
-      * of its own terminator, because that header is believed on the word of whoever reaches the port.
-      */
-    private def validateCertificateSource(record: ChallengeSettingsRecord): Task[Unit] =
-      ZIO.when(record.mtlsCertificateHeader.isDefined):
-        relays.acceptsTenant(record.tenantId).flatMap: accepts =>
-          ZIO.fail(ValidationError.Invalid(
-            "mtlsCertificateHeader cannot be set while the tenant accepts client certificates relayed by its edges: " +
-              "withdraw that first",
-          )).when(accepts)
-      .unit
 
     private def validateDefaultRoles(record: ChallengeSettingsRecord): Task[Unit] =
       val roles = if ChallengeSettingsRecord.registrationPossible(record) then record.defaultRoles else Set.empty

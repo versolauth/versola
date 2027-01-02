@@ -34,7 +34,7 @@ import scala.util.Try
   * cell named, and never more than once. The `421` itself is never passed on.
   *
   * The five endpoints a client authenticates at are served a second time on edge's mutual-TLS listener ([[relayedRoutes]],
-  * `mutual-tls.issuer-endpoints`), for the clients the note above sends away: there edge ends the client's TLS and hands the
+  * `mutual-tls.issuer-trusted-certificates`), for the clients the note above sends away: there edge ends the client's TLS and hands the
   * certificate of that session to the cell in `Client-Cert` (RFC 9440), over a connection on which the cell knows the sender is
   * an edge allowed to. Routing, the following of `moved` and the answer are the same; what differs is in [[Relaying]].
   */
@@ -190,7 +190,7 @@ object IssuerEndpoints extends Controller:
     * travelling at all, and give a client with the wrong certificate its answer here. */
   private def serveRelayed(endpoint: Endpoint, request: Request): ZIO[RelayedEnv, Throwable, Response] =
     ZIO.serviceWithZIO[EdgeConfig]: config =>
-      if config.mode != EdgeMode.FirstParty || !config.mutualTls.exists(_.issuerEndpoints) then
+      if config.mode != EdgeMode.FirstParty || !config.mutualTls.exists(_.issuerTrustedCertificates.isDefined) then
         Observability.setError("issuer_path_not_served") *> count(endpoint, "none", "not_served").as(Response.notFound)
       else
         request.remoteCertificate match

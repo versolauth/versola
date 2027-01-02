@@ -1,6 +1,7 @@
 package versola.central.configuration.edges
 
 import versola.central.audit.{Audit, AuditedController, audited}
+import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.partners.{PartnerId, PartnerRecord, PartnerRegistry}
 import versola.central.configuration.resources.ResourceService
@@ -21,7 +22,7 @@ import java.time.Instant
 object EdgeController extends AuditedController:
   type Env =
     Tracing & EdgeService & CellRegistry & EdgeGroupService & EdgeIdentityService & EdgeCertificateRepository & PartnerRegistry & ResourceService &
-      CentralConfig & TenantRepository & TopologyRepository & ClientCertificateRelayService
+      CentralConfig & TenantRepository & TopologyRepository & ClientCertificateRelayService & ChallengeSettingsService
 
   def endpoints = List(
     getAllEdgesEndpoint,
@@ -40,7 +41,6 @@ object EdgeController extends AuditedController:
     getClientCertificateRelayEndpoint,
     setEdgeClientCertificateRelayEndpoint,
     setEdgeCertificateBoundEndpoint,
-    setTenantClientCertificateRelayEndpoint,
   )
 
   val getAllEdgesEndpoint =
@@ -298,14 +298,17 @@ object EdgeController extends AuditedController:
         edges <- service.getAllEdges
         tenants <- ZIO.serviceWithZIO[TenantRepository](_.getAll)
         relay <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
+        // A tenant whose own TLS terminator names the certificate in a header takes it from there and from nowhere else.
+        ownTerminator <- ZIO.serviceWithZIO[ChallengeSettingsService](_.getAllSettings)
+          .map(_.collect { case settings if settings.mtlsCertificateHeader.isDefined => settings.tenantId }.toSet)
         response = GetEdgesRegistryResponse(
           edges = edges.filter(_.groupKind == EdgeGroupKind.FirstParty).map: edge =>
             val served = tenants.filter(_.edgeGroupId.contains(edge.groupId)).map(_.id).toList
             EdgeRegistryEntry(
               id = edge.id,
               tenantIds = served,
-              relaysClientCertificates = relay.edges.exists(decided => decided.edgeId == edge.id && decided.relaysClientCertificates),
-              relayTenantIds = served.filter(relay.tenantIds.contains),
+              relaysClientCertificates = ClientCertificateRelayService.relays(edge.groupKind, relay.decided(edge.id)),
+              relayTenantIds = served.filterNot(ownTerminator.contains),
             )
           .toList,
           // Every bound, and not only those of the edges above: a certificate of a partner's edge, or of an id whose edge
@@ -315,13 +318,13 @@ object EdgeController extends AuditedController:
       yield Response.json(response.toJson)
     }
 
-  /** Which edges may hand a client's certificate to a cell, which tenants take one, and the bounds on edges'
-    * certificates, as stored now. */
+  /** Which edges hand a client's certificate to a cell, and the bounds on edges' certificates, as they stand now. */
   val getClientCertificateRelayEndpoint =
     (Method.GET / "configuration" / "edges" / "client-certificate-relay").audited(Audit.Unrecorded) -> handler { (request: Request) =>
       for
         _ <- authorizeBasic(request)
-        registered <- ZIO.serviceWithZIO[EdgeService](_.getAllEdges).map(_.map(_.id))
+        edges <- ZIO.serviceWithZIO[EdgeService](_.getAllEdges)
+        registered = edges.map(_.id)
         state <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.state)
       yield Response.json(
         ClientCertificateRelayResponse(
@@ -330,12 +333,13 @@ object EdgeController extends AuditedController:
             EdgeClientCertificateRelay(
               edgeId = edgeId,
               registered = registered.contains(edgeId),
-              relaysClientCertificates = state.edges.exists(decided => decided.edgeId == edgeId && decided.relaysClientCertificates),
+              relaysClientCertificates =
+                edges.find(_.id == edgeId).exists(edge => ClientCertificateRelayService.relays(edge.groupKind, state.decided(edgeId))),
+              decided = state.decided(edgeId).isDefined,
               certificatesNotBefore = state.bounds.get(edgeId),
               latestCertificateNotBefore = state.latestNotBefore.get(edgeId),
             ),
           ).toList,
-          tenantIds = state.tenantIds.toList.sorted,
         ).toJson,
       )
     }
@@ -393,24 +397,6 @@ object EdgeController extends AuditedController:
             Observability.setError("invalid_request", Some("exactly one of notBefore, fromLatestCertificate and remove is given"))
               .as(Response.text("give exactly one of notBefore, fromLatestCertificate: true and remove: true").status(Status.BadRequest))
       yield response).catchSome { case refused: ClientCertificateRelayService.Refused => refusal(refused) }
-    }
-
-  /** Records or withdraws a tenant's consent to client certificates relayed by the edges that serve it. */
-  val setTenantClientCertificateRelayEndpoint =
-    (Method.PUT / "configuration" / "tenants" / "client-certificate-relay").audited(Audit.change(
-      "tenant",
-      Audit.action("client-certificate-relay"),
-    )) -> handler { (request: Request) =>
-      (for
-        _ <- authorizeBasic(request)
-        tenantId <- request.url.queryZIO[TenantId]("tenantId")
-        _ <- Audit.target(tenantId)
-        _ <- Audit.tenant(tenantId)
-        body <- request.bodyAs[SetTenantClientCertificateRelayRequest]
-        _ <- Audit.changedFields("accepted" -> body.accepts, "withdrawn" -> !body.accepts)
-        stored <- ZIO.serviceWithZIO[ClientCertificateRelayService](_.setTenant(tenantId, body.accepts))
-      yield Response.status(if stored.isDefined then Status.NoContent else Status.NotFound))
-        .catchSome { case refused: ClientCertificateRelayService.Refused => refusal(refused) }
     }
 
 case class RegisterEdgeRequest(
@@ -532,7 +518,7 @@ case class GetAllEdgesResponse(
 ) derives Schema, JsonCodec
 
 /** @param relaysClientCertificates whether the edge may hand a client's certificate to a cell
-  * @param relayTenantIds those of `tenantIds` that accept a client certificate the edge relays
+  * @param relayTenantIds those of `tenantIds` whose client certificates the edge relays: the ones with no TLS terminator of their own
   */
 case class EdgeRegistryEntry(
     id: EdgeId,
@@ -545,6 +531,9 @@ case class EdgeRegistryEntry(
 case class EdgeCertificateBound(edgeId: EdgeId, notBefore: Instant) derives JsonCodec
 
 /** @param registered whether an edge is registered under the id now; a bound outlives the edge it was set for
+  * @param relaysClientCertificates whether the edge hands client certificates to cells now: an edge of the operator does
+  *   unless that was taken from it, a partner's never does
+  * @param decided whether an operator decided that for this edge, or it is what an edge of its kind does
   * @param certificatesNotBefore the bound, if one is set
   * @param latestCertificateNotBefore when the certificate central last issued to the edge starts to be valid
   */
@@ -552,13 +541,13 @@ case class EdgeClientCertificateRelay(
     edgeId: EdgeId,
     registered: Boolean,
     relaysClientCertificates: Boolean,
+    decided: Boolean,
     certificatesNotBefore: Option[Instant],
     latestCertificateNotBefore: Option[Instant],
 ) derives Schema, JsonCodec
 
 case class ClientCertificateRelayResponse(
     edges: List[EdgeClientCertificateRelay],
-    tenantIds: List[TenantId],
 ) derives Schema, JsonCodec
 
 case class SetEdgeClientCertificateRelayRequest(
@@ -573,10 +562,6 @@ case class SetEdgeCertificateBoundRequest(
 
 case class EdgeCertificateBoundResponse(
     certificatesNotBefore: Instant,
-) derives Schema, JsonCodec
-
-case class SetTenantClientCertificateRelayRequest(
-    accepts: Boolean,
 ) derives Schema, JsonCodec
 
 case class GetEdgesRegistryResponse(

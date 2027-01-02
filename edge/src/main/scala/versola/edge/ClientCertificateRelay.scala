@@ -7,7 +7,7 @@ import zio.{IO, UIO, ZIO, ZLayer}
 import java.security.cert.X509Certificate
 
 /** What this edge needs to end a client's mutual TLS on the issuer's endpoints and relay the certificate to a cell
-  * (`mutual-tls.issuer-endpoints`): the anchors a client is held to here, and the connection a relayed request goes over.
+  * (`mutual-tls.issuer-trusted-certificates`): the anchors a client is held to here, and the connection a relayed request goes over.
   *
   * The certificate only ever leaves over that connection: HTTPS to the cell's mutual-TLS listener, the cell authenticated
   * by its pins, this edge by the certificate central issued it. A cell that cannot be reached that way is not sent the
@@ -32,7 +32,7 @@ object ClientCertificateRelay:
   val off: ClientCertificateRelay = new ClientCertificateRelay:
     override def trusts(certificate: X509Certificate): UIO[Either[String, Unit]] = ClientAnchorTrust.none.check(certificate)
     override def connection(cell: Option[EdgeCell]): IO[Unavailable, (URL, ClientSSLConfig)] =
-      ZIO.fail(Unavailable(EdgeCertificateUnavailable, "mutual-tls.issuer-endpoints is off"))
+      ZIO.fail(Unavailable(EdgeCertificateUnavailable, "mutual-tls.issuer-trusted-certificates is not set"))
 
   val live: ZLayer[EdgeConfig & EdgeIdentity & ClientCertificateFiles, Throwable, ClientCertificateRelay] =
     ZLayer.fromZIO:
@@ -40,10 +40,15 @@ object ClientCertificateRelay:
         config <- ZIO.service[EdgeConfig]
         identity <- ZIO.service[EdgeIdentity]
         files <- ZIO.service[ClientCertificateFiles]
-        relay <- config.mutualTls.filter(_.issuerEndpoints).flatMap(mtls => mtls.issuerTrustedCertificates.map(_ -> mtls)) match
+        relay <- config.mutualTls.filter(_ => config.mode == EdgeMode.FirstParty).flatMap(mtls => mtls.issuerTrustedCertificates.map(_ -> mtls)) match
           case None => ZIO.succeed(off)
           case Some((anchorsPath, mtls)) =>
-            ClientAnchorTrust.make(anchorsPath = anchorsPath, edgeIssuersPath = None, intermediatesPath = mtls.issuerIntermediateCertificates)
+            ClientAnchorTrust.make(
+              anchorsPath = anchorsPath,
+              edgeIssuersPath = None,
+              intermediatesPath = mtls.issuerIntermediateCertificates,
+              requireClientAnchor = true,
+            )
               .map: anchors =>
                 // built once: several pins are written to a bundle file, and a new trust would not share connections
                 val configured = config.native.map(native => native.authMutualTlsUrl -> EdgeConfig.pinnedTrust(native.trustedCertificates))

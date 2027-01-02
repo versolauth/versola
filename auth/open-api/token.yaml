@@ -57,11 +57,13 @@ paths:
           is present but cannot be read fails the request rather than being treated as absent.
 
           With several cells, a deployment can instead have `edge` end the client's TLS at that
-          origin and hand the certificate to the user's cell (`mutual-tls.accept-relayed-client-certificates`
-          on the cell, `mutual-tls.issuer-endpoints` on the edge). The cell then serves this endpoint
+          origin and hand the certificate to the user's cell (a cell that names the issuer of edge
+          certificates in `mutual-tls.edge-trusted-certificates`, an edge of the operator that names the
+          clients' issuers in `mutual-tls.issuer-trusted-certificates`). The cell then serves this endpoint
           a third time, under `/relayed`, to edges only: the certificate is read from the
           `Client-Cert` field (RFC 9440 §2.2) of a request whose own TLS certificate is that of an
-          edge central permits to relay, for a client of a tenant that accepts it, and is validated
+          edge of the operator that serves the client's tenant (and whose permission to relay central
+          did not withdraw), for a tenant with no certificate header of its own proxy, and is validated
           again against the cell's own trust anchors. On every other path of the listener a
           request carrying `Client-Cert` or `Client-Cert-Chain` is refused with `400 invalid_request`.
           A client never calls `/relayed` itself: it calls the origin under `mtls_endpoint_aliases`.

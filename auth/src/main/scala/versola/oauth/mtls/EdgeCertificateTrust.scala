@@ -48,12 +48,12 @@ trait EdgeCertificateTrust:
 
   /** The edge the certificate is, as one that may hand a client's certificate to this cell, or why not.
     *
-    * More is asked than of [[edgeOf]]: the deployment has switched relaying on, central has given this edge the
-    * permission, and central confirmed its list of edges recently enough (`mutual-tls.relay-registry-max-age`). */
+    * More is asked than of [[edgeOf]]: this cell names the issuer of edge certificates, central lists the edge as one
+    * that relays, and central confirmed its list of edges recently enough (`mutual-tls.relay-registry-max-age`). */
   def relayerOf(certificate: X509Certificate): UIO[Either[EdgeCertificateTrust.RelayRefusal, EdgeCertificateTrust.Relayer]]
 
-  /** Whether the tenant accepts a client certificate relayed by an edge that serves it, as central last said. Such a
-    * tenant has one way in for its clients' certificates, and it is not a header of the tenant's own proxy. */
+  /** Whether the tenant's client certificates are taken from an edge that serves it, as central last said: a tenant
+    * with no certificate header of its own proxy. Such a tenant has one way in for its clients' certificates. */
   def acceptsRelayed(tenantId: TenantId): UIO[Boolean]
 
   /** Whether the certificate is one this deployment's edge issuer signed for an edge id, and older than the time central
@@ -93,23 +93,21 @@ object EdgeCertificateTrust:
   val live: ZLayer[Scope & CoreConfig & Client & ConfigSnapshot, Throwable, EdgeCertificateTrust] =
     ZLayer.fromZIO:
       ZIO.serviceWithZIO[CoreConfig]: config =>
-        val relaying = config.mutualTls.filter(_.acceptRelayedClientCertificates)
+        // Where the listener knows which certificates are edges', it takes what those edges relay too.
+        val relaying = config.mutualTls.filter(_.edgeTrustedCertificates.isDefined)
         config.mutualTls.flatMap(_.edgeTrustedCertificates) match
-          case None =>
-            ZIO.fail(IllegalArgumentException(
-              "mutual-tls.accept-relayed-client-certificates needs mutual-tls.edge-trusted-certificates: " +
-                "a relayed certificate is believed only from a certificate that is an edge's",
-            )).when(relaying.isDefined).as(none)
+          case None => ZIO.succeed(none)
           case Some(path) =>
             for
               issuers <- load(path)
               _ <- warnIfOneCaServesBothRoles(config.mutualTls.map(_.trustedCertificates), issuers)
               _ <- ZIO.foreachDiscard(relaying): mtls =>
                 val shortest = config.configurationCacheRefreshInterval.plus(SnapshotLag)
-                ZIO.fail(IllegalArgumentException(
+                // Not a refusal to start: the cell is whole without relaying, and refuses every relayed request meanwhile.
+                ZIO.logWarning(
                   s"mutual-tls.relay-registry-max-age (${mtls.relayRegistryMaxAge.toSeconds} s) is shorter than a configuration " +
-                    s"refresh plus the snapshot's lag (${shortest.toSeconds} s): nothing could ever be relayed",
-                )).when(mtls.relayRegistryMaxAge.compareTo(shortest) < 0)
+                    s"refresh plus the snapshot's lag (${shortest.toSeconds} s): no client certificate an edge relays will be taken",
+                ).when(mtls.relayRegistryMaxAge.compareTo(shortest) < 0)
               sync <- (CentralSyncTokenService.live >>> EdgeRegistrySyncClient.live).build
               registry <- ReloadingCache
                 .makeDated[Registry](config.configurationCacheRefreshInterval, fromSnapshot = true)

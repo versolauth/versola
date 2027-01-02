@@ -3,7 +3,6 @@ package versola.configuration.edges
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.sql
 import versola.central.configuration.edges.ClientCertificateRelayRepositorySpec
-import versola.configuration.tenants.PostgresTenantRepository
 import versola.util.postgres.PostgresSpec
 import zio.*
 
@@ -15,7 +14,6 @@ object PostgresClientCertificateRelayRepositorySpec extends PostgresSpec, Client
       yield ClientCertificateRelayRepositorySpec.Env(
         relays = PostgresClientCertificateRelayRepository(xa),
         edges = PostgresEdgeRepository(xa),
-        tenants = PostgresTenantRepository(xa),
       )
 
   override def beforeEach(env: ClientCertificateRelayRepositorySpec.Env) =

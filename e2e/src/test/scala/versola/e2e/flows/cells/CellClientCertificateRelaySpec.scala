@@ -14,8 +14,8 @@ import java.util.{Base64, UUID}
   * authenticates with a certificate (RFC 8705) on its own mutual-TLS listener and relays the certificate to the user's cell in `Client-Cert`
   * (RFC 9440), over the cell's mutual-TLS listener under `/relayed`.
   *
-  * The unit specs prove each rule against stubs. What only this level shows is that they meet: the permission of the edge and the consent of the
-  * tenant travel from central's API to both cells, a certificate off a real handshake with edge is the one the cell binds a token to, and a cell
+  * The unit specs prove each rule against stubs. What only this level shows is that they meet: what central holds about an edge and about a tenant's
+  * own terminator travels from central's API to both cells, a certificate off a real handshake with edge is the one the cell binds a token to, and a cell
   * reached around edge believes the field from nobody but an edge.
   *
   * Every call that is the point of a case is made to edge's listener ([[E2EConfig.edgeMutualTlsUrl]]) unless the case is about what a cell answers
@@ -36,7 +36,6 @@ object CellClientCertificateRelaySpec
   private val StagedEdge = "edge-default"
 
   private val EdgeRelayPath = "/configuration/edges/client-certificate-relay"
-  private val TenantRelayPath = "/configuration/tenants/client-certificate-relay"
   private val EdgeBoundPath = "/configuration/edges/certificates-not-before"
 
   /** RFC 9440 §2.2. */
@@ -72,13 +71,24 @@ object CellClientCertificateRelaySpec
       .put(EdgeBoundPath, Json.Obj(decision), "edgeId" -> edgeId)
       .flatMap(accepted(s"the bound of the certificates of edge $edgeId (${decision._1})", _))
 
-  private def consent(central: CentralApi, tenantId: String, accepts: Boolean): Task[Unit] =
-    central
-      .put(TenantRelayPath, Json.Obj("accepts" -> Json.Bool(accepts)), "tenantId" -> tenantId)
-      .flatMap(accepted(s"the consent ($accepts) of tenant $tenantId", _))
+  /** Names, or with `None` clears, the header the tenant's own TLS terminator forwards a client certificate in (RFC 8705 §6.5). */
+  private def ownTerminator(central: CentralApi, tenantId: String, header: Option[String]): Task[Unit] =
+    for
+      current <- central.get("/configuration/challenges/challenge-settings", "tenantId" -> tenantId).flatMap(_.obj)
+      settings <- ZIO.fromOption(current.obj("settings")).orElseFail(RuntimeException(s"tenant '$tenantId' has no challenge settings: $current"))
+      written <- central.put(
+        "/configuration/challenges/challenge-settings",
+        Json.Obj(
+          settings.fields.filterNot(field => Set("mtlsCertificateHeader", "mtlsCertificateEncoding").contains(field._1)) :+
+            ("mtlsCertificateHeader" -> header.fold[Json](Json.Null)(Json.Str(_))) :+
+            ("mtlsCertificateEncoding" -> header.fold[Json](Json.Null)(_ => Json.Str("urlEncodedPem"))),
+        ),
+      )
+      _ <- accepted(s"the certificate header ($header) of tenant $tenantId", written)
+    yield ()
 
-  /** The tenant, its consent, the permission of the staged edge and the client; all of it is taken back when the scope closes, the permission to what
-    * central held before. */
+  /** The tenant and the client, taken back when the scope closes. Nothing is decided about the staged edge: an edge of the operator relays unless
+    * its permission is withdrawn, and a case that withdraws it is put back to relaying here if it was cut short. */
   private val relay: ZLayer[OAuthClient & CentralApi, Throwable, Relay] =
     ZLayer.scoped:
       for
@@ -98,15 +108,15 @@ object CellClientCertificateRelaySpec
             .flatMap(accepted(s"tenant $tenantId", _)),
         )(_ => central.delete("/configuration/tenants", "tenantId" -> tenantId).ignore)
         _ <- SecurityProfiles.awaitProfile(central, tenantId, "standard")
-        before <- central.get(EdgeRelayPath).flatMap(_.items("edges")).map(_.find(_.str("edgeId").contains(StagedEdge)))
-        _ <- ZIO.acquireRelease(permit(central, StagedEdge, relays = true))(_ =>
-          permit(central, StagedEdge, relays = before.flatMap(_.bool("relaysClientCertificates")).contains(true))
+        _ <- ZIO.addFinalizer(
+          central.get(EdgeRelayPath).flatMap(_.items("edges"))
+            .map(_.find(_.str("edgeId").contains(StagedEdge)).flatMap(_.bool("relaysClientCertificates")).contains(true))
+            .flatMap(relays => permit(central, StagedEdge, relays = true).unless(relays))
             .catchAll(error => ZIO.logWarning(s"the relay permission of $StagedEdge was not put back: $error")),
         )
-        _ <- consent(central, tenantId, accepts = true)
         certificate <- EdgeCertificate.forAuthListener(clientId)
         other <- EdgeCertificate.forAuthListener(s"$clientId-other")
-        // central takes a client that authenticates by certificate only once the tenant has said where the certificate comes from
+        // central takes a client that authenticates by certificate because a group of the operator's edges serves the tenant
         _ <- auth.registerClient(
           clientId,
           "Relayed client certificate",
@@ -125,8 +135,8 @@ object CellClientCertificateRelaySpec
         other = other,
       )
 
-  // The client first and the stand after it, as in `CellNativeSpec`: the second cell reads the configuration when it starts, and the client, the
-  // consent and the permission have to be in it.
+  // The client first and the stand after it, as in `CellNativeSpec`: the second cell reads the configuration when it starts, and the client has
+  // to be in it.
   override val bootstrap: ZLayer[Any, Any, OAuthClient & CentralApi & EdgeApi & Relay & E2EConfig & Client & CellStand] =
     val base = E2EConfig.live ++ Client.default
     val clients = base >>> (OAuthClient.live ++ CentralApi.live ++ EdgeApi.live)
@@ -206,7 +216,7 @@ object CellClientCertificateRelaySpec
     atEdge(certificate, config => userinfoRequest(config.edgeMutualTlsUrl, accessToken))
 
   /** `call` until `done`, with every cell told to read its configuration before each try. What is awaited is a decision made in central (a permission,
-    * a consent, a new edge) reaching the cells: central answers them from caches a notification refreshes after the write. Bounded; the last answer is
+    * a tenant's header, a new edge) reaching the cells: central answers them from caches a notification refreshes after the write. Bounded; the last answer is
     * returned for the caller to assert on. */
   private def eventually[R](call: RIO[R, Response])(done: Response => Boolean): RIO[R & OAuthClient, Response] =
     ZIO.serviceWithZIO[OAuthClient]: auth =>
@@ -354,7 +364,7 @@ object CellClientCertificateRelaySpec
       _ <- ZIO.fail(RuntimeException(s"the move did not finish within a minute: ${record.map(_.toJson)}")).unless(record.exists(finished))
     yield ()
 
-  /** An edge registered for the scope in the group that serves the tenant, with no permission to relay, and the certificate it would hold: issued by
+  /** An edge registered for the scope in the group that serves the tenant, with nothing decided about it, and the certificate it would hold: issued by
     * the CA that issues edges' certificates and naming it. No process runs as it: the spec presents the certificate to a cell itself. */
   private val registeredEdge: RIO[Scope & OAuthClient & CentralApi, (String, EdgeCertificate)] =
     for
@@ -584,7 +594,7 @@ object CellClientCertificateRelaySpec
       yield token && assertTrue(relayed.status == Status.NotFound).label(s"/relayed/token at the main listener: ${relayed.status}")
     },
     test(
-      "a registered edge at a cell: relay_refused until central permits it and while its certificate is older than central allows, else the client is served, by a certificate the cell checks itself",
+      "a registered edge at a cell relays without being told to: relay_refused once central withdraws the permission and while its certificate is older than central allows, else the client is served, by a certificate the cell checks itself",
     ) {
       ZIO.scoped:
         for
@@ -604,12 +614,16 @@ object CellClientCertificateRelaySpec
               ),
             )
           // Awaited: the cell knows the edge. Until then the certificate is nobody's edge and the path does not exist for it.
-          refused <- eventually(relayedAs(Some(relay.certificate)))(_.status != Status.NotFound)
+          // Nobody permitted this edge: an edge of the operator relays from the moment it is registered.
+          served <- eventually(relayedAs(Some(relay.certificate)))(_.status != Status.NotFound)
+          bound <- issued(served).flatMap(tokens => thumbprintOf(tokens.accessToken))
+          _ <- permit(central, edgeId, relays = false)
+          // Awaited: the cell knows the permission is withdrawn.
+          refused <- eventually(relayedAs(Some(relay.certificate)))(_.status != Status.Ok)
           refusedError <- errorOf(refused)
           _ <- permit(central, edgeId, relays = true)
-          // Awaited: the cell knows the permission.
-          served <- eventually(relayedAs(Some(relay.certificate)))(_.status != Status.ServiceUnavailable)
-          bound <- issued(served).flatMap(tokens => thumbprintOf(tokens.accessToken))
+          // Awaited: the cell knows the permission is back.
+          permittedAgain <- eventually(relayedAs(Some(relay.certificate)))(_.status == Status.Ok)
           // The same edge without the field is at fault itself, and is told so rather than the client.
           bare <- relayedAs(None)
           bareError <- errorOf(bare)
@@ -630,11 +644,12 @@ object CellClientCertificateRelaySpec
           // Awaited: the cell knows the bound is gone.
           inUseAgain <- eventually(relayedAs(Some(relay.certificate)))(_.status == Status.Ok)
         yield assertTrue(refused.status == Status.ServiceUnavailable, refusedError.contains("relay_refused"))
-          .label(s"a known edge with no permission: ${refused.status} $refusedError") &&
+          .label(s"a known edge whose permission was withdrawn: ${refused.status} $refusedError") &&
+          assertTrue(permittedAgain.status == Status.Ok).label(s"the permission given back: ${permittedAgain.status}") &&
           assertTrue(outOfUse.status == Status.ServiceUnavailable, outOfUseError.contains("relay_refused"))
             .label(s"a certificate older than central lets the edge's be: ${outOfUse.status} $outOfUseError") &&
           assertTrue(inUseAgain.status == Status.Ok).label(s"the bound removed: ${inUseAgain.status}") &&
-          assertTrue(bound.contains(relay.certificate.thumbprint)).label(s"permitted: the token is bound to the certificate relayed: $bound") &&
+          assertTrue(bound.contains(relay.certificate.thumbprint)).label(s"undecided: the token is bound to the certificate relayed: $bound") &&
           assertTrue(bare.status == Status.ServiceUnavailable, bareError.contains("relay_refused"))
             .label(s"permitted, with no field: ${bare.status} $bareError") && expired && strange
     },
@@ -654,17 +669,20 @@ object CellClientCertificateRelaySpec
       yield assertTrue(before.status == Status.Ok, after.status == Status.Ok)
         .label(s"the controls, before and after: ${before.status} ${after.status}") && answer
     },
-    test("tenant that withdrew its consent: the certificate is no credential of its client at edge, and is one again once it is given back") {
+    test(
+      "tenant that names a header of its own terminator: the relayed certificate is no credential of its client, and is one again once the header is cleared",
+    ) {
       for
         relay <- ZIO.service[Relay]
         central <- ZIO.service[CentralApi]
         before <- clientToken(relay.certificate)
-        // Awaited: the cell has read that the tenant takes no relayed certificate.
-        withdrawn <- (consent(central, relay.tenantId, accepts = false) *> eventually(clientToken(relay.certificate))(_.status != Status.Ok)).exit
+        // Awaited: the cell has read that the tenant takes its client certificates from its own terminator.
+        named <- (ownTerminator(central, relay.tenantId, Some(OAuthClient.mtlsCertificateHeader)) *>
+          eventually(clientToken(relay.certificate))(_.status != Status.Ok)).exit
         // as above: put back outside a finalizer; the tenant itself goes with the layer
-        _ <- consent(central, relay.tenantId, accepts = true) *> servedAgain
-        refused <- withdrawn
-        answer <- refusedClient(refused, "a client of a tenant that does not accept relayed certificates")
+        _ <- ownTerminator(central, relay.tenantId, None) *> servedAgain
+        refused <- named
+        answer <- refusedClient(refused, "a client of a tenant that has a TLS terminator of its own")
         after <- clientToken(relay.certificate)
       yield assertTrue(before.status == Status.Ok, after.status == Status.Ok)
         .label(s"the controls, before and after: ${before.status} ${after.status}") && answer

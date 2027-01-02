@@ -33,7 +33,8 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
       anchors <- file(clientCa, edgeCa, selfSigned)
       edgeIssuers <- file(edgeCa)
       chain <- ZIO.when(intermediates)(file(intermediate))
-      made <- ClientAnchorTrust.make(anchorsPath = anchors, edgeIssuersPath = Some(edgeIssuers), intermediatesPath = chain)
+      made <-
+        ClientAnchorTrust.make(anchorsPath = anchors, edgeIssuersPath = Some(edgeIssuers), intermediatesPath = chain, requireClientAnchor = true)
     yield made
 
   private def rewrite(path: String, content: String): Task[Unit] =
@@ -45,6 +46,7 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
       anchorsPath = anchorsFile,
       edgeIssuersPath = None,
       intermediatesPath = None,
+      requireClientAnchor = true,
       rereadAfter = Duration.Zero,
       keepUnreadableFor = keepUnreadableFor,
     )
@@ -88,7 +90,7 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
       val expiredAnchor = TestCertificates.generate(subject = "CN=old-self-signed", validity = past(fromDaysAgo = 2, toDaysAgo = 1))
       for
         anchorsFile <- file(clientCa, expiredAnchor)
-        anchors <- ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = None, intermediatesPath = None)
+        anchors <- ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = None, intermediatesPath = None, requireClientAnchor = true)
         result <- anchors.check(expiredAnchor.certificate)
       yield assertTrue(result.isLeft)
     },
@@ -105,16 +107,37 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
       for
         anchorsFile <- file(clientCa)
         chain <- file(strayIntermediate)
-        anchors <- ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = None, intermediatesPath = Some(chain))
+        anchors <-
+          ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = None, intermediatesPath = Some(chain), requireClientAnchor = true)
         result <- anchors.check(leaf(strayIntermediate))
       yield assertTrue(result.isLeft)
     },
-    test("does not start when the bundle holds nothing but the edges' issuers") {
+    test("where a client anchor is required, does not start when the bundle holds nothing but the edges' issuers") {
       for
         anchorsFile <- file(edgeCa)
         edgeIssuers <- file(edgeCa)
-        made <- ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = Some(edgeIssuers), intermediatesPath = None).either
+        made <- ClientAnchorTrust.make(
+          anchorsPath = anchorsFile,
+          edgeIssuersPath = Some(edgeIssuers),
+          intermediatesPath = None,
+          requireClientAnchor = true,
+        ).either
       yield assertTrue(made.isLeft)
+    },
+    // a cell whose listener trusts one CA for edges and clients alike
+    test("where none is required, starts on such a bundle and trusts no client") {
+      for
+        anchorsFile <- file(edgeCa)
+        edgeIssuers <- file(edgeCa)
+        anchors <- ClientAnchorTrust.make(
+          anchorsPath = anchorsFile,
+          edgeIssuersPath = Some(edgeIssuers),
+          intermediatesPath = None,
+          requireClientAnchor = false,
+        )
+        result <- anchors.check(leaf(edgeCa))
+        other <- anchors.check(leaf(clientCa))
+      yield assertTrue(result.isLeft, other == Left("no client trust anchor is configured besides the edge issuers"))
     },
     suite("when the files change under a running service")(
       test("an anchor added to the bundle is trusted, and one taken out no longer is") {
@@ -136,6 +159,7 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
             anchorsPath = anchorsFile,
             edgeIssuersPath = Some(edgeIssuers),
             intermediatesPath = None,
+            requireClientAnchor = true,
             rereadAfter = Duration.Zero,
             keepUnreadableFor = 1.minute,
           )
@@ -172,7 +196,8 @@ object ClientAnchorTrustSpec extends ZIOSpecDefault:
       for
         anchorsFile <- file(clientCa, reissued)
         edgeIssuers <- file(edgeCa)
-        anchors <- ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = Some(edgeIssuers), intermediatesPath = None)
+        anchors <-
+          ClientAnchorTrust.make(anchorsPath = anchorsFile, edgeIssuersPath = Some(edgeIssuers), intermediatesPath = None, requireClientAnchor = true)
         result <- anchors.check(leaf(edgeCa))
       yield assertTrue(result == Left("signed by an issuer of edge certificates"))
     },

@@ -1,7 +1,6 @@
 package versola.central.configuration.edges
 
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.central.configuration.tenants.{TenantId, TenantRepository}
 import versola.util.DatabaseSpecBase
 import zio.*
 import zio.json.ast.Json
@@ -9,15 +8,13 @@ import zio.test.*
 
 import java.time.Instant
 
-/** Conformance suite for the store of who may relay a client certificate and which tenants take one, for any storage.
+/** Conformance suite for the store of who may relay a client certificate and of the bounds on edge certificates, for any storage.
   * See `PostgresClientCertificateRelayRepositorySpec` in `central-postgres-impl` for the one binding. */
 trait ClientCertificateRelayRepositorySpec extends DatabaseSpecBase[ClientCertificateRelayRepositorySpec.Env]:
   self: ZIOSpec[TransactorZIO] =>
 
   private val edgeId = EdgeId("relay-edge")
   private val otherEdgeId = EdgeId("other-edge")
-  private val tenantId = TenantId("bank")
-  private val otherTenantId = TenantId("shop")
   private val sampleJwk = Json.Obj("kty" -> Json.Str("RSA"), "n" -> Json.Str("n"), "e" -> Json.Str("AQAB"))
   private val now = Instant.parse("2026-12-30T10:00:00Z")
 
@@ -76,35 +73,10 @@ trait ClientCertificateRelayRepositorySpec extends DatabaseSpecBase[ClientCertif
           again <- env.relays.findBound(edgeId)
         yield assertTrue(gone == Some(now), again == Some(now))
       },
-      test("a tenant accepts once it is recorded, only that tenant, and not after it is withdrawn") {
-        for
-          _ <- env.tenants.createTenant(tenantId, "Bank", None)
-          _ <- env.tenants.createTenant(otherTenantId, "Shop", None)
-          before <- env.relays.acceptsTenant(tenantId)
-          _ <- env.relays.acceptTenant(tenantId, now)
-          _ <- env.relays.acceptTenant(tenantId, now.plusSeconds(60))
-          accepted <- env.relays.acceptsTenant(tenantId)
-          other <- env.relays.acceptsTenant(otherTenantId)
-          all <- env.relays.tenants
-          _ <- env.relays.withdrawTenant(tenantId)
-          after <- env.relays.acceptsTenant(tenantId)
-          none <- env.relays.tenants
-        yield assertTrue(!before, accepted, !other, all == Set(tenantId), !after, none.isEmpty)
-      },
-      test("a deleted tenant takes its consent with it") {
-        for
-          _ <- env.tenants.createTenant(tenantId, "Bank", None)
-          _ <- env.relays.acceptTenant(tenantId, now)
-          _ <- env.tenants.deleteTenant(tenantId)
-          _ <- env.tenants.createTenant(tenantId, "Bank", None)
-          after <- env.relays.acceptsTenant(tenantId)
-        yield assertTrue(!after)
-      },
     )
 
 object ClientCertificateRelayRepositorySpec:
   case class Env(
       relays: ClientCertificateRelayRepository,
       edges: EdgeRepository,
-      tenants: TenantRepository,
   )

@@ -2,6 +2,7 @@ package versola.central.configuration.edges
 
 import io.opentelemetry.api
 import org.scalamock.stubs.{Stub, ZIOStubs}
+import versola.central.configuration.challenges.ChallengeSettingsService
 import versola.central.configuration.partners.PartnerRegistry
 import versola.central.configuration.resources.ResourceService
 import versola.central.configuration.tenants.TenantRepository
@@ -77,6 +78,7 @@ object EdgeGroupEndpointsSpec extends ZIOSpecDefault, ZIOStubs:
                 ZEnvironment[TopologyRepository](stub[TopologyRepository]) ++
                 ZEnvironment(TestCentralConfig.config) ++
                 ZEnvironment[ClientCertificateRelayService](stub[ClientCertificateRelayService]) ++
+                ZEnvironment[ChallengeSettingsService](stub[ChallengeSettingsService]) ++
                 tracing,
             ),
           ),

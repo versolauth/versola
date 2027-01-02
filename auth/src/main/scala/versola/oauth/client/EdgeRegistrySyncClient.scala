@@ -81,7 +81,7 @@ object EdgeRegistrySyncClient:
 
     /** The fields about relaying and the bounds are optional because this is also what the configuration snapshot holds,
       * and a snapshot saved by a build before them is replayed when central cannot be reached at start. A body without
-      * them says nothing of relaying, which is read as no permission, no consent and no bound: nothing is relayed on the
+      * them says nothing of relaying, which is read as no permission and no bound: nothing is relayed on the
       * strength of an answer that does not say so. */
     private case class RegistryEntry(
         id: String,

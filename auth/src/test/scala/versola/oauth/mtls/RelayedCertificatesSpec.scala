@@ -60,7 +60,9 @@ object RelayedCertificatesSpec extends ZIOSpecDefault:
       val edges = Files.createTempFile("edge-issuers", ".pem")
       Files.writeString(edges, edgeCa.certificatePem)
       (all.toString, edges.toString)
-    }.flatMap((all, edges) => ClientAnchorTrust.make(anchorsPath = all, edgeIssuersPath = Some(edges), intermediatesPath = None))
+    }.flatMap((all, edges) =>
+      ClientAnchorTrust.make(anchorsPath = all, edgeIssuersPath = Some(edges), intermediatesPath = None, requireClientAnchor = false),
+    )
 
   /** What the stand-in endpoints saw of the caller. */
   private def endpoints(seen: Ref[List[Option[RelayedCaller]]]): Routes[Any, Nothing] =

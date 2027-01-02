@@ -1,7 +1,5 @@
 package versola.central.configuration.edges
 
-import versola.central.configuration.challenges.*
-import versola.central.configuration.tenants.{TenantId, TenantRecord, TenantRepository}
 import versola.util.UnitSpecBase
 import zio.*
 import zio.test.*
@@ -11,7 +9,6 @@ import java.time.Instant
 object ClientCertificateRelayServiceSpec extends UnitSpecBase:
 
   private val edgeId = EdgeId("edge-1")
-  private val tenantId = TenantId("bank")
   private val bound = Instant.parse("2026-12-30T10:00:00Z")
 
   private def edge(kind: EdgeGroupKind) = EdgeRecord(
@@ -32,14 +29,10 @@ object ClientCertificateRelayServiceSpec extends UnitSpecBase:
     val repository = stub[ClientCertificateRelayRepository]
     val edges = stub[EdgeService]
     val certificates = stub[EdgeCertificateRepository]
-    val tenants = stub[TenantRepository]
-    val challengeSettings = stub[ChallengeSettingsRepository]
     val service = ClientCertificateRelayService.Impl(
       repository = repository,
       edges = edges,
       certificates = certificates,
-      tenants = tenants,
-      challengeSettings = challengeSettings,
     )
 
     /** The certificate central last issued to the edge, starting at `notBefore` (unknown: recorded by an earlier build). */
@@ -52,36 +45,6 @@ object ClientCertificateRelayServiceSpec extends UnitSpecBase:
           issuedAt = issuedAt,
         ),
       ))
-
-    def tenant(edgeGroupId: Option[EdgeGroupId]): UIO[Unit] =
-      tenants.getAll.succeedsWith(Vector(TenantRecord(id = tenantId, description = "Bank", edgeGroupId = edgeGroupId)))
-
-  private def settings(header: Option[String]) = ChallengeSettingsRecord(
-    tenantId = tenantId,
-    phoneRegions = List.empty,
-    emailRegistration = EmailRegistration.Closed,
-    defaultRoles = Set(ChallengeSettingsRecord.DefaultRoleId),
-    submissionLimits = SubmissionLimits.empty,
-    otpLength = 6,
-    otpResendAfter = 60,
-    passkeySettings = PasskeySettings("localhost", "Test", List("http://localhost"), "preferred"),
-    authConversationTtlSeconds = 900,
-    sessionTtlSeconds = 86400,
-    sessionIdleTtlSeconds = None,
-    userAgentTtlSeconds = 15552000,
-    ipHeader = "X-Real-IP",
-    acrVocabulary = None,
-    postLogoutRedirectUris = List.empty,
-    requireDpopNonce = false,
-    mtlsCertificateHeader = header,
-    mtlsCertificateEncoding = header.map(_ => MtlsCertificateEncoding.urlEncodedPem),
-    signingKeyId = None,
-    clientAssertionMaxLifetimeSeconds = 300,
-    securityProfile = SecurityProfile.fapi2,
-    logoLight = None,
-    logoDark = None,
-    auditSettings = AuditSettings.default,
-  )
 
   val spec = suite("ClientCertificateRelayService")(
     suite("setEdge")(
@@ -226,68 +189,19 @@ object ClientCertificateRelayServiceSpec extends UnitSpecBase:
         yield assertTrue(later.repository.storeBound.calls.isEmpty, never.repository.storeBound.calls.isEmpty)
       },
     ),
-    suite("setTenant")(
-      test("records the consent of a tenant an edge group serves that names no certificate header") {
-        val env = Env()
-        for
-          _ <- env.tenant(Some(EdgeGroup.DefaultId))
-          _ <- env.challengeSettings.findByTenant.succeedsWith(None)
-          _ <- env.repository.acceptTenant.succeedsWith(())
-          now <- Clock.instant
-          result <- env.service.setTenant(tenantId, accepts = true)
-        yield assertTrue(result == Some(()), env.repository.acceptTenant.calls == List((tenantId, now)))
-      },
-      test("records the consent of a tenant whose settings name no certificate header") {
-        val env = Env()
-        for
-          _ <- env.tenant(Some(EdgeGroup.DefaultId))
-          _ <- env.challengeSettings.findByTenant.succeedsWith(Some(settings(header = None)))
-          _ <- env.repository.acceptTenant.succeedsWith(())
-          result <- env.service.setTenant(tenantId, accepts = true)
-          recorded = env.repository.acceptTenant.calls.map(_._1)
-        yield assertTrue(result == Some(()), recorded == List(tenantId))
-      },
-      test("refuses a tenant that names a certificate header of its own terminator, and records nothing") {
-        val env = Env()
-        for
-          _ <- env.tenant(Some(EdgeGroup.DefaultId))
-          _ <- env.challengeSettings.findByTenant.succeedsWith(Some(settings(header = Some("X-Client-Cert"))))
-          result <- env.service.setTenant(tenantId, accepts = true).either
-        yield assertTrue(
-          result.left.toOption.exists:
-            case refused: ClientCertificateRelayService.Refused => refused.message.contains("mtlsCertificateHeader")
-            case _ => false,
-          env.repository.acceptTenant.calls.isEmpty,
+    suite("relays")(
+      test("an edge of the operator relays until the permission is withdrawn") {
+        assertTrue(
+          ClientCertificateRelayService.relays(EdgeGroupKind.FirstParty, decided = None),
+          ClientCertificateRelayService.relays(EdgeGroupKind.FirstParty, decided = Some(true)),
+          !ClientCertificateRelayService.relays(EdgeGroupKind.FirstParty, decided = Some(false)),
         )
       },
-      test("refuses a tenant that no edge group serves") {
-        val env = Env()
-        for
-          _ <- env.tenant(None)
-          result <- env.service.setTenant(tenantId, accepts = true).either
-        yield assertTrue(
-          result.left.toOption.exists(_.isInstanceOf[ClientCertificateRelayService.Refused]),
-          env.repository.acceptTenant.calls.isEmpty,
+      test("a partner's edge never relays, whatever is stored for it") {
+        assertTrue(
+          !ClientCertificateRelayService.relays(EdgeGroupKind.Partner, decided = None),
+          !ClientCertificateRelayService.relays(EdgeGroupKind.Partner, decided = Some(true)),
         )
-      },
-      test("withdraws the consent without asking anything else") {
-        val env = Env()
-        for
-          _ <- env.tenant(None)
-          _ <- env.repository.withdrawTenant.succeedsWith(())
-          result <- env.service.setTenant(tenantId, accepts = false)
-        yield assertTrue(
-          result == Some(()),
-          env.repository.withdrawTenant.calls == List(tenantId),
-          env.challengeSettings.findByTenant.calls.isEmpty,
-        )
-      },
-      test("answers nothing for a tenant that does not exist") {
-        val env = Env()
-        for
-          _ <- env.tenants.getAll.succeedsWith(Vector.empty)
-          result <- env.service.setTenant(tenantId, accepts = true)
-        yield assertTrue(result.isEmpty, env.repository.acceptTenant.calls.isEmpty)
       },
     ),
   )

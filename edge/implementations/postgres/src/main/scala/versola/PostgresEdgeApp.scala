@@ -140,12 +140,12 @@ object PostgresEdgeApp extends VersolaApp("edge"):
   override def mutualTlsRoutes: Option[Routes[Dependencies & Tracing & EnvName, Throwable]] =
     Some(AddressLimit[Dependencies & Tracing & EnvName, Throwable](EdgeController.resourceRoutes, AddressLimit.Listener.MutualTls))
 
-  /** With `mutual-tls.issuer-endpoints`, the issuer's endpoints for clients that present a certificate are served there too.
+  /** With `mutual-tls.issuer-trusted-certificates`, the issuer's endpoints for clients that present a certificate are served there too.
     * Not under the address limit, which on this listener counts every call by certificate: as on the main listener, what is
     * counted and refused on the issuer's endpoints is the cell's to decide, by the address this edge names. */
   override def mountedMutualTlsRoutes: ZIO[Dependencies, Throwable, Option[Routes[Dependencies & Tracing & EnvName, Throwable]]] =
     ZIO.serviceWith[EdgeConfig]: config =>
-      val relaying = config.mode == EdgeMode.FirstParty && config.mutualTls.exists(_.issuerEndpoints)
+      val relaying = config.mode == EdgeMode.FirstParty && config.mutualTls.exists(_.issuerTrustedCertificates.isDefined)
       mutualTlsRoutes.map(resources => if relaying then resources ++ IssuerEndpoints.relayedRoutes else resources)
 
   /** `ClientAuth.Required`, for the reason auth's listener gives (zio-http 3.6.0 drops a connection with an

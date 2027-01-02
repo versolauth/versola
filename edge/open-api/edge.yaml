@@ -76,7 +76,7 @@ info:
     is as on the plain listener. Edge calls Auth's `/userinfo` for such a token over its own
     certificate, which Auth trusts to have verified the holder.
 
-    With `mutual-tls.issuer-endpoints = true` (off by default; an edge of the operator only) the
+    Where `mutual-tls.issuer-trusted-certificates` is set (an edge of the operator only) the
     listener also serves the issuer's `POST /token`, `POST /par`, `POST /introspect`, `POST /revoke`
     and `GET`/`POST /userinfo` for clients that authenticate with a certificate or hold a
     certificate-bound token (RFC 8705), so that such a client works with several cells: this is the
