@@ -45,7 +45,9 @@ import java.time.Instant
   * @param transferMemoryBytes how many bytes of users' exports this instance holds at a time while it delivers them ([[TransferBudget]]): the moves of
   *   users whose exports would go over it wait for the ones in flight. A user's export is a few kilobytes as a rule and up to 3 MiB for one with
   *   thousands of tokens and sessions, and one that is being read is not yet counted, so the instance holds up to twice this. The heap is sized
-  *   for it: an export in flight is in memory about three times (as it was read, as the request that carries it, and in the client's buffer)
+  *   for it: an export in flight is in memory about three times (as it was read, as the request that carries it, and in the client's buffer).
+  *   At most `transferMemoryBytes / 3 MiB` exports are read from the source cells at a time (10 at the default 32 MiB), so a `parallel` above that number
+  *   does not raise the number of concurrent source reads
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,

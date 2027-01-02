@@ -12,6 +12,9 @@ import zio.{Exit, Semaphore, UIO, ZIO}
   * Two bounds, since the size of an export is known only once it is read. `reading` is how many exports are being read at a time, each of
   * them at most `MaxExportBytes`; `held` is the bytes of the exports that were read and are being delivered. An export waits for its bytes
   * of `held` with its place in `reading` still taken, so what is read and waiting is bounded too: at most twice the budget is held in all.
+  *
+  * So at most `transfer memory / 3 MiB` exports are read from the source cells at a time (10 at the defaults): a `parallel` above that number does not
+  * raise the number of concurrent source reads.
   */
 final class TransferBudget private (reading: Semaphore, held: Semaphore, bytes: Long):
 
