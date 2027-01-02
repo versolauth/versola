@@ -134,6 +134,32 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
 
   private val audit: AuditEvents = AuditEvents.noop
 
+  /** The service the handlers call, the real one over the same collaborators: what a case stubs is what the action reaches. */
+  private def administration(
+      users: UserRepository = userRepo,
+      logout: LogoutService = logoutService,
+      throttle: ChallengeThrottleRepository = noopThrottle,
+      sessionsService: SessionService = sessionService,
+      password: PasswordService = noopPasswordSvc,
+      audit: AuditEvents = audit,
+      configuration: OAuthConfigurationService = noopConfiguration,
+      revocation: AccessTokenRevocationService = noopRevocation,
+      handed: ClientAssertionRepository = handedSessions,
+  ) =
+    ZEnvironment[UserAdministration](
+      UserAdministration.Impl(
+        users = users,
+        logout = logout,
+        sessions = sessionsService,
+        throttle = throttle,
+        passwords = password,
+        audit = audit,
+        configuration = configuration,
+        revocations = revocation,
+        assertions = handed,
+      ),
+    )
+
   private def routes(
       tracing: ZEnvironment[zio.telemetry.opentelemetry.tracing.Tracing],
       users: UserRepository = userRepo,
@@ -152,6 +178,17 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
       UserController.routes
         .provideEnvironment(
           ZEnvironment(users) ++ ZEnvironment(config) ++ ZEnvironment[UserService](UserService.Impl(users, stub[UserDirectory], config, audit)) ++
+            administration(
+              users = users,
+              logout = logout,
+              throttle = throttle,
+              sessionsService = sessionsService,
+              password = password,
+              audit = audit,
+              configuration = configuration,
+              revocation = revocation,
+              handed = handed,
+            ) ++
             ZEnvironment(logout) ++ ZEnvironment(sessionsService) ++ ZEnvironment(throttle) ++ ZEnvironment(passkey) ++
             ZEnvironment(password) ++ ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](stub[AuditReportService]) ++
             ZEnvironment(configuration) ++ ZEnvironment(revocation) ++ ZEnvironment[ClientAssertionRepository](
@@ -479,7 +516,7 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           _ <- TestClient.addRoutes(
             Observability.handleErrors(
               UserController.routes.provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++ administration() ++
                   ZEnvironment(logoutService) ++ ZEnvironment(sessionService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++ ZEnvironment(noopPasswordSvc) ++
                   ZEnvironment[AuditEvents](audit) ++ ZEnvironment[AuditReportService](reports) ++ ZEnvironment(noopConfiguration) ++
@@ -1377,7 +1414,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++ administration(password =
+                  passwordSvc,
+                ) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1417,7 +1456,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++ administration(password =
+                  passwordSvc,
+                ) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1456,7 +1497,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++ administration(password =
+                  passwordSvc,
+                ) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++
@@ -1495,7 +1538,9 @@ object UserControllerSpec extends ZIOSpecDefault, ZIOStubs:
           Observability.handleErrors(
             UserController.routes
               .provideEnvironment(
-                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++
+                ZEnvironment(userRepo) ++ ZEnvironment(config) ++ ZEnvironment[UserService](stub[UserService]) ++ administration(password =
+                  passwordSvc,
+                ) ++
                   ZEnvironment(logoutService) ++
                   ZEnvironment(noopThrottle) ++ ZEnvironment(noopPasskeyRepo) ++
                   ZEnvironment(sessionService) ++

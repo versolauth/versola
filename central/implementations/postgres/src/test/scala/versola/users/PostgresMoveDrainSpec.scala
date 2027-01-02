@@ -91,6 +91,7 @@ object PostgresMoveDrainSpec extends PostgresSpec, ZIOStubs:
     for
       _ <- client.depart.succeedsWith(())
       _ <- client.exportDeparture.succeedsWith(envelope)
+      _ <- client.departureDigest.succeedsWith(envelope.digest)
       _ <- client.arrive.succeedsWith(())
       _ <- client.keepArrival.succeedsWith(())
       _ <- client.completeDeparture.succeedsWith(())

@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import com.augustnagro.magnum.pg.SqlArrayCodec
 import versola.oauth.client.model.{RateLimit, TenantId}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{NonEmptyChunk, Task, ZLayer}
 
 import java.time.Instant
@@ -199,47 +199,54 @@ class PostgresChallengeThrottleRepository(xa: TransactorZIO) extends ChallengeTh
     def attempt(retriesLeft: Int): A =
       val (speculative, speculativeResult) = decide(None)
 
-      val inserted = speculative.fold(0): record =>
-        sql"""
+      // The insert and the locking read are one message ([[Pipeline]]), whichever the insert turns out to do: neither depends on the other's
+      // answer, and the read starts after the insert, so it sees the row a conflicting insert found (or the one this insert made, which it
+      // locks as well, and is not looked at). The decision that depends on the row is made after, as before.
+      val lockingRead = Step.query[ChallengeThrottleRecord](
+        sql"""SELECT tenant_id, subject, challenge_type, attempts, banned_until, expires_at
+              FROM challenge_throttle
+              WHERE tenant_id = $tenantId AND subject = $subject AND challenge_type = $challengeType
+              FOR UPDATE""",
+      )
+      val insert = speculative.map: record =>
+        Step.update(sql"""
           INSERT INTO challenge_throttle (subject, tenant_id, challenge_type, attempts, banned_until, expires_at)
           VALUES (${record.subject}, ${record.tenantId}, ${record.challengeType}, ${record.attempts}, ${record.bannedUntil}, ${record.expiresAt})
           ON CONFLICT (subject, tenant_id, challenge_type) DO NOTHING
-        """.update.run()
+        """)
 
-      if inserted == 1 || speculative.isEmpty then speculativeResult
+      if insert.isEmpty then speculativeResult
       else
-        // Someone beat us to it — either a pre-existing row, or a concurrent first attempt
-        // that won the race above. Either way Postgres guarantees the conflicting row was
-        // visible (and committed) at the moment our INSERT reported the conflict, so lock and
-        // merge into it exactly like any other update.
-        val existing =
-          sql"""SELECT tenant_id, subject, challenge_type, attempts, banned_until, expires_at
-                FROM challenge_throttle
-                WHERE tenant_id = $tenantId AND subject = $subject AND challenge_type = $challengeType
-                FOR UPDATE"""
-            .query[ChallengeThrottleRecord].run().headOption
+        val sent = Pipeline.run(insert.toList :+ lockingRead)
+        if insert.exists(sent(_) == 1) then speculativeResult
+        else
+          // Someone beat us to it — either a pre-existing row, or a concurrent first attempt
+          // that won the race above. Either way Postgres guarantees the conflicting row was
+          // visible (and committed) at the moment our INSERT reported the conflict, so lock and
+          // merge into it exactly like any other update.
+          val existing = sent(lockingRead).headOption
 
-        existing match
-          case None if retriesLeft > 0 =>
-            // Rare: the row got deleted (e.g. a concurrent reset on a successful challenge)
-            // between our failed INSERT and this SELECT. It's genuinely gone now, so retry
-            // from the top instead of updating zero rows and silently dropping this attempt.
-            // Bounded so a pathological delete loop fails loudly instead of recursing forever
-            // while holding this transaction's connection.
-            attempt(retriesLeft - 1)
-          case None =>
-            // Deliberately identifies the row by tenant and challenge type only — `subject` is
-            // an email, phone number or IP, and this message ends up in logs.
-            throw new IllegalStateException(
-              s"challenge_throttle row for tenant $tenantId / $challengeType " +
-                s"kept disappearing under concurrent deletes after $MaxRecordAttemptRetries retries",
-            )
-          case Some(record) =>
-            val (write, result) = decide(Some(record))
-            // Nothing to record (an active ban, a denied reservation): skip the write rather than
-            // rewriting identical values.
-            write.filter(_ != record).foreach(update)
-            result
+          existing match
+            case None if retriesLeft > 0 =>
+              // Rare: the row got deleted (e.g. a concurrent reset on a successful challenge)
+              // between our failed INSERT and this SELECT. It's genuinely gone now, so retry
+              // from the top instead of updating zero rows and silently dropping this attempt.
+              // Bounded so a pathological delete loop fails loudly instead of recursing forever
+              // while holding this transaction's connection.
+              attempt(retriesLeft - 1)
+            case None =>
+              // Deliberately identifies the row by tenant and challenge type only — `subject` is
+              // an email, phone number or IP, and this message ends up in logs.
+              throw new IllegalStateException(
+                s"challenge_throttle row for tenant $tenantId / $challengeType " +
+                  s"kept disappearing under concurrent deletes after $MaxRecordAttemptRetries retries",
+              )
+            case Some(record) =>
+              val (write, result) = decide(Some(record))
+              // Nothing to record (an active ban, a denied reservation): skip the write rather than
+              // rewriting identical values.
+              write.filter(_ != record).foreach(update)
+              result
 
     attempt(MaxRecordAttemptRetries)
 

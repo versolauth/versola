@@ -42,22 +42,20 @@ class PostgresUserAgentRepository(xa: TransactorZIO) extends UserAgentRepository
 
   override def create(id: UserAgentId, data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, Unit] =
     Clock.instant.flatMap: now =>
-      UserWriteFence.transactMeasured(xa, "create-user-agent")(data.userId):
-        insertRow(id, data, now, now.plusSeconds(ttl.toSeconds))
+      // The row is written for the user the transaction holds the fence of, in the message of the fence ([[UserWriteFence.transactWith]]).
+      val insert = insertRow(id, data, now, now.plusSeconds(ttl.toSeconds))
+      UserWriteFence.transactWith(xa, "create-user-agent")(data.userId)(insert)(_ => ())
 
-  /** The write of [[create]], for the user the transaction holds the fence of: only [[UserWriteFence.transactMeasured]] makes one. */
-  private def insertRow(id: UserAgentId, data: UserAgentData, now: Instant, expiresAt: Instant)(using DbCon, FencedUser): Unit =
-    val userId = UserWriteFence.fenced
+  private def insertRow(id: UserAgentId, data: UserAgentData, now: Instant, expiresAt: Instant): Step[Int] =
     val details = data.details
-    sql"""
+    Step.update(sql"""
       INSERT INTO user_agents (id, user_id, platform, os, browser, version, raw, created_at, expires_at)
       VALUES (
-        $id, $userId, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
+        $id, ${data.userId}, ${details.platform}, ${details.os}, ${details.browser}, ${details.version}, ${data.userAgent},
         $now, $expiresAt
       )
       ON CONFLICT (id) DO NOTHING
-    """.update.run()
-    ()
+    """)
 
   override def touch(id: UserAgentId, data: UserAgentData, ttl: Duration): IO[Throwable | DepartureRefusal, Boolean] =
     // The row may be another user's (the device changed hands), who is not known until it is read. The row is read, and written on the

@@ -7,7 +7,7 @@ import versola.oauth.client.model.{ClientId, ScopeToken}
 import versola.oauth.consent.model.ConsentRecord
 import versola.user.model.UserId
 import versola.user.move.{DepartureRefusal, UserWriteFence}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Step}
 import zio.{IO, Task, ZLayer}
 
 import java.time.Instant
@@ -33,8 +33,7 @@ class PostgresConsentRepository(xa: TransactorZIO) extends ConsentRepository, Ba
         .headOption
 
   override def upsert(record: ConsentRecord): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "upsert-user-consent")(record.userId):
-      sql"""INSERT INTO user_consents (user_id, client_id, scope, granted_at, expires_at)
+    val upsert = Step.update(sql"""INSERT INTO user_consents (user_id, client_id, scope, granted_at, expires_at)
             VALUES (
               ${record.userId},
               ${record.clientId},
@@ -45,15 +44,12 @@ class PostgresConsentRepository(xa: TransactorZIO) extends ConsentRepository, Ba
             ON CONFLICT (user_id, client_id) DO UPDATE SET
               scope = ${record.scope},
               granted_at = ${record.grantedAt},
-              expires_at = ${record.expiresAt}"""
-        .update.run()
-    .unit
+              expires_at = ${record.expiresAt}""")
+    UserWriteFence.transactWith(xa, "upsert-user-consent")(record.userId)(upsert)(_ => ()).unit
 
   override def delete(userId: UserId, clientId: ClientId): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "delete-user-consent")(userId):
-      sql"""DELETE FROM user_consents WHERE user_id = $userId AND client_id = $clientId"""
-        .update.run()
-    .unit
+    val delete = Step.update(sql"""DELETE FROM user_consents WHERE user_id = $userId AND client_id = $clientId""")
+    UserWriteFence.transactWith(xa, "delete-user-consent")(userId)(delete)(_ => ()).unit
 
 object PostgresConsentRepository:
   def live: ZLayer[TransactorZIO, Throwable, ConsentRepository] =

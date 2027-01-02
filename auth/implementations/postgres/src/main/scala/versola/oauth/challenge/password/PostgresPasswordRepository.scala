@@ -10,7 +10,7 @@ import versola.oauth.session.model.SessionRecord
 import versola.user.model.UserId
 import versola.user.move.UserWriteFence.FencedUser
 import versola.user.move.{DepartureRefusal, UserWriteFence}
-import versola.util.postgres.{BasicCodecs, Pipeline, Step}
+import versola.util.postgres.{BasicCodecs, Pipeline, Results, Step}
 import versola.util.{Salt, Secret}
 import zio.prelude.EqualOps
 import zio.{Clock, IO, Task, ZLayer}
@@ -92,16 +92,17 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
         if permanents.headOption.map(_.id) != expectedHead then Left(PasswordHistoryChanged)
         else {
           val toDelete = permanents.drop(historySize - 1).map(_.id)
-          // What is written is known once the history is: one message.
-          Pipeline.run(
+          // What is written is known once the history is: one message, with the refusal of the user's earlier tokens when the change asks for it.
+          val (effectSteps, effectResult) = effectOf(userId = userId, now = now, change = change)
+          val written = Pipeline.run(
             List(
               // Remove any temporary passwords so they are never part of history
               Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL"),
               Step.update(sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
                                 VALUES ($userId, $password, $salt, $now, NULL)"""),
-            ) ++ Option.when(toDelete.nonEmpty)(Step.update(sql"DELETE FROM user_passwords WHERE id = ANY($toDelete)")),
+            ) ++ Option.when(toDelete.nonEmpty)(Step.update(sql"DELETE FROM user_passwords WHERE id = ANY($toDelete)")) ++ effectSteps,
           )
-          Right(apply(now, change))
+          Right(effectResult(written))
         }
       }.absolve
     yield result
@@ -115,29 +116,34 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
   ): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
       // Both statements are known before anything is read, so they are sent with the fence: a user who is leaving or moved has them
-      // rolled back with the transaction.
+      // rolled back with the transaction. So are the statements of the change, when it has any that need nothing read first.
+      val (effectSteps, effectResult) = effectOf(userId = userId, now = now, change = change)
       UserWriteFence.transactWith(xa, "create-temporary-password")(userId)(
-        // Remove any existing temporary for this user (at most one temp at a time)
-        Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL"),
-        Step.update(sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
-                          VALUES ($userId, $passwordHash, $salt, $now, $expiresAt)"""),
-      )(_ => apply(now, change))
+        List[Step[?]](
+          // Remove any existing temporary for this user (at most one temp at a time)
+          Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL"),
+          Step.update(sql"""INSERT INTO user_passwords (user_id, password, salt, created_at, expires_at)
+                            VALUES ($userId, $passwordHash, $salt, $now, $expiresAt)"""),
+        ) ++ effectSteps*,
+      )(effectResult(_))
 
-  /** What the password being stored does to the user's tokens and sessions, in the password's transaction. */
-  private def apply(now: Instant, change: PasswordChangeEffect)(using DbCon, FencedUser): List[SessionRecord] =
+  /** What the password being stored does to the user's tokens and sessions, in the password's transaction: the statements that go in the
+    * message of the write, and what is read from their results (the sessions ended). Ending the other sessions reads before it writes, so it
+    * is run after the message, on the transaction's connection. */
+  private def effectOf(userId: UserId, now: Instant, change: PasswordChangeEffect)
+      : (List[Step[?]], Results => (DbCon, FencedUser) ?=> List[SessionRecord]) =
     change match
-      case PasswordChangeEffect.Untouched => Nil
+      case PasswordChangeEffect.Untouched => (Nil, _ => Nil)
       case PasswordChangeEffect.RefuseEarlierTokens(terms) =>
-        PostgresAuthRevocationRepository.upsertUser(now, terms)
-        Nil
-      case PasswordChangeEffect.EndAllSessions(terms) => sessions.endAllSessions(now, terms)
-      case PasswordChangeEffect.EndOtherSessions(keep, terms) => sessions.endOtherSessions(keep, now, terms)
+        (List(PostgresAuthRevocationRepository.upsertUserStep(userId, now, terms)), _ => Nil)
+      case PasswordChangeEffect.EndAllSessions(terms) =>
+        val (steps, ended) = sessions.endAllSteps(userId = userId, now = now, revocation = terms)
+        (steps, results => results(ended).toList)
+      case PasswordChangeEffect.EndOtherSessions(keep, terms) => (Nil, _ => sessions.endOtherSessions(keep, now, terms))
 
   override def deleteTemporary(userId: UserId): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "delete-temporary-password")(userId):
-      sql"""DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL
-         """.update.run()
-    .unit
+    val delete = Step.update(sql"DELETE FROM user_passwords WHERE user_id = $userId AND expires_at IS NOT NULL")
+    UserWriteFence.transactWith(xa, "delete-temporary-password")(userId)(delete)(_ => ()).unit
 
 object PostgresPasswordRepository:
   /** Namespace (first key) for the transaction-level advisory lock guarding password history

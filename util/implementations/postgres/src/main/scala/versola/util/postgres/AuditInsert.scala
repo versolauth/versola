@@ -20,13 +20,21 @@ object AuditInsert extends BasicCodecs:
 
   private given DbCodec[Instant] = DbCodec.InstantCodec
 
+  /** The events of one statement: 20 parameters each, so 1000 are well within the 65535 that a message of [[Pipeline]] may carry. */
+  private val EventsPerStatement = 1000
+
   /** Events in one round trip, in the transaction the caller has open; nothing for an empty list. `table` is a plain identifier
     * ([[TableName.validated]]): it is part of the statement's text, so it is a constant of the service, never a value from a request. */
   def insertBatch(events: List[AuditEvent], table: String)(using DbCon): Unit =
-    val relation = SqlLiteral(TableName.validated(table))
     if events.nonEmpty then
-      batchUpdate(events)(statement(relation))
+      Pipeline.run(steps(events, table))
       ()
+
+  /** The statements that write `events`, for a caller that sends them in one message ([[Pipeline]]) with its own (the statement timeout, say): one
+    * statement of several rows for each [[EventsPerStatement]] events, in the order given. */
+  def steps(events: List[AuditEvent], table: String): List[Step[Int]] =
+    val relation = SqlLiteral(TableName.validated(table))
+    events.grouped(EventsPerStatement).toList.map(group => Step.update(statement(relation, group)))
 
   /** The columns of an event, in the order [[statement]] names their values. */
   private val Columns = SqlLiteral(
@@ -35,14 +43,17 @@ object AuditInsert extends BasicCodecs:
   )
 
   // `ip` and `details` are text bound to the column's type: INET and JSONB have no driver type of their own here.
-  private def statement(relation: SqlLiteral)(event: AuditEvent): Update =
-    sql"""
-      INSERT INTO $relation ($Columns)
-      VALUES (
+  // An event offered twice in one statement is written once, like one offered in two: the conflict rule skips the second.
+  private def statement(relation: SqlLiteral, events: List[AuditEvent]): Frag =
+    val rows = events.map: event =>
+      sql"""(
         ${event.id}, ${event.at}, ${event.tenantId}, ${event.source.value}, ${event.nodeId}, ${event.kind.value},
         ${event.outcome.toString}, ${event.reason}, ${event.severity.toString}, ${event.actorType.value}, ${event.actorId},
         ${event.userId}, ${event.clientId}, ${event.sessionId}, CAST(${event.ip} AS inet), ${event.userAgent}, ${event.traceId},
         ${event.targetType}, ${event.targetId}, CAST(${event.details.toJson} AS jsonb)
-      )
+      )"""
+    sql"""
+      INSERT INTO $relation ($Columns)
+      VALUES ${Fragments.joined(rows, sql", ")}
       ON CONFLICT (id, at) DO NOTHING
-    """.update
+    """

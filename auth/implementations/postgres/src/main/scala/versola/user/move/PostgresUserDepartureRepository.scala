@@ -37,11 +37,13 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
     xa.transactMeasured("begin-user-departure"):
       // The exclusive side of the fence (see [[UserWriteFence]]): waits for every writer of the user's rows that holds the shared side, and
       // is held until this commits, so the row is visible to every writer that comes after.
-      UserWriteFence.lockExclusively(userId)
-      val written =
+      // The lock and the insert are one message ([[Pipeline]]): the insert starts when the lock is held (and `lock_timeout` is set for it).
+      val insert = Step.update(
         sql"""INSERT INTO user_departures (user_id, to_cell, move_id, state, at)
             VALUES ($userId, $toCell, $moveId, ${DepartureState.Leaving}, $at)
-            ON CONFLICT (user_id) DO NOTHING""".update.run() > 0
+            ON CONFLICT (user_id) DO NOTHING""",
+      )
+      val written = Pipeline.run(UserWriteFence.lockExclusivelySteps(userId) :+ insert)(insert) > 0
       if written then PostgresUserDepartureRepository.notifyAdded(users = List(userId), tokens = false, sessions = false)
       written
     .catchSome:
@@ -91,14 +93,17 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
       xa.connectMeasured("user-departure-snapshot"):
         // Literals, not parameters, in the conditions on `state`: the partial indexes (`user_departures_moved_at_idx`, `user_departures_leaving_idx`)
         // are used only by a statement whose condition implies theirs, which a plan made for a parameter does not.
-        val users =
+        // The three reads are independent: one message ([[Pipeline]]), each statement with a snapshot of its own as when they were sent apart.
+        val users = Step.query[UserId](
           sql"""SELECT user_id FROM user_departures WHERE state = 'leaving'
                 UNION SELECT user_id FROM user_departures WHERE state = 'moved' AND at > $movedSince
                 UNION SELECT user_id FROM user_arrivals WHERE state = ${ArrivalState.Pending}
-                UNION SELECT user_id FROM departed_users WHERE expires_at > $now""".query[UserId].run()
-        val tokens = sql"SELECT EXISTS (SELECT 1 FROM departed_refresh_tokens WHERE expires_at > $now)".query[Boolean].run().head
-        val sessions = sql"SELECT EXISTS (SELECT 1 FROM departed_sessions WHERE expires_at > $now)".query[Boolean].run().head
-        DepartureSnapshot(users = users.toSet, tokens = tokens, sessions = sessions)
+                UNION SELECT user_id FROM departed_users WHERE expires_at > $now""",
+        )
+        val tokens = Step.query[Boolean](sql"SELECT EXISTS (SELECT 1 FROM departed_refresh_tokens WHERE expires_at > $now)")
+        val sessions = Step.query[Boolean](sql"SELECT EXISTS (SELECT 1 FROM departed_sessions WHERE expires_at > $now)")
+        val read = Pipeline.run(List(users, tokens, sessions))
+        DepartureSnapshot(users = read(users).toSet, tokens = read(tokens).head, sessions = read(sessions).head)
 
   override def summary(movedSince: Instant): Task[DepartureSummary] =
     Clock.instant.flatMap: now =>
@@ -106,23 +111,22 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
         // Each count reads its partial index and stops at the cap, so that the summary does not grow with every user that ever moved: a count
         // at the cap says "at least this many".
         val cap = PostgresUserDepartureRepository.SummaryCap
-        val leaving = sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'leaving' LIMIT $cap) counted".query[Long].run().head
-        val moved = sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' LIMIT $cap) counted".query[Long].run().head
-        val recent =
-          sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' AND at > $movedSince LIMIT $cap) counted"
-            .query[Long]
-            .run()
-            .head
-        val (tokens, tokenUntil) =
-          sql"SELECT COUNT(*), MAX(expires_at) FROM departed_refresh_tokens WHERE expires_at > $now"
-            .query[(Long, Option[Instant])]
-            .run()
-            .head
-        val (sessions, sessionUntil) =
-          sql"SELECT COUNT(*), MAX(expires_at) FROM departed_sessions WHERE expires_at > $now"
-            .query[(Long, Option[Instant])]
-            .run()
-            .head
+        // Five independent reads in one message ([[Pipeline]]).
+        val leavingStep = Step.query[Long](sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'leaving' LIMIT $cap) counted")
+        val movedStep = Step.query[Long](sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' LIMIT $cap) counted")
+        val recentStep = Step.query[Long](
+          sql"SELECT COUNT(*) FROM (SELECT 1 FROM user_departures WHERE state = 'moved' AND at > $movedSince LIMIT $cap) counted",
+        )
+        val tokensStep = Step.query[(Long, Option[Instant])](
+          sql"SELECT COUNT(*), MAX(expires_at) FROM departed_refresh_tokens WHERE expires_at > $now",
+        )
+        val sessionsStep = Step.query[(Long, Option[Instant])](sql"SELECT COUNT(*), MAX(expires_at) FROM departed_sessions WHERE expires_at > $now")
+        val read = Pipeline.run(List(leavingStep, movedStep, recentStep, tokensStep, sessionsStep))
+        val leaving = read(leavingStep).head
+        val moved = read(movedStep).head
+        val recent = read(recentStep).head
+        val (tokens, tokenUntil) = read(tokensStep).head
+        val (sessions, sessionUntil) = read(sessionsStep).head
         DepartureSummary(
           leaving = leaving,
           moved = moved,
@@ -217,7 +221,7 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
       // The users first: the arrival of a user takes its lock for the whole of its transaction, and the check below ("this cell holds no such
       // user") and the insert are one decision that an arrival of the same user, committed in between, would make wrong (the user would live
       // here with a tombstone that answers `moved` for them). All the locks are taken before anything is written, in the order of their keys.
-      PostgresUserMoveRepository.lockArrivals(users.map(_.userId))
+      val locks = PostgresUserMoveRepository.lockArrivalsSteps(users.map(_.userId))
       // Each row is written only when this cell holds nothing live under the same key. An existing tombstone is replaced only by one of a
       // later move (`moved_at`): the one that went on from here to somewhere else and came back by a retired cell's batch is not undone by
       // it, and a batch delivered again changes nothing.
@@ -257,9 +261,14 @@ class PostgresUserDepartureRepository(xa: TransactorZIO) extends UserDepartureRe
                 AND NOT EXISTS (SELECT 1 FROM user_departures WHERE user_departures.user_id = v.user_id)
               ON CONFLICT (user_id) DO UPDATE SET to_cell = excluded.to_cell, expires_at = excluded.expires_at""",
       )(row => sql"(${row.userId}, ${row.toCell}, ${row.expiresAt})")
-      Pipeline.run(tokens ++ sessions ++ departed)
-      if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then
-        PostgresUserDepartureRepository.notifyAdded(users = users.map(_.userId), tokens = rows.tokens.nonEmpty, sessions = rows.sessions.nonEmpty)
+      // The locks, the rows and the notification are one message, in that order: the locks are taken before anything is written, and the
+      // notification is the last statement, as it was the call after the rows.
+      val notify =
+        if rows.tokens.nonEmpty || rows.sessions.nonEmpty || users.nonEmpty then
+          PostgresUserDepartureRepository.notifications(users = users.map(_.userId), tokens = rows.tokens.nonEmpty, sessions = rows.sessions.nonEmpty)
+        else Nil
+      Pipeline.run(locks ++ tokens ++ sessions ++ departed ++ notify)
+      ()
 
   override def removeExpiredTombstones(movedBefore: Instant): Task[Int] =
     Clock.instant.flatMap: now =>

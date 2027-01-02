@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.antifraud.{AntifraudCellLimits, AntifraudCellLimitsRepository, AntifraudCellOverride}
 import versola.central.configuration.topology.CellId
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZIO, ZLayer, durationInt}
 
 import java.sql.SQLException
@@ -29,11 +29,16 @@ class PostgresAntifraudCellLimitsRepository(xa: TransactorZIO) extends Antifraud
     xa.transactMeasured("put-antifraud-cell-limits"):
       // The insert takes the cell's row `FOR KEY SHARE` (the foreign key), which a deletion of the cell holds `FOR UPDATE` until it commits: the wait is
       // bounded, and a cell that is gone by then is a foreign key violation, which is the answer "not registered".
-      sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresAntifraudCellLimitsRepository.LockTimeout.toMillis.toString)}".update.run()
-      sql"""
-        INSERT INTO antifraud_cell_limits (cell_id, limits, updated_by, updated_at) VALUES ($cell, $limits, $actor, $at)
-        ON CONFLICT (cell_id) DO UPDATE SET limits = EXCLUDED.limits, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
-      """.update.run()
+      // The bound on the wait and the insert are one message ([[Pipeline]]); the violation is raised by the insert, as it was when it was sent alone.
+      Pipeline.run(
+        List(
+          Step.update(sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresAntifraudCellLimitsRepository.LockTimeout.toMillis.toString)}"),
+          Step.update(sql"""
+            INSERT INTO antifraud_cell_limits (cell_id, limits, updated_by, updated_at) VALUES ($cell, $limits, $actor, $at)
+            ON CONFLICT (cell_id) DO UPDATE SET limits = EXCLUDED.limits, updated_by = EXCLUDED.updated_by, updated_at = EXCLUDED.updated_at
+          """),
+        ),
+      )
       true
     .catchSome:
       case error if PostgresAntifraudCellLimitsRepository.isForeignKeyViolation(error) => ZIO.succeed(false)

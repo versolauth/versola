@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.clients.ClientId
 import versola.central.configuration.clients.est.{ClientEstRepository, EstCertificate, EstEnrollmentRow, NewEstCertificate, RenewalRecorded}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZLayer}
 
 import java.time.Instant
@@ -54,11 +54,16 @@ class PostgresClientEstRepository(xa: TransactorZIO) extends ClientEstRepository
 
   override def createToken(tokenHash: String, clientId: ClientId, expiresAt: Instant): Task[Unit] =
     xa.transactMeasured("create-client-est-token"):
-      sql"DELETE FROM client_est_tokens WHERE client_id = $clientId AND used_at IS NULL".update.run()
-      sql"""
-        INSERT INTO client_est_tokens (token_hash, client_id, expires_at, used_at)
-        VALUES ($tokenHash, $clientId, $expiresAt, NULL)
-      """.update.run()
+      // the old token's removal and the new one are one message ([[Pipeline]])
+      Pipeline.run(
+        List(
+          Step.update(sql"DELETE FROM client_est_tokens WHERE client_id = $clientId AND used_at IS NULL"),
+          Step.update(sql"""
+            INSERT INTO client_est_tokens (token_hash, client_id, expires_at, used_at)
+            VALUES ($tokenHash, $clientId, $expiresAt, NULL)
+          """),
+        ),
+      )
     .unit
 
   override def peekToken(tokenHash: String, now: Instant): Task[Option[ClientId]] =
@@ -84,21 +89,35 @@ class PostgresClientEstRepository(xa: TransactorZIO) extends ClientEstRepository
 
   override def revoke(clientId: ClientId): Task[Unit] =
     xa.transactMeasured("revoke-client-est"):
-      sql"""
-        UPDATE client_est_enrollments SET generation = generation + 1, chain_started_at = NULL WHERE client_id = $clientId
-      """.update.run()
-      sql"DELETE FROM client_est_tokens WHERE client_id = $clientId AND used_at IS NULL".update.run()
+      Pipeline.run(
+        List(
+          Step.update(sql"""
+            UPDATE client_est_enrollments SET generation = generation + 1, chain_started_at = NULL WHERE client_id = $clientId
+          """),
+          Step.update(sql"DELETE FROM client_est_tokens WHERE client_id = $clientId AND used_at IS NULL"),
+        ),
+      )
     .unit
 
   override def recordEnrollment(certificate: NewEstCertificate, now: Instant): Task[Unit] =
     xa.transactMeasured("record-client-est-enrollment"):
       val clientId = certificate.clientId
-      val generation = sql"""
-        UPDATE client_est_enrollments SET generation = generation + 1, chain_started_at = $now
-        WHERE client_id = $clientId
-        RETURNING generation
+      // One statement: the certificate is written with the generation the update returned. The statement answers with that generation, so that a client
+      // that has no enrollment is a failure here, as it was when the generation was read apart (the insert would write nothing, silently).
+      sql"""
+        WITH moved AS (
+          UPDATE client_est_enrollments SET generation = generation + 1, chain_started_at = $now
+          WHERE client_id = $clientId
+          RETURNING generation
+        ),
+        recorded AS (
+          INSERT INTO client_est_certificates (thumbprint, client_id, serial, not_after, issued_at, generation, superseded_at)
+          SELECT ${certificate.thumbprint}, ${certificate.clientId}, ${certificate.serial}, ${certificate.notAfter}, ${certificate.issuedAt}, generation, NULL
+          FROM moved
+          ON CONFLICT (thumbprint) DO NOTHING
+        )
+        SELECT generation FROM moved
       """.query[Int].run().head
-      insert(certificate, generation)
     .unit
 
   override def recordRenewal(
@@ -122,13 +141,18 @@ class PostgresClientEstRepository(xa: TransactorZIO) extends ClientEstRepository
           if ended && !autoExtend then RenewalRecorded.ChainEnded
           else
             val chainStart = if ended then now else begun
-            if chainStart != begun || started.isEmpty then
-              sql"UPDATE client_est_enrollments SET chain_started_at = $chainStart WHERE client_id = $clientId".update.run()
-            sql"""
-              UPDATE client_est_certificates SET superseded_at = $now
-              WHERE thumbprint = $presentedThumbprint AND superseded_at IS NULL
-            """.update.run()
-            insert(certificate, generation)
+            // the writes are one message ([[Pipeline]]): which of them there are is decided above, and none needs the result of another
+            Pipeline.run(
+              Option.when(chainStart != begun || started.isEmpty)(
+                Step.update(sql"UPDATE client_est_enrollments SET chain_started_at = $chainStart WHERE client_id = $clientId"),
+              ).toList ++ List(
+                Step.update(sql"""
+                  UPDATE client_est_certificates SET superseded_at = $now
+                  WHERE thumbprint = $presentedThumbprint AND superseded_at IS NULL
+                """),
+                insert(certificate, generation),
+              ),
+            )
             RenewalRecorded.Recorded(chainStart)
         case _ => RenewalRecorded.GenerationChanged
 
@@ -149,13 +173,12 @@ class PostgresClientEstRepository(xa: TransactorZIO) extends ClientEstRepository
       """.query[Row].run().headOption.map: row =>
         EstCertificate(row.clientId, row.thumbprint, row.serial, row.notAfter, row.issuedAt, row.generation, row.supersededAt)
 
-  private def insert(certificate: NewEstCertificate, generation: Int)(using DbCon): Unit =
-    sql"""
+  private def insert(certificate: NewEstCertificate, generation: Int): Step[Int] =
+    Step.update(sql"""
       INSERT INTO client_est_certificates (thumbprint, client_id, serial, not_after, issued_at, generation, superseded_at)
       VALUES (${certificate.thumbprint}, ${certificate.clientId}, ${certificate.serial}, ${certificate.notAfter}, ${certificate.issuedAt}, $generation, NULL)
       ON CONFLICT (thumbprint) DO NOTHING
-    """.update.run()
-    ()
+    """)
 
   override def pastRenewalMidpoint(now: Instant, renewWindow: Double): Task[Long] =
     val midWindow = renewWindow / 2

@@ -52,6 +52,13 @@ object UserMoveSettingsSpec extends ZIOSpecDefault:
           UserMoveSettings.problem(UserMoveSettings(arrivalTimeouts = 1)).isEmpty,
         )
       },
+      test("a budget of exports in memory that does not hold one export is refused: no user could be moved") {
+        val one = TransferBudget.MaxExportBytes
+        assertTrue(
+          UserMoveSettings.problem(UserMoveSettings(transferMemoryBytes = one - 1)).exists(_.contains("user-moves.transfer-memory-bytes")),
+          UserMoveSettings.problem(UserMoveSettings(transferMemoryBytes = one)).isEmpty,
+        )
+      },
       test("a poll interval that is not positive is refused") {
         assertTrue(UserMoveSettings.problem(UserMoveSettings().copy(pollInterval = Duration.Zero)).exists(_.contains("user-moves.poll-interval")))
       },

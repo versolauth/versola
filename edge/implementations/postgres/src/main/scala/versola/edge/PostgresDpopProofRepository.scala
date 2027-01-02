@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import org.apache.commons.codec.digest.Blake3
 import versola.edge.dpop.DpopProofRepository
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Clock, Duration, Schedule, Scope, Task, ZIO, ZLayer, durationInt}
 
 import java.nio.charset.StandardCharsets
@@ -72,8 +72,13 @@ class PostgresDpopProofRepository(xa: TransactorZIO) extends DpopProofRepository
     // instead of acting on a stale one. `SET LOCAL` keeps the change scoped to this
     // transaction, so the pooled connection carries no leftover session state once returned.
     xa.transactMeasured("evict-dpop-proof-slot"):
-      sql"SET LOCAL lock_timeout = ${SqlLiteral(EvictionLockTimeout.toMillis.toString)}".update.run()
-      sql"TRUNCATE TABLE ${SqlLiteral(s"edge_dpop_proofs_$slot")}".update.run()
+      // the bound and the truncate are one message ([[Pipeline]]), the bound first
+      Pipeline.run(
+        List(
+          Step.update(sql"SET LOCAL lock_timeout = ${SqlLiteral(EvictionLockTimeout.toMillis.toString)}"),
+          Step.update(sql"TRUNCATE TABLE ${SqlLiteral(s"edge_dpop_proofs_$slot")}"),
+        ),
+      )
     .unit
 
 object PostgresDpopProofRepository:

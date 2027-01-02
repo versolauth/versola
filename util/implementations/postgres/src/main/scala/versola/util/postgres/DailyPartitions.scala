@@ -57,12 +57,13 @@ class DailyPartitions(
   /** The CHECK that carries a day's bounds while its table is not yet a partition. */
   private def boundsName(day: LocalDate): String = s"${partitionName(day)}_day"
 
-  private def timed()(using DbCon): Unit =
-    sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}".update.run()
+  /** The statements below that are sent together with the ones they bound or guard ([[Pipeline]]): one round trip for the lot. */
+  private def timed: Step[Int] =
+    Step.update(sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}")
 
   /** Lets a delete through the table's trigger, where it has one. */
-  private def guarded()(using DbCon): Unit =
-    deleteGuard.foreach(guard => sql"SET LOCAL ${SqlLiteral(guard)} = 'on'".update.run())
+  private def guarded: List[Step[Int]] =
+    deleteGuard.toList.map(guard => Step.update(sql"SET LOCAL ${SqlLiteral(guard)} = 'on'"))
 
   /** Makes sure there is a partition for each of the `days` days starting at `from` (UTC), creating the ones missing, and drops
     * the partitions that end before `keepFrom`. The creates are one phase and the drops another: a drop that cannot take its lock
@@ -96,8 +97,8 @@ class DailyPartitions(
   /** How many days after `today` (UTC) have a partition: what the writer has left before its rows go to the default. */
   def partitionDaysAhead(xa: TransactorZIO, today: LocalDate): Task[Int] =
     xa.transactMeasured(s"count-$name-partitions-ahead"):
-      timed()
-      partitionDays.count(_.isAfter(today))
+      val days = partitionDaysStep
+      daysOf(Pipeline.run(List(timed, days))(days)).count(_.isAfter(today))
 
   /** Deletes the rows older than `before` from the default partition, in batches, each its own transaction under its own
     * timeout, and a run stops after `MaxBatches` (the next one goes on); how many it deleted. The default holds the rows of days
@@ -106,12 +107,12 @@ class DailyPartitions(
     val limit = before.atOffset(ZoneOffset.UTC)
     val step =
       xa.transactMeasured(s"prune-$name-default-events"):
-        timed()
-        guarded()
-        sql"""
+        // the timeout, the guard and the delete are one message ([[Pipeline]])
+        val delete = Step.update(sql"""
           DELETE FROM $defaultPartition
           WHERE id IN (SELECT id FROM $defaultPartition WHERE at < $limit LIMIT $batch)
-        """.update.run()
+        """)
+        Pipeline.run((timed :: guarded) :+ delete)(delete)
     def loop(remaining: Int, total: Long): Task[Long] =
       step.flatMap(deleted => if deleted >= batch && remaining > 1 then loop(remaining - 1, total + deleted) else ZIO.succeed(total + deleted))
     loop(MaxBatches, 0L)
@@ -141,29 +142,39 @@ class DailyPartitions(
         if held then ZIO.succeed(Attach(day, 0L, attached = false))
         else
           xa.transactMeasured(s"attach-$name-partition"):
-            lockedForMaintenance(lockTimeout)
-            if partitionDays.contains(day) then Attach(day, 0L, attached = false) // another instance was first, and reports what it moved
+            // Each message below holds what needs nothing of Scala between its statements ([[Pipeline]]); the decisions are taken between the messages.
+            val days = partitionDaysStep
+            if daysOf(Pipeline.run(lockedForMaintenance(lockTimeout) :+ days)(days)).contains(day) then
+              Attach(day, 0L, attached = false) // another instance was first, and reports what it moved
             else
-              createStandalone(day)
               val target = SqlLiteral(partitionName(day))
               // Counted before the lock, so that the scan does not hold it: what a bulk move left there, and what an earlier run
               // that moved the rows and then could not attach did.
-              val earlier = sql"SELECT COUNT(*) FROM $target".query[Long].run().head
+              val earlier = Step.query[Long](sql"SELECT COUNT(*) FROM $target")
               // Taken now, not left to ATTACH, so that no write to the default can land between the move (or the check) and the
               // attach and make the attach fail on the row (the writes that wait for it are the events of the day that has no
               // partition yet).
-              sql"LOCK TABLE $defaultPartition IN ACCESS EXCLUSIVE MODE".update.run()
+              val lockDefault = Step.update(sql"LOCK TABLE $defaultPartition IN ACCESS EXCLUSIVE MODE")
+              val start = SqlLiteral(s"'${day} 00:00:00+00'")
+              val end = SqlLiteral(s"'${day.plusDays(1)} 00:00:00+00'")
+              val attach = List(
+                Step.update(sql"ALTER TABLE $relation ATTACH PARTITION $target FOR VALUES FROM ($start) TO ($end)"),
+                // It did its work: the attach found the bound implied and did not scan the table. A partition does not need it
+                // (and a table that was there before, made by hand or by an older run, may not have it).
+                Step.update(sql"ALTER TABLE $target DROP CONSTRAINT IF EXISTS ${SqlLiteral(boundsName(day))}"),
+              )
               defaultRows match
-                case DefaultRows.LeaveAndReport if defaultHoldsDay(day) => Attach(day, 0L, attached = false)
-                case _ =>
-                  val residual = if defaultRows == DefaultRows.MoveOnAttach then moveFromDefault(day, limit = None) else 0L
-                  val start = SqlLiteral(s"'${day} 00:00:00+00'")
-                  val end = SqlLiteral(s"'${day.plusDays(1)} 00:00:00+00'")
-                  sql"ALTER TABLE $relation ATTACH PARTITION $target FOR VALUES FROM ($start) TO ($end)".update.run()
-                  // It did its work: the attach found the bound implied and did not scan the table. A partition does not need it
-                  // (and a table that was there before, made by hand or by an older run, may not have it).
-                  sql"ALTER TABLE $target DROP CONSTRAINT IF EXISTS ${SqlLiteral(boundsName(day))}".update.run()
-                  Attach(day, earlier + residual, attached = true)
+                case DefaultRows.LeaveAndReport =>
+                  val holds = defaultHoldsDayStep(day)
+                  val found = Pipeline.run(List(createStandalone(day), earlier, lockDefault, holds))
+                  if found(holds).head then Attach(day, 0L, attached = false)
+                  else
+                    Pipeline.run(attach)
+                    Attach(day, found(earlier).head, attached = true)
+                case DefaultRows.MoveOnAttach =>
+                  val moved = moveFromDefault(day, limit = None)
+                  val found = Pipeline.run(List(createStandalone(day), earlier, lockDefault) ++ moved ++ attach)
+                  Attach(day, found(earlier).head + found(moved.last), attached = true)
       _ <- ZIO.when(result.moved > 0)(
         ZIO.logWarning(
           s"${result.moved} $name events of $day were written to ${table}_default, since the day had no partition, and are moved into its partition now",
@@ -173,39 +184,38 @@ class DailyPartitions(
 
   private def countHeld(xa: TransactorZIO, day: LocalDate): Task[Boolean] =
     xa.transactMeasured(s"count-$name-default-events"):
-      timed()
-      defaultHoldsDay(day)
+      val holds = defaultHoldsDayStep(day)
+      Pipeline.run(List(timed, holds))(holds).head
 
-  private def defaultHoldsDay(day: LocalDate)(using DbCon): Boolean =
+  private def defaultHoldsDayStep(day: LocalDate): Step[Vector[Boolean]] =
     val start = day.atStartOfDay().atOffset(ZoneOffset.UTC)
     val end = day.plusDays(1).atStartOfDay().atOffset(ZoneOffset.UTC)
-    sql"SELECT EXISTS (SELECT 1 FROM $defaultPartition WHERE at >= $start AND at < $end)".query[Boolean].run().head
+    Step.query[Boolean](sql"SELECT EXISTS (SELECT 1 FROM $defaultPartition WHERE at >= $start AND at < $end)")
 
   /** The table of a day, not yet a partition. The bounds are a CHECK constraint, so that `ATTACH PARTITION` finds them implied
     * and does not scan the table. `LIKE ... INCLUDING ALL` gives it the parent's indexes, which attach as they are. */
-  private def createStandalone(day: LocalDate)(using DbCon): Unit =
+  private def createStandalone(day: LocalDate): Step[Int] =
     val target = SqlLiteral(partitionName(day))
     val start = SqlLiteral(s"'${day} 00:00:00+00'")
     val end = SqlLiteral(s"'${day.plusDays(1)} 00:00:00+00'")
     val bounds = SqlLiteral(boundsName(day))
-    sql"CREATE TABLE IF NOT EXISTS $target (LIKE $relation INCLUDING ALL, CONSTRAINT $bounds CHECK (at >= $start AND at < $end))".update.run()
-    ()
+    Step.update(sql"CREATE TABLE IF NOT EXISTS $target (LIKE $relation INCLUDING ALL, CONSTRAINT $bounds CHECK (at >= $start AND at < $end))")
 
-  /** Moves a day's rows out of the default partition into the day's table, at most `limit` of them; returns how many. */
-  private def moveFromDefault(day: LocalDate, limit: Option[Int])(using DbCon): Long =
+  /** The statements that move a day's rows out of the default partition into the day's table, at most `limit` of them: the last of them is the move,
+    * and says how many. */
+  private def moveFromDefault(day: LocalDate, limit: Option[Int]): List[Step[Int]] =
     val target = SqlLiteral(partitionName(day))
     val start = day.atStartOfDay().atOffset(ZoneOffset.UTC)
     val end = day.plusDays(1).atStartOfDay().atOffset(ZoneOffset.UTC)
     val capped = limit match
       case Some(n) => sql"AND id IN (SELECT id FROM $defaultPartition WHERE at >= $start AND at < $end LIMIT $n)"
       case None => sql""
-    guarded()
-    sql"""
+    guarded :+ Step.update(sql"""
       WITH moved AS (
         DELETE FROM $defaultPartition WHERE at >= $start AND at < $end $capped RETURNING *
       )
       INSERT INTO $target SELECT * FROM moved
-    """.update.run().toLong
+    """)
 
   /** After an outage of days the default may hold a day's rows by the million. Moving them in the attach's transaction would hold
     * the default's lock for as long, and the writes to it (the events of the day that has no partition) would wait that long, past
@@ -215,14 +225,12 @@ class DailyPartitions(
     val start = day.atStartOfDay().atOffset(ZoneOffset.UTC)
     val end = day.plusDays(1).atStartOfDay().atOffset(ZoneOffset.UTC)
     val many = xa.transactMeasured(s"count-$name-default-events"):
-      timed()
-      sql"SELECT COUNT(*) FROM (SELECT 1 FROM $defaultPartition WHERE at >= $start AND at < $end LIMIT $batch) few"
-        .query[Long].run().head >= batch
+      val few = Step.query[Long](sql"SELECT COUNT(*) FROM (SELECT 1 FROM $defaultPartition WHERE at >= $start AND at < $end LIMIT $batch) few")
+      Pipeline.run(List(timed, few))(few).head >= batch
     val step = xa.transactMeasured(s"move-$name-default-events"):
-      lockedForMaintenance(lockTimeout)
-      timed()
-      createStandalone(day)
-      moveFromDefault(day, Some(batch))
+      // the lock, the timeout, the table of the day and the move are one message ([[Pipeline]]), in that order
+      val move = moveFromDefault(day, Some(batch))
+      Pipeline.run(lockedForMaintenance(lockTimeout) ++ List(timed, createStandalone(day)) ++ move)(move.last).toLong
     def loop(remaining: Int): Task[Unit] =
       step.flatMap(moved => if moved >= batch && remaining > 1 then loop(remaining - 1) else ZIO.unit)
     many.flatMap(ZIO.when(_)(loop(MaxBatches))).unit
@@ -238,54 +246,70 @@ class DailyPartitions(
   private def dropOld(xa: TransactorZIO, keepFrom: LocalDate): Task[Int] =
     for
       (attached, loose) <- xa.connectMeasured(s"list-old-$name-partitions"):
-        (partitionDays.filter(_.isBefore(keepFrom)).sorted, looseTableDays.filter(_.isBefore(keepFrom)).sorted)
+        val attachedRows = partitionDaysStep
+        val looseRows = looseTableDaysStep
+        val found = Pipeline.run(List(attachedRows, looseRows))
+        (daysOf(found(attachedRows)).filter(_.isBefore(keepFrom)).sorted, daysOf(found(looseRows)).filter(_.isBefore(keepFrom)).sorted)
       exits <- ZIO.foreach(attached.map(day => detach(xa, day) *> dropTable(xa, day)) ++ loose.map(dropTable(xa, _)))(_.exit)
       _ <- exits.collectFirst { case failure @ Exit.Failure(_) => failure }.fold(ZIO.unit)(ZIO.done(_))
     yield exits.count(_.isSuccess)
 
   private def detach(xa: TransactorZIO, day: LocalDate): Task[Unit] =
     xa.transactMeasured(s"detach-$name-partition"):
-      lockedForMaintenance(lockTimeout)
-      // Only now the lock that stalls the writer is asked for, and not for long.
-      sql"SET LOCAL lock_timeout = ${SqlLiteral(s"'${detachLockTimeout.toMillis}ms'")}".update.run()
+      // The lock, the bound of the wait and the read of the partitions are one message ([[Pipeline]]); the detach follows if the day is still one.
+      val days = partitionDaysStep
+      val found = Pipeline.run(
+        lockedForMaintenance(lockTimeout) ++ List(
+          // Only now the lock that stalls the writer is asked for, and not for long.
+          Step.update(sql"SET LOCAL lock_timeout = ${SqlLiteral(s"'${detachLockTimeout.toMillis}ms'")}"),
+          days,
+        ),
+      )
       // Another instance may have done it.
-      if partitionDays.contains(day) then
-        sql"ALTER TABLE $relation DETACH PARTITION ${SqlLiteral(partitionName(day))}".update.run()
+      if daysOf(found(days)).contains(day) then
+        Pipeline.run(List(Step.update(sql"ALTER TABLE $relation DETACH PARTITION ${SqlLiteral(partitionName(day))}")))
       ()
 
   private def dropTable(xa: TransactorZIO, day: LocalDate): Task[Unit] =
     xa.transactMeasured(s"drop-$name-partition"):
-      lockedForMaintenance(lockTimeout)
-      sql"DROP TABLE IF EXISTS ${SqlLiteral(partitionName(day))}".update.run()
+      Pipeline.run(lockedForMaintenance(lockTimeout) :+ Step.update(sql"DROP TABLE IF EXISTS ${SqlLiteral(partitionName(day))}"))
       ()
 
   /** Several instances run this at start-up; two of them making the same table at once can fail in the catalog, so they take
     * turns. Whatever lock the statements after it wait for, they wait at most `timeout` (`lock_timeout`, which also bounds the
     * wait for this lock): a maintenance that cannot get one gives up and the next run tries again soon. */
-  private def lockedForMaintenance(timeout: Duration)(using DbCon): Unit =
-    sql"SET LOCAL lock_timeout = ${SqlLiteral(s"'${timeout.toMillis}ms'")}".update.run()
-    sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock($AdvisoryLock)) locked".query[Int].run()
-    ()
+  private def lockedForMaintenance(timeout: Duration): List[Step[?]] =
+    List(
+      Step.update(sql"SET LOCAL lock_timeout = ${SqlLiteral(s"'${timeout.toMillis}ms'")}"),
+      Step.run(sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock($AdvisoryLock)) locked"),
+    )
 
-  /** The days that have a partition; the default partition is not a day. */
-  def partitionDays(using DbCon): List[LocalDate] =
-    sql"""
+  /** The statement that reads the names of the tables that are partitions of this one; [[daysOf]] reads the days out of them. */
+  private def partitionDaysStep: Step[Vector[String]] =
+    Step.query[String](sql"""
       SELECT c.relname
       FROM pg_inherits i
       JOIN pg_class c ON c.oid = i.inhrelid
       JOIN pg_class p ON p.oid = i.inhparent
       JOIN pg_namespace n ON n.oid = p.relnamespace
       WHERE p.relname = $table AND n.nspname = current_schema()
-    """.query[String].run().toList.flatMap(partitionDay)
+    """)
 
-  /** Days of the tables named like a partition that are not one: what a run cut off between detaching and dropping leaves. */
-  private def looseTableDays(using DbCon): List[LocalDate] =
-    sql"""
+  private def daysOf(names: Vector[String]): List[LocalDate] = names.toList.flatMap(partitionDay)
+
+  /** The days that have a partition; the default partition is not a day. */
+  def partitionDays(using DbCon): List[LocalDate] =
+    val step = partitionDaysStep
+    daysOf(Pipeline.run(List(step))(step))
+
+  /** The tables named like a partition that are not one: what a run cut off between detaching and dropping leaves; [[daysOf]] reads their days. */
+  private def looseTableDaysStep: Step[Vector[String]] =
+    Step.query[String](sql"""
       SELECT c.relname
       FROM pg_class c
       JOIN pg_namespace n ON n.oid = c.relnamespace
       WHERE n.nspname = current_schema() AND c.relkind = 'r' AND NOT c.relispartition AND c.relname ~ $loosePattern
-    """.query[String].run().toList.flatMap(partitionDay)
+    """)
 
 object DailyPartitions:
   /** What a day's rows in the default partition mean when the day's partition is made. */

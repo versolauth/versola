@@ -3,7 +3,7 @@ package versola.configuration.topology
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.edges.EdgeId
-import versola.central.configuration.topology.{CellHandoffKey, TopologyRepositorySpec}
+import versola.central.configuration.topology.{CellHandoffKey, CellState, RetireResult, TopologyRepositorySpec}
 import versola.configuration.edges.PostgresEdgeRepository
 import versola.util.postgres.{NotificationEvent, PostgresNotificationListener, PostgresSpec, RoundTrips}
 import zio.*
@@ -47,6 +47,35 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           plain <- env.repository.getTopology
         yield assertTrue(counted == (2, plain), plain.regions.exists(_.id == almaty.id))
       },
+      test("the writes of a cell are counted in round trips: the lock and what is read under it travel together, then the writes, and the commit") {
+        val counting = PostgresTopologyRepository(RoundTrips.shared)
+        for
+          _ <- env.repository.createPartition(kz)
+          _ <- env.repository.createRegion(almaty)
+          made <- RoundTrips.counted(counting.createCell(cell, handoffKey(cell.id, "key-first")))
+          added <- RoundTrips.counted(counting.addHandoffKey(handoffKey(cell.id, "key-pending", created.plusSeconds(900)), _ => true))
+          replaced <- RoundTrips.counted(counting.replaceHandoffKeys(handoffKey(cell.id, "key-replacing", created.plusSeconds(1800))))
+          deleted <- RoundTrips.counted(counting.deleteHandoffKeys(Vector("key-replacing", "key-none")))
+          updated <- RoundTrips.counted(counting.updateCell(cell.copy(state = CellState.Closed)))
+          retired <- RoundTrips.counted(
+            counting.retireCell(id = cell.id, heir = None, retirement = None, lost = false, unplacedHere = false, now = created),
+          )
+        yield assertTrue(
+          // the keys' lock with the other cells; the insert with the count of retirements; the key; the commit
+          made._1 == 4,
+          // the bound, the lock and the keys; the insert; the commit
+          added._1 == 3,
+          // the bound and the lock; the delete with the insert; the commit
+          replaced._1 == 3,
+          // one statement for all the ids; the commit
+          deleted._1 == 2,
+          // the keys' lock with the other cells; the bound, the row's lock and the count; the update; the commit
+          updated._1 == 4,
+          // the bound, the lock and every read; the five writes; the commit
+          retired._1 == 3,
+          retired._2 == RetireResult.Retired,
+        )
+      },
       test("two instances that both found a cell due add one key between them: the one that waited for the lock asks again, and finds the other's") {
         for
           xa <- ZIO.service[TransactorZIO]
@@ -54,7 +83,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
           _ <- env.repository.createRegion(almaty)
           _ <- env.repository.createCell(cell, handoffKey(cell.id, "key-first", created))
           // The attempt that gets the lock reads the keys and gives its answer to `due` while it holds it, and does not return from it until the other attempt is
-          // waiting for that lock (the database says so), so the other cannot have read the keys before this one's key is there. The wait is bounded, and so
+          // waiting for that lock (the database says so: the lock is a statement of a message that holds the bound on the wait and the read of the keys too), so the other cannot have read the keys before this one's key is there. The wait is bounded, and so
           // is the lock timeout of the other attempt: nothing here hangs.
           first = AtomicBoolean(true)
           otherIsWaiting = CountDownLatch(1)
@@ -62,7 +91,7 @@ object PostgresTopologyRepositorySpec extends PostgresSpec, TopologyRepositorySp
             if first.getAndSet(false) then otherIsWaiting.await(10, TimeUnit.SECONDS)
             keys.size == 1
           waiting = xa.connect:
-            sql"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'SELECT id FROM cells WHERE id = % FOR UPDATE'"
+            sql"SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%SELECT id FROM cells WHERE id = % FOR UPDATE%'"
               .query[Int].run().head
           release = waiting.repeat(Schedule.recurUntil[Int](_ > 0) && Schedule.spaced(20.millis)).timeout(10.seconds) *>
             ZIO.succeed(otherIsWaiting.countDown())

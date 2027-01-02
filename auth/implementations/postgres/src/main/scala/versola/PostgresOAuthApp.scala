@@ -100,7 +100,7 @@ import versola.user.move.{
   UserMoveRepository,
   UserMoves,
 }
-import versola.user.{PostgresUserRepository, UserController, UserDirectory, UserRepository, UserService}
+import versola.user.{PostgresUserRepository, UserAdministration, UserController, UserDirectory, UserRepository, UserService}
 import versola.util.*
 import versola.util.SequentialLayers.*
 import versola.util.audit.{AuditEventRepository, AuditEvents, AuditTenants}
@@ -134,7 +134,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       DpopService &
       EdgeCertificateTrust &
       UserRepository &
-      UserService &
+      UserService & UserAdministration &
       OAuthConfigurationService &
       ClientAuthentication &
       ConversationRepository &
@@ -500,6 +500,7 @@ object PostgresOAuthApp extends VersolaApp("auth"):
       EstCentralClient.live >++>
       EstService.live >++>
       UserService.live >++>
+      UserAdministration.live >++>
       ConsentService.live >++>
       antifraudSettings >++>
       antifraudListSettings >++>

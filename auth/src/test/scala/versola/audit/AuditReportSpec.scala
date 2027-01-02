@@ -12,6 +12,7 @@ import versola.oauth.conversation.limit.ChallengeThrottleRepository
 import versola.oauth.logout.LogoutService
 import versola.oauth.revoke.AccessTokenRevocationService
 import versola.oauth.session.SessionService
+import versola.user.UserAdministration
 import versola.user.UserController
 import versola.user.UserRepository
 import versola.user.UserService
@@ -423,7 +424,7 @@ object AuditReportSpec extends ZIOSpecDefault, ZIOStubs:
   /** What the other routes of the controller need and the report never touches: a call of one of them would fail the test. */
   private val unused: ZEnvironment[
     UserRepository & LogoutService & SessionService & ChallengeThrottleRepository & PasskeyRepository & PasswordService & AuditEvents &
-      OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository & UserService,
+      OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository & UserService & UserAdministration,
   ] =
     ZEnvironment[UserRepository](stub[UserRepository]) ++ ZEnvironment[LogoutService](stub[LogoutService]) ++
       ZEnvironment[SessionService](stub[SessionService]) ++ ZEnvironment[ChallengeThrottleRepository](stub[ChallengeThrottleRepository]) ++
@@ -431,7 +432,8 @@ object AuditReportSpec extends ZIOSpecDefault, ZIOStubs:
       ZEnvironment[AuditEvents](stub[AuditEvents]) ++ ZEnvironment[OAuthConfigurationService](stub[OAuthConfigurationService]) ++
       ZEnvironment[AccessTokenRevocationService](stub[AccessTokenRevocationService]) ++
       ZEnvironment[UserDepartures](UserDepartures.none) ++
-      ZEnvironment[ClientAssertionRepository](stub[ClientAssertionRepository]) ++ ZEnvironment[UserService](stub[UserService])
+      ZEnvironment[ClientAssertionRepository](stub[ClientAssertionRepository]) ++ ZEnvironment[UserService](stub[UserService]) ++
+      ZEnvironment[UserAdministration](stub[UserAdministration])
 
   private val key: RsaKeyPair = TestEnvConfig.centralKeyPair
   private val wrongKey: RsaKeyPair = TestEnvConfig.impostorKeyPair
