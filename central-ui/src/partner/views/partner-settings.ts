@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
 import { theme } from '../../styles/theme';
+import { pageHeadStyles } from '../../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, recordStyles, tagStyles } from '../../styles/components';
 import { statusIcon } from '../../components/status-icon';
 import { confirmDiscardDraft } from '../../utils/draft-guard';
@@ -67,12 +68,10 @@ export class VersolaPartnerSettings extends LitElement {
     recordStyles,
     partnerViewStyles,
     css`
-      .form-header { display: flex; align-items: center; gap: var(--spacing-md); margin-bottom: var(--spacing-xl); }
-      .form-title { font-size: var(--text-4xl); font-weight: 800; letter-spacing: -0.02em; margin: 0; }
-      .editor-card { max-width: 46rem; }
       .field-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: var(--spacing-md); max-width: 22.8rem; }
       .field-pair input { max-width: none; }
     `,
+    pageHeadStyles,
   ];
 
   connectedCallback() {
@@ -236,9 +235,11 @@ export class VersolaPartnerSettings extends LitElement {
     const titles: Record<EditTarget, string> = { profile: 'Request a change of name or logo', contacts: 'Edit contacts', defaults: 'Edit defaults for new clients', 'rate-limits': 'Edit rate limits' };
     const submits: Record<EditTarget, string> = { profile: 'Send for approval', contacts: 'Save contacts', defaults: 'Save defaults', 'rate-limits': 'Save rate limits' };
     return html`
-      <div class="form-header">
-        <versola-nav-toggle></versola-nav-toggle>
-        <h1 class="form-title">${titles[target]}</h1>
+      <div class="form-header page-head">
+        <div class="form-header-lead">
+          <versola-nav-toggle></versola-nav-toggle>
+          <h1>${titles[target]}</h1>
+        </div>
       </div>
       <form class="card editor-card" novalidate @submit=${this.handleSubmit}>
         <div class="card-body">

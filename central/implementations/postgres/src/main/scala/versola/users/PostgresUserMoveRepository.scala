@@ -19,7 +19,7 @@ import versola.central.users.{
   UserMove,
   UserMoveRepository,
 }
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZLayer, durationInt}
 
 import java.time.Instant
@@ -58,8 +58,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     * of the directory, the row of a rebalance): it fails and is tried again as any failed step is. A statement that waits for a lock cannot be
     * interrupted, so without the bound an instance that is stopping could not end the lease of the move before it is gone, and the move would
     * wait out the lease. For this transaction only. */
-  private def boundLockWait()(using DbTx): Unit =
-    sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresUserMoveRepository.StepLockTimeout.toMillis.toString)}".update.run()
+  private def boundLockWait: Step[Int] =
+    Step.update(sql"SET LOCAL lock_timeout = ${SqlLiteral(PostgresUserMoveRepository.StepLockTimeout.toMillis.toString)}")
 
   override def find(userId: UserId): Task[Option[UserMove]] =
     xa.connectMeasured("find-user-move"):
@@ -93,16 +93,18 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     * so waits for this transaction, or has committed and is seen here) cannot be decided between this check and the move being recorded.
     * Lock order: see [[versola.central.configuration.topology.TopologyRepository.createCell]]; only this one row of `cells` is locked. */
   private def targetOf(to: CellId)(using DbCon): MoveStart =
-    if sql"SELECT id FROM cells WHERE id = $to FOR SHARE".query[String].run().isEmpty then MoveStart.TargetGone
-    else if sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to".query[Long].run().head > 0 then MoveStart.TargetRetiring
+    // the count is a statement of its own after the lock, in the same message ([[Pipeline]]); for a target that is gone it is not looked at
+    val row = Step.query[String](sql"SELECT id FROM cells WHERE id = $to FOR SHARE")
+    val retiring = Step.query[Long](sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to")
+    val found = Pipeline.run(List(row, retiring))
+    if found(row).isEmpty then MoveStart.TargetGone
+    else if found(retiring).head > 0 then MoveStart.TargetRetiring
     else MoveStart.Started
 
-  /** The same answer without the lock: for a refusal before work that is not worth doing for a target that is gone or retiring. It decides nothing: a target
-    * seen open here may be retired a moment later, which [[targetOf]], taken right before the move is recorded, is what guards. */
-  private def targetSeen(to: CellId)(using DbCon): MoveStart =
-    if sql"SELECT id FROM cells WHERE id = $to".query[String].run().isEmpty then MoveStart.TargetGone
-    else if sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to".query[Long].run().head > 0 then MoveStart.TargetRetiring
-    else MoveStart.Started
+  /** The steps that look at the target without a lock: for a refusal before work that is not worth doing for a target that is gone or retiring. It decides
+    * nothing: a target seen open here may be retired a moment later, which [[targetOf]], taken right before the move is recorded, is what guards. */
+  private def targetSeen(to: CellId): (Step[Vector[String]], Step[Vector[Long]]) =
+    (Step.query[String](sql"SELECT id FROM cells WHERE id = $to"), Step.query[Long](sql"SELECT COUNT(*) FROM cell_retirements WHERE cell_id = $to"))
 
   override def start(move: UserMove): Task[MoveStart] =
     xa.transactMeasured("start-user-move"):
@@ -131,13 +133,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def advance(userId: UserId, moveId: UUID, from: MovePhase, to: MovePhase, now: Instant, notBefore: Instant): Task[Boolean] =
     xa.transactMeasured("advance-user-move"):
-      boundLockWait()
       // a move that ends well ends the failures in a row: the row says so itself, not only the next move of the user
       val endsFailures = to == MovePhase.Done
-      val advanced = sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore,
+      val bound = boundLockWait
+      val move = Step.query[Option[UUID]](
+        sql"""UPDATE user_moves SET phase = ${to.code}, updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore,
                                   failures = CASE WHEN $endsFailures THEN 0 ELSE failures END
                            WHERE user_id = $userId AND move_id = $moveId AND phase = ${from.code}
-                           RETURNING rebalance_id""".returning[Option[UUID]].run()
+                           RETURNING rebalance_id""",
+      )
+      // the bound on the wait and the update are one message ([[Pipeline]])
+      val advanced = Pipeline.run(List(bound, move))(move)
       if to == MovePhase.Done || to == MovePhase.Failed then advanced.flatten.foreach(settleEnded)
       advanced.nonEmpty
 
@@ -148,14 +154,17 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     * The row of the rebalance is locked first, in a statement of its own: two moves that end at once each see the other as unfinished, and so does a stop
     * that commits meanwhile; the one that takes the lock second counts in a statement that begins after the first committed. Lock order: a row of
     * `user_moves`, then the row of `cell_rebalances`, as [[startMove]] takes them. */
-  private def settleEnded(id: UUID)(using DbTx): Unit =
-    val ended = sql"SELECT state <> 'running' AND moved IS NULL FROM cell_rebalances WHERE id = $id FOR UPDATE".query[Boolean].run().headOption
-    if ended.contains(true) then
-      sql"""UPDATE cell_rebalances SET
+  private def settleEnded(id: UUID)(using DbCon): Unit =
+    // One message ([[Pipeline]]): the lock, then the update as a statement of its own, which begins after the lock is held and so counts what
+    // was committed while it was waited for. What the lock was taken to read (the rebalance has ended and stored nothing yet) is a condition of
+    // the update: the row cannot change under the lock, so it is the same answer.
+    val locked = Step.run(sql"SELECT 1 FROM cell_rebalances WHERE id = $id FOR UPDATE")
+    val settle = Step.update(sql"""UPDATE cell_rebalances SET
               moved = (SELECT COUNT(*) FROM user_moves WHERE rebalance_id = $id AND phase = 'done'),
               failed = (SELECT COUNT(*) FROM user_moves WHERE rebalance_id = $id AND phase = 'failed')
-            WHERE id = $id
-              AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $id AND phase NOT IN ('done', 'failed'))""".update.run()
+            WHERE id = $id AND state <> 'running' AND moved IS NULL
+              AND NOT EXISTS (SELECT 1 FROM user_moves WHERE rebalance_id = $id AND phase NOT IN ('done', 'failed'))""")
+    Pipeline.run(List(locked, settle))
     ()
 
   override def retry(
@@ -206,13 +215,15 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def abandoned(userId: UserId, moveId: UUID, now: Instant): Task[Boolean] =
     xa.transactMeasured("abandoned-user-move"):
-      boundLockWait()
       // a move given up because a cell was out of reach says nothing of the user, and is not one of the failures in a row
       val uncounted = MoveError.uncounted.toList.sorted
-      val failed = sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now,
+      val bound = boundLockWait
+      val move = Step.query[Option[UUID]](sql"""UPDATE user_moves SET phase = 'failed', updated_at = $now,
                                 failures = failures + CASE WHEN error = ANY($uncounted) THEN 0 ELSE 1 END
                          WHERE user_id = $userId AND move_id = $moveId AND phase = 'abandoning'
-                         RETURNING rebalance_id""".returning[Option[UUID]].run()
+                         RETURNING rebalance_id""")
+      // the bound on the wait and the update are one message ([[Pipeline]])
+      val failed = Pipeline.run(List(bound, move))(move)
       failed.flatten.foreach(settleEnded)
       failed.nonEmpty
 
@@ -228,19 +239,26 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
 
   override def flip(userId: UserId, moveId: UUID, now: Instant, notBefore: Instant): Task[FlipResult] =
     xa.transactMeasured("flip-user-move"):
-      boundLockWait()
-      val ends = sql"SELECT from_cell, to_cell FROM user_moves WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived' FOR UPDATE"
-        .query[Ends].run().headOption
+      val bound = boundLockWait
+      val row = Step.query[Ends](
+        sql"SELECT from_cell, to_cell FROM user_moves WHERE user_id = $userId AND move_id = $moveId AND phase = 'arrived' FOR UPDATE",
+      )
+      // the bound on the wait and the lock are one message ([[Pipeline]]); what is written depends on the row, and follows in two more
+      val ends = Pipeline.run(List(bound, row))(row).headOption
       ends match
         case None => FlipResult.NotArrived
         case Some(Ends(from, to)) =>
           val named = sql"UPDATE user_directory SET cell_id = $to WHERE user_id = $userId AND cell_id = $from".update.run()
           if named == 0 then FlipResult.NotInSource
           else
-            sql"""UPDATE user_moves SET phase = 'flipped', updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
-                  WHERE user_id = $userId AND move_id = $moveId""".update.run()
-            // the user's audit history stays in the cell they left: the same transaction names that cell
-            sql"INSERT INTO user_former_cells (user_id, cell_id, left_at) VALUES ($userId, $from, $now)".update.run()
+            Pipeline.run(
+              List(
+                Step.update(sql"""UPDATE user_moves SET phase = 'flipped', updated_at = $now, attempts = 0, error = NULL, not_before = $notBefore
+                  WHERE user_id = $userId AND move_id = $moveId"""),
+                // the user's audit history stays in the cell they left: the same transaction names that cell
+                Step.update(sql"INSERT INTO user_former_cells (user_id, cell_id, left_at) VALUES ($userId, $from, $now)"),
+              ),
+            )
             FlipResult.Flipped
 
   override def formerCells(userId: UserId, since: Instant, limit: Int): Task[Vector[FormerCell]] =
@@ -341,14 +359,15 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
     val codes = MoveError.blocking.toList.sorted
     xa.connectMeasured("blocked-users-of-cell"):
       // `user_moves_failed_idx` holds the failed moves by the cell they left; the join keeps the users the directory still places there
-      val total = sql"""SELECT COUNT(*) FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
-                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND (m.error = ANY($codes) OR m.failures >= ${UserMove.BlockedAfter})""".query[
-        Long,
-      ].run().head
-      val first = sql"""SELECT m.user_id, m.error FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
+      // the count and the first of them are one message ([[Pipeline]]), each statement with its own snapshot as when they were sent one by one
+      val total = Step.query[Long](sql"""SELECT COUNT(*) FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
+                        WHERE m.from_cell = $cell AND m.phase = 'failed' AND (m.error = ANY($codes) OR m.failures >= ${UserMove.BlockedAfter})""")
+      val first =
+        Step.query[Blocked](sql"""SELECT m.user_id, m.error FROM user_moves m JOIN user_directory d ON d.user_id = m.user_id AND d.cell_id = $cell
                         WHERE m.from_cell = $cell AND m.phase = 'failed' AND (m.error = ANY($codes) OR m.failures >= ${UserMove.BlockedAfter})
-                        ORDER BY m.user_id LIMIT $limit""".query[Blocked].run()
-      MoveBlockers(users = total, first = first.map(row => MoveBlocker(row.userId, row.error)).toVector)
+                        ORDER BY m.user_id LIMIT $limit""")
+      val found = Pipeline.run(List(total, first))
+      MoveBlockers(users = found(total).head, first = found(first).map(row => MoveBlocker(row.userId, row.error)))
 
   override def startDrain(
       from: CellId,
@@ -382,11 +401,13 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       // the first and the last entry of the cell in user_directory (cell_id, user_id). The range form and the order by the cell as well keep the planner off the
       // primary key: with `cell_id = $cell ORDER BY user_id [DESC] LIMIT 1` it walks the key and filters, which for a cell whose users are older than a
       // great many of another cell's reads all of those (469 ms for 4.3 million rows)
-      val smallest = sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
-                           ORDER BY cell_id, user_id LIMIT 1""".query[UserId].run().headOption
-      val largest = sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
-                          ORDER BY cell_id DESC, user_id DESC LIMIT 1""".query[UserId].run().headOption
-      smallest.zip(largest)
+      // both ends are one message ([[Pipeline]])
+      val smallest = Step.query[UserId](sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
+                           ORDER BY cell_id, user_id LIMIT 1""")
+      val largest = Step.query[UserId](sql"""SELECT user_id FROM user_directory WHERE cell_id >= $cell AND cell_id <= $cell
+                          ORDER BY cell_id DESC, user_id DESC LIMIT 1""")
+      val found = Pipeline.run(List(smallest, largest))
+      found(smallest).headOption.zip(found(largest).headOption)
 
   /** The one place a move that is paced by cell is started, for the drain and for a rebalance: one at a time per cell across the
     * instances of central (so that the count below is the count the insert adds to), at most `cap` of this `reason` leaving the cell
@@ -401,23 +422,32 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
       now: Instant,
       retryBefore: Instant,
       point: UserId,
-  )(using DbTx): RebalanceStart =
+  )(using DbCon): RebalanceStart =
     val lockKey = s"drain:$from"
     // a user whose last move failed in this very rebalance is not taken again by it; the nil id is no rebalance's, so a drain skips nobody
     val thisRebalance = rebalance.getOrElse(UUID(0L, 0L))
-    sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($lockKey))) AS locked".query[Int].run()
-    val wanted = rebalance.forall: id =>
-      sql"SELECT requested, started, state FROM cell_rebalances WHERE id = $id FOR UPDATE".query[RebalanceProgress].run().headOption
-        .exists(row => row.state == "running" && row.started < row.requested)
+    // One message ([[Pipeline]]), in this order: the lock of the cell's drains, the lock of the rebalance's row, then the reads that depend on being
+    // held. Each is a statement of its own and takes its snapshot when it starts, after the locks before it.
+    val locked = Step.run(sql"SELECT 1 FROM (SELECT pg_advisory_xact_lock(hashtext($lockKey))) AS locked")
+    val progress =
+      rebalance.map(id => Step.query[RebalanceProgress](sql"SELECT requested, started, state FROM cell_rebalances WHERE id = $id FOR UPDATE"))
     // a move that is abandoned and whose source serves the user again costs the source nothing more: what is left of it is the target forgetting the
     // arrival, and a target that does not answer must not hold the cell's slots until it does
-    val active = sql"""SELECT COUNT(*) FROM user_moves
+    val active = Step.query[Long](sql"""SELECT COUNT(*) FROM user_moves
                        WHERE from_cell = $from AND reason = ${reason.code} AND phase NOT IN ('done', 'failed')
-                         AND NOT (phase = 'abandoning' AND source_released_at IS NOT NULL)"""
-      .query[Long].run().head
+                         AND NOT (phase = 'abandoning' AND source_released_at IS NOT NULL)""")
     // the target is looked at here without a lock, so that a target that is gone is refused before a search of the cell; the row is locked only once a user
-    // is found (below), so that the search, which reads up to `rounds` batches, does not hold it against a change of the cell
-    if !wanted || active >= cap || targetSeen(to) != MoveStart.Started then RebalanceStart.NotStarted
+    // is found (below), so that the search, which reads up to `rounds` batches, does not hold it against a change of the cell. The reads are sent
+    // with the rest and not looked at when the rebalance or the cap already refuses.
+    val (seenRow, seenRetiring) = targetSeen(to)
+    val found = Pipeline.run(List(locked) ++ progress ++ List(active, seenRow, seenRetiring))
+    val wanted = progress.forall: step =>
+      found(step).headOption.exists(row => row.state == "running" && row.started < row.requested)
+    val seen =
+      if found(seenRow).isEmpty then MoveStart.TargetGone
+      else if found(seenRetiring).head > 0 then MoveStart.TargetRetiring
+      else MoveStart.Started
+    if !wanted || found(active).head >= cap || seen != MoveStart.Started then RebalanceStart.NotStarted
     else
       // A bounded batch of the cell's directory rows from `start` on, in the order of the id, each joined to its move by the primary key, so that the cost
       // does not depend on how many moves the table has ever held (a join of the whole directory of the cell against it read all of them). The first of the
@@ -478,24 +508,36 @@ class PostgresUserMoveRepository(xa: TransactorZIO, bounds: UserMoveRepository.C
           )
           if upsert(move) then
             rebalance.foreach: id =>
-              sql"UPDATE user_moves SET rebalance_id = $id WHERE user_id = $userId".update.run()
-              sql"UPDATE cell_rebalances SET started = started + 1, updated_at = $now WHERE id = $id".update.run()
+              Pipeline.run(
+                List(
+                  Step.update(sql"UPDATE user_moves SET rebalance_id = $id WHERE user_id = $userId"),
+                  Step.update(sql"UPDATE cell_rebalances SET started = started + 1, updated_at = $now WHERE id = $id"),
+                ),
+              )
             RebalanceStart.Started(userId)
           else RebalanceStart.NotStarted
 
   override def releaseClaim(userId: UserId, from: CellId, createdBefore: Instant, now: Instant): Task[Boolean] =
     xa.transactMeasured("release-user-claim"):
-      val named = sql"""SELECT user_id FROM user_directory
-                        WHERE user_id = $userId AND cell_id = $from AND created_at <= $createdBefore FOR UPDATE""".query[UserId].run()
-      val waiting = sql"SELECT COUNT(*) FROM user_outbox WHERE user_id = $userId".query[Long].run().head
-      val abandoning = sql"SELECT COUNT(*) FROM user_moves WHERE user_id = $userId AND phase = 'abandoning'".query[Long].run().head
-      if named.isEmpty || waiting > 0 || abandoning == 0 then false
+      // The reads are one message ([[Pipeline]]): the lock of the user's directory row, then the two counts as statements of their own after it.
+      val named = Step.query[UserId](sql"""SELECT user_id FROM user_directory
+                        WHERE user_id = $userId AND cell_id = $from AND created_at <= $createdBefore FOR UPDATE""")
+      val waiting = Step.query[Long](sql"SELECT COUNT(*) FROM user_outbox WHERE user_id = $userId")
+      val abandoning = Step.query[Long](sql"SELECT COUNT(*) FROM user_moves WHERE user_id = $userId AND phase = 'abandoning'")
+      val read = Pipeline.run(List(named, waiting, abandoning))
+      if read(named).isEmpty || read(waiting).head > 0 || read(abandoning).head == 0 then false
       else
-        sql"DELETE FROM identifier_directory WHERE user_id = $userId".update.run()
-        sql"DELETE FROM user_directory WHERE user_id = $userId".update.run()
-        sql"""UPDATE user_moves SET phase = 'failed', error = ${MoveError.ClaimReleased}, updated_at = $now
+        val ended = Step.query[Option[UUID]](sql"""UPDATE user_moves SET phase = 'failed', error = ${MoveError.ClaimReleased}, updated_at = $now
               WHERE user_id = $userId AND phase = 'abandoning'
-              RETURNING rebalance_id""".returning[Option[UUID]].run().flatten.foreach(settleEnded)
+              RETURNING rebalance_id""")
+        Pipeline
+          .run(
+            List(
+              Step.update(sql"DELETE FROM identifier_directory WHERE user_id = $userId"),
+              Step.update(sql"DELETE FROM user_directory WHERE user_id = $userId"),
+              ended,
+            ),
+          )(ended).flatten.foreach(settleEnded)
         true
 
 object PostgresUserMoveRepository:

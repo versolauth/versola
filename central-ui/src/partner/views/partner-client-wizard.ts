@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme, resetStyles } from '../../styles/theme';
+import { pageHeadStyles } from '../../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, tagStyles, wizardStyles } from '../../styles/components';
 import { statusIcon } from '../../components/status-icon';
 import { validateClientId } from '../../utils/validators';
@@ -86,8 +87,6 @@ export class VersolaPartnerClientWizard extends LitElement {
     consentSketchStyles,
     css`
       :host { --compact-field-max-width: 22.8rem; }
-      .form-header { display: flex; align-items: center; gap: var(--spacing-md); margin-bottom: var(--spacing-xl); min-width: 0; }
-      .form-title { font-size: var(--text-4xl); font-weight: 800; letter-spacing: -0.02em; color: var(--text-primary); margin: 0; }
       .form-subtitle { font-size: var(--text-base); color: var(--text-secondary); margin-top: 0.25rem; }
 
       .kind-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: var(--spacing-md); }
@@ -118,6 +117,7 @@ export class VersolaPartnerClientWizard extends LitElement {
       .field-pair input { max-width: none; }
 
     `,
+    pageHeadStyles,
   ];
 
   private defaultsApplied = false;
@@ -436,10 +436,10 @@ export class VersolaPartnerClientWizard extends LitElement {
 
   render() {
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <versola-nav-toggle></versola-nav-toggle>
-        <div>
-          <h1 class="form-title">Create client</h1>
+        <div class="page-head-text">
+          <h1>Create client</h1>
           <div class="form-subtitle">The operator's wizard with the operator's choices already made. The client waits for ${this.me.partner.operator.name}'s approval.</div>
         </div>
       </div>

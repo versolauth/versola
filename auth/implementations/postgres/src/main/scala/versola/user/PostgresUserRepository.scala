@@ -36,10 +36,8 @@ class PostgresUserRepository(
     // it cannot change a user whose move has begun.
     def attempt(remaining: Int): IO[Throwable | DepartureRefusal, UserRecord] =
       xa.transactMeasured("register-user"):
-        insertNew(userId, credential) match
-          case Some(user) =>
-            addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
-            Right(user)
+        insertNew(userId, credential, tenantId, roleIds) match
+          case Some(user) => Right(user)
           case None => Left(findExisting(credential))
       .flatMap:
         case Right(created) => ZIO.succeed(created)
@@ -65,9 +63,7 @@ class PostgresUserRepository(
       roleIds: Set[RoleId],
   ): Task[Option[UserRecord]] =
     xa.transactMeasured("register-new-user"):
-      insertNew(userId, credential).map: user =>
-        addRoles(userId = user.id, tenantId = tenantId, roleIds = roleIds)
-        user
+      insertNew(userId, credential, tenantId, roleIds)
 
   private def addRoles(userId: UserId, tenantId: TenantId, roleIds: Set[RoleId])(using DbCon): Unit =
     if roleIds.nonEmpty then
@@ -75,21 +71,31 @@ class PostgresUserRepository(
             select $userId, $tenantId, unnest($roleIds)
             on conflict do nothing""".update.run()
 
-  /** The new account of the credential, when nobody held it. */
-  private def insertNew(id: UserId, credential: Either[Email, Phone])(using DbCon): Option[UserRecord] =
-    credential match
+  /** The new account of the credential, when nobody held it, with its roles: one statement, so that the account and its roles are written in one
+    * round trip. The roles are inserted from what the account insert returned, so they are written only when the account was; their foreign key
+    * to the user is checked at the end of the statement, when the user is there. A credential that is held already inserts nothing and returns no row. */
+  private def insertNew(id: UserId, credential: Either[Email, Phone], tenantId: TenantId, roleIds: Set[RoleId])(using DbCon): Option[UserRecord] =
+    val account = credential match
       case Left(email) =>
         sql"""insert into users (id, email, phone, login, claims, ui_locales)
               values ($id, $email, null, null, '{"email_verified": true}'::jsonb, null)
               on conflict (email) where email is not null do nothing
-              returning id, email, phone, login, claims, ui_locales
-           """.returning[UserRecord].run().headOption
+              returning id, email, phone, login, claims, ui_locales"""
       case Right(phone) =>
         sql"""insert into users (id, email, phone, login, claims, ui_locales)
               values ($id, null, $phone, null, '{"phone_number_verified": true}'::jsonb, null)
               on conflict (phone) where phone is not null do nothing
-              returning id, email, phone, login, claims, ui_locales
-           """.returning[UserRecord].run().headOption
+              returning id, email, phone, login, claims, ui_locales"""
+    val roles =
+      if roleIds.isEmpty then sql""
+      else
+        sql""", added as (
+                insert into user_roles (user_id, tenant_id, role_id)
+                select created.id, $tenantId, unnest($roleIds) from created
+                on conflict do nothing
+              )"""
+    sql"""with created as ($account)$roles
+          select id, email, phone, login, claims, ui_locales from created""".query[UserRecord].run().headOption
 
   private def findExisting(credential: Either[Email, Phone])(using DbCon): Option[UserId] =
     credential match
@@ -224,20 +230,13 @@ class PostgresUserRepository(
       IdentifiersChanged(email = email, phone = phone, login = login)
 
   override def patchClaims(id: UserId, patch: Json.Obj): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "patch-user-claims")(id)(patchClaimsRow(patch))
-
-  private def patchClaimsRow(patch: Json.Obj)(using DbCon, FencedUser): Unit =
-    val id = UserWriteFence.fenced
-    sql"update users set claims = jsonb_strip_nulls(claims || $patch::jsonb) where id = $id".update.run()
-    ()
+    val update = Step.update(sql"update users set claims = jsonb_strip_nulls(claims || $patch::jsonb) where id = $id")
+    UserWriteFence.transactWith(xa, "patch-user-claims")(id)(update)(_ => ())
 
   override def delete(id: UserId): IO[Throwable | DepartureRefusal, Unit] =
-    UserWriteFence.transactMeasured(xa, "delete-user")(id)(deleteRows())
-
-  /** The deletion itself is the one the completion of a move runs, which is not behind the fence (it is what the fence is for). */
-  private def deleteRows()(using DbTx, FencedUser): Unit =
-    val id = UserWriteFence.fenced
-    PostgresUserRepository.purge(id)
+    // The deletion itself is the one the completion of a move runs, which is not behind the fence (it is what the fence is for): its
+    // statements are sent in the message of the fence.
+    UserWriteFence.transactWith(xa, "delete-user")(id)(PostgresUserRepository.purgeSteps(id)*)(_ => ())
 
   override def findRolesByUserAndTenant(userId: UserId, tenantId: TenantId): Task[List[RoleId]] =
     xa.connectMeasured("find-roles-by-user-and-tenant"):
@@ -265,42 +264,35 @@ class PostgresUserRepository(
     if add.isEmpty && remove.isEmpty then ZIO.unit
     else
       Clock.instant.flatMap: now =>
-        UserWriteFence.transactMeasured(xa, "update-roles")(userId)(updateRolesRows(tenantId, add, remove, now, revocation))
-
-  private def updateRolesRows(
-      tenantId: TenantId,
-      add: Set[RoleId],
-      remove: Set[RoleId],
-      now: Instant,
-      revocation: RevocationTerms,
-  )(using DbCon, FencedUser): Unit =
-    val userId = UserWriteFence.fenced
-    // A role the same call adds back is not taken away: the user holds it after as before.
-    val removed = Option.when(remove.nonEmpty):
-      sql"DELETE FROM user_roles WHERE user_id = $userId AND tenant_id = $tenantId AND role_id = ANY($remove) RETURNING role_id"
-        .query[RoleId].run().toSet -- add
-    if add.nonEmpty then
-      sql"""INSERT INTO user_roles (user_id, tenant_id, role_id)
-            SELECT $userId, $tenantId, unnest($add)
-            ON CONFLICT DO NOTHING"""
-        .update.run()
-    if removed.exists(_.nonEmpty) then PostgresAuthRevocationRepository.upsertUser(now, revocation)
-    ()
+        // The deletion and the insert are known before anything is read, so they go in the message of the fence; the refusal of the user's
+        // tokens depends on what the deletion removed, and is the message after it.
+        val removing = Option.when(remove.nonEmpty):
+          Step.query[RoleId](
+            sql"DELETE FROM user_roles WHERE user_id = $userId AND tenant_id = $tenantId AND role_id = ANY($remove) RETURNING role_id",
+          )
+        val adding = Option.when(add.nonEmpty):
+          Step.update(
+            sql"""INSERT INTO user_roles (user_id, tenant_id, role_id)
+                  SELECT $userId, $tenantId, unnest($add)
+                  ON CONFLICT DO NOTHING""",
+          )
+        UserWriteFence.transactWith(xa, "update-roles")(userId)(removing.toList ++ adding.toList*): results =>
+          // A role the same call adds back is not taken away: the user holds it after as before.
+          val removed = removing.map(step => results(step).toSet -- add)
+          if removed.exists(_.nonEmpty) then PostgresAuthRevocationRepository.upsertUser(now, revocation)
+          ()
 
   override def markVerified(userId: UserId, credential: Either[Email, Phone]): IO[Throwable | DepartureRefusal, Option[Json.Obj]] =
-    UserWriteFence.transactMeasured(xa, "mark-credential-verified")(userId)(markVerifiedRow(credential))
-
-  private def markVerifiedRow(credential: Either[Email, Phone])(using DbCon, FencedUser): Option[Json.Obj] =
-    val userId = UserWriteFence.fenced
-    credential match
+    val update = credential match
       case Left(email) =>
-        sql"""update users set claims = claims || jsonb_build_object('email_verified', true)
+        Step.query[Json.Obj](sql"""update users set claims = claims || jsonb_build_object('email_verified', true)
                 where id = $userId and email = $email
-                returning claims""".query[Json.Obj].run().headOption
+                returning claims""")
       case Right(phone) =>
-        sql"""update users set claims = claims || jsonb_build_object('phone_number_verified', true)
+        Step.query[Json.Obj](sql"""update users set claims = claims || jsonb_build_object('phone_number_verified', true)
                 where id = $userId and phone = $phone
-                returning claims""".query[Json.Obj].run().headOption
+                returning claims""")
+    UserWriteFence.transactWith(xa, "mark-credential-verified")(userId)(update)(_(update).headOption)
 
   private def findByPhoneQuery(phone: Phone) =
     sql"select id, email, phone, login, claims, ui_locales from users where phone = $phone".query[UserRecord]

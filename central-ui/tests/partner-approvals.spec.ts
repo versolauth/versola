@@ -81,7 +81,7 @@ test('renders central\'s consent form in the preview when it has one', async ({ 
     state: {
       ...partnerState,
       themes: [{ id: 'default', css: '', tenantId: null, tokens: { base: 'versola' } }],
-      themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#155e75', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
+      themePresets: [{ id: 'versola', title: { en: 'Versola' }, tokens: { brand: '#0f4450', shape: 'soft', surface: 'bold', mode: 'auto', background: 'glow' } }],
       forms: [consentForm],
       formPreviews: [consentPreviews],
     },

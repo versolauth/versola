@@ -79,7 +79,17 @@ object UserMoveProcessor:
             audit <- ZIO.service[AuditEvents]
             signals <- ZIO.service[MoveSignals]
             fiberRef <- Ref.make(Option.empty[Fiber.Runtime[Nothing, Unit]])
-            processor: UserMoveProcessor = Live(settings, moves, client, fingerprints, audit, signals, fiberRef)
+            transfers <- TransferBudget.make(settings)
+            processor: UserMoveProcessor = Live(
+              settings = settings,
+              repo = moves,
+              client = client,
+              fingerprints = fingerprints,
+              audit = audit,
+              signals = signals,
+              fiberRef = fiberRef,
+              transfers = transfers,
+            )
           yield processor,
       )(_.stop())
         // Outside `acquire` on purpose, as for `UserOutboxProcessor`: acquire is uninterruptible and so would be the fiber.
@@ -91,6 +101,10 @@ object UserMoveProcessor:
 
   /** The source's rows went on changing for longer than the move may chase them: not a failure of a call, and not retried. */
   private[users] case object SourceChangedError extends RuntimeException("the user's rows at the source kept changing")
+
+  /** A move in phase `arrived` has no `liveAt`, though `arrived` is the only writer of that phase and always sets it: a row that is not one a
+    * move can be in. Recorded under the code of the step ([[MoveError.ExportFailed]] for a verify), and the move goes the way of any failed step. */
+  private[users] case object ArrivedWithoutInstant extends RuntimeException("the move is at `arrived` and has no recorded export instant")
 
   /** A call of a step was interrupted from inside it before it ended (see `at`): a failure of the step like a call that failed. */
   private[users] case object CallInterrupted extends RuntimeException("the call was interrupted before it ended")
@@ -214,6 +228,9 @@ object UserMoveProcessor:
   /** The source's rows were not what the target was given although the source holds the user's lock: a broken invariant, to be alerted on. */
   private val redelivered = Metric.counter("central_user_move_redelivered_total")
 
+  /** What is kept of an export once the target has it. */
+  private final case class Delivered(digest: String, liveAt: Instant)
+
   private[users] class Live(
       settings: UserMoveSettings,
       repo: UserMoveRepository,
@@ -222,6 +239,7 @@ object UserMoveProcessor:
       audit: AuditEvents,
       signals: MoveSignals,
       fiberRef: Ref[Option[Fiber.Runtime[Nothing, Unit]]],
+      transfers: TransferBudget,
   ) extends UserMoveProcessor:
 
     override def start(): URIO[Scope, Unit] =
@@ -243,8 +261,9 @@ object UserMoveProcessor:
       (for
         _ <- stillAt(Step.Arrive, move, MovePhase.Flipped)
         // the source holds the user as `leaving` from the departure until the completion: what it reads now is what the target is to hold
-        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))
-        _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
+        exported <- transfers.transfer(at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))): exported =>
+          at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
+            .as(Delivered(digest = exported.digest, liveAt = exported.liveAt))
         now <- Clock.instant
         // the digest of what the target holds now, and the park is over: if the rest below fails, the processor finishes the move
         stored <- at(Step.Arrive, move)(repo.redeliveredFlipped(
@@ -464,34 +483,37 @@ object UserMoveProcessor:
           leasing(held, until)(repo.markDeparted(userId = move.userId, moveId = move.moveId, now = now, notBefore = until))(identity)
       yield Option.when(marked)(until)
 
+    /** The export is held only until the target has taken it, inside the budget of what this instance holds at a time ([[TransferBudget]]):
+      * what is stored afterwards is its digest. */
     private def exportAndArrive(move: UserMove, held: Ref[Instant]): IO[StepFailed, Option[Instant]] =
+      // from the first export on the stored row is `exported`, with no failed attempt of it
+      val stored = move.copy(phase = MovePhase.Exported, attempts = if move.phase == MovePhase.Leaving then 0 else move.attempts)
       for
-        exported <- at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, liveAt = None))
-        advanced <-
-          if move.phase == MovePhase.Leaving then advance(Step.Export, move, MovePhase.Leaving, MovePhase.Exported, held)
-          else ZIO.succeed(true)
-        // from here the stored row is `exported`, with no failed attempt of it
-        stored = move.copy(phase = MovePhase.Exported, attempts = if move.phase == MovePhase.Leaving then 0 else move.attempts)
-        until <-
-          if !advanced then ZIO.none
-          else
-            for
+        delivered <- transfers.transfer(at(Step.Export, move)(client.exportDeparture(move.fromCell, move.userId, liveAt = None))): exported =>
+          for
+            advanced <-
+              if move.phase == MovePhase.Leaving then advance(Step.Export, move, MovePhase.Leaving, MovePhase.Exported, held)
+              else ZIO.succeed(true)
+            _ <- ZIO.when(advanced):
               // a delivery that is repeated (the first was refused) is checked like a redelivery; the first is guarded by `advance`
-              _ <- ZIO.when(move.phase == MovePhase.Exported)(stillAt(Step.Arrive, stored, MovePhase.Exported))
-              _ <- at(Step.Arrive, stored)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
-              now <- Clock.instant
-              until = leaseFrom(now)
-              done <- at(Step.Arrive, stored):
-                leasing(held, until)(repo.arrived(
-                  userId = move.userId,
-                  moveId = move.moveId,
-                  digest = exported.digest,
-                  liveAt = exported.liveAt,
-                  now = now,
-                  notBefore = until,
-                ))(identity)
-            yield Option.when(done)(until)
-      yield until
+              ZIO.when(move.phase == MovePhase.Exported)(stillAt(Step.Arrive, stored, MovePhase.Exported)) *>
+                at(Step.Arrive, stored)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope))
+          yield Option.when(advanced)(Delivered(digest = exported.digest, liveAt = exported.liveAt))
+        until <- ZIO.foreach(delivered): delivery =>
+          for
+            now <- Clock.instant
+            until = leaseFrom(now)
+            done <- at(Step.Arrive, stored):
+              leasing(held, until)(repo.arrived(
+                userId = move.userId,
+                moveId = move.moveId,
+                digest = delivery.digest,
+                liveAt = delivery.liveAt,
+                now = now,
+                notBefore = until,
+              ))(identity)
+          yield Option.when(done)(until)
+      yield until.flatten
 
     private def advance(step: Step, move: UserMove, from: MovePhase, to: MovePhase, held: Ref[Instant]): IO[StepFailed, Boolean] =
       Clock.instant.flatMap: now =>
@@ -510,9 +532,13 @@ object UserMoveProcessor:
 
     private def verify(move: UserMove, delivered: Option[String], redeliveries: Int, held: Ref[Instant]): IO[StepFailed, Unit] =
       for
-        current <- at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))
+        // only the digest is asked for: the rows are read again by the source, and travel only if they are not the ones delivered
+        current <- move.liveAt match
+          case Some(liveAt) => at(Step.Verify, move)(client.departureDigest(move.fromCell, move.userId, liveAt))
+          // `arrived` is written only with the instant the export fixed, so a row without it is not a state a move can be in: it is failed, not guessed
+          case None => ZIO.fail(StepFailed(Step.Verify, ArrivedWithoutInstant, move))
         _ <-
-          if delivered.contains(current.digest) then ZIO.unit
+          if delivered.contains(current) then ZIO.unit
           else if redeliveries >= settings.maxRedeliveries then ZIO.fail(StepFailed(Step.Verify, SourceChangedError, move))
           else
             for
@@ -522,15 +548,16 @@ object UserMoveProcessor:
               )
               _ <- redelivered.increment
               _ <- stillAt(Step.Arrive, move, MovePhase.Arrived)
-              _ <- at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, current.envelope))
+              again <- transfers.transfer(at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId, move.liveAt))): exported =>
+                at(Step.Arrive, move)(client.arrive(move.toCell, move.userId, move.fromCell, move.moveId, exported.envelope)).as(exported.digest)
               now <- Clock.instant
               until = leaseFrom(now)
               stored <- at(Step.Arrive, move):
                 leasing(held, until)(
-                  repo.redelivered(userId = move.userId, moveId = move.moveId, digest = current.digest, now = now, notBefore = until),
+                  repo.redelivered(userId = move.userId, moveId = move.moveId, digest = again, now = now, notBefore = until),
                 )(identity)
               // not at `arrived` any more: another instance took the move over, and what it does is not undone from here
-              _ <- ZIO.when(stored)(verify(move, delivered = Some(current.digest), redeliveries = redeliveries + 1, held = held))
+              _ <- ZIO.when(stored)(verify(move, delivered = Some(again), redeliveries = redeliveries + 1, held = held))
             yield ()
       yield ()
 

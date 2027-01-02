@@ -14,7 +14,7 @@ import versola.central.antifraud.{
   PreviousListValuesResponse,
 }
 import versola.central.configuration.tenants.TenantId
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Task, ZLayer}
 
 import java.time.Instant
@@ -25,22 +25,22 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
 
   private given DbCodec[Instant] = DbCodec.InstantCodec
 
-  private def audited(action: AntifraudListAction, actor: String, at: Instant, entry: EntryRow, previous: Option[EntryRow])(using DbCon): Unit =
-    sql"""
+  private def audited(action: AntifraudListAction, actor: String, at: Instant, entry: EntryRow, previous: Option[EntryRow]): Step[Int] =
+    Step.update(sql"""
       INSERT INTO antifraud_list_audit (id, at, action, actor, entry_id, type, value_type, value, tenant_id, expires_at, reason,
                                         previous_expires_at, previous_reason, previous_source, previous_shadow)
       VALUES (${UUID.randomUUID()}, $at, ${action.toString}, $actor, ${entry.id}, ${entry.listType}, ${entry.valueType},
               ${entry.value}, ${entry.tenantId}, ${entry.expiresAt}, ${entry.reason},
               ${previous.flatMap(_.expiresAt)}, ${previous.flatMap(_.reason)}, ${previous.map(_.source)}, ${previous.map(_.shadow)})
-    """.update.run()
-    ()
+    """)
 
   /** Moves the version and writes the change that made it, in the caller's transaction. Concurrent bumps wait on the
-    * version row, so versions are handed out and committed in order. */
-  private def bumped(entryId: UUID, removed: Boolean, at: Instant)(using DbCon): Unit =
-    val version = sql"UPDATE antifraud_list_version SET version = version + 1 WHERE id = 1 RETURNING version".query[Long].run().head
-    sql"INSERT INTO antifraud_list_changes (version, entry_id, removed, at) VALUES ($version, $entryId, $removed, $at)".update.run()
-    ()
+    * version row, so versions are handed out and committed in order. One statement: the change is written with the version the update returned. */
+  private def bumped(entryId: UUID, removed: Boolean, at: Instant): Step[Int] =
+    Step.update(sql"""
+      WITH moved AS (UPDATE antifraud_list_version SET version = version + 1 WHERE id = 1 RETURNING version)
+      INSERT INTO antifraud_list_changes (version, entry_id, removed, at) SELECT version, $entryId, $removed, $at FROM moved
+    """)
 
   private def currentVersion()(using DbCon): Long =
     sql"SELECT version FROM antifraud_list_version WHERE id = 1".query[Long].run().head
@@ -53,13 +53,13 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
       // The entry as it is now, locked, to say what the update changed. A concurrent first insert of the same value that
       // wins the race after this read is audited as a create: the entry is the same, only the record is less exact.
       val tenant = entry.tenantId.map(identity[String])
-      val existing = sql"""
+      val existingRow = Step.query[EntryRow](sql"""
         SELECT $EntryColumns FROM antifraud_list_entries
         WHERE type = ${entry.listType.toString} AND value_type = ${entry.valueType.toString} AND value = ${entry.value}
           AND COALESCE(tenant_id, '') = ${tenant.getOrElse("")}
         FOR UPDATE
-      """.query[EntryRow].run().headOption
-      val stored = sql"""
+      """)
+      val storedRow = Step.query[EntryRow](sql"""
         INSERT INTO antifraud_list_entries (id, type, value_type, value, tenant_id, expires_at, reason, source, shadow, created_by, created_at)
         VALUES (${entry.id}, ${entry.listType.toString}, ${entry.valueType.toString}, ${entry.value}, $tenant, ${entry.expiresAt},
                 ${entry.reason}, ${entry.source}, ${entry.shadow}, ${entry.createdBy}, ${entry.createdAt})
@@ -67,20 +67,27 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
           SET expires_at = EXCLUDED.expires_at, reason = EXCLUDED.reason, source = EXCLUDED.source,
               shadow = EXCLUDED.shadow
         RETURNING $EntryColumns
-      """.query[EntryRow].run().head
+      """)
+      // two messages ([[Pipeline]]): the lock and the write, which need nothing of each other, and then the audit and the version, which need both
+      val written = Pipeline.run(List(existingRow, storedRow))
+      val existing = written(existingRow).headOption
+      val stored = written(storedRow).head
       // The audit records the request even when it changed nothing (an `update` whose previous values equal the new ones):
       // who asked, and when, is worth keeping, and the audit is not a version anyone compares.
-      audited(if existing.isDefined then AntifraudListAction.update else AntifraudListAction.create, actor, at, stored, existing)
+      val audit = audited(if existing.isDefined then AntifraudListAction.update else AntifraudListAction.create, actor, at, stored, existing)
       // The version moves only when what a cell copies does: a repeat of what is stored changes nothing, and a cell that
       // downloaded and rewrote the lists for it would do it for every instance of every cell.
-      if existing.forall(_.copiedFieldsDiffer(stored)) then bumped(stored.id, removed = false, at)
+      val bump = Option.when(existing.forall(_.copiedFieldsDiffer(stored)))(bumped(stored.id, removed = false, at))
+      Pipeline.run(audit :: bump.toList)
       stored.toRecord
 
   override def delete(id: UUID, actor: String, at: Instant): Task[Boolean] =
     xa.transactMeasured("delete-antifraud-list-entry"):
       val removed = sql"DELETE FROM antifraud_list_entries WHERE id = $id RETURNING $EntryColumns".query[EntryRow].run().headOption
-      removed.foreach(row => audited(AntifraudListAction.delete, actor, at, row, previous = None))
-      removed.foreach(row => bumped(row.id, removed = true, at))
+      // the audit and the version are one message ([[Pipeline]])
+      removed.foreach(row =>
+        Pipeline.run(List(audited(AntifraudListAction.delete, actor, at, row, previous = None), bumped(row.id, removed = true, at))),
+      )
       removed.isDefined
 
   override def find(id: UUID): Task[Option[ListEntryRecord]] =
@@ -124,34 +131,41 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
     // One snapshot for the version, the changes and the rows: a version read apart from them could be that of other rows,
     // and the cell that stored them under it would not read the lists again.
     xa.repeatableRead.transactMeasured("load-antifraud-lists"):
-      val version = currentVersion()
-      def whole =
-        val entries = sql"""
-          SELECT $EntryColumns FROM antifraud_list_entries WHERE expires_at IS NULL OR expires_at > $now
-        """.query[EntryRow].run().map(_.toRecord).toList
-        PolicyLists(version = version, full = true, entries = entries, removed = Nil)
+      val current = Step.query[Long](sql"SELECT version FROM antifraud_list_version WHERE id = 1")
+      val wholeEntries = Step.query[EntryRow](sql"""
+        SELECT $EntryColumns FROM antifraud_list_entries WHERE expires_at IS NULL OR expires_at > $now
+      """)
+      def whole(version: Long) =
+        PolicyLists(version = version, full = true, entries = Pipeline.run(List(wholeEntries))(wholeEntries).map(_.toRecord).toList, removed = Nil)
       since match
-        case Some(from) if from == version => PolicyLists(version = version, full = false, entries = Nil, removed = Nil)
-        case Some(from) if from < version =>
-          // A delta only when there is a change for every version after `from`: one pruned, or never written, makes the
-          // delta miss an entry, and the cell would keep a copy that is wrong with nothing to say so.
-          val kept = sql"SELECT count(*) FROM antifraud_list_changes WHERE version > $from AND version <= $version".query[Long].run().head
-          if kept != version - from then whole
+        // A cell that asks for everything is answered in one message ([[Pipeline]]), with the version it reads in it: all of it is one snapshot.
+        case None =>
+          val found = Pipeline.run(List(current, wholeEntries))
+          PolicyLists(version = found(current).head, full = true, entries = found(wholeEntries).map(_.toRecord).toList, removed = Nil)
+        case Some(from) =>
+          val version = Pipeline.run(List(current))(current).head
+          if from == version then PolicyLists(version = version, full = false, entries = Nil, removed = Nil)
+          else if from > version then whole(version)
           else
-            val entries = sql"""
+            // A delta only when there is a change for every version after `from`: one pruned, or never written, makes the
+            // delta miss an entry, and the cell would keep a copy that is wrong with nothing to say so. The count and the two
+            // reads of the delta are one message; the reads are not used when the count says the delta is not whole.
+            val kept = Step.query[Long](sql"SELECT count(*) FROM antifraud_list_changes WHERE version > $from AND version <= $version")
+            val entries = Step.query[EntryRow](sql"""
               SELECT $EntryColumns FROM antifraud_list_entries
               WHERE (expires_at IS NULL OR expires_at > $now)
                 AND id IN (SELECT entry_id FROM antifraud_list_changes WHERE version > $from AND version <= $version)
-            """.query[EntryRow].run().map(_.toRecord).toList
-            val removed = sql"""
+            """)
+            val removed = Step.query[UUID](sql"""
               SELECT DISTINCT c.entry_id FROM antifraud_list_changes c
               WHERE c.version > $from AND c.version <= $version
                 AND NOT EXISTS (
                   SELECT 1 FROM antifraud_list_entries e WHERE e.id = c.entry_id AND (e.expires_at IS NULL OR e.expires_at > $now)
                 )
-            """.query[UUID].run().toList
-            PolicyLists(version = version, full = false, entries = entries, removed = removed)
-        case _ => whole
+            """)
+            val found = Pipeline.run(List(kept, entries, removed))
+            if found(kept).head != version - from then whole(version)
+            else PolicyLists(version = version, full = false, entries = found(entries).map(_.toRecord).toList, removed = found(removed).toList)
 
   override def pruneChanges(before: Instant, limit: Int): Task[Int] =
     xa.connectMeasured("prune-antifraud-list-changes"):
@@ -164,16 +178,26 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
 
   override def purgeExpired(now: Instant, limit: Int): Task[Int] =
     xa.transactMeasured("purge-antifraud-list-entries"):
-      val removed = sql"""
-        WITH due AS MATERIALIZED (
-          SELECT id FROM antifraud_list_entries WHERE expires_at <= $now ORDER BY expires_at LIMIT $limit FOR UPDATE SKIP LOCKED
-        )
-        DELETE FROM antifraud_list_entries e USING due WHERE e.id = due.id RETURNING $EntryReturning
-      """.query[EntryRow].run()
-      removed.foreach(row => audited(AntifraudListAction.expire, "system", now, row, previous = None))
+      // One statement: the entries are removed and the audit of each is written from the rows the delete returned, instead of one insert for each row.
+      val expire = AntifraudListAction.expire.toString
       // No bump: `active` leaves these entries out already, and a cell filters by its own clock, so what a cell copies does not
       // change when they are removed. Bumping made every instance of every cell read the lists again every 30 seconds.
-      removed.size
+      sql"""
+        WITH due AS MATERIALIZED (
+          SELECT id FROM antifraud_list_entries WHERE expires_at <= $now ORDER BY expires_at LIMIT $limit FOR UPDATE SKIP LOCKED
+        ),
+        removed AS (
+          DELETE FROM antifraud_list_entries e USING due WHERE e.id = due.id RETURNING $EntryReturning
+        ),
+        audited AS (
+          INSERT INTO antifraud_list_audit (id, at, action, actor, entry_id, type, value_type, value, tenant_id, expires_at, reason,
+                                            previous_expires_at, previous_reason, previous_source, previous_shadow)
+          SELECT gen_random_uuid(), $now, $expire, 'system', id, type, value_type, value, tenant_id, expires_at, reason,
+                 NULL, NULL, NULL, NULL
+          FROM removed
+        )
+        SELECT COUNT(*) FROM removed
+      """.query[Long].run().head.toInt
 
   override def pruneAudit(before: Instant, limit: Int): Task[Int] =
     xa.connectMeasured("prune-antifraud-list-audit"):

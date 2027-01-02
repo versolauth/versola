@@ -2,7 +2,7 @@ package versola.antifraud
 
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.*
 import zio.test.*
 
@@ -142,6 +142,16 @@ object PostgresAntifraudEventRepositorySpec extends PostgresSpec, AntifraudEvent
   override def implementationCases(env: Env) =
     val repository = env.repository
     List(
+      test("a flush is one message and the commit whatever it holds: 2500 events are three statements of it") {
+        val counting = PostgresAntifraudEventRepository(RoundTrips.shared)
+        // The partitions of the days the events fall in, which a flush of a day without one would put in the default partition.
+        val events = (0 until 2500).toList.map(n => event(today.atStartOfDay().toInstant(ZoneOffset.UTC).plusSeconds(n.toLong)))
+        for
+          xa <- ZIO.service[TransactorZIO]
+          flushed <- RoundTrips.counted(counting.insertBatch(events))
+          stored <- xa.connect(sql"SELECT COUNT(*) FROM af_event".query[Long].run().head)
+        yield assertTrue(flushed._1 == 2, stored == 2500L)
+      },
       test("a partition is a table named for its day") {
         for
           xa <- ZIO.service[TransactorZIO]

@@ -67,6 +67,30 @@ object PostgresUserDepartureRepositorySpec extends PostgresSpec, UserDepartureRe
 
   override def implementationCases(env: Env) =
     List(
+      test(
+        "what the departures send is counted: the start of a move is its lock and row in one message and the notification, the reads are one message each",
+      ) {
+        val counting = PostgresUserDepartureRepository(RoundTrips.shared)
+        val rows = TombstoneRows(Nil, Nil, List(Tombstone.User(userTwo, "kz-3", now.plusSeconds(3600))), None)
+        for
+          begun <- RoundTrips.counted(counting.begin(UserId(userOne), "kz-2", moveOne, now))
+          again <- RoundTrips.counted(counting.begin(UserId(userOne), "kz-2", moveTwo, now))
+          snapshot <- RoundTrips.counted(counting.snapshot(now.minusSeconds(60)))
+          summary <- RoundTrips.counted(counting.summary(now.minusSeconds(60)))
+          imported <- RoundTrips.counted(counting.importTombstones(rows, now))
+        yield assertTrue(
+          // the lock with the insert, the notification, the commit
+          begun == (3, true),
+          // the lock with the insert (which writes nothing), the commit
+          again == (2, false),
+          snapshot._1 == 1,
+          snapshot._2.users == Set(UserId(userOne)),
+          summary._1 == 1,
+          summary._2.leaving == 1L,
+          // the lock, the rows and the notification, the commit
+          imported._1 == 2,
+        )
+      },
       test("a batch of tombstones is imported in the same round trips whatever it holds: 2500 of each kind as one of each") {
         val counting = PostgresUserDepartureRepository(RoundTrips.shared)
         def id(n: Int) = Chunk.fromArray(Array.fill[Byte](30)(9) ++ Array((n >> 8).toByte, n.toByte))

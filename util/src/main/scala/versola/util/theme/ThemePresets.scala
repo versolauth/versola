@@ -21,15 +21,19 @@ object ThemePresets:
     BrandColor.parse(brand).toOption.map: colour =>
       ThemePreset(id, Map("en" -> en, "ru" -> ru), ResolvedTokens(colour, shape, surface, Mode.auto, background))
 
+  // The ids are stored in themes and stay; a title or a colour may change.
   val all: Vector[ThemePreset] = Vector(
-    preset(DefaultId, "Versola", "Versola", "#155e75", Shape.soft, Surface.bold, Background.glow),
-    preset("studio", "Studio", "Студия", "#ff6b4a", Shape.round, Surface.bold, Background.glow),
-    preset("fintech", "Fintech", "Финтех", "#5b5bd6", Shape.soft, Surface.neutral, Background.linear),
-    preset("wellness", "Wellness", "Велнес", "#0e9f8e", Shape.round, Surface.soft, Background.horizon),
-    preset("editorial", "Editorial", "Редакционный", "#14130f", Shape.sharp, Surface.neutral, Background.flat),
-    preset("sunny", "Sunny", "Солнечный", "#f5c518", Shape.soft, Surface.bold, Background.glow),
-    preset("berry", "Berry", "Ягодный", "#b4348a", Shape.round, Surface.bold, Background.glow),
+    preset(DefaultId, "Versola", "Versola", "#0f4450", Shape.soft, Surface.bold, Background.glow),
+    preset("studio", "Terracotta", "Терракота", "#7a3322", Shape.soft, Surface.bold, Background.glow),
+    preset("fintech", "Indigo", "Индиго", "#1e2f63", Shape.soft, Surface.bold, Background.glow),
+    preset("wellness", "Pine", "Хвоя", "#1f4a3b", Shape.round, Surface.bold, Background.glow),
+    preset("editorial", "Ink", "Чернила", "#1b1a17", Shape.sharp, Surface.bold, Background.glow),
+    preset("sunny", "Bronze", "Бронза", "#6b4a1e", Shape.soft, Surface.bold, Background.glow),
+    preset("berry", "Plum", "Слива", "#4f1f3b", Shape.round, Surface.bold, Background.glow),
   ).flatten
+
+  /** What a page looks like when its theme or the theme's base is not known. */
+  val default: Option[ResolvedTokens] = all.find(_.id == DefaultId).map(_.tokens)
 
   def find(id: String): Option[ThemePreset] = all.find(_.id == id)
 

@@ -1,6 +1,8 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, query } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { currentItemStyles, railStyles } from '../styles/shell';
+import { showCurrentItem } from '../utils/nav-scroll';
 import './versola-logo';
 import './tenant-selector';
 import './versola-wordmark';
@@ -61,31 +63,6 @@ export class VersolaNavigation extends LitElement {
         align-self: stretch;
       }
 
-      .nav-panel {
-        display: flex;
-        flex-direction: column;
-        background: var(--sidebar-bg);
-        border-right: 1px solid var(--border-default);
-        height: 100vh;
-        position: sticky;
-        top: 0;
-        overflow: hidden;
-      }
-
-      /* The brand, tenant and nav list scroll as one when they are taller
-         than the viewport; the footer stays put. The scrollbar is always
-         reserved and thin so a list that does not fit is seen to continue
-         rather than looking cut off under the footer (macOS overlay
-         scrollbars hide until touched). */
-      .nav-scroll {
-        flex: 1 1 auto;
-        overflow-y: auto;
-        min-height: 0;
-        scrollbar-width: thin;
-        scrollbar-gutter: stable;
-        overscroll-behavior: contain;
-      }
-
       /* On narrow screens the sidebar becomes an off-canvas drawer: fixed to
          the viewport and translated out of view until opened, rather than
          sized into the document flow. There's no taller-than-viewport concern
@@ -121,15 +98,6 @@ export class VersolaNavigation extends LitElement {
           box-shadow: var(--shadow-lg);
         }
 
-        /* .nav-panel's own position: sticky (set unconditionally above, for
-           the desktop layout) would otherwise fight with :host's position:
-           fixed for what's actually pinned to the viewport here; static
-           hands full control back to :host, and the panel simply fills it. */
-        .nav-panel {
-          position: static;
-          height: 100%;
-        }
-
         :host([open]) {
           transform: translateX(0);
           /* Opening is the mirror image: become visible immediately (no delay)
@@ -157,7 +125,6 @@ export class VersolaNavigation extends LitElement {
         align-items: center;
         gap: 0.625rem;
         padding: 1.125rem 1.5rem 1rem;
-        border-bottom: 1px solid var(--border-default);
         text-decoration: none;
       }
 
@@ -211,7 +178,6 @@ export class VersolaNavigation extends LitElement {
 
       .tenant-section {
         padding: 0.75rem var(--spacing-lg) var(--spacing-md);
-        border-bottom: 1px solid var(--border-default);
       }
 
       .nav {
@@ -222,13 +188,7 @@ export class VersolaNavigation extends LitElement {
         margin-bottom: 0.75rem;
       }
 
-      /* A group label is a kicker in the brand colour, as the site's section labels. */
       .nav-section-title {
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.1em;
-        color: var(--accent);
         padding: 0.375rem 0.75rem;
         margin-bottom: 0.125rem;
       }
@@ -253,34 +213,18 @@ export class VersolaNavigation extends LitElement {
         margin-bottom: 0.125rem;
       }
 
-      /* Hover is a neutral fill; active is the accent fill plus a bar on the
-         left edge, so the two never read alike. The weight does not change:
-         a bolder active label would shift the text's width. */
+      /* Hover is a neutral fill; the current item is a raised plate with a lamp
+         on its left (currentItemStyles), so the two never read alike. The weight
+         does not change: a bolder label would shift the text's width. */
       .nav-item:hover {
         background: var(--sidebar-hover-bg);
         color: var(--text-primary);
-      }
-
-      .nav-item.active,
-      .nav-item.active:hover {
-        background: var(--accent-subtle);
-        color: var(--accent-text);
-        box-shadow: inset 3px 0 0 var(--accent);
-        /* Square the left corners so the bar is a bar, not a curved sliver. */
-        border-radius: 0 var(--radius-md) var(--radius-md) 0;
       }
 
       .nav-item:focus-visible,
       .brand-close:focus-visible {
         outline: 2px solid var(--focus-ring);
         outline-offset: -2px;
-      }
-
-      .nav-footer {
-        flex: none;
-        padding: 0.5rem 1rem;
-        border-top: 1px solid var(--border-default);
-        background: var(--sidebar-bg);
       }
 
       .nav-footer .nav-item {
@@ -298,6 +242,8 @@ export class VersolaNavigation extends LitElement {
         font-weight: 500;
       }
     `,
+    railStyles,
+    currentItemStyles,
   ];
 
   private handleCloseClick() {
@@ -364,30 +310,35 @@ export class VersolaNavigation extends LitElement {
     `;
   }
 
+  updated(changed: Map<string, unknown>) {
+    // The items appear with the permissions, which arrive after the first render.
+    if (changed.has('activeItem') || changed.has('permissions')) showCurrentItem(this.renderRoot);
+  }
+
   render() {
     return html`
       <div class="nav-panel">
+        <div class="brand seam">
+          <div class="brand-logo">
+            <versola-logo size="36"></versola-logo>
+          </div>
+          <versola-wordmark></versola-wordmark>
+          <button
+            type="button"
+            class="brand-close"
+            @click=${this.handleCloseClick}
+            aria-label="Close navigation menu"
+          >✕</button>
+        </div>
+
+        <div class="tenant-section seam">
+          <tenant-selector
+            .selectedTenantId=${this.tenantId}
+            .allowedTenantIds=${this.allowedTenantIds}
+          ></tenant-selector>
+        </div>
+
         <div class="nav-scroll">
-          <div class="brand">
-            <div class="brand-logo">
-              <versola-logo size="36"></versola-logo>
-            </div>
-            <versola-wordmark></versola-wordmark>
-            <button
-              type="button"
-              class="brand-close"
-              @click=${this.handleCloseClick}
-              aria-label="Close navigation menu"
-            >✕</button>
-          </div>
-
-          <div class="tenant-section">
-            <tenant-selector
-              .selectedTenantId=${this.tenantId}
-              .allowedTenantIds=${this.allowedTenantIds}
-            ></tenant-selector>
-          </div>
-
           <nav class="nav" aria-label="Sections">
             <div class="nav-section">
               <div class="nav-section-title">Tenant</div>

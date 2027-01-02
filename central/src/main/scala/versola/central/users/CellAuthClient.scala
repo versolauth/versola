@@ -123,6 +123,9 @@ final class CellAuthClient(
   override def exportDeparture(cell: CellId, userId: UserId, liveAt: Option[Instant]): Task[AuthClient.DepartureExport] =
     registered(cell).flatMap(_.exportDeparture(cell, userId, liveAt))
 
+  override def departureDigest(cell: CellId, userId: UserId, liveAt: Instant): Task[String] =
+    registered(cell).flatMap(_.departureDigest(cell, userId, liveAt))
+
   override def arrive(cell: CellId, userId: UserId, from: CellId, moveId: UUID, envelope: String): Task[Unit] =
     registered(cell).flatMap(_.arrive(cell, userId, from, moveId, envelope))
 

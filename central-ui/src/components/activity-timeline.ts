@@ -1,7 +1,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, query } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
-import { buttonStyles, cardStyles, chipStyles, formStyles, iconButtonStyles, segmentedStyles } from '../styles/components';
+import { buttonStyles, cardStyles, chipStyles, formStyles, iconButtonStyles, rowStyles, segmentedStyles } from '../styles/components';
 import { dayKey, formatDate, formatTime, formatWithOffset, offsetLabel } from '../utils/date-format';
 import { countryName } from '../utils/country-flag';
 import {
@@ -164,10 +164,8 @@ export class VersolaActivityTimeline extends LitElement {
       th[scope='col'] {
         padding: 0.875rem 1rem;
         text-align: left;
-        font-size: var(--text-xs);
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         white-space: nowrap;
       }
@@ -177,10 +175,8 @@ export class VersolaActivityTimeline extends LitElement {
       th.day {
         padding: 0.5rem var(--spacing-lg);
         text-align: left;
-        font-size: var(--text-xs);
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         background: var(--surface-inset);
         border-top: 1px solid var(--border-default);
@@ -192,9 +188,6 @@ export class VersolaActivityTimeline extends LitElement {
       td.address { white-space: nowrap; }
       td.address .country { margin-left: 0.25rem; color: var(--text-secondary); font-size: var(--text-sm); }
       tr.event-row { cursor: pointer; transition: background-color var(--transition-fast); }
-      tr.event-row:hover td { background: var(--surface-inset); }
-      tr.event-row[aria-selected='true'] td { background: var(--accent-subtle); }
-      tr.event-row[aria-selected='true'] td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 
       .row-link {
         display: block;
@@ -250,6 +243,7 @@ export class VersolaActivityTimeline extends LitElement {
         .search { max-width: none; }
       }
     `,
+    rowStyles,
   ];
 
   /** Moves focus back to the button of an event's row, after its panel closed. */

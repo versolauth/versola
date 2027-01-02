@@ -27,6 +27,13 @@ object PostgresUserAgentRepositorySpec extends PostgresSpec, UserAgentRepository
 
   override def implementationCases(env: UserAgentRepositorySpec.Env) =
     List(
+      test("a new user agent is written in one message with the fence, and the commit") {
+        val counting = PostgresUserAgentRepository(RoundTrips.shared)
+        for
+          created <- RoundTrips.counted(counting.create(userAgentId1, data1, ttl))
+          stored <- env.repository.find(userAgentId1)
+        yield assertTrue(created._1 == 2, stored.isDefined)
+      },
       test("forgetting a user agent sends its three statements with the fence: one message and the commit") {
         val counting = PostgresUserAgentRepository(RoundTrips.shared)
         for

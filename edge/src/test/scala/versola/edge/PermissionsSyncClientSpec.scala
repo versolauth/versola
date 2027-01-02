@@ -1,6 +1,6 @@
 package versola.edge
 
-import versola.edge.model.{PermissionId, ResourceEndpointId}
+import versola.edge.model.{PermissionId, ResourceEndpointId, TenantId}
 import zio.*
 import zio.http.*
 import zio.json.*
@@ -33,7 +33,7 @@ object PermissionsSyncClientSpec extends ZIOSpecDefault:
   private val centralSyncTokenService = new CentralSyncTokenService:
     override def getToken: UIO[String] = ZIO.succeed(syncToken)
 
-  private case class PermissionRecordMirror(id: String, endpointIds: Set[UUID]) derives JsonCodec
+  private case class PermissionRecordMirror(tenantId: String, id: String, endpointIds: Set[UUID]) derives JsonCodec
   private case class ResponseMirror(permissions: Vector[PermissionRecordMirror]) derives JsonCodec
 
   def spec = suite("PermissionsSyncClient")(
@@ -41,7 +41,7 @@ object PermissionsSyncClientSpec extends ZIOSpecDefault:
       val endpointA = UUID.randomUUID()
       val endpointB = UUID.randomUUID()
       val body = ResponseMirror(
-        Vector(PermissionRecordMirror("oauth:read", Set(endpointA, endpointB))),
+        Vector(PermissionRecordMirror(tenantId = "default", id = "oauth:read", endpointIds = Set(endpointA, endpointB))),
       ).toJson
       for
         seen <- Ref.make(Option.empty[Request])
@@ -59,8 +59,36 @@ object PermissionsSyncClientSpec extends ZIOSpecDefault:
         request.url.path.encode.contains("edge/sync/permissions"),
         request.header(Header.Authorization).contains(Header.Authorization.Bearer(syncToken)),
         permissions == Map(
-          PermissionId("oauth:read") -> Set(ResourceEndpointId(endpointA), ResourceEndpointId(endpointB)),
+          (TenantId.default, PermissionId("oauth:read")) -> Set(ResourceEndpointId(endpointA), ResourceEndpointId(endpointB)),
         ),
       )
+    },
+    test("keeps the permissions of two tenants that share an id apart") {
+      val endpointA = UUID.randomUUID()
+      val endpointB = UUID.randomUUID()
+      val body = ResponseMirror(
+        Vector(
+          PermissionRecordMirror(tenantId = "default", id = "oauth:read", endpointIds = Set(endpointA)),
+          PermissionRecordMirror(tenantId = "tenant-a", id = "oauth:read", endpointIds = Set(endpointA, endpointB)),
+        ),
+      ).toJson
+      for
+        _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ => ZIO.succeed(Response.json(body))).toRoutes)
+        client <- ZIO.service[Client]
+        permissions <- PermissionsSyncClient.Impl(client, config, centralSyncTokenService).getAll
+      yield assertTrue(
+        permissions == Map(
+          (TenantId.default, PermissionId("oauth:read")) -> Set(ResourceEndpointId(endpointA)),
+          (TenantId("tenant-a"), PermissionId("oauth:read")) -> Set(ResourceEndpointId(endpointA), ResourceEndpointId(endpointB)),
+        ),
+      )
+    },
+    test("a permission central sent without its tenant fails the sync: it is not read as anybody's") {
+      val body = s"""{"permissions":[{"id":"oauth:read","endpointIds":["${UUID.randomUUID()}"]}]}"""
+      for
+        _ <- TestClient.addRoutes(Handler.fromFunctionZIO[Request](_ => ZIO.succeed(Response.json(body))).toRoutes)
+        client <- ZIO.service[Client]
+        result <- PermissionsSyncClient.Impl(client, config, centralSyncTokenService).getAll.exit
+      yield assertTrue(result.isFailure)
     },
   ).provide(TestClient.layer) @@ TestAspect.silentLogging

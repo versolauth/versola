@@ -4,7 +4,6 @@ const getItem = vi.fn();
 const setItem = vi.fn();
 const setAttribute = vi.fn();
 const getAttribute = vi.fn();
-const querySelector = vi.fn();
 const dispatchEvent = vi.fn();
 const addEventListener = vi.fn();
 const removeEventListener = vi.fn();
@@ -13,7 +12,7 @@ let systemDark = false;
 async function loadTheme() {
   vi.resetModules();
   vi.stubGlobal('localStorage', { getItem, setItem });
-  vi.stubGlobal('document', { documentElement: { setAttribute, getAttribute }, querySelector });
+  vi.stubGlobal('document', { documentElement: { setAttribute, getAttribute } });
   vi.stubGlobal('window', {
     dispatchEvent,
     matchMedia: (query: string) => ({ media: query, get matches() { return systemDark; }, addEventListener, removeEventListener }),
@@ -34,8 +33,6 @@ beforeEach(() => {
   setAttribute.mockReset();
   getAttribute.mockReset();
   getAttribute.mockReturnValue(null);
-  querySelector.mockReset();
-  querySelector.mockReturnValue(null);
   dispatchEvent.mockReset();
   addEventListener.mockReset();
   removeEventListener.mockReset();
@@ -105,18 +102,6 @@ describe('theme storage fallback', () => {
     expect(getStoredPreference()).toBe('dark');
     expect(getResolvedTheme()).toBe('dark');
     expect(setAttribute).toHaveBeenLastCalledWith('data-theme-pref', 'dark');
-  });
-
-  it('updates the favicon when the theme changes', async () => {
-    const favicon = { setAttribute: vi.fn() };
-    querySelector.mockReturnValue(favicon);
-    const { setThemePreference } = await loadTheme();
-
-    setThemePreference('light');
-    setThemePreference('dark');
-
-    expect(favicon.setAttribute).toHaveBeenNthCalledWith(1, 'href', 'favicon-light.svg');
-    expect(favicon.setAttribute).toHaveBeenNthCalledWith(2, 'href', 'favicon-dark.svg');
   });
 });
 

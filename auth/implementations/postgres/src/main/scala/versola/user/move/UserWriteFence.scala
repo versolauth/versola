@@ -126,6 +126,15 @@ object UserWriteFence extends BasicCodecs:
     * depend on anything the transaction reads first: a lock of another key, the one write the transaction exists for, a read the body needs.
     * Each step is a statement as it would be run alone, after the fence, in the same snapshot rules. A step that fails is reported as the
     * refusal when the user turns out to be leaving or moved, and as its own failure otherwise.
+    *
+    * What makes this safe is that a transaction that deletes a user's rows (`PostgresUserMoveRepository.complete` and `discard`) holds the
+    * user's fence exclusively: the steps of a writer that is about to be refused never run beside such a deletion, so their row locks cannot
+    * be waited for in a cycle with it. The `lock_timeout` that [[lockExclusivelySteps]] sets bounds the wait for the fence only and is reset
+    * to none right after the lock, so the row-lock waits of the rest of that transaction, and its commit, are not bounded by it: a cycle is
+    * broken by the deadlock detector.
+    *
+    * This holds for `complete` and `discard`, which hold the fence exclusively. An arrival `write` that replaces a pending arrival deletes
+    * under the arrival lock only; no product route writes such a user (they are refused as leaving).
     */
   def transactWith[A](xa: TransactorZIO, operation: String)(userId: UUID)(steps: Step[?]*)(body: (DbTx, FencedUser) ?=> Results => A)(using
       Trace,
@@ -174,11 +183,24 @@ object UserWriteFence extends BasicCodecs:
         .collectFirst { case Some(refusal) => refusal }
 
   /** The exclusive side, for the start of a move: in the caller's transaction, the lock of the user, taken after a `lock_timeout` so that
-    * a writer that does not finish does not hold a move up for ever. `set_config(..., true)` is `SET LOCAL`, with the value as a parameter. */
+    * a writer that does not finish does not hold a move up for ever. `set_config(..., true)` is `SET LOCAL`, with the value as a parameter.
+    * The timeout bounds the wait for the fence only: it is set back to none once the lock is held. */
   def lockExclusively(userId: UUID)(using DbTx): Unit =
-    sql"SELECT set_config('lock_timeout', $BeginLockTimeout, true)".query[String].run()
-    sql"SELECT 1 FROM pg_advisory_xact_lock($LockNamespace, hashtext(${userId.toString}))".query[Int].run()
+    Pipeline.run(lockExclusivelySteps(userId))
     ()
+
+  /** [[lockExclusively]] as steps, one message of three statements (the lock starts when `lock_timeout` is set, and the timeout is cleared after
+    * the lock), for a caller that sends the statements it locks for in the same message.
+    *
+    * `lock_timeout` is transaction-local and would otherwise stay in force for the rest of the transaction: for the row-lock waits of the
+    * statements after it, and for the commit, which waits for the notification queue lock when the transaction called `pg_notify`. Only the wait
+    * for the fence is bounded; what follows it is not, as it was not before the timeout existed, and a cycle is broken by the deadlock detector. */
+  def lockExclusivelySteps(userId: UUID): List[Step[?]] =
+    List(
+      Step.run(sql"SELECT set_config('lock_timeout', $BeginLockTimeout, true)"),
+      Step.run(sql"SELECT 1 FROM pg_advisory_xact_lock($LockNamespace, hashtext(${userId.toString}))"),
+      Step.run(sql"SELECT set_config('lock_timeout', '0', true)"),
+    )
 
   /** Whether `t`, or what caused it, is the database giving up waiting for a lock. */
   def isLockTimeout(t: Throwable, depth: Int = 0): Boolean =

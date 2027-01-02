@@ -1,3 +1,4 @@
+import { userAudit } from './user-audit-seed';
 import type { ClientDto, EdgeDto, MockConfigState, PartnerApprovalDto, PartnerDto, ResourceDto, RoleDto } from './mock-backend';
 
 /**
@@ -369,6 +370,7 @@ export const demoSeed: Partial<MockConfigState> = {
   clients: { [tenant]: [...clients, ...partnerClients], [staging]: [clients[0]] },
   roles: { [tenant]: roles, [staging]: roles.slice(0, 2) },
   users,
+  userAudit: userAudit(),
   edges: [
     { id: 'edge-main', hasOldKey: false, requireDpopNonce: true, tenants: [tenant], clients: [{ tenantId: tenant, clientId: 'backoffice' }], groupId: 'default', groupKind: 'first_party', partnerId: null, publicUrl: 'https://id.acme.example', certificateNotAfter: daysAhead(12), lastRenewedAt: daysAgo(2) },
     ...partnerEdges,

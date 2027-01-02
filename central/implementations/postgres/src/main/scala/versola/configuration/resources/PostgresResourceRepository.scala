@@ -69,14 +69,14 @@ class PostgresResourceRepository(xa: TransactorZIO) extends ResourceRepository, 
       audienceRateLimits: List[AudienceRateLimit],
   ): IO[ResourceConflict | Throwable, Unit] =
     xa.transactMeasured("create-resource"):
+      // One statement: the limits are a column of the insert when there are any, and are otherwise left to the column's default, as they were by the
+      // update that followed the insert.
+      val limitsColumn = if audienceRateLimits.nonEmpty then sql", audience_rate_limits" else sql""
+      val limitsValue = if audienceRateLimits.nonEmpty then sql", $audienceRateLimits::jsonb" else sql""
       sql"""
-        INSERT INTO resources (resource_id, tenant_id, resource, audience, endpoints, secret, partner_id)
-        VALUES ($resourceId, $tenantId, $resource, $audience, $endpoints, ${secret.map(Secret(_))}, $partnerId)
+        INSERT INTO resources (resource_id, tenant_id, resource, audience, endpoints, secret, partner_id$limitsColumn)
+        VALUES ($resourceId, $tenantId, $resource, $audience, $endpoints, ${secret.map(Secret(_))}, $partnerId$limitsValue)
       """.update.run()
-      if audienceRateLimits.nonEmpty then
-        sql"""
-          UPDATE resources SET audience_rate_limits = $audienceRateLimits::jsonb WHERE resource_id = $resourceId
-        """.update.run()
     .unit
       .mapError(asConflict(resourceId))
 

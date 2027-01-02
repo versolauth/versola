@@ -79,14 +79,12 @@ export function buildPreviewSrcdoc(params: PreviewSrcdocParams): string {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>${css}</style><script>window.__VERSOLA_FORM__=${escapeJsonForScript(configJson)};</script></head><body><div id="versola-form-root"></div><script>${escapeScriptForScript(params.jsCompiled)}</script></body></html>`;
 }
 
-/** The stylesheet each theme gives a page, for previews. A theme stored with CSS only is its own CSS; any other (the
- *  built-in `default` among them) is composed by central on the base stylesheet, which the console does not have, so
- *  it is asked for. A theme central cannot render keeps its own CSS rather than failing the preview. */
+/** The stylesheet each theme gives a page, for previews. Central composes it: the base stylesheet and the
+ *  pictures a theme's CSS names are not in the console. A theme central cannot render keeps its own CSS rather than failing the preview. */
 export async function previewStylesheets(themes: ThemeRecord[]): Promise<Record<string, string>> {
   const entries = await Promise.all(themes.map(async (record): Promise<[string, string]> => {
-    if (!record.tokens) return [record.id, record.css];
     try {
-      return [record.id, (await renderTheme(record.tokens, record.css)).css];
+      return [record.id, (await renderTheme(record.tokens ?? null, record.css)).css];
     } catch {
       return [record.id, record.css];
     }

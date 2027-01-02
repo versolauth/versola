@@ -1,7 +1,7 @@
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
-import { methodBadgeStyles, tagStyles } from '../styles/components';
+import { methodBadgeStyles, rowStyles, tagStyles } from '../styles/components';
 import { celHighlightStyles } from '../styles/cel-highlight';
 import type { InjectRule, ResourceEndpoint, ResourceEndpointId } from '../types';
 import { renderHighlightedCel } from '../utils/cel-highlight';
@@ -77,10 +77,8 @@ export class VersolaResourceEndpointsTable extends LitElement {
 
       th {
         text-align: left;
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         padding: 0.75rem var(--spacing-md);
         border-bottom: 1px solid var(--border-default);
@@ -142,10 +140,8 @@ export class VersolaResourceEndpointsTable extends LitElement {
 
       /* The kicker of a line inside a cell: Permission, Allow, ACR, When, Max age. */
       .kl {
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -194,9 +190,7 @@ export class VersolaResourceEndpointsTable extends LitElement {
         border: 1px solid var(--border-default);
         border-radius: var(--radius-pill);
         font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.04em;
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -256,24 +250,20 @@ export class VersolaResourceEndpointsTable extends LitElement {
 
         /* The sub-kickers inside a block read as plain labels, so the block names stand out. */
         .kl {
-          text-transform: none;
-          letter-spacing: 0;
-          font-size: var(--text-sm);
-          font-weight: 600;
+          font-weight: 400;
         }
 
         td[data-label]:not(:first-child)::before {
           content: attr(data-label);
           display: block;
           margin-bottom: 0.25rem;
-          font-size: var(--text-xs);
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 0.08em;
+          font-size: var(--text-sm);
+          font-weight: 500;
           color: var(--text-secondary);
         }
       }
     `,
+    rowStyles,
   ];
 
   private permissionsCell(endpoint: ResourceEndpoint) {

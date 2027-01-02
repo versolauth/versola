@@ -56,7 +56,12 @@ object PostgresUserWriteFenceSpec extends ZIOSpec[TransactorZIO]:
   private def revocationOf(key: String): Revocation = Revocation(key = RevocationKey.Jti(key), expiresAt = now.plusSeconds(60), issuedBefore = None)
 
   private def revocationStep(key: String, who: UUID) =
-    PostgresAuthRevocationRepository.upsertStepForUser(revocationOf(key), RevocationCause.Revoke, None, versola.user.model.UserId(who))
+    PostgresAuthRevocationRepository.upsertStepForUser(
+      revocation = revocationOf(key),
+      cause = RevocationCause.Revoke,
+      tenantId = None,
+      userId = versola.user.model.UserId(who),
+    )
 
   private def revocations(xa: TransactorZIO) = xa.connect(sql"SELECT count(*) FROM auth_revocations".query[Long].run().head)
 
@@ -101,6 +106,14 @@ object PostgresUserWriteFenceSpec extends ZIOSpec[TransactorZIO]:
           result <- writer.join
           after <- revocations(xa)
         yield assertTrue(waiting, during == 0L, result == Left(DepartureRefusal.Leaving), after == 0L)
+      },
+      test("the lock timeout bounds the wait for the fence only: once the exclusive lock is held the transaction has none") {
+        for
+          xa <- ZIO.succeed(RoundTrips.shared)
+          after <- xa.transact:
+            UserWriteFence.lockExclusively(user)
+            sql"SELECT current_setting('lock_timeout')".query[String].run().head
+        yield assertTrue(after == "0")
       },
       test("a user who has moved is refused with the cell, and a user who is neither is served") {
         for

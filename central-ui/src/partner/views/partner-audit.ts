@@ -1,7 +1,7 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../../styles/theme';
-import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, recordStyles, tagStyles } from '../../styles/components';
+import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, recordStyles, rowStyles, tagStyles } from '../../styles/components';
 import { statusIcon } from '../../components/status-icon';
 import { resultBadgeStyles } from '../../components/activity-shared';
 import { formatDate } from '../../utils/helpers';
@@ -53,7 +53,7 @@ export class VersolaPartnerAudit extends LitElement {
       :host { container: audit / inline-size; }
       .table-card { padding: 0; overflow: auto; }
       table { width: 100%; border-collapse: collapse; }
-      th { text-align: left; font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); padding: 0.75rem var(--spacing-md); border-bottom: 1px solid var(--border-default); white-space: nowrap; }
+      th { text-align: left; font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); padding: 0.75rem var(--spacing-md); border-bottom: 1px solid var(--border-default); white-space: nowrap; }
       td { padding: 0.75rem var(--spacing-md); border-bottom: 1px solid var(--border-subtle); vertical-align: top; font-size: var(--text-base); }
       tbody tr:last-child td { border-bottom: 0; }
       td.when { white-space: nowrap; font-family: var(--font-mono); font-size: var(--text-sm); color: var(--text-secondary); }
@@ -67,9 +67,10 @@ export class VersolaPartnerAudit extends LitElement {
         tr { display: grid; gap: 0.25rem; padding: 0.75rem var(--spacing-md); border-bottom: 1px solid var(--border-subtle); }
         tbody tr:last-child { border-bottom: 0; }
         td { display: block; padding: 0; border: 0; white-space: normal; }
-        td::before { content: attr(data-label); display: block; font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); }
+        td::before { content: attr(data-label); display: block; font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); }
       }
     `,
+    rowStyles,
   ];
 
   connectedCallback() {

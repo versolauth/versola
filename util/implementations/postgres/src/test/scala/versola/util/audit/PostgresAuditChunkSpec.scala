@@ -14,8 +14,8 @@ import zio.test.*
 import java.time.{Instant, LocalDate}
 
 /** The writer against a real Postgres: how long one of its transactions is open while a batch is written, and what chunking costs on a
-  * database that is not slow. The driver sends a batch as one statement per row inside one transaction, so a batch of `n` rows at
-  * `millis` a row holds its transaction for `n * millis`, whatever `statement_timeout` is. Real clock; the bounds are derived from the
+  * database that is not slow. A batch of `n` rows at `millis` a row holds its transaction for `n * millis`, whatever `statement_timeout` is
+  * and however many rows a statement carries. Real clock; the bounds are derived from the
   * cost of a row measured on the machine the spec runs on. */
 object PostgresAuditChunkSpec extends PostgresSpec:
 

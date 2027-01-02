@@ -40,7 +40,7 @@ object UserController extends Controller:
   type Env =
     Tracing & UserRepository & CoreConfig & LogoutService & SessionService & ChallengeThrottleRepository & PasskeyRepository & PasswordService &
       AuditEvents & AuditReportService & OAuthConfigurationService & AccessTokenRevocationService & UserDepartures & ClientAssertionRepository &
-      UserService
+      UserService & UserAdministration
 
   /** What an administrator did to an account, as central told auth: the actor is the administrator the call names (`actorId`) or the
     * `central` service, as noted in the request's context, the subject the user. `actor` says it is the service whatever the call names:
@@ -64,8 +64,6 @@ object UserController extends Controller:
         ),
       ),
     )
-
-  private val asService = Some((AuthActors.service, Some("central")))
 
   def routes: Routes[Env, Throwable] = Routes(
     upsertUserEndpoint,
@@ -142,22 +140,14 @@ object UserController extends Controller:
       yield response
     }
 
-  /** Everything the account can still act with goes in one purge, and the relying parties of
-    * its sessions are told first: a back-channel logout is sent while the sessions are
-    * still readable, since the purge takes them with it. Idempotent -- central's outbox may
-    * deliver it again behind an upsert that was already in flight. */
   val deleteUserEndpoint =
     Method.DELETE / "users" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        repo <- ZIO.service[UserRepository]
-        logoutService <- ZIO.service[LogoutService]
         id <- request.url.queryZIO[UserId]("id")
         _ <- present(id)
         _ <- Observability.setUserId(id.toString)
-        _ <- away(logoutService.invalidateAllSessions(id, RevocationCause.UserDeleted))
-        _ <- away(repo.delete(id))
-        _ <- audited(AuthAuditKinds.AccountDeleted, id, AuthAuditDetails.Account(via = "admin", detail = None), asService)
+        _ <- away(ZIO.serviceWithZIO[UserAdministration](_.delete(id)))
       yield Response.status(Status.NoContent)
     }
 
@@ -165,12 +155,10 @@ object UserController extends Controller:
     Method.PATCH / "users" / "claims" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        repo <- ZIO.service[UserRepository]
         body <- request.body.asJsonFromCodec[PatchUserClaimsPayload]
         _ <- present(body.id)
         _ <- actedBy(body.actorId)
-        _ <- away(repo.patchClaims(body.id, body.claims))
-        _ <- audited(AuthAuditKinds.AccountClaimsUpdated, body.id, AuthAuditDetails.ClaimsUpdated(body.claims.fields.map(_._1).toList.sorted))
+        _ <- away(ZIO.serviceWithZIO[UserAdministration](_.changeClaims(body.id, body.claims)))
       yield Response.status(Status.NoContent)
     }
 
@@ -178,24 +166,10 @@ object UserController extends Controller:
     Method.PATCH / "users" / "roles" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        repo <- ZIO.service[UserRepository]
         body <- request.body.asJsonFromCodec[UpdateUserRolesPayload]
         _ <- present(body.userId)
-        // A role in a token is a right, not a hint: taking one away refuses the tokens that still carry it, in the
-        // transaction that removes it. Adding one revokes nothing, and the refresh token is not touched either, which is
-        // how the user gets a token with the roles they hold now.
-        terms <- ZIO.serviceWithZIO[OAuthConfigurationService](_.accessTokenTtls).map(RevocationTerms.widest(RevocationCause.RolesChanged, _))
-        _ <- away(repo.updateRoles(body.userId, body.tenantId, body.add, body.remove, terms))
-        _ <- audited(
-          AuthAuditKinds.AccountRolesUpdated,
-          body.userId,
-          AuthAuditDetails.RolesUpdated(
-            tenantId = body.tenantId.toString,
-            added = body.add.toList.map(_.toString).sorted,
-            removed = body.remove.toList.map(_.toString).sorted,
-          ),
-          asService,
-        )
+        _ <- away(ZIO.serviceWithZIO[UserAdministration]:
+          _.changeRoles(userId = body.userId, tenantId = body.tenantId, add = body.add, remove = body.remove))
       yield Response.status(Status.NoContent)
     }
 
@@ -350,7 +324,6 @@ object UserController extends Controller:
     Method.DELETE / "users" / "sessions" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        logoutService <- ZIO.service[LogoutService]
         userId <- request.queryZIO[UserId]("userId")
         _ <- present(userId)
         sessionId <- request.queryZIO[Option[PublicSessionId]]("sessionId")
@@ -358,38 +331,20 @@ object UserController extends Controller:
         _ <- actedBy(actorId)
         // Why one session ends: an administrator's action, unless central says a sign-in in another cell replaced it.
         cause <- request.queryZIO[Option[String]]("cause")
-        superseded = cause.contains(RevocationCause.Superseded.code)
-        // Central says so on the word of the cell where that sign-in finished. It is taken only for a session this cell itself
-        // handed a sign-in over from (`CellHandoff.HandedSessions`): otherwise a cell could have any session ended by naming it.
-        handedOver <- ZIO
-          .foreach(sessionId.filter(_ => superseded)): publicId =>
-            ZIO.serviceWithZIO[ClientAssertionRepository](
-              _.isRecorded(clientId = CellHandoff.HandedSessions, jti = CellHandoff.handedSessionKey(userId, publicId)),
-            )
-          .map(_.getOrElse(true))
-        response <- sessionId match
-          case None => away(logoutService.invalidateAllSessions(userId, RevocationCause.AdminRevoked)).as(Response.status(Status.NoContent))
-          case Some(_) if !handedOver =>
+        ended <- away(ZIO.serviceWithZIO[UserAdministration]:
+          _.endSessions(userId = userId, sessionId = sessionId, superseded = cause.contains(RevocationCause.Superseded.code)))
+        response <- ended match
+          case UserAdministration.SessionsEnded.Ended => ZIO.succeed(Response.status(Status.NoContent))
+          case UserAdministration.SessionsEnded.NotHandedOver =>
             Observability.setError("session_not_handed_over").as(Response.status(Status.NotFound))
-          case Some(publicId) =>
-            away(logoutService.invalidateSession(
-              publicId,
-              userId,
-              if superseded then RevocationCause.Superseded else RevocationCause.AdminRevoked,
-            )).flatMap:
-              case true => ZIO.succeed(Response.status(Status.NoContent))
-              case false => Observability.setError("session_not_found").as(Response.status(Status.NotFound))
+          case UserAdministration.SessionsEnded.NotFound => Observability.setError("session_not_found").as(Response.status(Status.NotFound))
       yield response
     }
 
-  /** Revokes the offline access one client holds for the user: its live refresh tokens expire
-    * now, and so do the access tokens those grants already issued (`fam:` is recorded with each family, and the client's
-    * back channel is told). The user's sessions stay, so this is not a logout. */
   val revokeRefreshTokensEndpoint =
     Method.DELETE / "users" / "refresh-tokens" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        sessionService <- ZIO.service[SessionService]
         userId <- request.queryZIO[UserId]("userId")
         _ <- present(userId)
         clientId <- request.queryZIO[ClientId]("clientId")
@@ -397,22 +352,7 @@ object UserController extends Controller:
         _ <- actedBy(actorId)
         _ <- Observability.setUserId(userId.toString)
         _ <- Observability.setClientId(clientId)
-        families <- away(sessionService.revokeRefreshTokensByUserAndClient(userId, clientId))
-        revoked = families.size
-        client <- ZIO.serviceWithZIO[OAuthConfigurationService](_.find(clientId))
-        now <- Clock.instant
-        // The record is already committed; the push is for what checks a JWT on its own signature. A client this
-        // deployment no longer knows has no back channel to tell.
-        _ <- ZIO.foreachDiscard(client): client =>
-          ZIO.foreachDiscard(families): family =>
-            ZIO.serviceWithZIO[AccessTokenRevocationService](
-              _.announceFamily(client, family, subject = userId.toString, expiresAt = now.plus(client.accessTokenTtl)),
-            )
-        _ <- audited(
-          AuthAuditKinds.TokenRevoked,
-          userId,
-          AuthAuditDetails.TokenRevoked(tokenType = "refresh_token", jti = None, refreshPrefix = None, cause = "admin_revoked", count = Some(revoked)),
-        )
+        _ <- away(ZIO.serviceWithZIO[UserAdministration](_.revokeOfflineAccess(userId, clientId)))
       yield Response.status(Status.NoContent)
     }
 
@@ -444,15 +384,11 @@ object UserController extends Controller:
     Method.POST / "users" / "limits" / "reset" -> handler { (request: Request) =>
       for
         _ <- authorizeInternal(request)
-        throttleRepo <- ZIO.service[ChallengeThrottleRepository]
         body <- request.body.asJsonFromCodec[ResetUserLimitsPayload]
         _ <- present(body.userId)
         _ <- actedBy(body.actorId)
-        tenantId = body.tenantId
-        // By the key the limiter counts under (see [[SubmissionLimiter.key]]).
-        subjects = (List(body.userId.toString) ++ body.email.map(_.toString) ++ body.phone.map(_.toString)).map(SubmissionLimiter.key).distinct
-        _ <- ZIO.foreachDiscard(subjects)(throttleRepo.deleteAllForSubject(tenantId, _))
-        _ <- audited(AuthAuditKinds.AccountLimitsReset, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
+        _ <- ZIO.serviceWithZIO[UserAdministration]:
+          _.resetLimits(userId = body.userId, tenantId = body.tenantId, email = body.email, phone = body.phone)
       yield Response.status(Status.NoContent)
     }
 
@@ -506,22 +442,11 @@ object UserController extends Controller:
         body <- request.body.asJsonFromCodec[ResetPasswordPayload]
         _ <- present(body.userId)
         _ <- actedBy(body.actorId)
-        passwordService <- ZIO.service[PasswordService]
         response <-
           if body.expiresInSeconds.exists(!TemporaryPasswordTtl.isValid(_)) then
             Observability.setError("invalid_expires_in").as(Response.text(TemporaryPasswordTtl.violation).status(Status.BadRequest))
           else
-            for
-              // A reset ends every session of the user with the temporary password (see `PasswordService.resetPassword`);
-              // the relying parties of those sessions are told afterwards, best effort, as after any logout.
-              reset <- away(passwordService.resetPassword(body.userId, body.expiresInSeconds, body.channel))
-              _ <- ZIO.serviceWithZIO[LogoutService](_.announceEnded(reset.endedSessions, RevocationCause.PasswordChanged))
-              _ <- audited(
-                AuthAuditKinds.AccountPasswordReset,
-                body.userId,
-                AuthAuditDetails.Account(via = "admin", detail = body.channel.map(_.toString)),
-              )
-            yield reset.password match
+            away(ZIO.serviceWithZIO[UserAdministration](_.resetPassword(body.userId, body.expiresInSeconds, body.channel))).map:
               case Some(plaintext) => Response.json(ResetPasswordResponse(plaintext).toJson)
               case None => Response.status(Status.NoContent)
       yield response
@@ -534,20 +459,10 @@ object UserController extends Controller:
         body <- request.body.asJsonFromCodec[SetPasswordPayload]
         _ <- present(body.userId)
         _ <- actedBy(body.actorId)
-        passwordService <- ZIO.service[PasswordService]
-        // The tokens issued before the change are refused, recorded with the password; sessions and refresh tokens stay.
-        terms <- ZIO.serviceWithZIO[OAuthConfigurationService](_.accessTokenTtls).map(RevocationTerms.widest(RevocationCause.PasswordChanged, _))
-        set <- passwordService.setPassword(body.userId, Password(body.password), PasswordChangeEffect.RefuseEarlierTokens(terms))
-          .as(true)
-          .catchAll:
-            // The password history refuses it, as it refuses the user's own change: an answer of the caller's, not a failure of the service.
-            case _: PasswordReuseError => ZIO.succeed(false)
-            case refusal: DepartureRefusal => ZIO.fail(UserAway(refusal))
-            case t: Throwable => ZIO.fail(t)
+        set <- away(ZIO.serviceWithZIO[UserAdministration](_.setPassword(body.userId, Password(body.password))))
         response <-
-          if set then
-            audited(AuthAuditKinds.AccountPasswordSet, body.userId, AuthAuditDetails.Account(via = "admin", detail = None))
-              .as(Response.status(Status.NoContent))
+          if set then ZIO.succeed(Response.status(Status.NoContent))
+          // The password history refuses it, as it refuses the user's own change: an answer of the caller's, not a failure of the service.
           else Observability.setError(PasswordReused).as(Response.json(s"""{"error":"$PasswordReused"}""").status(Status.Conflict))
       yield response
     }

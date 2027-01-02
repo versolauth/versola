@@ -7,7 +7,8 @@ import zio.{Schedule, Scope, Task, UIO, ZIO, ZLayer}
 trait PermissionService:
   def getAllowedEndpointsForRoles(tenantId: TenantId, roles: List[RoleId]): UIO[Set[ResourceEndpointId]]
 
-  def getAllowedEndpointsForClient(clientId: ClientId): UIO[Set[ResourceEndpointId]]
+  /** What the client's permissions open, read as the permissions of `tenantId`: the tenant of the token the client presented. */
+  def getAllowedEndpointsForClient(tenantId: TenantId, clientId: ClientId): UIO[Set[ResourceEndpointId]]
 
   def getPermissionsForRoles(
       tenantId: TenantId,
@@ -30,8 +31,8 @@ object PermissionService:
       ) ++ // (tenantId, roleId) → permIds
         (ZLayer.fromZIO:
           ZIO.serviceWithZIO[EdgeConfig](config =>
-            ReloadingCache.make[Map[PermissionId, Set[ResourceEndpointId]]](config.configurationCacheRefreshInterval, fromSnapshot = true),
-          )) ++ // permId → endpointIds
+            ReloadingCache.make[Map[(TenantId, PermissionId), Set[ResourceEndpointId]]](config.configurationCacheRefreshInterval, fromSnapshot = true),
+          )) ++ // (tenantId, permId) → endpointIds
         (ZLayer.fromZIO:
           ZIO.serviceWithZIO[EdgeConfig](config =>
             ReloadingCache.make[Map[ClientId, Set[PermissionId]]](config.configurationCacheRefreshInterval, fromSnapshot = true),
@@ -43,7 +44,7 @@ object PermissionService:
 
   class Impl(
       rolesCache: ReloadingCache[Map[(TenantId, RoleId), Set[PermissionId]]],
-      permissionsCache: ReloadingCache[Map[PermissionId, Set[ResourceEndpointId]]],
+      permissionsCache: ReloadingCache[Map[(TenantId, PermissionId), Set[ResourceEndpointId]]],
       clientsCache: ReloadingCache[Map[ClientId, Set[PermissionId]]],
       rolesSource: RolesSyncClient,
       permissionsSource: PermissionsSyncClient,
@@ -62,14 +63,14 @@ object PermissionService:
         roleMap <- rolesCache.get
         permMap <- permissionsCache.get
         permIds = permissionsFor(tenantId, roles, roleMap)
-      yield permIds.flatMap(permMap.getOrElse(_, Set.empty))
+      yield permIds.flatMap(permId => permMap.getOrElse((tenantId, permId), Set.empty))
 
-    override def getAllowedEndpointsForClient(clientId: ClientId): UIO[Set[ResourceEndpointId]] =
+    override def getAllowedEndpointsForClient(tenantId: TenantId, clientId: ClientId): UIO[Set[ResourceEndpointId]] =
       for
         clients <- clientsCache.get
         permMap <- permissionsCache.get
         permIds = clients.getOrElse(clientId, Set.empty[PermissionId])
-      yield permIds.flatMap(permMap.getOrElse(_, Set.empty))
+      yield permIds.flatMap(permId => permMap.getOrElse((tenantId, permId), Set.empty))
 
     override def getPermissionsForRoles(
         tenantId: TenantId,
@@ -80,7 +81,7 @@ object PermissionService:
         roleMap <- rolesCache.get
         permMap <- permissionsCache.get
         permIds = permissionsFor(tenantId, roles, roleMap)
-      yield permIds.filter(permId => permMap.getOrElse(permId, Set.empty).exists(endpointIds.contains))
+      yield permIds.filter(permId => permMap.getOrElse((tenantId, permId), Set.empty).exists(endpointIds.contains))
 
     override def refreshNow: Task[Unit] =
       (

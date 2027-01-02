@@ -75,8 +75,13 @@ async function loginShot(page: Page, shot: Extract<DocsShot, { kind: 'login' }>,
   await page.setViewportSize({ width: shot.width ?? 800, height: shot.width ? 844 : 860 });
   await renderForm(page, shot.form, { step: shot.step, ...(shot.logo ? { logo: shot.logo } : {}) }, shot.extraCss ? { extraCss: shot.extraCss } : {});
   await shot.act?.(page);
+  // The page background is fixed to the window, so a full-page capture repeats it with a seam: grow the window instead.
+  if (shot.fullPage) {
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.setViewportSize({ width: page.viewportSize()!.width, height: Math.max(height, page.viewportSize()!.height) });
+  }
   await page.waitForTimeout(300);
-  await page.screenshot({ path: file(shot.name, theme), animations: 'disabled', fullPage: shot.fullPage });
+  await page.screenshot({ path: file(shot.name, theme), animations: 'disabled' });
 }
 
 for (const shot of docsShots) {

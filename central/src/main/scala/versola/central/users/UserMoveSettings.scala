@@ -42,6 +42,12 @@ import java.time.Instant
   *   of the tombstones): an arrival is up to 3 MiB (the limit of `auth`), which a slow link needs longer for than a call of a few bytes. The default
   *   is below the 50 s after which the HTTP client closes a connection that carries nothing, so a cell that takes the request and stays silent is
   *   given up at this time; a longer value helps a link that is slow but moving, and a silent cell is then given up at those 50 s
+  * @param transferMemoryBytes how many bytes of users' exports this instance holds at a time while it delivers them ([[TransferBudget]]): the moves of
+  *   users whose exports would go over it wait for the ones in flight. A user's export is a few kilobytes as a rule and up to 3 MiB for one with
+  *   thousands of tokens and sessions, and one that is being read is not yet counted, so the instance holds up to twice this. The heap is sized
+  *   for it: an export in flight is in memory about three times (as it was read, as the request that carries it, and in the client's buffer).
+  *   At most `transferMemoryBytes / 3 MiB` exports are read from the source cells at a time (10 at the default 32 MiB), so a `parallel` above that number
+  *   does not raise the number of concurrent source reads
   */
 case class UserMoveSettings(
     maxAttempts: Int = 5,
@@ -61,6 +67,7 @@ case class UserMoveSettings(
     cellStatusTtl: Duration = Duration.fromSeconds(15),
     callTimeout: Duration = Duration.fromSeconds(10),
     transferTimeout: Duration = Duration.fromSeconds(45),
+    transferMemoryBytes: Long = 32L * 1024 * 1024,
 ):
   /** A move parked at `flipped`: the target keeps saying it has no arrival to keep (`keep_failed`), `maxAttempts` times, and the processor tries again only
     * every [[parkedFor]] ([[UserMoveProcessor]]). The same move shows in `GET /users/moves` and in `central_user_moves{phase="flipped"}`, and is what
@@ -105,6 +112,8 @@ object UserMoveSettings:
     else if settings.arrivalTimeouts < 1 then Some("user-moves.arrival-timeouts must be at least 1")
     else if settings.callTimeout.compareTo(Duration.Zero) <= 0 || settings.transferTimeout.compareTo(Duration.Zero) <= 0 then
       Some("user-moves.call-timeout and user-moves.transfer-timeout must be positive")
+    else if settings.transferMemoryBytes < TransferBudget.MaxExportBytes then
+      Some(s"user-moves.transfer-memory-bytes must be at least ${TransferBudget.MaxExportBytes} (one export)")
     else if settings.leaseRenewal.compareTo(Duration.Zero) <= 0 then Some("user-moves.lease-renewal must be positive")
     else if settings.lease.compareTo(settings.leaseRenewal.multipliedBy(2)) <= 0 then
       Some("user-moves.lease must be longer than twice user-moves.lease-renewal")

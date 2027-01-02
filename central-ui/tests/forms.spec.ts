@@ -427,6 +427,17 @@ test.describe('texts', () => {
 });
 
 test.describe('preview', () => {
+  test('a theme that is CSS only is shown with the foundation it imports', async ({ page }) => {
+    const state = ftState();
+    const gold = { ...state.themes![0], id: 'gold-look', css: '@import "versola:base.css";\n.gold{top:0}', tokens: undefined };
+    await loadAdminApp(page, { path: recordPath('credential'), state: { ...state, themes: [...state.themes!, gold] } });
+    await page.locator('#preview-theme').selectOption('gold-look');
+    await expect.poll(() => srcdoc(page)).toContain('.gold{top:0}');
+    const shown = await srcdoc(page);
+    expect(shown).toContain(baseStylesheetMock.slice(0, 40));
+    expect(shown).not.toContain('@import');
+  });
+
   test('a built-in form is previewed from the states central lists, not from backend properties', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('credential'), state: ftState() });
 

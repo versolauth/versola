@@ -3,7 +3,7 @@ package versola.antifraud
 import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.antifraud.AntifraudDetectors.{FakeVerify, PrefixAnomaly, Run}
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.{Duration, Task, ZLayer}
 
 import java.time.Instant
@@ -17,9 +17,12 @@ class PostgresAntifraudProposalRepository(xa: TransactorZIO) extends AntifraudPr
   /** Takes the lock of the detector for the length of the transaction, and gives the statements their timeout; both
     * end with it, so neither stays on a pooled connection. `false` when another instance holds the lock. */
   private def guarded(lock: Long, statementTimeout: Duration)(using DbCon): Boolean =
-    val timeout = SqlLiteral(s"'${statementTimeout.toMillis}ms'")
-    sql"SET LOCAL statement_timeout = $timeout".update.run()
-    sql"SELECT pg_try_advisory_xact_lock($lock)".query[Boolean].run().head
+    // One message of the two statements: the lock is tried under the limit.
+    val tryLock = Step.query[Boolean](sql"SELECT pg_try_advisory_xact_lock($lock)")
+    Pipeline.run(List(limited(statementTimeout), tryLock))(tryLock).head
+
+  private def limited(statementTimeout: Duration): Step[Unit] =
+    Step.run(sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}")
 
   /** A value that is open, or was decided on lately, or is covered by an entry (of any list, shadow ones too: an
     * operator who is trying a value out, or has allowed it, is not to be asked about it again) is not proposed.
@@ -134,23 +137,23 @@ class PostgresAntifraudProposalRepository(xa: TransactorZIO) extends AntifraudPr
 
   override def expireOpen(before: Instant, limit: Int, statementTimeout: Duration): Task[Int] =
     xa.transactMeasured("expire-antifraud-proposals"):
-      sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}".update.run()
-      sql"""
+      val expire = Step.update(sql"""
         UPDATE af_proposal SET status = 'expired'
         WHERE id IN (SELECT id FROM af_proposal WHERE status = 'open' AND created_at < $before ORDER BY created_at LIMIT $limit)
-      """.update.run()
+      """)
+      Pipeline.run(List(limited(statementTimeout), expire))(expire)
 
   override def prune(before: Instant, limit: Int, statementTimeout: Duration): Task[Int] =
     xa.transactMeasured("prune-antifraud-proposals"):
-      sql"SET LOCAL statement_timeout = ${SqlLiteral(s"'${statementTimeout.toMillis}ms'")}".update.run()
-      sql"""
+      val delete = Step.update(sql"""
         DELETE FROM af_proposal
         WHERE id IN (
           SELECT id FROM af_proposal
           WHERE status <> 'open' AND created_at < $before
           ORDER BY created_at LIMIT $limit
         )
-      """.update.run()
+      """)
+      Pipeline.run(List(limited(statementTimeout), delete))(delete)
 
 object PostgresAntifraudProposalRepository:
   val live: ZLayer[TransactorZIO, Nothing, AntifraudProposalRepository] =

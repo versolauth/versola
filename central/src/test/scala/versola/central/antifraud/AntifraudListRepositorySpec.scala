@@ -223,6 +223,57 @@ trait AntifraudListRepositorySpec extends DatabaseSpecBase[AntifraudListReposito
           audit.map(a => (a.action, a.actor)).head == (AntifraudListAction.expire, "system"),
         )
       },
+      test("the audit of a purged entry carries that entry's own columns, and nothing as what it replaced") {
+        val tenant = Some(TenantId("tenant-a"))
+        val first = entry(
+          listType = AntifraudListType.fake,
+          valueType = AntifraudValueType.cidr,
+          value = "10.0.0.0/8",
+          tenantId = tenant,
+          expiresAt = Some(at.plusSeconds(1)),
+        ).copy(reason = Some("first reason"))
+        val second = entry(value = "dev-2", expiresAt = Some(at.plusSeconds(2))).copy(reason = None)
+        val purgedAt = at.plusSeconds(5)
+        for
+          _ <- repository.upsert(first, "x", at)
+          _ <- repository.upsert(second, "x", at)
+          n <- repository.purgeExpired(purgedAt, 10)
+          one <- repository.audit(Some(first.id), 10, None).map(_.filter(_.action == AntifraudListAction.expire))
+          two <- repository.audit(Some(second.id), 10, None).map(_.filter(_.action == AntifraudListAction.expire))
+        yield assertTrue(
+          n == 2,
+          one.size == 1,
+          two.size == 1,
+          one.map(a =>
+            (a.at, a.actor, a.entryId, a.listType, a.valueType, a.value, a.tenantId, a.expiresAt, a.reason, a.previous),
+          ) == List((
+            purgedAt,
+            "system",
+            first.id,
+            AntifraudListType.fake,
+            AntifraudValueType.cidr,
+            "10.0.0.0/8",
+            tenant,
+            first.expiresAt,
+            Some("first reason"),
+            None,
+          )),
+          two.map(a =>
+            (a.at, a.actor, a.entryId, a.listType, a.valueType, a.value, a.tenantId, a.expiresAt, a.reason, a.previous),
+          ) == List((
+            purgedAt,
+            "system",
+            second.id,
+            AntifraudListType.deny,
+            AntifraudValueType.device_id,
+            "dev-2",
+            None,
+            second.expiresAt,
+            None,
+            None,
+          )),
+        )
+      },
       test("creating and deleting an entry move the version, and reads, a purge and a prune do not") {
         for
           v0 <- repository.version

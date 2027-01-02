@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { findRequest, loadAdminApp } from './fixtures';
-import { ftClients, ftPath, ftState, ftThemes } from './forms-themes-fixtures';
+import { ftClients, ftPath, ftState, ftTemplates, ftThemes } from './forms-themes-fixtures';
 import { baseStylesheetMock, setupConfigApiMocks, type MockConfigState } from './mocks';
 import tokenCatalog from '../src/utils/theme-variables.json' with { type: 'json' };
 
@@ -56,7 +56,7 @@ test.describe('list', () => {
     await expect(page.locator('versola-themes-list .group-title')).toHaveCount(0);
   });
 
-  test('names the overridden tokens, never counts them; a theme with custom CSS says so, and one stored with CSS only is listed as Versola + custom CSS', async ({ page }) => {
+  test('names the overridden tokens, never counts them; a theme with custom CSS says so, and one that is CSS alone says it is its own', async ({ page }) => {
     const themes = [...ftThemes, { id: 'branded-css', css: '.a{}', tenantId: null, tokens: { base: 'versola', overrides: { brand: '#112233' } } }];
     await loadAdminApp(page, { path: listPath, state: { ...state, themes } });
 
@@ -64,7 +64,7 @@ test.describe('list', () => {
     await expect(themeRow(page, 'default')).toContainText('No overrides');
     await expect(themeRow(page, 'shop-brand')).toContainText('Overrides: brand, page +1');
     await expect(themeRow(page, 'partner-green')).toContainText('Overrides: brand');
-    await expect(themeRow(page, 'georgia-2024')).toContainText('Versola + custom CSS');
+    await expect(themeRow(page, 'georgia-2024')).toContainText('Own CSS');
     await expect(themeRow(page, 'branded-css')).toContainText('Overrides: brand · Custom CSS');
     await expect(themeRow(page, 'default')).not.toContainText('Custom CSS');
   });
@@ -73,8 +73,8 @@ test.describe('list', () => {
     await loadAdminApp(page, { path: listPath, state });
 
     await expect(themeRow(page, 'shop-brand').locator('code')).toHaveText('#e5484d');
-    await expect(themeRow(page, 'default').locator('code')).toHaveText('#155e75');
-    await expect(themeRow(page, 'ledger').locator('code')).toHaveText('#5b5bd6');
+    await expect(themeRow(page, 'default').locator('code')).toHaveText('#0f4450');
+    await expect(themeRow(page, 'ledger').locator('code')).toHaveText('#1e2f63');
     await expect(themeRow(page, 'shop-brand').locator('versola-theme-thumb')).toHaveAttribute('brand', '#e5484d');
     await expect(themeRow(page, 'georgia-2024')).toContainText('Set by its CSS');
     await expect(themeRow(page, 'georgia-2024').locator('versola-theme-thumb')).toHaveCount(0);
@@ -241,7 +241,7 @@ test.describe('record', () => {
   test('each overridden token has an accent dot, the base value in its title and a Reset', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('shop-brand'), state });
 
-    await expect(page.getByTitle('Overridden · base: #155e75')).toBeVisible();
+    await expect(page.getByTitle('Overridden · base: #0f4450')).toBeVisible();
     await expect(page.getByTitle('Overridden · base: bold')).toBeVisible();
     await expect(page.getByTitle('Overridden · base: glow')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Reset shape to the base' })).toHaveCount(0);
@@ -319,8 +319,8 @@ test.describe('editing', () => {
     await group(page, 'Colour scheme').getByRole('button', { name: 'Dark' }).click();
     await expect(card(page, 'Look')).toContainText('Overrides on Versola: shape, colour scheme.');
 
-    await page.getByRole('button', { name: 'Fintech' }).click();
-    await expect(card(page, 'Look')).toContainText('Overrides on Fintech: shape, colour scheme.');
+    await page.getByRole('button', { name: 'Indigo' }).click();
+    await expect(card(page, 'Look')).toContainText('Overrides on Indigo: shape, colour scheme.');
 
     await page.getByRole('button', { name: 'Clear overrides' }).click();
     await expect(card(page, 'Look')).toContainText('No overrides: this theme is the base theme.');
@@ -330,14 +330,14 @@ test.describe('editing', () => {
   test('an override is shown against the base value, can be reset, and one equal to the base is not an override', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('default'), state });
 
-    await page.getByRole('button', { name: '#5b5bd6' }).click();
-    await expect(page.getByTitle('Overridden · base: #155e75')).toBeVisible();
+    await page.getByRole('button', { name: '#1e2f63' }).click();
+    await expect(page.getByTitle('Overridden · base: #0f4450')).toBeVisible();
     await expect(card(page, 'Look')).toContainText('Overrides on Versola: brand colour.');
     await page.getByRole('button', { name: 'Reset brand to the base' }).click();
     await expect(page.getByRole('img', { name: 'Overridden' })).toHaveCount(0);
 
     // Typing the base's own colour overrides nothing.
-    await page.getByLabel('Brand colour, #rrggbb').fill('#155E75');
+    await page.getByLabel('Brand colour, #rrggbb').fill('#0F4450');
     await expect(card(page, 'Look')).toContainText('No overrides: this theme is the base theme.');
   });
 
@@ -345,9 +345,9 @@ test.describe('editing', () => {
     await loadAdminApp(page, { path: recordPath('default'), state });
     await expect(save(page)).toBeDisabled();
 
-    await page.getByRole('button', { name: '#5b5bd6' }).click();
+    await page.getByRole('button', { name: '#1e2f63' }).click();
     await page.getByRole('button', { name: 'Sharp' }).click();
-    await page.getByRole('button', { name: 'Studio' }).click();
+    await page.getByRole('button', { name: 'Terracotta' }).click();
     await expect(bar(page)).toHaveText('Unsaved: base theme, brand colour, shape');
     await expect(save(page)).toBeEnabled();
 
@@ -366,10 +366,10 @@ test.describe('editing', () => {
     await expect(page.getByRole('alert').filter({ hasText: 'Use #rrggbb' })).toBeVisible();
     await expect(save(page)).toBeDisabled();
 
-    await hex.fill('FF6B4A');
+    await hex.fill('7A3322');
     await expect(save(page)).toBeEnabled();
     await save(page).click();
-    expect(((await findRequest(api.requests, 'PUT', '/configuration/themes')).body as { tokens: { overrides: { brand: string } } }).tokens.overrides.brand).toBe('#ff6b4a');
+    expect(((await findRequest(api.requests, 'PUT', '/configuration/themes')).body as { tokens: { overrides: { brand: string } } }).tokens.overrides.brand).toBe('#7a3322');
   });
 
   test('Save theme sends the tokens, stays on the page and says it is saved', async ({ page }) => {
@@ -455,7 +455,7 @@ test.describe('editing', () => {
     await expect(bar(page)).toHaveText('Unsaved: token overrides, custom CSS');
     await expect.poll(() => srcdoc(page)).toContain('.container { box-shadow: none; }');
     const doc = await srcdoc(page);
-    expect(doc.indexOf('--brand:#155e75')).toBeLessThan(doc.indexOf('--rs:8px;'));
+    expect(doc.indexOf('--brand:#0f4450')).toBeLessThan(doc.indexOf('--rs:8px;'));
     expect(doc.indexOf('--rs:8px;')).toBeLessThan(doc.indexOf('.container { box-shadow: none; }'));
 
     await save(page).click();
@@ -496,10 +496,10 @@ test.describe('editing', () => {
     await expect.poll(async () => (await srcdoc(page)).includes('display: none')).toBe(false);
     await value.fill('url(https://x.example/a.png)');
     await expect(advanced.getByRole('alert')).toContainText('Not allowed');
-    await value.fill('#ff6b4a');
+    await value.fill('#7a3322');
     await expect(advanced.getByRole('alert')).toHaveCount(0);
     await expect(save(page)).toBeEnabled();
-    await expect.poll(() => srcdoc(page)).toContain('--page-light:#ff6b4a;');
+    await expect.poll(() => srcdoc(page)).toContain('--page-light:#7a3322;');
   });
 
   test('the token select is grouped as central lists the tokens, with the description and the default under it', async ({ page }) => {
@@ -535,8 +535,8 @@ test.describe('editing', () => {
 
     await row.getByRole('combobox').selectOption('--btn');
     // A pair token starts with the two values the forms paint, so adding it changes nothing yet.
-    await expect(row.getByRole('textbox', { name: '--btn light value' })).toHaveValue('#1c1b19');
-    await expect(row.getByRole('textbox', { name: '--btn dark value' })).toHaveValue('#f3f2f0');
+    await expect(row.getByRole('textbox', { name: '--btn light value' })).toHaveValue('#0f4450');
+    await expect(row.getByRole('textbox', { name: '--btn dark value' })).toHaveValue('#e3e2da');
     await expect(row.locator('input[type="color"]')).toHaveCount(2);
     const same = row.getByRole('checkbox', { name: '--btn: same for both schemes' });
     await expect(same).not.toBeChecked();
@@ -593,7 +593,7 @@ test.describe('editing', () => {
     const length = await add('--rs');
     await expect(length.getByRole('spinbutton')).toHaveValue('24');
     const shadow = await add('--shadow');
-    await expect(shadow.getByRole('textbox', { name: '--shadow value' })).toHaveValue('0 30px 60px -24px var(--shadow-color)');
+    await expect(shadow.getByRole('textbox', { name: '--shadow value' })).toHaveValue('0 40px 80px -40px var(--shadow-color)');
     await shadow.getByRole('textbox', { name: '--shadow value' }).fill('0 0');
     await expect(shadow.getByRole('alert')).toContainText('A shadow layer is [inset] x y [blur [spread]] colour.');
     await expect(save(page)).toBeDisabled();
@@ -604,7 +604,7 @@ test.describe('editing', () => {
     await expect(shadow.getByRole('alert')).toHaveCount(0);
 
     const weight = await add('--heading-weight');
-    await expect(weight.getByRole('textbox', { name: '--heading-weight value' })).toHaveValue('750');
+    await expect(weight.getByRole('textbox', { name: '--heading-weight value' })).toHaveValue('500');
     await weight.getByRole('textbox', { name: '--heading-weight value' }).fill('1000');
     await expect(weight.getByRole('alert')).toContainText('Use a whole number from 100 to 900.');
     await weight.getByRole('textbox', { name: '--heading-weight value' }).fill('600');
@@ -635,7 +635,7 @@ test.describe('editing', () => {
 
     await expect.poll(() => srcdoc(page)).toContain('--btn:#d9480f;');
     const doc = await srcdoc(page);
-    expect(doc.indexOf('--brand:#155e75')).toBeLessThan(doc.indexOf('--btn:#d9480f;'));
+    expect(doc.indexOf('--brand:#0f4450')).toBeLessThan(doc.indexOf('--btn:#d9480f;'));
   });
 
   test('stored token overrides come back as rows, a value the controls cannot show is plain text, and the list and header say so', async ({ page }) => {
@@ -652,7 +652,7 @@ test.describe('editing', () => {
     await expect(rows.nth(1).locator('input[type="color"]')).toHaveCount(0);
     await expect(bar(page)).toHaveText('No unsaved changes');
 
-    await page.getByRole('button', { name: 'Studio' }).click();
+    await page.getByRole('button', { name: 'Terracotta' }).click();
     await save(page).click();
     expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body).toEqual({
       id: 'with-tokens',
@@ -671,12 +671,12 @@ test.describe('editing', () => {
     // The preview is what central renders: the generated block, then the custom CSS after it.
     await expect.poll(() => srcdoc(page)).toContain('.y{ color: hotpink }');
     const doc = await srcdoc(page);
-    expect(doc.indexOf('--brand:#155e75')).toBeLessThan(doc.indexOf('.y{ color: hotpink }'));
+    expect(doc.indexOf('--brand:#0f4450')).toBeLessThan(doc.indexOf('.y{ color: hotpink }'));
 
     await page.getByRole('textbox', { name: 'Custom CSS' }).fill('.y{ color: teal }');
     await expect.poll(() => srcdoc(page)).toContain('.y{ color: teal }');
     expect(await srcdoc(page)).not.toContain('hotpink');
-    await page.getByRole('button', { name: 'Studio' }).click();
+    await page.getByRole('button', { name: 'Terracotta' }).click();
     await save(page).click();
 
     expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body).toEqual({ id: 'with-css', css: '.y{ color: teal }', tokens: { base: 'studio' } });
@@ -692,27 +692,37 @@ test.describe('editing', () => {
     await expect(page.getByRole('button', { name: 'Add custom CSS' })).toHaveCount(0);
   });
 
-  test('a theme stored with CSS and no values opens editable on the Versola base, and saves the values with the CSS', async ({ page }) => {
+  test('a theme that is CSS alone is edited as CSS alone, and saved without values', async ({ page }) => {
     const api = await loadAdminApp(page, { path: recordPath('georgia-2024'), state });
+    const editor = page.getByRole('textbox', { name: 'Custom CSS' });
 
-    await expect(page.getByRole('button', { name: 'Versola' })).toHaveAttribute('aria-pressed', 'true');
-    await expect(card(page, 'Look')).toContainText('No overrides: this theme is the base theme.');
-    await expect(page.getByRole('textbox', { name: 'Custom CSS' })).toHaveValue('body { font-family: Georgia, serif; }');
-    await expect(card(page, 'Base theme')).toContainText('stored with CSS only');
+    await expect(group(page, 'Base theme').getByRole('button', { pressed: true })).toHaveCount(0);
+    await expect(page.locator('#css-only-hint')).toContainText('a stylesheet of your own');
     await expect(page.locator('versola-theme-record section.card, versola-theme-record versola-danger-card section.card').evaluateAll(
-      (cards: Element[]) => cards.map(card => card.getAttribute('aria-label')))).resolves.toEqual(['Base theme', 'Look', 'Advanced', 'Delete theme']);
+      (cards: Element[]) => cards.map(card => card.getAttribute('aria-label')))).resolves.toEqual(['Base theme', 'CSS', 'Delete theme']);
     await expect.poll(() => srcdoc(page)).toContain('Georgia');
-    // Saving is possible at once: it stores the values the editor shows.
-    await expect(save(page)).toBeEnabled();
+    expect(await srcdoc(page)).not.toContain(baseStylesheetMock);
+    // Opening it changes nothing, and it cannot be emptied: it would be left with no look at all.
+    await expect(bar(page)).toHaveText('No unsaved changes');
+    await expect(save(page)).toBeDisabled();
+    await editor.fill('');
+    await expect(save(page)).toBeDisabled();
+    await editor.fill('body { font-family: serif; }');
+    await expect(bar(page)).toHaveText('Unsaved: CSS');
     await save(page).click();
 
-    expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body).toEqual({
-      id: 'georgia-2024',
-      css: 'body { font-family: Georgia, serif; }',
-      tokens: { base: 'versola' },
-    });
+    expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body).toEqual({ id: 'georgia-2024', css: 'body { font-family: serif; }' });
     await expect(bar(page)).toHaveText('No unsaved changes');
-    await expect(card(page, 'Base theme')).not.toContainText('stored with CSS only');
+  });
+
+  test('a base chosen for a stylesheet of the operator\'s own keeps that stylesheet on top', async ({ page }) => {
+    const api = await loadAdminApp(page, { path: recordPath('georgia-2024'), state });
+    await page.getByRole('button', { name: 'Pine' }).click();
+    await expect(card(page, 'Look')).toBeVisible();
+    await save(page).click();
+
+    expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body)
+      .toEqual({ id: 'georgia-2024', css: 'body { font-family: Georgia, serif; }', tokens: { base: 'wellness' } });
   });
 
   test('uses none of the retired wording on the themes pages', async ({ page }) => {
@@ -787,17 +797,17 @@ test.describe('background and shape', () => {
     await backgrounds(page).getByRole('button', { name: 'Linear' }).click();
     await expect(card(page, 'Look')).toContainText('Overrides on Versola: background style.');
 
-    // Fintech is linear itself: the override is then the base's value and is dropped.
-    await page.getByRole('button', { name: 'Fintech' }).click();
+    // Indigo is linear itself: the override is then the base's value and is dropped.
+    await page.getByRole('button', { name: 'Indigo' }).click();
     await expect(card(page, 'Look')).toContainText('No overrides: this theme is the base theme.');
     await expect(backgrounds(page).getByRole('button', { name: 'Linear' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   test('the background cards are drawn in the brand colour of the theme', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('default'), state });
-    await page.getByRole('button', { name: '#f5c518' }).click();
+    await page.getByRole('button', { name: '#6b4a1e' }).click();
 
-    await expect(backgrounds(page).locator('.bg-swatch').first()).toHaveAttribute('style', /--b:#f5c518/);
+    await expect(backgrounds(page).locator('.bg-swatch').first()).toHaveAttribute('style', /--b:#6b4a1e/);
   });
 
   test('switching the base drops an override that equals the new base\'s value', async ({ page }) => {
@@ -806,9 +816,9 @@ test.describe('background and shape', () => {
     await page.getByRole('button', { name: 'Sharp' }).click();
     await expect(card(page, 'Look')).toContainText('Overrides on Versola: page background, shape.');
 
-    // Fintech is neutral on the page and soft in shape.
-    await page.getByRole('button', { name: 'Fintech' }).click();
-    await expect(card(page, 'Look')).toContainText('Overrides on Fintech: shape.');
+    // Indigo is neutral on the page and soft in shape.
+    await page.getByRole('button', { name: 'Indigo' }).click();
+    await expect(card(page, 'Look')).toContainText('Overrides on Indigo: shape.');
   });
 });
 
@@ -818,15 +828,15 @@ test.describe('preview', () => {
       { id: 'email-password', title: { en: 'Email and password' }, step: { type: 'credential', primaryCredentials: ['email'] } },
       { id: 'wrong-password', title: { en: 'Wrong password' }, step: { type: 'credential', primaryCredentials: ['login'] }, error: 'login_failed' },
     ] }] } });
-    await page.getByRole('button', { name: 'Studio' }).click();
+    await page.getByRole('button', { name: 'Terracotta' }).click();
 
-    await expect.poll(() => srcdoc(page)).toContain('--brand:#ff6b4a');
+    await expect.poll(() => srcdoc(page)).toContain('--brand:#7a3322');
     expect(await srcdoc(page)).toContain(baseStylesheetMock);
     expect(await srcdoc(page)).toContain('"primaryCredentials":["email"]');
     await page.getByRole('button', { name: 'Wrong password' }).click();
     expect(await srcdoc(page)).toContain('"error":"login_failed"');
-    await page.getByRole('button', { name: '#2563eb' }).click();
-    await expect.poll(() => srcdoc(page)).toContain('--brand:#2563eb');
+    await page.getByRole('button', { name: '#3d4654' }).click();
+    await expect.poll(() => srcdoc(page)).toContain('--brand:#3d4654');
   });
 
   test('the dark preview is for the device\'s scheme only, not for a scheme the theme fixes', async ({ page }) => {
@@ -841,6 +851,17 @@ test.describe('preview', () => {
 
     await group(page, 'Colour scheme').getByRole('button', { name: 'Auto' }).click();
     await expect.poll(() => srcdoc(page)).not.toContain('color-scheme:dark');
+  });
+
+  test('Desktop is shown whole, scaled to the room the preview has', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await loadAdminApp(page, { path: recordPath('shop-brand'), state });
+    await group(page, 'Preview width').getByRole('button', { name: 'Desktop' }).click();
+
+    const frame = page.locator('iframe.preview-iframe');
+    const pane = (await page.locator('versola-preview-pane').boundingBox())!;
+    await expect.poll(async () => (await frame.boundingBox())!.width).toBeLessThanOrEqual(pane.width);
+    expect(await frame.evaluate((el: HTMLIFrameElement) => el.style.width)).toBe('1000px');
   });
 
   test('starts in the scheme of the operator\'s device', async ({ page }) => {
@@ -858,38 +879,38 @@ test.describe('preview', () => {
 
   test('an answer to an earlier edit is not applied once a newer edit is waiting to render', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('default'), state });
-    await expect.poll(() => srcdoc(page)).toContain('--brand:#155e75');
+    await expect.poll(() => srcdoc(page)).toContain('--brand:#0f4450');
 
     let release: () => void = () => {};
     const held = new Promise<void>(resolve => { release = resolve; });
     let arrived: () => void = () => {};
     const requested = new Promise<void>(resolve => { arrived = resolve; });
     await page.route('**/configuration/themes/css', async route => {
-      if (!route.request().postData()?.includes('#5b5bd6')) return route.fallback();
+      if (!route.request().postData()?.includes('#1e2f63')) return route.fallback();
       arrived();
       await held;
       return route.fallback();
     });
 
-    await page.getByRole('button', { name: '#5b5bd6' }).click();
+    await page.getByRole('button', { name: '#1e2f63' }).click();
     await requested;
-    await page.getByRole('button', { name: '#e5484d' }).click();
+    await page.getByRole('button', { name: '#6e1f2a' }).click();
     release();
     await page.waitForTimeout(100);
-    expect(await srcdoc(page)).not.toContain('--brand:#5b5bd6');
-    await expect.poll(() => srcdoc(page)).toContain('--brand:#e5484d');
+    expect(await srcdoc(page)).not.toContain('--brand:#1e2f63');
+    await expect.poll(() => srcdoc(page)).toContain('--brand:#6e1f2a');
     await expect(page.locator('versola-preview-pane')).not.toHaveAttribute('busy', '');
   });
 
   test('a preview that cannot be rendered says so and is marked as out of date', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('default'), state });
-    await expect.poll(() => srcdoc(page)).toContain('--brand:#155e75');
+    await expect.poll(() => srcdoc(page)).toContain('--brand:#0f4450');
     await page.route('**/configuration/themes/css', route => route.fulfill({ status: 400, contentType: 'application/json', body: '{"message":"Refused"}' }));
-    await page.getByRole('button', { name: '#5b5bd6' }).click();
+    await page.getByRole('button', { name: '#1e2f63' }).click();
 
     await expect(page.getByRole('alert').filter({ hasText: 'Refused' })).toContainText('last version that rendered');
     await expect(page.locator('versola-preview-pane')).toHaveAttribute('stale', '');
-    expect(await srcdoc(page)).toContain('--brand:#155e75');
+    expect(await srcdoc(page)).toContain('--brand:#0f4450');
   });
 
   test('says when no form has an active version to preview', async ({ page }) => {
@@ -961,7 +982,7 @@ test.describe('create', () => {
     const api = await newTheme(page);
     await page.getByPlaceholder('e.g. default').fill('mine');
     await page.getByLabel('Scope').selectOption('tenant');
-    await page.getByRole('button', { name: 'Studio' }).click();
+    await page.getByRole('button', { name: 'Terracotta' }).click();
     await page.getByRole('button', { name: 'Sharp' }).click();
     await expect(bar(page)).toHaveText('New theme: base theme, shape');
 
@@ -1045,12 +1066,12 @@ test.describe('create', () => {
   test('the fields are as light as the other forms of the console', async ({ page }) => {
     await newTheme(page);
 
-    await expect(page.locator('#theme-id')).toHaveCSS('background-color', 'rgb(245, 243, 238)');
-    await expect(page.locator('#theme-scope')).toHaveCSS('background-color', 'rgb(245, 243, 238)');
+    await expect(page.locator('#theme-id')).toHaveCSS('background-color', 'rgb(242, 243, 242)');
+    await expect(page.locator('#theme-scope')).toHaveCSS('background-color', 'rgb(242, 243, 242)');
   });
 });
 
-const presetIds = ['Versola', 'Studio', 'Fintech', 'Wellness', 'Editorial', 'Sunny', 'Berry'];
+const presetIds = ['Versola', 'Terracotta', 'Indigo', 'Pine', 'Ink', 'Bronze', 'Plum'];
 
 test.describe('base theme picker', () => {
   test('lists all seven built-in themes as one row of pills, the selected one filled, and no thumbnails', async ({ page }) => {
@@ -1064,19 +1085,19 @@ test.describe('base theme picker', () => {
     await expect(group(page, 'Base theme').getByRole('button', { pressed: true })).toHaveText('Versola');
     await expect(group(page, 'Base theme').getByRole('button', { name: 'Versola' })).toHaveClass(/seg-active/);
     // Each pill's dot is the preset's own brand colour.
-    await expect(pills.nth(1).locator('.dot')).toHaveCSS('background-color', 'rgb(255, 107, 74)');
-    await expect(pills.nth(6).locator('.dot')).toHaveCSS('background-color', 'rgb(180, 52, 138)');
+    await expect(pills.nth(1).locator('.dot')).toHaveCSS('background-color', 'rgb(122, 51, 34)');
+    await expect(pills.nth(6).locator('.dot')).toHaveCSS('background-color', 'rgb(79, 31, 59)');
   });
 
   test('says under the picker what the chosen built-in theme sets, and never calls one dark or light', async ({ page }) => {
     await loadAdminApp(page, { path: recordPath('shop-brand'), state });
     const hint = page.locator('#preset-hint');
 
-    await expect(hint).toContainText('Versola: Brand #155e75, soft corners, bold page, glow background.');
-    await page.getByRole('button', { name: 'Editorial' }).click();
-    await expect(hint).toContainText('Editorial: Brand #14130f, sharp corners, neutral page, flat background.');
-    await page.getByRole('button', { name: 'Wellness' }).click();
-    await expect(hint).toContainText('Wellness: Brand #0e9f8e, round corners, soft page, horizon background.');
+    await expect(hint).toContainText('Versola: Brand #0f4450, soft corners, bold page, glow background.');
+    await page.getByRole('button', { name: 'Ink', exact: true }).click();
+    await expect(hint).toContainText('Ink: Brand #1b1a17, sharp corners, neutral page, flat background.');
+    await page.getByRole('button', { name: 'Pine' }).click();
+    await expect(hint).toContainText('Pine: Brand #1f4a3b, round corners, soft page, horizon background.');
     await expect(hint).not.toContainText(/midnight|\bdark theme\b|\blight theme\b/i);
     for (const name of presetIds) await expect(group(page, 'Base theme').getByRole('button', { name })).not.toContainText(/dark|light|midnight/i);
   });
@@ -1100,16 +1121,119 @@ test.describe('base theme picker', () => {
       // Pills are 32px high: at most `rows` rows with their gaps.
       expect(box.height, `${width}px`).toBeLessThanOrEqual(rows * 32 + (rows - 1) * 8 + 2);
       expect(await noSideScroll(page), `${width}px`).toBe(true);
-      await expect(group(page, 'Base theme').getByRole('button', { name: 'Berry' })).toBeVisible();
+      await expect(group(page, 'Base theme').getByRole('button', { name: 'Plum' })).toBeVisible();
     }
   });
 
   test('a new theme can be built on any of the seven', async ({ page }) => {
     const api = await newTheme(page);
     await page.getByPlaceholder('e.g. default').fill('sunny-web');
-    await page.getByRole('button', { name: 'Sunny', exact: true }).click();
+    await page.getByRole('button', { name: 'Bronze', exact: true }).click();
 
     expect(await created(page, api)).toEqual({ id: 'sunny-web', css: '', tenantId: null, tokens: { base: 'sunny' } });
+  });
+});
+
+test.describe('ready-made themes', () => {
+  const withLooks = { ...state, themeTemplates: ftTemplates };
+  const looks = (page: Page) => group(page, 'Ready-made').getByRole('button');
+  const look = (page: Page, name: string) => group(page, 'Ready-made').getByRole('button', { name });
+  const css = (id: string) => ftTemplates.find(template => template.id === id)!.css;
+  const editor = (page: Page) => page.getByRole('textbox', { name: 'Custom CSS' });
+  const dialog = (page: Page) => page.getByRole('dialog');
+  const vip = (own: string) => ({ ...withLooks, themes: [...ftThemes, { id: 'vip', css: own, tenantId: null }] });
+
+  test('come first, as cards with a picture that follows the preview\'s scheme; the base themes stay pills', async ({ page }) => {
+    await page.emulateMedia({ colorScheme: 'light' });
+    await loadAdminApp(page, { path: recordPath('shop-brand'), state: withLooks });
+
+    await expect(looks(page)).toHaveText(['Cosmos', 'Marble', 'Gold', 'Sapphire', 'Silk', 'Titanium', 'Emerald']);
+    await expect(group(page, 'Base theme').getByRole('button')).toHaveText(presetIds);
+    const pictures = () => looks(page).locator('.material-picture').evaluateAll(all => all.map(el => getComputedStyle(el).backgroundImage));
+    const light = await pictures();
+    expect(new Set(light).size).toBe(7);
+    expect(light).not.toContain('none');
+    await group(page, 'Preview scheme').getByRole('button', { name: 'Dark' }).click();
+    await expect.poll(async () => (await pictures()).some(picture => light.includes(picture))).toBe(false);
+  });
+
+  test('one fills in the CSS, which is then all there is to edit and all that is stored', async ({ page }) => {
+    const api = await newTheme(page, withLooks);
+    await page.getByPlaceholder('e.g. default').fill('vip');
+    await look(page, 'Gold').click();
+
+    await expect(look(page, 'Gold')).toHaveAttribute('aria-pressed', 'true');
+    await expect(group(page, 'Base theme').getByRole('button', { pressed: true })).toHaveCount(0);
+    await expect(editor(page)).toHaveValue(css('gold'));
+    await expect(page.locator('#preset-hint')).toHaveText('Gold: as it ships.');
+    await expect(card(page, 'Look')).toHaveCount(0);
+    await expect(card(page, 'Advanced')).toHaveCount(0);
+    await expect.poll(() => srcdoc(page)).toContain('gold-desk-dark');
+    expect(await srcdoc(page)).toContain(baseStylesheetMock);
+
+    expect(await created(page, api)).toEqual({ id: 'vip', css: css('gold'), tenantId: null });
+  });
+
+  test('one that was edited is still told by its pictures, and choosing it again brings the original back', async ({ page }) => {
+    await loadAdminApp(page, { path: recordPath('vip'), state: vip(`${css('gold')}\n.card{border-radius:0}`) });
+
+    await expect(look(page, 'Gold')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.locator('#preset-hint')).toContainText('with your changes to its CSS');
+    await expect(bar(page)).toHaveText('No unsaved changes');
+
+    await look(page, 'Gold').click();
+    await expect(dialog(page)).toContainText('replaces your CSS');
+    await dialog(page).getByRole('button', { name: 'Cancel' }).click();
+    await expect(editor(page)).toHaveValue(/border-radius:0/);
+    await look(page, 'Gold').click();
+    await dialog(page).getByRole('button', { name: 'Replace' }).click();
+    await expect(editor(page)).toHaveValue(css('gold'));
+  });
+
+  test('replacing overrides is asked about; going from one untouched look to another or to a base is not', async ({ page }) => {
+    const api = await loadAdminApp(page, { path: recordPath('shop-brand'), state: withLooks });
+    await look(page, 'Marble').click();
+    await expect(dialog(page)).toContainText('replaces the overrides');
+    await dialog(page).getByRole('button', { name: 'Replace' }).click();
+    await look(page, 'Silk').click();
+    await expect(editor(page)).toHaveValue(css('silk'));
+    await expect(dialog(page)).toHaveCount(0);
+
+    // The look's CSS is a whole page: it does not stay on top of the base.
+    await page.getByRole('button', { name: 'Indigo' }).click();
+    await expect(group(page, 'Brand colour')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Add custom CSS' })).toBeVisible();
+    await save(page).click();
+    expect((await findRequest(api.requests, 'PUT', '/configuration/themes')).body).toEqual({ id: 'shop-brand', css: '', tokens: { base: 'fintech' } });
+  });
+
+  test('leaving an edited look for a base is asked about', async ({ page }) => {
+    await loadAdminApp(page, { path: recordPath('vip'), state: vip(`${css('gold')}\n.card{border-radius:0}`) });
+    await page.getByRole('button', { name: 'Indigo' }).click();
+    await expect(dialog(page)).toContainText('Your changes to the CSS of Gold go with it');
+    await dialog(page).getByRole('button', { name: 'Cancel' }).click();
+    await expect(look(page, 'Gold')).toHaveAttribute('aria-pressed', 'true');
+    await expect(card(page, 'CSS')).toBeVisible();
+  });
+
+  test('the list names the look and shows its picture, and says when its CSS was changed', async ({ page }) => {
+    const themes = [...ftThemes, { id: 'vip', css: css('gold'), tenantId: null }, { id: 'vip-edited', css: `${css('silk')}\n.card{}`, tenantId: null }];
+    await loadAdminApp(page, { path: listPath, state: { ...withLooks, themes } });
+
+    const row = page.getByRole('row').filter({ has: page.getByRole('button', { name: 'Open theme vip', exact: true }) });
+    await expect(row).toContainText('Gold');
+    await expect(row).not.toContainText('Edited CSS');
+    await expect(row.locator('versola-theme-thumb .th')).toHaveCSS('background-image', /url\(/);
+    await expect(themeRow(page, 'vip-edited')).toContainText('Ready-made · Edited CSS');
+  });
+
+  test('never scroll the page sideways', async ({ page }) => {
+    for (const width of [1440, 1024, 375]) {
+      await page.setViewportSize({ width, height: 900 });
+      await loadAdminApp(page, { path: recordPath('vip'), state: vip(css('gold')) });
+      await expect(looks(page)).toHaveCount(7);
+      expect(await noSideScroll(page), `${width}px`).toBe(true);
+    }
   });
 });
 

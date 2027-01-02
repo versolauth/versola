@@ -11,7 +11,7 @@ import versola.oauth.conversation.limit.{
   PostgresChallengeThrottleRepository,
   Reservation,
 }
-import versola.util.postgres.PostgresSpec
+import versola.util.postgres.{PostgresSpec, RoundTrips}
 import zio.test.*
 import zio.{NonEmptyChunk, ZIO, ZLayer, durationInt}
 
@@ -58,6 +58,15 @@ object PostgresChallengeThrottleRepositorySpec extends PostgresSpec, ChallengeTh
       PostgresChallengeThrottleRepository(xa)
         .reserveAttempt(tenantId, subject, ChallengeType.PasswordSubmit, now, limits, banDurationSeconds = 900L)
     List(
+      test("an attempt is a read of the ban, the insert with the locking read in one message, the update when the row was there, and the commit") {
+        val counting = PostgresChallengeThrottleRepository(RoundTrips.shared)
+        def record = counting.recordAttempt(tenantId, subject, ChallengeType.PasswordSubmit, now, limits, banDurationSeconds = 900L)
+        for
+          first <- RoundTrips.counted(record)
+          second <- RoundTrips.counted(record)
+          stored <- env.repository.find(tenantId, subject, ChallengeType.PasswordSubmit)
+        yield assertTrue(first._1 == 3, second._1 == 4, stored.exists(_.attempts.size == 2))
+      },
       test("reserveAttempt denies a subject whose hard window is full without waiting for the row's lock") {
         val record = ChallengeThrottleRecord(tenantId, subject, ChallengeType.PasswordSubmit, full, None, now.plusSeconds(3600))
         for

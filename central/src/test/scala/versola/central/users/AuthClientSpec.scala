@@ -931,7 +931,8 @@ object AuthClientSpec extends ZIOSpecDefault:
           Handler.fromFunctionZIO[Request](request =>
             request.body.asString.orDie.flatMap: body =>
               seen.update(_ :+ ((request.method, request.url.path.encode, request.url.queryParams.encode, body))).as(
-                if request.url.path.encode.endsWith("export") then
+                if request.url.path.encode.endsWith("digest") then Response.json("""{"digest":"ZGlnZXN0"}""")
+                else if request.url.path.encode.endsWith("export") then
                   Response.json("""{"envelope":"ZW52ZWxvcGU","digest":"ZGlnZXN0","liveAt":"2026-11-28T10:00:00Z"}""")
                 else if request.url.path.encode.endsWith("fingerprints") then
                   Response.json("""{"fingerprints":{"issuer":"aa","passwords-secret":"bb"}}""")
@@ -951,6 +952,7 @@ object AuthClientSpec extends ZIOSpecDefault:
         _ <- client.discardArrival(cell = to, userId = userId, from = source, moveId = moveId)
         summary <- client.departuresSummary(source)
         fingerprints <- client.fingerprints(source)
+        digest <- client.departureDigest(source, userId, Instant.parse("2026-11-28T10:00:00Z"))
         sent <- seen.get
         // what the actor of the call adds to a query is left out of the comparison: these are central's own calls
         withoutActor =
@@ -977,8 +979,12 @@ object AuthClientSpec extends ZIOSpecDefault:
           (Method.DELETE, "users/arrivals"),
           (Method.GET, "users/departures/summary"),
           (Method.GET, "cell/fingerprints"),
+          (Method.GET, "users/departures/digest"),
         ),
         fingerprints == Map("issuer" -> "aa", "passwords-secret" -> "bb"),
+        // the digest alone, of the export at the instant named
+        digest == "ZGlnZXN0",
+        withoutActor(9)._3 == s"userId=$userId&liveAt=2026-11-28T10%3A00%3A00Z",
         withoutActor(0)._4.fromJson[Json.Obj] == Right(Json.Obj(user, "to" -> Json.Str("kz-2"), move)),
         withoutActor(1)._3 == s"userId=$userId",
         withoutActor(2)._4.fromJson[Json.Obj] == Right(Json.Obj("envelope" -> Json.Str("ZW52ZWxvcGU"), user, "from" -> Json.Str("kz-1"), move)),

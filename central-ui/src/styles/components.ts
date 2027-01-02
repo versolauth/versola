@@ -29,21 +29,20 @@ export const buttonStyles = css`
   /* The primary button is ink (inverse in dark), as on the site and in the
      login forms; the brand colour is the accent, not the button. */
   .btn-primary {
-    background: var(--btn);
+    background: var(--btn-fill) border-box var(--btn);
     color: var(--on-btn);
-    border-color: var(--btn);
+    box-shadow: var(--btn-shadow);
   }
 
   .btn-primary:not(:disabled):hover {
-    background: var(--btn-hover);
-    border-color: var(--btn-hover);
+    background: var(--btn-fill-hover) border-box var(--btn-hover);
     transform: translateY(-1px);
   }
 
-  /* The secondary button is an outline on the input line; hover turns the
+  /* The secondary button is a light plate on the input line; hover turns the
      line to ink. */
   .btn-secondary {
-    background: transparent;
+    background: var(--btn-secondary-fill) border-box;
     color: var(--text-primary);
     border-color: var(--border-input);
   }
@@ -85,6 +84,7 @@ export const buttonStyles = css`
     background: var(--surface-inset);
     color: var(--text-muted);
     border: 1.5px solid var(--border-default);
+    box-shadow: none;
     cursor: not-allowed;
     transform: none;
   }
@@ -594,7 +594,15 @@ export const recordStyles = css`
     align-items: center;
     gap: var(--spacing-md);
     padding: var(--spacing-md) var(--spacing-lg);
-    border-bottom: 1px solid var(--border-default);
+    border-bottom: 1px solid var(--line-row);
+    /* The card's radius less its one-pixel rim. */
+    border-radius: 19px 19px 0 0;
+    background: var(--card-head);
+  }
+
+  .record-card-head:last-child {
+    border-bottom: 0;
+    border-radius: 19px;
   }
 
   .record-card-head h2 {
@@ -640,6 +648,7 @@ export const recordStyles = css`
 
   .record-value {
     color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
     overflow-wrap: anywhere;
   }
 
@@ -681,6 +690,11 @@ export const recordStyles = css`
 
   .record-compact .record-card-head {
     padding: 0.75rem var(--spacing-md);
+    border-radius: 15px 15px 0 0;
+  }
+
+  .record-compact .record-card-head:last-child {
+    border-radius: 15px;
   }
 
   .record-compact .record-card-head h2 {
@@ -715,10 +729,11 @@ export const recordStyles = css`
 `;
 
 export const cardStyles = css`
-  /* A white sheet on a line with the site's soft layered shadow. */
+  /* Porcelain in light, obsidian in dark: the fill is the body, and the rim is the second
+     background layer showing through a transparent border, so it can be a gradient. */
   .card {
-    background: var(--surface);
-    border: 1px solid var(--border-default);
+    border: 1px solid transparent;
+    background: var(--card-fill) padding-box, var(--card-edge) border-box;
     border-radius: var(--radius-lg);
     padding: var(--spacing-xl);
     box-shadow: var(--shadow-card);
@@ -746,6 +761,46 @@ export const cardStyles = css`
   }
 `;
 
+/** A table in a card: the header is a milled band, an etched line parts the rows, and the light of a hovered or current row is
+ *  painted on the row, never on its cells: between the phone cards and the full width a row is a grid whose cells are
+ *  separate tiles. Include after the component's own styles. */
+export const rowStyles = css`
+  thead tr {
+    background: var(--card-head);
+  }
+
+  thead th {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  thead th,
+  tbody td {
+    border-color: var(--line-row);
+  }
+
+  td {
+    font-variant-numeric: tabular-nums;
+  }
+
+  tbody tr {
+    --row-etch: linear-gradient(var(--etch), var(--etch)) 0 0 / 100% 1px no-repeat;
+    background: var(--row-etch);
+  }
+
+  tbody tr:hover {
+    background: var(--row-etch), var(--row-hover);
+  }
+
+  tbody tr[aria-current='true'],
+  tbody tr[aria-current='true']:hover,
+  tbody tr[aria-selected='true'],
+  tbody tr[aria-selected='true']:hover {
+    background: linear-gradient(90deg, var(--lamp) 3px, transparent 3px), var(--row-selected);
+  }
+`;
+
 export const tableStyles = css`
   .table-container {
     overflow-x: auto;
@@ -759,7 +814,6 @@ export const tableStyles = css`
     font-size: var(--text-base);
   }
 
-  /* The header is a kicker, not a filled band: uppercase, bold, spaced. */
   thead {
     border-bottom: 1px solid var(--border-default);
   }
@@ -767,11 +821,9 @@ export const tableStyles = css`
   th {
     padding: 0.875rem 1rem;
     text-align: left;
-    font-weight: 700;
+    font-weight: 500;
     color: var(--text-secondary);
-    text-transform: uppercase;
-    font-size: var(--text-xs);
-    letter-spacing: 0.08em;
+    font-size: var(--text-sm);
   }
 
   td {
@@ -907,16 +959,13 @@ export const formStyles = css`
     margin-bottom: var(--spacing-lg);
   }
 
-  /* A label is a kicker: small, bold, uppercase and spaced, like a table
-     header and a nav group label. */
+  /* A label is set in sentence case, one step smaller than the field. */
   label {
     display: block;
     margin-bottom: var(--spacing-sm);
-    font-size: var(--text-xs);
-    font-weight: 700;
+    font-size: var(--text-sm);
+    font-weight: 500;
     color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
   }
 
   input[type="text"],
@@ -1118,10 +1167,8 @@ export const segmentedStyles = css`
   }
 
   .ctrl-label {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
+    font-size: var(--text-sm);
+    font-weight: 500;
     color: var(--text-secondary);
   }
 

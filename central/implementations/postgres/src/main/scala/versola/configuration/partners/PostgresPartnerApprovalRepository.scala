@@ -4,7 +4,7 @@ import com.augustnagro.magnum.*
 import com.augustnagro.magnum.magzio.TransactorZIO
 import versola.central.configuration.partners.{ApprovalId, ApprovalKind, ApprovalStatus, PartnerApprovalRecord, PartnerApprovalRepository, PartnerId}
 import versola.central.configuration.tenants.TenantId
-import versola.util.postgres.BasicCodecs
+import versola.util.postgres.{BasicCodecs, Pipeline, Step}
 import zio.json.ast.Json
 import zio.{Task, ZLayer}
 
@@ -44,14 +44,14 @@ class PostgresPartnerApprovalRepository(xa: TransactorZIO) extends PartnerApprov
     xa.transactMeasured("create-partner-approval-if-none-waiting"):
       // The partner's row is locked (`FOR NO KEY UPDATE`, which the foreign keys that point at it do not wait on) so that two requests of
       // one partner run one after the other and the second sees the first. The decision is made here, not in the database.
-      sql"SELECT id FROM partners WHERE id = ${record.partnerId} FOR NO KEY UPDATE".query[PartnerId].run()
+      // The lock and the count are one message ([[Pipeline]]): the count is a statement of its own after the lock, so it sees what was committed while the lock was waited for.
       val kindList = kindsOf(kinds)
-      val waiting =
-        sql"""
-          SELECT COUNT(*) FROM partner_approvals a
-          WHERE a.partner_id = ${record.partnerId} AND a.target_id = ${record.targetId} AND a.status = 'waiting' AND a.kind IN ($kindList)
-        """.query[Long].run().head
-      if waiting > 0 then false
+      val locked = Step.run(sql"SELECT id FROM partners WHERE id = ${record.partnerId} FOR NO KEY UPDATE")
+      val waiting = Step.query[Long](sql"""
+        SELECT COUNT(*) FROM partner_approvals a
+        WHERE a.partner_id = ${record.partnerId} AND a.target_id = ${record.targetId} AND a.status = 'waiting' AND a.kind IN ($kindList)
+      """)
+      if Pipeline.run(List(locked, waiting))(waiting).head > 0 then false
       else
         sql"""
           INSERT INTO partner_approvals (id, partner_id, kind, target_id, requested, current, applied, outside_limits, requested_by,

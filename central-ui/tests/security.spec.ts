@@ -125,7 +125,7 @@ test('the section rail jumps to a card and the narrow select does the same', asy
   await expect(card(page, 'Sessions')).toBeInViewport();
 });
 
-test('the rail items look like the sidebar nav items: active fill and bar, neutral hover', async ({ page }) => {
+test('the rail items look like the sidebar nav items: the plate with the lamp, neutral hover', async ({ page }) => {
   // Hover colours are transitioned; under reduced motion the design system zeroes every transition,
   // so a computed colour read after hover is the final one, not a frame on the way there.
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -133,17 +133,20 @@ test('the rail items look like the sidebar nav items: active fill and bar, neutr
 
   const look = (locator: ReturnType<typeof page.locator>) => locator.evaluate(node => {
     const style = getComputedStyle(node);
-    return { background: style.backgroundColor, color: style.color, shadow: style.boxShadow, radius: style.borderRadius, weight: style.fontWeight, size: style.fontSize };
+    return { background: style.backgroundColor, color: style.color, image: style.backgroundImage, shadow: style.boxShadow, radius: style.borderRadius, weight: style.fontWeight, size: style.fontSize };
   });
   const rail = page.getByRole('navigation', { name: 'On this page' });
   const navActive = page.locator('versola-navigation .nav-item.active');
   expect(await look(rail.locator('a[aria-current="true"]'))).toEqual(await look(navActive));
+  const lamp = (locator: ReturnType<typeof page.locator>) => locator.evaluate(node => getComputedStyle(node, '::before').backgroundColor);
+  expect(await lamp(rail.locator('a[aria-current="true"]'))).toBe('rgb(224, 121, 44)');
+  expect(await lamp(navActive)).toBe('rgb(224, 121, 44)');
 
   const navIdle = page.locator('versola-navigation .nav-item:not(.active)').first();
   const railIdle = rail.locator('a:not([aria-current="true"])').first();
   await navIdle.hover();
   await expect.poll(async () => (await look(navIdle)).background).not.toBe('rgba(0, 0, 0, 0)');
-  await expect.poll(async () => (await look(navIdle)).color).toBe('rgb(28, 27, 25)');
+  await expect.poll(async () => (await look(navIdle)).color).toBe('rgb(26, 28, 30)');
   const navHover = await look(navIdle);
   await railIdle.hover();
   await expect.poll(async () => (await look(railIdle)).background).toBe(navHover.background);
