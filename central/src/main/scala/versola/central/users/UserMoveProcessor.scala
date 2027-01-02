@@ -102,6 +102,10 @@ object UserMoveProcessor:
   /** The source's rows went on changing for longer than the move may chase them: not a failure of a call, and not retried. */
   private[users] case object SourceChangedError extends RuntimeException("the user's rows at the source kept changing")
 
+  /** A move in phase `arrived` has no `liveAt`, though `arrived` is the only writer of that phase and always sets it: a row that is not one a
+    * move can be in. Recorded under the code of the step ([[MoveError.ExportFailed]] for a verify), and the move goes the way of any failed step. */
+  private[users] case object ArrivedWithoutInstant extends RuntimeException("the move is at `arrived` and has no recorded export instant")
+
   /** A call of a step was interrupted from inside it before it ended (see `at`): a failure of the step like a call that failed. */
   private[users] case object CallInterrupted extends RuntimeException("the call was interrupted before it ended")
 
@@ -531,10 +535,8 @@ object UserMoveProcessor:
         // only the digest is asked for: the rows are read again by the source, and travel only if they are not the ones delivered
         current <- move.liveAt match
           case Some(liveAt) => at(Step.Verify, move)(client.departureDigest(move.fromCell, move.userId, liveAt))
-          // a move that reached `arrived` has the instant its export fixed; one stored without it is asked as it was before
-          case None =>
-            transfers.transfer(at(Step.Verify, move)(client.exportDeparture(move.fromCell, move.userId, liveAt = None))): exported =>
-              ZIO.succeed(exported.digest)
+          // `arrived` is written only with the instant the export fixed, so a row without it is not a state a move can be in: it is failed, not guessed
+          case None => ZIO.fail(StepFailed(Step.Verify, ArrivedWithoutInstant, move))
         _ <-
           if delivered.contains(current) then ZIO.unit
           else if redeliveries >= settings.maxRedeliveries then ZIO.fail(StepFailed(Step.Verify, SourceChangedError, move))

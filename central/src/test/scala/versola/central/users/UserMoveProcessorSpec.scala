@@ -1127,6 +1127,24 @@ object UserMoveProcessorSpec extends ZIOSpecDefault, ZIOStubs:
           f.client.arrive.calls.isEmpty,
         )
       },
+      test("a move at `arrived` that has no recorded export instant is failed at the check, and asks the source for nothing") {
+        for
+          f <- fixture
+          _ <- cellsAnswer(f)
+          now <- Clock.instant
+          _ <- f.moves.place(userId, Some(source))
+          _ <- f.moves.start(newMove(MovePhase.Arrived, now).copy(liveAt = None))
+          _ <- failedAt(2, f)
+          move <- f.moves.find(userId)
+          directory <- f.moves.cellOf(userId)
+        yield assertTrue(
+          move.map(m => (m.phase, m.attempts, m.error)).contains((MovePhase.Arrived, 2, Some("export_failed"))),
+          directory.contains(source),
+          f.client.exportDeparture.calls.isEmpty,
+          f.client.departureDigest.calls.isEmpty,
+          f.client.arrive.calls.isEmpty,
+        )
+      },
       test("a delivery that the target refuses at the check is recorded by what it was, and the move is abandoned once the attempts are used") {
         for
           f <- fixture
