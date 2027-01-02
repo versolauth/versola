@@ -11,8 +11,7 @@ import versola.central.configuration.challenges.{
 }
 import versola.central.configuration.edges.{EdgeGroupId, EdgeGroupKind, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
-import versola.central.configuration.permissions.PermissionRepository
-import versola.central.configuration.roles.{BuiltInAccess, RoleRepository}
+import versola.central.configuration.roles.BuiltInAccessService
 import versola.central.configuration.{CreateTenantRequest, UpdateTenantRequest}
 import versola.util.ReloadingCache
 import versola.util.http.BadRequest
@@ -46,8 +45,8 @@ trait TenantService:
 
 object TenantService:
   def live: ZLayer[
-    TenantRepository & EdgeGroupRepository & ChallengeSettingsService & JwksRepository & PermissionRepository & RoleRepository & BuiltInAccess &
-      Scope & CentralConfig,
+    TenantRepository & EdgeGroupRepository & ChallengeSettingsService & JwksRepository & BuiltInAccessService & Scope &
+      CentralConfig,
     Throwable,
     TenantService,
   ] =
@@ -56,7 +55,7 @@ object TenantService:
         ReloadingCache.make[Vector[TenantRecord]](config.configurationCacheRefreshInterval),
       )
     )
-      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _))
+      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _, _))
 
   class Impl(
       cache: ReloadingCache[Vector[TenantRecord]],
@@ -64,9 +63,7 @@ object TenantService:
       edgeGroupRepository: EdgeGroupRepository,
       challengeSettingsService: ChallengeSettingsService,
       jwksRepository: JwksRepository,
-      permissionRepository: PermissionRepository,
-      roleRepository: RoleRepository,
-      builtInAccess: BuiltInAccess,
+      builtInAccessService: BuiltInAccessService,
       config: CentralConfig,
   ) extends TenantService:
     export tenantRepository.deleteTenant
@@ -118,7 +115,7 @@ object TenantService:
           for
             // The permissions and roles every tenant starts with, the one that self-registered accounts get among them (the
             // tenant's `defaultRoles` below name it).
-            _ <- builtInAccess.seedMissing(request.id, permissionRepository, roleRepository)
+            _ <- builtInAccessService.seedMissing(request.id)
             // A new tenant starts on the same key the rest of the deployment prefers. Left unset it would instead fall back to
             // auth's legacy configured key, quietly signing under an algorithm nobody chose for it.
             keys <- jwksRepository.getAll

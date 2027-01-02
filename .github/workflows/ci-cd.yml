@@ -1681,7 +1681,7 @@ jobs:
   central-ui:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' || github.event_name == 'pull_request'
-    timeout-minutes: 20
+    timeout-minutes: 30
     # Browser and system libraries come with the image instead of `playwright install --with-deps`: that
     # runs apt-get on the runner, and one stalled package download from the Ubuntu mirror took 7 of the 8.7
     # minutes the step lasted (the browser download itself is ~8 s). The tag must be the @playwright/test

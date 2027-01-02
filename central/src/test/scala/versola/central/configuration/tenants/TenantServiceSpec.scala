@@ -13,9 +13,7 @@ import versola.central.configuration.challenges.{
 }
 import versola.central.configuration.edges.{EdgeGroupId, EdgeGroupKind, EdgeGroupRecord, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRecord, JwksRepository}
-import versola.central.configuration.permissions.{Permission, PermissionRecord, PermissionRepository}
-import versola.central.configuration.resources.ResourceEndpointId
-import versola.central.configuration.roles.{BuiltInAccess, RoleId, RoleRecord, RoleRepository}
+import versola.central.configuration.roles.BuiltInAccessService
 import versola.central.configuration.{CreateTenantRequest, UpdateTenantRequest}
 import versola.central.users.UserId
 import versola.util.http.BadRequest
@@ -68,14 +66,13 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
     auditSettings = AuditSettings.default,
   )
 
-  class Env(initial: Vector[TenantRecord] = Vector.empty, builtInAccess: BuiltInAccess = BuiltInAccess.empty):
+  class Env(initial: Vector[TenantRecord] = Vector.empty):
     val cache = ReloadingCache(Unsafe.unsafe(unsafe ?=> Ref.unsafe.make(initial)))
     val repository = stub[TenantRepository]
     val challengeSettingsService = stub[ChallengeSettingsService]
     val jwksRepository = stub[JwksRepository]
     val edgeGroupRepository = stub[EdgeGroupRepository]
-    val permissionRepository = stub[PermissionRepository]
-    val roleRepository = stub[RoleRepository]
+    val builtInAccessService = stub[BuiltInAccessService]
     val service =
       TenantService.Impl(
         cache = cache,
@@ -83,9 +80,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
         edgeGroupRepository = edgeGroupRepository,
         challengeSettingsService = challengeSettingsService,
         jwksRepository = jwksRepository,
-        permissionRepository = permissionRepository,
-        roleRepository = roleRepository,
-        builtInAccess = builtInAccess,
+        builtInAccessService = builtInAccessService,
         config = TestCentralConfig.config,
       )
 
@@ -103,6 +98,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
@@ -144,6 +140,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
@@ -164,6 +161,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(keys)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
@@ -180,6 +178,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector(verifyOnly))
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
@@ -195,6 +194,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest.copy(securityProfile = Some(SecurityProfile.standard)))
@@ -202,66 +202,17 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
         env.challengeSettingsService.upsertSettings.calls.map(_.securityProfile) == List(SecurityProfile.standard),
       )
     },
-    test("createTenant gives the tenant the built-in permissions and roles, the registration role among them") {
-      val endpoint = ResourceEndpointId(java.util.UUID.fromString("00000000-0000-0000-0000-000000000001"))
-      val read = Permission("users:read")
-      val account = Permission("auth-settings:manage")
-      val catalog = BuiltInAccess(
-        permissions = List((read, Map("en" -> "View users"), Set(endpoint)), (account, Map("en" -> "Own account"), Set.empty)),
-        roles = List(
-          (RoleId("support"), Map("en" -> "Support"), List(read)),
-          (ChallengeSettingsRecord.DefaultRoleId, Map("en" -> "User"), List(account)),
-        ),
-      )
-      val env = new Env(builtInAccess = catalog)
+    test("createTenant seeds the built-in permissions and roles of a tenant that has no settings yet") {
+      val env = new Env()
 
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
-        _ <- env.permissionRepository.findPermission.succeedsWith(None)
-        _ <- env.permissionRepository.createPermission.succeedsWith(())
-        _ <- env.roleRepository.findRole.succeedsWith(None)
-        _ <- env.roleRepository.createRole.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
         _ <- env.service.createTenant(createRequest)
-      yield assertTrue(
-        env.permissionRepository.createPermission.calls ==
-          List(
-            (tenant1, read, Map("en" -> "View users"), Set(endpoint)),
-            (tenant1, account, Map("en" -> "Own account"), Set.empty[ResourceEndpointId]),
-          ),
-        env.roleRepository.createRole.calls ==
-          List(
-            (tenant1, RoleId("support"), Map("en" -> "Support"), List(read), true),
-            (tenant1, ChallengeSettingsRecord.DefaultRoleId, Map("en" -> "User"), List(account), true),
-          ),
-      )
-    },
-    test("createTenant leaves a built-in permission and role that the tenant already has as it is") {
-      val read = Permission("users:read")
-      val catalog = BuiltInAccess(
-        permissions = List((read, Map("en" -> "View users"), Set.empty)),
-        roles = List((RoleId("support"), Map("en" -> "Support"), List(read))),
-      )
-      val env = new Env(builtInAccess = catalog)
-      val permission = PermissionRecord(tenant1, read, Map("en" -> "edited"), Set.empty)
-      val role = RoleRecord(RoleId("support"), tenant1, Map("en" -> "edited"), Set.empty, active = false)
-
-      for
-        _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
-        _ <- env.repository.createTenant.succeedsWith(())
-        _ <- env.permissionRepository.findPermission.succeedsWith(Some(permission))
-        _ <- env.roleRepository.findRole.succeedsWith(Some(role))
-        _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
-        _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())
-        _ <- env.service.createTenant(createRequest)
-      yield assertTrue(
-        env.permissionRepository.createPermission.calls.isEmpty,
-        env.permissionRepository.upsertPermission.calls.isEmpty,
-        env.roleRepository.createRole.calls.isEmpty,
-        env.roleRepository.upsertRole.calls.isEmpty,
-      )
+      yield assertTrue(env.builtInAccessService.seedMissing.calls == List(tenant1))
     },
     test("createTenant refuses a different profile for a tenant that already has settings, changing nothing") {
       val env = new Env()
@@ -285,6 +236,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.failsWith(
           ChallengeSettingsService.ValidationError.SecurityProfileFixed(tenant1.toString),
@@ -297,12 +249,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
     },
     // A retry that finishes a half-made tenant names the profile again, or nothing at all.
     test("createTenant for a tenant that already has settings leaves its settings, roles and permissions as they are") {
-      val read = Permission("users:read")
-      val catalog = BuiltInAccess(
-        permissions = List((read, Map("en" -> "View users"), Set.empty)),
-        roles = List((RoleId("support"), Map("en" -> "Support"), List(read))),
-      )
-      val env = new Env(builtInAccess = catalog)
+      val env = new Env()
 
       for
         _ <- env.challengeSettingsService.getSettings.succeedsWith(Some(settingsOf(SecurityProfile.standard)))
@@ -310,10 +257,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.service.createTenant(createRequest)
       yield assertTrue(
         env.challengeSettingsService.upsertSettings.calls.isEmpty,
-        env.permissionRepository.createPermission.calls.isEmpty,
-        env.permissionRepository.upsertPermission.calls.isEmpty,
-        env.roleRepository.createRole.calls.isEmpty,
-        env.roleRepository.upsertRole.calls.isEmpty,
+        env.builtInAccessService.seedMissing.calls.isEmpty,
       )
     },
     test("getTenantSummaries reads each tenant's profile and signing key off the settings cache") {
@@ -375,6 +319,7 @@ object TenantServiceSpec extends ZIOSpecDefault, ZIOStubs:
         _ <- env.edgeGroupRepository.find.succeedsWith(Some(EdgeGroupRecord(group, EdgeGroupKind.FirstParty)))
         _ <- env.challengeSettingsService.getSettings.succeedsWith(None)
         _ <- env.repository.createTenant.succeedsWith(())
+        _ <- env.builtInAccessService.seedMissing.succeedsWith(())
         _ <- env.repository.updateTenant.succeedsWith(())
         _ <- env.jwksRepository.getAll.succeedsWith(Vector.empty)
         _ <- env.challengeSettingsService.upsertSettings.succeedsWith(())

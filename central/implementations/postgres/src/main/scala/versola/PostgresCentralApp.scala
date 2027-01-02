@@ -74,7 +74,7 @@ import versola.central.configuration.partners.{
 }
 import versola.central.configuration.permissions.{PermissionController, PermissionRepository, PermissionService}
 import versola.central.configuration.resources.{ResourceController, ResourceRepository, ResourceService}
-import versola.central.configuration.roles.{RoleController, RoleRecord, RoleRepository, RoleService}
+import versola.central.configuration.roles.{BuiltInAccessService, RoleController, RoleRecord, RoleRepository, RoleService}
 import versola.central.configuration.scopes.{OAuthScopeRepository, OAuthScopeService, ScopeController}
 import versola.central.configuration.sync.{CacheSyncRepository, CacheSyncService}
 import versola.central.configuration.system.{SystemSettingsController, SystemSettingsRepository, SystemSettingsService}
@@ -425,8 +425,9 @@ object PostgresCentralApp extends VersolaApp("central"):
       EdgeCertificateIssuer.live >++>
       ClientCertificateService.live >++>
       ClientEstService.live >++>
-      BootstrapService.live >++>
       ZLayer.succeed(BootstrapService.builtInAccess) >++>
+      BuiltInAccessService.live >++>
+      BootstrapService.live >++>
       TenantService.live >++>
       PermissionService.live >++>
       ResourceService.live >++>

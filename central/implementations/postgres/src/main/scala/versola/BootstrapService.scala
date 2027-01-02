@@ -44,9 +44,9 @@ import versola.central.configuration.forms.{BackendProperty, BooleanProperty, Fo
 import versola.central.configuration.jwks.{JwksKeyGeneration, JwksRecord, JwksRepository}
 import versola.central.configuration.locales.{LocaleRecord, LocaleRepository}
 import versola.central.configuration.metadata.ServerMetadataRepository
-import versola.central.configuration.permissions.{Permission, PermissionRepository}
+import versola.central.configuration.permissions.Permission
 import versola.central.configuration.resources.{ResourceConflict, ResourceEndpointId, ResourceEndpointRecord, ResourceId, ResourceRepository}
-import versola.central.configuration.roles.{BuiltInAccess, RoleGrantGuard, RoleId, RoleRepository}
+import versola.central.configuration.roles.{BuiltInAccess, BuiltInAccessService, RoleGrantGuard, RoleId, RoleRepository}
 import versola.central.configuration.scopes.{Claim, OAuthScopeRepository, ScopeToken}
 import versola.central.configuration.system.{SystemSettingsRecord, SystemSettingsRepository}
 import versola.central.configuration.tenants.{TenantId, TenantRepository}
@@ -1342,18 +1342,23 @@ object BootstrapService:
         finally source.close()
 
   val live: ZLayer[
-    TenantRepository & PermissionRepository & OAuthScopeRepository & RoleRepository & OtpChallengeRepository & ChallengeSettingsRepository & SystemSettingsRepository & ThemeRepository & LocaleRepository & FormRepository & OAuthClientRepository & OAuthClientService & ClientCertificateService & ChallengeSettingsService & AuthorizationPresetRepository & EdgeRepository & ResourceRepository & JwksRepository & ServerMetadataRepository & UserRepository & CentralConfig & SecurityService & SecureRandom & EnvName & AuditEvents,
+    TenantRepository & OAuthScopeRepository & RoleRepository & OtpChallengeRepository & ChallengeSettingsRepository & SystemSettingsRepository & ThemeRepository & LocaleRepository & FormRepository & OAuthClientRepository & OAuthClientService & ClientCertificateService & ChallengeSettingsService & AuthorizationPresetRepository & EdgeRepository & ResourceRepository & JwksRepository & ServerMetadataRepository & UserRepository & CentralConfig & SecurityService & SecureRandom & EnvName & AuditEvents & BuiltInAccessService,
     Throwable,
     BootstrapService,
   ] =
-    ZLayer.fromFunction(Collaborators(_, _, _)) >+>
-      ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)) >++>
+    ZLayer.fromFunction(Collaborators(_, _, _, _)) >+>
+      ZLayer.fromFunction(Impl(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)) >++>
       ZLayer(ZIO.serviceWithZIO[BootstrapService](_.bootstrap)) >++>
       ZLayer(refreshCachesAfterBootstrap)
 
-  /** The two services that register a client, and the audit log the first run is recorded in, as one dependency:
-    * `ZLayer.fromFunction` takes at most 22, which [[Impl]] would otherwise exceed. */
-  private final case class Collaborators(clients: OAuthClientService, certificates: ClientCertificateService, audit: AuditEvents)
+  /** The two services that register a client, the audit log the first run is recorded in, and the built-in permissions and roles, as
+    * one dependency: `ZLayer.fromFunction` takes at most 22, which [[Impl]] would otherwise exceed. */
+  private final case class Collaborators(
+      clients: OAuthClientService,
+      certificates: ClientCertificateService,
+      audit: AuditEvents,
+      builtInAccess: BuiltInAccessService,
+  )
 
   /** Reloads the two caches built before bootstrap -- it registers central-admin through
     * OAuthClientService, which reads challenge settings -- so they loaded before the seed, and
@@ -1366,7 +1371,6 @@ object BootstrapService:
 
   private final class Impl(
       tenantRepo: TenantRepository,
-      permissionRepo: PermissionRepository,
       scopeRepo: OAuthScopeRepository,
       roleRepo: RoleRepository,
       otpTemplateRepo: OtpChallengeRepository,
@@ -1415,7 +1419,8 @@ object BootstrapService:
           tenants <- tenantRepo.getAll
           _ <- ZIO.unless(tenants.exists(_.id == tenantId)):
             tenantRepo.createTenant(tenantId, "Default", None) *> recordCreated("tenant", tenantId)
-          _ <- seedPermissions(tenantId)
+          // the other tenants too: an endpoint a release adds to a permission reaches the administrators of all of them
+          _ <- clientServices.builtInAccess.convergePermissions(tenantId)
           _ <- seedScopes(tenantId)
           _ <- seedRoles(tenantId)
           _ <- seedRegistrationRole(tenantId)
@@ -1440,10 +1445,6 @@ object BootstrapService:
           _ <- seedMetadata(config)
         yield ()
       }.unit
-
-    private def seedPermissions(tenantId: TenantId): Task[Unit] =
-      ZIO.foreachDiscard(permissionCatalog): (perm, desc, endpoints) =>
-        permissionRepo.upsertPermission(tenantId, perm, desc, endpoints)
 
     private def seedScopes(tenantId: TenantId): Task[Unit] =
       ZIO.foreachDiscard(scopeCatalog): scope =>

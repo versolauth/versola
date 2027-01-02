@@ -25,8 +25,10 @@ import versola.central.configuration.clients.{
 }
 import versola.central.configuration.edges.{EdgeGroup, EdgeGroupId}
 import versola.central.configuration.forms.FormPreviews
+import versola.central.configuration.permissions.Permission
 import versola.central.configuration.roles.RoleGrantGuard
 import versola.central.configuration.scopes.ScopeToken
+import versola.central.configuration.tenants.TenantId
 import versola.central.configuration.themes.{ThemeRecord, ThemeRepository}
 import versola.central.configuration.{InjectRule, InjectTarget}
 import versola.central.{CentralConfig, TestClients}
@@ -604,7 +606,6 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
       )
     },
     test("the routes that change how a user signs in are users:credentials, not users:manage, and the default roles that could call them still can") {
-      import versola.central.configuration.permissions.Permission
       val credentials = Set(endpointId("PATCH", "/users"), endpointId("DELETE", "/users/passkeys"), endpointId("POST", "/users/password/reset"))
       def grantedBy(permission: String) =
         BootstrapService.permissionCatalog.find(_._1 == Permission(permission)).map(_._3).getOrElse(Set.empty)
