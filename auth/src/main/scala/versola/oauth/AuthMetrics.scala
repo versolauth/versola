@@ -18,6 +18,7 @@ object AuthMetrics:
   private val conversationCompletedTotal = Metric.counter("auth_conversation_completed_total")
   private val conversationStepTotal = Metric.counter("auth_conversation_step_total")
   private val movedAnswersTotal = Metric.counter("auth_moved_answers_total")
+  private val clientCertificateRelayTotal = Metric.counter("auth_client_certificate_relay_total")
   private val movedOutChangedTotal = Metric.counter("auth_moved_out_changed_total")
   private val moveRowsLeftOutTotal = Metric.counter("auth_move_rows_left_out_total")
   private val refreshTokenReboundTotal = Metric.counter("auth_refresh_token_rebound_total")
@@ -32,6 +33,14 @@ object AuthMetrics:
     * of `token`, `userinfo`, `revoke`, `introspect`, `authorize`, `logout` (the last two for a session cookie). Its rate says how many clients still call the cell a user left. */
   def movedAnswered(endpoint: String): UIO[Unit] =
     movedAnswersTotal.tagged(label("endpoint", endpoint)).increment
+
+  /** A request that named a client certificate in `Client-Cert`: `outcome` is `accepted` or why the certificate was not taken (a closed
+    * set, `RelayedCertificates`), `edge` the edge that relayed it, `unknown` when the caller was not one. `accepted` says the certificate
+    * was taken from the edge, not that the endpoint then served the client. `outside_relay_path` is the field on an endpoint clients
+    * reach directly. A rate of anything but `accepted` and `client_certificate_untrusted` means an edge is relaying without what it
+    * needs, or something that is not an edge is trying. */
+  def clientCertificateRelayed(edge: String, outcome: String): UIO[Unit] =
+    clientCertificateRelayTotal.tagged(Set(MetricLabel("edge", edge), MetricLabel("outcome", outcome))).increment
 
   /** A user's move was completed here although their rows had changed since the export that travelled: what was written in between
     * did not move with them. Rare; any is worth looking at. */

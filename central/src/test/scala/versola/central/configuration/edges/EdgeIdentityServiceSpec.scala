@@ -73,7 +73,7 @@ object EdgeIdentityServiceSpec extends ZIOSpecDefault, ZIOStubs:
     def hashes: UIO[Set[String]] = state.get.map(_.keySet)
 
   private class InMemoryCertificates(state: Ref[Vector[(EdgeId, String)]]) extends EdgeCertificateRepository:
-    override def record(edgeId: EdgeId, serial: String, notAfter: Instant, issuedAt: Instant): Task[Unit] =
+    override def record(edgeId: EdgeId, serial: String, notBefore: Instant, notAfter: Instant, issuedAt: Instant): Task[Unit] =
       state.update(_ :+ (edgeId -> serial))
 
     override def latest: Task[Map[EdgeId, EdgeCertificateRepository.Issued]] = ZIO.succeed(Map.empty)
@@ -105,9 +105,11 @@ object EdgeIdentityServiceSpec extends ZIOSpecDefault, ZIOStubs:
       issuer: ClientCertificateIssuer = honestIssuer,
       config: CentralConfig = TestCentralConfig.config,
       partnerStatus: PartnerStatus = PartnerStatus.Active,
+      boundOf: Map[EdgeId, Instant] = Map.empty,
   ):
     val edgeService = stub[EdgeService]
     val partners = stub[PartnerRegistry]
+    val relays = stub[ClientCertificateRelayRepository]
     val tokens = InMemoryTokens(Unsafe.unsafe(Ref.unsafe.make(Map.empty[String, (EdgeId, Instant, Boolean)])(using _)))
     val certificates = InMemoryCertificates(Unsafe.unsafe(Ref.unsafe.make(Vector.empty[(EdgeId, String)])(using _)))
     val audit = RecordedAudit.unsafe
@@ -116,6 +118,7 @@ object EdgeIdentityServiceSpec extends ZIOSpecDefault, ZIOStubs:
       for
         _ <- edgeService.find.returnsZIO(id => ZIO.succeed(edges.find(_.id == id)))
         _ <- edgeService.getAllEdges.succeedsWith(edges.toVector)
+        _ <- relays.findBound.returnsZIO(id => ZIO.succeed(boundOf.get(id)))
         _ <- partners.findByGroup.returnsZIO(group => ZIO.succeed(Some(partnerRecord(group, partnerStatus))))
         random <- ZIO.service[SecureRandom]
       yield EdgeIdentityService.Impl(
@@ -128,6 +131,7 @@ object EdgeIdentityServiceSpec extends ZIOSpecDefault, ZIOStubs:
         audit,
         partners,
         throttle,
+        relays,
       )
 
   private def partnerRecord(group: EdgeGroupId, status: PartnerStatus) = PartnerRecord(
@@ -229,6 +233,37 @@ object EdgeIdentityServiceSpec extends ZIOSpecDefault, ZIOStubs:
         withoutPemMaterial(recorded.head, csr, identity.chain),
         onlyKnownMembers(recorded.head),
       )
+    },
+    test("an edge whose certificates may not be older than a set time renews only with a certificate from that time on") {
+      val edge = edgeRecord(edgeId)
+      val bound = Instant.parse("2026-12-30T10:00:00Z")
+      val env = Env(
+        List(edge),
+        boundOf = Map(edgeId -> bound),
+      )
+      for
+        service <- env.service
+        older <- csrFor(edge).flatMap(service.renew(edgeId, _, presentedNotBefore = Some(bound.minusSeconds(1)))).flip
+        unseen <- csrFor(edge).flatMap(service.renew(edgeId, _)).flip
+        atBound <- csrFor(edge).flatMap(service.renew(edgeId, _, presentedNotBefore = Some(bound))).exit
+        newer <- csrFor(edge).flatMap(service.renew(edgeId, _, presentedNotBefore = Some(bound.plusSeconds(3600)))).exit
+        denied <- env.audit.drafts.map(_.filter(_.outcome == AuditOutcome.denied))
+      yield assertTrue(
+        older.isInstanceOf[EdgeIdentityService.Refused],
+        unseen.isInstanceOf[EdgeIdentityService.Refused],
+        atBound.isSuccess,
+        newer.isSuccess,
+        // refused for this reason and no other
+        denied.map(_.reason) == Vector(Some(CertReasons.CertificateTooOld), Some(CertReasons.CertificateTooOld)),
+      )
+    },
+    test("an edge with no such time renews whatever certificate it shows") {
+      val edge = edgeRecord(edgeId)
+      val env = Env(List(edge))
+      for
+        service <- env.service
+        renewed <- csrFor(edge).flatMap(service.renew(edgeId, _, presentedNotBefore = Some(Instant.EPOCH))).exit
+      yield assertTrue(renewed.isSuccess)
     },
     test("renewing records cert.renewed by that edge, and a request that names another edge is recorded as denied") {
       val edge = edgeRecord(edgeId)

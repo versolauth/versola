@@ -18,6 +18,7 @@ object ExtraService:
   // Specs' upstream stubs: 9105-9120 (`UpstreamPort` of each spec). Extra services (PORT/DPORT/MPORT, APORT):
   //   9013-9019 ConfigSnapshotColdStartSpec   9021-9030 AntifraudFixture   9035-9037 RevocationFeedFlowSpec
   //   9045-9047 EdgeGroupCertificateSpec   9121-9123 and 9131-9133 PartnerEdgeFixture   9141-9143 EdgePlaintextInternalUrlSpec
+  //   9151-9153 CellClientCertificateRelaySpec
   private val StartTimeout = 4.minutes
 
   /** @param readinessUrl the diagnostics port's `/readiness`. */

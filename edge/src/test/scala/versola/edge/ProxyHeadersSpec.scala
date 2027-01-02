@@ -88,6 +88,32 @@ object ProxyHeadersSpec extends ZIOSpecDefault:
     },
   )
 
+  private val toResourceTests = List(
+    test("drops Client-Cert and Client-Cert-Chain a caller sent, whatever the case of their names, and keeps the rest") {
+      val result = ProxyHeaders.toResource(
+        headers(
+          "Client-Cert" -> ":AAAA:",
+          "client-cert-chain" -> ":AAAA:",
+          "CLIENT-CERT" -> ":BBBB:",
+          "X-Kept" -> "3",
+          "Client-Certificate-Id" -> "7",
+        ),
+        None,
+      )
+      assertTrue(names(result) == Set("x-kept", "client-certificate-id"))
+    },
+    test("is otherwise what any upstream is sent: forwarding fields replaced by edge's own") {
+      def fields(result: Headers) = result.iterator.map(header => header.headerName.toLowerCase -> header.renderedValue).toList
+      val sent = headers((forwarding ++ connectionSpecific ++ endToEnd)*)
+      assertTrue(fields(ProxyHeaders.toResource(sent, Some("203.0.113.7"))) == fields(ProxyHeaders.toUpstream(sent, Some("203.0.113.7"))))
+    },
+    // the relay to a cell adds the field itself after this, and the pages of the issuer are not a resource
+    test("the fields are not dropped on the way to the issuer, where edge decides them itself") {
+      val result = ProxyHeaders.toUpstream(headers("Client-Cert" -> ":AAAA:", "X-Kept" -> "3"), None)
+      assertTrue(names(result) == Set("client-cert", "x-kept"))
+    },
+  )
+
   private val toCallerTests = List(
     test("drops the connection-specific and forwarding fields of what the resource answered") {
       val result = ProxyHeaders.toCaller(headers((connectionSpecific ++ forwarding ++ endToEnd)*))
@@ -105,5 +131,6 @@ object ProxyHeadersSpec extends ZIOSpecDefault:
 
   def spec = suite("ProxyHeaders")(
     suite("toUpstream")(toUpstreamTests*),
+    suite("toResource")(toResourceTests*),
     suite("toCaller")(toCallerTests*),
   )

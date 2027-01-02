@@ -105,9 +105,11 @@ info:
       Central revokes nothing for a partner (no sessions, refresh tokens or access tokens): a partner ends sessions on its own
       edges. `GET /edge/partner/audit` shows the operator's events about the
       partner (an approval, a suspension) without the administrator's id, address or browser, and nobody's node or trace.
-      Deleting an edge of a partner does **not** revoke the certificate it holds: it names the group, so it keeps
-      authenticating the group's clients at auth until it expires (`edge-certificates.partner-validity`); suspending the
-      partner is what makes it useless there, since auth no longer knows the partner's clients. A first-party edge is refused there (`401`
+      Deleting an edge of a partner puts the certificates central issued to it out of use (see
+      `PUT /configuration/edges/certificates-not-before`): a cell that knows the bound no longer takes them. A cell that
+      does not (an older build, or one without `edge-trusted-certificates`) keeps taking the certificate, which names the
+      group, for the group's clients until it expires (`edge-certificates.partner-validity`); suspending the
+      partner makes it useless there too, since auth no longer knows the partner's clients. A first-party edge is refused there (`401`
       `edge_group_first_party`), an edge of a group no partner points at too (`401`), and a suspended partner's edge
       everywhere, `POST /edge/certificate/renew` included (`403` `partner_suspended`). Refusals of the service are
       `400`, `404` and `409` with a `text/plain` reason, as on this document's partner routes.
@@ -3686,6 +3688,110 @@ paths:
         '404':
           description: No edge is registered under that id.
 
+  /configuration/edges/client-certificate-relay:
+    get:
+      tags: [Edges]
+      summary: Read which edges relay client certificates
+      description: |
+        With several cells, an edge can end the mutual TLS of clients that authenticate with a certificate (RFC 8705) and hand the
+        certificate to the user's cell (RFC 9440 `Client-Cert`). A cell takes a relayed certificate only from an edge listed here with
+        `relaysClientCertificates: true`, and only for a client of a tenant that the edge's group serves and that names no
+        certificate header of its own proxy (`mtlsCertificateHeader`). An edge of the operator relays unless the permission was
+        withdrawn from it (`PUT`); an edge of a partner's group never does. None of it does anything on a cell that does not name
+        the issuer of edge certificates (`mutual-tls.edge-trusted-certificates`).
+      operationId: getClientCertificateRelay
+      responses:
+        '200':
+          description: Every registered edge and every id a certificate bound or a decision is held for.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClientCertificateRelay'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      tags: [Edges]
+      summary: Decide whether an edge may relay client certificates
+      description: |
+        `relaysClientCertificates: false` withdraws the permission of one edge of the operator to hand client certificates to
+        cells, `true` gives it back. An edge nothing was stored for relays if it is the operator's. The decision belongs to
+        the id: it stays when the edge is deleted and holds for an edge registered under the same id later. Only an edge of the operator
+        can be permitted (`422` for an edge of a partner's group). Cells pick a change up with their next refresh of the edge registry.
+      operationId: setEdgeClientCertificateRelay
+      parameters:
+        - $ref: '#/components/parameters/EdgeIdQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetEdgeClientCertificateRelay'
+      responses:
+        '204':
+          description: Stored.
+        '400':
+          description: The body is not the object above, or `edgeId` is missing.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No edge is registered under that id.
+        '422':
+          description: The edge cannot be permitted to relay (it belongs to a partner's group). The body says why, as text.
+  /configuration/edges/certificates-not-before:
+    put:
+      tags: [Edges]
+      summary: Put the older certificates of an edge out of use
+      description: |
+        Sets a bound for the certificates that name this edge id: one that starts to be valid before the bound is not renewed by
+        central, and a cell that names the edge CA (`mutual-tls.edge-trusted-certificates`) no longer takes it as the edge's (for
+        relaying, `/userinfo` and the revocation feed) nor as the credential of a client the edge fronts. For an edge of either
+        kind. Use it after the edge's key may have leaked: replace the edge's signing key and enrol the edge again first, then
+        send `fromLatestCertificate: true`, which puts the bound at the start of the certificate central issued last, so that
+        one stays and every earlier one is out. `notBefore` gives the instant instead; it is refused (`422`) when it is in the
+        future or later than the start of the latest certificate, since the edge's own certificate would stop counting.
+        `remove: true` takes the bound away: every unexpired certificate that names the edge counts again. Exactly one of the
+        three fields is given.
+
+        The bound belongs to the id: it stays when the edge is deleted, and deleting an edge sets it past the last
+        certificate issued to that edge, so a certificate of the deleted edge does not count for an edge registered under the
+        same id later. A cell applies a bound with its next refresh of the edge registry, and only a cell on a version that
+        knows bounds applies one. The edge's own calls to central other than certificate renewal are not held to the bound:
+        they need the edge's signing key as well.
+      operationId: setEdgeCertificatesNotBefore
+      parameters:
+        - $ref: '#/components/parameters/EdgeIdQuery'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notBefore: { type: string, format: date-time }
+                fromLatestCertificate: { type: boolean }
+                remove: { type: boolean }
+      responses:
+        '204':
+          description: The bound was removed, or there was none.
+        '200':
+          description: The bound as stored.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificatesNotBefore]
+                properties:
+                  certificatesNotBefore: { type: string, format: date-time }
+        '400':
+          description: None or more than one of `notBefore`, `fromLatestCertificate` and `remove` was given, or `edgeId` is missing.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No edge is registered under that id.
+        '422':
+          description: |
+            The bound would put the edge's newest certificate out of use, or central has no record of when the latest certificate
+            starts (it was issued by an earlier version). The body says why, as text.
   /configuration/edges/policies:
     get:
       tags: [Edges]
@@ -5536,8 +5642,8 @@ components:
             RFC 8705 §2 mutual-TLS client authentication. `null` registers none, which is what
             a client authenticating by secret or by client assertion sends. Held to agree with
             `authMethod`: a credential the method does not read is one nothing would check.
-            Refused for a tenant whose proxy terminates no mutual TLS (§6.5) - there would be
-            no certificate to match it against.
+            Refused for a tenant that names no certificate header of its proxy (§6.5) and is not served
+            by a group of the operator's edges - there would be no certificate to match it against.
         certificateBoundAccessTokens:
           type: boolean
           description: |
@@ -5622,7 +5728,7 @@ components:
             under `/.well-known/est/` and issued by central from the CA behind `client-certificates` with the key
             the client generated: it holds no certificate at registration. Needs `authMethod`
             `tls_client_auth`; the client is registered by `mtlsAuth`, or by `CN=<client>,OU=<tenant>,O=Versola`
-            where it names none, and its tenant has to set `mtlsCertificateHeader`. Create a token with
+            where it names none, and its tenant has to set `mtlsCertificateHeader` or be served by a group of the operator's edges. Create a token with
             `POST /configuration/clients/est/enrollment-tokens`, then the client enrols with it. Defaults to
             `false`. Mutually exclusive with `issueEdgeClientCertificate`, `enrollEdgeClientCertificate` and
             supplying a certificate.
@@ -5739,8 +5845,8 @@ components:
             RFC 8705 §2 mutual-TLS client authentication. `null` registers none, which is what
             a client authenticating by secret or by client assertion sends. Held to agree with
             `authMethod`: a credential the method does not read is one nothing would check.
-            Refused for a tenant whose proxy terminates no mutual TLS (§6.5) - there would be
-            no certificate to match it against.
+            Refused for a tenant that names no certificate header of its proxy (§6.5) and is not served
+            by a group of the operator's edges - there would be no certificate to match it against.
         issueEdgeClientCertificate:
           type: boolean
           description: |
@@ -5840,8 +5946,8 @@ components:
             RFC 8705 §2 mutual-TLS client authentication. `null` registers none, which is what
             a client authenticating by secret or by client assertion sends. Held to agree with
             `authMethod`: a credential the method does not read is one nothing would check.
-            Refused for a tenant whose proxy terminates no mutual TLS (§6.5) - there would be
-            no certificate to match it against.
+            Refused for a tenant that names no certificate header of its proxy (§6.5) and is not served
+            by a group of the operator's edges - there would be no certificate to match it against.
         certificateBoundAccessTokens:
           type: boolean
           description: |
@@ -5879,7 +5985,7 @@ components:
             under `/.well-known/est/` and issued by central from the CA behind `client-certificates` with the key
             the client generated: it holds no certificate at registration. Needs `authMethod`
             `tls_client_auth`; the client is registered by `mtlsAuth`, or by `CN=<client>,OU=<tenant>,O=Versola`
-            where it names none, and its tenant has to set `mtlsCertificateHeader`. Create a token with
+            where it names none, and its tenant has to set `mtlsCertificateHeader` or be served by a group of the operator's edges. Create a token with
             `POST /configuration/clients/est/enrollment-tokens`, then the client enrols with it. Defaults to
             `false`. Mutually exclusive with `issueEdgeClientCertificate`, `enrollEdgeClientCertificate` and
             supplying a certificate.
@@ -7418,7 +7524,9 @@ components:
           type: [string, 'null']
           description: >-
             Header this tenant's reverse proxy sets with the client certificate it terminated
-            mTLS for. Null means the proxy does not terminate mTLS for this tenant.
+            mTLS for. Null means the proxy does not terminate mTLS for this tenant: its client certificates
+            are then taken from the operator's edges that serve it, where those relay them. A tenant that
+            names a header takes them from that header only.
         mtlsCertificateEncoding:
           $ref: '#/components/schemas/MtlsCertificateEncoding'
         signingKeyId:
@@ -9636,6 +9744,39 @@ components:
           $ref: '#/components/schemas/ClientId'
         rateLimit:
           $ref: '#/components/schemas/DeclaredRateLimit'
+    ClientCertificateRelay:
+      type: object
+      required: [edges]
+      properties:
+        edges:
+          type: array
+          items:
+            type: object
+            required: [edgeId, registered, relaysClientCertificates, decided]
+            properties:
+              edgeId: { type: string }
+              registered:
+                type: boolean
+                description: Whether an edge is registered under the id now. A bound outlives the edge it was set for.
+              relaysClientCertificates:
+                type: boolean
+                description: Whether the edge hands client certificates to cells now. True of an edge of the operator unless the permission was withdrawn; false of a partner's edge and of an id no edge is registered under.
+              decided:
+                type: boolean
+                description: Whether a decision is stored for this edge (`PUT`). False means the default applies.
+              certificatesNotBefore:
+                type: string
+                format: date-time
+                description: The bound on the certificates that name this id, if one is set.
+              latestCertificateNotBefore:
+                type: string
+                format: date-time
+                description: When the certificate central last issued to the edge starts to be valid. Absent when none was issued, or by an earlier version.
+    SetEdgeClientCertificateRelay:
+      type: object
+      required: [relaysClientCertificates]
+      properties:
+        relaysClientCertificates: { type: boolean }
     EdgePolicies:
       type: object
       required: [edgeId]

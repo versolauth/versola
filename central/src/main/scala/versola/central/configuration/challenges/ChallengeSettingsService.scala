@@ -1,10 +1,11 @@
 package versola.central.configuration.challenges
 
 import versola.central.CentralConfig
+import versola.central.configuration.edges.{EdgeGroupKind, EdgeGroupRepository}
 import versola.central.configuration.jwks.{JwksRepository, SigningKeyReferences}
 import versola.central.configuration.roles.RoleRepository
 import versola.central.configuration.sync.{SyncEvent, SyncOps}
-import versola.central.configuration.tenants.TenantId
+import versola.central.configuration.tenants.{TenantId, TenantRepository}
 import versola.util.{JWT, ReloadingCache}
 import zio.{Scope, Task, UIO, ZIO, ZLayer}
 
@@ -23,6 +24,15 @@ trait ChallengeSettingsService:
     * bootstrap sets it and registers `central-admin` against it in the same process, before any cache refresh. `None` for a
     * tenant with no settings or no header. */
   def getMtlsCertificateHeader(tenantId: TenantId): Task[Option[String]]
+
+  /** Whether a certificate of the tenant's client can reach a cell through the edges that serve the tenant: the other place,
+    * besides [[getMtlsCertificateHeader]], it can come from. True of a tenant that a group of the operator's own edges serves: a partner's edge never relays. */
+  def acceptsRelayedClientCertificates(tenantId: TenantId): Task[Boolean]
+
+  /** The tenants whose settings name a certificate header of their own proxy, read from the repository: the cells are
+    * told from this which tenants take nothing an edge relays, and a header written a moment ago must not read as
+    * absent, which the cache would allow. */
+  def tenantsWithCertificateHeader: Task[Set[TenantId]]
   def upsertSettings(record: ChallengeSettingsRecord): Task[Unit]
 
   /** Merges `patch` into the tenant's stored settings and writes the result, under the same rules as
@@ -77,7 +87,7 @@ object ChallengeSettingsService:
   case class SettingsNotFound(tenantId: TenantId) extends RuntimeException(s"tenant '$tenantId' has no challenge settings")
 
   def live: ZLayer[
-    ChallengeSettingsRepository & JwksRepository & RoleRepository & Scope & CentralConfig,
+    ChallengeSettingsRepository & JwksRepository & RoleRepository & TenantRepository & EdgeGroupRepository & Scope & CentralConfig,
     Throwable,
     ChallengeSettingsService,
   ] =
@@ -86,7 +96,7 @@ object ChallengeSettingsService:
         ReloadingCache.make[Vector[ChallengeSettingsRecord]](config.configurationCacheRefreshInterval),
       )
     )
-      >>> ZLayer.fromFunction(Impl(_, _, _, _))
+      >>> ZLayer.fromFunction(Impl(_, _, _, _, _, _))
 
   /** Backs [[SigningKeyReferences]] off the repository rather than this service, so the key
     * service can refuse to delete a key in use while this one validates kids against the
@@ -106,6 +116,8 @@ object ChallengeSettingsService:
       repository: ChallengeSettingsRepository,
       jwksRepository: JwksRepository,
       roleRepository: RoleRepository,
+      tenants: TenantRepository,
+      edgeGroups: EdgeGroupRepository,
   ) extends ChallengeSettingsService:
 
     override def getSettings(tenantId: TenantId): Task[Option[ChallengeSettingsRecord]] =
@@ -119,6 +131,14 @@ object ChallengeSettingsService:
 
     override def getMtlsCertificateHeader(tenantId: TenantId): Task[Option[String]] =
       repository.findByTenant(tenantId).map(_.flatMap(_.mtlsCertificateHeader))
+
+    override def acceptsRelayedClientCertificates(tenantId: TenantId): Task[Boolean] =
+      tenants.getAll.map(_.find(_.id == tenantId).flatMap(_.edgeGroupId)).flatMap:
+        case Some(groupId) => edgeGroups.find(groupId).map(_.exists(_.kind == EdgeGroupKind.FirstParty))
+        case None => ZIO.succeed(false)
+
+    override def tenantsWithCertificateHeader: Task[Set[TenantId]] =
+      repository.getAll.map(_.collect { case settings if settings.mtlsCertificateHeader.isDefined => settings.tenantId }.toSet)
 
     override def getAllSettings: Task[Vector[ChallengeSettingsRecord]] =
       cache.get

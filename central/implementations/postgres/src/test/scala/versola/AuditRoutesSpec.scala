@@ -175,6 +175,8 @@ object AuditRoutesSpec extends ZIOSpecDefault:
         "reject",
         "move",
         "rebalance",
+        "client-certificate-relay",
+        "certificates-not-before",
       )
     // stopping a rebalance is the DELETE of the rebalances: an action of the cell, named so that it is not read as deleting the cell
     if method == Method.DELETE && path == "/configuration/cells/rebalances" then "action:stop-rebalance"

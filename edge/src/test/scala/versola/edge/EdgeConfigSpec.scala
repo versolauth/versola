@@ -389,6 +389,42 @@ object EdgeConfigSpec extends ZIOSpecDefault:
           absent <- validate(None)
         yield assertTrue(bad.isFailure, good.isSuccess, absent.isSuccess)
       },
+      test("the issuer's endpoints over mutual TLS need an edge of the operator and a cell that is not this listener") {
+        def listener(anchors: Option[String], external: String = "https://mtls.idp.example:8443") =
+          EdgeConfig.MutualTls(
+            certificate = "/listener.crt",
+            privateKey = "/listener.key",
+            trustedCertificates = "/anchors.pem",
+            externalUrl = URL.decode(external).toOption.get,
+            issuerTrustedCertificates = anchors,
+          )
+        ZIO.scoped:
+          for
+            directory <- tempDirectory
+            leaf = TestCertificates.generate(subject = "CN=auth.internal,O=Versola,C=KZ")
+            pin <- writeCertificate(directory, "leaf.pem", leaf.certificatePem)
+            native = nativeConfig(pin.toString)
+            on = baseConfig(None).copy(mutualTls = Some(listener(anchors = Some("/client-cas.pem"))))
+            accepted <- validate(on.copy(native = Some(native))).exit
+            partner <- validate(partnerConfig.copy(mutualTls = on.mutualTls)).exit
+            // `native.auth-mutual-tls-url` is https://auth:8083: the same host and port as this listener is a relay to itself
+            self = Some(listener(anchors = Some("/client-cas.pem"), external = "https://AUTH:8083"))
+            toItself <- validate(on.copy(native = Some(native), mutualTls = self)).exit
+            otherPort = Some(listener(anchors = Some("/client-cas.pem"), external = "https://auth:8443"))
+            samehostOtherPort <- validate(on.copy(native = Some(native), mutualTls = otherPort)).exit
+            // without the client anchors the endpoints are not served and none of it is looked at, on a partner's edge too
+            offSameName = Some(listener(anchors = None, external = "https://auth:8083"))
+            off <- validate(baseConfig(None).copy(native = Some(native), mutualTls = offSameName)).exit
+            partnerOff <- validate(partnerConfig.copy(mutualTls = Some(listener(anchors = None)))).exit
+          yield assertTrue(
+            accepted.isSuccess,
+            partner.isFailure,
+            toItself.isFailure,
+            samehostOtherPort.isSuccess,
+            off.isSuccess,
+            partnerOff.isSuccess,
+          )
+      },
       test("refuses a certificate authority named as the trust anchor") {
         ZIO.scoped:
           for

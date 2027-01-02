@@ -77,6 +77,9 @@ object Observability:
 
   def setIp(ip: String): UIO[Unit] = updateAuth(_.copy(ip = Some(ip)))
 
+  /** The edge that relayed the client certificate the request is answered by. */
+  def setRelayedBy(edgeId: String): UIO[Unit] = updateAuth(_.copy(relayedBy = Some(edgeId)))
+
   /** `jti` of the access token issued by the request. */
   def setToken(jti: String): UIO[Unit] = updateAuth(_.copy(token = Some(jti)))
 
@@ -838,6 +841,8 @@ object Observability:
       refreshToken: Option[String],
       /** Prefix of the refresh token consumed by a `refresh_token` grant. */
       previousRefreshToken: Option[String],
+      /** Id of the edge that ended the client's TLS and relayed its certificate, on a relayed endpoint. */
+      relayedBy: Option[String],
   ) derives JsonEncoder
 
   object AuthDetails:
@@ -853,6 +858,7 @@ object Observability:
       token = None,
       refreshToken = None,
       previousRefreshToken = None,
+      relayedBy = None,
     )
 
   /** The antifraud check of a request. `decision` is the action taken (`Allow`, `Block`, `Fake`, ...), `rules` the

@@ -1777,6 +1777,9 @@ object CellSecrets:
          |  private-key          = "${File(edgeMutualTlsDir, "server.key").getAbsolutePath}"
          |  trusted-certificates = "${File(authMutualTlsDir, "ca.crt").getAbsolutePath}"
          |  external-url         = "https://localhost:8083"
+         |  # The issuer's /token, /par, /introspect, /revoke and /userinfo for clients that present a certificate, relayed to
+         |  # the user's cell with the certificate. The anchors are the ones auth's own listener trusts for clients.
+         |  issuer-trusted-certificates = "${File(authMutualTlsDir, "ca.crt").getAbsolutePath}"
          |}
          |""".stripMargin
     else ""

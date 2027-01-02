@@ -201,10 +201,28 @@ object EdgeConfig:
         _ <- refuseNativeWithoutDpop(config)
         _ <- refuseUnusableFeed(config.revocation.feed)
         _ <- refuseMisconfiguredMode(config)
+        _ <- refuseUnusableIssuerEndpoints(config)
         _ <- refuseCentralWithoutMutualTls(config)
         _ <- ZIO.foreachDiscard(config.replicasFrom)(spec => ZIO.fromEither(ReplicaCounter.parse(spec)).mapError(IllegalArgumentException(_)))
       yield config,
     )
+
+  /** The issuer's endpoints on the mutual-TLS listener (served where `mutual-tls.issuer-trusted-certificates` is set) are
+    * refused at startup where they would be served by the wrong party or could not work: on a partner's edge, and where
+    * the address this edge itself calls auth's mutual-TLS listener at (`native.auth-mutual-tls-url`) is this listener's
+    * own, host and port: the edge would then relay to itself. */
+  private def refuseUnusableIssuerEndpoints(config: EdgeConfig): Task[Unit] =
+    def invalid(message: String): Task[Unit] = ZIO.fail(IllegalArgumentException(message))
+    def authority(url: URL): (Option[String], Option[Int]) = (url.host.map(_.toLowerCase), url.portOrDefault)
+    ZIO.foreachDiscard(config.mutualTls.filter(_.issuerTrustedCertificates.isDefined)): mtls =>
+      if config.mode != EdgeMode.FirstParty then
+        invalid("mutual-tls.issuer-trusted-certificates is for an edge of the operator: a partner edge is not in front of the issuer")
+      else if config.native.exists(native => authority(native.authMutualTlsUrl) == authority(mtls.externalUrl)) then
+        invalid(
+          "native.auth-mutual-tls-url names this edge's own mutual-TLS listener (mutual-tls.external-url): with " +
+            "mutual-tls.issuer-trusted-certificates set, the edge would relay to itself. Point it at the cell's own listener",
+        )
+      else ZIO.unit
 
   /** A feed whose numbers cannot work is refused at startup rather than found as a cycle that never completes. */
   private def refuseUnusableFeed(feed: RevocationFeed): Task[Unit] =
@@ -384,12 +402,22 @@ object EdgeConfig:
     * @param externalUrl the address callers reach this listener at, for the operator's own
     *   documentation and tooling; a deployment behind a NAT or a TCP-passthrough load balancer
     *   binds on one address and publishes another.
+    * @param issuerTrustedCertificates PEM path to the anchors of the issuer's clients: what the cells' own mutual-TLS
+    *   listeners trust for clients. Where it is set, this listener also serves the issuer's `/token`, `/par`, `/introspect`,
+    *   `/revoke` and `/userinfo` for clients that authenticate with a certificate or hold a certificate-bound token (RFC
+    *   8705): the edge ends their TLS and relays the certificate to the user's cell (RFC 9440 `Client-Cert`). An edge of
+    *   the operator only. Separate from [[trustedCertificates]] because the listener is shared with `/resources`, whose
+    *   callers are not all clients of the issuer; the handshake's file has to hold both.
+    * @param issuerIntermediateCertificates PEM path to intermediates of client chains: only the leaf of a session reaches
+    *   the application, so a client under an intermediate is validated with these. Path-building material, no anchors.
     */
   case class MutualTls(
       certificate: String,
       privateKey: String,
       trustedCertificates: String,
       externalUrl: URL,
+      issuerTrustedCertificates: Option[String] = None,
+      issuerIntermediateCertificates: Option[String] = None,
   )
 
   case class Security(

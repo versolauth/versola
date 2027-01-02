@@ -479,6 +479,8 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
     partners.getAll.returnsWith(ZIO.succeed(Vector.empty))
     // A tenant is on the standard profile unless a test says otherwise.
     challengeSettingsService.getSecurityProfile.returnsWith(ZIO.succeed(SecurityProfile.standard))
+    // No tenant takes certificates from its edges unless a test says otherwise.
+    challengeSettingsService.acceptsRelayedClientCertificates.returnsWith(ZIO.succeed(false))
 
     /** The tenant terminates mTLS, so an `mtlsAuth` registration is not refused for the lack
       * of somewhere for a certificate to arrive from. */
@@ -1211,6 +1213,23 @@ object OAuthClientServiceSpec extends ZIOSpecDefault, ZIOStubs:
         createCalls == 0,
       )
         .label("RFC 8705 §6.5: nothing would ever look for this client's certificate")
+    },
+    test("registerClient accepts mtlsAuth under a tenant that names no header and takes the certificate from its edges") {
+      val env = new Env()
+
+      for
+        _ <- env.terminatesNoMtls
+        _ <- env.challengeSettingsService.acceptsRelayedClientCertificates.succeedsWith(true)
+        _ <- env.secureRandom.nextBytes.succeedsWith(Array.fill(32)(11.toByte))
+        _ <- env.securityService.encryptAes256.succeedsWith(Array.fill(48)(17.toByte))
+        _ <- env.repository.createClient.succeedsWith(())
+        _ <- env.service.registerClient(createRequest.copy(
+          authMethod = AuthMethod.tls_client_auth,
+          mtlsAuth = Some(MutualTlsAuth.TlsClientAuth(MutualTlsSubjectType.san_dns, "client.example.com")),
+        ))
+        createCalls = env.repository.createClient.times
+      yield assertTrue(createCalls == 1)
+        .label("RFC 8705 §6.5: the edges that serve the tenant hand the certificate over")
     },
     test("registerClient refuses mtlsAuth under a tenant with no challenge settings at all") {
       val env = new Env()

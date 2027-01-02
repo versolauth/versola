@@ -1,5 +1,6 @@
 package versola.edge
 
+import versola.util.ClientCertField
 import versola.util.http.{HandoffForward, MovedReplay}
 import zio.http.{Header, Headers}
 
@@ -37,11 +38,20 @@ object ProxyHeaders:
   private val Control = Set(HandoffForward.Header.toLowerCase, MovedReplay.Header.toLowerCase)
   private val ForwardingPrefix = "x-forwarded-"
 
+  /** The fields a TLS terminator names a client's certificate in (RFC 9440 §2.2, §2.3). */
+  private val ClientCertificate = Set(ClientCertField.Name.toLowerCase, ClientCertField.ChainName.toLowerCase)
+
   /** What the resource is sent: the caller's fields without the connection-specific and forwarding ones, and edge's own address fields. */
   def toUpstream(headers: Headers, clientAddress: Option[String]): Headers =
     val kept = strip(headers)
     clientAddress.fold(kept): address =>
       kept.addHeader(Header.Custom("X-Forwarded-For", address)).addHeader(Header.Custom("X-Real-IP", address))
+
+  /** [[toUpstream]] for a resource behind edge, without `Client-Cert` and `Client-Cert-Chain`. RFC 9440 §2.4 has the proxy that ends TLS
+    * remove what a client sent under these names, and §4 warns that a backend otherwise takes a certificate a client merely claimed.
+    * Edge sets neither for a resource, so a resource never reads one from here. */
+  def toResource(headers: Headers, clientAddress: Option[String]): Headers =
+    Headers(toUpstream(headers, clientAddress).iterator.filterNot(header => ClientCertificate.contains(header.headerName.toLowerCase)).toList)
 
   /** What the caller is handed: the resource's answer without the connection-specific and forwarding fields. */
   def toCaller(headers: Headers): Headers = strip(headers)

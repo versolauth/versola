@@ -57,9 +57,27 @@ trait EdgeIdentityRepositorySpec extends DatabaseSpecBase[EdgeIdentityRepository
         for
           _ <- env.edges.createEdge(edgeId, Some(sampleJwk), true, EdgeGroup.DefaultId, None)
           _ <- env.edges.createEdge(otherEdgeId, Some(sampleJwk), true, EdgeGroup.DefaultId, None)
-          _ <- env.certificates.record(edgeId, "ab12", now.plusSeconds(86400), now)
-          _ <- env.certificates.record(edgeId, "cd34", now.plusSeconds(172800), now.plusSeconds(3600))
-          _ <- env.certificates.record(otherEdgeId, "ef56", now.plusSeconds(86400), now)
+          _ <- env.certificates.record(
+            edgeId = edgeId,
+            serial = "ab12",
+            notBefore = now.minusSeconds(300),
+            notAfter = now.plusSeconds(86400),
+            issuedAt = now,
+          )
+          _ <- env.certificates.record(
+            edgeId = edgeId,
+            serial = "cd34",
+            notBefore = now.plusSeconds(3600).minusSeconds(300),
+            notAfter = now.plusSeconds(172800),
+            issuedAt = now.plusSeconds(3600),
+          )
+          _ <- env.certificates.record(
+            edgeId = otherEdgeId,
+            serial = "ef56",
+            notBefore = now.minusSeconds(300),
+            notAfter = now.plusSeconds(86400),
+            issuedAt = now,
+          )
           latest <- env.certificates.latest
         yield assertTrue(
           latest.keySet == Set(edgeId, otherEdgeId),
@@ -134,9 +152,27 @@ trait EdgeIdentityRepositorySpec extends DatabaseSpecBase[EdgeIdentityRepository
         for
           _ <- env.edges.createEdge(edgeId, Some(sampleJwk), true, EdgeGroup.DefaultId, None)
           _ <- env.tokens.create("hash-1", edgeId, now.plusSeconds(3600))
-          _ <- env.certificates.record(edgeId, "ab12", now.plusSeconds(86400), now)
-          _ <- env.certificates.record(edgeId, "ab12", now.plusSeconds(86400), now)
-          _ <- env.certificates.record(edgeId, "cd34", now.plusSeconds(172800), now.plusSeconds(3600))
+          _ <- env.certificates.record(
+            edgeId = edgeId,
+            serial = "ab12",
+            notBefore = now.minusSeconds(300),
+            notAfter = now.plusSeconds(86400),
+            issuedAt = now,
+          )
+          _ <- env.certificates.record(
+            edgeId = edgeId,
+            serial = "ab12",
+            notBefore = now.minusSeconds(300),
+            notAfter = now.plusSeconds(86400),
+            issuedAt = now,
+          )
+          _ <- env.certificates.record(
+            edgeId = edgeId,
+            serial = "cd34",
+            notBefore = now.plusSeconds(3600).minusSeconds(300),
+            notAfter = now.plusSeconds(172800),
+            issuedAt = now.plusSeconds(3600),
+          )
           _ <- env.edges.deleteEdge(edgeId)
           spent <- env.tokens.consume("hash-1", now)
         yield assertTrue(spent.isEmpty)

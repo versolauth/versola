@@ -47,6 +47,8 @@ import versola.central.configuration.clients.{
 import versola.central.configuration.delivery.{DeliverySettingsController, DeliverySettingsRepository, DeliverySettingsService}
 import versola.central.configuration.details.{AuthorizationDetailTypeController, AuthorizationDetailTypeRepository, AuthorizationDetailTypeService}
 import versola.central.configuration.edges.{
+  ClientCertificateRelayRepository,
+  ClientCertificateRelayService,
   EdgeCertificateIssuer,
   EdgeCertificateRepository,
   EdgeController,
@@ -125,6 +127,7 @@ import versola.configuration.clients.{
 import versola.configuration.delivery.PostgresDeliverySettingsRepository
 import versola.configuration.details.PostgresAuthorizationDetailTypeRepository
 import versola.configuration.edges.{
+  PostgresClientCertificateRelayRepository,
   PostgresEdgeCertificateRepository,
   PostgresEdgeEnrollmentTokenRepository,
   PostgresEdgeGroupRepository,
@@ -191,6 +194,8 @@ object PostgresCentralApp extends VersolaApp("central"):
       TopologyRepository &
       EdgeEnrollmentTokenRepository &
       EdgeCertificateRepository &
+      ClientCertificateRelayRepository &
+      ClientCertificateRelayService &
       PartnerRepository &
       PartnerApprovalRepository &
       PartnerRegistry &
@@ -365,6 +370,7 @@ object PostgresCentralApp extends VersolaApp("central"):
           PostgresAntifraudCellLimitsRepository.live >++>
           PostgresEdgeEnrollmentTokenRepository.live >++>
           PostgresEdgeCertificateRepository.live >++>
+          PostgresClientCertificateRelayRepository.live >++>
           PostgresPartnerRepository.live >++>
           PostgresPartnerApprovalRepository.live >++>
           PostgresFormRepository.live >++>
@@ -436,6 +442,7 @@ object PostgresCentralApp extends VersolaApp("central"):
       AuthorizationDetailTypeService.live >++>
       RoleService.live >++>
       EdgeService.live >++>
+      ClientCertificateRelayService.live >++>
       EdgeGroupService.live >++>
       CellRegistry.live >++>
       // before the topology: it asks the cells what they report of their departures

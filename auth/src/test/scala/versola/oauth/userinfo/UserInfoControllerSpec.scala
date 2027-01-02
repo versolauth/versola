@@ -6,6 +6,7 @@ import com.nimbusds.jose.{JOSEObjectType, JWSAlgorithm}
 import com.nimbusds.jwt.{JWTClaimsSet, SignedJWT}
 import org.scalamock.stubs.Stub
 import versola.auth.TestEnvConfig
+import versola.oauth.client.EdgeRegistrySyncClient.{RegisteredEdge, Registry}
 import versola.oauth.client.OAuthConfigurationService
 import versola.oauth.client.model.ApplicationType
 import versola.oauth.client.model.{AuthMethod, ClientId, OAuthClientRecord, ScopeToken, TenantId}
@@ -14,7 +15,7 @@ import versola.oauth.dpop.DpopService
 import versola.oauth.jwks.JwksService
 import versola.oauth.logout.BackChannelOutbox
 import versola.oauth.model.RefreshToken
-import versola.oauth.mtls.{ClientCertificate, EdgeCertificateTrust}
+import versola.oauth.mtls.{ClientCertificate, EdgeCertificateTrust, RelayedCaller}
 import versola.oauth.revocation.AuthRevocationRepository
 import versola.oauth.revoke.AccessTokenRevocationService
 import versola.oauth.session.model.SessionId
@@ -168,7 +169,8 @@ object UserInfoControllerSpec extends UnitSpecBase:
       oAuthConfigurationSetup: Stub[OAuthConfigurationService] => UIO[Unit] = service =>
         service.find.succeedsWith(Some(client1)) *> service.get.succeedsWith(client1) *>
           service.requireDpopNonce.succeedsWith(false) *>
-          service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms),
+          service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms) *>
+          service.getMtlsCertificateSource.succeedsWith(None),
       // RFC 8705 §3: what the tenant's proxy forwarded for the token's client. `None` is a
       // tenant that forwards nothing, which is what every test of an unbound token is.
       clientAuthenticationSetup: Stub[ClientAuthentication] => UIO[Unit] =
@@ -186,6 +188,9 @@ object UserInfoControllerSpec extends UnitSpecBase:
       // the service over it are the real ones; only the database behind the list is a stub.
       revocations: List[Revocation] = Nil,
       departures: UserDepartures = UserDepartures.none,
+      // The edge that relayed the request with the client's certificate, as the gate of the relayed endpoints sets it.
+      // Only with `dispatchDirectly`: the caller is a property of the request's fiber.
+      relayedBy: Option[RelayedCaller] = None,
   ) =
     test(description) {
       for
@@ -227,7 +232,9 @@ object UserInfoControllerSpec extends UnitSpecBase:
         _ <- oAuthConfigurationSetup(oAuthConfigurationService)
         _ <- clientAuthenticationSetup(clientAuthentication)
 
-        response <- if dispatchDirectly then routes.runZIO(request) else client.batched(request)
+        response <-
+          if !dispatchDirectly then client.batched(request)
+          else relayedBy.fold(routes.runZIO(request))(caller => RelayedCaller.duringForTest(caller)(routes.runZIO(request)))
         verifyResult <- verify(response)
         verifyDpopResult <- verifyDpop(dpopService)
       yield assertTrue(response.status == expectedStatus) && verifyResult && verifyDpopResult
@@ -591,11 +598,15 @@ object UserInfoControllerSpec extends UnitSpecBase:
           uris = List(EdgeIdentityNames.edgeUri("edge-1"), EdgeIdentityNames.groupUri("default")),
         ).certificate
         // Central assigned edge-1 to this client's tenant.
-        val trustingEdges = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Map("edge-1" -> Set(tenantId1))))
+        val trustingEdges =
+          EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Registry.of(Map("edge-1" -> RegisteredEdge.serving(Set(tenantId1))))))
         // The same edge, assigned to some other tenant only; or deleted in central altogether.
         val edgeOfAnotherTenant =
-          EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Map("edge-1" -> Set(TenantId("tenant-b")))))
-        val deletedEdge = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Map.empty))
+          EdgeCertificateTrust.Impl(
+            List(edgeIssuer.certificate),
+            ZIO.succeed(Registry.of(Map("edge-1" -> RegisteredEdge.serving(Set(TenantId("tenant-b")))))),
+          )
+        val deletedEdge = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Registry.empty))
 
         // A client's issuer, trusted by the listener for clients: whatever name it signs into a
         // certificate, it is not the edge issuer.
@@ -616,6 +627,9 @@ object UserInfoControllerSpec extends UnitSpecBase:
           ca = true,
           uris = List(EdgeIdentityNames.edgeUri("edge-1")),
         ).certificate
+
+        def relayedFor(tenants: Set[TenantId]) =
+          RelayedCaller(edgeId = "edge-1", certificate = forgedEdgeName, relayTenantIds = tenants)
 
         def token(jkt: Option[String] = None, x5t: Option[String] = None, scope: Set[ScopeToken] = Set(ScopeToken.OpenId)) =
           createAccessToken(userId1, clientId1, scope, TestEnvConfig.coreConfig, cnfJkt = jkt, cnfX5tS256 = x5t)
@@ -772,6 +786,85 @@ object UserInfoControllerSpec extends UnitSpecBase:
               expectedStatus = Status.Unauthorized,
               edgeTrust = trustingEdges,
               verify = refusedWith("invalid_dpop_proof"),
+            ),
+          ) @@ TestAspect.withLiveClock +
+          // The same edge, but this time it ended the client's TLS and hands over the client's certificate: it speaks for
+          // the connection, not for the token, so nothing is taken on its word.
+          suite("a request an edge relayed with the client's certificate")(
+            userInfoTestCase(
+              description = "serve a token bound to the certificate the edge handed over",
+              request = bearer(token(x5t = Some(boundThumbprint1)), Some(edgeCertificate)),
+              expectedStatus = Status.Ok,
+              setup = _.getUserInfo.succeedsWith(userInfoResponse),
+              edgeTrust = trustingEdges,
+              clientAuthenticationSetup = _.certificateForClient.succeedsWith(Some(clientCertificate)),
+              dispatchDirectly = true,
+              verify = servedSub,
+              relayedBy = Some(relayedFor(Set(tenantId1))),
+            ),
+            userInfoTestCase(
+              description = "refuse a token bound to another certificate than the one handed over",
+              request = bearer(token(x5t = Some(boundThumbprint1)), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              clientAuthenticationSetup = _.certificateForClient.succeedsWith(Some(ClientCertificate.of(forgedEdgeName))),
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_token"),
+              relayedBy = Some(relayedFor(Set(tenantId1))),
+            ),
+            // Over the same certificate a direct call of this edge is vouched for (the suite above); relayed, it is not.
+            userInfoTestCase(
+              description = "not take the edge's word for a key-bound token: without a proof it is refused",
+              request = bearer(token(jkt = Some(boundJkt1)), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_dpop_proof"),
+              relayedBy = Some(relayedFor(Set(tenantId1))),
+            ),
+            userInfoTestCase(
+              description = "refuse a certificate-bound token of a tenant the edge does not relay for",
+              request = bearer(token(x5t = Some(boundThumbprint1)), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              clientAuthenticationSetup = _.certificateForClient.succeedsWith(Some(clientCertificate)),
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_token"),
+              relayedBy = Some(relayedFor(Set(TenantId("tenant-b")))),
+            ),
+            userInfoTestCase(
+              description = "refuse an unbound token of such a tenant too, and read nothing of the user",
+              request = bearer(token(), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_token"),
+              relayedBy = Some(relayedFor(Set.empty)),
+            ),
+            // The cell's own settings of the tenant decide, whatever central's list of relayed tenants says.
+            userInfoTestCase(
+              description = "refuse a token of a tenant that names a certificate header of its own proxy, though the edge relays for it",
+              request = bearer(token(), Some(edgeCertificate)),
+              expectedStatus = Status.Unauthorized,
+              edgeTrust = trustingEdges,
+              oAuthConfigurationSetup = service =>
+                service.find.succeedsWith(Some(client1)) *> service.get.succeedsWith(client1) *>
+                  service.requireDpopNonce.succeedsWith(false) *>
+                  service.getDpopSigningAlgorithms.succeedsWith(deploymentDpopAlgorithms) *>
+                  service.getMtlsCertificateSource.succeedsWith(Some(TestEnvConfig.nginxCertificateSource)),
+              dispatchDirectly = true,
+              verify = refusedWith("invalid_token"),
+              relayedBy = Some(relayedFor(Set(tenantId1))),
+            ),
+            userInfoTestCase(
+              description = "serve an unbound token of a tenant the edge relays for",
+              request = bearer(token(), Some(edgeCertificate)),
+              expectedStatus = Status.Ok,
+              setup = _.getUserInfo.succeedsWith(userInfoResponse),
+              edgeTrust = trustingEdges,
+              dispatchDirectly = true,
+              verify = servedSub,
+              relayedBy = Some(relayedFor(Set(tenantId1))),
             ),
           ) @@ TestAspect.withLiveClock
       },

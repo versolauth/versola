@@ -1,6 +1,7 @@
 package versola.oauth.revocation
 
 import org.scalamock.stubs.Stub
+import versola.oauth.client.EdgeRegistrySyncClient.{RegisteredEdge, Registry}
 import versola.oauth.client.model.TenantId
 import versola.oauth.mtls.EdgeCertificateTrust
 import versola.oauth.revocation.RevocationFeedController.Page
@@ -38,8 +39,8 @@ object RevocationFeedControllerSpec extends UnitSpecBase:
   val plainClient: X509Certificate = TestCertificates.generate().certificate
 
   /** edge-1 is assigned to tenant A only. */
-  val trust = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Map("edge-1" -> Set(tenantA))))
-  val unlistedEdge = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Map.empty))
+  val trust = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Registry.of(Map("edge-1" -> RegisteredEdge.serving(Set(tenantA))))))
+  val unlistedEdge = EdgeCertificateTrust.Impl(List(edgeIssuer.certificate), ZIO.succeed(Registry.empty))
 
   val expiry = Instant.ofEpochSecond(2_000_000_000L)
   val sidRevocation = Revocation(key = RevocationKey.Sid("session-1"), expiresAt = expiry, issuedBefore = None)

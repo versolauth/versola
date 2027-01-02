@@ -1641,7 +1641,7 @@ object EdgeService:
       // address standing in for a missing header, and none on the mutual-TLS listener, where the caller is a certificate.
       val clientAddress =
         Option.when(request.remoteCertificate.isEmpty)(ClientAddress.trustedLiteral(request, config.clientIp, config.clientIpHeader)).flatten
-      val baseHeaders = ProxyHeaders.toUpstream(request.headers, clientAddress)
+      val baseHeaders = ProxyHeaders.toResource(request.headers, clientAddress)
         .removeHeader(Header.Cookie)
         .removeHeader(Header.Host)
         .removeHeader(Header.Authorization)

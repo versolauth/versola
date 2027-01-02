@@ -1,5 +1,7 @@
 package versola.oauth.clientauth
 
+import versola.oauth.mtls.RelayedCaller
+import versola.util.TestCertificates
 import versola.util.http.{ClientIpSource, GuardMode, Observability}
 import zio.*
 import zio.http.*
@@ -7,6 +9,7 @@ import zio.logging.logContext
 import zio.test.*
 
 import java.net.InetAddress
+import java.security.cert.X509Certificate
 
 /** The limits on auth's non-mTLS channel (#745). The routes are stand-ins with the real patterns; the stand-in `/token` ends with
   * `invalid_client` the way the real endpoint records it, so what is proven is the middleware: what it counts and refuses.
@@ -36,7 +39,58 @@ object ClientAuthThrottleSpec extends ZIOSpecDefault:
   private def run(throttle: ClientAuthThrottle, ok: Ref[Boolean])(request: Request): UIO[Response] =
     ZIO.scoped(ClientAuthThrottle(routes(ok)).runZIO(request)).provideEnvironment(ZEnvironment(throttle))
 
+  private val firstClient = TestCertificates.generate(subject = "CN=first-client").certificate
+  private val secondClient = TestCertificates.generate(subject = "CN=second-client").certificate
+
+  /** As the gate leaves a relayed request: the certificate the client presented to the edge is known. */
+  private def relayedRun(throttle: ClientAuthThrottle, ok: Ref[Boolean], certificate: Option[X509Certificate])(request: Request): UIO[Response] =
+    val served = ZIO.scoped(ClientAuthThrottle.relayed(routes(ok).nest("relayed")).runZIO(request)).provideEnvironment(ZEnvironment(throttle))
+    certificate.fold(served): presented =>
+      RelayedCaller.duringForTest(RelayedCaller(edgeId = "edge-1", certificate = presented, relayTenantIds = Set.empty))(served)
+
+  /** A relayed request: every one arrives from the edge's address, and names in `X-Real-IP` the address the edge saw. */
+  private def relayedRequest(path: String, seenByEdge: String): Request =
+    request(Method.POST, path, "10.0.0.5").addHeader("X-Real-IP", seenByEdge)
+
+  private val relayedSuite = suite("requests an edge relayed")(
+    // An edge behind a TCP balancer names the balancer's address for every client.
+    test("failures are counted against the certificate relayed: another client behind the same address is served") {
+      for
+        throttle <- ClientAuthThrottle.make(small)
+        ok <- Ref.make(false)
+        first = relayedRun(throttle, ok, Some(firstClient))
+        second = relayedRun(throttle, ok, Some(secondClient))
+        failures <- ZIO.foreach(1 to 3)(_ => first(relayedRequest("/relayed/token", "203.0.113.7")))
+        _ <- ok.set(true)
+        refused <- first(relayedRequest("/relayed/token", "203.0.113.7"))
+        other <- second(relayedRequest("/relayed/token", "203.0.113.7"))
+      yield assertTrue(
+        failures.forall(_.status == Status.Unauthorized),
+        refused.status == Status.TooManyRequests,
+        other.status == Status.Ok,
+      )
+    },
+    test("one certificate has one budget, whatever address the edge names for it") {
+      for
+        throttle <- ClientAuthThrottle.make(small)
+        ok <- Ref.make(false)
+        go = relayedRun(throttle, ok, Some(firstClient))
+        failures <- ZIO.foreach(1 to 3)(index => go(relayedRequest("/relayed/token", s"203.0.113.$index")))
+        refused <- go(relayedRequest("/relayed/token", "203.0.113.99"))
+      yield assertTrue(failures.forall(_.status == Status.Unauthorized), refused.status == Status.TooManyRequests)
+    },
+    test("a request that did not come through the gate has no certificate and is not counted against the edge's address") {
+      for
+        throttle <- ClientAuthThrottle.make(small)
+        ok <- Ref.make(false)
+        go = relayedRun(throttle, ok, None)
+        failures <- ZIO.foreach(1 to 5)(_ => go(relayedRequest("/relayed/token", "203.0.113.7")))
+      yield assertTrue(failures.forall(_.status == Status.Unauthorized))
+    },
+  )
+
   def spec = suite("ClientAuthThrottle")(
+    relayedSuite,
     suite("failed client authentication")(
       test("an address that has failed its limit is refused with 429 and Retry-After, whatever the next credential is") {
         for

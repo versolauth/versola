@@ -138,9 +138,35 @@ object ReloadingCache:
       interval: Duration = 5.minutes,
       fromSnapshot: Boolean = false,
   ): ZIO[Scope & CacheSource[A], Throwable, ReloadingCache[A]] =
+    makeDated[A](interval, fromSnapshot).map(_.cache)
+
+  /** A cache together with the time its value was last confirmed by its source.
+    *
+    * For a rule that holds only while the value is fresh: a failed refresh leaves the value in place, and
+    * without the time nothing tells a value confirmed a minute ago from one the source has not confirmed for
+    * a day.
+    */
+  final class Dated[A] private[ReloadingCache] (val cache: ReloadingCache[A], confirmed: Ref[Instant]):
+    /** When the source last answered with the value served, or when the snapshot served was saved. */
+    def confirmedAt: UIO[Instant] = confirmed.get
+
+    /** Publishes a value the source answered with at `askedAt`, for a reload outside the schedule. */
+    def confirm(value: A, askedAt: Instant): UIO[Unit] = cache.set(value) *> confirmed.set(askedAt)
+
+  /** [[make]], keeping the time of the last confirmation.
+    *
+    * The time is taken before the source is asked, so the value is never newer than it is said to be. A
+    * start from the snapshot carries the time the snapshot was saved, not the time it was replayed: replaying
+    * a week-old snapshot does not make its content fresh.
+    */
+  def makeDated[A: Tag](
+      interval: Duration = 5.minutes,
+      fromSnapshot: Boolean = false,
+  ): ZIO[Scope & CacheSource[A], Throwable, Dated[A]] =
     for
       source <- ZIO.service[CacheSource[A]]
       failures <- Ref.make(0)
+      startedAt <- Clock.instant
       // The cause is worth a stack trace once. Repeating it for every attempt of a two-minute
       // wait buries the rest of startup under the same exception, once per cache, so the
       // attempts after the first only say that the wait is still going on.
@@ -155,11 +181,15 @@ object ReloadingCache:
         .catchAll(error => if fromSnapshot && snapshotCovers(error) then loadSnapshot(source, error) else ZIO.fail(error))
       (initial, savedAt) = values
       ref <- Ref.make(initial)
+      // The first load may have waited out its retries; the start of that wait is a safe lower bound.
+      confirmed <- Ref.make(savedAt.getOrElse(startedAt))
+      dated = Dated(ReloadingCache(ref), confirmed)
+      asked = Clock.instant.flatMap(askedAt => source.getAll.map(_ -> askedAt))
       snapshotAge = Metric.gauge("config_snapshot_age_seconds").tagged("cache", cacheName[A])
-      refresh = source.getAll
+      refresh = asked
         .foldZIO(
           error => ZIO.logErrorCause(Cause.fail(error)),
-          data => ref.set(data),
+          (data, askedAt) => dated.confirm(data, askedAt),
         )
       untilLive = savedAt match
         case None => ZIO.when(fromSnapshot)(snapshotAge.set(0)).unit
@@ -169,10 +199,10 @@ object ReloadingCache:
             .repeat(Schedule.spaced(SnapshotAgeReportInterval)) *> ZIO.never
           // The race ends, and with it the age reporting, before anything is published; only then
           // is the age zeroed and the value set, in that order (see `make`).
-          source.getAll.retry(SnapshotRetry).race(reportAge).flatMap(data => snapshotAge.set(0) *> ref.set(data)) *>
+          asked.retry(SnapshotRetry).race(reportAge).flatMap((data, askedAt) => snapshotAge.set(0) *> dated.confirm(data, askedAt)) *>
             ZIO.logInfo(s"Cache ${Tag[A].tag} is loaded from its source again, no longer from the configuration snapshot")
       _ <- (untilLive *> ZIO.sleep(interval) *> refresh.repeat(Schedule.spaced(interval))).forkScoped
-    yield ref
+    yield dated
 
   /** Whether the snapshot stands in for this failure of the first load: the source could not be
     * reached, has already been found down by another cache, or answered that it cannot serve.

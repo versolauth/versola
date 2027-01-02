@@ -68,8 +68,10 @@ object TestCertificates:
       uris: List[String] = Nil,
       /** `ExtendedKeyUsage` purposes as OIDs (`1.3.6.1.5.5.7.3.2` is clientAuth); omitted when `None`. */
       extendedKeyUsage: Option[List[String]] = None,
+      /** Certifies the key of this certificate again instead of a new one. */
+      sameKeyAs: Option[Generated] = None,
   ): Generated =
-    val keyPair = keys(algorithm)
+    val keyPair = sameKeyAs.fold(keys(algorithm))(held => KeyPair(held.certificate.getPublicKey, held.privateKey))
     val generator = X509V3CertificateGenerator()
     val principal = X500Principal(subject)
     generator.setSerialNumber(BigInteger.valueOf(System.nanoTime()))
