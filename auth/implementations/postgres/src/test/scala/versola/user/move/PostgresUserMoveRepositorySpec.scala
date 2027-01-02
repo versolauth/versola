@@ -43,6 +43,14 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
       release.await(Wait.toSeconds, TimeUnit.SECONDS)
       ()
 
+  /** A plain connection that holds the row lock of the user's row for `hold` and then commits: what the purge of the user's rows waits for. */
+  private def holdingUserRow(xa: TransactorZIO, entered: CountDownLatch, hold: Long) =
+    xa.transact:
+      sql"SELECT 1 FROM users WHERE id = ${userOne} FOR UPDATE".query[Int].run()
+      entered.countDown()
+      Thread.sleep(hold)
+      ()
+
   private def stillRunning(fiber: Fiber[?, ?]) = ZIO.sleep(500.millis) *> fiber.poll.map(_.isEmpty)
 
   /** What only this storage promises: the sequence that gives `user_passwords` its ids is moved past the ids a user arrives with, or the
@@ -335,6 +343,34 @@ object PostgresUserMoveRepositorySpec extends PostgresSpec, UserMoveRepositorySp
           after == before,
           departure.map(_.state).contains(DepartureState.Leaving),
         )
+      } @@ TestAspect.withLiveClock,
+      test("a completion that waits for a row lock after it has the fence is not bounded by the lock timeout, and finishes with the move") {
+        val entered = CountDownLatch(1)
+        val roomy = 64 * 1024 * 1024
+        for
+          _ <- TestClock.setTime(now)
+          xa <- ZIO.service[TransactorZIO]
+          _ <- env.fixtures.seed(liveOne)
+          _ <- env.departures.begin(UserId(userOne), "kz-2", moveOne, now)
+          // longer than the 2 s lock timeout of the fence
+          holder <- holdingUserRow(xa, entered, hold = 3000).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          result <- env.moves.complete(UserId(userOne), moveOne, digestOf(liveOne), now, knowsAll, roomy).either
+          _ <- holder.join
+          after <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(result.exists(_.isInstanceOf[UserMoveRepository.Completed.Moved]), after == 0)
+      } @@ TestAspect.withLiveClock,
+      test("the discarding of an arrival that waits for a row lock after it has the fence is not bounded by the lock timeout, and removes the rows") {
+        val entered = CountDownLatch(1)
+        for
+          xa <- ZIO.service[TransactorZIO]
+          written <- env.moves.write(documentOne, "kz-1", now)
+          holder <- holdingUserRow(xa, entered, hold = 3000).fork
+          _ <- ZIO.attemptBlocking(entered.await(Wait.toSeconds, TimeUnit.SECONDS))
+          result <- env.moves.discard(UserId(userOne), moveOne, "kz-1", now).either
+          _ <- holder.join
+          after <- env.fixtures.rowsOf(userOne)
+        yield assertTrue(written == Written.Inserted, result == Right(Some("kz-1")), after == 0)
       } @@ TestAspect.withLiveClock,
       test("a password written after an import is given an id past the ones the import kept") {
         for

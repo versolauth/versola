@@ -45,7 +45,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
 
   /** The rows of the user for the move `moveId`, those refresh tokens that have not expired at `liveAt` (all of them with none). */
   private def readRows(userId: UUID, moveId: UUID, liveAt: Option[Instant])(using DbCon): Option[MoveShape.MoveRows] =
-    val (steps, rowsOf) = readSteps(userId, moveId, liveAt)
+    val (steps, rowsOf) = readSteps(userId = userId, moveId = moveId, liveAt = liveAt)
     rowsOf(Pipeline.run(steps))
 
   /** [[readRows]] as steps and the reading of their results, for a transaction that sends them in one message with a statement of its own. */
@@ -353,7 +353,11 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
           if state == ArrivalState.Pending && present && !clash then
             // The user's rows go and come again in one message: the second message of the arrival.
             Pipeline.run(
-              PostgresUserRepository.purgeSteps(userId) ++ insertSteps(document, at, passwordIdsFree) ++ revocationSteps(document, at) :+
+              PostgresUserRepository.purgeSteps(userId) ++ insertSteps(
+                document = document,
+                at = at,
+                passwordIdsFree = passwordIdsFree,
+              ) ++ revocationSteps(document, at) :+
                 Step.update(sql"UPDATE user_arrivals SET from_cell = $from, at = $at WHERE user_id = $userId"),
             )
             Written.Replaced
@@ -368,7 +372,7 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
               ids.grouped(PostgresUserMoveRepository.IdsPerQuery).toList.map(group => Step.update(statement(listOf(group))))
             // Everything the arrival writes is one message: the rows, the revocations and what is forgotten, the arrival and the notification.
             Pipeline.run(
-              insertSteps(document, at, passwordIdsFree) ++ revocationSteps(document, at) ++ List(
+              insertSteps(document = document, at = at, passwordIdsFree = passwordIdsFree) ++ revocationSteps(document, at) ++ List(
                 // The user is here, so whatever said they had left (an earlier move out of this cell) no longer holds.
                 Step.update(sql"DELETE FROM user_departures WHERE user_id = $userId"),
                 // ... and so does a tombstone an earlier retirement of another cell handed over for them (`departed_users`).
@@ -403,7 +407,8 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
       // The arrival lock first, then the user's fence exclusively (see [[UserWriteFence]]): a transaction that deletes a user's rows holds the
       // user's fence, so the steps of a writer that is about to be refused (a pending arrival reads as `leaving`) never run beside the
       // deletion below. This order is the only one in which the two are taken together: no transaction takes the fence and then the arrival
-      // lock. `lock_timeout` then bounds the row-lock waits of the rest of this transaction; a 55P03 fails the call and central repeats it.
+      // lock. The `lock_timeout` bounds the wait for the fence only: the row-lock waits after it are not bounded, and a cycle is broken by the
+      // deadlock detector.
       val found = Pipeline.run(lock(userId) :: UserWriteFence.lockExclusivelySteps(userId) ++ List(arrival, presence))
       found(arrival).headOption match
         case Some((arrived, source, ArrivalState.Pending)) if arrived == moveId =>
@@ -474,16 +479,16 @@ class PostgresUserMoveRepository(xa: TransactorZIO, arrivalWriteTimeout: Duratio
       xa.repeatableRead.transactMeasured("complete-user-departure"):
         // The user's fence, exclusively (see [[UserWriteFence]]): a transaction that deletes a user's rows holds the user's fence, so the steps of a
         // writer that is about to be refused (they are sent with its fence, and run before the refusal is seen) never run beside this deletion, and
-        // the two cannot wait for each other's row locks. The `lock_timeout` it sets bounds the row-lock waits of the rest of this transaction too;
-        // a 55P03 fails the call, and central repeats it. The snapshot of this transaction is taken before the lock is granted, which loses
-        // nothing: the departure is `leaving` and committed, so no writer of this user can commit a row any more.
+        // the two cannot wait for each other's row locks. The `lock_timeout` it sets bounds the wait for the fence only: the row-lock waits after it
+        // and the commit are not bounded, and a cycle is broken by the deadlock detector. The snapshot of this transaction is taken before the
+        // lock is granted, which loses nothing: the departure is `leaving` and committed, so no writer of this user can commit a row any more.
         // The lock and the rows are one message ([[Pipeline]]): the rows are read by statements that start after the lock is held, in the
         // snapshot the transaction took with the first of them, so they are the rows the check below is made on. A completion that finds
         // nothing to complete has read them for nothing, which is an index probe of each table for a call that is rare.
         val departure = Step.query[(String, DepartureState, UUID)](
           sql"SELECT to_cell, state, move_id FROM user_departures WHERE user_id = $userId FOR UPDATE",
         )
-        val (rowQueries, rowsOf) = readSteps(userId, moveId, Some(liveAt))
+        val (rowQueries, rowsOf) = readSteps(userId = userId, moveId = moveId, liveAt = Some(liveAt))
         val read = Pipeline.run(UserWriteFence.lockExclusivelySteps(userId) ++ (departure :: rowQueries))
         read(departure).headOption match
           case None => Completed.NotLeaving

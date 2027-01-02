@@ -93,7 +93,7 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
         else {
           val toDelete = permanents.drop(historySize - 1).map(_.id)
           // What is written is known once the history is: one message, with the refusal of the user's earlier tokens when the change asks for it.
-          val (effectSteps, effectResult) = effectOf(userId, now, change)
+          val (effectSteps, effectResult) = effectOf(userId = userId, now = now, change = change)
           val written = Pipeline.run(
             List(
               // Remove any temporary passwords so they are never part of history
@@ -117,7 +117,7 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
     Clock.instant.flatMap: now =>
       // Both statements are known before anything is read, so they are sent with the fence: a user who is leaving or moved has them
       // rolled back with the transaction. So are the statements of the change, when it has any that need nothing read first.
-      val (effectSteps, effectResult) = effectOf(userId, now, change)
+      val (effectSteps, effectResult) = effectOf(userId = userId, now = now, change = change)
       UserWriteFence.transactWith(xa, "create-temporary-password")(userId)(
         List[Step[?]](
           // Remove any existing temporary for this user (at most one temp at a time)
@@ -137,7 +137,7 @@ class PostgresPasswordRepository(xa: TransactorZIO) extends PasswordRepository, 
       case PasswordChangeEffect.RefuseEarlierTokens(terms) =>
         (List(PostgresAuthRevocationRepository.upsertUserStep(userId, now, terms)), _ => Nil)
       case PasswordChangeEffect.EndAllSessions(terms) =>
-        val (steps, ended) = sessions.endAllSteps(userId, now, terms)
+        val (steps, ended) = sessions.endAllSteps(userId = userId, now = now, revocation = terms)
         (steps, results => results(ended).toList)
       case PasswordChangeEffect.EndOtherSessions(keep, terms) => (Nil, _ => sessions.endOtherSessions(keep, now, terms))
 

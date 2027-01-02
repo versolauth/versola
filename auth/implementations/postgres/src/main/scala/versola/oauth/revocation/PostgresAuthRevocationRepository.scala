@@ -100,7 +100,12 @@ object PostgresAuthRevocationRepository:
 
   /** [[upsertUser]] as a step, for a transaction of the user that sends it in one message with its other writes. */
   def upsertUserStep(userId: UserId, now: Instant, terms: RevocationTerms): Step[Int] =
-    upsertStepForUser(userBound(userId, now, terms), terms.cause, terms.tenantId, userId)
+    upsertStepForUser(
+      revocation = userBound(userId, now, terms),
+      cause = terms.cause,
+      tenantId = terms.tenantId,
+      userId = userId,
+    )
 
   private def userBound(userId: UserId, now: Instant, terms: RevocationTerms): Revocation =
     Revocation(key = RevocationKey.Sub(userId.toString), expiresAt = now.plus(terms.ttl), issuedBefore = Some(now))

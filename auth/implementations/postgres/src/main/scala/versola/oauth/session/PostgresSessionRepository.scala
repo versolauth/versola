@@ -258,7 +258,7 @@ class PostgresSessionRepository(xa: TransactorZIO)
     */
   override def invalidateByUserId(userId: UserId, revocation: RevocationTerms): IO[Throwable | DepartureRefusal, List[SessionRecord]] =
     Clock.instant.flatMap: now =>
-      val (steps, ended) = endAllSteps(userId, now, revocation)
+      val (steps, ended) = endAllSteps(userId = userId, now = now, revocation = revocation)
       UserWriteFence.transactWith(xa, "invalidate-sessions-by-user")(userId)(steps*)(_(ended).toList)
 
   /** The statements of [[invalidateByUserId]], so that a change which has to sign the user out everywhere (an administrator's password
@@ -375,10 +375,10 @@ class PostgresSessionRepository(xa: TransactorZIO)
     // The locks, the update behind them and the records of the sessions ended (known now) are one message ([[Pipeline]]).
     val records = ended.map: record =>
       PostgresAuthRevocationRepository.upsertStepForUser(
-        sessionRevocation(record.publicId, record.clients, now, revocation),
-        revocation.cause,
-        revocation.tenantId,
-        userId,
+        revocation = sessionRevocation(record.publicId, record.clients, now, revocation),
+        cause = revocation.cause,
+        tenantId = revocation.tenantId,
+        userId = userId,
       )
     Pipeline.run(
       families.map(lockFamilyByIdStep) ++ (Step.update(sql"""
