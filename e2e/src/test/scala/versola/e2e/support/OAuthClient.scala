@@ -552,9 +552,12 @@ final class OAuthClient(client: Client, config: E2EConfig):
       request = userAgent.fold(Request.get(url))(ua => Request.get(url).addHeader(Header.Custom("User-Agent", ua)))
       response <- Client.batched(request).provide(ZLayer.succeed(client))
       cookie <- ZIO.fromOption(OAuthClient.extractConversationCookie(response))
-        .orElseFail(new RuntimeException(
-          s"No __Host-SSO_CONVERSATION cookie in /authorize response (status=${response.status})",
-        ))
+        // The answer's own words say why (an unknown client, a redirect URI, a limit): the status alone does not, and CI keeps no log of auth.
+        .orElse(response.body.asString.orElseSucceed("").flatMap: body =>
+          ZIO.fail(new RuntimeException(
+            s"No __Host-SSO_CONVERSATION cookie in /authorize response (status=${response.status}, " +
+              s"location=${response.header(Header.Location).map(_.url.encode)}, body=${body.take(600)})",
+          )))
     yield AuthorizeResult(response, verifier, state, Some(cookie))
 
   /** GET /authorize — raw variant with full control over which parameters are sent.
@@ -1955,7 +1958,7 @@ final class OAuthClient(client: Client, config: E2EConfig):
         case OAuthClient.Authenticated.WrongKey =>
           CellIdentity.generate("e2e-not-central").flatMap(_.centralToken(config.authCellId)).asSome
         case OAuthClient.Authenticated.No => ZIO.none
-      url <- ZIO.fromEither(URL.decode(s"${config.authUrl}$path")).mapError(RuntimeException(_))
+      url <- ZIO.fromEither(URL.decode(s"${config.authAdditionalUrl}$path")).mapError(RuntimeException(_))
       request = Request(method = Method.GET, url = url)
       response <- Client.batched(token.fold(request)(t => request.addHeader(Authorization.Bearer(t)))).provide(ZLayer.succeed(client))
     yield response

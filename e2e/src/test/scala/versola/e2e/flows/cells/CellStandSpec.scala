@@ -1111,6 +1111,34 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
         ).label(s"central finds one user for the address, the one of cell 2: $found") &&
         assertTrue(subAgain == sub).label("a second sign-in at cell 2 is the same user")
     },
+    test("an address claimed in cell 2 before its code is confirmed in cell 1 is sent to cell 2 to sign in again, and no second user is made") {
+      for
+        s <- stand
+        central <- ZIO.service[CentralApi]
+        setup <- s.nextRegistrationAt(s.first)
+        email = setup.email.get
+        marked <- asEdge(s.first)
+        // The address is nobody's: cell 1 sends its code and waits for it.
+        (_, cookie, typed) <- typedAt(marked, setup, email)
+        held = conversationCookieOf(typed.response).getOrElse(cookie)
+        otp <- marked.auth.getChallenge(held).assertStep(ConversationStep.Otp)
+        // Meanwhile the same address is registered by another sign-in, and its user is moved to cell 2.
+        registered <- register(s.first, setup, email)
+        sub <- subject(registered.tokens.accessToken)
+        userId <- ZIO.fromOption(sub).orElseFail(RuntimeException("the token has no sub"))
+        record <- moved(central, userId, s.second.id)
+        // The code of the first sign-in is right, and cell 2 holds the address now: cell 1 creates nothing and answers an edge with the directive
+        // for cell 2, sealed as an address typed there, so cell 2 asks for a code of its own.
+        submitted <- marked.auth.submitOtp(held, fixedOtp, otp.csrf)
+        directive <- directiveOf(submitted.response)
+        found <- central.get("/users", "email" -> email).flatMap(_.items("users"))
+      yield assertTrue(record.str("cell").contains(s.second.id)).label(s"the directory names cell 2: ${record.toJson}") &&
+        assertTrue(directive.cell == s.second.id, directive.error == "handoff", !directive.replay)
+          .label(s"cell 1 hands the sign-in to cell 2: $directive") &&
+        assertTrue(purposeOf(directive.seal).contains("address"))
+          .label("as an address typed, which carries no verified code, and not as a registration") &&
+        assertTrue(found.flatMap(_.str("id")) == Chunk.fromIterable(sub)).label(s"central finds the one user, of cell 2: $found")
+    },
     test("an address nobody holds becomes a user of the cell that took the registration") {
       for
         s <- stand
@@ -3007,8 +3035,11 @@ object CellStandSpec extends ZIOSpec[OAuthClient & CentralApi & EdgeApi & EdgeFi
           gone <- central.get("/users", "id" -> lost.userId.toString).flatMap(_.items("users"))
           // Ordered again: nothing changes, and the answer is the same kind.
           again <- central.post("/configuration/cells/retired/release", Json.Obj("cellId" -> Json.Str(id)))
-          // The address is free: typed at cell 1 it registers, as a user the directory did not have.
-          anew <- register(s.first, lost.setup, email)
+          // The address is free: it registers, as a user the directory did not have. Typed at the issuer's address, because central names a cell
+          // for an address nobody holds by a hash over every registered cell: about one address in a hundred is cell 2's although it takes no
+          // users, and a cell reached directly does not hand a sign-in on.
+          entry <- front
+          anew <- register(entry, lost.setup, email)
           sub <- subject(anew.tokens.accessToken)
           found <- central.get("/users", "email" -> email).flatMap(_.items("users"))
         yield assertTrue(deleted.status == Status.NoContent).label(s"the cell is deleted as lost: ${deleted.status} ${deleted.body}") &&

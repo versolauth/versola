@@ -13,7 +13,7 @@ import versola.oauth.model.{AuthorizationCode, State}
 import versola.oauth.model.{ConversationCookie, SessionCookie, UserAgentCookie}
 import versola.oauth.session.model.SessionInfo
 import versola.util.http.Observability
-import versola.util.theme.{ResolvedTokens, ThemeCss, ThemeOverrides, ThemePresets, VariableValue}
+import versola.util.theme.{ThemeCss, ThemeOverrides, ThemePresets, ThemeTokens}
 import versola.util.{Base64, Base64Url, CoreConfig, Email, JWT, Phone, encodeQueryParam, escapeCssForStyle, escapeHtml}
 import zio.http.{Body, Header, Headers, MediaType, Path, Response, Status, URL}
 import zio.json.*
@@ -720,38 +720,12 @@ object ConversationRenderService:
       val chosen = form.localizations.getOrElse(chosenLocale, Map.empty)
       (chosenLocale, base ++ chosen)
 
-    // A theme is a whole stylesheet, except one built from tokens: that is the base stylesheet (a resource of util, not the
-    // stored default theme, which is itself a token theme), what its
-    // tokens set, the variables it sets one by one, then its own CSS. A base this service does not know (a newer central) gives the default look
-    // rather than a broken page (plus the theme's own CSS).
-    //
-    // A client may carry overrides of its own (a partner app with its brand colour): they are one more rule after all
-    // of the above, so they win over the theme. A theme stored with CSS only has no tokens to read the base from, so the
-    // default preset stands in for it, and the overrides apply on top of its CSS; CSS that sets its own variables to
-    // literals is not moved by --brand, as it would not be by any token.
+    // How the parts of the stylesheet are put together is `ThemeCss.page`'s. A theme that is not found is drawn as the
+    // default built-in one, so the client's overrides still have a base to be laid over.
     private def themeCss(themeId: String, overrides: Option[ThemeOverrides] = None): UIO[String] =
-      themeBase(themeId).map: (css, resolved) =>
-        val partial = (overrides.filterNot(_.isEmpty), resolved) match
-          case (Some(own), Some(base)) => ThemeCss.generatePartial(base, own)
-          case _ => ""
-        Seq(css, partial).filter(_.nonEmpty).mkString("\n")
-
-    private def themeBase(themeId: String): UIO[(String, Option[ResolvedTokens])] =
-      val versola = ThemePresets.find(ThemePresets.DefaultId).map(_.tokens)
-      configuration.getTheme(themeId).flatMap {
-        case Some(theme) if theme.tokens.isDefined =>
-          defaultCss.map: default =>
-            theme.tokens.flatMap(ThemePresets.resolve(_).toOption) match
-              case Some(resolved) =>
-                val variables = theme.tokens.flatMap(_.variables).getOrElse(Map.empty[String, VariableValue])
-                (ThemeCss.compose(default, resolved, variables, theme.css), Some(resolved))
-              case None => (Seq(default, theme.css).filter(_.nonEmpty).mkString("\n"), versola)
-        case Some(theme) if theme.css.nonEmpty => ZIO.succeed((theme.css, versola))
-        case _ => defaultCss.map((_, versola))
-      }
-
-    private def defaultCss: UIO[String] =
-      ZIO.succeed(ThemeCss.baseStylesheet)
+      val missing = ThemeTokens(base = ThemePresets.DefaultId, overrides = None, variables = None)
+      configuration.getTheme(themeId).map: found =>
+        ThemeCss.page(tokens = found.fold(Some(missing))(_.tokens), css = found.fold("")(_.css), overrides = overrides)
 
     /** Resolves one localized configuration string: the first requested locale that has a value (matched
       * case-insensitively, then without its region: `pt-BR` -> `pt`), then the tenant default, then any entry. The

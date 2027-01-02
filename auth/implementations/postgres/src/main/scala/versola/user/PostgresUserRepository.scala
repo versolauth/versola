@@ -135,7 +135,7 @@ class PostgresUserRepository(
       email: Option[Email],
       phone: Option[Phone],
       login: Option[Login],
-  ): IO[Throwable | DepartureRefusal, Unit] =
+  ): IO[Throwable | DepartureRefusal, IdentifiersChanged] =
     UserWriteFence.transactMeasured(xa, "upsert-user")(id):
       upsertRow(version, email, phone, login)
 
@@ -144,23 +144,37 @@ class PostgresUserRepository(
       email: Option[Email],
       phone: Option[Phone],
       login: Option[Login],
-  )(using DbCon, FencedUser): Unit =
+  )(using DbCon, FencedUser): IdentifiersChanged =
     val id = UserWriteFence.fenced
-    sql"""insert into users (id, email, phone, login, claims, last_version)
-            values ($id, $email, $phone, $login, '{}'::jsonb, $version)
-            on conflict (id) do update set
-              email = excluded.email,
-              phone = excluded.phone,
-              login = excluded.login,
-              last_version = excluded.last_version,
-              -- A verified flag describes the contact it was earned for: when the contact changes it goes.
-              claims = users.claims - array_remove(array[
-                case when excluded.email is distinct from users.email then 'email_verified' end,
-                case when excluded.phone is distinct from users.phone then 'phone_number_verified' end
-              ]::text[], null)
-            where users.last_version is null or users.last_version < excluded.last_version
-         """.update.run()
-    ()
+    // What the row held is read by the statement that writes it (`before`, locked so that nothing changes it in between), and
+    // compared with what the write returns: an account that was not here held nothing, a write that was ignored returns no row.
+    // The insert selects from `before` so that it is read first: a row this statement has already written is skipped by a
+    // locking read that comes after the write, and `before` would be empty for every account that exists.
+    sql"""with before as (
+              select email, phone, login from users where id = $id for update
+            ), written as (
+              insert into users (id, email, phone, login, claims, last_version)
+              select $id, $email, $phone, $login, '{}'::jsonb, $version from (select count(*) from before) read_first
+              on conflict (id) do update set
+                email = excluded.email,
+                phone = excluded.phone,
+                login = excluded.login,
+                last_version = excluded.last_version,
+                -- A verified flag describes the contact it was earned for: when the contact changes it goes.
+                claims = users.claims - array_remove(array[
+                  case when excluded.email is distinct from users.email then 'email_verified' end,
+                  case when excluded.phone is distinct from users.phone then 'phone_number_verified' end
+                ]::text[], null)
+              where users.last_version is null or users.last_version < excluded.last_version
+              returning email, phone, login
+            )
+            select written.email is distinct from before.email,
+                   written.phone is distinct from before.phone,
+                   written.login is distinct from before.login
+            from written left join before on true
+         """.query[(Boolean, Boolean, Boolean)].run().headOption match
+      case Some((email, phone, login)) => IdentifiersChanged(email = email, phone = phone, login = login)
+      case None => IdentifiersChanged.none
 
   override def patch(
       id: UserId,
@@ -168,7 +182,7 @@ class PostgresUserRepository(
       email: Option[Patch[Email]],
       phone: Option[Patch[Phone]],
       login: Option[Patch[Login]],
-  ): IO[Throwable | DepartureRefusal, Unit] =
+  ): IO[Throwable | DepartureRefusal, Option[IdentifiersChanged]] =
     UserWriteFence.transactMeasured(xa, "patch-user")(id):
       patchRow(version, email, phone, login)
 
@@ -177,24 +191,37 @@ class PostgresUserRepository(
       email: Option[Patch[Email]],
       phone: Option[Patch[Phone]],
       login: Option[Patch[Login]],
-  )(using DbCon, FencedUser): Unit =
+  )(using DbCon, FencedUser): Option[IdentifiersChanged] =
     val id = UserWriteFence.fenced
     val (updEmail, valEmail) = email.toUpdate
     val (updPhone, valPhone) = phone.toUpdate
     val (updLogin, valLogin) = login.toUpdate
-    sql"""update users set
-              email = case when $updEmail then $valEmail else email end,
-              phone = case when $updPhone then $valPhone else phone end,
-              login = case when $updLogin then $valLogin else login end,
-              last_version = $version,
-              -- A verified flag describes the contact it was earned for: when the contact changes it goes.
-              claims = claims - array_remove(array[
-                case when $updEmail and $valEmail is distinct from email then 'email_verified' end,
-                case when $updPhone and $valPhone is distinct from phone then 'phone_number_verified' end
-              ]::text[], null)
-            where id = $id and (last_version is null or last_version < $version)
-         """.update.run()
-    ()
+    // One statement answers all three outcomes: no row at all for an unknown user; a row of `false` when the change was ignored
+    // (`written` is empty); otherwise what the row held (`before`, locked so that nothing changes it in between) against what
+    // the write returns.
+    sql"""with before as (
+              select id, email, phone, login from users where id = $id for update
+            ), written as (
+              update users set
+                email = case when $updEmail then $valEmail else users.email end,
+                phone = case when $updPhone then $valPhone else users.phone end,
+                login = case when $updLogin then $valLogin else users.login end,
+                last_version = $version,
+                -- A verified flag describes the contact it was earned for: when the contact changes it goes.
+                claims = users.claims - array_remove(array[
+                  case when $updEmail and $valEmail is distinct from users.email then 'email_verified' end,
+                  case when $updPhone and $valPhone is distinct from users.phone then 'phone_number_verified' end
+                ]::text[], null)
+              from before
+              where users.id = before.id and (users.last_version is null or users.last_version < $version)
+              returning users.id, users.email, users.phone, users.login
+            )
+            select written.id is not null and written.email is distinct from before.email,
+                   written.id is not null and written.phone is distinct from before.phone,
+                   written.id is not null and written.login is distinct from before.login
+            from before left join written on true
+         """.query[(Boolean, Boolean, Boolean)].run().headOption.map: (email, phone, login) =>
+      IdentifiersChanged(email = email, phone = phone, login = login)
 
   override def patchClaims(id: UserId, patch: Json.Obj): IO[Throwable | DepartureRefusal, Unit] =
     UserWriteFence.transactMeasured(xa, "patch-user-claims")(id)(patchClaimsRow(patch))

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="420" viewBox="0 -80 1500 420" preserveAspectRatio="none" fill="none"><defs>
+<linearGradient id="e" x1="0" x2="1500" y1="0" y2="0" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#e08a4c" stop-opacity=".16"/><stop offset=".45" stop-color="#e59a62" stop-opacity=".55"/><stop offset=".68" stop-color="#fff1e0"/><stop offset=".84" stop-color="#eba36c" stop-opacity=".6"/><stop offset="1" stop-color="#e08a4c" stop-opacity=".2"/></linearGradient>
+
+<radialGradient id="a" gradientUnits="userSpaceOnUse" cx="1030" cy="66" r="430" gradientTransform="translate(0 46) scale(1 .3)"><stop stop-color="#ffb67a" stop-opacity=".34"/><stop offset=".4" stop-color="#d9773a" stop-opacity=".12"/><stop offset="1" stop-color="#d9773a" stop-opacity="0"/></radialGradient>
+<filter id="b1" x="-10%" y="-60%" width="120%" height="260%"><feGaussianBlur stdDeviation="9"/></filter><filter id="b2"><feGaussianBlur stdDeviation="2.200"/></filter>
+<linearGradient id="in" x1="0" y1="55" x2="0" y2="200" gradientUnits="userSpaceOnUse"><stop stop-color="#c9713a" stop-opacity=".16"/><stop offset="1" stop-color="#c9713a" stop-opacity="0"/></linearGradient></defs>
+<g><rect y="-80" width="1500" height="420" fill="url(#a)"/><circle cx="900" cy="1960" r="1900" stroke="url(#e)" stroke-width="16" filter="url(#b1)" opacity=".55"/>
+<circle cx="900" cy="1960" r="1900" fill="#0a0807"/><circle cx="900" cy="1960" r="1900" stroke="url(#e)" stroke-width="4" filter="url(#b2)" opacity=".8"/><circle cx="900" cy="1960" r="1900" stroke="url(#e)" stroke-width="1.100"/></g></svg>

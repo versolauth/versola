@@ -85,6 +85,11 @@ object AuditEventsSpec extends UnitSpecBase:
   ) extends AuditEventRepository:
 
     override def insertBatch(events: List[AuditEvent]): Task[Unit] =
+      // The transactor runs a statement uninterruptibly, so a stub that does the same is what a stop meets in a service. The region
+      // covers the whole call: with `entered` outside it, a stop that came between the two ended the writer at once, a second early.
+      if uninterruptible then ZIO.uninterruptible(statement(events)) else statement(events)
+
+    private def statement(events: List[AuditEvent]): Task[Unit] =
       for
         n <- calls.updateAndGet(_ + 1)
         _ <- sizes.update(_ :+ events.size)
@@ -95,8 +100,7 @@ object AuditEventsSpec extends UnitSpecBase:
         _ <- ZIO.sleep(perRow.multipliedBy(events.size.toLong)).when(perRow != Duration.Zero && !(holdFirst && n == holdOn))
         isDown <- down.get
         _ <- ZIO.fail(RuntimeException("connection refused")).when(isDown)
-        // The transactor runs a statement uninterruptibly, so a stub that does the same is what a stop meets in a service.
-        hold = (if uninterruptible then ZIO.uninterruptible(gate.await) else gate.await).when(holdAll || (holdFirst && n == holdOn))
+        hold = gate.await.when(holdAll || (holdFirst && n == holdOn))
         store = stored
           .modify(known => (events.count(e => known.contains(e.id)), known ++ events.filterNot(e => known.contains(e.id)).map(e => e.id -> e)))
           .flatMap(again => rewritten.update(_ + again))

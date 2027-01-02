@@ -36,7 +36,7 @@ export class VersolaFilterBar extends LitElement {
         padding: 0 0.875rem;
         border: 1.5px solid var(--border-input);
         border-radius: var(--radius-pill);
-        background: transparent;
+        background: var(--surface);
         color: var(--text-primary);
         font: inherit;
         font-size: var(--text-sm);

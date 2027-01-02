@@ -1,9 +1,11 @@
 import { LitElement, html, css } from 'lit';
 import { customElement, property } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { chipStyles, iconButtonStyles, tagStyles } from '../styles/components';
 import { copyToClipboard } from '../utils/helpers';
 import { statusIcon } from './status-icon';
+import './nav-toggle';
 
 export type Crumb = { label: string; onSelect?: () => void };
 
@@ -35,7 +37,18 @@ export class VersolaRecordHeader extends LitElement {
     css`
       :host {
         display: block;
-        margin-bottom: var(--spacing-lg);
+      }
+
+      /* The drawer's button (phones only) leads the breadcrumb, or the title of a page without one. */
+      .lead {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-md);
+        min-width: 0;
+      }
+
+      .lead.with-crumbs {
+        margin-bottom: var(--spacing-md);
       }
 
       .crumbs {
@@ -45,7 +58,6 @@ export class VersolaRecordHeader extends LitElement {
         flex-wrap: wrap;
         font-size: var(--text-sm);
         color: var(--text-secondary);
-        margin-bottom: var(--spacing-md);
       }
 
       .crumb-link {
@@ -84,16 +96,8 @@ export class VersolaRecordHeader extends LitElement {
         flex: none;
       }
 
-      .view-title {
-        margin: 0 0 var(--spacing-sm);
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        overflow-wrap: anywhere;
-      }
-
       .view-meta {
+        margin-top: var(--spacing-sm);
         display: flex;
         flex-wrap: wrap;
         gap: var(--spacing-sm);
@@ -103,31 +107,28 @@ export class VersolaRecordHeader extends LitElement {
       .view-title.mono {
         font-family: var(--font-mono);
         letter-spacing: -0.01em;
-        overflow-wrap: anywhere;
       }
 
       .record-id {
         font-family: var(--font-mono);
         font-size: var(--text-base);
-        color: var(--accent);
+        color: var(--text-muted);
         word-break: break-all;
       }
 
       .muted {
         color: var(--text-secondary);
       }
-
-      @media (max-width: 768px) {
-        .view-title {
-          font-size: var(--text-3xl);
-        }
-      }
     `,
+    pageHeadStyles,
   ];
 
   render() {
     return html`
+      <div class="page-head">
       ${this.crumbs.length ? html`
+        <div class="lead with-crumbs">
+        <versola-nav-toggle></versola-nav-toggle>
         <nav class="crumbs" aria-label="Breadcrumb">
           ${this.crumbs.map((crumb, index) => html`
             ${index > 0 ? html`<span aria-hidden="true">›</span>` : ''}
@@ -135,10 +136,14 @@ export class VersolaRecordHeader extends LitElement {
               ? html`<button type="button" class="crumb-link" @click=${crumb.onSelect}>${crumb.label}</button>`
               : html`<span aria-current="page">${crumb.label}</span>`}
           `)}
-        </nav>` : ''}
+        </nav>
+        </div>` : ''}
       <div class="view-top">
-      <div class="view-head">
-        <h1 class="view-title ${this.idAsTitle ? 'mono' : ''}">${this.heading}</h1>
+      <div class="view-head page-head-text">
+        <div class="lead">
+          ${this.crumbs.length ? '' : html`<versola-nav-toggle></versola-nav-toggle>`}
+          <h1 class="view-title ${this.idAsTitle ? 'mono' : ''}">${this.heading}</h1>
+        </div>
         <div class="view-meta">
           ${this.recordId ? html`
             ${this.idAsTitle ? '' : html`<span class="record-id">${this.recordId}</span>`}
@@ -149,6 +154,7 @@ export class VersolaRecordHeader extends LitElement {
         </div>
       </div>
       <div class="view-actions"><slot name="actions"></slot></div>
+      </div>
       </div>
     `;
   }

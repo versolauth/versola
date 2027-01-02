@@ -55,6 +55,8 @@ while (queue.length > 0) {
 const page = await readFile(path.join(dist, 'partner.html'), 'utf8');
 if (/<script(?![^>]*\bsrc=)[^>]*>/.test(page)) problems.push('partner.html has an inline <script>: the edge\'s Content-Security-Policy blocks it');
 for (const external of page.match(/(?:href|src)="https?:\/\/[^"]+"/g) ?? []) problems.push(`partner.html loads ${external}: the edge's Content-Security-Policy allows its own origin only`);
+// The edge answers only for partner.html and versola-partner*.js|css, so a picture or a font addressed as a file would be a 404.
+for (const [file] of page.matchAll(/url\((?!["']?data:)[^)]*\)/g)) problems.push(`partner.html refers to ${file}: the partner edge does not serve it`);
 
 if (problems.length > 0) {
   console.error(`Bundle check failed:\n- ${problems.join('\n- ')}`);

@@ -121,10 +121,9 @@ class PostgresAntifraudListRepository(xa: TransactorZIO) extends AntifraudListRe
   override def active(now: Instant): Task[PolicyLists] = lists(since = None, now)
 
   override def lists(since: Option[Long], now: Instant): Task[PolicyLists] =
-    xa.transactMeasured("load-antifraud-lists"):
-      // One snapshot for the version, the changes and the rows: a version read apart from them could be that of other rows,
-      // and the cell that stored them under it would not read the lists again.
-      sql"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ".update.run()
+    // One snapshot for the version, the changes and the rows: a version read apart from them could be that of other rows,
+    // and the cell that stored them under it would not read the lists again.
+    xa.repeatableRead.transactMeasured("load-antifraud-lists"):
       val version = currentVersion()
       def whole =
         val entries = sql"""

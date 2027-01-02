@@ -426,17 +426,30 @@ object ConversationServiceSpec extends UnitSpecBase:
           result <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
         yield assertTrue(result == RegistrationEntry.NotTaking(None), env.conversationRepository.overwrite.calls.isEmpty)
       },
-      test("does not take another failure of the registration for a refusal: an owner in another cell, or a directory that is down, fails") {
+      test("an address claimed in another cell before its code was confirmed here is an outcome that names that cell, and writes nothing") {
         val env = Env()
         val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
         val elsewhere = RoutingKey.CellId.parse("kz-2").toOption.get
         for
           _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.failsWith(UserService.HomeCellElsewhere(elsewhere))
-          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false).either
+          _ <- env.userService.registerHanded.failsWith(UserService.HomeCellElsewhere(elsewhere))
+          held <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false)
+          handed <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = true)
+        yield assertTrue(
+          held == RegistrationEntry.HeldElsewhere(elsewhere),
+          handed == RegistrationEntry.HeldElsewhere(elsewhere),
+          env.conversationRepository.overwrite.calls.isEmpty,
+        )
+      },
+      test("does not take another failure of the registration for a refusal: a directory that is down fails") {
+        val env = Env()
+        val pending = registrationConversation.copy(credential = Some(Left(email)), registrationStep = Some(1))
+        for
+          _ <- env.configService.get.succeedsWith(registrationClient)
           _ <- env.userService.register.failsWith(RuntimeException("central is down"))
           down <- env.service.registerVerifiedUser(authId, pending, registrationFlow, Left(email), handed = false).either
-        yield assertTrue(held == Left(UserService.HomeCellElsewhere(elsewhere)), down.isLeft, env.conversationRepository.overwrite.calls.isEmpty)
+        yield assertTrue(down.isLeft, env.conversationRepository.overwrite.calls.isEmpty)
       },
       test("a directory that does not answer the claim in time refuses the registration as unavailable under directory_timeout, and writes nothing") {
         val env = Env()

@@ -1165,6 +1165,32 @@ trait UserMoveRepositorySpec extends DatabaseSpecBase[UserMoveRepositorySpec.Env
             afterOne <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(3), retryBefore = t0, point = zeroId)
           yield assertTrue(first.flatten.size == 2, afterOne.isDefined)
         },
+        test("an abandoned move holds its place until the source serves the user again, not until the target has forgotten the arrival") {
+          for
+            _ <- ZIO.foreachDiscard(1 to 5)(n => placed(env, user(n), kz1))
+            first <- ZIO.foreach(1 to 4)(_ => env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(1), retryBefore = t0, point = zeroId))
+            dropped <- ZIO.fromOption(first.flatten.headOption).orElseFail(RuntimeException("no move was started"))
+            _ <- env.moves.beginAbandon(
+              userId = dropped,
+              moveId = drainMoveId,
+              from = MovePhase.Leaving,
+              error = MoveError.ArriveFailed,
+              now = later(2),
+              notBefore = later(2),
+            )
+            abandoning <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(3), retryBefore = t0, point = zeroId)
+            _ <- env.moves.sourceReleased(userId = dropped, moveId = drainMoveId, now = later(4))
+            released <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(5), retryBefore = t0, point = zeroId)
+            full <- env.moves.startDrain(kz1, kz2, drainMoveId, cap = 2, now = later(6), retryBefore = t0, point = zeroId)
+            still <- env.moves.find(dropped)
+          yield assertTrue(
+            first.flatten.size == 2,
+            abandoning.isEmpty,
+            released.exists(_ != dropped),
+            full.isEmpty,
+            still.map(_.phase).contains(MovePhase.Abandoning),
+          )
+        },
         test("moves of an administrator are not counted against the pacing, nor are moves out of another cell") {
           for
             _ <- ZIO.foreachDiscard(1 to 4)(n => placed(env, user(n), kz1))

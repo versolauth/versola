@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { currentItemStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, iconButtonStyles, recordStyles, tagStyles } from '../styles/components';
 import type {
   ChallengeSettingsChanges, ChallengeSettingsRecord, EmailRegistration, EmailRegistrationMode, JwksKeySummary, MtlsCertificateEncoding, PasskeySettings, PhoneRegion, RateLimit, Role, SecurityProfile, StepUpLimits, SubmissionLimits,
@@ -218,19 +219,14 @@ export class VersolaSecuritySettings extends LitElement {
 
       .rail-heading {
         margin: var(--spacing-md) 0 0.25rem;
-        font-size: var(--text-xs);
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
-        color: var(--text-secondary);
       }
 
       .rail-heading:first-child {
         margin-top: 0;
       }
 
-      /* The rail's items are the sidebar's nav items: a neutral fill on hover, the accent fill with
-         a 3px bar on the left edge for the section in view; the weight never changes. */
+      /* The rail's items are the sidebar's nav items: a neutral fill on hover, the plate with the lamp
+         (currentItemStyles) for the section in view; the weight never changes. */
       .rail a {
         display: flex;
         align-items: center;
@@ -251,15 +247,6 @@ export class VersolaSecuritySettings extends LitElement {
         color: var(--text-primary);
       }
 
-      .rail a[aria-current='true'],
-      .rail a[aria-current='true']:hover {
-        background: var(--accent-subtle);
-        color: var(--accent-text);
-        box-shadow: inset 3px 0 0 var(--accent);
-        /* Square the left corners so the bar is a bar, not a curved sliver. */
-        border-radius: 0 var(--radius-md) var(--radius-md) 0;
-      }
-
       .rail a:focus-visible {
         outline: 2px solid var(--focus-ring);
         outline-offset: -2px;
@@ -267,11 +254,6 @@ export class VersolaSecuritySettings extends LitElement {
 
       .cards versola-record-card {
         scroll-margin-top: var(--spacing-lg);
-      }
-
-      /* The editor page: a title, one card at a readable width, the action row. */
-      .editor-card {
-        max-width: 54rem;
       }
 
       .form-actions {
@@ -365,10 +347,8 @@ export class VersolaSecuritySettings extends LitElement {
       }
 
       .region-head {
-        font-size: var(--text-xs);
+        font-size: var(--text-sm);
         color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
       }
 
       .region-row .error-message {
@@ -545,6 +525,7 @@ export class VersolaSecuritySettings extends LitElement {
         object-fit: contain;
       }
     `,
+    currentItemStyles,
   ];
 
   connectedCallback() {

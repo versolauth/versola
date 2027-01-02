@@ -547,10 +547,16 @@ object TopologyService:
           .when(under.exists(_.heir == id))
         // the refusal names the number, but a read of the whole cell is not worth it: up to ShownUsers it is exact, past that it says "at least"
         held <- if lost then ZIO.succeed(0L) else users.countInCellUpTo(id, withUnplaced = config.auth.cellId.contains(id), cap = ShownUsers)
+        // a user a drain cannot move stays whatever the operator waits for: the refusal says so, or "moved out first" reads as "wait"
+        blocked <- if held > 0 then moves.blockedIn(id, MoveBlockers.Shown).map(_.users) else ZIO.succeed(0L)
         _ <- ZIO.fail(TopologyError.Conflict(
           s"cell '$id' still holds ${
               if held >= ShownUsers then s"at least $held" else held.toString
-            } user(s) in the directory: they are moved out first",
+            } user(s) in the directory: they are moved out first${
+              if blocked > 0 then
+                s"; $blocked of them cannot be moved by a drain (moveBlockers of the cell names them and why): fix the cause and start their move yourself"
+              else ""
+            }",
         )).when(held > 0)
         _ <- ZIO.unless(lost)(checkNoMoves(id))
         // read after the two checks above: a user that left the cell before them is counted, and none can leave it after

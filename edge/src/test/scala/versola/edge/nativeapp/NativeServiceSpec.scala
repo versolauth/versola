@@ -143,23 +143,19 @@ object NativeServiceSpec extends ZIOSpecDefault:
       case _ => NativeAuthClient.Relayed(Status.Ok, Headers.empty, Chunk.empty)
 
   private final class FakeAuth(calls: Ref[List[Call]], answer: Ref[Call => NativeAuthClient.Relayed]) extends NativeAuthClient:
-    private def record(endpoint: String, clientId: String, form: Form, headers: Headers) =
+    override def post(
+        endpoint: NativeAuthClient.Endpoint,
+        caller: NativeAuthClient.Caller,
+        form: Form,
+        deviceHeaders: Headers,
+    ): Task[NativeAuthClient.Relayed] =
       val call = Call(
-        endpoint = endpoint,
-        clientId = clientId,
+        endpoint = endpoint.path,
+        clientId = caller.clientId,
         fields = form.formData.toList.collect { case field: FormField.Simple => field.name -> field.value },
-        headers = headers,
+        headers = deviceHeaders,
       )
       calls.update(_ :+ call) *> answer.get.map(_(call))
-
-    override def par(clientId: String, certificate: PrivateClientCertificate.Material, form: Form) =
-      record("par", clientId, form, Headers.empty)
-
-    override def token(clientId: String, certificate: PrivateClientCertificate.Material, form: Form, forwardedHeaders: Headers) =
-      record("token", clientId, form, forwardedHeaders)
-
-    override def revoke(clientId: String, certificate: PrivateClientCertificate.Material, form: Form, forwardedHeaders: Headers) =
-      record("revoke", clientId, form, forwardedHeaders)
 
   // ---- the service under test -------------------------------------------------------------
 
@@ -209,10 +205,9 @@ object NativeServiceSpec extends ZIOSpecDefault:
       answer: Ref[Call => NativeAuthClient.Relayed],
       securityService: SecurityService,
   ):
-    def sealingKey: SecretKeySpec = SecretKeySpec(blobKey, "AES")
-    def blobOf(response: String): Task[NativeBlob] =
-      NativeBlob.open(response, sealingKey, securityService).mapError(_ => RuntimeException("blob not readable"))
-    def seal(blob: NativeBlob): Task[String] = NativeBlob.seal(blob, sealingKey, securityService)
+    private val sealer = NativeBlob.Sealer(SecretKeySpec(blobKey, "AES"), securityService)
+    def blobOf(response: String): Task[NativeBlob] = sealer.open(response).mapError(_ => RuntimeException("blob not readable"))
+    def seal(blob: NativeBlob): Task[String] = sealer.seal(blob)
 
   private def harness(
       clients: List[OAuthClient] = List(nativeClient, webClient),
@@ -254,6 +249,14 @@ object NativeServiceSpec extends ZIOSpecDefault:
       body <- bodyOf(response)
       parsed <- ZIO.fromEither(body.fromJson[NativeService.StartResponse]).mapError(RuntimeException(_))
     yield parsed
+
+  /** A device that has been through `/native/start` and is about to come back with a code. */
+  private def signingIn[R, E](edge: ZIO[R, E, Harness]) =
+    for
+      h <- edge
+      device = DeviceKey()
+      start <- started(h, device)
+    yield (h, device, start)
 
   private def s256(verifier: String): String =
     Base64.urlEncode(MessageDigest.getInstance("SHA-256").digest(verifier.getBytes(StandardCharsets.US_ASCII)))
@@ -370,6 +373,13 @@ object NativeServiceSpec extends ZIOSpecDefault:
         start.tokenEndpoint == TokenHtu,
         start.revocationEndpoint == RevokeHtu,
       )
+    },
+    test("the pushed request carries none of the device's headers, not even those auth is shown on the other calls") {
+      for
+        h <- harness()
+        _ <- h.service.start(NativeClientId, startRequest(DeviceKey()).addHeader(Header.Custom("Idempotency-Key", "k-1")))
+        pushed <- h.calls.get.map(_.head)
+      yield assertTrue(pushed.endpoint == "par", pushed.headers.isEmpty)
     },
     test("the answer to a start is never cached") {
       for
@@ -668,10 +678,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a proof from another key is refused, and the code is not spent") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         refused <- failure(h.service.complete(NativeClientId, completeRequest(DeviceKey(), completeFields(start))))
         calls <- h.calls.get
       yield assertTrue(
@@ -680,10 +688,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a missing blob is an invalid request, a tampered one is an invalid grant, and neither reaches auth") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         missing <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) - "blob")))
         altered <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> tamper(start.blob)))))
         garbage <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> "!!"))))
@@ -714,10 +720,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a state that is not the one issued is an invalid grant") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         state <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("state" -> "other"))))
         calls <- h.calls.get
       yield assertTrue(
@@ -726,10 +730,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("an iss that is not the authorization server the request was pushed to is an invalid grant") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         iss <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("iss" -> "https://other.example"))))
         calls <- h.calls.get
       yield assertTrue(
@@ -738,10 +740,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("an iss written with a trailing slash is the same authorization server") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         response <- h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("iss" -> s"$IssuerUrl/")))
       yield assertTrue(response.status == Status.Ok)
     },
@@ -759,10 +759,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a blob sealed for another client is an invalid grant") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         blob <- h.blobOf(start.blob)
         foreign <- h.seal(blob.copy(clientId = "another-app"))
         otherClient <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start) + ("blob" -> foreign))))
@@ -773,10 +771,8 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a blob is good until the second it names and not in it") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         blob <- h.blobOf(start.blob)
         now <- Clock.instant
         atExpiry <- h.seal(blob.copy(expiresAt = now.getEpochSecond))
@@ -791,26 +787,20 @@ object NativeServiceSpec extends ZIOSpecDefault:
       )
     },
     test("a proof addressed to the main listener rather than the mutual-TLS alias is refused") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         refused <- failure(h.service.complete(NativeClientId, completeRequest(device, completeFields(start), htu = s"$IssuerUrl/token")))
       yield assertTrue(refused.exists(_.isInstanceOf[NativeError.InvalidDpopProof]))
     },
     test("an unknown client cannot redeem") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         refused <- failure(h.service.complete(WebClientId, completeRequest(device, completeFields(start))))
       yield assertTrue(refused.contains(NativeError.UnknownClient))
     },
     test("auth's request for a nonce travels back with its header, and the retry over that nonce is forwarded unchanged") {
-      val device = DeviceKey()
       for
-        h <- harness()
-        start <- started(h, device)
+        (h, device, start) <- signingIn(harness())
         _ <- h.answer.set: call =>
           if call.headers.get("DPoP").exists(_.nonEmpty) && call.endpoint == "token" then
             NativeAuthClient.Relayed(

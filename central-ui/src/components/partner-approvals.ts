@@ -79,7 +79,7 @@ export class VersolaPartnerApprovals extends LitElement {
       /* The cells of a row are children of .diff-row (display: contents), not of .diff: a rule on .diff > div reaches only the header. */
       .diff > .h, .diff-row > div { padding: 0.5rem 0.75rem; min-width: 0; overflow-wrap: anywhere; }
       .diff-row > div { border-top: 1px solid var(--border-subtle); }
-      .diff > .h { background: var(--surface-inset); font-size: var(--text-xs); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--text-secondary); }
+      .diff > .h { background: var(--surface-inset); font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); }
       .diff .field { color: var(--text-secondary); }
       .diff .requested { background: var(--success-subtle); color: var(--text-primary); }
       .diff .requested.outside { background: var(--warning-subtle); }

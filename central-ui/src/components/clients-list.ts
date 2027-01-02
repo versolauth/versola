@@ -371,10 +371,8 @@ export class VersolaClientsList extends LitElement {
       }
 
       .flow-step-label {
-        font-size: 0.75rem;
-        font-weight: 600;
-        text-transform: uppercase;
-        letter-spacing: 0.05em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         margin-bottom: 0.5rem;
       }
@@ -797,7 +795,7 @@ export class VersolaClientsList extends LitElement {
       getResources(tenantId),
       fetchThemes(tenantId),
       // A central that has no built-in themes answers with an error: the client's own appearance is then not offered.
-      fetchThemePresets().catch(() => [] as ThemePreset[]),
+      fetchThemePresets().then(({ presets }) => presets, () => [] as ThemePreset[]),
       // The appearance block draws the consent form. An older central, or an operator who may not read forms, has no
       // such preview: the block says so and the rest of the form is unaffected.
       fetchForms().catch(() => [] as FormRecord[]),

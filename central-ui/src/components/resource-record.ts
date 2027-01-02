@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing, type PropertyValues, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, editorStyles, formStyles, recordStyles, tagStyles } from '../styles/components';
 import type { OAuthClient, Resource, ResourceEndpointId } from '../types';
 import { deletePreviousResourceSecret, deleteResource, rotateResourceSecret, updateResource } from '../utils/central-api';
@@ -235,21 +236,6 @@ export class VersolaResourceRecord extends LitElement {
         justify-content: flex-end;
       }
 
-      .form-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: var(--spacing-xl);
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
       .form-actions {
         display: flex;
         gap: 1rem;
@@ -287,6 +273,7 @@ export class VersolaResourceRecord extends LitElement {
         }
       }
     `,
+    pageHeadStyles,
   ];
 
   connectedCallback() {
@@ -697,11 +684,11 @@ export class VersolaResourceRecord extends LitElement {
 
   private renderEditorHeader(title: string, resource: Resource) {
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">${title}</h1>
+          <div class="title-stack page-head-text">
+            <h1>${title}</h1>
             <div class="entity-id-meta">${resource.resourceId}</div>
           </div>
         </div>

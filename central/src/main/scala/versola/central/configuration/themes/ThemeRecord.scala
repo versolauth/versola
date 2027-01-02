@@ -1,12 +1,12 @@
 package versola.central.configuration.themes
 
 import versola.central.configuration.tenants.TenantId
-import versola.util.theme.{ThemeOverrides, ThemePreset, ThemeTokens}
+import versola.util.theme.{ThemeOverrides, ThemePreset, ThemeTemplate, ThemeTokens}
 import zio.json.JsonCodec
 import zio.schema.{Schema, derived}
 
 /** A theme is a stylesheet, or -- when `tokens` is set -- a built-in base theme with overrides, in which case `css`
-  * holds only the theme's own additions and may be empty.
+  * holds only the theme's own additions and may be empty. A theme made from a [[ThemeTemplate]] is of the first kind.
   */
 case class ThemeRecord(
     id: String,
@@ -30,11 +30,12 @@ case class UpdateThemeRequest(
 
 case class GetThemePresetsResponse(
     presets: Vector[ThemePreset],
+    templates: Vector[ThemeTemplate],
 ) derives Schema, JsonCodec
 
 /** Asks what stylesheet a theme would have, for the console's preview. `tokens` present: a token theme (the foundation,
   * what the tokens set, then `css`); absent: a theme stored with CSS only, where `css` alone is the stylesheet. `overrides` are a
-  * client's own, laid after all of that as the authorization server does.
+  * client's own, laid after a token theme as the authorization server does; they do not apply to a theme with CSS only.
   */
 case class RenderThemeRequest(
     tokens: Option[ThemeTokens],

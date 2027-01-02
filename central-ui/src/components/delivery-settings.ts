@@ -90,10 +90,6 @@ export class VersolaDeliverySettings extends LitElement {
         overflow-wrap: anywhere;
       }
 
-      .editor-card {
-        max-width: 54rem;
-      }
-
       .form-actions {
         display: flex;
         justify-content: flex-end;
@@ -152,11 +148,9 @@ export class VersolaDeliverySettings extends LitElement {
       }
 
       .body-label {
-        font-size: var(--text-xs);
-        font-weight: 700;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
       }
 
       .entries-head {

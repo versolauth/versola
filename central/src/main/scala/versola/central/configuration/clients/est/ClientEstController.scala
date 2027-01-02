@@ -46,15 +46,13 @@ object ClientEstController extends AuditedController:
         clientId <- request.url.queryZIO[ClientId]("clientId")
         _ <- Audit.target(clientId)
         _ <- RoleGrantGuard.checkClientCredential(clientId, "given an enrolment token")
-        hours = request.url.queryParams.getAll("validityHours").headOption
-        response <- hours.map(_.toLongOption) match
-          case Some(None) => ZIO.succeed(Response.text("validityHours is a whole number of hours").status(Status.BadRequest))
-          case parsed =>
-            val validity = parsed.flatten.fold(ClientEstService.TokenValidity)(h => Duration.fromSeconds(h.max(0L).min(1_000_000L) * 3600L))
-            ZIO.serviceWithZIO[ClientEstService](_.issueEnrollmentToken(clientId, validity)).map: issued =>
-              Response.json(EstEnrollmentTokenResponse(issued.token, issued.expiresAt, issued.subject).toJson).status(Status.Created)
-            .catchSome:
-              case error: ClientEstService.Refused => ZIO.succeed(Response.text(error.getMessage).status(statusOf(error)))
+        // a whole number of hours: anything else is 400, not the default
+        hours <- request.url.queryZIO[Option[Long]]("validityHours")
+        validity = hours.fold(ClientEstService.TokenValidity)(h => Duration.fromSeconds(h.max(0L).min(1_000_000L) * 3600L))
+        response <- ZIO.serviceWithZIO[ClientEstService](_.issueEnrollmentToken(clientId, validity)).map: issued =>
+          Response.json(EstEnrollmentTokenResponse(issued.token, issued.expiresAt, issued.subject).toJson).status(Status.Created)
+        .catchSome:
+          case error: ClientEstService.Refused => ZIO.succeed(Response.text(error.getMessage).status(statusOf(error)))
       yield response).catchSome(RoleGrantGuard.refused)
     }
 

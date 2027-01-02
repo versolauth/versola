@@ -116,10 +116,6 @@ export class VersolaSystemSettings extends LitElement {
         overflow-wrap: anywhere;
       }
 
-      .editor-card {
-        max-width: 54rem;
-      }
-
       .form-actions {
         display: flex;
         justify-content: flex-end;

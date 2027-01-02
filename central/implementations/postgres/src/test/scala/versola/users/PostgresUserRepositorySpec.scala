@@ -140,13 +140,15 @@ object PostgresUserRepositorySpec extends PostgresSpec, UserRepositorySpec:
           _ <- env.repository.deleteEvent(head.head.id)
           afterDelete <- times(xa)
           now <- Clock.instant
+          // "due at once" is by the database's clock, which wrote the time and may run a few milliseconds ahead of this machine's
+          databaseNow <- xa.connect(sql"SELECT clock_timestamp()".query[Instant].run().head)
         yield assertTrue(
           backedOff.size == 2,
           backedOff(1).isAfter(now.plusSeconds(590)),
           queued.size == 3,
           queued(2).isAfter(now.plusSeconds(590)),
           afterDelete.size == 2,
-          !afterDelete.head.isAfter(now),
+          !afterDelete.head.isAfter(databaseNow),
         )
       } @@ TestAspect.withLiveClock,
       test("a deletion of a user that is chosen as the victim of a deadlock is made again, and the user is deleted") {

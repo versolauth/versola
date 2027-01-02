@@ -33,19 +33,20 @@ object NativeBlob:
     * nothing about which check it failed. */
   case object Unreadable
 
-  /** URL-safe text, ready to be handed to the app. */
-  def seal(blob: NativeBlob, key: SecretKey, securityService: SecurityService): Task[String] =
-    securityService
-      .encryptAes256(blob.toJson.getBytes(StandardCharsets.UTF_8), key)
-      .map(Base64.urlEncode)
+  /** Seals blobs under one edge's key, and opens those it sealed. */
+  final class Sealer(key: SecretKey, securityService: SecurityService):
 
-  /** The blob `seal` produced under the same key. Bad encoding, a failed authentication tag,
-    * a foreign key, malformed JSON and an unknown version are all [[Unreadable]]. */
-  def open(value: String, key: SecretKey, securityService: SecurityService): IO[Unreadable.type, NativeBlob] =
-    val decoded =
+    /** URL-safe text, ready to be handed to the app. */
+    def seal(blob: NativeBlob): Task[String] =
       for
-        encrypted <- ZIO.attempt(Base64.urlDecode(value))
-        plain <- securityService.decryptAes256(encrypted, key)
-        blob <- ZIO.fromEither(String(plain, StandardCharsets.UTF_8).fromJson[NativeBlob]).mapError(IllegalArgumentException(_))
-      yield blob
-    decoded.orElseFail(Unreadable).filterOrFail(_.version == CurrentVersion)(Unreadable)
+        ciphertext <- securityService.encryptAes256(blob.toJson.getBytes(StandardCharsets.UTF_8), key)
+      yield Base64.urlEncode(ciphertext)
+
+    /** The blob [[seal]] produced. Bad encoding, a failed authentication tag, a foreign key,
+      * malformed JSON and an unknown version are all [[Unreadable]]. */
+    def open(presented: String): IO[Unreadable.type, NativeBlob] =
+      ZIO.attempt(Base64.urlDecode(presented))
+        .flatMap(securityService.decryptAes256(_, key))
+        .map(json => String(json, StandardCharsets.UTF_8).fromJson[NativeBlob].toOption.filter(_.version == CurrentVersion))
+        .some
+        .orElseFail(Unreadable)

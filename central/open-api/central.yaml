@@ -2399,12 +2399,15 @@ paths:
   /configuration/themes/presets:
     get:
       tags: [Themes]
-      summary: List the built-in themes a theme can be based on
-      description: The list is fixed by the `central` build; it is not stored and cannot be changed through the API.
+      summary: List what a theme can start from
+      description: |
+        `presets` are the built-in themes a theme can name as the base of its `tokens`. `templates` are ready-made
+        stylesheets: a theme made from one stores a copy of its `css`, has no `tokens` and is edited as CSS. Both lists are
+        fixed by the `central` build; they are not stored and cannot be changed through the API.
       operationId: getThemePresets
       responses:
         '200':
-          description: The built-in themes, each with the value of every token.
+          description: The built-in themes, each with the value of every token, and the ready-made stylesheets.
           content:
             application/json:
               schema:
@@ -3161,6 +3164,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EnrollmentTokenResponse'
+        '400':
+          description: "`edgeId` is missing, or `validityHours` is not a whole number."
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
@@ -4604,7 +4609,12 @@ paths:
         the cells where the counters are cleared all the same. Each auth hashes
         a phone, clears the memory of every instance for the velocity counters (they pick the reset up within
         `antifraud.tuning.refresh-interval`) and the stored rows, deletes the SMS budget in the cell's database (one budget for the
-        cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together. Needs `antifraud:operate`.
+        cell, so once, by the instance that took the request), and records who did it. `valueType` and `value` go together.
+
+        The SMS budget is kept by range of numbers, not by number or address, so a reset of one phone or address clears its velocity
+        counters only: with `scope: all` the budget of the range is left as it is (a number whose range has spent its budget still
+        gets no code), and with `scope: budget` the call is refused with `400`. The budget of a range is reset with `valueType: prefix`
+        (the leading digits, without the `+`) or without a value. Needs `antifraud:operate`.
       operationId: resetAntifraudCounters
       requestBody:
         required: true
@@ -5737,7 +5747,7 @@ components:
             What this client changes in the theme it uses (`theme`), laid over it on the client's
             sign-in pages: a partner app with its own brand colour, corners, page or colour scheme.
             Each value left out is the theme's own. An empty object, or leaving it out, changes
-            nothing. Over a theme stored with CSS only, the overrides apply on top of it.
+            nothing. They do not apply while the client uses a theme that is CSS only.
             Only a client owned by a partner (one that asks for consent) has them: a
             non-empty value on a first-party client is refused with 400.
         estEnrollment:
@@ -5891,7 +5901,7 @@ components:
             What this client changes in the theme it uses (`theme`), laid over it on the client's
             sign-in pages: a partner app with its own brand colour, corners, page or colour scheme.
             Each value left out is the theme's own. An empty object, or leaving it out, changes
-            nothing. Over a theme stored with CSS only, the overrides apply on top of it.
+            nothing. They do not apply while the client uses a theme that is CSS only.
             Only a client owned by a partner (one that asks for consent) has them: a
             non-empty value on a first-party client is refused with 400.
         partnerId:
@@ -8096,10 +8106,10 @@ components:
           type: string
           enum: [glow, linear, horizon, flat]
           description: >-
-            What is drawn over the page colour behind the card. `glow` is the brand glowing from behind the card (dark
-            scheme only; the look before this token existed), `linear` a soft diagonal wash, `horizon` a light rising from
-            the bottom edge, `flat` the plain page colour. Single-hue: each is a tint of the brand. The strength of the
-            tint follows the surface and the scheme and keeps the text above the card readable.
+            What is drawn over the page colour behind the card: a light and a shade mixed from the brand. `glow` is a light
+            falling from the upper corner, `linear` a light in one corner and the brand in the other, `horizon` a light
+            rising from the bottom edge, `flat` the plain page colour. How much of the brand they take follows the surface,
+            and the texts stay readable on any point of them in both schemes.
     ThemePreset:
       type: object
       properties:
@@ -8112,6 +8122,23 @@ components:
         tokens:
           $ref: '#/components/schemas/ResolvedThemeTokens'
       required: [id, title, tokens]
+    ThemeTemplate:
+      type: object
+      properties:
+        id:
+          type: string
+          example: gold
+        title:
+          type: object
+          description: The name by language (`en`, `ru`).
+          additionalProperties:
+            type: string
+        css:
+          type: string
+          description: >-
+            The stylesheet to copy into a theme's `css`. It takes the foundation in with `@import "versola:base.css";` and names
+            its pictures as `url("versola:<file>")`; `auth` writes both into the page when it is rendered.
+      required: [id, title, css]
     ResolvedThemeTokens:
       type: object
       description: Every token, with its value.
@@ -8210,14 +8237,19 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ThemePreset'
-      required: [presets]
+        templates:
+          type: array
+          items:
+            $ref: '#/components/schemas/ThemeTemplate'
+      required: [presets, templates]
     RenderThemeRequest:
       type: object
       description: |
         What to render: a theme with tokens (`tokens` present: the foundation stylesheet, what the tokens set, then `css`) or a
-        theme stored with CSS only (`tokens` absent: `css` alone is the stylesheet, as it replaces the foundation; with no `css` either,
-        the foundation). `overrides` are a client's own, laid after all of that exactly as the authorization server does for
-        that client, so the result is the client's effective stylesheet.
+        theme stored with CSS only (`tokens` absent: `css` alone is the stylesheet, which can take the foundation in with
+        `@import "versola:base.css";`; with no `css` either, the foundation). `overrides` are a client's own, laid after a theme
+        with tokens exactly as the authorization server does for that client, so the result is the client's effective
+        stylesheet. They do not apply to a theme with CSS only.
       properties:
         tokens:
           $ref: '#/components/schemas/ThemeTokens'
@@ -8232,7 +8264,7 @@ components:
       properties:
         css:
           type: string
-          description: The whole stylesheet - the current default, what the tokens set, the theme's own CSS, then the client's overrides.
+          description: The whole stylesheet - the base stylesheet, what the tokens set, the theme's own CSS, then the client's overrides.
         generated:
           type: string
           description: Only what the theme's tokens set; empty for a theme stored with CSS only (the client's overrides are in `css` only).

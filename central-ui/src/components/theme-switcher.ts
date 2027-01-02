@@ -8,7 +8,7 @@ const LABELS: Record<ThemePreference, string> = { auto: 'Auto', light: 'Light', 
 /**
  * The visitor's Auto / Light / Dark choice, as an icon button that opens a listbox: the same
  * control the login forms have (forms/shared/scheme-toggle.tsx), so the two surfaces behave
- * alike. The icon shows the current choice (a half-filled circle for Auto, a sun, a moon); the
+ * alike. The icon shows the current choice (a computer with a phone for Auto, a sun, a moon); the
  * button's accessible name says it in words.
  *
  * The listbox is the ARIA "select-only combobox" pattern without the text field: Enter, Space
@@ -192,13 +192,13 @@ export class VersolaThemeSwitcher extends LitElement {
     event.preventDefault();
   }
 
-  /** The glyph of a choice: a sun, a moon, or a half-filled circle for "follow the device". */
+  /** The glyph of a choice: a sun, a moon, or a computer with a phone for Auto, "follow the device". */
   private icon(choice: ThemePreference) {
     const body = choice === 'light'
       ? svg`<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>`
       : choice === 'dark'
         ? svg`<path d="M20 14.5A8.5 8.5 0 1 1 9.5 4a6.7 6.7 0 0 0 10.5 10.5z"/>`
-        : svg`<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/>`;
+        : svg`<path d="M12.2 15.6H4.6a1.9 1.9 0 0 1-1.9-1.9V5.9A1.9 1.9 0 0 1 4.6 4h12.8a1.9 1.9 0 0 1 1.9 1.9v1.3M7.6 19.6h4.6"/><rect x="15" y="10" width="6.4" height="10.4" rx="1.5"/>`;
     return html`<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
   }

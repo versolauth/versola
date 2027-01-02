@@ -1042,6 +1042,33 @@ object ConversationRouterSpec extends UnitSpecBase:
         (result, _) <- env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None)
       yield assertTrue(result == denied)
     },
+    test(
+      "starts the sign-in again in the cell that holds the address, when it was claimed there before the code was confirmed: the address is the login hint, and the code gives no credit there",
+    ) {
+      val env = Env(TestEnvConfig.cellCoreConfig)
+      for
+        _ <- env.otpConversationService.find.succeedsWith(Some(codeTyped))
+        _ <- env.otpConversationService.checkOtp.succeedsWith(ConversationResult.StepPassed(codeTyped))
+        _ <- env.otpConversationService.registerVerifiedUser.succeedsWith(RegistrationEntry.HeldElsewhere(otherCell))
+        _ <- env.configService.get.succeedsWith(registrationClient)
+        (result, _, code) <- logContext.locallyWith(identity)(
+          env.router.submit(authId, OtpSubmission(otpCode, "test-csrf"), None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
+        )
+      yield assertTrue(
+        // an `address` handoff, which carries the request and the address only: not a `registration`, which would carry the passed factor
+        result == ConversationResult.Handoff(
+          otherCell,
+          ConversationResult.Handoff.Address(credential = Right(phone), conversation = codeTyped),
+        ),
+        // not a failure of this request
+        code.isEmpty,
+        env.otpConversationService.accessDenied.calls.isEmpty,
+        env.otpConversationService.offerSetPassword.calls.isEmpty,
+        env.otpConversationService.finish.calls.isEmpty,
+        env.conversationRepository.delete.calls.isEmpty,
+        env.conversationRepository.overwrite.calls.isEmpty,
+      )
+    },
     test("is registered here, and not handed on, when the directory takes it") {
       val env = Env(TestEnvConfig.cellCoreConfig)
       val registered = codeTyped.copy(userId = Some(testUserId), registrationStep = Some(1))
@@ -1137,6 +1164,30 @@ object ConversationRouterSpec extends UnitSpecBase:
           ended.head.userId.isEmpty,
           ended.head.registrationStep.isEmpty,
           env.otpConversationService.offerSetPassword.calls.isEmpty,
+          env.otpConversationService.finish.calls.isEmpty,
+          env.conversationRepository.delete.calls.isEmpty,
+        )
+      },
+      test("is not handed on, and gives the code no credit, when the address was claimed in a third cell meanwhile") {
+        val env = Env(TestEnvConfig.cellCoreConfig)
+        val denied = ConversationResult.RenderStep(ConversationStep.AccessDenied)
+        for
+          _ <- taken(env)
+          _ <- env.configService.registrationFor.succeedsWith(Some(tenantRegistrationFlow))
+          _ <- env.conversationRepository.overwrite.succeedsWith(true)
+          _ <- env.otpConversationService.registerVerifiedUser.succeedsWith(RegistrationEntry.HeldElsewhere(otherCell))
+          _ <- env.otpConversationService.accessDenied.succeedsWith(denied)
+          (result, _, code) <- logContext.locallyWith(identity)(
+            env.router.submitRegistered(authId, handedRegistration, None, None).zip(logContext.get.map(_.get(Observability.error).map(_.code))),
+          )
+          ended = env.otpConversationService.accessDenied.calls.map(_._2)
+        yield assertTrue(
+          result == denied,
+          code.contains("registration_refused"),
+          ended.size == 1,
+          ended.head.amr.isEmpty,
+          ended.head.credential.isEmpty,
+          ended.head.registrationStep.isEmpty,
           env.otpConversationService.finish.calls.isEmpty,
           env.conversationRepository.delete.calls.isEmpty,
         )

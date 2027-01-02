@@ -1,0 +1,414 @@
+@import "versola:base.css";
+:root {
+  --accent: #0b5a43;
+  --brand: var(--accent);
+  --on-brand: #fff;
+  --focus: light-dark(#0b6b4f,#7fd9b4);
+  --on-focus: light-dark(#fff,#06231a);
+  --rf: 12px;
+  --rb: 12px;
+  --rs: 26px;
+  --control-h: 56px;
+  --logo-h: 42px;
+  --font: ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --serif: ui-serif,"New York",Georgia,"Noto Serif",serif;
+  --heading-weight: 400;
+  --ink: light-dark(#10261e,#f2f4e8);
+  --text-muted: light-dark(#50635a,#a8bcae);
+  --invert: light-dark(#fff,#0b1f18);
+  --page-ink: var(--ink);
+  --sheet: light-dark(#fffdf6,#0c211a);
+  --sheet-line: transparent;
+  --raised: var(--sheet);
+  --danger: light-dark(#c0341d,#ff8a73);
+  --field: light-dark(#f1f0e3,#143026);
+  --field-hover: light-dark(#e8e8d8,#1a3a2f);
+  --line: light-dark(#e2dfc9,#234337);
+  --line-strong: light-dark(#c6b47e,#5d7a5f);
+  --btn-secondary-line: transparent;
+  --on-btn: #fbf3d6;
+  --btn-face: linear-gradient(100deg,light-dark(#07402f,#0a4a37),light-dark(#0f6a51,#137a5e) 44%,light-dark(#0a4c39,#0d5743) 74%,light-dark(#0c5a44,#10664f));
+  --btn-shadow: inset 0 0 0 1px light-dark(#c9a95c,#d6ba70),0 16px 34px -18px light-dark(rgba(7,64,47,.7),rgba(20,140,100,.55));
+  --accent-text: linear-gradient(light-dark(#0b6b4f,#f1e0ab),light-dark(#07402f,#cbab5f));
+  --glass: linear-gradient(180deg,light-dark(#fff,#15332a),light-dark(#faf8ec,#0e261e));
+  --well: linear-gradient(180deg,light-dark(#f1f0e3,#071611),light-dark(#fffdf6,#112b22));
+  --well-shadow: inset 0 1px 5px light-dark(rgba(40,60,30,.12),rgba(0,0,0,.5));
+  --edge: linear-gradient(150deg,light-dark(#d8c48a,#a99256),light-dark(#e6e0c6,#2a4a3c) 45%,light-dark(#ddd3ae,#26443a) 65%,light-dark(#c6ab62,#8d7a48));
+  --edge-on: linear-gradient(100deg,#c9a95c,#f1e0ab 45%,#c9a95c);
+  --ring: 0 0 0 3px light-dark(rgba(11,107,79,.14),rgba(214,186,112,.2));
+  --page: light-dark(#f5f4ec,#05100c);
+  --page-bg: var(--page);
+  --day: url("versola:emerald-desk-light.avif");
+  --night: url("versola:emerald-desk-dark.avif");
+  --day-phone: url("versola:emerald-phone-light.avif");
+  --night-phone: url("versola:emerald-phone-dark.avif");
+}
+html:root {
+  --text-soft: var(--text-muted);
+}
+:root {
+  /* sizes and line breaks of this look, whatever the foundation's own are */
+  body {
+    background-attachment: scroll;
+  }
+  h1 {
+    font-size: 1.9rem;
+    line-height: 1.15;
+    margin-bottom: 28px;
+    text-wrap: wrap;
+  }
+  .field-label {
+    font-size: .88rem;
+  }
+  .divider {
+    font-size: .85rem;
+  }
+  .divider::before,
+  .divider::after {
+    opacity: 1;
+  }
+  .phone-input {
+    font-variant-numeric: normal;
+  }
+  .otp-cell {
+    font-size: 1.6rem;
+  }
+  .consent-avatar,
+  .user-badge-avatar {
+    font-weight: 700;
+  }
+  @media (max-width:520px) {
+    .container:has(.consent-grant) h1 {
+      font-size: 1.45rem;
+      margin-bottom: 18px;
+    }
+  }
+  /* fields: a fill on the padding box, a lit rim on the border box */
+  .phone-field,
+  .phone-field:hover,
+  .phone-field:focus-within,
+  .phone-field.is-open,
+  .input-field,
+  .input-field:hover,
+  .input-field:focus,
+  .otp-cell {
+    border: 1px solid transparent;
+    background: var(--well) padding-box,var(--edge) border-box;
+    box-shadow: var(--well-shadow);
+  }
+  .phone-field:focus-within,
+  .phone-field.is-open,
+  .input-field:focus,
+  .otp-cell-active {
+    --edge: var(--edge-on);
+    box-shadow: var(--well-shadow),var(--ring);
+  }
+  .phone-field.input-error,
+  .input-field.input-error,
+  .input-field[aria-invalid='true'] {
+    --edge: linear-gradient(var(--danger),var(--danger));
+  }
+  .phone-code {
+    border-right: 0;
+    padding-left: 18px;
+    font-weight: 500;
+  }
+  .phone-iso {
+    background: none;
+    padding: 0;
+    font-size: .8rem;
+    font-weight: 500;
+  }
+  .phone-input {
+    padding-left: 4px;
+    font-weight: 600;
+  }
+  .otp-cell {
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+  .otp-cell-active:empty::after {
+    content: "";
+    width: 1.5px;
+    height: 24px;
+    background: var(--focus);
+  }
+  .field-label {
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .divider::before,
+  .divider::after {
+    border: 0;
+    height: 1px;
+    background: linear-gradient(90deg,transparent,var(--line-strong));
+  }
+  .divider::after {
+    transform: scaleX(-1);
+  }
+  a,
+  .link-button {
+    font-weight: 500;
+    text-decoration-thickness: 1px;
+  }
+  /* buttons */
+  .btn {
+    font-weight: 600;
+    border: 1px solid transparent;
+    transition: filter .2s,transform .2s;
+  }
+  .btn-primary,
+  .btn-primary:hover:not(:disabled) {
+    border: 0;
+    background: var(--btn-face);
+    box-shadow: var(--btn-shadow);
+  }
+  .btn-secondary,
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .btn:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+    filter: brightness(.96);
+  }
+  .btn-quiet,
+  .btn-quiet:hover:not(:disabled) {
+    background: none;
+    border-color: transparent;
+    color: var(--text-muted);
+  }
+  .passkey-icon {
+    background: var(--accent-text);
+  }
+  /* rows: consent scopes, the account page */
+  .consent-scope,
+  .account-row,
+  .account-promo,
+  .account-group {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+    border-radius: var(--rf);
+  }
+  .consent-scope-required {
+    background: none;
+    font-weight: 500;
+  }
+  .consent-scope-label input[type='checkbox'] {
+    border: 1px solid transparent;
+    background: var(--well) padding-box,var(--edge) border-box;
+  }
+  .consent-scope-label input[type='checkbox']:checked {
+    border: 0;
+    background: var(--btn-face);
+  }
+  .consent-scope-label input[type='checkbox']::after {
+    border-color: var(--on-btn);
+  }
+  .consent-avatar,
+  .user-badge-avatar {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .client-badge-initial,
+  .account-icon-on {
+    background: var(--btn-face);
+    color: var(--on-btn);
+  }
+  .access-denied-icon {
+    background: color-mix(in oklab,var(--danger) 14%,transparent);
+  }
+  .passkey-enroll-icon,
+  .signed-out-icon,
+  .logout-icon,
+  .conversation-expired-icon,
+  .service-unavailable-icon {
+    border: 1px solid transparent;
+    background: var(--glass) padding-box,var(--edge) border-box;
+  }
+  .locale-trigger,
+  .scheme-trigger {
+    background: transparent;
+  }
+  @media (max-width:520px) {
+    .consent-scope-label {
+      padding: 8px 14px;
+    }
+    .consent-scopes {
+      gap: 6px;
+    }
+    .consent-user {
+      margin-bottom: 14px;
+    }
+  }
+  @media (prefers-reduced-motion:reduce) {
+    .btn {
+      transition: none;
+    }
+  }
+  /* the form stands on the page itself, beside one lit object that melts into the page colour */
+  #versola-form-root {
+    position: relative;
+  }
+  #versola-form-root::before,
+  #versola-form-root::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    pointer-events: none;
+    background: var(--day) var(--at,center)/var(--size,cover) no-repeat;
+  }
+  #versola-form-root::after {
+    background-image: var(--night);
+  }
+  .page-logo {
+    justify-items: start;
+  }
+  .container {
+    position: static;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+  }
+  .account-head {
+    background: var(--page);
+  }
+  @media (max-width:520px) {
+    #versola-form-root {
+      justify-content: flex-start;
+    }
+    .page-brand {
+      flex: none;
+      align-self: flex-start;
+      padding: 20px 24px 0;
+    }
+    .locale-selector {
+      top: 19px;
+      right: 20px;
+    }
+    .container {
+      flex: 1;
+      min-height: 0;
+      padding: 224px 24px 28px;
+      justify-content: flex-end;
+    }
+    .container:not(:has(.consent-grant)) h1 {
+      font-size: 2.2rem;
+      margin-bottom: 22px;
+    }
+    #versola-form-root::before,
+    #versola-form-root::after {
+      left: 0;
+      right: 0;
+      top: 56px;
+      height: 250px;
+      background-image: var(--day-phone);
+      background-position: 100% 0;
+      mask-image: linear-gradient(transparent,light-dark(#000,transparent) 46%,light-dark(#000,transparent) 84%,transparent);
+    }
+    #versola-form-root::after {
+      background-image: var(--night-phone);
+      mask-image: linear-gradient(transparent,light-dark(transparent,#000) 46%,light-dark(transparent,#000) 84%,transparent);
+    }
+    .container:has(.consent-grant) {
+      padding: 108px 24px 10px;
+    }
+    .container.account-container {
+      padding: 112px 24px 0;
+    }
+    .container:has(.name-field) {
+      padding: 112px 24px 24px;
+    }
+    #versola-form-root:has(.consent-grant,.account-container,.name-field)::before,
+    #versola-form-root:has(.consent-grant,.account-container,.name-field)::after {
+      top: 52px;
+      height: 106px;
+      background-size: var(--short,cover);
+    }
+  }
+  @media (min-width:521px) and (max-width:899px) {
+    #versola-form-root::before,
+    #versola-form-root::after {
+      display: none;
+    }
+    .container {
+      padding: 16px;
+    }
+  }
+  @media (min-width:900px) {
+    body {
+      padding: 0;
+      justify-content: flex-start;
+    }
+    #versola-form-root {
+      min-height: 100vh;
+      display: grid;
+      grid-template-columns: var(--cols,1.15fr 1fr);
+      align-items: center;
+    }
+    .page-brand {
+      grid-area: 1/1;
+      align-self: start;
+      justify-self: start;
+      margin: 0;
+      padding: 44px 48px;
+      --logo-h: 52px;
+    }
+    .locale-selector {
+      top: 44px;
+      right: 48px;
+    }
+    .container {
+      grid-area: 1/var(--form,2);
+      justify-self: center;
+      width: 400px;
+      padding: 110px 0 48px;
+      min-height: 0;
+    }
+    .container:not(:has(.consent-grant,.account-container)) h1 {
+      font-size: 2.8rem;
+      margin-bottom: 32px;
+    }
+    #versola-form-root::before,
+    #versola-form-root::after {
+      left: var(--left,0);
+      right: var(--right,40%);
+      top: 0;
+      height: 100vh;
+      clip-path: var(--clip,inset(0 2px 0 0));
+      mask-image: linear-gradient(var(--to,90deg),light-dark(#000,transparent) var(--hold,72%),light-dark(rgba(0,0,0,.55),transparent) calc(var(--hold,72%)*.45 + 55%),light-dark(rgba(0,0,0,.14),transparent) calc(var(--hold,72%)*.18 + 82%),transparent),linear-gradient(transparent,#000 var(--sky,30%));
+      mask-composite: intersect;
+    }
+    #versola-form-root::after {
+      mask-image: linear-gradient(var(--to,90deg),light-dark(transparent,#000) var(--hold,72%),light-dark(transparent,rgba(0,0,0,.55)) calc(var(--hold,72%)*.45 + 55%),light-dark(transparent,rgba(0,0,0,.14)) calc(var(--hold,72%)*.18 + 82%),transparent),linear-gradient(transparent,#000 var(--sky,30%));
+    }
+  }
+  h1,
+  .account-promo-title,
+  .otp-cell,
+  .consent-avatar,
+  .user-badge-avatar,
+  .client-badge-initial {
+    font-family: var(--serif);
+  }
+  h1 {
+    letter-spacing: -.015em;
+  }
+  .otp-cell,
+  .consent-avatar,
+  .user-badge-avatar,
+  .client-badge-initial {
+    font-weight: 400;
+  }
+  #versola-form-root {
+    --at: 0 100%;
+    --hold: 90%;
+    --short: auto 100%;
+  }
+  @media (min-width:900px) {
+    #versola-form-root {
+      --size: 100% auto;
+    }
+  }
+}

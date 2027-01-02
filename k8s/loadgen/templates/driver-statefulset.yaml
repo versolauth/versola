@@ -51,18 +51,8 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /* Placement: the component's own value if set, otherwise global's. A replacement, not a merge. */}}
-      {{- with ($driver.nodeSelector | default $.Values.global.nodeSelector) }}
-      nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with ($driver.tolerations | default $.Values.global.tolerations) }}
-      tolerations:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-      {{- with ($driver.affinity | default $.Values.global.affinity) }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
+      {{- with (include "loadgen.placement" (dict "root" $ "own" $driver) | trim) }}
+      {{- . | nindent 6 }}
       {{- end }}
       # See values.yaml's top-level comment on preStopSleepSeconds /
       # terminationGracePeriodSeconds: this has to cover the preStop sleep

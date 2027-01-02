@@ -1,6 +1,7 @@
 import { LitElement, html, css, nothing, type PropertyValues, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, chipStyles, formStyles, segmentedStyles, tagStyles } from '../styles/components';
 import type { BackendProperty, FormPreview, FormRecord, Locale, StringArrayProperty, ThemeRecord } from '../types';
 import { setActiveFormVersion, updateForm } from '../utils/central-api';
@@ -110,10 +111,8 @@ export class VersolaFormRecord extends LitElement {
       .field-label {
         display: block;
         margin-bottom: var(--spacing-sm);
-        font-size: var(--text-xs);
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 0.08em;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
       }
 
@@ -123,18 +122,6 @@ export class VersolaFormRecord extends LitElement {
 
       .muted {
         color: var(--text-secondary);
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
-      .new-head {
-        margin-bottom: var(--spacing-lg);
       }
 
       .new-head .actions {
@@ -242,10 +229,8 @@ export class VersolaFormRecord extends LitElement {
       }
 
       .texts-summary dt {
-        font-size: var(--text-xs);
-        font-weight: 700;
-        letter-spacing: 0.08em;
-        text-transform: uppercase;
+        font-size: var(--text-sm);
+        font-weight: 500;
         color: var(--text-secondary);
         padding-top: 0.125rem;
       }
@@ -444,6 +429,7 @@ export class VersolaFormRecord extends LitElement {
         width: 5rem;
       }
     `,
+    pageHeadStyles,
   ];
 
   connectedCallback() {
@@ -985,8 +971,8 @@ export class VersolaFormRecord extends LitElement {
     if (this.isNew) {
       const idError = this.idError;
       return html`
-        <div class="new-head">
-          <div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1 class="form-title">Create form</h1></div>
+        <div class="new-head page-head">
+          <div class="form-header-lead"><versola-nav-toggle></versola-nav-toggle><h1>Create form</h1></div>
           <div class="form-group" style="margin-top:var(--spacing-md)">
             <label for="form-id">Form ID *</label>
             <input id="form-id" type="text" class="compact-input mono ${idError ? 'input-error' : ''}" autocomplete="off" spellcheck="false" placeholder="e.g. signup"

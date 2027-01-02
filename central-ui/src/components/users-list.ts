@@ -2,6 +2,7 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { parsePhoneNumberFromString } from 'libphonenumber-js';
 import { theme } from '../styles/theme';
+import { pageHeadStyles } from '../styles/shell';
 import { bannerStyles, buttonStyles, cardStyles, formStyles } from '../styles/components';
 import type { User, UserSearchField } from '../types';
 import { copyToClipboard } from '../utils/helpers';
@@ -78,21 +79,6 @@ export class VersolaUsersList extends LitElement {
         min-width: 0;
       }
 
-      .form-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: var(--spacing-xl);
-      }
-
-      .form-title {
-        font-size: var(--text-4xl);
-        font-weight: 800;
-        letter-spacing: -0.02em;
-        color: var(--text-primary);
-        margin: 0;
-      }
-
       .form-grid {
         display: grid;
         gap: var(--spacing-lg);
@@ -107,6 +93,7 @@ export class VersolaUsersList extends LitElement {
         border-top: 1px solid var(--border-default);
       }
     `,
+    pageHeadStyles,
   ];
 
   willUpdate(changed: Map<PropertyKey, unknown>) {
@@ -207,11 +194,11 @@ export class VersolaUsersList extends LitElement {
       if (key === 'phone') this.validatePhone(value);
     };
     return html`
-      <div class="form-header">
+      <div class="form-header page-head">
         <div class="form-header-lead">
           <versola-nav-toggle></versola-nav-toggle>
-          <div class="title-stack">
-            <h1 class="form-title">Create New User</h1>
+          <div class="title-stack page-head-text">
+            <h1>Create New User</h1>
             <div class="form-subtitle">Any one identifier is enough; the user can sign in with whichever you set.</div>
           </div>
         </div>

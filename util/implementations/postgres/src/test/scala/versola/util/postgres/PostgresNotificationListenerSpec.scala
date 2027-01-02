@@ -28,6 +28,12 @@ object PostgresNotificationListenerSpec extends ZIOSpecDefault:
               WHERE application_name = 'versola-notification-listener'""".query[Boolean].run(),
       )
 
+  /** What a delivered notification carries; nothing for an event that is not one. */
+  private def payloadOf(event: NotificationEvent): Option[String] =
+    event match
+      case NotificationEvent.Received(notification) => Option(notification.getParameter)
+      case _ => None
+
   /** The backend pid(s) currently serving the listener's own connection, independent of
     * anything the listener's public API exposes — proof that a reconnect actually opened a
     * new session, rather than an inference from what a subscriber happened to observe.
@@ -55,7 +61,10 @@ object PostgresNotificationListenerSpec extends ZIOSpecDefault:
     test("reconnects and resubscribes after the connection is dropped") {
       for
         listener <- PostgresNotificationListener.make(List(channel))
-        received <- listener.notifications.take(4).runCollect.fork
+        // Read up to the first "after", however many events that is: the listener is found by its application name, which every
+        // listener on the server has, so a spec of another module that drops its own listener meanwhile drops this one too, and
+        // each such drop is one more Resubscribed here.
+        received <- listener.notifications.takeUntil(payloadOf(_).contains("after")).runCollect.fork
         _ <- notify("before").delay(500.millis)
         _ <- killListener.delay(500.millis)
         // Retried until delivered: the reconnect is not instant, and a notification published
@@ -63,11 +72,16 @@ object PostgresNotificationListenerSpec extends ZIOSpecDefault:
         // subscriber reloads on Resubscribed rather than trusting the feed across a gap.
         _ <- notify("after").delay(200.millis).repeatUntilZIO(_ => received.poll.map(_.isDefined))
         events <- received.join
+        before = events.indexWhere(payloadOf(_).contains("before"))
       yield assertTrue(
-        events(0) == NotificationEvent.Resubscribed,
-        events(1).asInstanceOf[NotificationEvent.Received].notification.getParameter == "before",
-        events(2) == NotificationEvent.Resubscribed,
-        events(3).asInstanceOf[NotificationEvent.Received].notification.getParameter == "after",
+        // the feed opens with a resubscribe, and nothing is delivered before one
+        events.head == NotificationEvent.Resubscribed,
+        before > 0,
+        events.take(before).forall(_ == NotificationEvent.Resubscribed),
+        // the drop is told before anything published after it is delivered
+        events.drop(before + 1).init.nonEmpty,
+        events.drop(before + 1).init.forall(_ == NotificationEvent.Resubscribed),
+        payloadOf(events.last).contains("after"),
       )
     },
     test("keeps trying to reconnect however long the database stays away") {

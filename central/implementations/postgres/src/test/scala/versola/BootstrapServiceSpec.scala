@@ -32,7 +32,7 @@ import versola.central.configuration.{InjectRule, InjectTarget}
 import versola.central.{CentralConfig, TestClients}
 import versola.util.http.DeclaredRateLimitBy
 import versola.util.http.{DeclaredRateLimit, GuardMode, RateLimitWindow}
-import versola.util.theme.{ThemeOverrides, ThemeTokens}
+import versola.util.theme.{ThemeOverrides, ThemeTemplates, ThemeTokens}
 import versola.util.{Base64Url, EnvName, Phone, Secret, SecureRandom, TestCertificates}
 import zio.*
 import zio.json.*
@@ -228,7 +228,7 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
           Map("en" -> "English", "ru" -> "Русский"),
       )
     },
-    test("seeds default as a visual theme on the versola base with no CSS when it is absent") {
+    test("seeds default as a copy of the ready-made cosmos look, CSS only, when it is absent") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector.empty)
@@ -237,22 +237,20 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         created = themes.create.calls
         updates = themes.update.times
       yield assertTrue(
-        created == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
+        created.map(theme => (theme.id, theme.tenantId, theme.tokens)) == List(("default", None, None)),
+        created.map(_.css) == ThemeTemplates.all.filter(_.id == "cosmos").map(_.css).toList,
+        created.forall(_.css.startsWith("@import \"versola:base.css\";")),
         updates == 0,
       )
     },
-    test("converts a stylesheet default (tokens NULL) to the visual theme, keeping its tenant") {
+    test("leaves a default with CSS only alone: the administrator may have picked a ready-made look for it") {
       val themes = stub[ThemeRepository]
       for
         _ <- themes.getAll.succeedsWith(Vector(ThemeRecord("default", ":root{--brand:red}", None, tokens = None)))
-        _ <- themes.update.succeedsWith(())
         _ <- BootstrapService.seedDefaultTheme(themes)
-        updated = themes.update.calls
         creates = themes.create.times
-      yield assertTrue(
-        updated == List(ThemeRecord("default", "", None, Some(ThemeTokens(base = "versola", overrides = None, variables = None)))),
-        creates == 0,
-      )
+        updates = themes.update.times
+      yield assertTrue(creates == 0, updates == 0)
     },
     test("leaves a token default alone: the administrator may have changed its base or overrides") {
       val themes = stub[ThemeRepository]
@@ -449,6 +447,26 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
         .flatMap(_._3)
       val missing = granted.filterNot(id => registered.exists((method, path) => endpointId(method, path) == id))
       assertTrue(granted.nonEmpty, missing.isEmpty)
+    },
+    test("the console saves a tenant's security settings and reads the theme variables through the edge: both routes are registered and granted") {
+      val prod = BootstrapService.centralEndpoints(EnvName.Prod)
+      def holders(method: String, path: String) =
+        BootstrapService.permissionCatalog.collect {
+          case (permission, _, endpoints) if endpoints.contains(endpointId(method, path)) => permission.toString
+        }.toSet
+      assertTrue(
+        prod.contains("PATCH" -> "/configuration/challenges/challenge-settings"),
+        holders("PATCH", "/configuration/challenges/challenge-settings") == holders("PUT", "/configuration/challenges/challenge-settings"),
+        holders("PATCH", "/configuration/challenges/challenge-settings").nonEmpty,
+        prod.contains("GET" -> "/configuration/themes/variables"),
+        holders("GET", "/configuration/themes/variables") == holders("GET", "/configuration/themes/presets"),
+        holders("GET", "/configuration/themes/variables").nonEmpty,
+      )
+    },
+    test("every endpoint a permission grants is registered as an endpoint of the central resource or of auth's") {
+      val registered = (BootstrapService.centralEndpoints(EnvName.Test("test")).map(endpointId) ++ BootstrapService.accountEndpointIds).toSet
+      val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet
+      assertTrue(granted.nonEmpty, (granted -- registered).isEmpty)
     },
     test("registers central's service endpoints outside production only") {
       val nonProd = BootstrapService.centralEndpoints(EnvName.Test("local"))
@@ -790,13 +808,12 @@ object BootstrapServiceSpec extends ZIOSpecDefault, ZIOStubs:
     },
     test("every route central serves for an administrator is in the endpoint catalogue and in some permission, but the known gaps") {
       // Routes served and documented that no permission names yet: a gap that predates this check. A route added without a catalogue entry
-      // fails here, and so does one of these that is catalogued, so that the list only shrinks.
+      // fails here, and so does one of these that is catalogued, so that the list only shrinks. The edge proxies to central only what the
+      // catalogue names, so a route listed here answers 404 from the console: none of these is called by it.
       val knownGaps = Set(
         "POST" -> "/configuration/clients/est/enrollment-tokens",
         "POST" -> "/configuration/clients/est/extend",
         "POST" -> "/configuration/clients/est/revoke",
-        "GET" -> "/configuration/themes/variables",
-        "PATCH" -> "/configuration/challenges/challenge-settings",
         "POST" -> "/users/password/set",
       )
       val granted = BootstrapService.permissionCatalog.flatMap(_._3).toSet

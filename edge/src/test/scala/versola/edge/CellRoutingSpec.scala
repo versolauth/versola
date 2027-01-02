@@ -336,11 +336,36 @@ object CellRoutingSpec extends ZIOSpecDefault:
           hosts <- serve(_ => Response.json(tokenJson))
           client <- ZIO.service[Client]
           auth = native(client, cells)
-          _ <- auth.token("app", certificateMaterial, form("grant_type" -> "authorization_code", "code" -> "v1.kz-2.abc"), Headers.empty)
-          _ <- auth.token("app", certificateMaterial, form("grant_type" -> "refresh_token", "refresh_token" -> "v1.kz-1.abc"), Headers.empty)
-          _ <- auth.revoke("app", certificateMaterial, form("token" -> "v1.kz-2.abc"), Headers.empty)
-          _ <- auth.revoke("app", certificateMaterial, form("token" -> tokenOf("kz-1").toString), Headers.empty)
-          _ <- auth.token("app", certificateMaterial, form("grant_type" -> "refresh_token", "refresh_token" -> "legacy"), Headers.empty)
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("grant_type" -> "authorization_code", "code" -> "v1.kz-2.abc"),
+            Headers.empty,
+          )
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("grant_type" -> "refresh_token", "refresh_token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-2.abc"),
+            Headers.empty,
+          )
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> tokenOf("kz-1").toString),
+            Headers.empty,
+          )
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("grant_type" -> "refresh_token", "refresh_token" -> "legacy"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(seen.reverse == List("kz-2-mtls", "kz-1-mtls", "kz-2-mtls", "kz-1-mtls", "configured"))
       },
@@ -350,9 +375,24 @@ object CellRoutingSpec extends ZIOSpecDefault:
           hosts <- serve(host => if host == "kz-1-mtls" then moved else Response.json(pushedJson).status(Status.Created))
           client <- ZIO.service[Client]
           auth = native(client, cells)
-          pushed <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
-          refreshed <- auth.token("app", certificateMaterial, form("refresh_token" -> "v1.kz-1.abc"), Headers.empty)
-          revoked <- auth.revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
+          pushed <- auth.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
+          refreshed <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("refresh_token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
+          revoked <- auth.post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(
           seen.reverse == List("kz-1-mtls", "kz-3-mtls", "kz-1-mtls", "kz-3-mtls", "kz-1-mtls", "kz-3-mtls"),
@@ -372,11 +412,26 @@ object CellRoutingSpec extends ZIOSpecDefault:
             serve(host => if host == "kz-1-mtls" then Response.status(Status.GatewayTimeout) else Response.json(pushedJson).status(Status.Created))
           client <- ZIO.service[Client]
           auth = NativeAuthClient.Impl(client, nativeConfig, okFiles, cells)
-          pushed <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          pushed <- auth.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
           afterFirst <- hosts.get
-          _ <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
           afterSecond <- hosts.get
-          byValue <- auth.token("app", certificateMaterial, form("refresh_token" -> "v1.kz-1.abc"), Headers.empty)
+          byValue <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("refresh_token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           afterValue <- hosts.get
           aside <- cells.aside
         yield assertTrue(
@@ -394,7 +449,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
           _ <- TestRandom.feedDoubles(List.fill(10)(0.0)*)
           hosts <- serve(_ => Response.json(pushedJson).status(Status.Created))
           client <- ZIO.service[Client]
-          pushed <- native(client, cells).par("app", certificateMaterial, form("scope" -> "openid"))
+          pushed <- native(client, cells).post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(pushed.status == Status.Created, seen == List("kz-2-mtls"))
       },
@@ -405,7 +465,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
           hosts <- serve(_ => leaving)
           client <- ZIO.service[Client]
           auth = NativeAuthClient.Impl(client, nativeConfig, okFiles, cells)
-          answer <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
+          answer <- auth.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
           seen <- hosts.get
           aside <- cells.aside
         yield assertTrue(answer.status == Status.ServiceUnavailable, seen == List("kz-1-mtls"), aside.isEmpty)
@@ -415,7 +480,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
         for
           hosts <- serve(host => if host == "kz-1-mtls" then moved else Response.json("{}"))
           client <- ZIO.service[Client]
-          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
+          revoked <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(seen.reverse == List("kz-1-mtls", "kz-3-mtls"), revoked.status == Status.Ok)
       },
@@ -424,7 +494,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
         for
           hosts <- serve(_ => Response.json("""{"error":"moved","cell":"kz-9"}""").status(Status.fromInt(421)))
           client <- ZIO.service[Client]
-          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
+          revoked <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(revoked.status.code == 421, seen == List("kz-1-mtls"))
       },
@@ -433,7 +508,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
         for
           hosts <- serve(_ => Response.json("""{"error":"moved","cell":"kz-1"}""").status(Status.fromInt(421)))
           client <- ZIO.service[Client]
-          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
+          revoked <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(revoked.status.code == 421, seen == List("kz-1-mtls"))
       },
@@ -444,10 +524,20 @@ object CellRoutingSpec extends ZIOSpecDefault:
             if host == "kz-1-mtls" then Response.json("""{"error":"moved","cell":"kz-4"}""").status(Status.fromInt(421)) else Response.json("{}"),
           )
           client <- ZIO.service[Client]
-          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-0.abc"), Headers.empty)
+          revoked <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-0.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
           unknownHosts <- serve(_ => Response.json("{}"))
-          unknown <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-9.abc"), Headers.empty).either
+          unknown <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-9.abc"),
+            Headers.empty,
+          ).either
           unknownSeen <- unknownHosts.get
         yield assertTrue(seen.reverse == List("kz-1-mtls", "kz-3-mtls"), revoked.status == Status.Ok, unknownSeen.isEmpty)
       },
@@ -456,7 +546,12 @@ object CellRoutingSpec extends ZIOSpecDefault:
         for
           hosts <- serve(_ => moved)
           client <- ZIO.service[Client]
-          revoked <- native(client, cells).revoke("app", certificateMaterial, form("token" -> "v1.kz-1.abc"), Headers.empty)
+          revoked <- native(client, cells).post(
+            NativeAuthClient.Endpoint.Revocation,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(revoked.status.code == 421, seen.reverse == List("kz-1-mtls", "kz-3-mtls"))
       },
@@ -464,10 +559,25 @@ object CellRoutingSpec extends ZIOSpecDefault:
         for
           hosts <- serve(_ => Response.json(tokenJson))
           client <- ZIO.service[Client]
-          unknown <- native(client, topology).token("app", certificateMaterial, form("refresh_token" -> "v1.kz-9.abc"), Headers.empty)
-          unreachable <- native(client, topology).token("app", certificateMaterial, form("refresh_token" -> "v1.kz-1.abc"), Headers.empty).flip
+          unknown <- native(client, topology).post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("refresh_token" -> "v1.kz-9.abc"),
+            Headers.empty,
+          )
+          unreachable <- native(client, topology).post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("refresh_token" -> "v1.kz-1.abc"),
+            Headers.empty,
+          ).flip
           shut <- native(client, topology.copy(cells = Vector(secured("kz-1").copy(state = EdgeCellState.Draining))))
-            .par("app", certificateMaterial, form("scope" -> "openid")).flip
+            .post(
+              NativeAuthClient.Endpoint.PushedAuthorization,
+              NativeAuthClient.Caller("app", certificateMaterial),
+              form("scope" -> "openid"),
+              Headers.empty,
+            ).flip
           seen <- hosts.get
         yield assertTrue(
           unknown.status == Status.BadRequest,
@@ -482,8 +592,18 @@ object CellRoutingSpec extends ZIOSpecDefault:
           hosts <- serve(_ => Response.json(tokenJson))
           client <- ZIO.service[Client]
           auth = native(client, CellTopology.empty)
-          _ <- auth.par("app", certificateMaterial, form("scope" -> "openid"))
-          _ <- auth.token("app", certificateMaterial, form("code" -> "v1.kz-1.abc"), Headers.empty)
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.PushedAuthorization,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("scope" -> "openid"),
+            Headers.empty,
+          )
+          _ <- auth.post(
+            NativeAuthClient.Endpoint.Token,
+            NativeAuthClient.Caller("app", certificateMaterial),
+            form("code" -> "v1.kz-1.abc"),
+            Headers.empty,
+          )
           seen <- hosts.get
         yield assertTrue(seen == List("configured", "configured"))
       },

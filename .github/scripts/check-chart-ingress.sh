@@ -186,7 +186,10 @@ exposure_is_off_by_default() {
   if grep -q 'ssl-passthrough' <<<"$out"; then fail "a passthrough Ingress rendered by default"; fi
   if grep -q '^kind: TLSRoute$' <<<"$out"; then fail "a TLSRoute rendered by default"; fi
   if grep -q 'type: LoadBalancer' <<<"$out"; then fail "a LoadBalancer Service rendered by default"; fi
-  if central_doc "$out" | grep -q 'name: APORT'; then fail "central binds the enrollment listener by default"; fi
+  # Read into a variable first: under pipefail a `grep -q` that leaves at its first match ends the writer with SIGPIPE, which fails the pipeline.
+  local central
+  central="$(central_doc "$out")"
+  if grep -q 'name: APORT' <<<"$central"; then fail "central binds the enrollment listener by default"; fi
   if grep -q '/edge/enroll' <<<"$out"; then fail "the enrollment route is exposed by default"; fi
   return 0
 }
@@ -223,7 +226,10 @@ central_signs_edges_with_the_edge_issuer() {
     fail "an operator's edge issuer failed: $(cat /tmp/chart-ingress-err.txt)"
     return
   }
-  central_doc "$out" | grep -A1 'name: EDGE_CERT_ISSUER_NAME' | grep -q 'org-edge' || fail "the operator's edge issuer did not reach central"
+  local central issuer
+  central="$(central_doc "$out")"
+  issuer="$(grep -A1 'name: EDGE_CERT_ISSUER_NAME' <<<"$central" || true)"
+  grep -q 'org-edge' <<<"$issuer" || fail "the operator's edge issuer did not reach central"
   return 0
 }
 
@@ -313,7 +319,9 @@ enrollment_ingress_terminates_and_serves_one_route() {
   grep -q 'number: 8094' <<<"$doc" || fail "the enrollment Ingress does not lead to the enrollment port"
   grep -q 'limit-connections: "10"' <<<"$doc" || fail "limit-connections did not reach the enrollment Ingress"
   # The pod binds and the Service carries the port only because a host asked.
-  central_doc "$out" | grep -q 'name: APORT' || fail "central is not told APORT"
+  local central
+  central="$(central_doc "$out")"
+  grep -q 'name: APORT' <<<"$central" || fail "central is not told APORT"
   return 0
 }
 

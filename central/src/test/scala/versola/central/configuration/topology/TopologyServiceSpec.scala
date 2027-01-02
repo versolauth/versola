@@ -466,6 +466,26 @@ object TopologyServiceSpec extends ZIOSpecDefault, ZIOStubs:
           env.repository.retireCell.calls.isEmpty,
         )
       },
+      test("a closed cell whose users a drain cannot move is refused with how many of them are blocked, and one with none says nothing of it") {
+        val env = new Env
+        val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)
+        val blocker = MoveBlocker(UserId(UUID.fromString("00000000-0000-7000-8000-000000000001")), "arrive_failed")
+        for
+          _ <- env.stored(cells = Vector(closed))
+          _ <- env.users.countInCellUpTo.succeedsWith(3L)
+          free <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+          _ <- env.moves.blockedIn.succeedsWith(MoveBlockers(users = 2L, first = Vector(blocker)))
+          held <- env.service.deleteCell(closed.id, lost = false, force = false, heir = None, discardAudit = false).either
+        yield assertTrue(
+          conflict(free),
+          free.left.exists(!_.asInstanceOf[TopologyError].message.contains("cannot be moved")),
+          conflict(held),
+          held.left.exists(_.asInstanceOf[TopologyError].message.contains("2 of them cannot be moved by a drain")),
+          // the refusal names no user: who they are is the cell's status, behind its own permission
+          held.left.exists(!_.asInstanceOf[TopologyError].message.contains(blocker.userId.toString)),
+          env.repository.retireCell.calls.isEmpty,
+        )
+      },
       test("a closed cell with many users is refused with an \"at least\" number, and the directory is read only up to the bound") {
         val env = new Env
         val closed = cell.copy(id = CellId("kz-2"), state = CellState.Closed)

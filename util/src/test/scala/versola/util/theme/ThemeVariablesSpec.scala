@@ -16,7 +16,31 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
       .toMap
 
   // Custom properties of common.css that are not a public token: the rest of this file is the plumbing.
-  private val internal = Set("--scheme-locked", "--page", "--glow", "--page-bg", "--passkey-icon")
+  private val internal = Set(
+    "--scheme-locked",
+    "--deep-brand",
+    "--paper",
+    "--paper-low",
+    "--pearl",
+    "--paper-mix",
+    "--night-mix",
+    "--fold-mix",
+    "--glow-mix",
+    "--page",
+    "--glow",
+    "--fold",
+    "--rise",
+    "--grain",
+    "--page-bg",
+    "--sheet-phone",
+    "--sheet-phone-gap",
+    "--raised",
+    "--satin",
+    "--btn-shadow",
+    "--glass",
+    "--edge",
+    "--passkey-icon",
+  )
 
   private def problem(name: String, value: VariableValue): Option[String] =
     ThemeVariables.find(name).flatMap(ThemeVariables.valueProblem(_, value))
@@ -92,8 +116,25 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
         assertTrue(
           brand.contains("\"kind\":\"colour\""),
           brand.contains("\"pair\":true"),
-          brand.contains("\"start\":{\"light\":\"#1c1b19\",\"dark\":\"#f3f2f0\"}"),
+          brand.contains("\"start\":{\"light\":\"#161c1c\",\"dark\":\"#f5f2ec\"}"),
           ThemeVariables.find("--rs").get.toJson.contains("\"start\":\"24px\""),
+        )
+      },
+    ),
+    suite("what a token brings with it")(
+      test("a theme that sets the card colour has it drawn under the form there too; any other has none") {
+        assertTrue(
+          ThemeVariables.render(Map("--sheet" -> Single("#112233"))).contains("--sheet:#112233;--sheet-phone:var(--sheet);--sheet-phone-gap:20px;"),
+          !ThemeVariables.render(Map("--ink" -> Single("#112233"))).contains("--sheet-phone"),
+        )
+      },
+      test("a theme that sets the button's fill alone gets the text that reads on it, unless the fill is not a plain colour") {
+        assertTrue(
+          ThemeVariables.render(Map("--btn" -> Single("#111111"))).contains("--on-btn:#ffffff;"),
+          ThemeVariables.render(Map("--btn" -> Pair("#111111", "#f5c518"))).contains("--on-btn:light-dark(#ffffff,#1c1b19);"),
+          ThemeVariables.render(Map("--btn" -> Single("#111111"), "--on-btn" -> Single("#eeeeee"))).contains("--on-btn:#eeeeee;}"),
+          !ThemeVariables.render(Map("--btn" -> Single("rgb(1,2,3)"))).contains("--on-btn"),
+          ThemeVariables.render(Map("--sheet" -> Single("url(x)"))) == "",
         )
       },
     ),
@@ -194,10 +235,12 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
       },
       test("renders a pair as light-dark(), and a single value as it is, so a theme is written in the order of the list") {
         val css = ThemeVariables.render(Map("--rs" -> Single(" 8px "), "--btn" -> Pair("#112233", "#ddeeff"), "--ink" -> Single("#000000")))
-        assertTrue(css == "/* token overrides */\n:root{--rs:8px;--ink:#000000;--btn:light-dark(#112233,#ddeeff);}")
+        assertTrue(
+          css == "/* token overrides */\n:root{--rs:8px;--ink:#000000;--btn:light-dark(#112233,#ddeeff);--on-btn:light-dark(#ffffff,#1c1b19);}",
+        )
       },
       test("one value is written without light-dark(), for both schemes") {
-        assertTrue(ThemeVariables.render(Map("--btn" -> Single("#112233"))) == "/* token overrides */\n:root{--btn:#112233;}")
+        assertTrue(ThemeVariables.render(Map("--line" -> Single("#112233"))) == "/* token overrides */\n:root{--line:#112233;}")
       },
     ),
     suite("validation")(
@@ -271,11 +314,12 @@ object ThemeVariablesSpec extends ZIOSpecDefault:
         )
       },
       test("is placed after the five values and before the custom CSS") {
-        val tokens = ResolvedTokens(BrandColor.parse("#155e75").toOption.get, Shape.soft, Surface.bold, Mode.auto, Background.glow)
-        val css = ThemeCss.compose("/* base */", tokens, Map("--btn" -> Pair("#112233", "#ddeeff")), ".x{top:0}")
+        val variables = Map[String, VariableValue]("--btn" -> Pair("#112233", "#ddeeff"))
+        val tokens = ThemeTokens(base = "versola", overrides = None, variables = Some(variables))
+        val css = ThemeCss.page(tokens = Some(tokens), css = ".x{top:0}", overrides = None)
         assertTrue(
-          css.indexOf("--brand:#155e75") < css.indexOf("--btn:light-dark(#112233,#ddeeff)"),
-          css.indexOf("--btn:light-dark") < css.indexOf(".x{top:0}"),
+          css.indexOf("--brand:#0f4450") < css.indexOf("--btn:light-dark(#112233,#ddeeff)"),
+          css.indexOf("--btn:light-dark(#112233") < css.indexOf(".x{top:0}"),
         )
       },
     ),

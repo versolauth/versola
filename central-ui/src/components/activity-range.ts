@@ -45,7 +45,7 @@ export class VersolaActivityRange extends LitElement {
 
       input { box-sizing: border-box; }
       fieldset { margin: 0 0 var(--spacing-md); padding: 0; border: 0; min-width: 0; }
-      legend { padding: 0; margin-bottom: var(--spacing-sm); font-size: var(--text-xs); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-secondary); }
+      legend { padding: 0; margin-bottom: var(--spacing-sm); font-size: var(--text-sm); font-weight: 500; color: var(--text-secondary); }
       .pair { display: grid; grid-template-columns: minmax(0, 1fr) 6rem; gap: var(--spacing-sm); }
       .pair label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; margin: 0; }
       .error-message { margin-top: var(--spacing-xs); }

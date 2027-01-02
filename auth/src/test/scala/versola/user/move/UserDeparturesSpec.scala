@@ -360,7 +360,8 @@ object UserDeparturesSpec extends UnitSpecBase:
           loading <- service.reload.fork
           _ <- started.await
           _ <- feed.offer(DepartureEvent.Added(Set(userId), tokens = false, sessions = false))
-          _ <- ZIO.yieldNow.repeatN(50)
+          // the announcement is taken by the consumer's fiber: the load goes on only once it has been, or it would end without it
+          _ <- ZIO.yieldNow.repeatUntilZIO(_ => service.holds(userId))
           _ <- proceed.succeed(())
           _ <- loading.join
           held <- service.holds(userId)

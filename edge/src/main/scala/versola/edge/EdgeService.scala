@@ -1243,7 +1243,7 @@ object EdgeService:
           for
             allowed <-
               if isServiceToken then
-                permissionService.getAllowedEndpointsForClient(claims.clientId)
+                permissionService.getAllowedEndpointsForClient(claims.tenantId, claims.clientId)
               else
                 permissionService.getAllowedEndpointsForRoles(claims.tenantId, claims.roles)
 

@@ -98,7 +98,7 @@ object EdgeIssuedCertificateSpec
     for
       authApi <- auth
       centralApi <- central
-      id <- Random.nextUUID.map(uuid => s"$prefix-${uuid.toString.take(8)}")
+      id <- CentralApi.id(prefix)
       result <- authApi.registerClient(
         id,
         "Refused Issuance",
@@ -176,7 +176,7 @@ object EdgeIssuedCertificateSpec
       for
         authApi <- auth
         centralApi <- central
-        id <- Random.nextUUID.map(uuid => s"issued-subject-${uuid.toString.take(8)}")
+        id <- CentralApi.id("issued-subject")
         subject = s"CN=$id,O=Versola"
         result <- authApi.registerClient(
           id,
@@ -214,7 +214,7 @@ object EdgeIssuedCertificateSpec
       for
         authApi <- auth
         centralApi <- central
-        id <- Random.nextUUID.map(uuid => s"renew-unmanaged-${uuid.toString.take(8)}")
+        id <- CentralApi.id("renew-unmanaged")
         registered <- authApi.registerClient(id, "Secret Client", Set("https://app.test/callback"))
         secretClient <- centralApi.postEmpty("/configuration/clients/edge-certificate/renew", "clientId" -> id)
         unknown <- centralApi.postEmpty("/configuration/clients/edge-certificate/renew", "clientId" -> s"$id-unknown")

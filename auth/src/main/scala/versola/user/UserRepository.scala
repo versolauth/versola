@@ -50,17 +50,21 @@ trait UserRepository:
 
   def findByCredential(credential: Either[Email, Phone]): Task[Option[UserRecord]]
 
+  /** Writes central's copy of the identifiers whole, creating the account when it is not here. Ordered by `version`: a write that
+    * arrives behind a newer one is ignored. Answers which identifiers the write changed, read in the statement that writes them.
+    */
   def upsert(
       id: UserId,
       version: UUID,
       email: Option[Email],
       phone: Option[Phone],
       login: Option[Login],
-  ): IO[Throwable | DepartureRefusal, Unit]
+  ): IO[Throwable | DepartureRefusal, IdentifiersChanged]
 
   /** Changes the identifiers named and keeps the others: `None` keeps, `Patch.Deleted` removes, `Patch.Modified`
     * replaces. Ordered by `version` like [[upsert]], so a change that arrives behind a newer one is ignored; a
-    * verified flag goes with the contact it was earned for. A no-op for an unknown id.
+    * verified flag goes with the contact it was earned for. `None` for an unknown id, and nothing is created; otherwise which
+    * identifiers the write changed, read in the statement that writes them (none when the change was ignored).
     */
   def patch(
       id: UserId,
@@ -68,7 +72,7 @@ trait UserRepository:
       email: Option[Patch[Email]],
       phone: Option[Patch[Phone]],
       login: Option[Patch[Login]],
-  ): IO[Throwable | DepartureRefusal, Unit]
+  ): IO[Throwable | DepartureRefusal, Option[IdentifiersChanged]]
 
   def patchClaims(id: UserId, patch: Json.Obj): IO[Throwable | DepartureRefusal, Unit]
 

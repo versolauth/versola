@@ -801,6 +801,17 @@ test.describe('credential', () => {
     expect(frame).toEqual({ background: 'rgba(0, 0, 0, 0)', padding: '0px', shadow: 'none' });
   });
 
+  for (const width of [320, 360, 375]) {
+    test(`a wide logo stays clear of the scheme and language controls at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 700 });
+      const wide = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="240" height="40"><rect width="240" height="40"/></svg>';
+      await renderForm(page, 'credential', { step: { type: 'credential', primaryCredentials: ['email'] }, logo: { light: wide, dark: wide } });
+      const logo = (await page.locator('.page-logo').boundingBox())!;
+      const controls = (await page.locator('.locale-selector').boundingBox())!;
+      expect(logo.x + logo.width).toBeLessThanOrEqual(controls.x);
+    });
+  }
+
   test('the terminal screens carry an icon, so the card is not a bare title', async ({ page }) => {
     const out = await renderForm(page, 'signed-out', { step: { type: 'signed-out', logoutUris: [], redirectUri: 'https://app.example' } });
     await expect(page.locator('.signed-out-icon svg')).toBeVisible();
@@ -971,8 +982,9 @@ test.describe('consent, with the seeded scope catalog', () => {
       await expect(box(page)).not.toHaveClass(/consent-scopes-more/);
       await expect(box(page)).not.toHaveAttribute('tabindex');
       for (const item of await page.locator('.consent-scope').all()) await expect(item).toBeInViewport({ ratio: 1 });
-      // The card is the height of every other form's card (common.css: min(82dvh, 640px)).
-      expect(Math.round((await page.locator('.container').boundingBox())!.height)).toBe(Math.round(Math.min(phone.height * 0.82, 640)));
+      // The form takes the window from the logo to its lower edge, whatever its length (common.css).
+      const form = (await page.locator('.container').boundingBox())!;
+      expect(Math.round(form.y + form.height)).toBe(phone.height);
     });
 
     test('a longer list scrolls inside the card: the buttons stay put and a counter says how many scopes are below', async ({ page }) => {
@@ -1219,7 +1231,7 @@ test.describe('consent, with the seeded scope catalog', () => {
     expect((await page.locator('.consent-description').boundingBox())!.height).toBeGreaterThan(10);
   });
 
-  // A user who comes from the code screen finds the app in the same spot on the consent screen.
+  // A user who comes from the code screen finds the app in the same place: the first thing of the form, over its heading.
   for (const viewport of [{ width: 390, height: 656 }, { width: 1280, height: 900 }]) {
     test(`the badge is where the sign-in screens put it at ${viewport.width} wide`, async ({ page }) => {
       await page.setViewportSize(viewport);
@@ -1239,14 +1251,12 @@ test.describe('consent, with the seeded scope catalog', () => {
       const iconHere = (await consent.locator('.client-badge-icon').boundingBox())!;
 
       expect(Math.round(here.x - consentCard.x)).toBe(Math.round(there.x - card.x));
-      if (viewport.width <= 520) {
-        expect(Math.round(here.y - consentCard.y)).toBe(Math.round(there.y - card.y));
-      } else {
-        // A wide card centres content shorter than itself (common.css), so its top edge is not a fixed point there:
-        // the badge is the first thing in the card on both screens, at the same distance above the heading.
+      // A form shorter than its room is centred in the card, or at the lower edge of a phone (common.css), so its top edge is
+      // not a fixed point. A phone's consent header is tighter, to leave its lines to the list.
+      expect(await consent.locator('.container').evaluate(el => Array.from(el.children).filter(c => getComputedStyle(c).position !== 'absolute')[0]?.className)).toBe('client-badge');
+      if (viewport.width > 520) {
         const gap = async (p: Page) => (await p.locator('.container h1').boundingBox())!.y - (await p.locator('.client-badge').boundingBox())!.y;
         expect(Math.round(await gap(consent))).toBe(Math.round(await gap(page)));
-        expect(await consent.locator('.container').evaluate(el => Array.from(el.children).filter(c => getComputedStyle(c).position !== 'absolute')[0]?.className)).toBe('client-badge');
       }
       expect([iconHere.width, iconHere.height]).toEqual([iconThere.width, iconThere.height]);
       await expect(consent.locator('.client-badge-name')).toHaveCSS('font-weight', await page.locator('.client-badge-name').evaluate(el => getComputedStyle(el).fontWeight));
